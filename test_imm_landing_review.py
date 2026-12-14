@@ -295,6 +295,93 @@ class TestFallbackMemory(_Dir):
         self.assertEqual(fc.gate("KXQ", "KXQ0-28JUN30", self.CUT, None, 3000.0),
                          imm.RELEASE_GUARD_UNKNOWN)
 
+    def test_events_a_series_rule_dates_never_trip_it(self):
+        # R-261211-01 (Jack 2026-12-13): 12/11 21:01Z, 97 of 329 -- the Zillow
+        # build's 85 home-value events (ticker date 12/31, Kalshi's expiration
+        # 1/20; their own rule dates them) never reach the gate, and the 3 that
+        # do are the ones the stand-down acts on
+        fc = imm.FallbackCutoffs()
+        fc.begin()
+        for i in range(85):
+            fc.saw(f"KXZ{i}HOME-31DEC26", imm.CUTOFF_SRC_FALLBACK)      # a rule dates them
+        for i in range(3):
+            ev = f"KXQ{i}-28JUN30"
+            fc.saw(ev, imm.CUTOFF_SRC_FALLBACK)
+            fc.gate("KXQ", ev, self.CUT, None, 1000.0)
+        for i in range(241):
+            fc.saw(f"KXD{i}-28JUN30", imm.CUTOFF_SRC_TICKER)
+        fc.end(True)
+        self.assertFalse(fc.tripped)
+        self.assertEqual(len(fc.base_undated), 88)
+        self.assertEqual(fc.undated, {"KXQ0-28JUN30", "KXQ1-28JUN30", "KXQ2-28JUN30"})
+        fc.begin()                                    # the rule stands those 3 down
+        self.assertEqual(fc.gate("KXQ", "KXQ0-28JUN30", self.CUT, None, 2000.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        # Kalshi drops the field: every event that lost its date reaches the gate
+        fc.end(True)
+        fc.begin()
+        for i in range(241):
+            ev = f"KXD{i}-28JUN30"
+            fc.saw(ev, imm.CUTOFF_SRC_FALLBACK)
+            fc.gate("KXD", ev, self.CUT, None, 3000.0)
+        fc.end(True)
+        self.assertTrue(fc.tripped)
+
+    def test_held_an_hour_it_alerts_once_an_hour_and_names_the_events(self):
+        # R-261211-01: it held 32 h on 12/11-12/13 and nothing alerted
+        lines = []
+        p = os.path.join(self.d, "seen.json")
+        t0 = float(int(time.time())) - 6 * 3600.0
+        fc = imm.FallbackCutoffs(p)
+
+        def refresh(ts, n=30):
+            fc.begin()
+            for i in range(n):
+                ev = f"KXQ{i:02d}-28JUN30"
+                fc.saw(ev, imm.CUTOFF_SRC_FALLBACK)
+                fc.gate("KXQ", ev, self.CUT, None, ts)
+            fc.end(True, now=ts)
+        with mock.patch.object(imm, "log", lines.append), \
+                mock.patch.object(imm, "FALLBACK_BREAKER_MAX_MIN", 60.0):
+            refresh(t0)
+            self.assertTrue(fc.tripped)
+            self.assertEqual(fc.tripped_at, t0)
+            self.assertIn("KXQ00-28JUN30, KXQ01-28JUN30", lines[-1])
+            self.assertIn("and 20 more", lines[-1])
+            for m in (30, 59):
+                refresh(t0 + m * 60)
+            self.assertFalse([x for x in lines if "BREAKER ALERT" in x])
+            refresh(t0 + 61 * 60)
+            alerts = [x for x in lines if "BREAKER ALERT" in x]
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("held 1.0 h", alerts[0])
+            self.assertIn("30 of 30 counted", alerts[0])
+            refresh(t0 + 100 * 60)                    # once an hour
+            self.assertEqual(len([x for x in lines if "BREAKER ALERT" in x]), 1)
+            refresh(t0 + 122 * 60)
+            self.assertEqual(len([x for x in lines if "BREAKER ALERT" in x]), 2)
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["tripped_at"], t0)
+            self.assertEqual(data["counted"][:2], [30, 30])
+            self.assertEqual(data["counted"][2][0], "KXQ00-28JUN30")
+            fc2 = imm.FallbackCutoffs(p)               # a restart keeps the clock
+            self.assertEqual(fc2.tripped_at, t0)
+            refresh(t0 + 130 * 60, n=0)                # reset
+            self.assertFalse(fc.tripped)
+            self.assertIsNone(fc.tripped_at)
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertIsNone(data["tripped_at"])
+            self.assertIsNone(data["counted"])
+        lines.clear()
+        fc = imm.FallbackCutoffs(os.path.join(self.d, "off.json"))
+        with mock.patch.object(imm, "log", lines.append), \
+                mock.patch.object(imm, "FALLBACK_BREAKER_MAX_MIN", 0.0):
+            refresh(t0)
+            refresh(t0 + 5 * 3600)                    # the kill switch: no ALERT line
+        self.assertFalse([x for x in lines if "BREAKER ALERT" in x])
+
     def test_the_days_handful_never_trips_it(self):
         fc = imm.FallbackCutoffs()
         fc.begin()

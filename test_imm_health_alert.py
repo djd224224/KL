@@ -1281,6 +1281,92 @@ class TestWaveTrims(unittest.TestCase):
         self.assertIn("funds the biggest order trimmed ($2,500 at 90%)", out[0][1])
 
 
+class FallbackBreakerTests(unittest.TestCase):
+    """R-261211-01 (Jack 2026-12-13: "R-261211-01 do it"): the bot's cutoff breaker held 32 h
+    on 12/11-12/13 with nothing said. Held an hour it emails, every 6 h after, an all-clear."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.path = os.path.join(td.name, "cutoff_fallback_seen.json")
+        self.t0 = 1_800_000_000.0
+        self.sent = []
+        test = self
+
+        class Alerter:
+            def send_message(self, text, subject=None, **kw):
+                test.sent.append((subject, text))
+        self.alerter = Alerter()
+        p = mock.patch.object(ha, "log", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write(self, tripped, at=None, counted=None):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"tripped": tripped, "tripped_at": at, "counted": counted,
+                       "events": {}}, f)
+
+    def run_at(self, minutes, state, send=True):
+        return ha.check_fallback_breaker(self.alerter if send else None, state, "now",
+                                         path=self.path, now_ts=self.t0 + minutes * 60,
+                                         send=send)
+
+    def test_held_an_hour_emails_then_every_six_hours_then_all_clear(self):
+        names = [f"KXQ{i:02d}-28JUN30" for i in range(25)]
+        self.write(True, self.t0, [25, 30, names])
+        st = {}
+        self.assertEqual(self.run_at(59, st), [])
+        self.assertEqual(self.sent, [])
+        self.run_at(61, st)
+        self.assertEqual(len(self.sent), 1)
+        subj, body = self.sent[0]
+        self.assertEqual(subj, "IMM: ticker-date stand-down off for 1 h (cutoff breaker)")
+        self.assertIn("25 of 30 ticker-dated events", body)
+        self.assertIn("  KXQ00-28JUN30", body)
+        self.assertIn("and 5 more", body)
+        self.assertIn("python kalshi_reads.py events/KXQ00-28JUN30 --public", body)
+        for m in (120, 300, 420):
+            self.run_at(m, st)
+        self.assertEqual(len(self.sent), 1)              # quiet for 6 h
+        self.run_at(61 + 361, st)
+        self.assertEqual(len(self.sent), 2)
+        self.write(False)
+        self.run_at(500, st)
+        self.assertEqual(self.sent[-1][0],
+                         "IMM: ticker-date stand-downs back on (cutoff breaker reset)")
+        self.assertNotIn("fallback_breaker", st)
+        self.run_at(510, st)
+        self.assertEqual(len(self.sent), 3)
+
+    def test_a_new_trip_is_a_new_alert_and_quiet_when_never_emailed(self):
+        st = {}
+        self.write(True, self.t0, [25, 30, []])
+        self.run_at(30, st)
+        self.write(False)
+        self.run_at(40, st)                               # reset before an hour: no email at all
+        self.assertEqual(self.sent, [])
+        self.write(True, self.t0 + 3600, [25, 30, []])
+        self.run_at(60 + 61, st)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("(not on the file)", self.sent[0][1])
+
+    def test_dry_run_missing_file_and_switch(self):
+        st = {}
+        self.write(True, self.t0, [25, 30, ["KXA-28JUN30"]])
+        msgs = self.run_at(90, st, send=False)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual((self.sent, st), ([], {}))     # a dry run sends and keeps nothing
+        os.remove(self.path)
+        self.assertEqual(self.run_at(90, st), [])
+        self.write(True, self.t0, [25, 30, []])
+        with mock.patch.object(ha, "FALLBACK_ALERT", False):
+            self.assertEqual(self.run_at(90, st), [])
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertEqual(self.run_at(90, st), [])
+        self.assertEqual(self.sent, [])
+
+
 class CreditStalenessTests(unittest.TestCase):
     """R-261209-06 (Jack 2026-12-10: "do the housekeeping"): the rewards statement is pasted
     about weekly, so the ledger alerts only when a whole week is missed, not every Thursday."""

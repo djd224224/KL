@@ -78,7 +78,8 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from incentive_mm import (STATUS_DIR, Alerter, log,  # noqa: E402
                           RESTART_HANDOFF_FILE, RESTART_HANDOFF_MAX_AGE_SECS,
-                          RESTART_REQUEST_FILE, INSTANCE, MARKET_USD_CAP)
+                          RESTART_REQUEST_FILE, INSTANCE, MARKET_USD_CAP,
+                          FALLBACK_CUTOFF_FILE)
 import imm_sibling  # noqa: E402
 
 STATUS_PATH = os.path.join(STATUS_DIR, "status_incentive_mm.json")
@@ -1049,6 +1050,89 @@ def heartbeat(body: str = "") -> bool:
         return False
 
 
+# THE CUTOFF BREAKER (review R-261211-01; Jack 2026-12-13: "R-261211-01 do it"): the bot's
+# ticker-date stand-down (FALLBACK CUTOFFS) is off while its breaker holds, and on 12/11-12/13
+# it held 32 h with nothing said. The bot keeps when it tripped and the events it counted on
+# FALLBACK_CUTOFF_FILE; held FALLBACK_ALERT_MIN minutes this emails, again every
+# FALLBACK_REALERT_HOURS while it holds, and an all-clear when it resets (only after an email).
+# IMM_FALLBACK_BREAKER_ALERT=0 turns it off.
+FALLBACK_ALERT = os.environ.get("IMM_FALLBACK_BREAKER_ALERT", "1").strip() != "0"
+FALLBACK_ALERT_MIN = float(os.environ.get("IMM_FALLBACK_BREAKER_MAX_MIN", "60") or 60)
+FALLBACK_REALERT_HOURS = 6.0
+
+
+def check_fallback_breaker(alerter, state: dict, now: str, path: str = None,
+                           now_ts: float = None, send: bool = True) -> list:
+    """Email when the bot's cutoff breaker has held FALLBACK_ALERT_MIN minutes. Returns the
+    (subject, body) pairs it sent, or would send with send=False. Never raises."""
+    out = []
+    try:
+        if not FALLBACK_ALERT or FALLBACK_ALERT_MIN <= 0:
+            return out
+        now_ts = time.time() if now_ts is None else float(now_ts)
+        try:
+            with open(path or FALLBACK_CUTOFF_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return out
+        if not isinstance(data, dict):
+            return out
+        rec = state.get("fallback_breaker") or {}
+        at = data.get("tripped_at")
+        held = (now_ts - float(at)) if (data.get("tripped") is True
+                                        and isinstance(at, (int, float))) else None
+        if held is None:
+            if rec.get("emailed"):
+                since = datetime.fromtimestamp(rec["tripped_at"], timezone.utc)
+                out.append((
+                    "IMM: ticker-date stand-downs back on (cutoff breaker reset)",
+                    f"The bot's cutoff breaker reset as of {now}: events on an unconfirmed "
+                    f"ticker date stand down again. It had held since {since:%Y-%m-%d %H:%MZ}."))
+            if send:
+                state.pop("fallback_breaker", None)
+            return _fallback_send(alerter, out, send)
+        if held < FALLBACK_ALERT_MIN * 60.0:
+            return out
+        if rec.get("tripped_at") != at:
+            rec = {"tripped_at": at, "emailed": None}
+        if rec.get("emailed") and now_ts - rec["emailed"] < FALLBACK_REALERT_HOURS * 3600.0:
+            return out
+        counted = data.get("counted") or [None, None, []]
+        n_un, n_all, names = (counted + [None, None, []])[:3]
+        names = [str(x) for x in (names or [])]
+        listed = "\n".join(f"  {x}" for x in names[:20]) or "  (not on the file)"
+        more = (f"\n  and {n_un - 20} more" if isinstance(n_un, int) and n_un > 20 else "")
+        since = datetime.fromtimestamp(float(at), timezone.utc)
+        ev = names[0] if names else "<EVENT>"
+        out.append((
+            f"IMM: ticker-date stand-down off for {held / 3600.0:.0f} h (cutoff breaker)",
+            f"As of {now} the bot's cutoff breaker has held for {held / 3600.0:.1f} h "
+            f"(since {since:%Y-%m-%d %H:%MZ}).\n\n"
+            f"While it holds, no event on an unconfirmed ticker date stands down: the bot reads "
+            f"{n_un} of {n_all} ticker-dated events with no Kalshi expiration backing their date "
+            f"as a data fault (Kalshi dropping the field), not as {n_un} bad dates.\n\n"
+            f"The events it counts:\n{listed}{more}\n\n"
+            f"To check one: python kalshi_reads.py events/{ev} --public -- if its markets carry "
+            f"an expected_expiration_time, the field is there and these are real unconfirmed "
+            f"dates (a family whose dates a series rule should set), not a data fault.\n\n"
+            f"Nothing here acts on its own. IMM_FALLBACK_BREAKER_ALERT=0 turns this email off."))
+        if send:
+            rec["emailed"] = now_ts
+            state["fallback_breaker"] = rec
+        return _fallback_send(alerter, out, send)
+    except Exception as e:      # noqa: BLE001 -- a side check never stops the alerter
+        log(f"! cutoff breaker check failed ({e!r}); continuing")
+        return out
+
+
+def _fallback_send(alerter, msgs: list, send: bool) -> list:
+    if send and alerter is not None:
+        for subj, body in msgs:
+            log(f"! {subj}")
+            alerter.send_message(body, subject=subj)
+    return msgs
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--status", action="store_true", help="print, send nothing")
@@ -1120,6 +1204,8 @@ def main(argv=None) -> int:
     check_shard_cash(alerter, prev, now)
     # Wave orders the bot trimmed for shard cash (Jack 2026-12-09), the same.
     check_wave_trims(alerter, prev, now)
+    # The cutoff breaker held an hour (R-261211-01, Jack 2026-12-13), the same.
+    check_fallback_breaker(alerter, prev, now)
 
     was_ok = prev.get("ok")
     if was_ok is not None and bool(was_ok) == ok:
