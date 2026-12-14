@@ -9161,6 +9161,15 @@ def payout_floor_flags(day: date, pf: dict, tasks: dict) -> List[dict]:
 # kept (a login, a shard's cash, the release calendar), else by whether they keep
 # firing; mail from outside by its kind, and by whether it is still in the inbox
 # unanswered (archiving is how Jack clears mail).
+# PERSONAL MAIL IS LEFT OUT (Jack 2026-12-13, of the review's "Two emails: an AXS
+# email verification and one personal email from Saturday are still unanswered.":
+# "remove anything in the review about personal emails").
+# Mail from outside counts only where it is the system's own: GitHub (the repo's
+# workflows and alerts), Kalshi (the trading account), cron-job.org (the outside
+# monitor that dispatches the KXHIGH logger) and texts from Jack's phone (the sms
+# inbox). Everything else from outside -- a person, a sign-in or a verify
+# code, a receipt or a bill, an invitation, a newsletter -- is "personal": never
+# counted, listed or flagged. The box's own alerts are unchanged.
 # ---------------------------------------------------------------------------
 EMAIL_HOST, EMAIL_PORT, EMAIL_TIMEOUT_S = "imap.gmail.com", 993, 30
 EMAIL_DEADLINE_S = 180                   # the whole read; past it the section fails and collect goes on
@@ -9610,31 +9619,14 @@ def _ext_class(r: dict) -> Tuple[str, str, Optional[str]]:
         if _EMAIL_SEC_BAD_RX.search(subj) or _EMAIL_MONEY_HARD_RX.search(subj) or _EMAIL_ACTION_RX.search(subj):
             return "kalshi", "a Kalshi notice that asks for something", "P2"
         return "kalshi-fyi", "Kalshi notices", None
-    if r["cat"] in ("promotions", "social", "forums"):
-        return "bulk", "newsletters and promotions", None
-    if (dom == "google.com" or dom.endswith(".google.com")) and re.match(r"(?:Updated )?Invitation:", subj, re.I):
-        return "invite", "a calendar invitation (RSVP)", "P3"
-    if (dom == "google.com" or dom.endswith(".google.com")) and subj.startswith("Notification:"):
-        return "calendar", "calendar reminders", None
-    # a mailing list before the word rules: a newsletter titled "Who blocked the bill?" is not
-    # a security warning (a bank's or exchange's own alerts carry no list headers)
-    if r["list"] or r["bulk"]:
-        return "bulk", "newsletters and promotions", None
-    if _EMAIL_SEC_BAD_RX.search(subj):
-        return "security", "a security warning", "P1"
-    if _EMAIL_SEC_RX.search(subj):
-        return "signin", "sign-in notices (act only if one was not you)", None
-    if _EMAIL_MONEY_RX.search(subj) or _EMAIL_MONEY_HARD_RX.search(subj):
-        if _EMAIL_MONEY_HARD_RX.search(subj):
-            return "money", "a payment problem", "P2"
-        if _EMAIL_MONEY_SOFT_RX.search(subj):
-            return "money", "a billing change", "P3"
-        return "money-fyi", "receipts and statements", None
-    if _EMAIL_ACTION_RX.search(subj):
-        return "action", "it asks for something", "P2"
-    if r["noreply"] or r["auto"] or r["cat"] == "updates":
-        return "notice", "automated notices", None
-    return "direct", "from a person, not answered", "P3"
+    if dom == "cron-job.org" or dom.endswith(".cron-job.org"):
+        # the outside monitor of the box's dispatched jobs (R-261210-05: until 12/13 its
+        # "Cronjob failed: KXHIGH orderbook logger dispatch" read as a payment problem)
+        if re.match(r"Cronjob failed\b", subj, re.I):
+            return "monitor", "the outside monitor (cron-job.org) says a job failed", "P2"
+        return "monitor-fyi", "the outside monitor (cron-job.org)", None
+    # PERSONAL MAIL IS LEFT OUT (Jack 2026-12-13): anything else from outside is never read
+    return "personal", "personal mail (left out of the review)", None
 
 
 def _ext_mail(rows: List[dict], sent: List[dict], s: float, e: float) -> Tuple[List[dict], dict, List[dict]]:
@@ -9650,6 +9642,8 @@ def _ext_mail(rows: List[dict], sent: List[dict], s: float, e: float) -> Tuple[L
         if r["self"]:
             continue
         grp, what, sev = _ext_class(r)
+        if grp == "personal":
+            continue                                   # never counted, listed or flagged
         who = r["from_name"] or r["from_dom"] or "?"
         if grp == "gh-fail":
             m = _EMAIL_GH_FAIL_RX.match(r["subject"])
@@ -9762,16 +9756,17 @@ def sec_email(day: date, ev: Optional[dict] = None, fetch=None, now: Optional[fl
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     needs.sort(key=lambda x: (order.get(x["sev"], 9), {"box": 0, "github": 1, "mail": 2}[x["src"]]))
     box_day = [r for r in day_rows if r["self"] and r["to_self"] and r["subject"]]
+    # PERSONAL MAIL IS LEFT OUT: the counts are the box's alerts and the system's mail only
+    ext_day = [r for r in day_rows if not r["self"] and _ext_class(r)[0] != "personal"]
+    mine = box_day + ext_day
     return {"now": now, "window": [s, e], "capped": bool(got.get("capped")),
             "read": {"day": len(day_rows), "after": len(rows) - len(day_rows), "sent": len(got.get("sent") or [])},
-            "inbox": sum(1 for r in day_rows if r["inbox"]), "unread": sum(1 for r in day_rows if not r["seen"]),
-            "box_n": len(box_day), "ext_n": sum(1 for r in day_rows if not r["self"]),
+            "inbox": sum(1 for r in mine if r["inbox"]), "unread": sum(1 for r in mine if not r["seen"]),
+            "box_n": len(box_day), "ext_n": len(ext_day),
             "box_out_unread": sum(1 for r in box_day if not r["inbox"] and not r["seen"]),
             "texts_out": sum(1 for r in day_rows if r["self"] and r["to_phone"] and not r["to_other"]
                              and not r["to_self"]),
             "texts_in": sum(1 for r in day_rows if r["from_dom"] == "phone"),
-            "you_sent": sum(1 for r in day_rows if r["self"] and r["to_other"]),
-            "notes": sum(1 for r in day_rows if r["self"] and r["to_self"] and not r["subject"]),
             "box": box, "ext": ext, "fyi": fyi, "gh_fails": fails, "needs": needs}
 
 
@@ -10078,11 +10073,8 @@ def _ev_limits_audit(ev: dict, a) -> None:
 
 
 _EMAIL_FYI_NAMES = (("kalshi-trade", "Kalshi trade confirmations"), ("kalshi-fyi", "Kalshi notices"),
-                    ("signin", "sign-in notices (act only if one was not you)"),
-                    ("money-fyi", "receipts and statements"), ("calendar", "calendar reminders"),
-                    ("github-fyi", "GitHub"), ("notice", "automated notices"),
-                    ("text-in", "texts from your phone (the sms inbox answers them)"),
-                    ("bulk", "newsletters and promotions, not itemized"))
+                    ("github-fyi", "GitHub"), ("monitor-fyi", "the outside monitor (cron-job.org)"),
+                    ("text-in", "texts from your phone (the sms inbox answers them)"))
 
 
 def _ev_email(ev: dict, a) -> None:
@@ -10100,12 +10092,12 @@ def _ev_email(ev: dict, a) -> None:
       f"{et_str(em.get('now'))} ET, in the account the box's alerts go to (your inbox): read-only, headers only, "
       "nothing marked read." + (f" CAPPED at {EMAIL_MAX_MSGS} messages." if em.get("capped") else ""))
     a(f"In the day: {em.get('box_n', 0)} alerts from the box ({em.get('box_out_unread', 0)} of them out of the "
-      f"inbox unread), {em.get('ext_n', 0)} messages from outside, "
-      f"{em.get('texts_out', 0)} texts to your phone, {em.get('texts_in', 0)} from it, {em.get('you_sent', 0)} "
-      f"emails you sent, {em.get('notes', 0)} notes to yourself; {em.get('inbox', 0)} still in the inbox, "
-      f"{em.get('unread', 0)} unread. The box's alerts "
-      "are judged by the state behind them where it is kept, else by whether they keep firing; mail from outside "
-      "by its kind, and by whether it is still in the inbox unanswered (archived counts as handled).")
+      f"inbox unread), {em.get('ext_n', 0)} from GitHub, Kalshi and cron-job.org, "
+      f"{em.get('texts_out', 0)} texts to your phone, {em.get('texts_in', 0)} from it; of those "
+      f"{em.get('inbox', 0)} still in the inbox, {em.get('unread', 0)} unread. The box's alerts "
+      "are judged by the state behind them where it is kept, else by whether they keep firing; the system's "
+      "mail from outside by its kind, and by whether it is still in the inbox unanswered (archived counts as handled). "
+      "Personal mail is left out (Jack 2026-12-13).")
     needs = em.get("needs") or []
     if needs:
         a("")
@@ -10134,7 +10126,7 @@ def _ev_email(ev: dict, a) -> None:
     done = [t for t in em.get("ext") or [] if not t["open"]]
     if done:
         a("")
-        a("From outside, handled (archived or answered): " + "; ".join(
+        a("From GitHub, Kalshi and cron-job.org, handled (archived or answered): " + "; ".join(
             f"{_cell(t['from'], 30)}: {_cell(t['subject'], 70)} ({t['state']})" for t in done[:10])
           + (f"; and {len(done) - 10} more" if len(done) > 10 else ""))
     fyi = em.get("fyi") or {}
@@ -10146,7 +10138,7 @@ def _ev_email(ev: dict, a) -> None:
             lines.append(f"- {name}: {sum(c.values())} ({top}" + (", ..." if len(c) > 5 else "") + ")")
     if lines:
         a("")
-        a("From outside, FYI only:")
+        a("From GitHub, Kalshi, cron-job.org and your phone, FYI only:")
         for ln in lines:
             a(ln)
 

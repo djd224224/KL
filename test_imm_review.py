@@ -4069,7 +4069,8 @@ class EmailTests(Base):
         self.assertFalse(g["open"])
         self.assertTrue(g["status"].startswith("went quiet"), g["status"])
         self.assertEqual(by["~Kalshi crypto MM digest #"]["status"], "report")
-        self.assertEqual((em["box_n"], em["notes"], em["texts_out"]), (len(rows) - 2, 1, 1))
+        self.assertEqual((em["box_n"], em["texts_out"]), (len(rows) - 2, 1))
+        self.assertNotIn("notes", em)                         # a note to yourself is personal (12/13)
         fps = [x["fp"] for x in em["needs"]]
         self.assertEqual(fps[0], "ops-remote-control-claude-login-dead")
         self.assertEqual(set(fps), {"ops-remote-control-claude-login-dead", "email:shard-cash-1",
@@ -4201,7 +4202,10 @@ class EmailTests(Base):
         self.assertTrue(b["open"])
         self.assertTrue(b["status"].startswith("not due again yet"), b["status"])
 
-    def test_mail_from_outside(self):
+    def test_mail_from_outside_is_the_systems_own_only(self):
+        """PERSONAL MAIL IS LEFT OUT (Jack 2026-12-13, of the review's "Two emails: an AXS email verification and one personal email from Saturday are still unanswered.": "remove anything in the review about personal emails"). The same day's
+        mail as before 12/13: only GitHub's and Kalshi's mail is read; the sign-in, the friend, the
+        lawyer, the invitation, the bills and the newsletters are never counted, listed or flagged."""
         s, e = rv.et_bounds(DAY)
         h = self.H
         gh = "[owner/KL] Run failed: MLB Bot - {b} ({sha})"
@@ -4231,6 +4235,8 @@ class EmailTests(Base):
                   from_name="Google Calendar", noreply=True),
             _mrow(s + 18 * h, "Your payment failed", from_dom="power.example", from_name="Power Co", noreply=True),
             _mrow(s + 18.5 * h, "Your receipt from X #1", from_dom="x.example", from_name="X", noreply=True),
+            _mrow(s + 19 * h, "Cronjob failed: KXHIGH orderbook logger dispatch", from_dom="cron-job.org",
+                  from_name="cron-job.org", noreply=True, thr="t-cron"),
             _mrow(e + 1 * h, "Your payment failed again", from_dom="power2.example", from_name="Power 2",
                   noreply=True),
             _mrow(e + 2 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
@@ -4243,27 +4249,32 @@ class EmailTests(Base):
         self.assertEqual((g["sev"], g["sent"], g["src"]), ("P2", "2 (+1 after)", "github"))
         self.assertFalse(any("feature-x" in x["what"] for x in em["needs"]))
         got = {x["what"].split(": ", 1)[1]: x["sev"] for x in em["needs"] if x["src"] == "mail"}
-        self.assertEqual(got, {"Action required: verify your identity": "P2", "Unusual sign-in activity": "P1",
-                               "lunch next week?": "P3", "Invitation: Sync @ Tue": "P3",
-                               "Your payment failed": "P2"})
-        self.assertEqual(em["needs"][0]["what"], "Google: Unusual sign-in activity")
-        done = {t["subject"]: t["state"] for t in em["ext"] if not t["open"]}
-        self.assertEqual(done, {"Suspicious login attempt": "archived", "contract draft": "answered"})
-        fyi = em["fyi"]
-        self.assertEqual(fyi["kalshi-trade"], {"Kalshi": 1})
-        self.assertEqual(sum(fyi["bulk"].values()), 2)
-        self.assertEqual((fyi["signin"], fyi["calendar"], fyi["money-fyi"]),
-                         ({"DraftKings": 1}, {"Google Calendar": 1}, {"X": 1}))
-        self.assertEqual(em["ext_n"], len(rows) - 2)
+        self.assertEqual(got, {"Action required: verify your identity": "P2",          # Kalshi's
+                               "Cronjob failed: KXHIGH orderbook logger dispatch": "P2"})   # R-261210-05
+        cron = [x for x in em["needs"] if x["fp"] == "email:thr-t-cron"][0]
+        self.assertIn("the outside monitor (cron-job.org) says a job failed", cron["status"])
+        self.assertNotIn("payment", cron["status"])
+        self.assertEqual(em["needs"][0]["fp"], "email:gh-failing-mlb-bot")
+        self.assertFalse(any(x["fp"].startswith("email:thr-t-") and x["fp"] != "email:thr-t-cron"
+                             for x in em["needs"]))
+        self.assertEqual([t["subject"] for t in em["ext"]], ["Action required: verify your identity",
+                                                              "Cronjob failed: KXHIGH orderbook logger dispatch"])
+        self.assertEqual(em["fyi"], {"kalshi-trade": {"Kalshi": 1}})
+        self.assertEqual(em["ext_n"], 6)                      # 3 GitHub + 2 Kalshi + 1 cron-job.org
+        self.assertEqual(rv._ext_class(rows[7])[0], "personal")
         L = []
         rv._ev_email({"email": em}, L.append)
         text = "\n".join(L)
         self.assertIn("**Still needs action**", text)
-        self.assertIn("Unusual sign-in activity", text)
-        self.assertIn("handled (archived or answered)", text)
-        self.assertIn("newsletters and promotions, not itemized: 2", text)
-        self.assertNotIn("50% off everything", text)          # promotions are counts only
-        self.assertNotIn("Who blocked the bill", text)
+        self.assertIn("Action required: verify your identity", text)
+        self.assertIn("6 from GitHub, Kalshi and cron-job.org", text)
+        self.assertIn("Personal mail is left out (Jack 2026-12-13).", text)
+        for personal in ("Unusual sign-in activity", "Suspicious login", "lunch next week", "A Friend",
+                         "contract draft", "Invitation: Sync", "Collect Rent", "payment failed", "receipt",
+                         "DraftKings", "50% off everything", "Who blocked the bill", "newsletters",
+                         "notes to yourself", "emails you sent"):
+            self.assertNotIn(personal, text)
+        self.assertNotIn("Unusual sign-in", json.dumps(em))   # nor in the evidence
 
     def test_flags_and_a_failed_read(self):
         s, e = rv.et_bounds(DAY)
