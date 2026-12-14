@@ -8393,10 +8393,98 @@ EVENT_BLOCK_PATTERNS = tuple(
     ).split(",") if p.strip())
 
 
+# THE REAL EVENT (Jack 2026-12-13: "1, 2, 4", item 2: "use Kalshi's real
+# event names"). A market's event was its ticker cut at the last dash. That
+# is wrong where a strike carries a dash of its own, or a market is its own
+# event (Kalshi's /markets rows, read 12/13):
+#   - KXCPI-27APR-T-0.1 is in KXCPI-27APR; the cut said "KXCPI-27APR-T". A
+#     sweep or tape trip on a CPI ladder's positive strikes never held its
+#     negative ones, nor they the rest (8 CPI months quoted on 12/13);
+#   - KXSCOTUSPOWER-29-29JAN20-R7-2 is in KXSCOTUSPOWER-29; the cut made an
+#     event of each seat;
+#   - KXGAMEDICAIDEXP-28DEC31 IS its event; the cut lumped every event of the
+#     series together (and Kalshi's flag read 404'd on the cut's names).
+# Kalshi's own event_ticker, from every /markets row the bot reads (the
+# selection's and the held markets'), now names a market's event wherever
+# the bot keys by event: the breakers and their holds, the exclusive flag,
+# order groups, the hand-trading standoff, the event caps, the hand lists. A
+# market not read yet keeps the cut. Only the markets where Kalshi and the
+# cut differ are kept: in memory, and in market_event.json in the status dir
+# (read at start, so a restart names them right before its first market
+# read; an entry not seen for MARKET_EVENT_KEEP_SECS is dropped at a save).
+MARKET_EVENT: Dict[str, str] = {}
+MARKET_EVENT_SEEN: Dict[str, float] = {}
+MARKET_EVENT_KEEP_SECS = 30 * 86400.0
+
+
+def market_event_of(ticker: str) -> str:
+    """Kalshi's event ticker for a market the bot has read (THE REAL EVENT),
+    else the ticker cut at its last dash."""
+    return MARKET_EVENT.get(ticker) or ticker.rsplit("-", 1)[0]
+
+
+def note_market_event(ticker: str, event_ticker: Any,
+                      now_ts: Optional[float] = None) -> bool:
+    """Keep Kalshi's `event_ticker` for `ticker` where it differs from the cut
+    (THE REAL EVENT); True when the map changed."""
+    if not ticker or not isinstance(event_ticker, str) or not event_ticker:
+        return False
+    if event_ticker == ticker.rsplit("-", 1)[0]:
+        MARKET_EVENT_SEEN.pop(ticker, None)
+        return MARKET_EVENT.pop(ticker, None) is not None
+    MARKET_EVENT_SEEN[ticker] = time.time() if now_ts is None else now_ts
+    if MARKET_EVENT.get(ticker) == event_ticker:
+        return False
+    MARKET_EVENT[ticker] = event_ticker
+    return True
+
+
+def market_event_path() -> str:
+    """THE REAL EVENT's file in the status dir (STATUS_DIR, read when called)."""
+    return os.path.join(STATUS_DIR, "market_event.json")
+
+
+def load_market_event(path: str) -> int:
+    """Read market_event.json into MARKET_EVENT (what it holds wins over the
+    cut until the next market read); the entries read. 0 for a missing or
+    unreadable file."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows = (json.load(f) or {}).get("markets") or {}
+        n = 0
+        for t, v in rows.items():
+            if isinstance(v, dict) and isinstance(v.get("e"), str) and v["e"]:
+                MARKET_EVENT[str(t)] = v["e"]
+                MARKET_EVENT_SEEN[str(t)] = float(v.get("seen") or 0.0)
+                n += 1
+        return n
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def save_market_event(path: str, now_ts: float) -> None:
+    """Write MARKET_EVENT whole through a temp name, first dropping an entry
+    not seen for MARKET_EVENT_KEEP_SECS."""
+    for t in [t for t in MARKET_EVENT
+              if now_ts - MARKET_EVENT_SEEN.get(t, 0.0) > MARKET_EVENT_KEEP_SECS]:
+        MARKET_EVENT.pop(t, None)
+        MARKET_EVENT_SEEN.pop(t, None)
+    rows = {t: {"e": e, "seen": round(MARKET_EVENT_SEEN.get(t, now_ts))}
+            for t, e in MARKET_EVENT.items()}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"markets": rows}, f, indent=0, sort_keys=True)
+    replace_with_retry(tmp, path)
+
+
 def event_ticker_of(ticker: str) -> str:
-    """The EVENT ticker of a market ticker (the strike segment dropped), or
-    the ticker itself when it has no strike: an event ticker or the
+    """The EVENT ticker of a market ticker: Kalshi's own for a market the bot
+    has read (THE REAL EVENT), else the strike segment dropped -- or the
+    ticker itself when it has no strike: an event ticker or the
     '<series>-X' family probe (one dash)."""
+    ev = MARKET_EVENT.get(ticker)
+    if ev:
+        return ev
     return ticker.rsplit("-", 1)[0] if ticker.count("-") >= 2 else ticker
 
 
@@ -12466,7 +12554,7 @@ def named_event_of(ticker: str) -> Optional[str]:
     t = (ticker or "").upper()
     if t in NAMED_EVENTS:
         return t
-    ev = t.rsplit("-", 1)[0]
+    ev = market_event_of(t)
     return ev if ev in NAMED_EVENTS else None
 
 
@@ -13669,7 +13757,7 @@ CA_TRIAL_CATS = frozenset(
 def cheap_unwind_at_market(ticker: str) -> bool:
     """A cheap market whose unwind may sit at the market (CHEAP_UNWIND_AT_MARKET,
     by its event)."""
-    return ticker.rsplit("-", 1)[0] in CHEAP_UNWIND_AT_MARKET
+    return market_event_of(ticker) in CHEAP_UNWIND_AT_MARKET
 
 
 def cheap_path() -> str:
@@ -40499,6 +40587,10 @@ class IncentiveMarketMaker:
         self._event_excl: Dict[str, dict] = load_event_excl(event_excl_path())
         self._event_excl_retry: Dict[str, float] = {}
         self._event_excl_dirty = False
+        # THE REAL EVENT (2026-12-13): Kalshi's event of the markets whose
+        # ticker cut names it wrong, as the last run left them
+        load_market_event(market_event_path())
+        self._market_event_dirty = False
         self._keep_st = {"keeps": 0, "kept_orders": 0, "taken": 0,
                          "taken_pulled": 0, "excl_reads": 0, "excl_failed": 0}
         # ...and its escalation chain (2026-10-17, SWEEP_ESCALATE): hold key
@@ -47835,7 +47927,7 @@ class IncentiveMarketMaker:
             # family probe passes "<series>-X". A CPI pilot event is exempt
             # the same way while its window is open (cpi_pilot_active).
             if ticker not in BLOCKLIST_WIND_DOWN_EVENTS and \
-                    ticker.rsplit("-", 1)[0] not in BLOCKLIST_WIND_DOWN_EVENTS \
+                    market_event_of(ticker) not in BLOCKLIST_WIND_DOWN_EVENTS \
                     and not cpi_pilot_active(ticker) and not cpi_far_priced(ticker):
                 return True
         # the YouTube #2 pilot, ended 2026-10-22 (YT2_ENDED)
@@ -48362,7 +48454,7 @@ class IncentiveMarketMaker:
             # ticker date is a Kalshi estimate, often stale) and any event with
             # a manual override. The resolver + _screen enforce the real cutoff.
             if series_of(t).startswith(_EARNINGS_PREFIX) \
-                    or t.rsplit("-", 1)[0] in EVENT_START_OVERRIDES:
+                    or market_event_of(t) in EVENT_START_OVERRIDES:
                 return False
             # Schedule-API series: a postponed game moves past the ticker
             # date while its programs keep paying — never pre-drop on the
@@ -48527,6 +48619,8 @@ class IncentiveMarketMaker:
             m = markets.get(t)
             if not m or m.get("status") not in ("active", "open"):
                 continue
+            if note_market_event(t, m.get("event_ticker"), now_ts):
+                self._market_event_dirty = True     # THE REAL EVENT
             event_ticker = m.get("event_ticker") or t.rsplit("-", 1)[0]
             series = t.split("-")[0]
             close_time = parse_iso_utc(m.get("close_time", ""))
@@ -48860,6 +48954,13 @@ class IncentiveMarketMaker:
         # THE HIT SIDE ONLY (2026-12-12): Kalshi's mutually_exclusive flag,
         # once for each event we rest in or quote
         self._refresh_event_excl(now_ts)
+        if getattr(self, "_market_event_dirty", False):
+            # THE REAL EVENT: the markets Kalshi names apart from the cut
+            try:
+                save_market_event(market_event_path(), now_ts)
+                self._market_event_dirty = False
+            except OSError as e:
+                log(f"{self.tag} ! market event file not written: {e}")
         self._prune_near_cliff_boost()
         self._prune_yield_boost()
         # the books pass 2 reads go on the WebSocket feed (WS_CANDIDATES)
@@ -54093,6 +54194,8 @@ class IncentiveMarketMaker:
         pvd_stop=False its cutoff leaves out a wave list's stop."""
         t = m.get("ticker", "")
         self._note_shard(t, m.get("exchange_index"))
+        if note_market_event(t, m.get("event_ticker")):
+            self._market_event_dirty = True         # THE REAL EVENT
         event_ticker = m.get("event_ticker") or t.rsplit("-", 1)[0]
         raw, src = trade_cutoff_source(
             event_ticker,
@@ -54281,7 +54384,9 @@ class IncentiveMarketMaker:
 
     @staticmethod
     def _event_of(ticker: str) -> str:
-        return ticker.rsplit("-", 1)[0]
+        """A market's event: Kalshi's own once the bot has read the market
+        (THE REAL EVENT), else the ticker cut at its last dash."""
+        return market_event_of(ticker)
 
     def manual_events(self, positions: Dict[str, float]) -> Set[str]:
         """Events the user is trading by hand, from LIVE SIGNALS ONLY: any

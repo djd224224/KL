@@ -156,6 +156,9 @@ OWN_FILES: Tuple[str, ...] = (
     # Kalshi's mutually_exclusive flag by event (THE HIT SIDE ONLY, 2026-12-12):
     # read from its own key, once per event it rests in or quotes
     "event_exclusive.json",
+    # Kalshi's event of the markets whose ticker cut names it wrong (THE REAL
+    # EVENT, 2026-12-13): from its own /markets reads
+    "market_event.json",
     # P5: its new-series registry (imm_defense.REGISTRY_FILE; seeded on its first
     # cycle on or after IMM_P5_FROM, so MIRROR_RUNBOOK seeds a later mirror's from
     # the primary's), and its own fills sink, which the P5 loss halt reads back

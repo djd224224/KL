@@ -438,11 +438,15 @@ def setUpModule():
 
 def _clean_persist():
     for p in (imm.IncentiveMarketMaker.PERSIST_PATH,
-              imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH):
+              imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH,
+              imm.market_event_path()):          # THE REAL EVENT's file (2026-12-13)
         try:
             os.remove(imm_test_sandbox.refuse_live(p))
         except FileNotFoundError:
             pass
+    # THE REAL EVENT: a market read in one test never names another's event
+    imm.MARKET_EVENT.clear()
+    imm.MARKET_EVENT_SEEN.clear()
 from incentive_mm import (
     Quote, MarketMeta, PnlTracker, IncentiveMarketMaker,
     parse_event_date, trade_cutoff_utc, dollars_to_cents, market_cents,
@@ -52700,6 +52704,109 @@ class TestAwardsRevealHalfSize(unittest.TestCase):
                              imm.scale_levels(lv, 0.5 * full))
             with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 1.0):
                 self.assertAlmostEqual(bot._market_size_mult(t), full)
+
+
+class TestRealEvent(unittest.TestCase):
+    """THE REAL EVENT (Jack 2026-12-13: "1, 2, 4", item 2): Kalshi's own
+    event_ticker names a market's event once the bot has read the market; a
+    market not read yet keeps the ticker cut at its last dash."""
+    NEG, POS = "KXCPI-27APR-T-0.1", "KXCPI-27APR-T0.3"
+    EV = "KXCPI-27APR"
+
+    def setUp(self):
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+
+    def test_the_map_names_what_kalshi_names_and_keeps_only_the_differences(self):
+        self.assertEqual(imm.market_event_of(self.NEG), "KXCPI-27APR-T")      # not read: the cut
+        self.assertTrue(imm.note_market_event(self.NEG, self.EV, 1000.0))
+        self.assertFalse(imm.note_market_event(self.NEG, self.EV, 1001.0))    # unchanged
+        self.assertEqual(imm.MARKET_EVENT_SEEN[self.NEG], 1001.0)
+        self.assertFalse(imm.note_market_event(self.POS, self.EV))            # the cut is right
+        self.assertNotIn(self.POS, imm.MARKET_EVENT)
+        self.assertFalse(imm.note_market_event(self.POS, None))
+        self.assertFalse(imm.note_market_event("", self.EV))
+        self.assertEqual(imm.market_event_of(self.NEG), self.EV)
+        self.assertEqual(imm.event_ticker_of(self.NEG), self.EV)
+        self.assertEqual(IncentiveMarketMaker._event_of(self.NEG), self.EV)
+        self.assertEqual(IncentiveMarketMaker._event_of(self.POS), self.EV)
+        # a market that is its own event: one dash
+        t = "KXGAMEDICAIDEXP-28DEC31"
+        self.assertEqual(IncentiveMarketMaker._event_of(t), "KXGAMEDICAIDEXP")
+        self.assertTrue(imm.note_market_event(t, t))
+        self.assertEqual(IncentiveMarketMaker._event_of(t), t)
+        self.assertEqual(imm.event_ticker_of(t), t)
+        # Kalshi now names it as the cut does: the entry goes
+        self.assertTrue(imm.note_market_event(self.NEG, "KXCPI-27APR-T"))
+        self.assertNotIn(self.NEG, imm.MARKET_EVENT)
+
+    def test_the_file_round_trips_and_drops_what_was_not_seen(self):
+        path = imm.market_event_path()
+        self.assertEqual(imm.load_market_event(path), 0)                      # missing: nothing
+        now = 2_000_000_000.0
+        imm.note_market_event(self.NEG, self.EV, now)
+        imm.note_market_event("KXOLD-1-A-1", "KXOLD-1", now - imm.MARKET_EVENT_KEEP_SECS - 10)
+        imm.save_market_event(path, now)
+        self.assertNotIn("KXOLD-1-A-1", imm.MARKET_EVENT)
+        imm.MARKET_EVENT.clear()
+        imm.MARKET_EVENT_SEEN.clear()
+        self.assertEqual(imm.load_market_event(path), 1)
+        self.assertEqual(imm.MARKET_EVENT, {self.NEG: self.EV})
+        self.assertEqual(imm.MARKET_EVENT_SEEN[self.NEG], now)
+        with open(path, "w") as f:
+            f.write("{not json")
+        self.assertEqual(imm.load_market_event(path), 0)
+
+    def test_a_restart_names_the_event_before_its_first_market_read(self):
+        imm.note_market_event(self.NEG, self.EV, time.time())
+        imm.save_market_event(imm.market_event_path(), time.time())
+        imm.MARKET_EVENT.clear()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.assertEqual(bot._event_of(self.NEG), self.EV)
+        self.assertFalse(bot._market_event_dirty)
+
+    def test_a_held_market_read_notes_its_event(self):
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        meta = bot._held_meta({"ticker": self.NEG, "event_ticker": self.EV,
+                               "close_time": "2027-05-12T12:30:00Z"})
+        self.assertEqual((meta.event_ticker, bot._event_of(self.NEG)), (self.EV, self.EV))
+        self.assertTrue(bot._market_event_dirty)
+
+    def test_a_sweep_on_a_positive_strike_holds_the_negative_ones(self):
+        now = time.time()
+        sinks = []
+        for name, v in (("WS_MODE", "shadow"), ("SWEEP_BREAKER", "on"),
+                        ("SWEEP_HOLD_SECS", 600.0), ("SWEEP_HOLDOUT", 0.0),
+                        ("SWEEP_ESCALATE", "off"), ("SWEEP_GROUP", "off"),
+                        ("TAPE_TRIGGER", "off"), ("BREAKER_KEEP_SIDE", "off")):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+        def run(mapped):
+            imm.MARKET_EVENT.clear()
+            if mapped:
+                imm.note_market_event(self.NEG, self.EV, now)
+            bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+            feed = _FakeFeed()
+            bot._ws = feed
+            bot._event_excl = {}
+            bot._sink = lambda name, rec: sinks.append((name, dict(rec)))
+            pulled = []
+            bot.cancel_order = lambda oid, reason="": pulled.append(oid) or True
+
+            def o(oid, side, px, rem):
+                return {"order_id": oid, "side": side, "px": px, "rem": rem,
+                        "placed": now - 100.0, "pad": False}
+            bot._resting_view = {self.POS: [o("p1", "bid", 40.0, 20.0)],
+                                 self.NEG: [o("n1", "bid", 90.0, 10.0), o("n2", "ask", 93.0, 10.0)]}
+            bot._last_panel = {t: {"est_frac": 0.1, "pool_per_day": 20.0} for t in (self.POS, self.NEG)}
+            feed.events = [("fill", {"order_id": "p1", "market_ticker": self.POS, "count_fp": "20.00",
+                                     "is_taker": False, "ts_ms": int(now * 1000), "trade_id": "t-p1"})]
+            bot._ws_process_events(now)
+            return sorted(pulled)
+        self.assertEqual(run(False), [])                 # the cut: another event, left up
+        self.assertEqual(run(True), ["n1", "n2"])        # Kalshi's event: held with it
 
 
 if __name__ == "__main__":
