@@ -8682,6 +8682,9 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
                 continue
             v = keys.setdefault(k, {"key": k, "first": ts, "runs": 0, "detail": _one_line(f.get("detail"), 160)})
             v["last"], v["runs"] = ts, v["runs"] + 1
+            if "bot_size" in f:      # R-261211-07: the size the bot placed under, the list's write
+                v["bot"] = {"cap": f.get("cap"), "bot_size": f.get("bot_size"),
+                            "from": f.get("bot_size_from"), "written": f.get("written")}
         for rule, n in (r.get("by_rule") or {}).items():
             by_rule[rule] += int(_f(n))
     out["breach_runs"] = sum(1 for _, r in rows if int(_f(r.get("breaches"))))
@@ -10024,6 +10027,25 @@ def _ev_flags(ev: dict, a) -> None:
             a(f"| and {uc['n'] - 40} more | | | |")
 
 
+def _la_bot_cell(bt: Optional[dict]) -> str:
+    """R-261211-07 (Jack 2026-12-13: "Make the limits audit print the bot's own size
+    (R-261211-07): yes"): a size breach's "bot's size": the size its list gave when the bot
+    placed the side's orders, and the list's last write (imm_limits_audit.bot_size_of)."""
+    if not bt:
+        return ""
+
+    def n(x) -> str:
+        return "?" if x is None else f"{_f(x):,.0f}"
+    wts = _ts_of(bt.get("written"))
+    at = f"{et_str(wts, '%H:%M')} ET" if wts is not None else ""
+    frm = bt.get("from")
+    if frm == "before the write":
+        return f"{n(bt.get('bot_size'))} before the list's {at} write (now {n(bt.get('cap'))})"
+    if frm == "unknown":
+        return f"? (list written {at}, nothing before it on file)"
+    return f"{n(bt.get('bot_size'))}, the list now" + (f" (written {at})" if at else "")
+
+
 def _ev_limits_audit(ev: dict, a) -> None:
     # 6b. the independent limits audit (sec_limits_audit; its flags are in section 0)
     la = ev.get("limits_audit")
@@ -10061,13 +10083,13 @@ def _ev_limits_audit(ev: dict, a) -> None:
       + f"; confirmed and emailed: {la.get('confirmed_n') or 0}.")
     if la.get("breaches"):
         a("")
-        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Detail |")
-        a("|---|---:|---:|---:|---|")
+        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Bot's size (list write) | Detail |")
+        a("|---|---:|---:|---:|---|---|")
         for b in la["breaches"]:
             a(f"| {_cell(b['key'].replace('|', ' / '), 90)} | {b['runs']} | {et_str(b['first'])} | "
-              f"{et_str(b.get('last'))} | {_cell(b.get('detail'), 140)} |")
+              f"{et_str(b.get('last'))} | {_cell(_la_bot_cell(b.get('bot')), 70)} | {_cell(b.get('detail'), 140)} |")
         if (la.get("breach_keys") or 0) > len(la["breaches"]):
-            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | |")
+            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | | |")
     for c in la.get("confirmed") or []:
         rcs = "/".join(str(x) for x in c.get("alert_rcs") or []) or "none (no --alert)"
         a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}): {_cell(c.get('detail'), 160)}")

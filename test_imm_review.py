@@ -3608,6 +3608,9 @@ class LimitsAuditTests(Base):
                 r.update(breaches=1, by_rule={"cheap_book": 1},
                          findings=[{"key": self.K2, "rule": "cheap_book", "detail": "ask 3 under the floor"}],
                          new_confirmed=[self.K2], alert_rc=1 if hm == "22:00" else 0)
+            if hm == "22:05":   # R-261211-07: the size the bot placed under, the list's write
+                r["findings"][0].update(cap=1000.0, post=1500.0, written="2026-11-25T03:01:19Z",
+                                        bot_size=1500, bot_size_from="before the write")
             if hm == "23:00":
                 r["warn_count"] = 4
             out.append(r)
@@ -3680,7 +3683,12 @@ class LimitsAuditTests(Base):
                   "under 50c (default)",
                   "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
             self.assertIn(s, md)
-        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 | bid 40 rests past the stop |", md)
+        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 |  | bid 40 rests past the stop |", md)
+        self.assertIn("| cheap_book / KXB-2 / ask | 2 | 11-24 22:00 | 11-24 22:05 | 1,500 before the list's "
+                      "22:01 ET write (now 1,000) | ask 3 under the floor |", md)
+        self.assertEqual(rv._la_bot_cell({"bot_size": 500, "from": "now", "written": None}), "500, the list now")
+        self.assertEqual(rv._la_bot_cell({"bot_size": None, "from": "unknown", "written": "2026-11-25T03:01:19Z"}),
+                         "? (list written 22:01 ET, nothing before it on file)")
 
     def run_record(self, rows, junk=()):
         """limits_audit/runs_<UTC day>.jsonl (R-261206-03), by each row's own UTC day; `junk`

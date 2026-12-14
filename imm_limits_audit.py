@@ -87,6 +87,27 @@ gone by the next run. Now a "pre" whose write shares its time with another size 
 is dropped (entry_written), and (1) + (2) judge the race. A breach the bot does not fix
 still shows 5 minutes later, past the grace.
 
+CHEAP LIST WRITE (review R-261211-07; Jack 2026-12-13: "Make the limits audit print the
+bot's own size (R-261211-07): yes"). The cheap scan (cheap_scan.py, every hour at :25)
+writes the cheap-side list about a minute later, and its $1-floor top-up moves a size each
+hour on a market whose period sits at its $1.20 aim (POPVOTEMOV-28NOV07-REP800T899: 10,000
+and 15,000 by turns on 12/12). The bot re-places at its next cycle; the :27 run in between
+saw the old orders against the new size. Of the 50 cheap_book size findings 12/08 23:27Z -
+12/14 00:27Z, 42 were this (the list cut the size 41-69 s before the run, the resting no
+more than the size before), among them 4 confirmed emails (12/11 19:27Z
+KXHOUSENOM-NY14D-28-COSS, 12/12 20:27Z and 22:27Z POPVOTEMOV, 12/13 01:27Z ECMOV). So every
+cheap_book size finding records the list's write ("written", the file's mtime when the
+write changed the entry) and "bot_size": the size the list gave when the side's orders were
+placed -- the entry the write replaced (list_history.jsonl's listing before its newest,
+when the newest is the file's) if every order predates the write, else the size now. And a
+cheap_book size finding is a write_race WARNING under WRITE RACE's tests: (1) the run is
+under the grace after the write, (2) every order on the side was placed at or before it,
+(3) where list_history gives the entry it replaced, the same finding clears at that entry.
+An entry the newest write left as it was has no write stamp: its findings stand. The foot
+traffic trial's list has no history: its entries are judged as before.
+IMM_LIMITS_AUDIT_CHEAP_RACE=0 judges cheap-side sizes as before (the fields are still
+recorded); --write-grace-secs 0 turns both lists' races off.
+
 EXCHANGE CLOSED (Jack 2026-12-10, of four "IMM LIMITS: ... breaches confirmed" emails at
 03:12-03:32 ET: "Yes, build it"). Kalshi closes 03:00-05:00 ET every Thursday (its standard
 hours). While it is closed it refuses every place and amend (trading_is_paused) -- cancels
@@ -243,6 +264,11 @@ DAY_SIGHTINGS = 3                   # CONFIRM BY DAY: sightings of one key in an
 DAY_SIGHTING_TIMES = 12             # the sighting times kept per key (the last ones)
 EXCHANGE_STATUS_PATH = "/exchange/status"     # EXCHANGE CLOSED (incentive_mm.exchange_status_paused)
 WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
+# CHEAP LIST WRITE (above): the cheap scan's record of every listing it wrote
+# (cheap_scan.write_list), beside the status dir; the tail read for its last two lines
+CHEAP_HISTORY = os.path.join("cheap-scan", "list_history.jsonl")
+CHEAP_HISTORY_TAIL = 1 << 20
+CHEAP_KEYS = ("side", "px", "size", "stop")             # what a listing records
 STAMP_DICTS = ("usd_cap", "pace_off", "tpause")      # "since", "released", "why"'s lead stamp
 STAMP_STRS = ("bank", "cheap", "scaled", "scaled_at", "pinned", "unpinned")   # lead stamp
 PRE_DICTS = ("usd_cap", "pace_off")                   # record the sizes they replaced ("pre")
@@ -368,6 +394,8 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "market_stop_file": raw("IMM_MARKET_STOP_FILE") or os.path.join(status_dir, "market_stop.json"),
         "crypto_stop_file": raw("IMM_CRYPTO_EVENT_STOP_FILE") or os.path.join(
             status_dir, "crypto_event_stop.json"),
+        # CHEAP LIST WRITE: run-logs/cheap-scan/list_history.jsonl beside run-logs/incentive-mm
+        "cheap_history_file": os.path.join(os.path.dirname(os.path.abspath(status_dir)), CHEAP_HISTORY),
     }
     return k
 
@@ -660,6 +688,57 @@ def load_stops(doc: Optional[dict], now_ts: float) -> Dict[str, str]:
     return out
 
 
+def _cheap_key(e: Any) -> Optional[tuple]:
+    return tuple(e.get(x) for x in CHEAP_KEYS) if isinstance(e, dict) else None
+
+
+def cheap_list_writes(hist_path: Optional[str], markets: Dict[str, Any],
+                      file_mtime: Optional[float]) -> Dict[str, Tuple[Optional[float], Optional[dict]]]:
+    """CHEAP LIST WRITE: {ticker: (its write, the raw entry the write replaced)} for the
+    cheap-side list's entries. When list_history.jsonl's newest listing is the file's (every
+    entry as the file has it), an entry it changed has the file's mtime and the listing
+    before's entry (None: new to the list); one it left as it was has (None, None). A history
+    that can't be read, or whose newest listing is not the file's (a hand edit), gives every
+    entry the file's mtime and no entry before, as a wave entry without a stamp. Never raises."""
+    cur = {str(t).strip(): e for t, e in (markets or {}).items()}
+    plain = {t: (file_mtime, None) for t in cur}
+    try:
+        with open(hist_path or "", "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - CHEAP_HISTORY_TAIL))
+            tail = fh.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError, ValueError):
+        return plain
+    if size > CHEAP_HISTORY_TAIL:
+        tail = tail[1:]                          # (a partial first line)
+    rows: List[dict] = []
+    for line in reversed(tail):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and isinstance(d.get("markets"), dict):
+            rows.append(d)
+            if len(rows) == 2:
+                break
+    if not rows:
+        return plain
+    last = rows[0]["markets"]
+    if set(last) != set(cur) or any(_cheap_key(last[t]) != _cheap_key(e) for t, e in cur.items()):
+        return plain
+    prev = rows[1]["markets"] if len(rows) > 1 else None
+    out: Dict[str, Tuple[Optional[float], Optional[dict]]] = {}
+    for t, e in cur.items():
+        if prev is None:
+            out[t] = (file_mtime, None)
+            continue
+        was = prev.get(t)
+        out[t] = (None, None) if _cheap_key(was) == _cheap_key(e) else (
+            file_mtime, dict(was) if isinstance(was, dict) else None)
+    return out
+
+
 def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, Any]:
     """Every file the rules read, as one snapshot. Raises FileReadError."""
     sd = status_dir
@@ -676,7 +755,22 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
     except OSError:
         pvd_mtime = None
     waves, skipped = load_wave_list(_load_json(pvd_path), k, file_mtime=pvd_mtime)
-    cheap, cheap_bad = load_cheap(_load_json(os.path.join(sd, CHEAP_FILE)), k)
+    cheap_path = os.path.join(sd, CHEAP_FILE)
+    try:                                     # (before the read: CHEAP LIST WRITE's stamp)
+        cheap_mtime: Optional[float] = os.path.getmtime(cheap_path)
+    except OSError:
+        cheap_mtime = None
+    cheap_doc = _load_json(cheap_path)
+    cheap, cheap_bad = load_cheap(cheap_doc, k)
+    writes = cheap_list_writes(k.get("cheap_history_file"), (cheap_doc or {}).get("markets") or {},
+                               cheap_mtime)
+    for t, e in cheap.items():
+        wts, was = writes.get(t, (cheap_mtime, None))
+        pre = None
+        if was is not None:                  # the entry it replaced, read as the bot reads one
+            got, _ = load_cheap({"markets": {t: was}}, k)
+            pre = got.get(t)
+        e["written"], e["pre"] = wts, pre
     for t in list(cheap):                    # a ticker on both lists keeps its wave entry
         if t in waves:
             cheap.pop(t)
@@ -693,7 +787,8 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
     cstops = {t: w for t, w in load_stops(_load_json(k["crypto_stop_file"]), now_ts).items()
               if k["crypto_event_fair"] and CRYPTO_EVENT_RE.match(series_of(t))}
     return {"switches": sw, "waves": waves, "skipped": skipped, "cheap": cheap,
-            "cheap_bad": cheap_bad, "stops": stops, "crypto_stops": cstops}
+            "cheap_bad": cheap_bad, "stops": stops, "crypto_stops": cstops,
+            "cheap_race": os.environ.get("IMM_LIMITS_AUDIT_CHEAP_RACE", "1").strip() != "0"}
 
 
 # ---------------------------------------------------------------------------------------
@@ -864,6 +959,25 @@ def _finding(rule: str, t: str, side: str, os_: List[dict], pos: float, detail: 
     return f
 
 
+def bot_size_of(e: dict, os_: List[dict], now_size: Any, key: str) -> Dict[str, Any]:
+    """R-261211-07: a size finding's list write and the size the bot placed under --
+    "written" (the entry's last size write, ISO; None without one), "bot_size" (the size the
+    write replaced when every order on the side predates it and the write recorded it, else
+    the size now; None when the orders predate a write that recorded nothing) and
+    "bot_size_from" ("before the write" / "now" / "unknown")."""
+    wts = e.get("written")
+    if wts is None:
+        return {"written": None, "bot_size": now_size, "bot_size_from": "now"}
+    made = [parse_iso_utc(o.get("created")) for o in os_]
+    before = bool(os_) and all(d is not None and d.timestamp() <= wts for d in made)
+    if not before:
+        return {"written": iso_z(wts), "bot_size": now_size, "bot_size_from": "now"}
+    pre = e.get("pre")
+    if isinstance(pre, dict) and pre.get(key) is not None:
+        return {"written": iso_z(wts), "bot_size": pre[key], "bot_size_from": "before the write"}
+    return {"written": iso_z(wts), "bot_size": None, "bot_size_from": "unknown"}
+
+
 def _no_band(os_: List[dict]) -> float:
     return 0.0
 
@@ -938,33 +1052,37 @@ def write_races(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any],
     now_ts = now.timestamp()
     keep: List[dict] = []
     races: List[dict] = []
-    at_pre: Dict[str, set] = {}
+    at_pre: Dict[Tuple[str, bool], set] = {}
     for f in breaches:
         t, side = f["ticker"], f["side"]
-        w = cfg["waves"].get(t) or {}
+        # CHEAP LIST WRITE: a cheap-side book's size, its list rewritten the same way
+        cheap = (f["rule"] == "cheap_book" and side in ("bid_size", "ask_size")
+                 and bool(cfg.get("cheap_race", True)))
+        w = (cfg["cheap"].get(t) if cheap else cfg["waves"].get(t)) or {}
         wts = w.get("written")
-        if (grace <= 0 or f["rule"] not in WRITE_RACE_RULES or side not in ("bid", "ask")
+        if (grace <= 0 or (not cheap and (f["rule"] not in WRITE_RACE_RULES or side not in ("bid", "ask")))
                 or wts is None or not 0 <= now_ts - wts < grace):
             keep.append(f)
             continue
-        os_ = by_t[t][side]
+        os_ = by_t[t][side[:-5] if cheap else side]
         made = [parse_iso_utc(o.get("created")) for o in os_]
         if not os_ or any(d is None or d.timestamp() > wts for d in made):
             keep.append(f)                   # an order placed after the write still breaches
             continue
         if w.get("pre") is not None:
-            if t not in at_pre:
+            if (t, cheap) not in at_pre:
                 was = dict(w, **w["pre"])
                 was.update(pre=None, written=None)
-                b0, _, _ = evaluate(now, dict(cfg, waves={t: was}), k,
-                                    by_t[t]["bid"] + by_t[t]["ask"], positions, tol=tol)
-                at_pre[t] = {x["key"] for x in b0}
-            if f["key"] in at_pre[t]:
+                c0 = dict(cfg, cheap={t: was}, waves={}) if cheap else dict(cfg, waves={t: was})
+                b0, _, _ = evaluate(now, c0, k, by_t[t]["bid"] + by_t[t]["ask"], positions, tol=tol)
+                at_pre[(t, cheap)] = {x["key"] for x in b0}
+            if f["key"] in at_pre[(t, cheap)]:
                 keep.append(f)               # it breaches at the sizes the write replaced too
                 continue
         races.append(dict(f, key="write_race|" + f["key"], rule="write_race", race_rule=f["rule"],
                           written=iso_z(wts),
-                          detail=(f"{f['detail']} -- its sizes were rewritten at {iso_z(wts)}, "
+                          detail=(f"{f['detail']} -- its {'cheap-side list entry was' if cheap else 'sizes were'} "
+                                  f"rewritten at {iso_z(wts)}, "
                                   f"{now_ts - wts:.0f} s before this run, after every order on "
                                   f"the side: the bot had not had its cycle yet")))
     return keep, races
@@ -1131,7 +1249,9 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
                                     f"{w['bsize'] if side == 'bid' else w['asize']} x {kk:g})"
                                     + (f", {allowed:g} with the kept-rung band" if b else "")
                                     + f"; {n:g} resting ({_orders_brief(os_)}), held {pos:g}",
-                                    cap=round(cap, 4), post=round(post, 4)))
+                                    cap=round(cap, 4), post=round(post, 4),
+                                    **bot_size_of(w, os_, w["bsize"] if side == "bid" else w["asize"],
+                                                  "bsize" if side == "bid" else "asize")))
             for side, cap, held in (("bid", w["bsize"] * kk, pos), ("ask", w["asize"] * kk, -pos)):
                 # (an OFF side's cap is the 1-lot floor that keeps it from adding: holding past
                 # it is how every side turned off with a position looks)
@@ -1177,7 +1297,8 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
                                         f"{RULE_TEXT['cheap_book']}: held {held:g} + resting {n:g} > "
                                         + (f"its size {c['size']}" if top <= px + 1e-6 else
                                            f"{cap_n:.0f} (its ${c['size'] * px / 100:,.2f} at {top:g}c)"),
-                                        cap=round(cap_n, 2), post=round(held + n, 4)))
+                                        cap=round(cap_n, 2), post=round(held + n, 4),
+                                        **bot_size_of(c, os_, c["size"], "size")))
             hit += closes_only("cheap_book", t, bids, asks, pos, tol, band=band, sides=(other,),
                                why=" (the other side of a cheap-side book)")
         if w is None and c is None and t not in cfg["skipped"]:
