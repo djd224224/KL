@@ -2,11 +2,13 @@
 IMM daily review (Jack 2026-12-10: "focus on 1 and 3"). Every test writes its
 own files in a temp dir; nothing reads the live run-logs."""
 
+import gzip
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 import imm_test_sandbox  # noqa: E402  never the live run-logs (2026-12-01)
@@ -183,6 +185,170 @@ class FilesTests(unittest.TestCase):
             lines = []
             cp.render(v, lines.append)
             self.assertIn(want, "\n".join(lines))
+
+
+def bot_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()       # the bot's own format
+
+
+class HeldTests(unittest.TestCase):
+    """R-261212-12: each late period's lag split by what the bot's own sinks say held it.
+    One synthetic UTC day: the selection refreshes every 10 min (at :05, :15, ...), a
+    restart at S+45 min, the rows stop at S+175 min; the next UTC day has no file."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        d0 = DAY - timedelta(days=5)
+        self.S = datetime.combine(d0, dtime(12, 0), tzinfo=timezone.utc).timestamp()
+        self.d0 = d0
+        M = 60
+        S = self.S
+        ev = []
+
+        def row(ts, t, dec, run, **kw):
+            r = {"ticker": t, "decision": dec, "prev": None, **kw}
+            r["ts"] = bot_ts(ts)
+            r["run_id"], r["config_hash"] = run, "c1"
+            return r
+        refresh = [S - 115 * M + 600 * i for i in range(30)]              # S-115m .. S+175m
+        for x in refresh:
+            run = "r1" if x < S + 45 * M else "r2"
+            ev.append(row(x, "KXDUMMY-1", "selected", run))
+            if x == S - 55 * M:                                          # the state before the start
+                ev += [row(x, "KXA-1", "payout_floor", run), row(x, "KXC-1", "selected", run),
+                       row(x, "KXD-1", "selected", run), row(x, "KXF-1", "selected", run),
+                       row(x, "KXE-1", "cutoff", run, cutoff_src="stop:its wave list's stop")]
+            if x == S + 25 * M:
+                ev.append(row(x, "KXA-1", "selected", run))
+            if x == S + 45 * M:                                          # r2's first refresh: no B, no D
+                ev += [row(x, "KXA-1", "selected", run), row(x, "KXC-1", "selected", run),
+                       row(x, "KXE-1", "cutoff", run, cutoff_src="stop:its wave list's stop"),
+                       row(x, "KXF-1", "selected", run)]
+        self.assertIn(S + 45 * M, refresh)
+        with open(os.path.join(self.d, f"selection_events_{d0.isoformat()}.jsonl"), "w", encoding="utf-8") as fh:
+            for r in sorted(ev, key=lambda r: r["ts"]):
+                fh.write(json.dumps(r, default=str) + "\n")
+
+        def g(ts, kind, t, guard, run):
+            r = {"ts": bot_ts(ts), "kind": kind, "ticker": t, "prev": None, "guard": guard, "inputs": {},
+                 "ext_bid": 1, "ext_ask": 2}
+            if kind == "cycle":
+                r = {"ts": bot_ts(ts), "kind": "cycle", "n_managed": 3, "counts": {}}
+            r["run_id"], r["config_hash"] = run, "c1"
+            return r
+        gs = [g(S - 30 * M, "enter", "KXC-1", "league_live", "r1"),
+              g(S + 45 * M, "cycle", None, None, "r2"),                       # the restart: C's guard ends
+              g(S + 60 * M, "enter", "KXA-1", "vercel_fair", "r2"),
+              g(S + 75 * M, "snapshot", "KXA-1", "vercel_fair", "r2"),        # the hourly snapshot: no change
+              g(S + 90 * M, "clear", "KXA-1", None, "r2")]
+        with gzip.open(os.path.join(self.d, f"guard_skips_{d0.isoformat()}.jsonl.gz"), "wt", encoding="utf-8") as fh:
+            for r in gs:
+                fh.write(json.dumps(r, default=str) + "\n")
+        H = int(S // 3600)
+        nxt = datetime.combine(d0 + timedelta(days=1), dtime(1, 0), tzinfo=timezone.utc).timestamp()
+        self.rows = [{"t": "KXA-1", "s": S, "lag": 3}, {"t": "KXB-1", "s": S, "lag": 2},
+                     {"t": "KXC-1", "s": S, "lag": 1}, {"t": "KXD-1", "s": S, "lag": 1},
+                     {"t": "KXE-1", "s": S, "lag": 1}, {"t": "KXF-1", "s": S + 2 * 3600, "lag": 3},
+                     {"t": "KXG-1", "s": nxt, "lag": 2}, {"t": "KXH-1", "s": S, "lag": 0}]
+        for r in self.rows:
+            r.update(series=r["t"].split("-")[0], f="Fam " + r["t"][:3], cost=float(r["lag"]))
+        self.assertEqual(H * 3600, S)
+
+    def mins(self, r):
+        return {k: round(v / 60, 2) for k, v in r["held"].items() if v >= 1}
+
+    def test_every_state_on_its_own_timeline(self):
+        scan = cp.attribute(self.rows, self.d)
+        self.assertEqual((scan["periods"], scan["events_files"], scan["guard_files"], scan["resets"]), (7, 1, 1, 1))
+        self.assertEqual(scan["days_missing"], [(self.d0 + timedelta(days=1)).isoformat()])
+        R = {r["t"]: r for r in self.rows}
+        # before the first refresh after the start; under the floor; picked; a guard (enter, snapshot, clear)
+        self.assertEqual(self.mins(R["KXA-1"]), {"pass_wait": 5, "sel:payout_floor": 20, "selected": 35 + 90,
+                                                 "guard:vercel_fair": 30})
+        # never named before the restart: no record; the restart named every candidate: not one
+        self.assertEqual(self.mins(R["KXB-1"]), {"pass_wait": 5, "no_data": 40, "absent": 75})
+        # a guard from the old run ends at the restart, which re-enters only what it still holds
+        self.assertEqual(self.mins(R["KXC-1"]), {"guard:league_live": 45, "selected": 15})
+        # a tracked market the new run's first refresh does not name is no candidate from then
+        self.assertEqual(self.mins(R["KXD-1"]), {"selected": 45, "absent": 15})
+        # a cutoff keeps the stop the bot names for it
+        self.assertEqual(self.mins(R["KXE-1"]), {"pass_wait": 5, "sel:cutoff:its wave list's stop": 55})
+        # the rows stop at S+175 min: 45 min later the bot reads as down
+        self.assertEqual(self.mins(R["KXF-1"]), {"selected": 100, "no_pass": 80})
+        # no file for the day
+        self.assertEqual(self.mins(R["KXG-1"]), {"no_data": 120})
+        self.assertNotIn("held", R["KXH-1"])                               # on time: nothing to split
+
+    def test_the_cost_is_shared_by_time_and_rendered(self):
+        cp.attribute(self.rows, self.d)
+        cap = [dict(r, lag=r["lag"], same=0) for r in self.rows]
+        hs = cp.held_summary(cap, 28)
+        by = {x["reason"]: x for x in hs["reasons"]}
+        self.assertAlmostEqual(by["guard:vercel_fair"]["cost"], 3.0 * 30 / 180, places=2)
+        self.assertAlmostEqual(by["no_data"]["cost"], 2.0 * 40 / 120 + 2.0, places=2)
+        self.assertEqual(by["no_data"]["periods"], 1)                      # KXG; KXB is mostly not a candidate
+        self.assertAlmostEqual(sum(x["cost"] for x in hs["reasons"]), 13.0, places=1)
+        named = 1 - (by["no_data"]["cost"] + by["selected"]["cost"]) / 13.0
+        self.assertAlmostEqual(hs["named_share"], round(named, 3), places=2)
+        self.assertEqual(cp._top_reason([r for r in self.rows if r["t"] == "KXE-1"]),
+                         {"reason": "sel:cutoff:its wave list's stop", "share": round(55 / 60, 3)})
+        out = {"window": {"days": 28, "from": "a", "to": "b"}, "periods": 8,
+               "captured": {"n": 8, "same_hour": 1, "cost": 13.0, "cost_day": 0.46},
+               "families": [{"family": "Fam KXA", "n": 1, "same_hour": 0, "cost": 3.0, "cost_day": 0.11,
+                             "starts": 1, "top_share": 1.0, "top_start": "x",
+                             "held_by": cp._top_reason([self.rows[0]])}],
+               "series": [{"series": "KXE", "family": "Fam KXE", "n": 1, "cost": 1.0, "cost_day": 0.04,
+                           "starts": 1, "top_share": 1.0, "top_start": "x",
+                           "held_by": cp._top_reason([self.rows[4]])}],
+               "held": dict(hs, scan={"events_files": 1, "guard_files": 1, "secs": 0.1, "resets": 1,
+                                      "days_missing": ["2026-11-20"]})}
+        lines = []
+        cp.render(out, lines.append)
+        md = "\n".join(lines)
+        self.assertIn("Why it waited (R-261212-12; IMM_REVIEW_CAPTURE_GUARDS=0 turns it off)", md)
+        self.assertIn("| guard: vercel_fair | 0 | $0 | $0.02 | 4% | KXA $0.02 |", md)
+        self.assertIn("| selection: cutoff (its wave list's stop) |", md)
+        self.assertIn("Largest one's share | Mostly held by |", md)
+        self.assertIn("| 100% (x) | selected, no guard (69%) |", md)
+        ser = next(x for x in lines if x.startswith("- KXE"))
+        self.assertTrue(ser.endswith("; held by selection: cutoff (its wave list's stop) (92%)"), ser)
+        self.assertIn("no selection_events file for 2026-11-20", md)
+
+    def test_the_switch_and_a_failure_leave_the_lag_standing(self):
+        fs = FilesTests("test_run_measures_and_renders")
+        fs.d, (fs.start, fs.end) = self.d, cp.window(DAY)
+        fs.seed()
+        out = cp.run(DAY, self.d, fam)
+        self.assertEqual(out["held"]["scan"]["periods"], 1)                 # gold, 7 h late; no rows that day
+        with mock.patch.dict(os.environ, {cp.GUARDS_ENV: "0"}):
+            off = cp.run(DAY, self.d, fam)
+        self.assertNotIn("held", off)
+        self.assertEqual(off["captured"], out["captured"])
+        with mock.patch.object(cp, "attribute", side_effect=ValueError("boom")):
+            bad = cp.run(DAY, self.d, fam)
+        self.assertEqual(bad["held"], {"scan": {"error": "ValueError: boom"}})
+        self.assertEqual(bad["captured"], out["captured"])
+        lines = []
+        cp.render(bad, lines.append)
+        self.assertIn("- Why it waited: ERROR ValueError: boom (the lag above stands", "\n".join(lines))
+        empty = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, empty, True)
+        for n in (cp.PROGRAMS_FILE, cp.HOURLY_FILE):
+            shutil.copy(os.path.join(self.d, n), empty)
+        none = cp.run(DAY, empty, fam)
+        self.assertEqual(none["held"], {"scan": {"periods": 1, "missing": "no selection_events_*.jsonl"}})
+        lines = []
+        cp.render(none, lines.append)
+        self.assertIn("Why it waited: not read, no selection_events_*.jsonl in the status dir", "\n".join(lines))
+
+    def test_field_reads_a_row_without_parsing_it(self):
+        line = json.dumps({"ticker": "KXA-1", "decision": None, "inputs": {"run_id": "x"}, "run_id": "r9"}).encode()
+        self.assertEqual(cp._field(line, b'"ticker": "'), "KXA-1")
+        self.assertIsNone(cp._field(line, b'"decision": "'))                 # null
+        self.assertIsNone(cp._field(line, b'"guard": "'))                    # missing
+        self.assertEqual(cp._field(line, b'"run_id": "', last=True), "r9")
+        self.assertEqual(cp._field(line, b'"run_id": "'), "x")
 
 
 if __name__ == "__main__":

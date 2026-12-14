@@ -34,6 +34,22 @@ theirs since was quoted in its first hour. So each series and family says how ma
 start times its cost came from and the share of the largest, and the book line says
 the largest start day's share and the cost without it.
 
+WHY IT WAITED (R-261212-12, Jack 2026-12-14: "Yes"). The lag alone named no cause, so three
+runs of the review wrote no capture idea: the skill asks why a lag waited before calling it a
+leak. Two more of the bot's own sinks say what held each late hour:
+  selection_events_<UTC day>.jsonl  the selection's decision on a market, written at each ~10-min
+                                    refresh when it changes ("gone" = left the candidates); a
+                                    restart re-emits every candidate
+  guard_skips_<UTC day>.jsonl       a guard holding a selected market (enter / clear; hourly
+                                    snapshot; a restart re-enters what it still holds)
+Each late period's lag, from its start to its first earned hour, is split by time into what held
+it: no selection refresh since the start yet, not a selection candidate, a selection decision
+other than selected (payout_floor, extreme_mid, admit_pending, ...; a cutoff with the stop the
+bot names for it: its wave list's, Vercel's, Zillow's ...), a guard holding the selected market (vercel_fair, league_live, ...), selected with no guard logged, no refresh for
+45 min (the bot down) or no record. The lag's cost is shared out by those times (MODELLED, like
+the cost); the family and series lines say what mostly held them. The sinks are read byte-wise
+(28 days of selection events run near 2 GB). IMM_REVIEW_CAPTURE_GUARDS=0 turns it off.
+
 Both files are read one top-level entry at a time (iter_top): reward_programs.json
 is ~90 MB and the box runs the bot beside the review; a whole json.load of both
 would hold about a gigabyte. IMM_REVIEW_CAPTURE=0 turns the section off.
@@ -41,10 +57,13 @@ would hold about a gigabyte. IMM_REVIEW_CAPTURE=0 turns the section off.
   python imm_capture.py [YYYY-MM-DD]     # print the section for a review day
 """
 
+import bisect
+import gzip
 import json
 import os
 import statistics
 import sys
+import time as _time
 from collections import defaultdict
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -223,10 +242,13 @@ def summarize(rows: List[dict], day: date, days: int = WINDOW_DAYS) -> dict:
     for r in cap:
         fam[r["f"]].append(r)
         ser[r["series"]].append(r)
-    out["families"] = sorted(({"family": f, **_stats(xs, days)} for f, xs in fam.items()),
-                             key=lambda x: -x["cost"])
-    out["series"] = sorted(({"series": s, "family": xs[0]["f"], **_stats(xs, days)} for s, xs in ser.items()),
-                           key=lambda x: -x["cost"])[:TOP_SERIES]
+    out["families"] = sorted(({"family": f, **_stats(xs, days), "held_by": _top_reason(xs)}
+                              for f, xs in fam.items()), key=lambda x: -x["cost"])
+    out["series"] = sorted(({"series": s, "family": xs[0]["f"], **_stats(xs, days), "held_by": _top_reason(xs)}
+                            for s, xs in ser.items()), key=lambda x: -x["cost"])[:TOP_SERIES]
+    hs = held_summary(cap, days)
+    if hs:
+        out["held"] = hs
     nf: Dict[str, List[float]] = defaultdict(lambda: [0, 0.0])
     for r in never:
         nf[r["f"]][0] += 1
@@ -246,7 +268,352 @@ def run(day: date, status_dir: str, fam_of: Callable[[str], str], days: int = WI
     start, end = window(day, days)
     periods = periods_in(paths["programs"], start, end)
     hours = earned_hours(paths["hourly"], {p["t"] for p in periods})
-    return summarize(measure(periods, hours, end, fam_of), day, days)
+    rows = measure(periods, hours, end, fam_of)
+    scan = None
+    if os.environ.get(GUARDS_ENV, "1") != "0":
+        try:
+            scan = attribute(rows, status_dir)
+        except Exception as e:                  # the lag stands without its reasons
+            scan = {"error": f"{type(e).__name__}: {e}"}
+            for r in rows:
+                r.pop("held", None)
+    out = summarize(rows, day, days)
+    if scan is not None:
+        out.setdefault("held", {})["scan"] = scan
+    return out
+
+
+# --- why it waited (R-261212-12) -----------------------------------------------------
+GUARDS_ENV = "IMM_REVIEW_CAPTURE_GUARDS"
+EVENTS_PREFIX = "selection_events"   # change-driven: a market's selection decision when it changes
+GUARD_PREFIX = "guard_skips"         # change-driven: a guard holding a selected market (enter / clear)
+SCAN_LEAD_DAYS = 3                   # read this far before the first late period: the state at its start
+REFRESH_GAP_S = 45 * 60              # the selection refreshes every ~10 min; no row for 45 min = down
+TOP_HELD = 14
+HELD_SERIES = 3
+UNNAMED = ("selected", "no_data")    # not a named reason (the share the review's metric reads)
+REASON_TEXT = {
+    "pass_wait": "no selection refresh since the start yet",
+    "absent": "not a selection candidate (not allowed, not enrolled, or dropped before the pick)",
+    "selected": "selected, no guard logged (quoted and earned nothing, or a gate the guard log does not record)",
+    "no_pass": "no selection refresh for 45 min+ (the bot down or restarting)",
+    "no_data": "no record (no file for the day, or no row for the market since the read began)",
+}
+REASON_SHORT = {"pass_wait": "first refresh", "absent": "not a candidate", "selected": "selected, no guard",
+                "no_pass": "no refresh (bot down)", "no_data": "no record"}
+
+
+def _reason(k: str, short: bool = False) -> str:
+    if k.startswith("sel:cutoff:"):
+        return f"selection: cutoff ({k[11:]})"
+    if k.startswith("sel:"):
+        return f"selection: {k[4:]}"
+    if k.startswith("guard:"):
+        return f"guard: {k[6:]}"
+    return (REASON_SHORT if short else REASON_TEXT).get(k, k)
+
+
+def _sink_path(status_dir: str, prefix: str, d: date) -> Optional[str]:
+    p = os.path.join(status_dir, f"{prefix}_{d.isoformat()}.jsonl")
+    for q in (p, p + ".gz"):
+        if os.path.exists(q):
+            return q
+    return None
+
+
+def _rows(path: str) -> Iterator[bytes]:
+    op = gzip.open if path.endswith(".gz") else open
+    with op(path, "rb") as fh:
+        for line in fh:
+            yield line
+
+
+def _field(line: bytes, key: bytes, last: bool = False) -> Optional[str]:
+    """The string value of `key` (b'"name": "') in a sink row, read without parsing the
+    row (28 days of these sinks run to gigabytes): its first occurrence, or its last.
+    None when the key is missing or null."""
+    i = line.rfind(key) if last else line.find(key)
+    if i < 0:
+        return None
+    i += len(key)
+    j = line.find(b'"', i)
+    return line[i:j].decode("utf-8", "replace") if j >= i else None
+
+
+def _clock() -> Callable[[Optional[str]], Optional[float]]:
+    """Epoch seconds of a sink ts string; each distinct string parsed once."""
+    seen: Dict[str, Optional[float]] = {}
+
+    def f(s: Optional[str]) -> Optional[float]:
+        if s is None:
+            return None
+        if s not in seen:
+            seen[s] = _ts(s)
+        return seen[s]
+    return f
+
+
+def _days(t0: float, t1: float) -> List[date]:
+    d0 = datetime.fromtimestamp(t0, timezone.utc).date()
+    d1 = datetime.fromtimestamp(t1, timezone.utc).date()
+    return [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)]
+
+
+def _dix(d: date) -> int:
+    return (d - date(1970, 1, 1)).days
+
+
+def read_selection(status_dir: str, need: set, t0: float, t1: float) -> dict:
+    """The selection's decision on each market in `need`, from selection_events_<UTC
+    day>.jsonl: one row per market whose decision changed at a refresh (~10 min);
+    "gone" = it left the candidates. A new run_id re-emits every candidate at its
+    first refresh, so a market that refresh does not name is no candidate from then.
+    {"refresh": sorted refresh times, "trans": {market: [(ts, decision | "absent")]},
+     "resets": [restart ts], "days": {UTC day index read}, "files", "runs"}."""
+    clock = _clock()
+    refresh: set = set()
+    trans: Dict[str, List[Tuple[float, str]]] = defaultdict(list)
+    cur: Dict[str, str] = {}
+    resets: List[float] = []
+    days: set = set()
+    runs: set = set()
+    files = 0
+    run = None
+    pend: List = []                          # [T, markets the new run has not named yet]
+
+    def settle(now: float) -> None:
+        if pend and now > pend[0]:
+            T, left = pend
+            for t in left:
+                if cur.get(t) != "absent":
+                    cur[t] = "absent"
+                    trans[t].append((T, "absent"))
+            pend.clear()
+
+    for d in _days(t0, t1):
+        path = _sink_path(status_dir, EVENTS_PREFIX, d)
+        if not path:
+            continue
+        files += 1
+        days.add(_dix(d))
+        for line in _rows(path):
+            ts = clock(_field(line, b'"ts": "'))
+            if ts is None:
+                continue
+            settle(ts)
+            rid = _field(line, b'"run_id": "', last=True)
+            if rid and rid != run:
+                if run is not None:
+                    resets.append(ts)
+                    pend[:] = [ts, {t for t, v in cur.items() if v != "absent"}]
+                run = rid
+                runs.add(rid)
+            refresh.add(ts)
+            t = _field(line, b'"ticker": "')
+            if t not in need:
+                continue
+            dec = _field(line, b'"decision": "') or "absent"
+            if dec == "gone":
+                dec = "absent"
+            elif dec == "cutoff":               # which stop: its wave list's, Vercel's, Zillow's ...
+                src = _field(line, b'"cutoff_src": "')
+                if src:
+                    dec = "cutoff:" + (src[5:] if src.startswith("stop:") else src)
+            if pend and ts == pend[0]:
+                pend[1].discard(t)
+            if cur.get(t) != dec:
+                cur[t] = dec
+                trans[t].append((ts, dec))
+    settle(float("inf"))
+    return {"refresh": sorted(refresh), "trans": dict(trans), "resets": resets, "days": days,
+            "files": files, "runs": len(runs)}
+
+
+def read_guards(status_dir: str, need: set, t0: float, t1: float) -> dict:
+    """Guard intervals [(from, to, guard)] per market in `need`, from guard_skips_<UTC
+    day>.jsonl: an enter (or the hourly snapshot) opens one, a clear or another guard's
+    enter closes it, and a new run_id closes every open one (the new run re-enters what
+    it still holds). {"iv": {market: [...]}, "files"}."""
+    clock = _clock()
+    open_: Dict[str, Tuple[str, float]] = {}
+    out: Dict[str, List[Tuple[float, float, str]]] = defaultdict(list)
+    files = 0
+    run = None
+
+    def close(t: str, at: float) -> None:
+        g, since = open_.pop(t)
+        if at > since:
+            out[t].append((since, at, g))
+
+    for d in _days(t0, t1):
+        path = _sink_path(status_dir, GUARD_PREFIX, d)
+        if not path:
+            continue
+        files += 1
+        for line in _rows(path):
+            ts = clock(_field(line, b'"ts": "'))
+            if ts is None:
+                continue
+            rid = _field(line, b'"run_id": "', last=True)
+            if rid and rid != run:
+                if run is not None:
+                    for t in list(open_):
+                        close(t, ts)
+                run = rid
+            kind = _field(line, b'"kind": "')
+            if kind not in ("enter", "snapshot", "clear"):
+                continue
+            t = _field(line, b'"ticker": "')
+            if t not in need:
+                continue
+            if kind == "clear":
+                if t in open_:
+                    close(t, ts)
+                continue
+            g = _field(line, b'"guard": "')
+            if not g:
+                continue
+            o = open_.get(t)
+            if o and o[0] == g:
+                continue
+            if o:
+                close(t, ts)
+            open_[t] = (g, ts)
+    for t in list(open_):
+        close(t, t1)
+    return {"iv": dict(out), "files": files}
+
+
+def _state(m: float, start: float, sel: dict, tts: List[float], tr: List[Tuple[float, str]],
+           iv: List[Tuple[float, float, str]]) -> str:
+    """What held a market at time m of a period that started at `start`."""
+    if int(m // 86400) not in sel["days"]:
+        return "no_data"
+    R = sel["refresh"]
+    k = bisect.bisect_right(R, m) - 1
+    if k < 0:
+        return "no_data"
+    if m - R[k] > REFRESH_GAP_S:
+        return "no_pass"
+    j = bisect.bisect_right(tts, m) - 1
+    dec = tr[j][1] if j >= 0 else None
+    if dec is None and sel["resets"] and sel["resets"][0] <= m:
+        dec = "absent"                      # a restart since the read began named every candidate
+    if R[k] < start and dec != "selected":
+        return "pass_wait"
+    if dec is None:
+        return "no_data"
+    if dec == "absent":
+        return "absent"
+    if dec != "selected":
+        return "sel:" + dec
+    for x, y, g in iv:
+        if x <= m < y:
+            return "guard:" + g
+    return "selected"
+
+
+def held(r: dict, sel: dict, iv: List[Tuple[float, float, str]]) -> Dict[str, float]:
+    """{reason: seconds} over a late period's lag: from its start to its first earned hour."""
+    a = r["s"]
+    b = (int(a // 3600) + (r.get("lag") or 0)) * 3600.0
+    if b <= a:
+        return {}
+    tr = sel["trans"].get(r["t"]) or []
+    tts = [x for x, _d in tr]
+    iv = [x for x in iv if x[0] < b and x[1] > a]
+    R = sel["refresh"]
+    pts = {a, b}
+    for p in R[bisect.bisect_left(R, a - REFRESH_GAP_S):bisect.bisect_right(R, b)]:
+        for z in (p, p + REFRESH_GAP_S):
+            if a < z < b:
+                pts.add(z)
+    for z in tts[bisect.bisect_right(tts, a):bisect.bisect_left(tts, b)]:
+        pts.add(z)
+    for z in sel["resets"]:
+        if a < z < b:
+            pts.add(z)
+    for x, y, _g in iv:
+        for z in (x, y):
+            if a < z < b:
+                pts.add(z)
+    for z in range(int(a // 86400) + 1, int(b // 86400) + 1):
+        if a < z * 86400 < b:
+            pts.add(z * 86400.0)
+    pts = sorted(pts)
+    out: Dict[str, float] = defaultdict(float)
+    for x, y in zip(pts, pts[1:]):
+        out[_state((x + y) / 2, a, sel, tts, tr, iv)] += y - x
+    return dict(out)
+
+
+def attribute(rows: List[dict], status_dir: str) -> dict:
+    """Puts r["held"] on every late row (lag over 0) and returns what was read."""
+    late = [r for r in rows if r.get("lag")]
+    if not late:
+        return {"periods": 0}
+    t_run = _time.time()
+    need = {r["t"] for r in late}
+    a0 = min(r["s"] for r in late) - SCAN_LEAD_DAYS * 86400
+    b1 = max((int(r["s"] // 3600) + r["lag"]) * 3600.0 for r in late)
+    sel = read_selection(status_dir, need, a0, b1)
+    if not sel["files"]:
+        return {"periods": len(late), "missing": f"no {EVENTS_PREFIX}_*.jsonl"}
+    gd = read_guards(status_dir, need, a0, b1)
+    for r in late:
+        r["held"] = held(r, sel, gd["iv"].get(r["t"]) or [])
+    lo = min(r["s"] for r in late)
+    gaps = [d.isoformat() for d in _days(lo, b1) if _dix(d) not in sel["days"]]
+    return {"periods": len(late), "events_files": sel["files"], "guard_files": gd["files"],
+            "runs": sel["runs"], "resets": len(sel["resets"]), "days_missing": gaps,
+            "secs": round(_time.time() - t_run, 1)}
+
+
+def _held_split(rows: List[dict]) -> Dict[str, float]:
+    """{reason: $}: each row's lag cost shared out by the time each reason held it."""
+    out: Dict[str, float] = defaultdict(float)
+    for r in rows:
+        h = r.get("held") or {}
+        tot = sum(h.values())
+        for k, sec in h.items():
+            if tot > 0:
+                out[k] += r["cost"] * sec / tot
+    return out
+
+
+def _top_reason(rows: List[dict]) -> Optional[dict]:
+    sp = _held_split(rows)
+    tot = sum(sp.values())
+    if tot <= 0:
+        return None
+    k, v = max(sp.items(), key=lambda kv: kv[1])
+    return {"reason": k, "share": round(v / tot, 3)}
+
+
+def held_summary(cap: List[dict], days: float) -> Optional[dict]:
+    rows = [r for r in cap if r.get("held")]
+    if not rows:
+        return None
+    sp = _held_split(rows)
+    total = sum(sp.values())
+    by_series: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    mostly: Dict[str, int] = defaultdict(int)
+    for r in rows:
+        h = r["held"]
+        tot = sum(h.values())
+        mostly[max(h.items(), key=lambda kv: kv[1])[0]] += 1
+        for k, sec in h.items():
+            if tot > 0:
+                by_series[k][r["series"]] += r["cost"] * sec / tot
+    reasons = sorted(({"reason": k, "cost": round(v, 2), "cost_day": round(v / days, 2),
+                       "share": round(v / total, 3) if total else None, "periods": mostly.get(k, 0),
+                       "series": [{"series": s, "cost_day": round(c / days, 2)}
+                                  for s, c in sorted(by_series[k].items(), key=lambda kv: -kv[1])[:HELD_SERIES]]}
+                      for k, v in sp.items()), key=lambda x: -x["cost"])
+    unnamed = sum(v for k, v in sp.items() if k in UNNAMED)
+    return {"periods": len(rows), "cost": round(total, 2),
+            "named_share": round(1 - unnamed / total, 3) if total else None,
+            "reasons": reasons[:TOP_HELD], "more": max(0, len(reasons) - TOP_HELD)}
 
 
 def _h(x) -> str:
@@ -255,6 +622,44 @@ def _h(x) -> str:
 
 def _pct(a, b) -> str:
     return f"{100.0 * a / b:.0f}%" if b else "n/a"
+
+
+def _held_cell(x: dict) -> str:
+    hb = x.get("held_by")
+    return f"{_reason(hb['reason'], True)} ({_pct(hb['share'], 1)})" if hb else "-"
+
+
+def _render_held(cp: dict, a: Callable[[str], None]) -> None:
+    hd = cp.get("held") or {}
+    sc = hd.get("scan") or {}
+    if sc.get("error"):
+        a(f"- Why it waited: ERROR {sc['error']} (the lag above stands; {GUARDS_ENV}=0 turns this part off)")
+        return
+    if sc.get("missing"):
+        a(f"- Why it waited: not read, {sc['missing']} in the status dir")
+        return
+    if not hd.get("reasons"):
+        return
+    a(f"Why it waited (R-261212-12; {GUARDS_ENV}=0 turns it off): each late period's lag, from its start to the "
+      "first hour we earned, split by time into what the bot's own sinks say held the market: selection_events "
+      "(the selection's decision, written at each ~10-min refresh when it changes; a restart re-emits every "
+      "candidate) and guard_skips (a guard holding a selected market). The lag's cost is shared out by those "
+      f"times (MODELLED). A named reason covers {_pct(hd.get('named_share') or 0, 1)} of the "
+      f"${hd.get('cost', 0):,.0f} (not named: selected with no guard logged, and no record). 'Periods' counts "
+      "the periods a reason held longest.")
+    a("| Held by | Periods | Lag cost (window) | $/day | Share | Top series ($/day) |")
+    a("|---|---:|---:|---:|---:|---|")
+    for x in hd["reasons"]:
+        a(f"| {_reason(x['reason'])} | {x['periods']:,} | ${x['cost']:,.0f} | ${x['cost_day']:,.2f} | "
+          f"{_pct(x['share'] or 0, 1)} | "
+          + (", ".join(f"{s['series']} ${s['cost_day']:,.2f}" for s in x.get("series") or []) or "-") + " |")
+    if hd.get("more"):
+        a(f"- {hd['more']} smaller reasons not shown.")
+    if sc:
+        miss = sc.get("days_missing") or []
+        a(f"- Read {sc.get('events_files', 0)} selection_events and {sc.get('guard_files', 0)} guard_skips day "
+          f"files in {sc.get('secs')} s; {sc.get('resets', 0)} restarts re-emitted the selection"
+          + (f"; no selection_events file for {', '.join(miss)}" if miss else "") + ".")
 
 
 def render(cp: dict, a: Callable[[str], None]) -> None:
@@ -294,15 +699,18 @@ def render(cp: dict, a: Callable[[str], None]) -> None:
     d = cp.get("day") or {}
     a(f"- The review day: {d.get('n', 0):,} new periods earned on, {d.get('same_hour', 0):,} in the start's hour, "
       f"cost ${d.get('cost', 0):,.2f}; {d.get('never', 0):,} not earned on yet (counted once a day old).")
+    hb_on = bool((cp.get("held") or {}).get("reasons"))
     fams = cp.get("families") or []
     if fams:
         a("| Family | Periods earned on | Same hour | Median lag | p90 lag | Lag cost (window) | $/day | "
-          "Start times with a cost | Largest one's share |")
-        a("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+          "Start times with a cost | Largest one's share |" + (" Mostly held by |" if hb_on else ""))
+        a("|---|---:|---:|---:|---:|---:|---:|---:|---|" + ("---|" if hb_on else ""))
         for f in fams:
             a(f"| {f['family']} | {f['n']:,} | {_pct(f['same_hour'], f['n'])} | {_h(f.get('median_h'))} | "
               f"{_h(f.get('p90_h'))} | ${f['cost']:,.0f} | ${f['cost_day']:,.2f} | {f.get('starts', 0)} | "
-              + (f"{_pct(f['top_share'], 1)} ({f['top_start']})" if f.get("top_share") is not None else "-") + " |")
+              + (f"{_pct(f['top_share'], 1)} ({f['top_start']})" if f.get("top_share") is not None else "-") + " |"
+              + (f" {_held_cell(f)} |" if hb_on else ""))
+    _render_held(cp, a)
     ser = cp.get("series") or []
     if ser:
         a(f"The {len(ser)} series whose lag cost most (MODELLED):")
@@ -312,7 +720,8 @@ def render(cp: dict, a: Callable[[str], None]) -> None:
               f"{_h(s.get('max_h'))}, cost ${s['cost']:,.0f} (${s['cost_day']:,.2f}/day); "
               f"{s.get('starts', 0)} start time(s) with a cost, "
               + (f"{_pct(s['top_share'], 1)} from {s['top_start']}" if s.get("top_share") is not None else "none")
-              + (": ONE-OFF" if one else ""))
+              + (": ONE-OFF" if one else "")
+              + (f"; held by {_held_cell(s)}" if hb_on and s.get("held_by") else ""))
     nv = cp.get("never") or {}
     if nv.get("n"):
         a(f"- Never earned on: {nv['n']:,} periods, listed pool ${nv['pool']:,.0f} over their periods (the whole "
