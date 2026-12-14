@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -2574,6 +2575,67 @@ class AssemblySpeedTests(unittest.TestCase):
             for dp in (1, 2, 3):
                 self.assertEqual(repr(dash._num(x, dp)), repr(old(x, dp)), (x, dp))
 
+
+
+class FastCoresTests(unittest.TestCase):
+    """fast_cores: the build opts out of the efficient cores unless switched off."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._old = dash.DASH_DIR
+        dash.DASH_DIR = self.dir
+        self.calls = []
+
+    def tearDown(self):
+        dash.DASH_DIR = self._old
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _k32(self, ok=True):
+        test = self
+
+        class _Fn:
+            def __init__(self, ret):
+                self.ret = ret
+
+            def __call__(self, *a):
+                test.calls.append(a)
+                return self.ret
+
+        class _K32:
+            GetCurrentProcess = _Fn(-1)
+            SetProcessInformation = _Fn(1 if ok else 0)
+        return _K32()
+
+    def test_opts_out_of_power_throttling(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        with mock.patch.dict(os.environ, {"IMM_DASH_FAST_CORES": "1"}), \
+                mock.patch("ctypes.WinDLL", return_value=self._k32()):
+            self.assertEqual(dash.fast_cores(), "fast cores (power throttling off)")
+        (_h, cls, ref, size), = [c for c in self.calls if len(c) == 4]
+        st = ref._obj
+        self.assertEqual((cls, st.Version, st.ControlMask, st.StateMask, size), (4, 1, 1, 0, 12))
+
+    def test_switched_off_by_env_or_file_never_calls_windows(self):
+        with mock.patch.dict(os.environ, {"IMM_DASH_FAST_CORES": "0"}), \
+                mock.patch("ctypes.WinDLL", return_value=self._k32()):
+            self.assertIn("IMM_DASH_FAST_CORES=0", dash.fast_cores())
+        with open(os.path.join(self.dir, dash.FAST_CORES_OFF), "w"):
+            pass
+        with mock.patch.dict(os.environ, {"IMM_DASH_FAST_CORES": "1"}), \
+                mock.patch("ctypes.WinDLL", return_value=self._k32()):
+            out = dash.fast_cores()
+        self.assertTrue(out.startswith("left to"), out)
+        self.assertEqual(self.calls, [])
+
+    def test_a_refusal_or_an_error_never_raises(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        with mock.patch.dict(os.environ, {"IMM_DASH_FAST_CORES": "1"}):
+            with mock.patch("ctypes.WinDLL", return_value=self._k32(ok=False)):
+                self.assertIn("SetProcessInformation error", dash.fast_cores())
+            with mock.patch("ctypes.WinDLL", side_effect=OSError("no kernel32")):
+                self.assertIn("left to Windows (OSError", dash.fast_cores())
 
 if __name__ == "__main__":
     unittest.main()

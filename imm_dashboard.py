@@ -5503,6 +5503,53 @@ def _redirect_to_log(path: str) -> None:
         pass
 
 
+# THE FAST CORES (Jack 2026-12-13: "make the page assembly faster too"). The
+# box's i7-1355U has 2 fast cores and 8 efficient ones. The task starts the
+# build hidden at below-normal priority, and Windows keeps such a process on
+# the efficient cores (EcoQoS). Same data, same code, 12/14: the assembly took
+# 22.8 / 18.1 s there against 9.9 / 7.5 s on the fast cores, the whole build
+# 36.5 / 29.9 s against 14.7 / 13.6 s. The bot opted out on 10/11
+# (incentive_mm._no_power_throttling). The build opts out too. It keeps its
+# below-normal priority, so the bot still wins any core they share. Off from
+# the next build: a file FAST_CORES_OFF in the dashboard folder, or
+# IMM_DASH_FAST_CORES=0.
+FAST_CORES_OFF = "FAST_CORES_OFF"
+
+
+def fast_cores() -> str:
+    """Opt this process out of Windows' power throttling
+    (ProcessPowerThrottling: EXECUTION_SPEED controlled and off), so the
+    build runs on the fast cores. Returns what it did, for the log. Never
+    raises."""
+    if sys.platform != "win32":
+        return "left to the OS (not Windows)"
+    if os.environ.get("IMM_DASH_FAST_CORES", "1") == "0":
+        return "left to Windows (IMM_DASH_FAST_CORES=0)"
+    if os.path.exists(os.path.join(DASH_DIR, FAST_CORES_OFF)):
+        return f"left to Windows (the {FAST_CORES_OFF} file)"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PPTS(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+        # a private kernel32 handle with typed arguments: the pseudo-handle -1
+        # overflows ctypes' default int (as in the bot)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                              ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        st = _PPTS(1, 0x1, 0x0)       # CURRENT_VERSION, EXECUTION_SPEED, not throttled
+        if k32.SetProcessInformation(k32.GetCurrentProcess(), 4,      # ProcessPowerThrottling
+                                     ctypes.byref(st), ctypes.sizeof(st)):
+            return "fast cores (power throttling off)"
+        return f"left to Windows (SetProcessInformation error {ctypes.get_last_error()})"
+    except Exception as e:      # noqa: BLE001
+        return f"left to Windows ({e!r})"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--no-api", action="store_true", help="local sinks only")
@@ -5527,6 +5574,7 @@ def main(argv=None) -> int:
             return 1
         log(f"backfill took {time.time() - t0:.0f}s")
         return 0 if n >= 0 else 1
+    log(f"cores: {fast_cores()}")
     b = Builder(time.time(), api=not args.no_api, api_force=args.api_refresh)
     try:
         model = b.build()
