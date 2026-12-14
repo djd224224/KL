@@ -853,6 +853,61 @@ class DaemonTests(unittest.TestCase):
         b.now += 300
         self.assertIsNone(d.read()["limits"]["8_venue"]["would"])
 
+    def test_limit5_counts_a_shorts_bids_past_flat_only(self):
+        """LIMIT 5, NET OF SHORTS (review R-261212-14; Jack 2026-12-13: "yes"). The bot's name
+        bid cap leaves a short market's bids out up to the short, best price first (26e3e32);
+        on 12/12 the daemon counted them and sent two TRIP emails ($134,261 on ABES) while the
+        bot's $100,000 cap held."""
+        b = self.box
+        b.now = datetime(2026, 12, 9, 5, 5, tzinfo=CT).timestamp()
+        b.heartbeat(b.now - 5)
+        k = FakeKalshi()
+        k.resp["/portfolio/orders"] = {"orders": [
+            k_order("KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 230000)]}                         # $115k gross
+        k.resp["/portfolio/positions"] = {"market_positions": [
+            {"ticker": "KXDPRESPRIMARY-28AL-WMOO", "position": -100000}]}
+        d = b.daemon(getter=k, key="ok")
+        m = d.read()["limits"]["5_name_bids"]
+        self.assertEqual((m["state"], m["key"], m["value"]), ("ok", "WMOO", 65000.0))   # 130k past flat x 50c
+        self.assertEqual((m["src"]["positions"], m["src"]["kalshi_account_gross"], m["src"]["kalshi_account"]),
+                         ("kalshi_account", [["WMOO", 115000.0]], [["WMOO", 65000.0]]))
+        # flat or long: every bid counts, as before
+        k.resp["/portfolio/positions"] = {"market_positions": [
+            {"ticker": "KXDPRESPRIMARY-28AL-WMOO", "position": 5000}]}
+        b.now += 300
+        m = d.read()["limits"]["5_name_bids"]
+        self.assertEqual((m["state"], m["value"]), ("warn", 115000.0))
+        # the positions unread: the bot's own (imm_state own_pos), else the gross
+        k.fail = {"/portfolio/positions"}
+        b.state({"KXDPRESPRIMARY-28AL-WMOO": -230000}, {})
+        b.now += 300
+        m = d.read()["limits"]["5_name_bids"]
+        self.assertEqual((m["src"]["positions"], m["value"]), ("imm_state", None))     # all a buy-back
+        self.assertEqual(m["state"], "ok")
+        os.remove(os.path.join(b.imm, "imm_state.json"))
+        b.now += 300
+        m = d.read()["limits"]["5_name_bids"]
+        self.assertEqual((m["src"]["positions"], m["value"], m["state"]), ("none: gross", 115000.0, "warn"))
+        self.assertNotIn("kalshi_account_gross", m["src"])
+
+    def test_limit5_net_on_the_sink_book_and_best_price_first(self):
+        b = self.box
+        b.sink("orders", [place(b.now - 600, "a1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 20, 1000, eb=19, ea=21),
+                          place(b.now - 590, "a2", "KXDPRESPRIMARY-28AL-WMOO", "bid", 10, 1000, eb=19, ea=21)])
+        b.state({"KXDPRESPRIMARY-28AL-WMOO": -1500}, {})
+        m = b.daemon().read()["limits"]["5_name_bids"]
+        # the short's 1,500 buys back the 20c bid's 1,000 and 500 of the 10c bid: 500 x 10c count
+        self.assertEqual((m["src"]["positions"], m["value"], m["src"]["imm_sink_gross"]),
+                         ("imm_state", 50.0, [["WMOO", 300.0]]))
+        f = D.name_bids_past_flat
+        o = [("KXDPRESPRIMARY-28AL-WMOO", "bid", 20, 1000), ("KXDPRESPRIMARY-28AL-WMOO", "bid", 10, 1000),
+             ("KXDPRESPRIMARY-28AK-WMOO", "bid", 30, 100), ("KXDPRESPRIMARY-28AK-WMOO", "ask", 40, 100),
+             ("KXFOO-26DEC-T1", "bid", 50, 1000), ("KXDPRESPRIMARY-28AL-WMOO", "bid", "x", 5)]
+        self.assertEqual(f(o, {}), {"WMOO": 330.0})                       # no positions: gross
+        self.assertEqual(f(o, {"KXDPRESPRIMARY-28AL-WMOO": -500}), {"WMOO": 230.0})   # off the 20c first
+        self.assertEqual(f(o, {"KXDPRESPRIMARY-28AL-WMOO": -9999, "KXDPRESPRIMARY-28AK-WMOO": -100}), {})
+        self.assertEqual(f(o, {"KXDPRESPRIMARY-28AL-WMOO": 700}), {"WMOO": 330.0})    # a long: no change
+
     def test_failed_kalshi_reads_go_blind_then_alert(self):
         b = self.box
         k = FakeKalshi()

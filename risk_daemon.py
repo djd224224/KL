@@ -61,11 +61,22 @@ each a warning email since Jack's 12/11 rule):
   2 resting order cost / (cash + Kalshi position value)        16x / 20x
   3 maker fill cost in any 5 minutes                          $10k / $30k
   4 the IMM's heartbeat older than 10 min with IMM orders resting      10 min (TRIP only)
-  5 resting YES bids per name                                 $100k / $125k
+  5 resting YES bids per name, past flat (below)              $100k / $125k
   6 resting $ per event                                       $75k / $100k
       KXFRENCHPRES-27 (at market by design)                   $200k / $250k
   7 the bot's own group stress (corr_group_stress)            1.5x / 2x its cap
   8 venue: exchange status trading off, or 3 failed reads in 2 min    alert
+
+LIMIT 5, NET OF SHORTS (review R-261212-14; Jack 2026-12-13: "yes"). Limit 5 counts a name's
+YES bids the way the bot's own name bid cap counts them since 26e3e32 (live 12/05): in a
+market where the account is short YES, the bids up to the short buy the position back and
+are left out, best price first; only bids past flat count. Until then the daemon counted
+every bid, so on its first live day (12/12) it sent two TRIP emails on ABES and MKEL with
+the worst read $134,261 against the $125,000 line, while the bot's cap held its $100,000.
+The positions are Kalshi's (the daemon's own read), else the bot's own (imm_state.json
+own_pos); with neither, the gross count stands. The gross figure stays in the line's src
+block (imm_sink_gross, kalshi_account_gross), and src.positions says which positions
+netted it.
 
 SOURCES.
   The IMM's own sinks (no key needed): orders_<UTC day>.jsonl and fills_<UTC day>.jsonl in
@@ -120,7 +131,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1281,6 +1292,35 @@ def burst(fills: List[list], now: float, window: float, lookback: float) -> Tupl
     return round(best, 2), at
 
 
+def name_bids_past_flat(orders: Iterable[Tuple[str, str, Any, Any]],
+                        pos: Dict[str, float]) -> Dict[str, float]:
+    """LIMIT 5, NET OF SHORTS (above): {name: $ of its resting YES bids past flat}. `orders`:
+    (ticker, side, YES cents, count); `pos`: ticker -> YES contracts (negative = short). A
+    market's bids are left out up to its short, best price first (incentive_mm
+    name_bid_cap_quotes' free_of, 26e3e32); the rest cost as order_cost."""
+    by_t: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    for t, side, px, n in orders:
+        try:
+            p, c = float(px), float(n)
+        except (TypeError, ValueError):
+            continue
+        if side == "bid" and c > 0 and cand_key_of(t):
+            by_t[t].append((p, c))
+    out: Dict[str, float] = defaultdict(float)
+    for t, bids in by_t.items():
+        try:
+            free = max(0.0, -float(pos.get(t) or 0.0))
+        except (TypeError, ValueError):
+            free = 0.0
+        name = cand_key_of(t)[1]
+        for p, c in sorted(bids, key=lambda b: -b[0]):
+            f = min(c, free)
+            free -= f
+            if c - f > 1e-9:
+                out[name] += order_cost("bid", p, c - f)
+    return {k: v for k, v in out.items() if v > 1e-6}
+
+
 def _top(d: Dict[str, float], n: int = 3) -> List[list]:
     return [[k, round(v, 2)] for k, v in sorted(d.items(), key=lambda kv: -kv[1])[:n]]
 
@@ -1408,7 +1448,8 @@ class Daemon:
         lim["2_resting_ratio"] = self._m2(k)
         lim["3_fill_burst_5m"] = self._m3(k, now, sink_err)
         lim["4_dead_bot"] = self._m4(k, hb, sink_err)
-        lim["5_name_bids"] = self._keyed("5_name_bids", "name", k, sink_err)
+        lim["5_name_bids"] = self._keyed("5_name_bids", "name", k, sink_err,
+                                         net_of=self._positions_for_net(k, imm_st))
         lim["6_event_resting"] = self._keyed("6_event_resting", "event", k, sink_err)
         lim["7_group_stress"] = self._m7(k, imm_st, bot_corr, marks)
         lim["8_venue"] = self._m8(k, now)
@@ -1540,15 +1581,32 @@ class Daemon:
         return {**out, "state": state}
 
     # -- limits 5 and 6 --
-    def _keyed(self, name: str, measure: str, k, sink_err) -> dict:
+    @staticmethod
+    def _positions_for_net(k, imm_st) -> Tuple[Optional[Dict[str, float]], str]:
+        """LIMIT 5, NET OF SHORTS: (the positions that net it, their source): Kalshi's, else
+        the bot's own (imm_state own_pos), else (None, "none: gross")."""
+        if k is not None and "ok" in (k.get("positions") or {}) and not k["positions"]["ok"]["truncated"]:
+            return k["positions"]["ok"]["pos"], "kalshi_account"
+        if isinstance(imm_st, dict) and isinstance(imm_st.get("own_pos"), dict):
+            return imm_st["own_pos"], "imm_state"
+        return None, "none: gross"
+
+    def _keyed(self, name: str, measure: str, k, sink_err,
+               net_of: Optional[Tuple[Optional[Dict[str, float]], str]] = None) -> dict:
         L = LIMITS[name]
         out: Dict[str, Any] = {"warn": L["warn"], "trip": L["trip"], "value": None, "key": None}
         if L.get("by_key"):
             out["by_key"] = L["by_key"]
         vals: Dict[str, float] = {}
         src: Dict[str, Any] = {}
+        pos = net_of[0] if net_of else None
+        if net_of:
+            src["positions"] = net_of[1]
         if sink_err is None:
             s = dict(self.book.sums[measure])
+            if pos is not None:              # LIMIT 5, NET OF SHORTS: the gross stays in src
+                src["imm_sink_gross"] = _top(s, 1)
+                s = name_bids_past_flat(((o[0], o[2], o[3], o[4]) for o in self.book.orders.values()), pos)
             vals.update(s)
             src["imm_sink"] = _top(s, 1)
         if k is not None and "ok" in (k.get("orders") or {}) and not k["orders"]["ok"]["truncated"]:
@@ -1556,6 +1614,9 @@ class Daemon:
             for i, o in enumerate(k["orders"]["ok"]["orders"]):
                 kb.place(o["id"] or f"k{i}", o["ticker"], o["event"], o["side"], o["yes_c"], o["n"], math.inf)
             ks = dict(kb.sums[measure])
+            if pos is not None:
+                src["kalshi_account_gross"] = _top(ks, 1)
+                ks = name_bids_past_flat(((o[0], o[2], o[3], o[4]) for o in kb.orders.values()), pos)
             src["kalshi_account"] = _top(ks, 1)
             for kk, v in ks.items():
                 vals[kk] = max(vals.get(kk, 0.0), v)
