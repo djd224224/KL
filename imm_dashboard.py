@@ -79,6 +79,7 @@ import csv
 import glob
 import hashlib
 import html as _html
+import io
 import json
 import math
 import os
@@ -87,6 +88,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import Counter, defaultdict
@@ -2480,6 +2482,19 @@ def _api_cache_path(name: str) -> str:
     return os.path.join(CACHE_DIR, f"api_{name}.pkl")
 
 
+def _api_due(name: str, ttl_min: float, force: bool) -> bool:
+    """True when _api_cached(name, ttl_min, force, ...) would refresh now:
+    forced, no cache, or the cached read older than its TTL."""
+    if force:
+        return True
+    try:
+        with open(_api_cache_path(name), "rb") as f:
+            old = pickle.load(f)
+        return not (time.time() - old["at"] < ttl_min * 60)
+    except Exception:
+        return True
+
+
 def _api_cached(name: str, ttl_min: float, force: bool, fn, later=None):
     """(value, fetched_at, error). Serves the cache inside its TTL; on a
     failed refresh serves the stale value with the error attached.
@@ -2835,23 +2850,34 @@ def upcoming_what(client, gaps, rows: list) -> dict:
     return out
 
 
-def account_now(D: dict, now: float) -> dict:
+def account_now(D: dict, now: float, pre=None) -> dict:
     """The whole account now, read the way the 7am portfolio email reads it
     (send_portfolio_digest.build_portfolio -> day_split -> account_summary):
     the account value, total profit, and the day by bot since the newest 7am
     snapshot -- this morning's, or yesterday's before the email has run. D
     is this build's model: the IMM's own book (imm_book_events). No
     unpaid-rewards scan. The digest's log lines stay out of the task log;
-    its "!" lines come back as "warn"."""
+    its "!" lines come back as "warn".
+
+    pre: an AccountRead started with the build. Its Kalshi read (and its
+    time, `now`) stands in for build_portfolio here; it raises what that
+    read raised."""
     import contextlib
-    import io
     import send_portfolio_digest as spd
+    if pre is not None:
+        now = pre.now
     now_utc = datetime.fromtimestamp(now, timezone.utc)
     today = now_utc.astimezone(ET).date()
     buf = io.StringIO()
+    if pre is not None:
+        pf, text = pre.result()
+        buf.write(text)
+        log(f"account read ran beside the build: {pre.took:.1f}s, the page waited "
+            f"{pre.waited:.1f}s for it")
     with contextlib.redirect_stdout(buf):
-        pf = spd.build_portfolio(now_utc, prior_before=(today + timedelta(days=1)).isoformat(),
-                                 with_unpaid=False)
+        if pre is None:
+            pf = spd.build_portfolio(now_utc, prior_before=(today + timedelta(days=1)).isoformat(),
+                                     with_unpaid=False)
         out = spd.account_summary(pf, spd.day_split(
             pf, spd.imm_book_events(D, today.isoformat(), pf.get("ev_map"))))
     warn = [m for m in (ln.split("Z ", 1)[-1] for ln in buf.getvalue().splitlines())
@@ -2863,6 +2889,79 @@ def account_now(D: dict, now: float) -> dict:
     except Exception as e:
         log(f"! cash chart: the account read's cash part failed ({e!r})")
     return out
+
+
+class _ThreadStdout:
+    """sys.stdout while an AccountRead runs: its thread's writes go to the
+    read's own buffer, every other thread's to the stream it stands in for
+    (the task log). A None stream (pythonw with no --log) drops them, as
+    print does."""
+
+    def __init__(self, base, buf):
+        self.base, self.buf, self.ident = base, buf, None
+
+    def write(self, s):
+        if threading.get_ident() == self.ident:
+            return self.buf.write(s)
+        return self.base.write(s) if self.base is not None else len(s)
+
+    def flush(self):
+        if threading.get_ident() != self.ident and self.base is not None:
+            self.base.flush()
+
+    def __getattr__(self, k):
+        return getattr(self.base, k)
+
+
+class AccountRead:
+    """The account read's Kalshi part -- send_portfolio_digest.build_portfolio,
+    ~12 s a build, most of it the client's 100 ms pacing between calls -- on
+    a thread from the start of the build, so it runs while the sinks load
+    and the page is assembled instead of after them (Jack 2026-12-13: "Yes"
+    to running the account read alongside the assembly). account_now
+    finishes it with the page model. The read's log lines go to its own
+    buffer, as the read's redirect_stdout did when it ran alone; the build's
+    lines reach the task log as before."""
+
+    def __init__(self, now: float):
+        import send_portfolio_digest as spd      # on this thread: the read only calls it
+        self.spd, self.now = spd, now
+        self.pf = self.err = None
+        self.took = self.waited = 0.0
+        self.buf = io.StringIO()
+        self.out = _ThreadStdout(sys.stdout, self.buf)
+        self.thread = threading.Thread(target=self._run, name="account-read", daemon=True)
+        sys.stdout = self.out
+        self.thread.start()
+
+    def _run(self):
+        self.out.ident = threading.get_ident()
+        t0 = time.time()
+        try:
+            now_utc = datetime.fromtimestamp(self.now, timezone.utc)
+            today = now_utc.astimezone(ET).date()
+            self.pf = self.spd.build_portfolio(
+                now_utc, prior_before=(today + timedelta(days=1)).isoformat(), with_unpaid=False)
+        except BaseException as e:      # noqa: BLE001  raised where the page takes it
+            self.err = e
+        finally:
+            self.took = time.time() - t0
+
+    def result(self):
+        """(pf, the read's log text) once the read is done; raises what it raised."""
+        t0 = time.time()
+        self.thread.join()
+        self.waited = time.time() - t0
+        self.release()
+        if self.err is not None:
+            raise self.err
+        return self.pf, self.buf.getvalue()
+
+    def release(self):
+        """The task log's stream back on sys.stdout, unless something else
+        has replaced it since. Safe to call more than once."""
+        if sys.stdout is self.out:
+            sys.stdout = self.out.base
 
 
 def cash_extras(pf: dict, now: float) -> dict:
@@ -2913,6 +3012,7 @@ class Builder:
         self.upcoming_fn = None       # tests inject () -> fetch_upcoming's payload
         self.api_later = []           # [(name, fn)]: stale API reads to refresh after the page
         self._fam_memo = None         # (inputs, {series: (family, group)}): Builder.fam
+        self.acct_read = None         # the AccountRead this build started, if any
 
     def _t(self, name, t0):
         self.timing[name] = round(time.time() - t0, 2)
@@ -4411,6 +4511,30 @@ class Builder:
 
     # ---- assemble ---------------------------------------------------------------
     def build(self):
+        """The page model. An API build whose account read is due starts it
+        first, on its own thread (AccountRead), and _account takes it."""
+        self.acct_read = self._start_account_read()
+        try:
+            return self._build()
+        finally:
+            if self.acct_read is not None:
+                self.acct_read.release()
+
+    def _start_account_read(self):
+        """An AccountRead when this build will read the account (an API build
+        whose cached read is past ACCOUNT_TTL_MIN, or forced), else None.
+        IMM_DASH_ACCOUNT_AHEAD=0: the read runs after the page model, alone."""
+        if not self.api or os.environ.get("IMM_DASH_ACCOUNT_AHEAD", "1") == "0":
+            return None
+        if not _api_due("account", ACCOUNT_TTL_MIN, self.api_force):
+            return None
+        try:
+            return AccountRead(time.time())
+        except Exception as e:      # noqa: BLE001
+            log(f"! account read: not started beside the build ({e!r}); it runs after the page model")
+            return None
+
+    def _build(self):
         self.load()
         t0 = time.time()
         self.build_exits()
@@ -4843,8 +4967,11 @@ class Builder:
                "email": [dict(v, date=d) for d, v in sorted(store.items())[-ACCOUNT_EMAIL_DAYS:]]}
         if not self.api:
             return out
+        pre = getattr(self, "acct_read", None)
         val, at, err = _api_cached("account", ACCOUNT_TTL_MIN, self.api_force,
-                                   lambda: account_now(model, time.time()))
+                                   lambda: account_now(model, time.time(), pre=pre))
+        if pre is not None:
+            pre.release()            # a read the cache made needless: the log's stream back
         if isinstance(val, dict) and "cash" in val:
             val = dict(val)
             self.cash_live = val.pop("cash")

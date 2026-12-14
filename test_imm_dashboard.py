@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import pickle
 import shutil
 import sys
 import tempfile
@@ -2636,6 +2637,140 @@ class FastCoresTests(unittest.TestCase):
                 self.assertIn("SetProcessInformation error", dash.fast_cores())
             with mock.patch("ctypes.WinDLL", side_effect=OSError("no kernel32")):
                 self.assertIn("left to Windows (OSError", dash.fast_cores())
+
+
+class AccountReadAheadTests(unittest.TestCase):
+    """Jack 2026-12-13: "Yes" -- the account read's Kalshi part runs on its
+    own thread from the start of the build (AccountRead), beside the
+    assembly: the same card, the same warnings, the build's log untouched."""
+
+    NOW = AccountCardTests.NOW
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self._old = (dash.STATUS_DIR, dash.DASH_DIR, dash.CACHE_DIR)
+        dash.STATUS_DIR = os.path.join(self.root, "incentive-mm")
+        dash.DASH_DIR = os.path.join(dash.STATUS_DIR, "dashboard")
+        dash.CACHE_DIR = os.path.join(dash.DASH_DIR, "cache")
+        os.makedirs(dash.CACHE_DIR)
+        os.makedirs(os.path.join(self.root, "portfolio-digest"))
+        self.stdout0 = sys.stdout
+        self.D = {"markets": {"KXRAIN-26OCT29-NYC": {"ev": "KXRAIN-26OCT29", "pos": 3.0}}, "days": {}}
+        self.go = threading.Event()
+        self.calls = []
+
+    def tearDown(self):
+        self.go.set()
+        sys.stdout = self.stdout0
+        dash.STATUS_DIR, dash.DASH_DIR, dash.CACHE_DIR = self._old
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _build(self, fail=False):
+        def build(now_utc, prior_before=None, with_unpaid=True):
+            self.calls.append((now_utc, prior_before, with_unpaid))
+            self.assertTrue(self.go.wait(10))
+            print("2026-10-29 23:30:01Z positions: 4 unsettled events")
+            print("2026-10-29 23:30:02Z ! perps balance read failed: HTTP 503")
+            if fail:
+                raise RuntimeError("HTTP 503 on /portfolio/balance")
+            return AccountCardTests._pf()
+        return build
+
+    def _patches(self, build):
+        import send_portfolio_digest as spd
+        return contextlib.ExitStack(), [mock.patch.object(spd, "build_portfolio", build),
+                                        mock.patch.object(spd, "_SERIES_CATS", {})]
+
+    def test_the_card_is_the_one_the_read_alone_makes(self):
+        stack, ps = self._patches(self._build())
+        with stack:
+            for pch in ps:
+                stack.enter_context(pch)
+            self.go.set()
+            alone = dash.account_now(self.D, self.NOW)
+            self.go.clear()
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                pre = dash.AccountRead(self.NOW)
+                print("the build logs while the read runs")    # the task log keeps it
+                self.go.set()
+                ahead = dash.account_now(self.D, self.NOW + 999, pre=pre)   # the read's own time
+                self.assertIs(sys.stdout, log)                  # the stream is back
+        self.assertEqual(ahead, alone)
+        self.assertEqual(ahead["warn"], ["! perps balance read failed: HTTP 503"])
+        self.assertEqual([c[1:] for c in self.calls], [("2026-10-30", False)] * 2)
+        text = log.getvalue()
+        self.assertIn("the build logs while the read runs", text)
+        self.assertIn("account read ran beside the build", text)
+        self.assertNotIn("unsettled events", text)               # the digest's lines stay out
+        self.assertNotIn("perps balance", text)
+
+    def test_a_failed_read_raises_where_the_page_takes_it(self):
+        stack, ps = self._patches(self._build(fail=True))
+        with stack:
+            for pch in ps:
+                stack.enter_context(pch)
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                pre = dash.AccountRead(self.NOW)
+                self.go.set()
+                with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                    dash.account_now(self.D, self.NOW, pre=pre)
+                self.assertIs(sys.stdout, log)
+
+    def test_the_build_starts_it_only_when_the_account_is_due(self):
+        path = dash._api_cache_path("account")
+        stack, ps = self._patches(self._build())
+        with stack:
+            for pch in ps:
+                stack.enter_context(pch)
+            self.go.set()
+            with open(path, "wb") as f:                      # read 1 minute ago: inside the TTL
+                pickle.dump({"at": time.time() - 60, "val": {"value": 1.0}}, f)
+            self.assertIsNone(dash.Builder(self.NOW, api=True, api_force=False)._start_account_read())
+            self.assertIsNone(dash.Builder(self.NOW, api=False, api_force=True)._start_account_read())
+            forced = dash.Builder(self.NOW, api=True, api_force=True)._start_account_read()
+            self.assertIsInstance(forced, dash.AccountRead)
+            forced.result()
+            with open(path, "wb") as f:                      # past the TTL
+                pickle.dump({"at": time.time() - dash.ACCOUNT_TTL_MIN * 60 - 1, "val": {}}, f)
+            b = dash.Builder(self.NOW, api=True, api_force=False)
+            pre = b._start_account_read()
+            self.assertIsInstance(pre, dash.AccountRead)
+            pre.result()
+            with mock.patch.dict(os.environ, {"IMM_DASH_ACCOUNT_AHEAD": "0"}):
+                self.assertIsNone(b._start_account_read())
+        self.assertIs(sys.stdout, self.stdout0)
+
+    def test_the_account_card_takes_the_read_and_a_failed_build_puts_the_stream_back(self):
+        path = dash._api_cache_path("account")
+        with open(path, "wb") as f:
+            pickle.dump({"at": 0.0, "val": {"value": 1.0}}, f)
+        stack, ps = self._patches(self._build())
+        with stack:
+            for pch in ps:
+                stack.enter_context(pch)
+            self.go.set()
+            alone = dash.account_now(self.D, self.NOW)
+            alone.pop("cash", None)
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                b = dash.Builder(self.NOW, api=True, api_force=False)
+                b.acct_read = dash.AccountRead(self.NOW)
+                a = b._account(self.D)
+                self.assertIs(sys.stdout, log)
+            self.assertEqual(a["live"], alone)
+            self.assertIsNone(a["err"])
+            self.assertEqual(len(self.calls), 2)
+            # a build that fails puts the task log's stream back
+            with open(path, "wb") as f:
+                pickle.dump({"at": 0.0, "val": {}}, f)
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                b = dash.Builder(self.NOW, api=True, api_force=False)
+                with mock.patch.object(b, "_build", side_effect=ValueError("boom")):
+                    with self.assertRaises(ValueError):
+                        b.build()
+                self.assertIs(sys.stdout, log)
+                b.acct_read.thread.join(10)
+        self.assertIs(sys.stdout, self.stdout0)
 
 if __name__ == "__main__":
     unittest.main()
