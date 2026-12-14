@@ -63,8 +63,11 @@ class TestDeltaFound(unittest.TestCase):
     def test_found_gets_the_new_findings_only(self):
         tmp = tempfile.mkdtemp()
         state = os.path.join(tmp, "feed_audit_state.json")
+        gone = (datetime.now(timezone.utc) - timedelta(hours=fa.ABSENT_ALARM_H + 1))
         with open(state, "w", encoding="utf-8") as f:
-            json.dump({"unearnable": [], "absent": [], "not_allowed": ["KXOLD"]}, f)
+            json.dump({"unearnable": [], "absent": ["KXCHISNOWM"],
+                       "absent_since": {"KXCHISNOWM": gone.strftime("%Y-%m-%dT%H:%M:%SZ")},
+                       "absent_pinged": [], "not_allowed": ["KXOLD"]}, f)
         audit = {"unearnable": set(), "absent": ["KXCHISNOWM"], "miss_lines": [],
                  "not_allowed": {"KXOLD": 900.0, "KXNEWA": 351.0, "KXNEWB": 2000.0,
                                  "KXSMALL": fa.NEW_FAMILY_MIN_DPD - 1}}
@@ -76,6 +79,95 @@ class TestDeltaFound(unittest.TestCase):
         self.assertEqual(len([ln for ln in act if ln.strip()]), 4)     # 4 lines, 3 findings
         with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: audit):
             self.assertEqual(fa.delta_for_email(state_path=state, save_state=False), (act, _inf))
+
+
+class TestAbsentWaitsBeforeItPings(unittest.TestCase):
+    """2026-12-13 (Jack forwarded the Sunday ACTION email "4 enrolled families
+    left the feed"): Kalshi pauses the Vercel spend + ZAI ladders from Sunday
+    00:00 ET to Monday or Tuesday 18:00Z every week, and each Sunday's 6:45
+    run called it "rewards ended". A family pings only once it has been out
+    ABSENT_ALARM_H hours running."""
+
+    SUN = datetime(2026, 12, 13, 11, 45, tzinfo=timezone.utc)    # first run to see it
+
+    def setUp(self):
+        self.state = os.path.join(tempfile.mkdtemp(), "feed_audit_state.json")
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"unearnable": [], "absent": [], "absent_since": {},
+                       "absent_pinged": [], "not_allowed": []}, f)
+
+    def _run(self, absent, hours, **kw):
+        """One sweeper run `hours` after SUN with `absent` out of the feed:
+        (series the run pinged, the saved state)."""
+        audit = {"unearnable": set(), "absent": list(absent), "miss_lines": [],
+                 "not_allowed": {}}
+        found = {}
+        with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: audit):
+            act, _inf = fa.delta_for_email(state_path=self.state, found=found,
+                                           now=self.SUN + timedelta(hours=hours), **kw)
+        with open(self.state, encoding="utf-8") as f:
+            st = json.load(f)
+        if found["absent"]:
+            self.assertTrue(any("LEFT the feed" in ln for ln in act))
+        else:
+            self.assertFalse(any("LEFT the feed" in ln for ln in act))
+        return found["absent"], st
+
+    def test_the_weekend_pause_never_pings(self):
+        four = ["KXGOOGVSPEND", "KXOSSPEND", "KXZAIVREQ", "KXZAIVSPEND"]
+        for week in (0, 7 * 24):
+            # Sunday 11:45Z .. Tuesday 17:45Z: 54 h, the longest the runs see
+            for h in (0, 6, 10, 24, 30, 34, 48, 54):
+                pinged, st = self._run(four, week + h)
+                self.assertEqual(pinged, [], f"pinged {week + h} h in")
+            self.assertEqual(st["absent_since"]["KXOSSPEND"],
+                             (self.SUN + timedelta(hours=week)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            # back at Tuesday 21:45Z: the clock clears
+            _p, st = self._run([], week + 58)
+            self.assertEqual((st["absent_since"], st["absent_pinged"]), ({}, []))
+
+    def test_a_family_gone_72_hours_pings_once(self):
+        self.assertEqual(self._run(["KXOSSPEND"], 0)[0], [])
+        self.assertEqual(self._run(["KXOSSPEND"], fa.ABSENT_ALARM_H - 0.5)[0], [])
+        pinged, st = self._run(["KXOSSPEND"], fa.ABSENT_ALARM_H)
+        self.assertEqual(pinged, ["KXOSSPEND"])
+        self.assertEqual(st["absent_pinged"], ["KXOSSPEND"])
+        self.assertEqual(self._run(["KXOSSPEND"], fa.ABSENT_ALARM_H + 6)[0], [])
+
+    def test_a_family_that_comes_back_starts_a_fresh_clock(self):
+        self._run(["KXOSSPEND"], 0)
+        self.assertEqual(self._run(["KXOSSPEND"], fa.ABSENT_ALARM_H)[0], ["KXOSSPEND"])
+        self._run([], fa.ABSENT_ALARM_H + 6)                       # programs back
+        t0 = fa.ABSENT_ALARM_H + 12                                # gone again
+        self.assertEqual(self._run(["KXOSSPEND"], t0)[0], [])
+        self.assertEqual(self._run(["KXOSSPEND"], t0 + fa.ABSENT_ALARM_H - 1)[0], [])
+        self.assertEqual(self._run(["KXOSSPEND"], t0 + fa.ABSENT_ALARM_H)[0], ["KXOSSPEND"])
+
+    def test_a_state_from_before_the_hold_keeps_its_pings(self):
+        """The live state on 12/13 has only `absent`: those already pinged."""
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"ts": "2026-12-13T11:45:28+00:00", "unearnable": [],
+                       "absent": ["KXCHISNOWM", "KXOSSPEND"], "not_allowed": []}, f)
+        pinged, st = self._run(["KXCHISNOWM", "KXNYCSNOWM"], 10)
+        self.assertEqual(pinged, [])                     # KXCHISNOWM pinged, KXNYCSNOWM is new
+        self.assertEqual(st["absent_pinged"], ["KXCHISNOWM"])
+        self.assertEqual(st["absent_since"], {"KXCHISNOWM": "2026-12-13T11:45:28Z",
+                                              "KXNYCSNOWM": "2026-12-13T21:45:00Z"})
+        self.assertEqual(self._run(["KXCHISNOWM", "KXNYCSNOWM"], 10 + fa.ABSENT_ALARM_H)[0],
+                         ["KXNYCSNOWM"])
+
+    def test_zero_hours_is_the_old_rule(self):
+        with mock.patch.object(fa, "ABSENT_ALARM_H", 0.0):
+            self.assertEqual(self._run(["KXOSSPEND"], 0)[0], ["KXOSSPEND"])
+
+    def test_the_morning_line_names_the_families_still_waiting(self):
+        audit = {"unearnable": set(), "absent": ["KXOSSPEND"], "miss_lines": [],
+                 "not_allowed": {}}
+        with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: audit):
+            _act, inf = fa.delta_for_email(state_path=self.state, save_state=False,
+                                           now=self.SUN)
+        self.assertIn(f"1 enrolled-absent (1 under {fa.ABSENT_ALARM_H:.0f} h: KXOSSPEND)",
+                      inf[0])
 
 
 class TestUnearnableIsASeriesVerdict(unittest.TestCase):
