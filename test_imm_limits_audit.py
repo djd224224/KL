@@ -600,6 +600,149 @@ class TestWriteRace(unittest.TestCase):
             self.assertEqual(A.write_grace_default(), 120.0)
 
 
+class TestCheapListWrite(unittest.TestCase):
+    """CHEAP LIST WRITE (review R-261211-07; Jack 2026-12-13: "Make the limits audit print the
+    bot's own size (R-261211-07): yes"). The live 12/12 20:27:02Z run: the cheap scan's 20:25
+    pass cut POPVOTEMOV-28NOV07-REP800T899 from 15,000 to 10,000 (its $1-floor top-up) and
+    wrote the list at 20:26:19Z; the bot's 15,000 bid from 20:14:40Z still rested, and the bot
+    re-placed 10,000 at 20:27:23Z. The audit confirmed it by day and emailed."""
+
+    T = "POPVOTEMOV-28NOV07-REP800T899"
+    NOW = datetime(2026, 12, 12, 20, 27, 2, tzinfo=timezone.utc)
+    W = datetime(2026, 12, 12, 20, 26, 19, tzinfo=timezone.utc).timestamp()
+    STOP = "2026-12-13T05:00:00Z"
+
+    def entry(self, size, px=1):
+        return {"side": "yes", "px": px, "size": size, "stop": self.STOP}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(dir=_TMP)
+        self.hist = os.path.join(self.d, "list_history.jsonl")
+        self.k = knobs(market_stop_file=os.path.join(self.d, "ms.json"),
+                       crypto_stop_file=os.path.join(self.d, "cs.json"), cheap_history_file=self.hist)
+        self.write({self.T: self.entry(10000), "KX-SAME": self.entry(500, 2)},
+                   [{self.T: self.entry(15000), "KX-SAME": self.entry(500, 2)},
+                    {self.T: self.entry(10000), "KX-SAME": self.entry(500, 2)}])
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def write(self, markets, history):
+        p = os.path.join(self.d, A.CHEAP_FILE)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"last_write": "cheap_scan.py 2026-12-12T20:25Z: test", "markets": markets}, fh)
+        os.utime(p, (self.W, self.W))
+        if history is not None:
+            with open(self.hist, "w", encoding="utf-8") as fh:
+                for i, m in enumerate(history):
+                    fh.write(json.dumps({"at": f"2026-12-12T{19 + i}:25:02Z", "markets": m}) + "\n")
+        elif os.path.exists(self.hist):
+            os.remove(self.hist)
+
+    def bid(self, n=15000, made="2026-12-12T20:14:40Z", t=None):
+        o = order(t or self.T, "bid", 1, n, "01a2")
+        o["created"] = made
+        return o
+
+    def ev(self, os_, now=None, grace=120.0, c=None):
+        c = c or A.read_config(self.d, self.k, now or self.NOW)
+        return A.evaluate(now or self.NOW, c, self.k, os_, {}, write_grace=grace)
+
+    def test_the_list_stamps(self):
+        c = A.read_config(self.d, self.k, self.NOW)
+        e = c["cheap"][self.T]
+        self.assertEqual((e["written"], e["pre"]["size"], e["size"]), (self.W, 15000, 10000))
+        self.assertEqual((c["cheap"]["KX-SAME"]["written"], c["cheap"]["KX-SAME"]["pre"]), (None, None))
+        self.assertTrue(c["cheap_race"])
+        # the knob's default: the cheap scan's history beside the status dir
+        self.assertEqual(A.resolve_knobs({}, r"C:\x\run-logs\incentive-mm")["cheap_history_file"],
+                         os.path.join(r"C:\x\run-logs", "cheap-scan", "list_history.jsonl"))
+
+    def test_the_12_12_20_27_run_is_a_race_not_a_breach(self):
+        b, _, _ = self.ev([self.bid()], grace=0.0)                    # until today: a breach
+        self.assertEqual([f["key"] for f in b], [f"cheap_book|{self.T}|bid_size"])
+        f = b[0]
+        self.assertEqual((f["cap"], f["post"]), (10000.0, 15000.0))
+        # R-261211-07: the list's write and the size the bot placed under
+        self.assertEqual((f["written"], f["bot_size"], f["bot_size_from"]),
+                         ("2026-12-12T20:26:19Z", 15000, "before the write"))
+        b, w, _ = self.ev([self.bid()])                                # with the grace: a race
+        self.assertEqual(b, [])
+        x = [x for x in w if x["rule"] == "write_race"]
+        self.assertEqual([(x0["key"], x0["race_rule"]) for x0 in x],
+                         [(f"write_race|cheap_book|{self.T}|bid_size", "cheap_book")])
+        self.assertIn("its cheap-side list entry was rewritten at 2026-12-12T20:26:19Z, 43 s before this run",
+                      x[0]["detail"])
+        # ...and the bot's 20:27:23Z re-place at 10,000 is inside the new size
+        b, w, _ = self.ev([self.bid(10000, "2026-12-12T20:27:23Z")], now=self.NOW + timedelta(minutes=5))
+        self.assertEqual((b, [x0 for x0 in w if x0["rule"] == "write_race"]), ([], []))
+
+    def test_past_the_grace_after_the_write_or_past_the_old_size_it_breaches(self):
+        b, _, _ = self.ev([self.bid()], now=datetime(2026, 12, 12, 20, 28, 19, tzinfo=timezone.utc))
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])       # 120 s: past the grace
+        b, _, _ = self.ev([self.bid()], now=datetime(2026, 12, 12, 20, 28, 18, tzinfo=timezone.utc))
+        self.assertEqual(b, [])
+        b, _, _ = self.ev([self.bid(made="2026-12-12T20:26:40Z")])      # placed after the write
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        self.assertEqual((b[0]["bot_size"], b[0]["bot_size_from"]), (10000, "now"))
+        b, _, _ = self.ev([self.bid(20000)])                           # past the 15,000 before it too
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        b, _, _ = self.ev([self.bid(made="")])                         # no readable time: never excused
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+
+    def test_an_entry_the_write_left_alone_stands(self):
+        b, w, _ = self.ev([self.bid(800, t="KX-SAME")])
+        self.assertEqual([f["key"] for f in b], ["cheap_book|KX-SAME|bid_size"])
+        self.assertEqual((b[0]["written"], b[0]["bot_size"], b[0]["bot_size_from"]), (None, 500, "now"))
+        self.assertEqual([x for x in w if x["rule"] == "write_race"], [])
+
+    def test_a_price_finding_is_never_a_race(self):
+        b, _, _ = self.ev([dict(self.bid(5000), yes_c=2.0)])
+        self.assertEqual(rules(b), [("cheap_book", "bid")])
+
+    def test_the_kill_switch(self):
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_CHEAP_RACE": "0"}):
+            c = A.read_config(self.d, self.k, self.NOW)
+        self.assertFalse(c["cheap_race"])
+        b, _, _ = self.ev([self.bid()], c=c)
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        self.assertEqual(b[0]["bot_size"], 15000)                      # the fields stay
+
+    def test_a_hand_edit_or_no_history(self):
+        # the newest listing is not the file's (a hand edit): the file's mtime, nothing before
+        self.write({self.T: self.entry(9000), "KX-SAME": self.entry(500, 2)},
+                   [{self.T: self.entry(15000), "KX-SAME": self.entry(500, 2)},
+                    {self.T: self.entry(10000), "KX-SAME": self.entry(500, 2)}])
+        c = A.read_config(self.d, self.k, self.NOW)
+        self.assertEqual((c["cheap"][self.T]["written"], c["cheap"][self.T]["pre"]), (self.W, None))
+        b, w, _ = self.ev([self.bid()], c=c)                           # (1) + (2) judge it
+        self.assertEqual(b, [])
+        self.assertEqual([x["race_rule"] for x in w if x["rule"] == "write_race"], ["cheap_book"])
+        b, _, _ = self.ev([self.bid()], c=c, grace=0.0)
+        self.assertEqual((b[0]["bot_size"], b[0]["bot_size_from"]), (None, "unknown"))
+        # no history file at all, and a history that is junk: the same
+        self.write({self.T: self.entry(10000)}, None)
+        self.assertEqual(A.read_config(self.d, self.k, self.NOW)["cheap"][self.T]["written"], self.W)
+        with open(self.hist, "w", encoding="utf-8") as fh:
+            fh.write("not json\n{\"at\": 1}\n")
+        self.assertEqual(A.cheap_list_writes(self.hist, {self.T: self.entry(10000)}, self.W),
+                         {self.T: (self.W, None)})
+        # a market new to the list: no entry before it
+        self.assertEqual(A.cheap_list_writes(self.hist, {}, self.W), {})
+        self.write({self.T: self.entry(10000)}, [{}, {self.T: self.entry(10000)}])
+        self.assertEqual(A.cheap_list_writes(self.hist, {self.T: self.entry(10000)}, self.W),
+                         {self.T: (self.W, None)})
+
+    def test_a_wave_entry_records_its_write_too(self):
+        # position_cap: the wave entry's own stamp and "pre" (TestWriteRace's 12/06 snapshot)
+        wr = TestWriteRace()
+        wr.setUp()
+        b, _, _ = wr.ev(wr.resting()[:1], grace=0.0)
+        pc = [f for f in b if f["rule"] == "position_cap"][0]
+        self.assertEqual((pc["written"], pc["bot_size"], pc["bot_size_from"]),
+                         (wr.CUT, 99000, "before the write"))
+
+
 class TestJointWrite(unittest.TestCase):
     """JOINT WRITE (Jack 2026-12-11, of 11 "IMM LIMITS" emails that day: "Yes, build both").
     The live 12/12 03:17:02Z snapshot of KXDPRESPRIMARY-28TX-KHAR: the tuner's 03:16:25Z run
