@@ -2410,5 +2410,170 @@ class StuckMarkoutTests(unittest.TestCase):
         self.assertEqual(read, ["marks_2026-10-30.jsonl"])
 
 
+class AssemblySpeedTests(unittest.TestCase):
+    """The page assembly's shortcuts (Jack 2026-12-13: "make the page
+    assembly faster too") answer exactly what the code they replace did:
+    the same floats, in the same order."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._old = (dash.STATUS_DIR, dash.CACHE_DIR, dash._imm_mod)
+        dash.STATUS_DIR = dash.CACHE_DIR = self.dir
+        dash._imm_mod = None
+
+    def tearDown(self):
+        dash.STATUS_DIR, dash.CACHE_DIR, dash._imm_mod = self._old
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    @staticmethod
+    def _hours_builder(seed=7):
+        import random
+        from collections import defaultdict
+        rnd = random.Random(seed)
+        b = dash.Builder.__new__(dash.Builder)
+        b.hourly = defaultdict(lambda: defaultdict(float))
+        b.rest = defaultdict(lambda: defaultdict(float))
+        h_lo = int(_ts("2026-10-01T00:00:00Z") // 3600)
+        for src in (b.hourly, b.rest):
+            for k in range(60):
+                hs = list(range(h_lo + rnd.randrange(0, 200), h_lo + rnd.randrange(200, 260)))
+                rnd.shuffle(hs)                      # dict order is not hour order
+                d = src[f"KXT{k}-{k % 3}"]
+                for h in hs[:rnd.randrange(0, 40)]:
+                    d[h] = rnd.choice([0.0, rnd.uniform(-1, 1) * 10 ** rnd.randrange(-4, 3), 0.1, 0.2, 0.3])
+                if k % 5 == 0 and len(hs) > 50:      # two hours that cancel: a 0 sum
+                    d[hs[45]], d[hs[46]] = 0.7, -0.7
+        return b, h_lo
+
+    @staticmethod
+    def _old_window(b, w0, w1):
+        """window_markets' own loop before hour_sums."""
+        import math
+        h0, h1 = int(w0 // 3600), int(math.ceil(w1 / 3600.0))
+        out = ({}, {})
+        for src, dst in ((b.hourly, out[0]), (b.rest, out[1])):
+            for t, hs in src.items():
+                s_ = 0.0
+                for h, v in hs.items():
+                    if h0 <= h < h1:
+                        s_ += v
+                if s_:
+                    dst[t] = s_
+        return out
+
+    @staticmethod
+    def _old_days(b, days):
+        """daily_markets' bucketing before hour_sums."""
+        import math
+        from collections import defaultdict
+        hour_day = {}
+        for iso, a, e in days:
+            for h in range(int(a // 3600), int(math.ceil(e / 3600.0))):
+                hour_day[h] = iso
+        rew = defaultdict(lambda: defaultdict(float))
+        rest = defaultdict(lambda: defaultdict(float))
+        for src, dst in ((b.hourly, rew), (b.rest, rest)):
+            for t, hs in src.items():
+                for h, v in hs.items():
+                    k = hour_day.get(h)
+                    if k is not None:
+                        dst[k][t] += v
+        return {iso: (dict(rew.get(iso, {})), dict(rest.get(iso, {}))) for iso, _a, _e in days}
+
+    @staticmethod
+    def _same(a, b):
+        """Equal dicts in the same order, float for float (repr: -0.0 too)."""
+        return [(k, repr(v)) for k, v in a.items()] == [(k, repr(v)) for k, v in b.items()]
+
+    def test_hour_sums_match_the_window_and_day_loops(self):
+        b, h_lo = self._hours_builder()
+        t0 = h_lo * 3600.0
+        spans = [(t0 + 20 * 3600, t0 + 44 * 3600), (t0 + 30 * 3600 + 900, t0 + 210 * 3600 + 1234.5),
+                 (t0, t0 + 260 * 3600), (t0 + 100 * 3600, t0 + 100 * 3600 + 1)]
+        # consecutive days; the third ends mid-hour and the fourth starts in
+        # that hour (the later day takes it); the last ends at "now"
+        days = [("d1", t0 + 24 * 3600, t0 + 48 * 3600), ("d2", t0 + 48 * 3600, t0 + 72 * 3600),
+                ("d3", t0 + 72 * 3600, t0 + 96 * 3600 + 1800), ("d4", t0 + 96 * 3600, t0 + 120 * 3600),
+                ("d5", t0 + 120 * 3600, t0 + 131 * 3600 + 77.0)]
+        win, day = b.hour_sums(spans, days)
+        self.assertEqual(len(win), len(spans))
+        for (w0, w1), got in zip(spans, win):
+            want = self._old_window(b, w0, w1)
+            self.assertTrue(self._same(got[0], want[0]) and self._same(got[1], want[1]), (w0, w1))
+        want_days = self._old_days(b, days)
+        self.assertEqual(list(day), [d[0] for d in days])
+        for iso, (r, s) in want_days.items():
+            self.assertTrue(self._same(day[iso][0], r) and self._same(day[iso][1], s), iso)
+        self.assertTrue(any(v == 0.0 for r, _s in day.values() for v in r.values()))  # zeros kept for days
+        self.assertTrue(all(v for r, s in win for d in (r, s) for v in d.values()))   # never for windows
+        # either part alone
+        self.assertEqual(b.hour_sums(days=days)[1].keys(), day.keys())
+        self.assertEqual(b.hour_sums(spans)[1], {})
+
+    def test_family_memo_follows_the_series_records(self):
+        b = dash.Builder.__new__(dash.Builder)
+        b._fam_memo = None
+        names = ["KXZZZQ", "KXEARNINGSMENTIONCCL", "KXLEXMAYOR", "KXAMZNCC", "KXRAIND"]
+        for s in names:
+            self.assertEqual(b.fam(s), dash.family_of(s))
+        before = b.fam("KXZZZQ")
+        with open(os.path.join(self.dir, dash.SERIES_META_CACHE), "w", encoding="utf-8") as f:
+            json.dump({"at": 0, "series": {"KXZZZQ": {"c": "Elections", "t": ["US Elections"], "s": []}}}, f)
+        dash.series_meta(force=True)                 # a refresh mid-build
+        self.assertEqual(b.fam("KXZZZQ")[0], "Elections")
+        self.assertNotEqual(before[0], "Elections")
+        for s in names:
+            self.assertEqual(b.fam(s), dash.family_of(s))
+        b2 = dash.Builder.__new__(dash.Builder)       # each build starts its own memo
+        b2._fam_memo = None
+        self.assertEqual(b2.fam("KXZZZQ"), dash.family_of("KXZZZQ"))
+
+    def test_worst_case_memo_follows_the_market_records(self):
+        b = dash.Builder.__new__(dash.Builder)
+        b.mrec = {"KXA-1": {"ev": "KXA", "st": "greater", "lo": 10, "hi": None, "mt": "binary"},
+                  "KXA-2": {"ev": "KXA", "st": "greater", "lo": 20, "hi": None, "mt": "binary"}}
+        b.evmeta = {}
+        held = [("KXA-1", 10.0, 70.0), ("KXA-2", -10.0, 50.0)]
+        first = b.worst_by_event(held)
+        self.assertEqual(first, b.worst_by_event(held))
+        self.assertEqual(first["KXA"][2], "strikes")
+        b.mrec = {}                                   # new records: worked out again
+        self.assertEqual(b.worst_by_event(held)["KXA"][2], "unknown")
+
+    def test_archive_confirms_an_unchanged_day_without_reading_it(self):
+        from datetime import date
+        old_arch = dash.DAY_ARCHIVE_DIR
+        dash.DAY_ARCHIVE_DIR = None
+        try:
+            y0, t0 = dash.et_midnight(date(2026, 9, 27)), dash.et_midnight(date(2026, 9, 28))
+            days = {"2026-09-27": {"s": y0, "e": t0, "ok": True, "m": {"KXA-1": _day_row(rew=1.5)}}}
+            self.assertEqual(dash.archive_days(days), ["2026-09-27"])
+            path = os.path.join(dash.day_archive_dir(), "2026-09-27.json")
+            real_open = open
+            with mock.patch("builtins.open", side_effect=lambda p, *a, **k: real_open(p, *a, **k)) as mo:
+                self.assertEqual(dash.archive_days(days), [])             # unchanged: no write
+            self.assertNotIn(path, [c.args[0] for c in mo.call_args_list])  # and no read
+            # a file changed behind the index's back is read and put right
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            self.assertEqual(dash.archive_days(days), ["2026-09-27"])
+            days["2026-09-27"]["m"]["KXA-1"] = _day_row(rew=1.75)      # a later build knows more
+            self.assertEqual(dash.archive_days(days), ["2026-09-27"])
+            self.assertEqual(dash.archive_days(days), [])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["m"]["KXA-1"], _day_row(rew=1.75))
+        finally:
+            dash.DAY_ARCHIVE_DIR = old_arch
+
+    def test_num_is_unchanged(self):
+        def old(x, dp):
+            v = round(dash._f(x), dp)
+            return int(v) if v == int(v) else v
+        for x in (0.0, -0.0, 1.0, 2.5, -3.14159, 1e-9, 123456.789, float("inf"), float("-inf"),
+                  float("nan"), None, "", "3.5", "x", 7, True, 0.0005, -0.00049):
+            for dp in (1, 2, 3):
+                self.assertEqual(repr(dash._num(x, dp)), repr(old(x, dp)), (x, dp))
+
+
 if __name__ == "__main__":
     unittest.main()
