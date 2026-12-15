@@ -103,8 +103,19 @@ when the newest is the file's) if every order predates the write, else the size 
 cheap_book size finding is a write_race WARNING under WRITE RACE's tests: (1) the run is
 under the grace after the write, (2) every order on the side was placed at or before it,
 (3) where list_history gives the entry it replaced, the same finding clears at that entry.
-An entry the newest write left as it was has no write stamp: its findings stand. The foot
-traffic trial's list has no history: its entries are judged as before.
+An entry the newest write left as it was has no write stamp: its findings stand.
+BOTH TRIALS' LISTS TOO (2026-12-15, of 4 "breach confirmed" emails overnight 12/14-15, 3 of
+them this): ca_ft_trial.py writes run-logs/<its trial>/list_history.jsonl the same way, and
+until now the trial lists merged in with no write stamp at all, so every finding on one stood
+however fresh the write. The longshot trial rewrites 55 KXTRUMPADMINLEAVE entries every 15
+min and pick_rung moves 2-5 of their sizes each run ($10/$20/$25/$30/$40 of risk by turns),
+and this audit runs at :02/:17/:32/:47 -- 19-120 s after each write. The three cheap_book
+emails of 12/15 were rungs correctly sized for the entry the write had just replaced (RVOU
+2,500 at 08:17:02Z, 26 s after the 08:16:36Z write; SDUF 1,600 at 10:47:02Z, 22 s after
+10:46:40Z; BPUL 2,000 at 11:32:02Z, 19 s after 11:31:43Z). A rung the bot does NOT fix still
+shows past the grace, and one placed AFTER the write still breaches: SBES 1,562 at 08:57:02Z
+(placed 08:56:27Z off a 10-minute-old entry, the bot's wake grace freezing its reload)
+alerts either way.
 IMM_LIMITS_AUDIT_CHEAP_RACE=0 judges cheap-side sizes as before (the fields are still
 recorded); --write-grace-secs 0 turns both lists' races off.
 
@@ -268,6 +279,9 @@ WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
 # CHEAP LIST WRITE (above): the cheap scan's record of every listing it wrote
 # (cheap_scan.write_list), beside the status dir; the tail read for its last two lines
 CHEAP_HISTORY = os.path.join("cheap-scan", "list_history.jsonl")
+# ...and each trial lister's (ca_ft_trial.py HISTORY, by its profile's "out" folder)
+CA_TRIAL_HISTORY = os.path.join("ca-ft-trial", "list_history.jsonl")
+LS_TRIAL_HISTORY = os.path.join("ls-trial", "list_history.jsonl")
 CHEAP_HISTORY_TAIL = 1 << 20
 CHEAP_KEYS = ("side", "px", "size", "stop")             # what a listing records
 STAMP_DICTS = ("usd_cap", "pace_off", "tpause")      # "since", "released", "why"'s lead stamp
@@ -399,8 +413,13 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "market_stop_file": raw("IMM_MARKET_STOP_FILE") or os.path.join(status_dir, "market_stop.json"),
         "crypto_stop_file": raw("IMM_CRYPTO_EVENT_STOP_FILE") or os.path.join(
             status_dir, "crypto_event_stop.json"),
-        # CHEAP LIST WRITE: run-logs/cheap-scan/list_history.jsonl beside run-logs/incentive-mm
+        # CHEAP LIST WRITE: run-logs/cheap-scan/list_history.jsonl beside run-logs/incentive-mm,
+        # and each trial lister's own, beside it
         "cheap_history_file": os.path.join(os.path.dirname(os.path.abspath(status_dir)), CHEAP_HISTORY),
+        "ca_trial_history_file": os.path.join(os.path.dirname(os.path.abspath(status_dir)),
+                                              CA_TRIAL_HISTORY),
+        "ls_trial_history_file": os.path.join(os.path.dirname(os.path.abspath(status_dir)),
+                                              LS_TRIAL_HISTORY),
     }
     return k
 
@@ -762,40 +781,35 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
     except OSError:
         pvd_mtime = None
     waves, skipped = load_wave_list(_load_json(pvd_path), k, file_mtime=pvd_mtime)
-    cheap_path = os.path.join(sd, CHEAP_FILE)
-    try:                                     # (before the read: CHEAP LIST WRITE's stamp)
-        cheap_mtime: Optional[float] = os.path.getmtime(cheap_path)
-    except OSError:
-        cheap_mtime = None
-    cheap_doc = _load_json(cheap_path)
-    cheap, cheap_bad = load_cheap(cheap_doc, k)
-    writes = cheap_list_writes(k.get("cheap_history_file"), (cheap_doc or {}).get("markets") or {},
-                               cheap_mtime)
-    for t, e in cheap.items():
-        wts, was = writes.get(t, (cheap_mtime, None))
-        pre = None
-        if was is not None:                  # the entry it replaced, read as the bot reads one
-            got, _ = load_cheap({"markets": {t: was}}, k)
-            pre = got.get(t)
-        e["written"], e["pre"] = wts, pre
-    for t in list(cheap):                    # a ticker on both lists keeps its wave entry
-        if t in waves:
-            cheap.pop(t)
-    # the foot traffic trial (incentive_mm CA_TRIAL_FILE): its rungs are cheap-side
-    # books too; a ticker on the wave or cheap-side list keeps that entry
-    trial, trial_bad = load_cheap(_load_json(os.path.join(sd, CA_TRIAL_FILE)), k, trial=True)
-    for t, e in trial.items():
-        if t not in waves and t not in cheap:
-            cheap[t] = e
-    for t, why in trial_bad.items():
-        cheap_bad.setdefault(t, why)
-    # ...and the longshot trial (incentive_mm LS_TRIAL_FILE), after it as the bot loads it
-    ls, ls_bad = load_cheap(_load_json(os.path.join(sd, LS_TRIAL_FILE)), k, trial="ls")
-    for t, e in ls.items():
-        if t not in waves and t not in cheap:
-            cheap[t] = e
-    for t, why in ls_bad.items():
-        cheap_bad.setdefault(t, why)
+    # Every cheap-side list the bot loads, in ITS order: the cheap scan's, then the foot
+    # traffic trial's (CA_TRIAL_FILE) and the longshot trial's (LS_TRIAL_FILE), whose rungs
+    # are cheap-side books too. A ticker on the wave list keeps its wave entry; one on an
+    # earlier list here keeps that entry. CHEAP LIST WRITE stamps every one of them from its
+    # own lister's list_history.jsonl -- the trials' listers write one each (2026-12-15).
+    cheap: Dict[str, dict] = {}
+    cheap_bad: Dict[str, str] = {}
+    for _fname, _trial, _hist in ((CHEAP_FILE, False, k.get("cheap_history_file")),
+                                  (CA_TRIAL_FILE, True, k.get("ca_trial_history_file")),
+                                  (LS_TRIAL_FILE, "ls", k.get("ls_trial_history_file"))):
+        _path = os.path.join(sd, _fname)
+        try:                                 # (before the read: CHEAP LIST WRITE's stamp)
+            _mtime: Optional[float] = os.path.getmtime(_path)
+        except OSError:
+            _mtime = None
+        _doc = _load_json(_path)
+        _got, _bad = load_cheap(_doc, k, trial=_trial)
+        _writes = cheap_list_writes(_hist, (_doc or {}).get("markets") or {}, _mtime)
+        for t, e in _got.items():
+            wts, was = _writes.get(t, (_mtime, None))
+            pre = None
+            if was is not None:              # the entry it replaced, read as the bot reads one
+                _was_got, _ = load_cheap({"markets": {t: was}}, k, trial=_trial)
+                pre = _was_got.get(t)
+            e["written"], e["pre"] = wts, pre
+            if t not in waves:
+                cheap.setdefault(t, e)
+        for t, why in _bad.items():
+            cheap_bad.setdefault(t, why)
     now_ts = now.timestamp()
     stops = load_stops(_load_json(k["market_stop_file"]), now_ts)
     cstops = {t: w for t, w in load_stops(_load_json(k["crypto_stop_file"]), now_ts).items()
