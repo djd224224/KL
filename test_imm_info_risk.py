@@ -358,6 +358,10 @@ class TestClassify(unittest.TestCase):
             ("Politics", "If the number of Republican Representatives voting Yea on the first "
              "House vote to impeach Donald Trump is at least {n} during his second term as "
              "President, then the market resolves to Yes."),
+            # the count as the strike itself (KXSENATETARIFFCOUNT)
+            ("Politics", "If {n} to 100 members of the Senate vote Yea in favor of S.J.Res.49 - "
+             "A joint resolution terminating the national emergency declared to impose global "
+             "tariffs before May 9, 2025, then the market resolves to Yes."),
         )
         for cat, rules in same:
             with self.subTest(rules=rules[:60]):

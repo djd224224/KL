@@ -261,7 +261,12 @@ _ROLL_CALL_COUNT_RE = re.compile(
     # ballot, investiture or confidence vote
     r"(?:[\w'.-]+\s+){0,2}?(?:votes?|ballots?)\b[^.]{0,160}?\b(?:roll[- ]?call|"
     r"caucus\s+(?:vote|election|ballot)|conference\s+(?:vote|election|ballot)|investiture|"
-    r"confidence\s+vote|vote\s+of\s+(?:no[- ])?confidence))", re.I)
+    r"confidence\s+vote|vote\s+of\s+(?:no[- ])?confidence))|"
+    # the count as the strike itself: "If 60 to 100 members of the Senate vote
+    # Yea" (KXSENATETARIFFCOUNT, its label taken out: "If X members of ...")
+    r"\b(?:representatives|senators|members|deputies|MPs|lawmakers|legislators)\s+"
+    r"(?:of\s+the\s+[\w.]+(?:\s+[\w.]+){0,3}?\s+)?vot(?:e|es|ed|ing)\s+"
+    r"(?:yea|nay|aye|in\s+favou?r)\b", re.I)
 _ROLL_CALL_CATS = frozenset({"Elections", "Politics", "World"})
 _NUMERIC_STRIKES =frozenset({"greater", "greater_or_equal", "less", "less_or_equal", "between"})
 _WHO_STRIKE_KEYS = ("person", "company", "entity", "candidate", "nominee", "name", "player",
