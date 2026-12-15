@@ -309,15 +309,118 @@ class TestClassify(unittest.TestCase):
                                  ticker="KXFEDDISSENT"),
                          ("hold", "one member's vote"))
 
-    def test_many_peoples_votes_stay_open(self):
-        # a COUNT of the votes is a public tally (KXFARMBILLSENATEVOTES)
+    def test_a_roll_call_count_is_held(self):
+        # Jack 2026-12-15: "going forward, dont quote markets with this shape
+        # KXJEFFRIESDEFECT, KXJEFFRIESVOTES as too much insider information" --
+        # Kalshi's own terms, labels and all
+        def ladder(title, rules, n, strike="greater_or_equal"):
+            return mk(title.format(n=n), rules.format(n=n), sub=f"At least {n}", strike=strike)
+        defect = ("Will at least {n} Democrats vote against Jeffries on the first Speaker ballot?",
+                  "If the number of Democratic Representatives who vote for a candidate other "
+                  "than Hakeem Jeffries, or vote Present, on the first roll call for Speaker of "
+                  "the House at the opening of the 120th Congress is at least {n} after Issuance "
+                  "and before Feb 1, 2027 (ET), then the market resolves to Yes.")
+        self.assertEqual(verdict("Elections", "Democrats not voting for Jeffries on the first "
+                                 "Speaker ballot", [ladder(*defect, n) for n in (2, 4, 10)],
+                                 ticker="KXJEFFRIESDEFECT"),
+                         ("hold", "a roll-call count"))
+        v = ir.classify({"title": "Democrats not voting for Jeffries", "category": "Elections"},
+                        [ladder(*defect, 4)], [], "KXJEFFRIESDEFECT")
+        self.assertEqual((v["word"], v["source"]),
+                         ("number of Democratic Representatives who vote",
+                          "2026-12-15 roll-call count (KXJEFFRIESDEFECT, KXJEFFRIESVOTES)"))
+        votes = ("Will Jeffries get at least {n} votes on the first Speaker ballot?",
+                 "If the number of votes cast for Hakeem Jeffries on the first roll call for "
+                 "Speaker of the House at the opening of the 120th Congress is at least {n} after "
+                 "Issuance and before Feb 1, 2027 (ET), then the market resolves to Yes.")
+        self.assertEqual(verdict("Elections", "Jeffries first-ballot votes for Speaker",
+                                 [ladder(*votes, n) for n in (249, 257, 260)],
+                                 ticker="KXJEFFRIESVOTES"),
+                         ("hold", "a roll-call count"))
+        # the same shape on a caucus ballot, an investiture, a confidence vote,
+        # a bill's Yea count and a party's impeachment votes
+        same = (
+            ("Elections", "If the number of ballots not cast for Hakeem Jeffries, including blank "
+             "ballots, in the House Democratic Caucus vote on its nominee for Speaker for the "
+             "120th Congress is at least {n} before Dec 1, 2026, then the market resolves to Yes."),
+            ("Elections", "If the number of votes cast for Chuck Schumer on the first ballot in "
+             "the Senate Democratic caucus election for its leader for the 120th Congress is at "
+             "least {n} after Issuance and before Jan 3, 2027 (ET), then the market resolves to Yes."),
+            ("Elections", "If the number of votes in favor of Alberto Nunez Feijoo on the first "
+             "investiture vote on his candidacy for Prime Minister of Spain in the Congress of "
+             "Deputies following the Nov 29, 2026 election is at least {n} after Issuance and "
+             "before Apr 1, 2027 (ET), then the market resolves to Yes."),
+            ("Politics", "If the number of Knesset members voting in favor of the government "
+             "proposed by Gadi Eisenkot is at least {n} in its first confidence vote after "
+             "Issuance and before Dec 15, 2026 (ET), then the market resolves to Yes."),
+            ("Politics", "If the number of Senators voting Yea on the farm bill after Issuance "
+             "and before Jan 3, 2027 (ET) is above {n}, then the market resolves to Yes."),
+            ("Politics", "If the number of Republican Representatives voting Yea on the first "
+             "House vote to impeach Donald Trump is at least {n} during his second term as "
+             "President, then the market resolves to Yes."),
+        )
+        for cat, rules in same:
+            with self.subTest(rules=rules[:60]):
+                self.assertEqual(verdict(cat, "A vote count", [ladder("Will it be {n}?", rules, n)
+                                                               for n in (3, 60)]),
+                                 ("hold", "a roll-call count"))
+        # a member's own vote keeps its own class
+        self.assertEqual(verdict("Elections", "Democrats voting for Jeffries on the first floor ballot",
+                                 [mk("Will Chris Rabb vote for Jeffries on the first Speaker ballot?",
+                                     "If Chris Rabb votes for Hakeem Jeffries on the first roll "
+                                     "call for Speaker of the House at the opening of the 120th "
+                                     "Congress after Issuance and before Feb 1, 2027 (ET), then "
+                                     "the market resolves to Yes.", sub="Chris Rabb",
+                                     strike="greater_or_equal", custom={"Strike": "Chris Rabb"})],
+                                 ticker="KXVOTEJEFFRIES"),
+                         ("hold", "one member's vote"))
+
+    def test_counts_no_members_roll_call_decides_stay_open(self):
+        # the pass or fail of the same ballot is not a count (KXJEFFRIESFIRST)
+        self.assertEqual(verdict("Elections", "Will Hakeem Jeffries be elected Speaker on the "
+                                 "first ballot?",
+                                 [mk("Will Hakeem Jeffries be elected Speaker on the first ballot "
+                                     "at the opening of the 120th Congress?",
+                                     "If Hakeem Jeffries is elected Speaker of the U.S. House of "
+                                     "Representatives on the first ballot of the Speaker election "
+                                     "at the opening of the 120th Congress after Issuance and "
+                                     "before Feb 1, 2027 (ET), then the market resolves to Yes.",
+                                     sub="Yes", strike="greater_or_equal")],
+                                 ticker="KXJEFFRIESFIRST"),
+                         ("open", "measure"))
+        # a bill's count phrased as the chamber's total, not its members' votes
         self.assertEqual(verdict("Politics", "Farm bill Senate votes",
                                  [mk("Will the farm bill get above 60 Senate votes?",
                                      "If the farm bill receives above 60 votes in the Senate "
                                      "after Issuance and before Dec 10, 2026, then the market "
-                                     "resolves to Yes.", sub="Above 60", strike="greater")],
-                                 ticker="KXFARMBILLSENATEVOTES"),
+                                     "resolves to Yes.", sub="Above 60", strike="greater")]),
                          ("open", "measure"))
+        # the public's votes, the ballots cast, a count of confirmations
+        for cat, rules in (
+                ("Elections", "If the number of votes cast for Democratic candidates for the U.S. "
+                 "House of Representatives in the 2026 general election is above {n} million, "
+                 "then the market resolves to Yes."),
+                ("Elections", "If the number of ballots cast in the Iowa Democratic caucuses is "
+                 "above {n} thousand, then the market resolves to Yes."),
+                ("Politics", "If the number of civilian nominees confirmed by the Senate is at "
+                 "least {n} after Issuance and before the 119th Congress ends on Jan 3, 2027, "
+                 "then the market resolves to Yes.")):
+            with self.subTest(rules=rules[:60]):
+                self.assertEqual(verdict(cat, "A count", [mk(f"Above {n}?", rules.format(n=n),
+                                                             sub=f"Above {n}", strike="greater")
+                                                          for n in (40, 80)]),
+                                 ("open", "measure"))
+        # a committee's count outside a political category is not this class
+        # (KXFOMCDISSENTCOUNT: the FOMC meets at a set time)
+        self.assertNotEqual(verdict("Economics", "FOMC dissent count",
+                                    [mk("Will at least 2 members dissent?",
+                                        "If the number of FOMC members who vote against the "
+                                        "policy action at the January 2027 meeting is at least 2, "
+                                        "then the market resolves to Yes.", sub="At least 2",
+                                        strike="greater_or_equal")])[1],
+                            "a roll-call count")
+
+    def test_many_peoples_votes_stay_open(self):
         # a country's or a party's members' vote: the label is not the voter
         self.assertEqual(verdict("Elections", "Will Switzerland vote to lift its ban on new nuclear plants?",
                                  [mk("Will Switzerland vote to lift its ban on new nuclear plants?",
