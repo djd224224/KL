@@ -15290,6 +15290,24 @@ PVD_CLOSE_CLAMP_C = _env_float("IMM_PVD_CLOSE_CLAMP_C", 5.0)
 # flat 5c over 16 days (no reach at all: +$179 with 15 held). IMM_PVD_CLOSE_FRAC=0 = the
 # flat 5c again.
 PVD_CLOSE_FRAC = max(0.0, _env_float("IMM_PVD_CLOSE_FRAC", 0.40))
+# THE 40% LINE ON THE CHEAP SIDE, EITHER WAY (Jack 2026-12-15: "yes build it", of "on the
+# closing side, take 40% of the YES price for longs too"). The line above took 40% of what the
+# closing ORDER ties up: a bid's price, an ask's 100 - price. That binds a short's buy-back bid
+# at 3c (1.2c) but never a long's sell-back ask at 3-12c: the ask reads as a 88-97c contract,
+# so the flat 5c held. KXDPRESPRIMARY-28NY-REMA 12/15: long 1,318 @5.9c (a bid that followed a
+# pumped 5-6c book; the national nomination market sat at 2.3-2.4c all day), usual ask 6.5c,
+# bound 1.5c; at 21:00Z the ask side fell to 2.7c, the wave unwind followed it there and was
+# lifted at 21:07Z, -$42.18. A close now reaches 40% of the CHEAPER side's price at the usual
+# price, min(usual, 100 - usual): the long's ask at 6.5c reaches 2.6c (bound 3.9c), a short's
+# bid at 3c 1.2c as before, a long's ask at 97c 1.2c as before, and a short's buy-back bid at
+# 97c (a cheap NO held) 1.2c, not 5c. Adding sides keep the cash-cost line (pvd_off_usual_line).
+# Replay 11/28-12/15 (the 11/28 model: a capped close fills in full at the first later print
+# at its bound, else it is held at today's mid): 119 cheap long closes, 11 under the clamp with
+# a logged usual price, 3 change, all D primaries -- CA-PBUT 11/29 +$11.60 (filled 12/01),
+# AL-AOC 12/15 +$2.40 and NY-REMA +$19.77 (held) -- +$33.77 MODELLED; the mirror (short
+# closes over 87.5c) had one close under the clamp in the window, before the 40% line.
+# IMM_PVD_CLOSE_CHEAP_SIDE=0 = the order's cash cost again.
+PVD_CLOSE_CHEAP_SIDE = os.environ.get("IMM_PVD_CLOSE_CHEAP_SIDE", "1") == "1"
 # OFF-USUAL SIZE FOR BIG SIDES OFF THE LIST (Jack 2026-11-08: "Port for big
 # sides"). A 24-day replay of the rule on the book outside the waves (10/16-
 # 11/08, 8,096 fills): fills 10c+ off their usual price marked -4.0c a contract
@@ -15574,6 +15592,23 @@ def pvd_decided_side(last: Optional[float]) -> Optional[str]:
     return None
 
 
+def pvd_close_reach(side: str, usual: float, off_c: float, frac: float = 0.0) -> float:
+    """How far (cents) THE CLOSE CLAMP lets the side that reduces a position rest
+    past its usual price toward the taker: `off_c` (PVD_CLOSE_CLAMP_C, 5c), or
+    with `frac` > 0 the smaller of that and `frac` x the CHEAPER side's price at
+    the usual price, min(usual, 100 - usual) (PVD_CLOSE_CHEAP_SIDE, Jack
+    2026-12-15). With PVD_CLOSE_CHEAP_SIDE off, the closing order's own cash
+    cost as on 11/28 (pvd_off_usual_line: a bid's price, an ask's 100 - price)."""
+    if not PVD_CLOSE_CHEAP_SIDE:
+        return pvd_off_usual_line(side, float(usual), float(off_c), frac)
+    off_c = float(off_c)
+    if frac and frac > 0:
+        cheap = min(float(usual), 100.0 - float(usual))
+        if cheap > 0:
+            return min(off_c, float(frac) * cheap)
+    return off_c
+
+
 def pvd_close_bound(side: str, usual: Optional[float], cost: Optional[float],
                     off_c: float, frac: float = 0.0) -> Optional[float]:
     """THE CLOSE CLAMP's bound for the side that reduces a position: no more
@@ -15583,11 +15618,12 @@ def pvd_close_bound(side: str, usual: Optional[float], cost: Optional[float],
     (Jack 2026-11-08: "change to 5c instead of 3c. or if it's breakeven or
     better, it can rest there."). With `frac` > 0 (PVD_CLOSE_FRAC, Jack
     2026-11-28: "40% line") the reach is the smaller of `off_c` and `frac` x
-    one contract's cost at the usual price (pvd_off_usual_line: a bid's usual
-    bid, 100 - an ask's usual ask). None with no usual price."""
+    the cheaper side's price at the usual price, min(usual, 100 - usual)
+    (pvd_close_reach; Jack 2026-12-15 "yes build it": a long's sell-back ask at
+    6.5c reaches 2.6c, not 5c). None with no usual price."""
     if usual is None:
         return None
-    reach = pvd_off_usual_line(side, float(usual), float(off_c), frac)
+    reach = pvd_close_reach(side, float(usual), float(off_c), frac)
     b = float(usual) + reach if side == "bid" else float(usual) - reach
     if cost is not None and cost > 0:
         b = max(b, float(cost)) if side == "bid" else min(b, float(cost))
@@ -15748,8 +15784,9 @@ def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
     where that reaches further -- re-priced at the bound (pvd_close_bound,
     pvd_clamp_at); with no usual price a closing rung rests past the limits
     only at breakeven or better. The reach is also no more than `close_frac`
-    (default pvd_close_frac(ticker): PVD_CLOSE_FRAC, 40%) of one contract's
-    cost at the usual price (Jack 2026-11-28: "40% line"). "dry" changes
+    (default pvd_close_frac(ticker): PVD_CLOSE_FRAC, 40%) of the cheaper
+    side's price at the usual price (Jack 2026-11-28: "40% line"; the cheaper
+    side, pvd_close_reach, 2026-12-15). "dry" changes
     nothing here (the caller logs what it would do)."""
     bmax, amin = pvd_limits(entry, last, ticker)
     lo, hi = entry.get("pmin", PVD_PRICE_MIN), entry.get("pmax", PVD_PRICE_MAX)
@@ -55874,7 +55911,7 @@ class IncentiveMarketMaker:
         if n != self._wave_unwind_noted:
             self._wave_unwind_noted = n
             log(f"{self.tag} wave unwind: {n} held wave market(s) outside the selection "
-                f"unwind within {PVD_CLOSE_CLAMP_C:g}c of their usual price (or {PVD_CLOSE_FRAC:.0%} of a cheap close's cost, if less) or at cost, never "
+                f"unwind within {PVD_CLOSE_CLAMP_C:g}c of their usual price (or {PVD_CLOSE_FRAC:.0%} of {'the cheaper side' + chr(39) + 's price' if PVD_CLOSE_CHEAP_SIDE else 'a cheap close' + chr(39) + 's cost'}, if less) or at cost, never "
                 f"leading (at cost until a usual price exists) ({len(want)} held)"
                 if not UNWIND_WAVES_AT_COST else
                 f"{self.tag} wave unwind: {n} held wave market(s) outside the selection "
@@ -59886,7 +59923,7 @@ class IncentiveMarketMaker:
                         _u_ck = (mq[0].book_side, round(_u_p, 2), int(mq[0].count)) if _u_past else None
                         if _u_ck != self._unwind_past_cost_noted.get(t):
                             if _u_ck is not None:
-                                _u_rch = (PVD_CLOSE_CLAMP_C if _u_usual is None else pvd_off_usual_line(
+                                _u_rch = (PVD_CLOSE_CLAMP_C if _u_usual is None else pvd_close_reach(
                                     _u_side, float(_u_usual), PVD_CLOSE_CLAMP_C, pvd_close_frac(t)))
                                 log(f"{self.tag} wave unwind {t}: {_u_ck[0]} {_u_ck[2]} @ {_u_ck[1]:g}c "
                                     f"past cost {float(_u_cost):.1f}c -- bound {_u_be}c (usual "
@@ -65205,8 +65242,13 @@ class IncentiveMarketMaker:
                f"max(usual + {PVD_CLOSE_CLAMP_C:g}, cost), an ask >= min(usual - {PVD_CLOSE_CLAMP_C:g}, "
                f"cost), re-priced at that bound); no usual price: past the limits only at breakeven "
                f"or better"
-               + (f"; the reach is also at most {PVD_CLOSE_FRAC:.0%} of one contract's cost at the "
-                  f"usual price (2026-11-28: 1.2c on a 3c bid; not the FX / crypto event ladders)"
+               + ((f"; the reach is also at most {PVD_CLOSE_FRAC:.0%} of the cheaper side's price "
+                   f"at the usual price, min(usual, 100 - usual) (2026-11-28 + 2026-12-15: 1.2c on a "
+                   f"3c bid, 2.6c on a long's 6.5c ask; not the FX / crypto event ladders)"
+                   if PVD_CLOSE_CHEAP_SIDE else
+                   f"; the reach is also at most {PVD_CLOSE_FRAC:.0%} of one contract's cost at the "
+                   f"usual price (2026-11-28: 1.2c on a 3c bid; not the FX / crypto event ladders; "
+                   f"IMM_PVD_CLOSE_CHEAP_SIDE=0)")
                   if PVD_CLOSE_FRAC > 0 else "")
                + ("" if PVD_CLOSE_CLAMP_MODE == "on" else " (dry: logged, nothing re-priced)")
                if PVD_CLOSE_CLAMP_MODE in ("on", "dry") else " (the 11/04 closing exemption as was)"))
@@ -65268,7 +65310,7 @@ class IncentiveMarketMaker:
                   ", positions included (IMM_UNWIND_WAVES_HELD=0)")
                if UNWIND_WAVES_EXEMPT_NEW else
                "every listed wave (IMM_UNWIND_WAVES_EXEMPT_NEW=0)")
-            + (f"; unwind price (2026-11-12): within {PVD_CLOSE_CLAMP_C:g}c (or {PVD_CLOSE_FRAC:.0%} of a cheap close's cost, if less) of the side's "
+            + (f"; unwind price (2026-11-12): within {PVD_CLOSE_CLAMP_C:g}c (or {PVD_CLOSE_FRAC:.0%} of {'the cheaper side' + chr(39) + 's price' if PVD_CLOSE_CHEAP_SIDE else 'a cheap close' + chr(39) + 's cost'}, if less) of the side's "
                f"{PVD_OFF_USUAL_HOURS:g}h usual external price or at cost, never leading the "
                f"best outside {UNWIND_NO_LEAD_MIN:.0f}+ lot; at cost until a usual price exists"
                if not UNWIND_WAVES_AT_COST else
