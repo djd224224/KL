@@ -207,6 +207,38 @@ class BatchPlanTests(unittest.TestCase):
         self.assertEqual([x["sha"] for x in take], ["1", "2", "3"])
         self.assertEqual(wait, [])
 
+    def test_a_changes_own_times_plan_the_modules_no_batch_has_run(self):
+        """TIMING NEW MODULES (Jack 2026-12-15: "a")."""
+        times = {"test_a": [100.0]}
+        q = [{"sha": "1", "tests": ["test_a", "test_n"], "secs": {"test_a": 5.0, "test_n": 7.0}},
+             {"sha": "2", "tests": ["test_n", "test_m"], "secs": {"test_n": 12.0, "test_m": True}},
+             {"sha": "3", "tests": ["test_o"]}]
+        t = kl_ship.plan_times(q, times)
+        self.assertEqual(t["test_a"], [100.0])                    # a batch's own run wins
+        self.assertEqual(t["test_n"], [12.0])                     # the longer of two changes' runs
+        self.assertNotIn("test_m", t)                             # not a time: the guess plans it
+        self.assertEqual(kl_ship.plan_times(q, t), t)             # idempotent
+        self.assertEqual(kl_ship.module_secs(t, "test_o"), kl_ship.TEST_S_DEFAULT)
+        self.assertEqual(times, {"test_a": [100.0]})              # the batch runs' times untouched
+        # 12/15: 30 small never-batched modules, on the guess 60 + 1.25 x 30 x 60 = 2,310 s, more
+        # than any window (minute 25 to 54: 1,800 s); timed at 5 s each, 60 + 1.25 x 150 = 248 s
+        mods = [f"test_n{i:02d}" for i in range(30)]
+        guessed = [{"sha": "4", "tests": mods}]
+        timed = [{"sha": "4", "tests": mods, "secs": {m: 5.0 for m in mods}}]
+        self.assertEqual(kl_ship.batch_start_min(guessed, {}), 25)
+        self.assertEqual(kl_ship.fit_batch(guessed, 1800.0, {})[0], [])
+        self.assertEqual(kl_ship.batch_start_min(timed, {}), 45)
+        self.assertEqual([x["sha"] for x in kl_ship.fit_batch(timed, 1800.0, {})[0]], ["4"])
+
+    def test_the_queue_view_plans_with_the_entries_own_times(self):
+        kl_ship.queue_update(self.ship, lambda q: q["entries"].append(
+            {"sha": "a" * 40, "tests": ["test_a", "test_b"], "restart": True,
+             "at": "2026-12-15T20:00:00+00:00", "secs": {"test_a": 4.0, "test_b": 8.0}}))
+        lines = []
+        kl_ship.show_queue(self.ship, out=lines.append)
+        # 60 + 1.25 x 12 = 75 s (on the guess: 60 + 1.25 x 120 = 210 s)
+        self.assertIn("plan: 2 module(s), ~1 min", "\n".join(lines))
+
 
 class BotModulesTests(Base):
     def test_imports_found_top_level_and_lazy(self):
@@ -840,6 +872,7 @@ class BatchTests(Base):
     def land(self, sha, tests="test_a", **kw):
         kw.setdefault("restart_runner", self.runner)
         kw.setdefault("test_runner", self.fake_tests)
+        kw.setdefault("time_modules", False)            # the timing tests turn it on
         return kl_ship.land(self.repo.live, sha, clock=self.clock.now, sleep=self.clock.sleep,
                             ship_dir=self.ship, out=self.out, tests=tests, **kw)
 
@@ -1037,6 +1070,94 @@ class BatchTests(Base):
         self.assertIn("more than any window has: land it with --now", self.text())
         self.assertIn(f"not landed in {kl_ship.BATCH_MAX_WINDOWS} windows", self.text())
         self.assertEqual(self.queue()["entries"], [])
+
+    # ------------------------------------------------------------ timing new modules
+
+    def _read(self, wt, f):
+        with open(os.path.join(wt, f), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_never_batched_modules_are_timed_on_the_changes_own_code_before_it_queues(self):
+        """TIMING NEW MODULES (Jack 2026-12-15: "a")."""
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.repo.commit_on_live("tool.py", "Z = 9\n")        # main moved: the batch tests a merge
+        self.set_times({"test_b": [30.0]})                     # a batch ran it: not timed again
+        timed, seen = [], []
+
+        def timer(wt, m):
+            timed.append((m, os.path.basename(wt), self._read(wt, "imm_helper.py"),
+                          self._read(wt, "tool.py")))
+            self.clock.t += timedelta(seconds={"test_a": 4, "test_x": 9}[m])
+            return 0
+        self.clock.on_sleep = lambda: seen.append([dict(e) for e in self.queue()["entries"]])
+        self.assertEqual(self.land(a, tests="test_a test_b test_x", time_modules=True,
+                                   time_runner=timer), kl_ship.EXIT_OK, self.text())
+        self.assertEqual([x[0] for x in timed], ["test_a", "test_x"])     # in order, one at a time
+        for _, name, helper, tool in timed:
+            self.assertTrue(name.startswith(kl_ship.TIME_WORKTREE_PREFIX), name)
+            self.assertEqual(helper, "Y = 3\n")                           # the change's own code
+            self.assertNotEqual(tool, "Z = 9\n")                          # not main's, not a merge
+        self.assertEqual(seen[0][0]["secs"], {"test_a": 4.0, "test_x": 9.0})
+        self.assertIn("  test_a: 4 s", self.text())
+        self.assertIn("  test_x: 9 s", self.text())
+        self.assertIn("its own 3 module(s) plan at ~2 min (~4 min on the guess)", self.text())
+        # the batch planned on them: 60 + 1.25 x (4 + 30 + 9) = 114 s
+        self.assertIn("window batch plan: 3 module(s), ~2 min planned", self.text())
+        self.assertEqual([m for m, _ in self.ran], ["test_a", "test_b", "test_x"])  # the batch's own
+        self.assertTrue(self.contains(a))
+        wts = os.path.join(self.repo.live, ".claude", "worktrees")
+        self.assertEqual([n for n in os.listdir(wts) if n.startswith(kl_ship.TIME_WORKTREE_PREFIX)], [])
+        self.assertNotIn(kl_ship.TIME_WORKTREE_PREFIX, sh(self.repo.live, "worktree", "list"))
+
+    def _many(self, n=30):
+        mods = [f"test_n{i:02d}" for i in range(n)]
+        a = self.repo.change({**{f"{m}.py": "" for m in mods}, "imm_helper.py": "Y = 3\n"})
+        self.repo.commit_on_live("tool.py", "Z = 9\n")
+        return a, " ".join(mods)
+
+    def test_twelve_fifteen_a_long_list_of_small_new_modules_lands_in_its_hour(self):
+        """12/15: 23 modules, 14 never batched, planned at 31 min on the 60 s guess (they ran in
+        ~6.5 min one at a time): refused after 3 windows. Timed first, 30 such modules land in
+        their own hour."""
+        a, mods = self._many()
+        self.test_minutes = 5 / 60.0                           # the batch's runs: 5 s each
+
+        def timer(wt, m):
+            self.clock.t += timedelta(seconds=5)
+            return 0
+        self.assertEqual(self.land(a, tests=mods, time_modules=True, time_runner=timer),
+                         kl_ship.EXIT_OK, self.text())
+        self.assertTrue(self.contains(a))
+        self.assertEqual(self.clock.t.hour, 23)                 # its own hour
+        self.assertIn("its own 30 module(s) plan at ~4 min (~38 min on the guess)", self.text())
+        self.assertIn("window batch plan: 30 module(s), ~4 min planned", self.text())
+        self.assertEqual(len(self.ran), 30)                     # each once, on the merge
+
+    def test_twelve_fifteen_without_the_timing_no_window_takes_it(self):
+        a, mods = self._many()
+        self.assertEqual(self.land(a, tests=mods), kl_ship.EXIT_REFUSED, self.text())
+        self.assertFalse(self.contains(a))
+        self.assertEqual(self.ran, [])
+        self.assertIn("more than any window has", self.text())
+        self.assertIn(f"not landed in {kl_ship.BATCH_MAX_WINDOWS} windows", self.text())
+
+    def test_a_module_failing_on_its_own_code_refuses_before_it_queues(self):
+        """Alone on top of main the batch would land it untested: a failure seen while timing
+        refuses the land, as a failure on the batch holds the change."""
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+
+        def timer(wt, m):
+            return {"test_a": 1, "test_x": 124}.get(m, 0)
+        self.assertEqual(self.land(a, tests="test_a test_b test_x", time_modules=True,
+                                   time_runner=timer), kl_ship.EXIT_REFUSED, self.text())
+        self.assertIn("test_a (exit 1), test_x (exit 124, timed out) failed on "
+                      f"{a[:7]}'s own code before it queued", self.text())
+        self.assertIn("  test_a: 0 s, FAILED (exit 1)", self.text())
+        self.assertFalse(self.contains(a))
+        self.assertEqual(self.ran, [])                          # no batch ran
+        self.assertEqual(self.queue()["entries"], [])           # it never queued
+        self.assertFalse(kl_ship.wait_lock(self.ship, a).held_elsewhere())
+        self.assertFalse(self.rows()[-1]["ok"])
 
     # ------------------------------------------------------------ the batch plan
 

@@ -56,6 +56,15 @@ line there. Fixed at minute 45 the batch had 10 minutes, and the 07:50 and 08:50
 12/12 (6 changes, 14-18 modules, ~11+ min run one by one) ran out of time and landed nothing,
 twice, while the queue only grew: three --now landings that day got the changes out.
 
+TIMING NEW MODULES (Jack 2026-12-15: "a"). Before a --tests change joins the queue, each of its
+modules no batch has run yet is run once on the change's own commit -- a fresh worktree, one at a
+time, the batch's own runner -- and that time plans it in place of the plan's guess (60 s,
+TEST_S_DEFAULT). The guess priced 14 never-batched modules of the 12/15 toxic-fill change at
+17.5 min (they ran in ~1.5 one at a time) and its 23-module plan at 31 min, more than any window
+holds: it waited 3 windows and was refused. A module is only timed when a batch runs it, so it never would
+have been. The time rides on the change's queue entry; a batch's own runs replace it. A module
+that fails or times out there refuses the land (exit 2), as a failure on the batch holds it.
+
 THE SCAN. The repo is PUBLIC (github.com, origin). Before any push the range GitHub
 lacks is scanned: added lines for private-key blocks, cloud/API token shapes, long
 base64 runs, secrets assigned as literals, email addresses, and fragments of the key
@@ -480,7 +489,8 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
          clock: Callable[[], datetime] = now_utc, sleep: Callable[[float], None] = time.sleep,
          restart_runner: Optional[Callable[[str, bool, Out], int]] = None,
          ship_dir: Optional[str] = None, out: Out = print, tests=None,
-         test_runner: Optional[Callable[[str, str], int]] = None) -> int:
+         test_runner: Optional[Callable[[str, str], int]] = None, time_modules: bool = True,
+         time_runner: Optional[Callable[[str, str], int]] = None) -> int:
     ship_dir = ship_dir or SHIP_DIR
     p = plan_landing(repo, sha, allow_delete)
     tests = parse_tests(tests)
@@ -511,7 +521,8 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
             runner = test_runner or (lambda wt, m: run_test_module(wt, m, ship_dir))
             return _land_queued(repo, p, ch, tests, clock=clock, sleep=sleep, ship_dir=ship_dir,
                                 out=out, test_runner=runner, restart=restart,
-                                restart_runner=restart_runner, refused=refused)
+                                restart_runner=restart_runner, refused=refused,
+                                time_runner=(time_runner or runner) if time_modules else None)
     if p["problems"]:
         return refused(p["problems"])
     print_plan(p, out)
@@ -614,6 +625,9 @@ def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, 
 #   the next window, first in line there. Still out of time by minute 54 (a plan short of the
 #   run: the run's times are kept, so the next plan is longer): everything waits for the next
 #   window (BATCH_MAX_WINDOWS at most).
+# - TIMING NEW MODULES (12/15): a module no batch has run is timed once on the change's own code
+#   before it queues (time_new_modules), so the plan never rests on the 60 s guess; a failure
+#   there refuses the land.
 # - While the batch is built and landed, every other landing waits for the batch lock, so main
 #   cannot move under it; a change waiting in the queue whose kl_ship process has gone is
 #   dropped, never landed unwatched.
@@ -632,6 +646,8 @@ TEST_S_SEED = {"test_incentive_mm": 270.0, "test_imm_test_sandbox": 170.0, "test
                "test_risk_daemon": 40.0, "test_pvd_scan_budget": 40.0, "test_pvd_scan_left_out": 40.0,
                "test_imm_quote_gaps": 40.0, "test_pvd_scan_held": 30.0,
                "test_imm_earnings_overrides": 30.0}
+TIME_WORKTREE_PREFIX = "kl-ship-time-"    # the pre-queue timing's worktrees (a batch's are kl-ship-batch-)
+TIME_WORKTREE_STALE_S = 24 * 3600         # one a killed kl_ship left: no timing runs this long
 BATCH_POLL_S = 20.0
 BATCH_LOCK_WAIT_S = 35 * 60   # a batch from minute 25 holds the landing lock until it lands (50-54)
 BATCH_MAX_WINDOWS = 3
@@ -763,6 +779,22 @@ def module_secs(times: Dict[str, List[float]], module: str) -> float:
     return max(runs) if runs else TEST_S_SEED.get(module, TEST_S_DEFAULT)
 
 
+def plan_times(entries: Sequence[Dict], times: Dict[str, List[float]]) -> Dict[str, List[float]]:
+    """TIMING NEW MODULES: the batch runs' times, plus each queued change's own run ("secs" on its
+    entry) of a module no batch has run yet -- the longest when two changes timed it. A batch's
+    run always wins. Idempotent."""
+    out = dict(times)
+    for e in entries:
+        secs = e.get("secs")
+        if not isinstance(secs, dict):
+            continue
+        for m, s in secs.items():
+            if times.get(m) or isinstance(s, bool) or not isinstance(s, (int, float)) or s < 0:
+                continue
+            out[m] = [max([float(s)] + list(out.get(m) or []))]
+    return out
+
+
 def batch_modules(entries: Sequence[Dict]) -> List[str]:
     """The union of the entries' test modules, in queue order."""
     mods: List[str] = []
@@ -780,7 +812,7 @@ def plan_secs(modules: Sequence[str], times: Dict[str, List[float]]) -> float:
 def batch_start_min(entries: Sequence[Dict], times: Dict[str, List[float]]) -> int:
     """The minute the batch starts so its planned tests are done by minute 50: minute 45 at the
     latest, BATCH_EARLIEST_MIN at the earliest."""
-    need_min = -(-plan_secs(batch_modules(entries), times) // 60)       # ceil
+    need_min = -(-plan_secs(batch_modules(entries), plan_times(entries, times)) // 60)  # ceil
     return int(max(BATCH_EARLIEST_MIN, min(BATCH_START_MIN, WINDOW_FIRST_MIN - need_min)))
 
 
@@ -789,6 +821,7 @@ def fit_batch(entries: Sequence[Dict], budget_s: float,
     """(the entries the batch takes, the ones that wait): oldest first, each taken while the
     union of the taken ones' modules is planned to run inside budget_s; one that doesn't fit
     waits (a later one whose modules do still fits)."""
+    times = plan_times(entries, times)
     take: List[Dict] = []
     wait: List[Dict] = []
     for e in entries:
@@ -915,6 +948,65 @@ def run_test_module(wt: str, module: str, log_dir: Optional[str] = None) -> int:
         with open(os.path.join(log_dir, f"batch_test_{module}.txt"), "w", encoding="utf-8") as f:
             f.write(tail)
     return rc
+
+
+def _time_worktree(repo: str, sha: str) -> str:
+    """A fresh folder for the pre-queue timing's worktree, beside the batch's (the tests find the
+    same files beside them). Timing worktrees a killed kl_ship left a day ago are removed."""
+    d = os.path.join(repo, ".claude", "worktrees")
+    os.makedirs(d, exist_ok=True)
+    for name in os.listdir(d):
+        if not name.startswith(TIME_WORKTREE_PREFIX):
+            continue
+        p = os.path.join(d, name)
+        try:
+            stale = time.time() - os.path.getmtime(p) > TIME_WORKTREE_STALE_S
+        except OSError:
+            continue
+        if stale:
+            git(repo, "worktree", "remove", "--force", p, check=False)
+            shutil.rmtree(p, ignore_errors=True)
+    git(repo, "worktree", "prune", check=False)
+    return os.path.join(d, f"{TIME_WORKTREE_PREFIX}{sha[:7]}-{os.getpid()}")
+
+
+def time_new_modules(repo: str, sha: str, tests: Sequence[str], times: Dict[str, List[float]], *,
+                     clock: Callable[[], datetime], runner: Callable[[str, str], int],
+                     out: Out) -> Tuple[Dict[str, float], List[str]]:
+    """TIMING NEW MODULES (Jack 2026-12-15: "a"): ({module: seconds}, [failures]) for each of
+    `tests` no batch has run yet -- each run once, one at a time, on the change's own commit in a
+    fresh worktree, by the batch's own runner. Every run's time is kept, as the batch keeps its
+    runs'; a failure (or the runner's timeout) is listed."""
+    new = [m for m in tests if not times.get(m)]
+    secs: Dict[str, float] = {}
+    failed: List[str] = []
+    if not new:
+        return secs, failed
+    wt = _time_worktree(repo, sha)
+    if os.path.lexists(wt):
+        git(repo, "worktree", "remove", "--force", wt, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        git(repo, "worktree", "prune", check=False)
+    out(f"timing {len(new)} module(s) no batch has run yet (the plan can only guess them), "
+        f"on {sha[:7]}'s own code, one at a time:")
+    git(repo, "worktree", "add", "--detach", "--quiet", wt, sha)
+    try:
+        for m in new:
+            t1 = clock()
+            rc = runner(wt, m)
+            secs[m] = round(max(0.0, (clock() - t1).total_seconds()), 1)
+            if rc != 0:
+                failed.append(f"{m} (exit {rc}{', timed out' if rc == 124 else ''})")
+            out(f"  {m}: {secs[m]:.0f} s" + ("" if rc == 0 else f", FAILED (exit {rc})"))
+    finally:
+        git(repo, "worktree", "remove", "--force", wt, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        git(repo, "worktree", "prune", check=False)
+    guess = plan_secs(tests, times)
+    timed = plan_secs(tests, plan_times([{"secs": secs}], times))
+    out(f"  its own {len(tests)} module(s) plan at ~{timed / 60:.0f} min "
+        f"(~{guess / 60:.0f} min on the guess)")
+    return secs, failed
 
 
 def _batch_worktree(repo: str) -> str:
@@ -1055,7 +1147,7 @@ def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callabl
     out(f"window batch {wid}: {len(entries)} change(s) queued: "
         f"{', '.join(e['sha'][:7] for e in entries)}")
     # THE BATCH PLAN: oldest first while the tests fit before minute 54; the rest wait
-    times = test_times(ship_dir)
+    times = plan_times(entries, test_times(ship_dir))
     budget = (window_end(t0) - clock()).total_seconds()
     take, wait = fit_batch(entries, budget, times)
     if not take and head and is_ancestor(repo, head, entries[0]["sha"]):
@@ -1146,7 +1238,8 @@ def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callabl
 
 
 def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep, ship_dir: str,
-                 out: Out, test_runner, restart: bool, restart_runner, refused) -> int:
+                 out: Out, test_runner, restart: bool, restart_runner, refused,
+                 time_runner=None) -> int:
     """A bot change with --tests: queue it for the window's batch and wait for its outcome,
     building the batch itself when it is the first waiting process to take the batch lock."""
     full = p["sha"]
@@ -1160,12 +1253,26 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
     ws = wave_skill_line(wave_skill_check(repo, ch["base"], full,
                                           ch["added"] + ch["modified"] + ch["deleted"]))
     try:
+        # TIMING NEW MODULES (Jack 2026-12-15: "a"): the modules no batch has run, on its own code
+        secs: Dict[str, float] = {}
+        if time_runner is not None:
+            secs, failed = time_new_modules(repo, full, tests, test_times(ship_dir), clock=clock,
+                                            runner=time_runner, out=out)
+            if failed:
+                return refused([f"{', '.join(failed)} failed on {full[:7]}'s own code before it "
+                                f"queued (log: batch_test_<module>.txt in the ship folder): fix it, "
+                                f"test again, land again"], (clock() - t0).total_seconds())
+        t_q = clock()
+
         def put(q: Dict) -> None:
             q["entries"] = [x for x in q["entries"] if x["sha"] != full]
-            q["entries"].append({"sha": full, "tests": tests, "restart": restart,
-                                 "at": t0.isoformat(timespec="seconds")})
+            e = {"sha": full, "tests": tests, "restart": restart,
+                 "at": t_q.isoformat(timespec="seconds")}
+            if secs:
+                e["secs"] = secs
+            q["entries"].append(e)
             q["outcomes"].pop(full, None)
-        queue_update(ship_dir, put, t0)
+        queue_update(ship_dir, put, t_q)
         q0 = queue_read(ship_dir)
         out(f"queued for the landing window's batch with {len(tests)} test module(s): "
             f"{' '.join(tests)}; the batch is built from ET minute "
@@ -1252,10 +1359,11 @@ def show_queue(ship_dir: str, out: Out = print) -> int:
     q = queue_read(ship_dir)
     out(f"queued for the window's batch: {len(q['entries'])}")
     if q["entries"]:
-        times = test_times(ship_dir)
+        times = plan_times(q["entries"], test_times(ship_dir))
         mods = batch_modules(q["entries"])
         out(f"  plan: {len(mods)} module(s), ~{plan_secs(mods, times) / 60:.0f} min "
-            f"(each module's longest recent run x{BATCH_MARGIN}); the batch starts at ET minute "
+            f"(each module's longest recent batch run, else its change's own run before it "
+            f"queued, x{BATCH_MARGIN}); the batch starts at ET minute "
             f"{batch_start_min(q['entries'], times)}")
     for e in q["entries"]:
         alive = wait_lock(ship_dir, e["sha"]).held_elsewhere()

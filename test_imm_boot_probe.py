@@ -153,6 +153,17 @@ class TestRegisterScripts(unittest.TestCase):
                     if L.strip().startswith("exit ") and "$code" not in L]
             self.assertEqual(bare, [], f"{name}: bare exit on line(s) {bare}")
 
+    def test_an_empty_description_is_not_passed_through(self):
+        """AN EMPTY DESCRIPTION IS NOT A DESCRIPTION: "KL incentive_mm" carries none, and
+        Register-ScheduledTask rejects -Description "". Passing the task's own description
+        straight through failed AFTER every guard had passed (2026-12-15)."""
+        s = self._read("register_imm_boot_trigger.ps1")
+        self.assertIn("IsNullOrWhiteSpace", s)
+        self.assertIn("function New-RegArgs", s)
+        # both registration calls must splat, not pass -Description blindly
+        self.assertNotIn("-Description $task.Description", s)
+        self.assertEqual(s.count("Register-ScheduledTask @reg"), 2)
+
     def test_the_trigger_script_is_gated_and_revertible(self):
         s = self._read("register_imm_boot_trigger.ps1")
         self.assertIn("last.json", s)                  # the probe gate
