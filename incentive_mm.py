@@ -6152,6 +6152,38 @@ def ws_fast_exempt(series: str) -> bool:
     IMM_WS_FAST_EXEMPT prefix; none by default.)"""
     return bool(WS_FAST_EXEMPT) and series.startswith(WS_FAST_EXEMPT)
 
+# UNWIND ORDERS PULLED AT ANY GAP (Jack 2026-12-15: "Yes, build option 1", to
+# pulling an unwind order the moment it is left ahead, after "why are these
+# resting alone at top of books? it should not KXBTCEVENT-18DEC260330").
+# That event's program ended 12/13; the 12/11-12/12 fills left the bot short
+# 1,946-2,151 YES on four strikes, and their buy-back bids (NO LEAD: never
+# better than the best external bid with UNWIND_NO_LEAD_MIN+ contracts) joined
+# one other maker's 500-lot bids, which move with BTC. Each time that maker
+# stepped down our 2,000-lot bid sat alone on top until the next requote:
+# 00:00-19:38Z 12/15, 350 times, 295 min in all (median 16-21 s, longest
+# 18.5 min, up to 39c ahead; T47000 and T48000 then bid over our own fair).
+# The WS fast cancel saw each within a second, but the narrow gate
+# (WS_FAST_MIN_GAP_C, 10c live) left all but the widest dry.
+# Now an UNWIND ORDER -- the order on a market's reducing side the quote loop
+# built as its unwind (UNWIND ONLY and the waves' unwind under NO LEAD, UNWIND
+# AT MARKET, the cheap $100-stop / at-cap unwind) -- is judged between cycles
+# by its own rule: ahead once it is better than the best EXTERNAL price on its
+# side holding UNWIND_NO_LEAD_MIN+ contracts (our own netted out; a smaller
+# lot does not set the price, so a 5-lot beside it does not keep it), and
+# pulled at ANY gap, the narrow gate aside. With no such price on its side
+# (nothing to join: it prices as before) it is never pulled. Same two looks,
+# young / pad rules, arms and per-minute budget as every fast cancel; its
+# ws_stale lines say "unwind": true and its cancel by="unwind". The next
+# regular cycle re-places it at the new price: an unwind pull does NOT wake
+# the loop early (about 2,000 a day bot-wide, estimated from 12/15's
+# episodes, against ~140 fast cancels; a wake each would cut cycles' idle
+# short). The quote loop tags each market's unwind side (_unwind_rest); a tag
+# older than WS_UNWIND_TAG_SECS (a market the loop has not reached since) no
+# longer counts. IMM_WS_FAST_UNWIND_ANY_GAP=0 puts unwind orders back on the
+# gate.
+WS_FAST_UNWIND_ANY_GAP = os.environ.get("IMM_WS_FAST_UNWIND_ANY_GAP", "1") != "0"
+WS_UNWIND_TAG_SECS = 600.0
+
 # WEBSOCKET CANDIDATE BOOKS (Jack 2026-10-08: "yes" to "build the
 # WebSocket-fed universe refresh"). With the managed books on the feed, the
 # universe refresh is the slow part of the cycle: every ~10 min it reads each
@@ -21144,7 +21176,7 @@ _CONFIG_CODE_KNOBS = (
     # ...and the sweep keeps every market's other side too (2026-12-13)
     "BREAKER_KEEP_SWEEP_EVENT",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
-    "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
+    "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_FAST_UNWIND_ANY_GAP", "WS_UNWIND_TAG_SECS", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
     # bounds and the candidate REST budget (2026-10-09 audit)
     "CYCLE_HANG_EXIT_SECS", "CYCLE_HANG_DUMP_SECS", "WATCHDOG_HANDOFF",
@@ -41128,6 +41160,9 @@ class IncentiveMarketMaker:
         # THE $100 STOP: cheap markets whose one order this cycle is the unwind
         # -> (its book side, its count), for the placement backstop's side cap
         self._cheap_unwind: Dict[str, Tuple[str, int]] = {}
+        # UNWIND ORDERS PULLED AT ANY GAP: t -> (the reducing side its unwind
+        # order rests on, when the quote loop last built it)
+        self._unwind_rest: Dict[str, Tuple[str, float]] = {}
         self._pvd_fb: Dict[Tuple[str, str], Tuple[int, int]] = {}  # (t, side) -> (moved, ref) last logged
         self._pvd_close: Dict[str, Optional[tuple]] = {}  # closing-exemption rung last logged
         self._pvd_clamp: Dict[str, Optional[tuple]] = {}  # CLOSE CLAMP: t -> (side, from, to) last logged
@@ -44704,11 +44739,14 @@ class IncentiveMarketMaker:
         the narrow gate (WS_FAST_MIN_GAP_C > 0) only a rung at least that
         many cents ahead of the rest of its side acts -- the others stay dry
         -- and an episode's first time past the gap is logged (`narrow`).
+        A market's UNWIND ORDER is judged by its own no-lead rule at any gap
+        and does not wake the loop (WS_FAST_UNWIND_ANY_GAP).
         Returns cancels sent."""
         ws = self._ws
         if ws is None:
             return 0
         cancels = 0
+        wake = False
         phase = "cycle" if in_cycle else "idle"
         check = set(dirty) | {o_t for o_t, lst in self._resting_view.items()
                               if any(o["order_id"] in self._ws_suspect for o in lst)}
@@ -44818,13 +44856,31 @@ class IncentiveMarketMaker:
                         self._ws_episode_end(oid, "gone", now_ts)
                     continue
                 p = round(o["px"] / 100.0, 4)
-                ahead = ((ext_bid is None or p > ext_bid + 1e-6)
-                         if o["side"] == "bid"
-                         else (ext_ask is None or p < ext_ask - 1e-6))
+                # UNWIND ORDERS PULLED AT ANY GAP: an unwind order is judged by
+                # its own NO LEAD rule -- against the best external price on
+                # its side with UNWIND_NO_LEAD_MIN+ contracts -- at any gap
+                uw = self._unwind_order(t, o["side"], now_ts)
+                eb, ea = ext_bid, ext_ask
+                if uw:
+                    if o["side"] == "bid":
+                        eb = max((p_ for p_, q_ in yes.items()
+                                  if q_ - own_yes.get(p_, 0.0) >= UNWIND_NO_LEAD_MIN - 1e-9),
+                                 default=None)
+                        ahead = eb is not None and p > eb + 1e-6
+                    else:
+                        nb_ = max((p_ for p_, q_ in no.items()
+                                   if q_ - own_no.get(p_, 0.0) >= UNWIND_NO_LEAD_MIN - 1e-9),
+                                  default=None)
+                        ea = None if nb_ is None else round(1.0 - nb_, 4)
+                        ahead = ea is not None and p < ea - 1e-6
+                else:
+                    ahead = ((ext_bid is None or p > ext_bid + 1e-6)
+                             if o["side"] == "bid"
+                             else (ext_ask is None or p < ext_ask - 1e-6))
                 # (a book lead whose side's book moved BOOK_LEAD_PULL_C away
                 # since it took its price is a plain rung again: BOOK LEAD PULL)
                 pulled = False
-                if ahead and (o["side"], int(round(o["px"]))) in model_rungs:
+                if ahead and not uw and (o["side"], int(round(o["px"]))) in model_rungs:
                     pulled = (self._book_lead_pull(t, o, yes, own_yes) if o["side"] == "bid"
                               else self._book_lead_pull(t, o, no, own_no))
                     if not pulled:
@@ -44833,13 +44889,14 @@ class IncentiveMarketMaker:
                     self._ws_suspect_end(oid, now_ts, "clear")
                     if oid in self._ws_flagged:     # the touch came back
                         self._ws_episode_end(oid, "clear", now_ts,
-                                             ext_bid=_ws_cents(ext_bid),
-                                             ext_ask=_ws_cents(ext_ask))
+                                             ext_bid=_ws_cents(eb),
+                                             ext_ask=_ws_cents(ea))
                     continue
                 # the narrow gate (WS_FAST_MIN_GAP_C): only a rung at least
-                # that far ahead is cancelled; the other flags stay dry
-                gap = _ws_gap_c(o["side"], o["px"], ext_bid, ext_ask)
-                wide = pulled or WS_FAST_MIN_GAP_C <= 0 or (
+                # that far ahead is cancelled; the other flags stay dry (an
+                # unwind order acts at any gap)
+                gap = _ws_gap_c(o["side"], o["px"], eb, ea)
+                wide = uw or pulled or WS_FAST_MIN_GAP_C <= 0 or (
                     gap is not None and gap >= WS_FAST_MIN_GAP_C - 1e-9)
                 act = not dry and wide and not exempt
                 if oid not in self._ws_suspect:
@@ -44856,8 +44913,9 @@ class IncentiveMarketMaker:
                             "px": o["px"], "rem": o["rem"],
                             "gap_c": None if gap is None else round(gap, 2),
                             "acts": act, "arm": arm,
-                            "ext_bid": _ws_cents(ext_bid),
-                            "ext_ask": _ws_cents(ext_ask)})
+                            "ext_bid": _ws_cents(eb),
+                            "ext_ask": _ws_cents(ea),
+                            **({"unwind": True} if uw else {})})
                 first = self._ws_suspect[oid]
                 # an acting episode in the fast arm confirms after
                 # WS_FAST_CONFIRM_SECS; the control and dry episodes after 1s
@@ -44865,10 +44923,10 @@ class IncentiveMarketMaker:
                     act and self._ws_arm.get(oid, "fast") == "fast") else 1.0
                 if now_ts - first < need:
                     continue
-                new = self._ws_episode_flag(t, o, now_ts, first, ext_bid,
-                                            ext_ask, yes, no, orders, not act,
+                new = self._ws_episode_flag(t, o, now_ts, first, eb,
+                                            ea, yes, no, orders, not act,
                                             phase=phase)
-                if WS_FAST_MIN_GAP_C > 0 and wide:
+                if WS_FAST_MIN_GAP_C > 0 and wide and not uw:
                     self._ws_episode_narrow(t, o, now_ts, gap, not act, phase)
                 if not act:
                     # count each episode once; never cancel, never spend budget
@@ -44882,8 +44940,8 @@ class IncentiveMarketMaker:
                             self._ws_shadow_logged.append(now_ts)
                             log(f"{self.tag} WS fast (dry): would cancel {t} "
                                 f"{o['side'].upper()} @ {o['px']:g}c -- the "
-                                f"external touch left it ahead (bid {ext_bid}, "
-                                f"ask {ext_ask})")
+                                f"external touch left it ahead (bid {eb}, "
+                                f"ask {ea}){' [unwind]' if uw else ''}")
                     continue
                 while self._ws_cancel_times and \
                         self._ws_cancel_times[0] < now_ts - 60.0:
@@ -44898,17 +44956,34 @@ class IncentiveMarketMaker:
                     self.state.cancelled_today += 1
                     cancels += 1
                     self._ws_fast["cancels"] += 1
+                    if uw:
+                        self._ws_fast["unwind_pulls"] = \
+                            self._ws_fast.get("unwind_pulls", 0) + 1
+                    else:
+                        wake = True
                     orders.remove(o)
                     if pulled:
                         self._book_lead_pull_done(t, o["side"], int(round(o["px"])))
-                    self._ws_episode_end(oid, "cancel", now_ts, by="fast",
+                    self._ws_episode_end(oid, "cancel", now_ts,
+                                         by="unwind" if uw else "fast",
                                          arm=arm, seen_s=round(now_ts - first, 2))
                     log(f"{self.tag} WS fast: cancelled {t} "
                         f"{o['side'].upper()} @ {o['px']:g}c -- the external "
-                        f"touch left it ahead (bid {ext_bid}, ask {ext_ask})")
-        if cancels:
-            self._ws_wake = True
+                        f"touch left it ahead (bid {eb}, ask {ea})"
+                        + (f" [unwind: no {UNWIND_NO_LEAD_MIN:.0f}+ lot outside at its "
+                           f"price; the next cycle re-places it]" if uw else ""))
+        if wake:
+            self._ws_wake = True     # (an unwind pull waits for the next cycle)
         return cancels
+
+    def _unwind_order(self, t: str, side: str, now_ts: float) -> bool:
+        """UNWIND ORDERS PULLED AT ANY GAP: is our order on `side` of `t` the
+        market's unwind order -- the quote loop's tag for it, at most
+        WS_UNWIND_TAG_SECS old?"""
+        if not WS_FAST_UNWIND_ANY_GAP:
+            return False
+        tag = self._unwind_rest.get(t)
+        return tag is not None and tag[0] == side and now_ts - tag[1] < WS_UNWIND_TAG_SECS
 
     def _fair_model_rungs(self, t: str, now_ts: float) -> Set[Tuple[str, int]]:
         """(side, price) of `t`'s FAIR LEAD and FAIR CLOSE rungs while they
@@ -56856,6 +56931,7 @@ class IncentiveMarketMaker:
             # judges its own price, crossing and earning
             cheap = cheap_entry(t, now_utc)
             cheap_rung = None       # the cheap rung, which passes the twin check (CHEAP_TWIN_EXEMPT)
+            _uw_side: Optional[str] = None   # UNWIND ORDERS PULLED AT ANY GAP: its unwind side
             # (a held wave market's unwind -- THE WAVES ALONE AT BREAKEVEN --
             # quotes on the whole 1-99c band: its one order is never priced
             # worse than the bot's average cost, and most of them are long
@@ -59026,6 +59102,7 @@ class IncentiveMarketMaker:
                         self._cheap_unwind.pop(t, None)
                     self._cheap_unwind_note(t, _cq, _ci)
                     mq = [_cq] if (_cq is not None and CHEAP_MODE == "on") else []
+                    _uw_side = mq[0].book_side if mq else None
                 else:
                     self._cheap_unwind.pop(t, None)
                     _cq, _ci = _rung if _rung is not None else (None, {"why": "no rung built"})
@@ -59232,6 +59309,15 @@ class IncentiveMarketMaker:
                             self._unwind_full_noted[t] = _uf_k
                     else:
                         self._unwind_full_noted.pop(t, None)
+                # an unwind under NO LEAD (or at market): the fast check judges
+                # it by that rule (UNWIND ORDERS PULLED AT ANY GAP)
+                _uw_side = (mq[0].book_side if mq and abs(own_pos) >= 1
+                            and (UNWIND_NO_LEAD or _u_am) else None)
+            if _uw_side is not None and WS_FAST_UNWIND_ANY_GAP \
+                    and any(q.book_side == _uw_side for q in mq):
+                self._unwind_rest[t] = (_uw_side, now_ts)
+            else:
+                self._unwind_rest.pop(t, None)
             # LISTED COMBO GATE again, after every path that adds or replaces a rung since the
             # caps above (the cheap-side rung, the breakeven offset, the unwind): on a combo
             # nothing rests inside the fair band, whatever path built it

@@ -36075,6 +36075,149 @@ class TestWSStaleQuoteCheck(unittest.TestCase):
                           if o["ticker"] == self.T})
 
 
+class TestWSUnwindAnyGap(unittest.TestCase):
+    """UNWIND ORDERS PULLED AT ANY GAP (Jack 2026-12-15: "Yes, build option 1",
+    after "why are these resting alone at top of books? it should not
+    KXBTCEVENT-18DEC260330"): a market's unwind order -- the quote loop's tag
+    -- is judged between cycles by its own NO LEAD rule (the best external
+    price on its side with UNWIND_NO_LEAD_MIN+ contracts) and pulled at any
+    gap under the live 10c gate, without waking the loop"""
+    T = "KXBTCEVENT-18DEC260330-T4500000"
+    # 12/15 19:3xZ: our 1,946 buy-back bid alone at 54c after the one other
+    # maker's 500-lot stepped down to 53c; then 25c x 23, 20c x 1,760
+    BOOK = ({0.54: 1946.0, 0.53: 500.0, 0.25: 23.0, 0.20: 1760.0}, {0.37: 500.0})
+
+    def setUp(self):
+        _clean_persist()
+        self.bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.feed = _FakeFeed()
+        self.bot._ws = self.feed
+        self.now = time.time()
+        self.cancelled = []
+        self.bot.cancel_order = lambda oid, reason="": self.cancelled.append(oid) or True
+        self.rows = []
+        self.bot._sink = lambda name, rec: self.rows.append((name, dict(rec)))
+        self.lines = []
+        for name, v in (("WS_MODE", "on"), ("WS_FAST", True), ("WS_FAST_MIN_GAP_C", 10.0),
+                        ("WS_SEEN_LOG", True), ("WS_STALE_LOG", True),
+                        ("log", self.lines.append)):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _view(self, side="bid", px=54.0, rem=1946.0, oid="o1"):
+        self.bot._resting_view = {self.T: [{
+            "order_id": oid, "side": side, "px": px, "rem": rem,
+            "placed": self.now - 100.0, "pad": False}]}
+
+    def _tag(self, side="bid", age=0.0):
+        self.bot._unwind_rest[self.T] = (side, self.now - age)
+
+    def _run(self, book=None, dry=False):
+        self.feed.books[self.T] = book or self.BOOK
+        self.bot._ws_fast_check({self.T}, self.now, dry=dry)
+        return self.bot._ws_fast_check(set(), self.now + 1.5, dry=dry)
+
+    def test_the_btc_buy_back_left_1c_ahead_is_pulled_without_a_wake(self):
+        self._view()
+        self._tag()
+        self.assertEqual(self._run(), 1)
+        self.assertEqual(self.cancelled, ["o1"])
+        self.assertFalse(self.bot._ws_wake)          # the next regular cycle re-places it
+        self.assertEqual(self.bot._ws_fast["unwind_pulls"], 1)
+        self.assertEqual(self.bot._resting_view[self.T], [])
+        seen = [r for n, r in self.rows if n == "ws_stale" and r["ev"] == "seen"]
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((seen[0]["unwind"], seen[0]["gap_c"], seen[0]["ext_bid"], seen[0]["acts"]),
+                         (True, 1.0, 53.0, True))
+        cancel = [r for n, r in self.rows if n == "ws_stale" and r["ev"] == "cancel"]
+        self.assertEqual([r["by"] for r in cancel], ["unwind"])
+        self.assertFalse(any(r["ev"] == "narrow" for n, r in self.rows if n == "ws_stale"))
+        self.assertTrue(any("WS fast: cancelled " + self.T + " BID @ 54c" in x
+                            and "[unwind: no 20+ lot outside at its price" in x
+                            for x in self.lines), self.lines)
+
+    def test_a_plain_rung_1c_ahead_stays_on_the_10c_gate(self):
+        self._view()
+        self.assertEqual(self._run(), 0)
+        self.assertEqual(self.cancelled, [])
+        self.assertEqual(self.bot._ws_fast["would_cancel"], 1)
+        seen = [r for n, r in self.rows if n == "ws_stale" and r["ev"] == "seen"]
+        self.assertNotIn("unwind", seen[0])
+
+    def test_a_lot_under_20_beside_it_does_not_keep_it(self):
+        five = ({0.54: 1951.0, 0.53: 500.0}, {0.37: 500.0})    # a 5-lot joined our 1,946
+        self._view()
+        self.assertEqual(self._run(five), 0)                   # a plain rung: not ahead at all
+        self.assertEqual(self.bot._ws_fast["would_cancel"], 0)
+        self._tag()
+        self.assertEqual(self._run(five), 1)                   # the unwind: ahead of the 53c 500
+        self.assertEqual(self.cancelled, ["o1"])
+
+    def test_joined_by_20_or_with_nothing_to_join_it_stays(self):
+        self._tag()
+        for book in (({0.54: 1966.0, 0.53: 500.0}, {}),        # a 20-lot at its price
+                     ({0.54: 1946.0, 0.10: 19.0}, {}),         # no 20+ lot anywhere: it prices alone
+                     ({0.54: 1946.0}, {})):
+            self._view()
+            self.assertEqual(self._run(book), 0, book)
+            self.assertNotIn("o1", self.bot._ws_suspect)
+        self.assertEqual(self.cancelled, [])
+
+    def test_a_sub_penny_unwind_ask_mirrors_the_bid(self):
+        # the cheap at-cap unwind: our 18,750 YES ask at 0.5c is a NO bid at
+        # 99.5c alone; the next NO bid, 2,939 at 99.4c, is a 0.6c ask
+        self._tag("ask")
+        self._view(side="ask", px=0.5, rem=18750.0)
+        self.assertEqual(self._run(({0.003: 22860.0}, {0.995: 18750.0, 0.994: 2939.0})), 1)
+        self.assertEqual(self.cancelled, ["o1"])
+        self._view(side="ask", px=0.5, rem=18750.0, oid="o2")
+        self.assertEqual(self._run(({0.003: 22860.0}, {0.995: 18775.0, 0.994: 2939.0})), 0)
+
+    def test_a_stale_or_other_side_tag_or_the_switch_off_leaves_the_gate(self):
+        self._tag("ask")                                       # its other side unwinds
+        self._view()
+        self.assertEqual(self._run(), 0)
+        self._tag("bid", age=imm.WS_UNWIND_TAG_SECS + 1)       # the loop has not been back
+        self._view(oid="o2")
+        self.assertEqual(self._run(), 0)
+        self._tag("bid")
+        self._view(oid="o3")
+        with mock.patch.object(imm, "WS_FAST_UNWIND_ANY_GAP", False):
+            self.assertEqual(self._run(), 0)
+        self.assertEqual(self.cancelled, [])
+
+    def test_a_wide_plain_cancel_still_wakes_and_the_budget_binds_both(self):
+        wide = ({0.54: 1946.0, 0.42: 500.0}, {0.37: 500.0})    # 12c ahead
+        self._view()
+        self.assertEqual(self._run(wide), 1)
+        self.assertTrue(self.bot._ws_wake)
+        self.bot._ws_wake = False
+        self._tag()
+        self._view(oid="o2")
+        self.assertEqual(self._run(wide), 1)
+        self.assertFalse(self.bot._ws_wake)
+        self._view(oid="o3")
+        self.bot._ws_cancel_times.extend([self.now + 1.5] * imm.WS_FAST_MAX_CANCELS_PER_MIN)
+        self.assertEqual(self._run(), 0)
+        self.assertGreaterEqual(self.bot._ws_fast["skipped_budget"], 1)
+
+    def test_dry_counts_it_and_never_cancels(self):
+        self._tag()
+        self._view()
+        self.assertEqual(self._run(dry=True), 0)
+        self.assertEqual(self.cancelled, [])
+        self.assertEqual(self.bot._ws_fast["would_cancel"], 1)
+        self.assertTrue(any("WS fast (dry): would cancel" in x and "[unwind]" in x
+                            for x in self.lines), self.lines)
+
+    def test_knobs(self):
+        self.assertTrue(imm.WS_FAST_UNWIND_ANY_GAP)
+        self.assertEqual(imm.WS_UNWIND_TAG_SECS, 600.0)
+        for k in ("WS_FAST_UNWIND_ANY_GAP", "WS_UNWIND_TAG_SECS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+
 class TestWSIdle(unittest.TestCase):
     def setUp(self):
         _clean_persist()
@@ -55204,6 +55347,49 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual([(s, n) for s, _p, n in old], [("ask", 4389.0)])
         self.assertLess(old[0][1], 19)                    # before: it led
 
+    def test_an_unwind_order_is_tagged_for_the_fast_pull(self):
+        """UNWIND ORDERS PULLED AT ANY GAP (Jack 2026-12-15): the quote loop
+        tags the side a market's unwind order rests on, under NO LEAD; a
+        market the loop reaches quoting normally again loses its tag (one it
+        no longer reaches keeps it, WS_UNWIND_TAG_SECS at most)"""
+        def run(bot=None, flag=True, pos=4389.0, seed=False, **knobs):
+            if bot is None:
+                _clean_persist()
+                self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}})
+                c = FakeClient()
+                c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.1100",
+                                         yes_ask_dollars="0.1500")
+                c.books[self.T] = {"orderbook_fp": {
+                    "yes_dollars": [["0.10", "43"], ["0.11", "20"]],
+                    "no_dollars": [["0.81", "200"], ["0.85", "10"]]}}
+                bot = IncentiveMarketMaker(client=c, live=False)
+                bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 14.0
+                c.positions[self.T] = pos
+                if seed:                                   # a tag left from an unwind
+                    bot._unwind_rest[self.T] = ("ask", time.time())
+            if flag:
+                open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
+            try:
+                with contextlib.ExitStack() as st:
+                    st.enter_context(mock.patch.object(imm, "log", lambda *a, **k: None))
+                    for k, v in knobs.items():
+                        st.enter_context(mock.patch.object(imm, k, v))
+                    bot.run_cycle()
+            finally:
+                if os.path.exists(imm.UNWIND_WAVES_ONLY_FILE):
+                    os.remove(imm.UNWIND_WAVES_ONLY_FILE)
+            return bot
+        bot = run()
+        self.assertEqual(bot._unwind_rest[self.T][0], "ask")
+        self.assertLess(abs(bot._unwind_rest[self.T][1] - time.time()), 60)
+        bot = run(flag=False, pos=100.0, seed=True)            # quoting normally again
+        self.assertTrue(any(o["ticker"] == self.T and o["book_side"] == "bid"
+                            for o in bot.state.sim_orders.values()))
+        self.assertNotIn(self.T, bot._unwind_rest)
+        self.assertNotIn(self.T, run(UNWIND_NO_LEAD=False)._unwind_rest)
+        self.assertNotIn(self.T, run(WS_FAST_UNWIND_ANY_GAP=False)._unwind_rest)
+        self.assertNotIn(self.T, run(flag=False)._unwind_rest)
+
     def test_breakeven_unwinds_skip_three_guards(self):
         """Jack 2026-11-08: "Yes, those 22" -- a breakeven wave unwind rests
         past the depth gate and the post-vote side guard, and a held wave
@@ -56220,6 +56406,7 @@ class TestCheapSideBooks(unittest.TestCase):
                 self.assertTrue(any("$100.00 held on its YES side" in x and "unwinding ASK 10000 @ 1c"
                                     in x for x in lines), [x for x in lines if "cheap" in x])
                 self.assertEqual(bot._cheap_unwind.get(self.T), ("ask", 10000))
+                self.assertEqual(bot._unwind_rest[self.T][0], "ask")    # the fast pull's tag
             else:
                 self.assertTrue(any("$50.00 held on its YES side" in x
                                     and "the at-cap unwind (+5000 of 1667)" in x
@@ -56310,6 +56497,7 @@ class TestCheapSideBooks(unittest.TestCase):
                             and "unwinding ASK 18750 @ 0.5c" in x for x in lines), lines)
         self.assertIn(self.T, bot.state.cheap_cap_unwind)
         self.assertEqual(bot._cheap_unwind.get(self.T), ("ask", 18750))
+        self.assertEqual(bot._unwind_rest[self.T][0], "ask")            # the fast pull's tag
         # 17,750 of it sold: 1,000 left, under the 2,500 cap -- still the unwind
         got, lines = run(bot, c, 1000.0)
         self.assertEqual(got, [("ask", 0.5, 1000.0)], lines)
