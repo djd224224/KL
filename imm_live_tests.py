@@ -17,6 +17,11 @@ yesterday:
   QUOTE trials       one card per trial (P2, 2026-12-03): a new family the
                      family watch called QUOTE, quoted at x1 on its own loss
                      budget, read at day 14 (imm_quote_trials.card).
+  toxic-fill A/Bs    IMM_TOX_PAUSE / IMM_TOX_HALVE=ab (Jack 2026-12-15: "Yes,
+                     build it"): a coin flip pauses the hit side for an hour
+                     after a fill (3 families), and halves a side whose book
+                     moved. imm_tox_ab_report.build scores both by UTC day, as
+                     PREREGISTRATION_TOX_AB.md counts; one card each.
 
 Each card: the status (RUNNING to the test's last day, then the verdict its
 own rule set in advance), the day of the test, the result in $/day with its
@@ -24,7 +29,8 @@ range drawn across $0, yesterday, the stop line and what comes next. The
 result is coloured only when its range clears $0. A card shows from the
 test's first scored day until SHOW_AFTER_END_DAYS after its last.
 
-Read-only: no Kalshi call, nothing written. send_imm_digest builds it in its
+Read-only: no Kalshi call, nothing written but the toxic-fill scorer's
+day cache (tox_ab_day_cache.json, imm_tox_ab_report). send_imm_digest builds it in its
 --section-out child, which imports the bot already (the size test's halves
 need it), and hands it over as ab_text / ab_html; send_portfolio_digest puts
 it right under the risk block.
@@ -35,12 +41,14 @@ from datetime import date, datetime, timedelta, timezone
 
 import imm_quote_trials
 import imm_tape_ab_report as tape_ab
+import imm_tox_ab_report as tox_ab
 from imm_risk_controls import AMBER, GREEN, RED, _bar_html, _esc
 
 SHOW_AFTER_END_DAYS = 3          # a finished test's verdict shows this many mornings
 TAPE_SINCE = date(2026, 11, 2)   # the tape A/B was built that day: nothing before it
 TAPE_QUIET_DAYS = 7              # no tape window in this many days: the A/B is off
 NEAR_STOP = 0.5                  # this far to its stop line, a test is flagged
+TOX_QUIET_DAYS = 7               # no toxic-fill unit in this many days: that A/B is off
 
 INK, MUTED, TRACK = "#222", "#888", "#e3e3e3"
 PILL = {"RUNNING": ("#1f5f8b", "#e8f1f8"),
@@ -59,6 +67,25 @@ TAPE_NEXT = {
     "GO": "Pausing pays. Pausing every window (IMM_TAPE_AB_FRAC=1) is your call.",
     "NO-GO": "Pausing doesn't pay. Back to dry (IMM_TAPE_TRIGGER=dry) is your call.",
     "INCONCLUSIVE": "No clear answer at day {of}: run on, or stop. Your call.",
+}
+TOX_NEXT = {
+    "RUNNING": "Keep running. The read is day {of} ({ends}): GO needs the 4 h range above $0 "
+               "and 30 min not negative; no early GO.",
+    "STOP": "A stop line is crossed. Switching it off ({off} in run-logs, no restart) is your call.",
+    "GO": "{verb} pays. {verb} every {unit} (IMM_TOX_{T}=on) is your call.",
+    "NO-GO": "{verb} doesn't pay. Off ({off}) is your call.",
+    "INCONCLUSIVE": "No clear answer at day {of}: run on{longer}, or switch it off. Your call.",
+}
+TOX_WORDS = {
+    "pause": {"verb": "Pausing", "unit": "fill", "units": ("paused", "controls"),
+              "what": "Pulls the side we were filled on from 1 to 61 min after the fill (AI & tech, "
+                      "Politics & approval, Weather & quakes), on a coin-flip half of the fills",
+              "note": "if every fill paused (4 h marks, net of the reward given up)"},
+    "halve": {"verb": "Halving", "unit": "move", "units": ("halved", "controls"),
+              "what": "Rests half our size on a side whose book moved (over 5 min: more than 0.5c "
+                      "toward our quote or 2c+ away) until 5 min after the move, on a coin-flip "
+                      "half of the moves",
+              "note": "if every move halved (4 h marks, net of the reward given up)"},
 }
 SIZE_NEXT = {
     "RUNNING": "Final read after {ends}: KEEP if net is over 1 SE above $0, STOP if "
@@ -175,6 +202,62 @@ def tape_card(status_dir: str, now_utc: datetime, ctx=None):
     }
 
 
+def tox_card(s: dict):
+    """One toxic-fill A/B's card from its imm_tox_ab_report.score, or None
+    before its first unit or with none in TOX_QUIET_DAYS (switched off). It
+    shows past its read day while it still runs: the A/B runs until Jack's call."""
+    if s.get("first") is None or not s.get("daily"):
+        return None
+    if not any(r["T"] + r["C"] for r in s["daily"][-TOX_QUIET_DAYS:]):
+        return None
+    t, w = s["test"], TOX_WORDS[s["test"]]
+    of = s["min_days"]
+    ends = s["first"] + timedelta(days=of - 1)
+    eff, ci, short, ratio = s["eff"], s["ci"], s["short"], s["ratio"]
+    nT, nC = s["T"]["n"], s["C"]["n"]
+    y = s["daily"][-1]
+    if y["T"] == 0 and y["C"] == 0:
+        y_val, y_sub = "none", f"no {w['unit']}s"
+    else:
+        y_val = "n/a" if y["impact_4h"] is None else usd(y["impact_4h"])
+        y_sub = f"{y['T']} {w['units'][0]} / {y['C']} {w['units'][1]}"
+    off = f"tox_{t}_off.txt"
+    longer = f" (to day {s['max_days']} at most)" if s["max_days"] > of else ""
+    stop_frac = None if short is None else max(0.0, -short) / tox_ab.STOP_USD
+    return {
+        "name": s["label"], "status": s["verdict"], "day": s["n_days"], "of": of, "ends": ends,
+        "what": f"{w['what']} ({nT:,} {w['units'][0]}, {nC:,} {w['units'][1]} so far).",
+        "est": eff["4h"] if eff else None,
+        "lo": ci["4h"][0] if ci and eff else None, "hi": ci["4h"][1] if ci and eff else None,
+        "arm": w["verb"].lower(), "est_note": w["note"], "range_note": "90%",
+        "facts": [
+            {"label": "Yesterday", "value": y_val, "sub": y_sub},
+            {"label": "So far", "value": usd(short), "sub": f"stop at -${tox_ab.STOP_USD:,.0f}",
+             "bar": stop_frac},
+            {"label": "30 min check", "value": usd(eff["30m"]) + "/day" if eff else "n/a",
+             "sub": "GO needs $0 or more"},
+            {"label": "Reward given up", "value": "n/a" if ratio is None else f"x{ratio:.2f} of model",
+             "sub": f"stop above x{tox_ab.REWARD_X:g}"},
+        ],
+        "stop_frac": stop_frac,
+        "next": TOX_NEXT[s["verdict"]].format(of=of, ends=_md(ends), off=off, verb=w["verb"],
+                                              unit=w["unit"], T=t.upper(), longer=longer),
+    }
+
+
+def tox_cards(status_dir: str, now_utc: datetime, sc=None) -> list:
+    """The toxic-fill A/Bs' cards, scored through yesterday (UTC). A cheap
+    check first (the tox_ab file names alone): with no file in TOX_QUIET_DAYS
+    nothing is scored. Scored days are cached once final (imm_tox_ab_report),
+    so a morning reads only the newest day's logs. `sc` (tests): build's."""
+    until = now_utc.date() - timedelta(days=1)
+    if sc is None:
+        if not tox_ab.shows(status_dir, until, TOX_QUIET_DAYS):
+            return []
+        sc = tox_ab.build(status_dir, tox_ab.START, until)
+    return [c for c in (tox_card(sc[t]) for t in tox_ab.TESTS) if c]
+
+
 def load_dashboard(status_dir: str) -> dict:
     """The IMM dashboard's data object (its `const D = {...}`)."""
     with open(os.path.join(status_dir, "dashboard", "imm_dashboard.html"),
@@ -251,7 +334,11 @@ def collect(status_dir: str, now_utc: datetime, D=None) -> list:
         tape = tape_card(status_dir, now_utc)
     except Exception as e:
         tape = _error_card("Tape trigger A/B", e)
-    return [c for c in (tape, size) if c] + trials
+    try:
+        tox = tox_cards(status_dir, now_utc)
+    except Exception as e:
+        tox = [_error_card("Toxic-fill A/Bs", e)]
+    return [c for c in (tape, size) if c] + tox + trials
 
 
 # ---- rendering ------------------------------------------------------------
