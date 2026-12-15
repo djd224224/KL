@@ -13258,11 +13258,17 @@ def no_side_only(ticker: str) -> bool:
     """A market quoted on the NO side only (YES asks, no YES bids): its event
     is in NO_SIDE_ONLY_EVENTS. The mirror of series_bid_only. A prefix test,
     not event_ticker_of: KXPRESRUN-28's markets carry a date segment too
-    (KXPRESRUN-28-28NOV07-TMAS), which that helper would keep."""
+    (KXPRESRUN-28-28NOV07-TMAS), which that helper would keep.
+    The CRYPTO OPEN FAMILY is NO side only while it quotes off the book alone:
+    its *EVENT ladders quote both sides off their own fair, and every other
+    member quotes both sides off the CRYPTO OPEN FAIR while CRYPTO_OPEN_FAIR_BIDS
+    is on (Jack 2026-12-14: "Don't just sell yes anymore since there's a fair")."""
+    s = ticker.split("-")[0]
     return any(ticker == ev or ticker.startswith(ev + "-")
                for ev in NO_SIDE_ONLY_EVENTS) \
-        or (crypto_open_series(ticker.split("-")[0])     # CRYPTO OPEN FAMILY
-            and not crypto_event_series(ticker.split("-")[0]))   # (its *EVENT: both sides)
+        or (crypto_open_series(s)                          # CRYPTO OPEN FAMILY
+            and not crypto_event_series(s)                 # (its *EVENT: both sides)
+            and not (CRYPTO_OPEN_FAIR_BIDS and crypto_open_fair_series(s)))   # (off the fair: both)
 
 # KXGENERALMOV (Jack 2026-10-23: "What multiplier are they at?" -> the family
 # x2 -> "Increase to 3x"). The margin-of-victory races: 11 Senate and 4
@@ -20694,7 +20700,7 @@ _CONFIG_CODE_KNOBS = (
     "CRYPTO_EVENT_NEAR_PCT", "CRYPTO_EVENT_NEAR_HOURS",
     # crypto open family near-spot holdout: touch markets at any time (2026-12-09)
     "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS", "CRYPTO_OPEN_FAIR", "CRYPTO_OPEN_FAIR_TOL_CENTS",
-    "CRYPTO_OPEN_FAIR_SIGMA", "CRYPTO_OPEN_FAIR_SAFE_SIDE",
+    "CRYPTO_OPEN_FAIR_SIGMA", "CRYPTO_OPEN_FAIR_SAFE_SIDE", "CRYPTO_OPEN_FAIR_BIDS",
     # FX NEAR SPOT: the 2% / 24 h holdout on the FX event fair's strikes (2026-12-09)
     "FX_EVENT_NEAR_PCT", "FX_EVENT_NEAR_HOURS",
     # upcoming programs (2026-11-12)
@@ -27633,7 +27639,9 @@ def vercel_lab_series(series: str) -> bool:
 #     crypto_annual_mm's MAX/MINY and terminal Y, for every fleet asset),
 #     not blocklisted and not already on a list (the structural
 #     _DEFAULT_CRYPTO_SERIES keep their own two-sided quoting).
-#   NO SIDE ONLY (no_side_only): YES asks (= NO bids), never a YES bid.
+#   NO SIDE ONLY (no_side_only): YES asks (= NO bids), never a YES bid -- until the CRYPTO OPEN
+#     FAIR priced it: a member quoted off that fair rests bids under it too (BOTH SIDES,
+#     CRYPTO_OPEN_FAIR_BIDS, Jack 2026-12-14).
 #   x CRYPTO_OPEN_SIZE_MULT (5) on the base ladder, no rate bar, a 1-99c
 #     band (a BTC touch at $105k from $68k rests its NO at 95c); joined at
 #     the touch -- safe-join's 2 ticks behind scored nothing on these
@@ -27670,7 +27678,8 @@ _crypto_open_state: dict = {"mtime": 0.0, "next_read": 0.0}
 
 
 def crypto_open_series(series: str) -> bool:
-    """A crypto series the IMM quotes NO side only (CRYPTO OPEN FAMILY)."""
+    """A crypto series in the CRYPTO OPEN FAMILY: NO side only off the book, both sides off the
+    CRYPTO OPEN FAIR (BOTH SIDES, CRYPTO_OPEN_FAIR_BIDS) or the *EVENT ladders' own fair."""
     return (CRYPTO_OPEN and series in CRYPTO_CATEGORY_SERIES
             and series not in CRYPTO_FLEET_SERIES
             and series not in ALLOW_SERIES and series not in EXTRA_ALLOW_SERIES
@@ -27712,7 +27721,8 @@ def load_crypto_open_series() -> int:
     new = _crypto_open_enroll(str(x) for x in data.get("series") or [])
     if new:
         log(f"[IMM] crypto open family: +{len(new)} -> {', '.join(new)} "
-            f"(NO side only, x{CRYPTO_OPEN_SIZE_MULT:g}, budget "
+            f"({'both sides off the fair' if CRYPTO_OPEN_FAIR and CRYPTO_OPEN_FAIR_BIDS else 'NO side only'}, "
+            f"x{CRYPTO_OPEN_SIZE_MULT:g}, budget "
             f"${CRYPTO_OPEN_BUDGET:,.0f})")
     return len(new)
 
@@ -27760,7 +27770,8 @@ def refresh_crypto_open_series(client, now_ts: Optional[float] = None) -> int:
     new = _crypto_open_enroll(found)
     if new:
         log(f"[IMM] crypto open family: +{len(new)} -> {', '.join(new)} "
-            f"(NO side only, x{CRYPTO_OPEN_SIZE_MULT:g}, budget "
+            f"({'both sides off the fair' if CRYPTO_OPEN_FAIR and CRYPTO_OPEN_FAIR_BIDS else 'NO side only'}, "
+            f"x{CRYPTO_OPEN_SIZE_MULT:g}, budget "
             f"${CRYPTO_OPEN_BUDGET:,.0f})")
     return n + len(new)
 
@@ -27957,8 +27968,8 @@ CRYPTO_TOUCH_NEAR_HOURS = _env_float("IMM_CRYPTO_TOUCH_NEAR_HOURS", 0.0)
 #   A touch Kalshi sets no early-close flag on is read from its rules ("in any sixty second
 #   period", KXDOGEMAX1).
 #   BAND as the ladders': the fair's extremes over spot x (1 +- CRYPTO_EVENT_SPOT_BAND) and sigma
-#   x CRYPTO_EVENT_VOL_LO / _HI. The family stays NO SIDE ONLY: every YES ask at least p_hi +
-#   CRYPTO_OPEN_FAIR_TOL_CENTS (a bid, were one built, at most p_lo - it; mort_cap_quotes, LAST).
+#   x CRYPTO_EVENT_VOL_LO / _HI. Every YES ask at least p_hi + CRYPTO_OPEN_FAIR_TOL_CENTS, every
+#   YES bid at most p_lo - it (BOTH SIDES below; mort_cap_quotes, LAST).
 #   STAND ASIDE (cancel, fail closed): no read; a market the read does not price ("all crypto
 #   should have fair": a market not on its coin's USD price -- mining difficulty, halvings,
 #   Satoshi wallets, FDVs, token launches, highest return -- or rules that never name the coin, a
@@ -27999,8 +28010,24 @@ CRYPTO_TOUCH_NEAR_HOURS = _env_float("IMM_CRYPTO_TOUCH_NEAR_HOURS", 0.0)
 #   aside as ask-side fights all sold under the fair (69-93c against fairs of 79-98c), so the
 #   floor blocks every one: 0 of the 34 fills come back. The inputs carry safe_side="ask" and the
 #   book. IMM_CRYPTO_OPEN_FAIR_SAFE_SIDE=0 stands an ask-side fight aside again.
+#   BOTH SIDES (CRYPTO_OPEN_FAIR_BIDS; Jack 2026-12-14: "Don't just sell yes anymore since
+#   there's a fair"): a member quoted off this fair is no longer NO SIDE ONLY (no_side_only) --
+#   it rests YES bids too, every one at most p_lo - CRYPTO_OPEN_FAIR_TOL_CENTS on the same band
+#   (the sigma above), the bid the gate has always computed; the asks are unchanged. The gate's
+#   fights hold: an ASK-side fight (the book offers YES under p_lo - the tolerance) keeps the
+#   asks only (SAFE SIDE: no bid), a BID-side fight stands the market aside; a market with no ask
+#   left (p_hi + the tolerance past 99c) quotes its bid alone, and only no side left stands it
+#   aside. The rungs, the pads (a pad past the cap drops) and the reward estimate all take the
+#   cap (mort_cap_quotes, LAST). On 12/14 ~05Z (BTC $45.2k, sigma 4.04%/day max / 2.69% shrunk)
+#   20 family markets had a live program: 4 would bid at the touch (KXBTCPRICE-25000 Mar 31 12c
+#   / May 31 24c, -40000 Jan 3 44c / Jan 10 49c), 3 behind it, 8 none on an ask-side fight and
+#   5 none under 1c. Each bids YES -- BTC lower -- at a price the shrunk sigma values far less
+#   (Mar 31: the 12c bid against a 4.4c shrunk fair): the max sigma is the safe side for the
+#   asks only. Logs nothing new: a bid rests as any rung does.
+#   IMM_CRYPTO_OPEN_FAIR_BIDS=0 puts the family back to NO side only (task-level restart).
 CRYPTO_OPEN_FAIR = os.environ.get("IMM_CRYPTO_OPEN_FAIR", "1").strip() != "0"
 CRYPTO_OPEN_FAIR_SAFE_SIDE = os.environ.get("IMM_CRYPTO_OPEN_FAIR_SAFE_SIDE", "1").strip() != "0"
+CRYPTO_OPEN_FAIR_BIDS = os.environ.get("IMM_CRYPTO_OPEN_FAIR_BIDS", "1").strip() != "0"
 CRYPTO_OPEN_FAIR_TOL_CENTS = max(0, _env_int("IMM_CRYPTO_OPEN_FAIR_TOL_CENTS", 2))
 CRYPTO_OPEN_FAIR_SIGMA = (os.environ.get("IMM_CRYPTO_OPEN_FAIR_SIGMA", "max").strip().lower()
                           if os.environ.get("IMM_CRYPTO_OPEN_FAIR_SIGMA", "max").strip().lower()
@@ -28451,10 +28478,16 @@ def crypto_open_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     ask_floor = int(math.ceil(hi_c + tol - 1e-9))
     caps = (bid_cap if bid_cap >= 1 and not ask_bad else None,
             ask_floor if ask_floor <= 99 else None)
-    if caps[1] is None:
-        # NO SIDE ONLY: the family rests asks alone, so no ask left is no side left
+    if no_side_only(ticker) and caps[1] is None:
+        # NO SIDE ONLY (CRYPTO_OPEN_FAIR_BIDS off): the family rests asks alone, so no ask left
+        # is no side left
         return (f"no ask {tol}c over the band {lo_c:.1f}-{hi_c:.1f}c at 99c or under"
                 + (f" ({fights})" if fights else ""),
+                dict(inputs, reason="decided"), None)
+    if caps == (None, None):
+        # BOTH SIDES (CRYPTO_OPEN_FAIR_BIDS): no bid at 1c or over and no ask at 99c or under
+        return (f"no side left: no bid {tol}c under and no ask {tol}c over the band "
+                f"{lo_c:.1f}-{hi_c:.1f}c inside 1-99c" + (f" ({fights})" if fights else ""),
                 dict(inputs, reason="decided"), None)
     out = dict(inputs, bid_cap=caps[0], ask_floor=caps[1])
     if ask_bad:
@@ -53799,6 +53832,7 @@ class IncentiveMarketMaker:
                 out = []        # CRYPTO TOUCH NEAR SPOT: nothing rests while it stands aside
             if crypto_open_fair_series(meta.series):
                 # CRYPTO OPEN FAIR: nothing while it stands aside, else the asks over the band
+                # and the bids under it (BOTH SIDES)
                 # (SAFE SIDE: on a book only cheaper than the band too)
                 _ow, _oi, _oc = crypto_open_fair_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_ow or _oc is None) else mort_cap_quotes(out, *_oc)
@@ -57180,7 +57214,8 @@ class IncentiveMarketMaker:
             # market quotes only off its model fair -- stand aside (cancel) with no fair, a
             # stale spot, a jump hold or a book whose bid fights the band; otherwise (a book
             # only cheaper than the band too: SAFE SIDE) every ask stays
-            # CRYPTO_OPEN_FAIR_TOL_CENTS over the band (asks >= p_hi + tol)
+            # CRYPTO_OPEN_FAIR_TOL_CENTS over the band (asks >= p_hi + tol) and, BOTH SIDES,
+            # every bid as far under it (bids <= p_lo - tol)
             cof_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             if crypto_open_fair_series(meta.series):
                 co_why, co_in, cof_caps = crypto_open_fair_gate(t, now_ts, ext_bid, ext_ask)
@@ -58215,7 +58250,7 @@ class IncentiveMarketMaker:
             # crypto event gate: likewise last, outside the band by the tolerance
             if cev_caps is not None:
                 mq = mort_cap_quotes(mq, *cev_caps)
-            # crypto open fair: likewise last, asks over the band by the tolerance
+            # crypto open fair: likewise last, asks over / bids under the band by the tolerance
             if cof_caps is not None:
                 mq = mort_cap_quotes(mq, *cof_caps)
             # FX event gate: likewise last, inside the live limits
