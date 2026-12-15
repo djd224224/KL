@@ -9,7 +9,8 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import imm_test_sandbox  # noqa: E402,F401  never the live run-logs
+import imm_test_sandbox  # noqa: E402
+imm_test_sandbox.install()  # before any KL import: never the live run-logs (test_imm_test_sandbox: every test module)
 
 import imm_boot_probe as P  # noqa: E402
 
