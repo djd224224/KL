@@ -35,12 +35,16 @@ LONG = book([(97, 1500)], [(1, 300)])
 INBAND = book([(60, 1500)], [(38, 1500)])
 
 
+_UNTIL = cs.zs(datetime.now(timezone.utc) + timedelta(days=30))
+
+
 def args(**kw):
     # the trial's end 30 days past the real clock, never F.UNTIL: TestRun's fixture
     # programs end 2 days past the real clock, so a fixed end made both run tests
-    # fail from 2 days before it (R-261213-02/03, the 12/14 clock sweep)
-    until = cs.zs(datetime.now(timezone.utc) + timedelta(days=30))
-    a = {"write": True, "until": until, "max_usd": 50.0, "bar": 1.10}
+    # fail from 2 days before it (R-261213-02/03, the 12/14 clock sweep). ONE end per
+    # module run (12/15): read per call, two runs a second apart had two ends, and the
+    # second rewrote a list whose rungs had not moved (the file states its end)
+    a = {"write": True, "until": _UNTIL, "max_usd": 50.0, "bar": 1.10}
     a.update(kw)
     return SimpleNamespace(**a)
 
