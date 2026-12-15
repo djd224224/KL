@@ -33,6 +33,10 @@ category, book state. Each series gets a verdict:
               lists its new periods, e.g. the after-economic-events waves'
               next batch; a wave Jack turned off no longer counts).
   MEMBER  -- a member series: the bot's family rules decide (gates, fairs).
+              Also a would-be NEW series an automatic family takes at the
+              family watch's next run (THE FAMILY TEST, 2026-12-15: the
+              enroller's own imm_earnings_overrides.family_for -- the awards
+              family by Kalshi tag, as KXSAGNOM): never a new shape.
   FEW      -- fewer than --min-events (5) events lit in the series: not a wave,
               never listed or alerted (Jack 2026-11-08: "market WAVES
               autoquoting overnight should only enroll WAVES, meaning 5+ more
@@ -391,6 +395,30 @@ def read_meta(s: str) -> dict:
         return {}
 
 
+class _Reads:
+    """The enroller's family tests read Kalshi through client.get(path, params=...)."""
+    @staticmethod
+    def get(path: str, params: dict = None):
+        return kalshi_get(path, params)
+
+
+def family_join(s: str, tick: list, meta: dict):
+    """(family, why, '') for the automatic family that takes series `s` at the family watch's
+    next run -- imm_earnings_overrides.family_for, the enroller's own test (THE FAMILY TEST,
+    2026-12-15) -- ('', '', '') when none does, ('', '', error note) when the test failed: the
+    caller keeps NEW (Jack's call), as before the test. Its import and any log lines stay out
+    of stdout (the relight task's pass 11 log)."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            import imm_earnings_overrides as ieo
+            fam, why = ieo.family_for(_Reads(), s, sorted(tick)[0], meta or {}, sorted(tick))
+    except Exception as e:  # noqa: BLE001  (fail closed: NEW, Jack's call)
+        return "", "", f"the family test failed ({type(e).__name__}: {str(e)[:80]}): left to Jack"
+    return (fam, why, "") if fam else ("", "", "")
+
+
 def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) -> dict:
     """One series' row and verdict (the live check and the upcoming scan share it). `now` is
     the moment the dates are measured from: the check's time, or an upcoming window's start."""
@@ -531,13 +559,26 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
                 if dated == "NEAR":
                     why.append(f"settles in {days_out:.0f}d: pin at base")
             else:
-                # a shape no wave has run (KNOWN_SHAPES): Jack's call, never auto-listed
-                verdict = "NEW"
-                tags = ", ".join(str(x) for x in (meta.get("tags") or [])[:4])
-                why.append(f"new shape: {cat or 'no category read'}{f' ({tags})' if tags else ''} -- no wave has "
-                           f"run one")
-                if feed:
-                    why.append(f"settles on a live feed ({feed}): the bot's own scan keeps these out (Jack 09/24)")
+                # THE FAMILY TEST (Jack 2026-12-15, "Yes, build it"): a series an automatic family
+                # takes at the family watch's next run -- the awards family by Kalshi tag, as
+                # KXSAGNOM, KXGAMEAWARDS and KXGOODREADS were -- is the family's, not a new shape:
+                # the same test the enroller runs (imm_earnings_overrides.family_for). A live
+                # feed stays Jack's call; a failed test is too (fail closed: NEW, as before).
+                fam, fwhy, ferr = ("", "", "") if feed else family_join(s, tick, meta)
+                if fam:
+                    verdict = "MEMBER"
+                    why.append(f"{fam} family: {fwhy} -- the family watch enrolls it at its next run "
+                               f"(every 30 min) and its rules decide (wave_detect lists nothing)")
+                else:
+                    # a shape no wave has run (KNOWN_SHAPES): Jack's call, never auto-listed
+                    verdict = "NEW"
+                    tags = ", ".join(str(x) for x in (meta.get("tags") or [])[:4])
+                    why.append(f"new shape: {cat or 'no category read'}{f' ({tags})' if tags else ''} -- no wave "
+                               f"has run one")
+                    if ferr:
+                        why.append(ferr)
+                    if feed:
+                        why.append(f"settles on a live feed ({feed}): the bot's own scan keeps these out (Jack 09/24)")
     return {"series": s, "title": meta.get("title") or "", "category": cat, "verdict": verdict,
             "dated": dated, "registry_wave": reg_w,
             "relight": bool(reg_w) and n_list < 0.5 * len(tick),

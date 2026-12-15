@@ -545,6 +545,90 @@ def classify_series(series: str, sample_ticker: str):
     return "review", "unclassified"
 
 
+# THE FAMILY TEST, ONE FOR BOTH CHECKS (Jack 2026-12-15: "Yes, build it", on
+# "both checks would share one family test so they can't disagree again"). The
+# upcoming-wave check (wave_detect.py --upcoming, every 15 min) saw KXSAGNOM's
+# 13 award events at 15:03Z, 3 min after Kalshi opened them, judged them by
+# category alone (Entertainment: no wave has run one) and texted Jack "your
+# call"; the 15:20Z family watch then enrolled the series in the awards
+# family by its Kalshi tag (his 10/12 rule) without asking. KXGAMEAWARDS
+# (11/18) and KXGOODREADS (11/25) went the same way. review_family is the
+# enroller's own chain, moved here unchanged so wave_detect can ask it too:
+# a series one of these families takes at the next family-watch run is the
+# family's (MEMBER), never a new shape.
+
+def review_family(client, series: str, sample: str, se: dict, tickers=None):
+    """Which automatic family takes a REVIEW series (classify_series said
+    'review'): (family, why, entry). `family` is the file it joins (election,
+    finecon, graduate, mention, nfl, league, awards, politics) with `why` its
+    enrolled reason and `entry` its file entry (None for a plain series
+    list); 'skip' when it is never enrolled (`why` says why); '' when no
+    family takes it (`why` = what its review row adds, '' for nothing).
+    `se` is Kalshi's /series record; `tickers` its paying markets (the
+    politics test reads them; default [sample]). Reads Kalshi only through
+    client.get, for the mention / NFL / league / politics tests."""
+    # an endorsement by its Kalshi title (Jack 2026-11-26: "endorsements
+    # ... should not quote as part of politics since they can be picked off
+    # easily"): never enrolled, whatever its name -- the bot's scan refuses
+    # it too (incentive_mm.endorsement_title)
+    if imm.endorsement_title(se.get("category"), se.get("title")):
+        return "skip", "an endorsement market (2026-11-26)", None
+    gfam, gwhy = graduate_auto_family(series, sample, se)
+    if series not in imm.ELECTION_EXCLUDE and se.get("category") == "Elections":
+        return "election", ELECTION_ENROLL_WHY, None
+    if imm.series_is_carbon_arc(se):
+        return "finecon", "Carbon Arc source -> finecon group", None
+    if imm.GRADUATE_AUTO and gfam:
+        return "graduate", GRADUATE_AUTO_WHY[gfam], graduate_auto_entry(gfam, sample, se)
+    if imm.MENTION_AUTO and se.get("category") == "Mentions":
+        why_not = mention_auto_why_not(client, series, sample, se)
+        if not why_not:
+            return "mention", MENTION_AUTO_WHY, None
+        return "", f"mentions: {why_not}", None
+    if imm.NFL_AUTO_ENABLE and series.startswith("KXNFL"):
+        entry, why_not = nfl_auto_entry_for(client, series, sample, se)
+        if entry is not None:
+            return "nfl", nfl_auto_why(entry), entry
+        return "", f"nfl auto: {why_not}", None
+    if imm.LEAGUE_AUTO_ENABLE and (imm.series_league(series)
+                                   or "Esports" in (se.get("tags") or [])):
+        entry, why_not = league_auto_entry_for(client, series, sample, se)
+        if entry is not None:
+            return "league", league_auto_why(entry), entry
+        return "", f"league auto: {why_not}", None
+    if imm.AWARDS_AUTO and awards_tagged(se):
+        why_not = awards_auto_why_not(series, sample, se)
+        if not why_not:
+            return "awards", AWARDS_ENROLL_WHY, None
+        return "", f"awards: {why_not}", None
+    if imm.POLITICS_AUTO and se.get("category") == "Politics":
+        why_not, word = politics_auto_why_not(client, series, list(tickers or []) or [sample], se)
+        if not why_not:
+            return ("politics", f"{POLITICS_AUTO_WHY} (\"{word}\")",
+                    {"title": se.get("title") or "", "word": word, "sample": sample})
+        return "", f"{gwhy + '; ' if gwhy else ''}politics: {why_not}", None
+    return "", gwhy, None
+
+
+def family_for(client, series: str, sample: str, se: dict, tickers=None) -> Tuple[str, str]:
+    """THE FAMILY TEST the enroller and the wave check share: (family, why)
+    for the automatic family that takes `series` at the family watch's next
+    run (classify_series' name families as 'extra-allow', then review_family),
+    ('', why not) when none does. What the enroller checks before it is the
+    caller's to check: a series the bot already allows, the info-risk gate,
+    a family-suffix series awaiting the bot's source verdict, and the shape
+    join (it needs the info-risk read's shape, written by the same run)."""
+    verdict, why = classify_series(series, sample)
+    if verdict == "enroll":
+        return "extra-allow", why
+    if verdict == "skip":
+        return "", why
+    fam, fwhy, _entry = review_family(client, series, sample, se, tickers)
+    if fam in ("", "skip"):
+        return "", fwhy or why
+    return fam, fwhy
+
+
 def enroll_new_series(client, dry: bool, dash_get=None,
                       join_failed: Optional[list] = None):
     """Returns (enrolled, review) lists for the email: `enrolled` holds only the
@@ -687,64 +771,31 @@ def enroll_new_series(client, dry: bool, dash_get=None,
     still_review = []
     for s, why, sample in review:
         se = series_meta(client, s)
-        # an endorsement by its Kalshi title (Jack 2026-11-26: "endorsements
-        # ... should not quote as part of politics since they can be picked off
-        # easily"): never enrolled, whatever its name -- the bot's scan refuses
-        # it too (incentive_mm.endorsement_title)
-        if imm.endorsement_title(se.get("category"), se.get("title")):
-            log(f"not enrolled, an endorsement market (2026-11-26): {s} -- "
-                f"{se.get('title') or ''}")
+        # THE FAMILY TEST (review_family): the wave check asks the same one
+        fam, fwhy, entry = review_family(client, s, sample, se, paying.get(s))
+        if fam == "skip":
+            log(f"not enrolled, {fwhy}: {s} -- {se.get('title') or ''}")
             continue
-        gfam, gwhy = graduate_auto_family(s, sample, se)
-        if s not in imm.ELECTION_EXCLUDE and se.get("category") == "Elections":
+        if not fam:
+            still_review.append((s, f"{why}; {fwhy}" if fwhy else why, sample))
+            continue
+        enrolled.append((s, fwhy, sample))
+        if fam == "election":
             elec_additions.append(s)
-            enrolled.append((s, ELECTION_ENROLL_WHY, sample))
-        elif imm.series_is_carbon_arc(se):
+        elif fam == "finecon":
             fin_additions.append(s)
-            enrolled.append((s, "Carbon Arc source -> finecon group", sample))
-        elif imm.GRADUATE_AUTO and gfam:
-            grad_additions[s] = graduate_auto_entry(gfam, sample, se)
-            enrolled.append((s, GRADUATE_AUTO_WHY[gfam], sample))
-        elif imm.MENTION_AUTO and se.get("category") == "Mentions":
-            why_not = mention_auto_why_not(client, s, sample, se)
-            if not why_not:
-                mention_additions.append(s)
-                enrolled.append((s, MENTION_AUTO_WHY, sample))
-            else:
-                still_review.append((s, f"{why}; mentions: {why_not}", sample))
-        elif imm.NFL_AUTO_ENABLE and s.startswith("KXNFL"):
-            entry, why_not = nfl_auto_entry_for(client, s, sample, se)
-            if entry is not None:
-                nfl_additions[s] = entry
-                enrolled.append((s, nfl_auto_why(entry), sample))
-            else:
-                still_review.append((s, f"{why}; nfl auto: {why_not}", sample))
-        elif imm.LEAGUE_AUTO_ENABLE and (imm.series_league(s)
-                                         or "Esports" in (se.get("tags") or [])):
-            entry, why_not = league_auto_entry_for(client, s, sample, se)
-            if entry is not None:
-                league_additions[s] = entry
-                enrolled.append((s, league_auto_why(entry), sample))
-            else:
-                still_review.append((s, f"{why}; league auto: {why_not}", sample))
-        elif imm.AWARDS_AUTO and awards_tagged(se):
-            why_not = awards_auto_why_not(s, sample, se)
-            if not why_not:
-                awards_additions.append(s)
-                enrolled.append((s, AWARDS_ENROLL_WHY, sample))
-            else:
-                still_review.append((s, f"{why}; awards: {why_not}", sample))
-        elif imm.POLITICS_AUTO and se.get("category") == "Politics":
-            why_not, word = politics_auto_why_not(client, s, paying.get(s) or [sample], se)
-            if not why_not:
-                politics_additions[s] = {"title": se.get("title") or "", "word": word,
-                                         "sample": sample}
-                enrolled.append((s, f"{POLITICS_AUTO_WHY} (\"{word}\")", sample))
-            else:
-                still_review.append((s, f"{why}; {gwhy + '; ' if gwhy else ''}"
-                                        f"politics: {why_not}", sample))
-        else:
-            still_review.append((s, f"{why}; {gwhy}" if gwhy else why, sample))
+        elif fam == "graduate":
+            grad_additions[s] = entry
+        elif fam == "mention":
+            mention_additions.append(s)
+        elif fam == "nfl":
+            nfl_additions[s] = entry
+        elif fam == "league":
+            league_additions[s] = entry
+        elif fam == "awards":
+            awards_additions.append(s)
+        elif fam == "politics":
+            politics_additions[s] = entry
     # ENROLL BY SHAPE (P2, Jack 2026-12-03: "a new series whose category,
     # settlement source and strike structure match an enrolled family joins
     # it. It inherits the family's fair value, dating, size, caps, release
