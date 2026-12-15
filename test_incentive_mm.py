@@ -63880,15 +63880,21 @@ class TestOrderGroups(unittest.TestCase):
         self.dir = tempfile.mkdtemp(prefix="imm_ogroups_")
         for p in (mock.patch.object(imm, "STATUS_DIR", self.dir),
                   mock.patch.object(imm, "ORDER_GROUPS", "on"),
+                  mock.patch.object(imm, "ORDER_GROUP_EXCL_EVENT", "on"),
                   mock.patch.object(imm, "ORDER_GROUP_LIMIT", 20)):
             p.start()
             self.addCleanup(p.stop)
 
-    def _bot(self, client=None, live=True):
+    def _bot(self, client=None, live=True, exclusive=False):
+        """A live bot whose two events are read as Kalshi marks them:
+        `exclusive` (None = unread)."""
         bot = IncentiveMarketMaker(client=client or _OGClient(), live=live)
         bot.state.universe_at = time.time()
         for t in (self.A, self.B, self.C):
             bot._ticker_shard[t] = 0
+        if exclusive is not None:
+            for ev in ("KXGOOD-99DEC31", "KXOTHER-99DEC31"):
+                bot._event_excl_note(ev, exclusive, time.time())
         return bot
 
     def _place(self, bot, t, side="bid", px=40, n=10):
@@ -63971,6 +63977,81 @@ class TestOrderGroups(unittest.TestCase):
         self.assertIsNone(bot._og_key(self.A, ""))
         self.assertIsNone(bot._og_key(self.A, "yes"))
         self.assertEqual(bot._og_key(self.A, "ASK"), ("KXGOOD-99DEC31|ask|0", 0))
+        ex = self._bot(exclusive=True)
+        self.assertIsNone(ex._og_key(self.A, "yes"))
+        self.assertEqual(ex._og_key(self.A, "ASK"), ("KXGOOD-99DEC31|both|0", 0))
+
+    # -- AN EXCLUSIVE EVENT IS ONE GROUP (Jack 2026-12-14: "Build it", to
+    # "Build per-event order groups for exclusive events?"): our bid on one
+    # outcome and our ask on another are one bet there, so both sides share
+    # one group; an unread event counts as exclusive
+
+    def test_an_exclusive_event_puts_both_sides_in_one_group(self):
+        bot = self._bot(exclusive=True)
+        self._place(bot, self.A, "bid")
+        self._place(bot, self.B, "ask", 45)     # the other outcome's ask
+        self._place(bot, self.A, "ask", 46)
+        self._place(bot, self.C, "ask", 50)     # another event: its own group
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-1", "og-1", "og-2"])
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|both|0": "og-1",
+                                   "KXOTHER-99DEC31|both|0": "og-2"})
+        now = time.time()                       # the A bid's burst cancels B's ask too
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1"}, now)
+        self.assertEqual(bot._og, {"KXOTHER-99DEC31|both|0": "og-2"})
+        self.assertEqual(list(bot._og_dead), ["og-1"])
+        self._place(bot, self.B, "ask", 47)
+        self._place(bot, self.B, "bid", 38)
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created[-2:]],
+                         ["og-3", "og-3"])
+        self.assertEqual(bot.client.groups_made, [(20, 0)] * 3)
+        bot._ticker_shard[self.B] = 3           # still one per shard
+        self._place(bot, self.B, "ask", 48)
+        self.assertEqual(bot.client.groups_made[-1], (20, 3))
+        self.assertIn("KXGOOD-99DEC31|both|3", bot._og)
+
+    def test_an_unread_event_counts_as_exclusive(self):
+        bot = self._bot(exclusive=None)
+        self.assertIsNone(bot._event_exclusive("KXGOOD-99DEC31"))
+        self._place(bot, self.A, "bid")
+        self._place(bot, self.A, "ask", 45)
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-1"])
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|both|0": "og-1"})
+
+    def test_a_read_that_finds_it_not_exclusive_sends_new_orders_by_side(self):
+        bot = self._bot(exclusive=None)
+        self._place(bot, self.A, "bid")                       # unread: one group
+        bot._event_excl_note("KXGOOD-99DEC31", False, time.time())
+        self._place(bot, self.A, "ask", 45)
+        self._place(bot, self.B, "bid", 39)
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-2", "og-3"])
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|both|0": "og-1",
+                                   "KXGOOD-99DEC31|ask|0": "og-2",
+                                   "KXGOOD-99DEC31|bid|0": "og-3"})
+        # the old group still holds its order: its trigger is still known
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1"},
+                           time.time())
+        self.assertEqual((bot._og_st["triggered"], bot._og_st["triggered_unknown"]), (1, 0))
+        self.assertNotIn("KXGOOD-99DEC31|both|0", bot._og)
+
+    def test_off_keeps_an_exclusive_event_by_side(self):
+        bot = self._bot(exclusive=True)
+        with mock.patch.object(imm, "ORDER_GROUP_EXCL_EVENT", "off"):
+            self._place(bot, self.A, "bid")
+            self._place(bot, self.B, "ask", 45)
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|bid|0": "og-1",
+                                   "KXGOOD-99DEC31|ask|0": "og-2"})
+
+    def test_a_mention_stays_ungrouped_when_its_event_is_exclusive(self):
+        bot = self._bot()
+        m = "KXTRUMPMENTION-99DEC31-AMER"
+        bot._ticker_shard[m] = 0
+        bot._event_excl_note("KXTRUMPMENTION-99DEC31", True, time.time())
+        self.assertIsNone(bot._og_key(m, "bid"))
+        self._place(bot, m)
+        self.assertEqual(bot.client.groups_made, [])
 
     def test_another_event_or_shard_gets_its_own_group(self):
         bot = self._bot()
@@ -64480,11 +64561,26 @@ class TestBreakerKeepSide(unittest.TestCase):
             self.bot._event_excl_retry.clear()
             self.bot._refresh_event_excl(self.now + 2 * imm.EVENT_EXCL_RETRY_SECS)
             self.assertEqual(len(reads), 1)
-        with mock.patch.object(imm, "BREAKER_KEEP_SIDE", "off"):
+        with mock.patch.object(imm, "BREAKER_KEEP_SIDE", "off"), \
+                mock.patch.object(imm, "ORDER_GROUP_EXCL_EVENT", "off"):
             reads.clear()
             self.bot._event_excl_retry.clear()
             self.bot._refresh_event_excl(self.now + 3 * imm.EVENT_EXCL_RETRY_SECS)
             self.assertEqual(reads, [])
+        with mock.patch.object(imm, "BREAKER_KEEP_SIDE", "off"), \
+                mock.patch.object(imm, "ORDER_GROUPS", "off"), \
+                mock.patch.object(imm, "ORDER_GROUP_EXCL_EVENT", "on"):
+            self.bot._event_excl_retry.clear()
+            self.bot._refresh_event_excl(self.now + 4 * imm.EVENT_EXCL_RETRY_SECS)
+            self.assertEqual(reads, [])          # no groups: nothing to key
+        # AN EXCLUSIVE EVENT IS ONE GROUP needs the flag whatever the
+        # breakers' knob says
+        with mock.patch.object(imm, "BREAKER_KEEP_SIDE", "off"), \
+                mock.patch.object(imm, "ORDER_GROUPS", "on"), \
+                mock.patch.object(imm, "ORDER_GROUP_EXCL_EVENT", "on"):
+            self.bot._event_excl_retry.clear()
+            self.bot._refresh_event_excl(self.now + 5 * imm.EVENT_EXCL_RETRY_SECS)
+            self.assertEqual(sorted(reads), ["/events/KXGONE-1", "/events/KXOTHER-26DEC12"])
 
     # THE SWEEP KEEPS THE EVENT TOO (BREAKER_KEEP_SWEEP_EVENT, Jack 2026-12-13:
     # "1, 2, 4"): a live sweep trip in an event not exclusive leaves the filled
