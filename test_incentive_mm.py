@@ -21662,6 +21662,52 @@ class TestOutageDoesNotBench(unittest.TestCase):
             _clean_persist()
 
 
+class TestSlowCycleIsNotAResume(unittest.TestCase):
+    """A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
+    overnight 12/14-15). Short of RAM 08:20-09:35Z the cycles took 10-13.5 min and every one
+    logged "resume detected" (614-831s gap) with the box never asleep; the grace, re-armed each
+    cycle, froze the universe -- and with it reload_hot_files -- for 78 minutes, so the bot
+    never saw the cheap pass size KXPRESSTATE-NM-28-R's ask 0 at 08:46:49Z and re-placed its
+    250 ask four more times."""
+
+    def test_a_long_cycle_does_not_arm_the_grace(self):
+        # the live 12/15 08:46:58Z cycle: 831 s since the previous TOP, 1 s since its end
+        self.assertIsNone(imm.resume_gap(1000.0 + 831, 1000.0, 1000.0 + 830))
+        # ...and the other five of the six
+        for gap in (626, 757, 728, 704, 614):
+            self.assertIsNone(imm.resume_gap(1000.0 + gap, 1000.0, 1000.0 + gap - 1))
+
+    def test_a_real_resume_still_arms_it(self):
+        # the process did no work across the gap: the whole gap is unexplained
+        self.assertEqual(imm.resume_gap(1000.0 + 3600, 1000.0, 1000.0 + 30), 3570.0)
+        # at the boundary and under it, nothing arms
+        self.assertIsNone(imm.resume_gap(1000.0 + imm.WAKE_GAP_SECS, 1000.0, 1000.0))
+        self.assertEqual(imm.resume_gap(1001.0 + imm.WAKE_GAP_SECS, 1000.0, 1000.0),
+                         imm.WAKE_GAP_SECS + 1.0)
+        # the first cycle of a run has nothing to compare against
+        self.assertIsNone(imm.resume_gap(1000.0, None, None))
+
+    def test_the_knob_restores_the_cycle_top_gap(self):
+        with mock.patch.object(imm, "WAKE_SLOW_CYCLE_RESUME", True):
+            self.assertEqual(imm.resume_gap(1000.0 + 831, 1000.0, 1000.0 + 830), 831.0)
+            self.assertIsNone(imm.resume_gap(1000.0 + 831, None, 1000.0 + 830))
+        # ...and the knob's own default is off (the new rule)
+        env = dict(os.environ)
+        env.pop("IMM_WAKE_SLOW_CYCLE_RESUME", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(os.environ.get("IMM_WAKE_SLOW_CYCLE_RESUME", "0") != "0")
+
+    def test_the_freeze_no_longer_stops_the_hot_file_reload(self):
+        """THE FREEZE IS ABOUT KALSHI READS, NOT LOCAL FILES: reload_hot_files runs on a
+        wake-grace cycle, so a side the cheap pass sizes 0 is seen that cycle."""
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        i = src.index("in_grace = now_ts < self.wake_grace_until")
+        j = src.index("manual_evts = self.manual_events(positions)", i)
+        self.assertIn("if in_grace and not fast_only:", src[i:j])
+        self.assertIn("reload_hot_files(now_utc, self.client, self.tag)", src[i:j])
+
+
 class TestCallWindowFreeze(unittest.TestCase):
     """Jack 2026-08-06: "sit out completely during call windows".
 
@@ -65227,7 +65273,10 @@ class TestFearFamily(unittest.TestCase):
         self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, None))
+                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, 2.0))
+        # x2 (Jack 2026-12-15: "quote at 2x") rides the family size wire: rungs, caps, skew
+        # knees and the payout-floor projection scale together
+        self.assertEqual(imm.applied_mention_mult("KXFEAR"), 2.0)
         self.assertEqual(imm.fair_gate_of("KXFEAR"), "fear & greed")
         self.assertEqual(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31)[0], "fear-fair")
         # the open scan still leaves it out: this path, not the scan, admits it
@@ -65240,10 +65289,10 @@ class TestFearFamily(unittest.TestCase):
             self.assertFalse(A(self.T))
             self.assertIsNone(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31))
         for k in ("FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS", "FEAR_REFRESH_SECS",
-                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS"):
+                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS", "FEAR_SIZE_MULT"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual((imm.FEAR_TTL_SECS, imm.FEAR_REFRESH_SECS, imm.FEAR_TOL_CENTS,
-                          imm.FEAR_CUTOFF_DAYS), (120, 30, 10, 5.0))
+                          imm.FEAR_CUTOFF_DAYS, imm.FEAR_SIZE_MULT), (120, 30, 10, 5.0, 2.0))
         # fear_fair's settling-week mark and the bot's cutoff read one var with one default
         import fear_fair
         self.assertEqual(fear_fair.CUTOFF_DAYS, imm.FEAR_CUTOFF_DAYS)
@@ -65260,11 +65309,17 @@ class TestFearFamily(unittest.TestCase):
         self.assertIn("mq = mort_cap_quotes(mq, *_fg_lim)", src)
 
     def test_an_override_set_elsewhere_keeps_its_fields(self):
-        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(size_mult=2.0)
+        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(unwind_full_position=True,
+                                                            size_mult=5.0)
         self.assertTrue(IncentiveMarketMaker._allowed(self.T))
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
+        # the family's own fields (the size too) win; any other field stays
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.size_mult), (1, 99, (-104, 0), 2.0))
+                          ov.size_mult, ov.unwind_full_position), (1, 99, (-104, 0), 2.0, True))
+        with mock.patch.object(imm, "FEAR_SIZE_MULT", 1.0):     # IMM_FEAR_SIZE_MULT=1
+            self.assertEqual(imm._fear_override(None).size_mult, 1.0)
+            imm.SERIES_OVERRIDES["KXFEAR"] = imm._fear_override(None)
+            self.assertEqual(imm.applied_mention_mult("KXFEAR"), 1.0)
 
     def test_out_five_days_before_the_print(self):
         # Kalshi's expiration is the print + 7 days: it corroborates the ticker date, and the

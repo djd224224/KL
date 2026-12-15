@@ -57,6 +57,9 @@ run-logs/polymarket-imm/
 
 # Memory guard samples, actions and state (memguard.py): process command lines -- never commit
 run-logs/memguard/
+# THE BOOT PROBE's rows (2026-12-15): whether a boot-started bot would have what it
+# needs. No values, but run-logs is private by default and the repo is public.
+run-logs/boot-probe/
 
 # IMM runtime logs + state, and the daily review's packs (run-logs/incentive-mm/daily_review): since
 # 2026-12-06 a pack lists the day's email senders and subjects (imm_review.py section 6c) -- never
