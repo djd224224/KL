@@ -62026,8 +62026,10 @@ class TestPrecipDaysBookMode(unittest.TestCase):
         self.assertIsNone(imm.precip_days_days_left("KXPRECIPDAYSWEEKDAYS-BAD-NYC", time.time()))
 
     def test_book_mode_uses_no_fair(self):
+        # (the 12/01 book mode as built: its 20c fair band of 12/15 off -- TestPrecipDaysBookBand)
         sat = self._et(2026, 12, 5, 12)                       # a Saturday: no weekday window
-        with mock.patch.object(imm, "PRECIP_DAYS_FAIR_DAYS", 14):
+        with mock.patch.object(imm, "PRECIP_DAYS_FAIR_DAYS", 14), \
+                mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):
             # no fair file at all: no reason to stand aside on the book
             self.assertEqual(imm.precip_days_gate(self.T, sat, 50.0, 52.0),
                              ("", {"mode": "book", "days_left": 178}, (99, 1)))
@@ -62057,6 +62059,128 @@ class TestPrecipDaysBookMode(unittest.TestCase):
             why, inp, caps = imm.precip_days_gate(self.T, sat, 50.0, 52.0)
             self.assertEqual((why, caps, inp["side_out"]), ("", (None, 20), "bid"))   # the edge side, 0c
             self.assertEqual(imm.precip_days_fair_c(self.T, sat), 20.0)
+            # the book band's knob never reaches the fair gate's own band
+            with mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):
+                self.assertEqual(imm.precip_days_gate(self.T, sat, 50.0, 52.0), (why, inp, caps))
+
+
+class TestPrecipDaysBookBand(unittest.TestCase):
+    """Jack 2026-12-15: "Build it at 20c" (review R-261211-03). In BOOK MODE a side whose
+    sized touch sits more than PRECIP_DAYS_BOOK_BAND_CENTS (20) past a FRESH precip-days fair
+    comes off -- a bid over fair + 20: bids off; an ask under fair - 20: asks off -- and
+    nothing else in book mode moves: no rung caps, no fair lead, and a missing or stale
+    fair still rests on the book."""
+
+    T = "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-CHI"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "precip_days_fair.json")
+        self._saved = (imm.PRECIP_DAYS_FILE, dict(imm._precip_days_state))
+        imm.PRECIP_DAYS_FILE = self.path
+        imm._precip_days_state.update(mtime=0.0, markets={})
+        self.module_band = imm.PRECIP_DAYS_BOOK_BAND_CENTS
+        for name, val in (("PRECIP_DAYS_FAIR_DAYS", 14), ("PRECIP_DAYS_TTL_MIN", 30),
+                          ("PRECIP_DAYS_BOOK_BAND_CENTS", 20)):
+            p = mock.patch.object(imm, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.now = self._et(2026, 12, 10, 12)            # a Thursday noon: no window on this series
+
+    def tearDown(self):
+        imm.PRECIP_DAYS_FILE = self._saved[0]
+        imm._precip_days_state.clear()
+        imm._precip_days_state.update(self._saved[1])
+
+    @staticmethod
+    def _et(y, mo, d, h, mi=0):
+        return imm.ET.localize(datetime(y, mo, d, h, mi)).timestamp()
+
+    def _write(self, p=0.40, age_min=5.0, nxt="2026-12-11"):
+        fetched = datetime.fromtimestamp(self.now - age_min * 60, timezone.utc).isoformat()
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.T: {
+                "p": p, "event": self.T.rsplit("-", 1)[0], "fetched_at": fetched,
+                "tz": "America/Chicago", "h0": 17, "h1": 22, "days": [4, 5, 6],
+                "window": ["2026-12-01", "2027-06-01"], "next": nxt}}}, f)
+        imm._precip_days_state["mtime"] = 0.0
+        return imm.load_precip_days()
+
+    def test_the_knob(self):
+        self.assertIn("PRECIP_DAYS_BOOK_BAND_CENTS", imm._CONFIG_CODE_KNOBS)
+        if "IMM_PRECIP_DAYS_BOOK_BAND_CENTS" in os.environ:
+            self.skipTest("set in this environment")
+        self.assertEqual(self.module_band, 20)  # (the module's own value, read before setUp's patch)
+
+    def test_in_book_mode(self):
+        self.assertTrue(imm.precip_days_book_mode(self.T, self.now))
+
+    def test_a_bid_past_the_band_takes_the_bids_off(self):
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)
+        self.assertEqual((why, caps), ("", (None, 1)))
+        self.assertEqual((inp["mode"], inp["side_out"], inp["tol"], inp["fair"]),
+                         ("book", "bid", 20, 40.0))
+        # exactly 20c over the fair still quotes both sides (strict, as the fair gate)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 60.0, 63.0)
+        self.assertEqual((why, caps), ("", (99, 1)))
+        self.assertNotIn("side_out", inp)
+
+    def test_an_ask_past_the_band_takes_the_asks_off(self):
+        # the 12/11 Chicago fill: 205 sold at 20c on a 44c fair
+        self._write(p=0.44)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 20.0, 21.0)
+        self.assertEqual((why, caps, inp["side_out"]), ("", (99, None), "ask"))
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 23.0, 24.0)   # 20c under: both
+        self.assertEqual(caps, (99, 1))
+
+    def test_inside_the_band_nothing_changes(self):
+        # a 10c disagreement (the 10c band replay gave up $119-239 of rewards): the book as before
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 50.0, 52.0)
+        self.assertEqual((why, caps), ("", (99, 1)))
+        self.assertEqual(inp["fair"], 40.0)
+
+    def test_a_stale_or_missing_fair_rests_on_the_book(self):
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)   # no fair file
+        self.assertEqual((why, inp, caps), ("", {"mode": "book", "days_left": 173}, (99, 1)))
+        self._write(p=0.40, age_min=31)                                    # 31 min old, ttl 30
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)
+        self.assertEqual((why, caps), ("", (99, 1)))
+        self.assertNotIn("fair", inp)
+        self._write(p=0.40, age_min=29)
+        self.assertEqual(imm.precip_days_gate(self.T, self.now, 61.0, 63.0)[2], (None, 1))
+
+    def test_the_switch(self):
+        self._write(p=0.40)
+        with mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):
+            self.assertEqual(imm.precip_days_gate(self.T, self.now, 61.0, 63.0),
+                             ("", {"mode": "book", "days_left": 173}, (99, 1)))
+
+    def test_no_fair_lead_and_no_caps_in_book_mode(self):
+        self._write(p=0.40)
+        self.assertIsNone(imm.precip_days_fair_c(self.T, self.now))
+        # the side kept rests anywhere on the book: no fair cap on it
+        caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)[2]
+        q = [imm.Quote(self.T, "bid", 61, 80), imm.Quote(self.T, "ask", 63, 80),
+             imm.Quote(self.T, "ask", 30, 80)]
+        kept = imm.mort_cap_quotes(q, *caps)
+        self.assertEqual(sorted((x.book_side, x.price_cents) for x in kept),
+                         [("ask", 30), ("ask", 63)])
+
+    def test_the_window_still_stands_aside(self):
+        fri = self._et(2026, 12, 11, 17, 50)             # Friday 16:50 Chicago: 10 min to its 5 PM window
+        self.now = fri
+        self._write(p=0.40, nxt="2026-12-11")
+        why, inp, caps = imm.precip_days_gate(self.T, fri, 61.0, 63.0)
+        self.assertIn("window", why)
+        self.assertIsNone(caps)
+
+    def test_a_crossed_sized_touch_stands_aside(self):
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 70.0, 10.0)
+        self.assertIn("both sides", why)
+        self.assertEqual((inp["reason"], caps), ("band", None))
 
 
 class TestPrecipDaysAutoEnroll(unittest.TestCase):
