@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for incentive_mm.py — run: python -m unittest test_incentive_mm"""
 
+import collections
 import contextlib
 import csv
 import glob
@@ -21662,6 +21663,100 @@ class TestOutageDoesNotBench(unittest.TestCase):
             _clean_persist()
 
 
+class TestTtlOutlastsACycle(unittest.TestCase):
+    """THE TTL MUST OUTLAST A CYCLE (2026-12-15). place_with_caps defers a renewal on the
+    promise that its "identical order keeps resting until the next cycle" -- true only while
+    the order outlives that cycle. Its slack is ORDER_TTL_SECS - ORDER_REFRESH_SECS: 300 s on
+    the launcher's 1800/1500. Short of RAM on 12/15 five cycles in a row pinned the 1,500
+    placement cap (08:33:07Z-09:23:27Z, 542-772 s each) and deferred 321-709 renewals a cycle;
+    with 300 s of slack against a ~690 s cycle every deferral lapsed, ~3,150 orders expired in
+    08-10Z (against 32-201 an hour elsewhere) and each lapse became a dark side the next cycle
+    re-lit ahead of the renewals (tier 0), so the queue never drained until 09:33Z."""
+
+    class _Bot:
+        """Only what the two clocks read."""
+        def __init__(self, periods):
+            t = 1000.0
+            self._cycle_times = collections.deque(maxlen=30)
+            for p in periods:
+                self._cycle_times.append((t, t + 1.0, t + p - 1.0))
+                t += p
+            if periods:                       # one more top, so N periods are measurable
+                self._cycle_times.append((t, t + 1.0, t + 1.0))
+        recent_cycle_period = imm.IncentiveMarketMaker.recent_cycle_period
+        order_ttl_secs = imm.IncentiveMarketMaker.order_ttl_secs
+        renew_urgent_secs = imm.IncentiveMarketMaker.renew_urgent_secs
+
+    def test_a_healthy_cycle_leaves_the_ttl_alone(self):
+        b = self._Bot([45, 60, 90, 75, 60])
+        self.assertEqual(b.recent_cycle_period(), 90)
+        # 1500 + 2x90 = 1680, under the nominal 1800: unchanged
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800), \
+                mock.patch.object(imm, "ORDER_REFRESH_SECS", 1500):
+            self.assertEqual(b.order_ttl_secs(), 1800)
+
+    def test_the_12_15_stall_stretches_it(self):
+        # the five capped cycles' periods, top to top
+        b = self._Bot([626, 831, 757, 728, 704, 615])
+        self.assertEqual(b.recent_cycle_period(), 831)
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800), \
+                mock.patch.object(imm, "ORDER_REFRESH_SECS", 1500):
+            ttl = b.order_ttl_secs()
+        self.assertEqual(ttl, 1500 + 2 * 831)            # 3162
+        # the point of it: a renewal deferred a whole cycle still outlives that cycle
+        self.assertGreater(ttl - 1500, 831)
+
+    def test_it_never_passes_the_max(self):
+        b = self._Bot([3000, 3000])
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800), \
+                mock.patch.object(imm, "ORDER_REFRESH_SECS", 1500), \
+                mock.patch.object(imm, "ORDER_TTL_MAX_SECS", 3600):
+            self.assertEqual(b.order_ttl_secs(), 3600)
+
+    def test_the_kill_switch_and_the_first_cycles(self):
+        b = self._Bot([626, 831])
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800), \
+                mock.patch.object(imm, "ORDER_TTL_CYCLE_MULT", 0.0):
+            self.assertEqual(b.order_ttl_secs(), 1800)   # IMM_ORDER_TTL_CYCLE_MULT=0
+        bare = self._Bot([])                             # nothing measured yet
+        self.assertIsNone(bare.recent_cycle_period())
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800):
+            self.assertEqual(bare.order_ttl_secs(), 1800)
+            self.assertEqual(bare.renew_urgent_secs(), imm.RENEW_URGENT_SECS)
+
+    def test_the_urgency_horizon_stretches_too(self):
+        """At 08:59:33Z 622 of the 631 deferred renewals read as tier 3, "time to spare",
+        against a 664 s cycle -- because the horizon was a fixed 240 s."""
+        b = self._Bot([664, 664])
+        with mock.patch.object(imm, "RENEW_URGENT_SECS", 240.0):
+            self.assertEqual(b.renew_urgent_secs(), 2 * 664)
+            with mock.patch.object(imm, "RENEW_URGENT_CYCLE_MULT", 0.0):
+                self.assertEqual(b.renew_urgent_secs(), 240.0)
+        healthy = self._Bot([45, 60, 90])
+        with mock.patch.object(imm, "RENEW_URGENT_SECS", 240.0):
+            self.assertEqual(healthy.renew_urgent_secs(), 240.0)   # 2x90 < 240
+
+    def test_the_worst_period_is_what_counts(self):
+        # one slow cycle among fast ones must register at once, not wait for a median
+        b = self._Bot([45, 45, 45, 45, 800])
+        self.assertEqual(b.recent_cycle_period(), 800)
+        # ...and it falls back as the slow ones age out of the window
+        with mock.patch.object(imm, "CYCLE_PERIOD_SAMPLES", 2):
+            self.assertEqual(self._Bot([800, 45, 45]).recent_cycle_period(), 45)
+
+    def test_the_knobs_are_in_the_config_hash(self):
+        for k in ("ORDER_TTL_CYCLE_MULT", "ORDER_TTL_MAX_SECS", "CYCLE_PERIOD_SAMPLES",
+                  "RENEW_URGENT_CYCLE_MULT"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_the_ttl_derived_clocks_follow_it(self):
+        """A stamped TTL past ORDER_TTL_SECS must not outlive the order-id retention floor,
+        nor have place_uncertain drop an entry while its order can still rest."""
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("self.order_ttl_secs() + 7200.0", src)
+        self.assertIn('entry["_placed_at"] + self.order_ttl_secs()', src)
+        self.assertIn("int(time.time() + self.order_ttl_secs())", src)
 class TestSlowCycleIsNotAResume(unittest.TestCase):
     """A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
     overnight 12/14-15). Short of RAM 08:20-09:35Z the cycles took 10-13.5 min and every one
