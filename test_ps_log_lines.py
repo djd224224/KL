@@ -46,6 +46,7 @@ CONVERTED = {
     "run_q15_collector.ps1", "run_risk_dry_report.ps1", "run_side_lean_report.ps1",
     "run_temp_mm.ps1", "run_temp_shadow_collector.ps1", "run_trumpb_test_report.ps1",
     "run_weather_pnl_email.ps1", "run_yt_rescore.ps1", "sync_kl_main.ps1",
+    "imm_planned_reboot.ps1",     # joined 12/15 (fc91f3a wrote its reboot.log with Add-Content)
 }
 GIT_TAIL = r"C:\Program Files\Git\usr\bin\tail.exe"
 PWSH = shutil.which("pwsh")
