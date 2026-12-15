@@ -1162,16 +1162,52 @@ class TestLongLeads(unittest.TestCase):
                           nbe_fn=nbe, clim_fn=self.clim)
         self.assertEqual(len(self.clim_calls), 2)
 
-    def test_the_nbm_blends_in_toward_the_fits_edge(self):
-        # lead 204h from the run (+3h lag): weight (264 - 204) / 120 = 0.5
+    def test_past_the_fit_the_forecast_alone_where_a_run_covers_the_day(self):
+        # Jack 2026-12-15: "for weather markets, use forecast when its available
+        # (11 days), instead of any blending". Lead 204h from the run (+3h lag):
+        # the NBM fair alone, no climatology in it
         run = datetime(2026, 11, 17, 14, tzinfo=UTC)
         now = run + timedelta(hours=4)
         nbe = lambda sid: (run, periods(run, [0.6] * 21))
-        r.write_fair_file(self.path, now=now, events=self.events, nbe_fn=nbe, clim_fn=self.clim)
-        m = self.read()["markets"]["KXRAINTHANKSGIVING-26NOV26-NYC"]
+        ok, miss = r.write_fair_file(self.path, now=now, events=self.events, nbe_fn=nbe,
+                                     clim_fn=self.clim)
+        d = self.read()
+        m = d["markets"]["KXRAINTHANKSGIVING-26NOV26-NYC"]
+        self.assertEqual((m["lead_h"], m["w_model"], m["src"]), (204.0, 1.0, "E"))
+        self.assertEqual(m["p"], m["p_model"])
+        self.assertNotEqual(m["p"], 0.33)
+        self.assertTrue(d["model"]["clim_blend"] is False)
+        # Seattle's climatology read failed: the forecast covers its day, so it
+        # prices anyway (a covered window needs no climatology)
+        s = d["markets"]["KXRAINTHANKSGIVING-26NOV26-SEA"]
+        self.assertEqual((s["w_model"], s["src"], s["clim"]), (1.0, "E", None))
+        self.assertEqual((ok, miss), (2, 0))
+
+    def test_the_switch_brings_the_blend_back(self):
+        # IMM_RAIN_WKND_CLIM_BLEND=1: the 11/14 ramp, (264 - 204) / 120 = 0.5
+        run = datetime(2026, 11, 17, 14, tzinfo=UTC)
+        now = run + timedelta(hours=4)
+        nbe = lambda sid: (run, periods(run, [0.6] * 21))
+        with mock.patch.object(r, "CLIM_BLEND", True):
+            r.write_fair_file(self.path, now=now, events=self.events, nbe_fn=nbe,
+                              clim_fn=self.clim)
+        d = self.read()
+        m = d["markets"]["KXRAINTHANKSGIVING-26NOV26-NYC"]
         self.assertEqual((m["lead_h"], m["w_model"], m["src"]), (204.0, 0.5, "E+C"))
         self.assertAlmostEqual(m["p"], round(0.5 * m["p_model"] + 0.5 * 0.33, 4), places=4)
-        # inside the fit the model alone, as before
+        self.assertIn("no climatology", d["missing"]["KXRAINTHANKSGIVING-26NOV26-SEA"])
+        self.assertTrue(d["model"]["clim_blend"])
+
+    def test_the_long_lead_weight(self):
+        self.assertEqual([r.long_lead_weight(x, True) for x in (150.0, 204.0, 263.0)],
+                         [1.0, 1.0, 1.0])
+        self.assertEqual(r.long_lead_weight(204.0, False), 0.0)
+        with mock.patch.object(r, "CLIM_BLEND", True):
+            self.assertEqual([r.long_lead_weight(x, True) for x in (144.0, 204.0, 264.0, 300.0)],
+                             [1.0, 0.5, 0.0, 0.0])
+            self.assertEqual(r.long_lead_weight(204.0, False), 0.0)
+
+    def test_inside_the_fit_the_model_alone_as_before(self):
         run2 = datetime(2026, 11, 21, 12, tzinfo=UTC)
         r.write_fair_file(self.path, now=run2 + timedelta(hours=4), events=self.events,
                           nbe_fn=lambda sid: (run2, periods(run2, [0.6] * 21)),
@@ -1324,6 +1360,41 @@ class TestSnowDays(unittest.TestCase):
                           snow_nbe_fn=self.snow_nbe(run, [0.3] * 20), snow_clim_fn=self.clim)
         self.assertEqual(self.read()["missing"]["KXSNOWTHANKSGIVING-26NOV26-DTW"],
                          "the day started")
+
+    def test_a_long_lead_snow_day_prices_on_the_snow_model_alone(self):
+        # Jack 2026-12-15 (FORECAST ALONE): lead 206h, the run covers the day
+        # (the snow model reads periods ending 00Z / 12Z: a 12Z run)
+        run = datetime(2026, 11, 17, 12, tzinfo=UTC)
+        now = run + timedelta(hours=4)
+        rain = lambda sid: (run, periods(run, [0.3] * 24))
+        r.write_fair_file(self.path, now=now, events=self.events(), nbe_fn=rain,
+                          snow_nbe_fn=self.snow_nbe(run, [0.3] * 24), snow_clim_fn=self.clim)
+        d = self.read()
+        m = d["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
+        want = r.snow_market_fair(snow_periods(run, [0.3] * 24), run, date(2026, 11, 26), 5, 0.2,
+                                  max_lead=r.CLIM_LEAD_HOURS)
+        self.assertEqual((m["lead_h"], m["w_model"], m["src"], m["p"]),
+                         (206.0, 1.0, "E", want["p"]))
+        self.assertNotEqual(m["p"], 0.2)
+        # the snow model takes the climatology as an input: none, no fair
+        self.assertIn("no snow climatology", d["missing"]["KXSNOWTHANKSGIVING-26NOV26-SEA"])
+        # the switch: the 11/14 ramp
+        with mock.patch.object(r, "CLIM_BLEND", True):
+            r.write_fair_file(self.path, now=now, events=self.events(), nbe_fn=rain,
+                              snow_nbe_fn=self.snow_nbe(run, [0.3] * 24), snow_clim_fn=self.clim)
+        m = self.read()["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
+        w = (264 - 206) / 120
+        self.assertEqual((m["w_model"], m["src"]), (round(w, 3), "E+C"))
+        self.assertAlmostEqual(m["p"], round(w * want["p"] + (1 - w) * 0.2, 4), places=4)
+        # past the run's reach (278h): the climatology alone (a file of its own,
+        # so no newer run is read from the one above)
+        far = datetime(2026, 11, 14, 12, tzinfo=UTC)
+        self.path = os.path.join(self.dir, "far.json")
+        r.write_fair_file(self.path, now=far + timedelta(hours=4), events=self.events(),
+                          nbe_fn=lambda sid: (far, periods(far, [0.3] * 21)),
+                          snow_nbe_fn=self.snow_nbe(far, [0.3] * 30), snow_clim_fn=self.clim)
+        m = self.read()["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
+        self.assertEqual((m["w_model"], m["src"], m["p"]), (0.0, "C", 0.2))
 
     def test_more_snow_in_the_guidance_is_a_dearer_fair(self):
         run = datetime(2026, 11, 22, 12, tzinfo=UTC)

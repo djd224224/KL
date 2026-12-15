@@ -195,9 +195,34 @@ MAX_LEAD_HOURS = float(os.environ.get("IMM_RAIN_WKND_MAX_LEAD_HOURS", "144"))
 # windows gets no fair (the gate stands it aside). Each (station, window) is
 # read once and kept in the file's "clim" for CLIM_TTL_DAYS, at most
 # CLIM_MAX_READS new reads a pass. IMM_RAIN_WKND_CLIM=0: no fair past the fit
-# (as before).
+# (as before). The blend is off since 2026-12-15: FORECAST ALONE below.
 CLIM_ENABLE = os.environ.get("IMM_RAIN_WKND_CLIM", "1") == "1"
 CLIM_LEAD_HOURS = float(os.environ.get("IMM_RAIN_WKND_CLIM_LEAD_HOURS", "264"))
+# FORECAST ALONE (Jack 2026-12-15: "for weather markets, use forecast when its
+# available (11 days), instead of any blending"). Since then a window past the
+# fit that an NBE run covers (to CLIM_LEAD_HOURS, ~11 days) takes the NBM fair
+# alone -- the rain fair's last recalibration row, the snow model's last
+# coefficient row -- weight 1; the climatology prices only a window no run
+# covers (and a station with no fresh run at all). The linear blend above was
+# a hedge, never fit. What the forecast is worth that far out, as measured
+# elsewhere: the Blend beat the climatology by ~6% in Brier at 9-11 days
+# (precip_days_fair's 2026-11-29 fit, weekday 9-5 windows) and snow by 3-6%
+# at days 9-10 (snow_days_fair's 2026-12-03 fit, whole days). A rain window
+# the forecast covers needs no climatology read; the snow model takes the
+# climatology as one of its own inputs, so a snow window still does.
+# IMM_RAIN_WKND_CLIM_BLEND=1 brings the 11/14 linear blend back.
+CLIM_BLEND = os.environ.get("IMM_RAIN_WKND_CLIM_BLEND", "0") == "1"
+
+
+def long_lead_weight(lead: float, have_model: bool) -> float:
+    """The NBM fair's weight past the fit: 1 wherever a run covers the window
+    (FORECAST ALONE), 0 where none does; under CLIM_BLEND the 11/14 ramp,
+    1 at MAX_LEAD_HOURS down to 0 at CLIM_LEAD_HOURS."""
+    if not have_model or CLIM_LEAD_HOURS <= MAX_LEAD_HOURS:
+        return 0.0
+    if not CLIM_BLEND:
+        return 1.0
+    return min(max((CLIM_LEAD_HOURS - lead) / (CLIM_LEAD_HOURS - MAX_LEAD_HOURS), 0.0), 1.0)
 CLIM_YEARS = 30
 CLIM_HALF_DAYS = 7
 CLIM_MIN_WINDOWS = 150
@@ -1162,7 +1187,8 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     default resolve_station; see AUTO-MAPPED STATIONS). A rain series no
     family claims joins on its contract (AUTO DAY SERIES; `skip`: the
     bot's own rain families); a pass that lists the category re-reads the
-    events. A window past the fit takes the station's climatology (LONG
+    events. A window past the fit takes the NBM fair alone where a run
+    covers it (FORECAST ALONE), else the station's climatology (LONG
     LEADS; clim_fn, default fetch_clim). A snow event (SNOW DAYS) is priced
     on SNOW MODEL instead: its stations' NBE snow runs (snow_nbe_fn, default
     fetch_nbe_snow; their own copy in the file) and snow climatology
@@ -1366,27 +1392,26 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
         f = market_fair(sorted(merged.items()), f_rt, sat, lst, lag_hours=f_lag, days=days)
         lead = (ws - (f_rt + timedelta(hours=f_lag))).total_seconds() / 3600.0
         if f is None and CLIM_ENABLE and lead > MAX_LEAD_HOURS:
-            # LONG LEADS: the climatology, with the NBM blended in toward the
-            # fit's edge where it reaches the window
-            if c.get("p") is None:
+            # LONG LEADS: the NBM fair alone where a run covers the window
+            # (FORECAST ALONE, 2026-12-15), else the climatology
+            fl = market_fair(sorted(merged.items()), f_rt, sat, lst, lag_hours=f_lag,
+                             days=days, max_lead=CLIM_LEAD_HOURS)
+            w = long_lead_weight(lead, fl is not None)
+            if w < 1.0 and c.get("p") is None:
                 missing[t] = ("past the fit and no climatology"
                               + (f" ({c['why']})" if c.get("why") else ""))
                 continue
-            fl = market_fair(sorted(merged.items()), f_rt, sat, lst, lag_hours=f_lag,
-                             days=days, max_lead=CLIM_LEAD_HOURS)
-            w = (min(max((CLIM_LEAD_HOURS - lead) / (CLIM_LEAD_HOURS - MAX_LEAD_HOURS),
-                         0.0), 1.0) if fl is not None and CLIM_LEAD_HOURS > MAX_LEAD_HOURS
-                 else 0.0)
-            p = w * (fl["p"] if fl else 0.0) + (1.0 - w) * c["p"]
+            p = w * (fl["p"] if fl else 0.0) + ((1.0 - w) * c["p"] if w < 1.0 else 0.0)
             srcs_used = [k for k in ("H", "S", "E") if k in by] if w > 0 else []
             markets[t] = dict(p=round(min(max(p, 0.01), 0.99), 4),
                               p_raw=fl["p_raw"] if fl else None, lead_h=round(lead, 1),
                               coverage=fl["coverage"] if fl else None, event=ev,
                               station=sid, run=f_rt.isoformat() if w > 0 else None,
-                              fetched_at=stamp, src="+".join(srcs_used + ["C"]),
+                              fetched_at=stamp,
+                              src="+".join(srcs_used + (["C"] if w < 1.0 else [])),
                               runs={k: rt.isoformat() for k, rt, _lag, _p in srcs} if w > 0
                               else {},
-                              clim=c["p"], clim_n=c.get("n"), w_model=round(w, 3),
+                              clim=c.get("p"), clim_n=c.get("n"), w_model=round(w, 3),
                               p_model=fl["p"] if fl else None)
             continue
         if f is None:
@@ -1446,18 +1471,17 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             missing[t] = ("snow: no fresh NBE run" if rt is None
                           else "snow: periods short of the day or a period without psn")
             continue
-        # LONG LEADS on snow: the climatology, the model blended in toward the
-        # fit's edge where it reaches the window
+        # LONG LEADS on snow: the snow model alone where a run covers the
+        # window (FORECAST ALONE, 2026-12-15), else the climatology
         fl = (snow_market_fair(per, rt, first, lst, c["p"], days=days, max_lead=CLIM_LEAD_HOURS)
               if rt is not None else None)
-        w = (min(max((CLIM_LEAD_HOURS - lead) / (CLIM_LEAD_HOURS - MAX_LEAD_HOURS), 0.0), 1.0)
-             if fl is not None and CLIM_LEAD_HOURS > MAX_LEAD_HOURS else 0.0)
+        w = long_lead_weight(lead, fl is not None)
         p = w * (fl["p"] if fl else 0.0) + (1.0 - w) * c["p"]
         markets[t] = dict(p=round(min(max(p, 0.01), 0.99), 4),
                           p_raw=fl["p_raw"] if fl else None, lead_h=round(lead, 1),
                           coverage=fl["coverage"] if fl else None,
                           run=rt.isoformat() if w > 0 else None,
-                          src="E+C" if w > 0 else "C",
+                          src="E" if w >= 1.0 else "E+C" if w > 0 else "C",
                           runs={"E": rt.isoformat()} if w > 0 else {},
                           w_model=round(w, 3), p_model=fl["p"] if fl else None, **base)
     if snow_failed:
@@ -1496,6 +1520,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                          "snow_recal": SNOW_RECAL, "snow_fit": SNOW_FIT,
                          "max_lead_h": MAX_LEAD_HOURS, "nbe_max_age_h": NBE_MAX_AGE_HOURS,
                          "clim": CLIM_ENABLE, "clim_lead_h": CLIM_LEAD_HOURS,
+                         "clim_blend": CLIM_BLEND,
                          "clim_years": CLIM_YEARS, "clim_half_days": CLIM_HALF_DAYS,
                          "nbs_w_hourly": NBS_W_HOURLY,
                          "nbs_max_age_h": NBS_MAX_AGE_HOURS,

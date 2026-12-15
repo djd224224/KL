@@ -5657,6 +5657,146 @@ def toxic_exempt(series: str) -> bool:
             or p5_exempt("toxic", series))
 
 
+# TOXIC-FILL LIVE A/Bs (Jack 2026-12-15: "Yes, build it", on the test plan of
+# the 12/14-15 toxic-fill study; the rule is PREREGISTRATION_TOX_AB.md). Two
+# coin-flip tests on the live book. Each unit draws its own arm, and the
+# control half is logged and left alone, as the tape trigger's A/B (11/02) ran:
+#  PAUSE  one of our maker fills (not a pad, not a lock leg) on a side of a
+#         market in TOX_PAUSE_FAMILIES opens a window on that side, unless one
+#         is open there; a hash of market, side and trade id draws its arm.
+#         PAUSE: the side quotes nothing from fill + TOX_PAUSE_DELAY_S to fill
+#         + that + TOX_PAUSE_MIN (the other side quotes on). CONTROL: the same
+#         window, logged only. A fill in a window's first TOX_PAUSE_DELAY_S
+#         runs the window on from that fill; a fill inside the pause opens
+#         nothing (both arms alike, as the replay counted). Replay 11/16-12/14
+#         at 60 min, the three families: +$8.3/day at 30 min, +$13.3 at 4 h,
+#         every fold; about break-even without each family's top 5 events.
+#  HALVE  a side whose external mid moved, against the mid TOX_HALVE_LOOKBACK_S
+#         before (the last read at or before then, at most TOX_HALVE_TOL_S
+#         older), MORE than TOX_HALVE_TOWARD_C toward it (down for a bid, up
+#         for an ask) or TOX_HALVE_AWAY_C+ away opens an episode; a hash of
+#         market, side and start draws its arm. HALVE: the side's non-pad
+#         quotes rest x TOX_HALVE_FACTOR until TOX_HALVE_TAIL_S after the move
+#         ends (a move inside the tail runs the same episode on); the cut is
+#         an amend, which keeps the queue place, and the way back is an amend
+#         to the back of the line (where BACK OF THE LINE puts a front order
+#         anyway; the reward is pro-rata on size). CONTROL: logged only.
+#         Replay, every family, fills 1.66x size-elastic: +$16.0/day at 30 min,
+#         +$48.8 at 4 h; +$0.1 / +$20.8 without its top 10 events.
+#  Both together replayed +$20.9/day at 30 min, +$56.5 at 4 h, every fold.
+# Every unit writes a line when it opens and when it closes to
+# tox_ab_<UTC date>.jsonl, and every start writes a "boot" line (an episode
+# open at a restart ends there; open pause windows are saved and ride it).
+# imm_tox_ab_report.py scores them. Modes: off / ab (the coin flip,
+# TOX_AB_FRAC treated) / on (every unit treated, no controls).
+# BACK OUT, either test, no restart: put tox_pause_off.txt / tox_halve_off.txt
+# in STATUS_DIR (read within OFF_FILE_TTL_S; every open unit closes, reason
+# "off"); or IMM_TOX_PAUSE=off / IMM_TOX_HALVE=off in the launcher, then
+# restart_imm.ps1 -Task.
+def _tox_mode(name: str) -> str:
+    v = os.environ.get(name, "ab").strip().lower()
+    return v if v in ("off", "ab", "on") else "off"
+
+
+TOX_PAUSE = _tox_mode("IMM_TOX_PAUSE")
+TOX_HALVE = _tox_mode("IMM_TOX_HALVE")
+TOX_AB_FRAC = _env_float("IMM_TOX_AB_FRAC", 0.5)
+TOX_PAUSE_FAMILIES = tuple(sorted({          # sorted: a stable str for the config hash
+    f.strip() for f in os.environ.get(
+        "IMM_TOX_PAUSE_FAMILIES",
+        "AI & tech|Politics & approval|Weather & quakes").split("|") if f.strip()}))
+TOX_PAUSE_DELAY_S = _env_float("IMM_TOX_PAUSE_DELAY_S", 60.0)
+TOX_PAUSE_SECS = _env_float("IMM_TOX_PAUSE_MIN", 60.0) * 60.0
+TOX_HALVE_LOOKBACK_S = _env_float("IMM_TOX_HALVE_LOOKBACK_S", 300.0)
+TOX_HALVE_TOL_S = _env_float("IMM_TOX_HALVE_TOL_S", 900.0)
+TOX_HALVE_TOWARD_C = _env_float("IMM_TOX_HALVE_TOWARD_C", 0.5)
+TOX_HALVE_AWAY_C = _env_float("IMM_TOX_HALVE_AWAY_C", 2.0)
+TOX_HALVE_TAIL_S = _env_float("IMM_TOX_HALVE_TAIL_S", 300.0)
+TOX_HALVE_FACTOR = _env_float("IMM_TOX_HALVE_FACTOR", 0.5)
+TOX_PAUSE_SALT = "tox-pause-2026-12-15"      # a new salt is a new draw: never edit mid-test
+TOX_HALVE_SALT = "tox-halve-2026-12-15"
+TOX_PAUSE_OFF_NAME = "tox_pause_off.txt"
+TOX_HALVE_OFF_NAME = "tox_halve_off.txt"
+TOX_MID_BEAT_S = 60.0       # a market's mid record: every change, and at least this often
+TOX_RATE_GAP_S = 300.0      # a reward-rate step longer than this (a restart, a skip) is not counted
+TOX_LOG_EVERY_S = 1800.0    # the A/Bs' summary line in the bot log
+
+
+def tox_pause_live() -> bool:
+    """The pause A/B runs: not off, and no tox_pause_off.txt (OFF FILES)."""
+    return TOX_PAUSE != "off" and not off_file_present(TOX_PAUSE_OFF_NAME,
+                                                       "toxic-fill pause A/B")
+
+
+def tox_halve_live() -> bool:
+    """The halving A/B runs: not off, and no tox_halve_off.txt (OFF FILES)."""
+    return TOX_HALVE != "off" and not off_file_present(TOX_HALVE_OFF_NAME,
+                                                       "book-move halving A/B")
+
+
+def tox_ab_draw(key: str, salt: str) -> Tuple[bool, float]:
+    """A unit's draw, the tape trigger's hash (tape_ab_arm): u = sha256 of
+    key|salt in [0, 1); treated when u < TOX_AB_FRAC."""
+    h = hashlib.sha256(f"{key}|{salt}".encode("utf-8")).hexdigest()
+    u = int(h[:13], 16) / float(16 ** 13)
+    return u < TOX_AB_FRAC, u
+
+
+def tox_mid_of(ext_bid, ext_ask) -> Optional[float]:
+    """The external mid, None without both sides or on a locked / crossed book."""
+    if ext_bid is None or ext_ask is None:
+        return None
+    b, a = float(ext_bid), float(ext_ask)
+    return (b + a) / 2.0 if a > b else None
+
+
+def tox_drift(hist, mid_now: Optional[float], now_ts: float,
+              side: str) -> Optional[float]:
+    """How far the mid moved over TOX_HALVE_LOOKBACK_S, + away from `side`'s
+    quotes (up for a bid, down for an ask) and - toward them: mid_now less
+    the last mid in `hist` ([(unix, mid)], oldest first) read at or before
+    now - TOX_HALVE_LOOKBACK_S. None without a current mid or with no read in
+    the TOX_HALVE_TOL_S before that moment."""
+    if mid_now is None:
+        return None
+    target = now_ts - TOX_HALVE_LOOKBACK_S
+    prev = None
+    for t0, m0 in reversed(hist):
+        if t0 <= target:
+            if target - t0 <= TOX_HALVE_TOL_S:
+                prev = m0
+            break
+    if prev is None:
+        return None
+    return (mid_now - prev) * (1.0 if side == "bid" else -1.0)
+
+
+def tox_moved(d: Optional[float]) -> bool:
+    """The halving's trigger on a drift: more than TOX_HALVE_TOWARD_C toward
+    the side, or TOX_HALVE_AWAY_C or more away."""
+    return d is not None and (d < -TOX_HALVE_TOWARD_C or d >= TOX_HALVE_AWAY_C)
+
+
+def tox_halve_quotes(quotes: List["Quote"], keys, factor: float):
+    """THE HALVING on a cycle's quotes: each non-pad quote on a (ticker, side)
+    in `keys` rests max(1, round(count x factor)), keep_max at that, so the
+    diff amends a fuller resting order down. Returns (quotes, {key:
+    [contracts before, after]})."""
+    out, cut = [], {}
+    for q in quotes:
+        k = (q.ticker, q.book_side)
+        if k in keys and not q.is_pad:
+            new = max(1, int(q.count * factor + 0.5))
+            c = cut.setdefault(k, [0, 0])
+            c[0] += q.count
+            if new < q.count:
+                km = float(new) if q.keep_max is None else min(float(new), q.keep_max)
+                q = replace(q, count=new, keep_max=km)
+            c[1] += q.count
+        out.append(q)
+    return out, cut
+
+
 # DROPPED MARKETS CARRY NO ORDERS (Jack 2026-09-07: "fine for market to get
 # dropped, but quotes on the dropped market should all be canceled").
 #
@@ -21143,6 +21283,11 @@ _CONFIG_CODE_KNOBS = (
     "BREAKER_KEEP_SIDE", "EVENT_EXCL_READS",
     # ...and the sweep keeps every market's other side too (2026-12-13)
     "BREAKER_KEEP_SWEEP_EVENT",
+    # the toxic-fill live A/Bs (2026-12-15)
+    "TOX_PAUSE", "TOX_HALVE", "TOX_AB_FRAC", "TOX_PAUSE_FAMILIES", "TOX_PAUSE_DELAY_S",
+    "TOX_PAUSE_SECS", "TOX_HALVE_LOOKBACK_S", "TOX_HALVE_TOL_S", "TOX_HALVE_TOWARD_C",
+    "TOX_HALVE_AWAY_C", "TOX_HALVE_TAIL_S", "TOX_HALVE_FACTOR", "TOX_PAUSE_SALT",
+    "TOX_HALVE_SALT",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
     "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
@@ -40697,6 +40842,9 @@ class BotState:
     # lone-ref guard runs ON -> until. Persisted.
     bait_side_until: Dict[str, float] = field(default_factory=dict)
     bait_event_until: Dict[str, float] = field(default_factory=dict)
+    # Toxic-fill pause A/B (TOX_PAUSE, 2026-12-15): the open windows, both
+    # arms, "ticker|book_side" -> the window. Persisted: a restart keeps them.
+    tox_pause_win: Dict[str, dict] = field(default_factory=dict)
     # Heightened bait mode, dry (HEIGHTENED_MODE, 2026-11-13): the watch's
     # payload as loaded (open windows, today's trips, recent pulls, sizes).
     heightened: Dict[str, dict] = field(default_factory=dict)
@@ -41449,6 +41597,27 @@ class IncentiveMarketMaker:
         # THE SIZE LADDER (2026-12-12): Zillow side -> (level, next step back)
         self._home_ladder: Dict[str, Tuple[int, float]] = {}
         self._home_ladder_noted: Dict[str, Tuple[float, float]] = {}
+        # TOXIC-FILL A/Bs (2026-12-15, TOX_PAUSE / TOX_HALVE): the cycle's
+        # maker fills for the pause (opened in ts order after the loop); each
+        # market's mid record [(unix, mid)] and its last read (unix, mid or
+        # None); the open halving episodes (ticker, side) -> episode; the
+        # episodes opened this cycle (their line waits for the side's size);
+        # the markets the loop read this cycle; counters
+        self._tox_pending: List[tuple] = []
+        self._tox_mid: Dict[str, Deque[Tuple[float, float]]] = {}
+        self._tox_cur: Dict[str, Tuple[float, Optional[float]]] = {}
+        self._tox_ep: Dict[Tuple[str, str], dict] = {}
+        self._tox_new: List[Tuple[str, str]] = []
+        self._tox_seen: Set[str] = set()
+        self._tox_st = {"pause_open": 0, "pause_pause": 0, "pause_control": 0,
+                        "pause_extend": 0, "pause_inside": 0, "pause_late": 0,
+                        "pause_held": 0, "pause_closed": 0, "pause_cut_quotes": 0,
+                        "halve_open": 0, "halve_halve": 0, "halve_control": 0,
+                        "halve_held": 0, "halve_closed": 0, "halve_cut_ct": 0,
+                        "errors": 0}
+        self._tox_logged_at = 0.0
+        self._tox_pruned_at = 0.0
+        self._tox_err_said: Set[str] = set()
         # wave breaker (2026-11-07, WAVE_BREAKER): (series, side) -> the last
         # fill that could start a trip; -> a trip's window end (dry or on);
         # -> a LIVE hold's end
@@ -42238,6 +42407,11 @@ class IncentiveMarketMaker:
                                              "fill", count=count)
             join = self._log_fill(f, tkr, side, action, count, px_cents,
                                   now_ts, pos_before, avg_before)
+            if not f.get("is_taker") and not leg and TOX_PAUSE != "off":
+                # the toxic-fill pause A/B: queued, opened after the loop in
+                # ts order (TOX_PAUSE)
+                self._tox_pause_note_fill(f, tkr, side, action, count, px_cents,
+                                          join, now_ts)
             if not f.get("is_taker") and not leg and POLITICS_NEWS_GUARD \
                     and politics_auto_series(series_of(tkr)):
                 # a taker filled out an adding order of ours in a politics
@@ -43123,6 +43297,11 @@ class IncentiveMarketMaker:
             self.state.bait_event_until = {
                 str(e): float(v)
                 for e, v in (data.get("bait_event_until") or {}).items()}
+            # toxic-fill pause A/B: the open windows, both arms, ride a restart
+            self.state.tox_pause_win = {
+                str(k): dict(v) for k, v in (data.get("tox_pause_win") or {}).items()
+                if isinstance(v, dict) and v.get("until") is not None
+                and v.get("arm") in ("pause", "control")}
             # heightened bait mode (dry): open windows ride a restart
             hz_saved = data.get("heightened")
             self.state.heightened = dict(hz_saved) if isinstance(hz_saved, dict) else {}
@@ -43625,6 +43804,11 @@ class IncentiveMarketMaker:
                                e: round(v, 1)
                                for e, v in self.state.bait_event_until.items()
                                if v > time.time()},
+                           # every open window, ended ones too: a window
+                           # closes (its line) on the first cycle after it ends
+                           "tox_pause_win": {
+                               k: v for k, v in self.state.tox_pause_win.items()
+                               if float(v.get("until") or 0.0) > time.time() - 86400.0},
                            "heightened": self._hz_payload(),
                            "join_wait": join_wait_payload(self.state.join_wait,
                                                           time.time()),
@@ -45814,6 +45998,435 @@ class IncentiveMarketMaker:
                     f"{'would be ' if HOME_LADDER == 'dry' else ''}cut this cycle "
                     f"(closes kept)")
         return desired if HOME_LADDER == "dry" else out
+
+    # ---- TOXIC-FILL A/Bs (Jack 2026-12-15, see TOX_PAUSE / TOX_HALVE) -------
+
+    def _tox_error(self, where: str, e: Exception) -> None:
+        """One log line a run per failing step; the quotes go out as built."""
+        self._tox_st["errors"] += 1
+        if where not in self._tox_err_said:
+            self._tox_err_said.add(where)
+            log(f"{self.tag} ! toxic-fill A/B {where} failed ({type(e).__name__}: {e}); "
+                f"the quotes go out as built (said once a run)")
+
+    def _tox_held(self, t: str, side: str, now_ts: float) -> str:
+        """The first rule holding this side dark already, '' for none: a flag
+        on the unit's lines (the unit keeps its draw either way; the score
+        reads held units apart)."""
+        ev = self._event_of(t)
+        checks = (
+            ("toxic", lambda: self.toxic_side_halted(t, side, now_ts)
+             or self.toxic_event_halted(ev, now_ts)),
+            ("bait", lambda: self.bait_side_stopped(t, side, now_ts)),
+            ("sweep", lambda: SWEEP_BREAKER == "on" and bool(self._sweep_hold)
+             and self.sweep_held(ev, now_ts, t, side)),
+            ("group", lambda: SWEEP_GROUP == "on" and bool(self._grp_hold)
+             and self.group_held(t, side, now_ts)),
+            ("cand", lambda: CAND_BREAKER == "on" and bool(self._cand_hold)
+             and self.cand_held(t, side, now_ts)),
+            ("wave", lambda: self.wave_any_held(t, now_ts)),
+            ("fair", lambda: FAIR_HOLD_PULL and self.fair_held(t, now_ts)),
+            ("breaker", lambda: self.state.breaker_until.get(t, 0.0) > now_ts),
+            ("pause", lambda: self._tox_paused(t, side, now_ts)),
+        )
+        for name, fn in checks:
+            try:
+                if fn():
+                    return name
+            except Exception:
+                continue
+        return ""
+
+    def _tox_paused(self, t: str, side: str, now_ts: float) -> bool:
+        """A PAUSE-arm window has this side dark now (TOX_PAUSE)."""
+        w = self.state.tox_pause_win.get(f"{t}|{side}")
+        return (w is not None and w.get("arm") == "pause"
+                and float(w["a"]) <= now_ts < float(w["until"]))
+
+    def _tox_is_pad(self, t: str, side: str, px) -> bool:
+        """_log_fill's pad test: a 1c bid or 99c ask, a cheap-side book's
+        rung excepted."""
+        try:
+            return (px is not None and bool(self._is_pad_price(side, px))
+                    and PVD_MARKETS.get(t, {}).get("cheap") is None)
+        except Exception:
+            return False
+
+    def _tox_pause_note_fill(self, f: dict, tkr: str, side: str, action: str,
+                             count: float, px_cents: float, join,
+                             now_ts: float) -> None:
+        """Queue one of our maker fills for the pause A/B (TOX_PAUSE). Its book
+        side and price come from the fill's join (else the ledger, else
+        Kalshi's side and action). Not queued: a pad, a market outside
+        TOX_PAUSE_FAMILIES, a fill whose window would be over already (a
+        startup reconcile's old fill)."""
+        try:
+            if not tox_pause_live():
+                return
+            book_side, our_px = (join[0], join[1]) if join else (None, None)
+            if not book_side or our_px is None:
+                led = self.state.ledger.get(str(f.get("order_id") or "")) or {}
+                book_side = book_side or led.get("book_side")
+                our_px = our_px if our_px is not None else led.get("yes_price")
+            book_side = book_side or _FILL_BOOK_SIDE.get((side, action))
+            if book_side not in ("bid", "ask") or self._tox_is_pad(tkr, book_side, our_px):
+                return
+            fam = series_family(series_of(tkr))
+            if fam not in TOX_PAUSE_FAMILIES:
+                return
+            fts = float(self._fill_ts(f) or now_ts)
+            if fts + TOX_PAUSE_DELAY_S + TOX_PAUSE_SECS <= now_ts:
+                return
+            self._tox_pending.append(
+                (fts, tkr, book_side, str(f.get("trade_id") or f.get("fill_id") or ""),
+                 float(count), float(px_cents), fam))
+        except Exception as e:
+            self._tox_error("pause fill", e)
+
+    def _tox_pause_step(self, desired: List["Quote"], now_ts: float,
+                        fast_only: bool = False) -> List["Quote"]:
+        """The pause A/B after the loop (TOX_PAUSE): the queued fills open or
+        run on their windows in ts order, ended windows close, and every
+        PAUSE-arm side from its fill + TOX_PAUSE_DELAY_S loses its quotes
+        (rungs and pads). Switched off (the mode or the off file): every open
+        window closes, reason "off". Never raises."""
+        try:
+            win = self.state.tox_pause_win
+            if not tox_pause_live():
+                for k in list(win):
+                    self._tox_pause_close(k, now_ts, "off")
+                self._tox_pending.clear()
+                return desired
+            if self._tox_pending:
+                pend, self._tox_pending = sorted(self._tox_pending), []
+                for p in pend:
+                    self._tox_pause_fill(p, now_ts)
+            for k in [k for k, w in win.items() if now_ts >= float(w["until"])]:
+                self._tox_pause_close(k, now_ts, "end")
+            if TOX_HALVE == "off":
+                self._tox_summary(now_ts)
+            dark = {k for k, w in win.items()
+                    if w.get("arm") == "pause" and float(w["a"]) <= now_ts}
+            if not dark:
+                return desired
+            out = [q for q in desired if f"{q.ticker}|{q.book_side}" not in dark]
+            self._tox_st["pause_cut_quotes"] += len(desired) - len(out)
+            if not fast_only:
+                # a full cycle's diff cancels what rests (a fast tick leaves
+                # a slow market's orders as they rest)
+                for k in dark:
+                    if win[k].get("pull_ts") is None:
+                        win[k]["pull_ts"] = round(now_ts, 1)
+            return out
+        except Exception as e:
+            self._tox_pending.clear()
+            self._tox_error("pause step", e)
+            return desired
+
+    def _tox_pause_fill(self, p: tuple, now_ts: float) -> None:
+        """One queued fill against its side's window, as the replay counted:
+        past the window's end (or none open) it opens a new one; inside the
+        pause it opens nothing; in the window's first TOX_PAUSE_DELAY_S (its
+        fill to the pull) it runs the window on from itself."""
+        fts, t, side, tid, count, px, fam = p
+        k = f"{t}|{side}"
+        win = self.state.tox_pause_win
+        w = win.get(k)
+        if w is not None and fts >= float(w["until"]):
+            self._tox_pause_close(k, now_ts, "end")
+            w = None
+        if w is None:
+            self._tox_pause_open(fts, t, side, tid, count, px, fam, now_ts)
+            return
+        if fts >= float(w["a"]):
+            w["n_inside"] = int(w.get("n_inside") or 0) + 1
+            self._tox_st["pause_inside"] += 1
+            return
+        if fts < float(w["at"]):
+            # older than the fill that opened the window, read after it: the
+            # window stands as it is (counted)
+            self._tox_st["pause_late"] += 1
+            return
+        until = round(fts + TOX_PAUSE_DELAY_S + TOX_PAUSE_SECS, 3)
+        if until > float(w["until"]):
+            w["until"] = until
+        w["n_ext"] = int(w.get("n_ext") or 0) + 1
+        self._tox_st["pause_extend"] += 1
+        self._sink("tox_ab", {"ab": "pause", "ev": "extend", "ts": round(now_ts, 1),
+                              "ticker": t, "side": side, "arm": w.get("arm"),
+                              "hkey": w.get("hkey"), "fill_ts": round(fts, 3),
+                              "trade_id": tid, "until": w["until"]})
+
+    def _tox_pause_open(self, fts: float, t: str, side: str, tid: str, count: float,
+                        px: float, fam: str, now_ts: float) -> None:
+        """A new pause window on (t, side): its arm drawn from the market,
+        side and trade id (TOX_PAUSE_SALT), its open line written."""
+        k = f"{t}|{side}"
+        hkey = f"{k}|{tid or round(fts, 3)}"
+        if TOX_PAUSE == "on":
+            arm, u = "pause", None
+        else:
+            treat, u = tox_ab_draw(hkey, TOX_PAUSE_SALT)
+            arm = "pause" if treat else "control"
+        a = fts + TOX_PAUSE_DELAY_S
+        held = self._tox_held(t, side, now_ts)
+        m = self.state.selected.get(t)
+        w = {"at": round(fts, 3), "a": round(a, 3), "until": round(a + TOX_PAUSE_SECS, 3),
+             "arm": arm, "u": u, "hkey": hkey, "tid": tid, "mode": TOX_PAUSE,
+             "opened": round(now_ts, 1), "pull_ts": None, "n_ext": 0, "n_inside": 0,
+             "rate_usd": 0.0, "rate_s": 0.0, "rate_last": None, "held": held}
+        self.state.tox_pause_win[k] = w
+        st = self._tox_st
+        st["pause_open"] += 1
+        st["pause_" + arm] += 1
+        if held:
+            st["pause_held"] += 1
+        self._sink("tox_ab", {
+            "ab": "pause", "ev": "open", "ts": round(now_ts, 1), "fill_ts": w["at"],
+            "window_at": w["a"], "until": w["until"], "ticker": t,
+            "event": self._event_of(t), "series": series_of(t), "family": fam,
+            "side": side, "arm": arm, "u": None if u is None else round(u, 8),
+            "frac": TOX_AB_FRAC, "mode": TOX_PAUSE, "hkey": hkey, "salt": TOX_PAUSE_SALT,
+            "trade_id": tid, "count": count, "px": px, "held": held,
+            "est_day": (None if m is None else
+                        round(float(getattr(m, "est_dollars_per_day", 0.0) or 0.0), 4)),
+            "pool_day": (None if m is None else
+                         round(float(getattr(m, "dollars_per_day", 0.0) or 0.0), 2))})
+
+    def _tox_pause_close(self, k: str, now_ts: float, reason: str) -> None:
+        """A pause window's close line (reason end / off) and its removal."""
+        w = self.state.tox_pause_win.pop(k, None)
+        if w is None:
+            return
+        t, _, side = k.rpartition("|")
+        self._tox_st["pause_closed"] += 1
+        self._sink("tox_ab", {
+            "ab": "pause", "ev": "close", "ts": round(now_ts, 1), "ticker": t,
+            "side": side, "arm": w.get("arm"), "hkey": w.get("hkey"),
+            "fill_ts": w.get("at"), "window_at": w.get("a"), "until": w.get("until"),
+            "reason": reason, "pull_ts": w.get("pull_ts"), "n_ext": w.get("n_ext"),
+            "n_inside": w.get("n_inside"), "held": w.get("held"),
+            "rate_usd": round(float(w.get("rate_usd") or 0.0), 6),
+            "rate_s": round(float(w.get("rate_s") or 0.0), 1)})
+
+    def _tox_observe(self, t: str, ext_bid, ext_ask, now_ts: float) -> None:
+        """The halving A/B's read of one market in the loop (TOX_HALVE): its
+        external mid joins the record (each change, and every TOX_MID_BEAT_S),
+        then each side's episode is judged on it."""
+        try:
+            if not tox_halve_live():
+                return
+            mid = tox_mid_of(ext_bid, ext_ask)
+            self._tox_cur[t] = (now_ts, mid)
+            if mid is not None:
+                h = self._tox_mid.get(t)
+                if h is None:
+                    h = self._tox_mid[t] = deque()
+                if not h or h[-1][1] != mid or now_ts - h[-1][0] >= TOX_MID_BEAT_S:
+                    h.append((now_ts, mid))
+                old = now_ts - TOX_HALVE_LOOKBACK_S - TOX_HALVE_TOL_S
+                while h and h[0][0] < old:
+                    h.popleft()
+            self._tox_seen.add(t)
+            self._tox_eval(t, now_ts)
+        except Exception as e:
+            self._tox_error("halve read", e)
+
+    def _tox_eval(self, t: str, now_ts: float) -> None:
+        """Each side of `t` on its last read (as the replay's evaluate): a move
+        opens an episode or runs it on; the move's end starts the tail; the
+        tail's end closes it."""
+        cur = self._tox_cur.get(t)
+        mid = cur[1] if cur is not None else None
+        h = self._tox_mid.get(t) or ()
+        for side in ("bid", "ask"):
+            d = tox_drift(h, mid, now_ts, side)
+            key = (t, side)
+            ep = self._tox_ep.get(key)
+            if tox_moved(d):
+                if ep is None:
+                    self._tox_halve_open(key, now_ts, mid, d)
+                elif not ep["moving"]:
+                    ep["moving"], ep["end"] = True, None
+                    ep["moves"] += 1
+            elif ep is not None:
+                if ep["moving"]:
+                    ep["moving"], ep["end"] = False, now_ts
+                if now_ts >= ep["end"] + TOX_HALVE_TAIL_S:
+                    self._tox_halve_close(key, now_ts, "end")
+
+    def _tox_halve_open(self, key: Tuple[str, str], now_ts: float,
+                        mid: Optional[float], d: Optional[float]) -> None:
+        """A new halving episode, its arm drawn from the market, side and
+        start (TOX_HALVE_SALT); its open line waits for the cycle's quotes."""
+        t, side = key
+        hkey = f"{t}|{side}|{int(round(now_ts * 1000))}"
+        if TOX_HALVE == "on":
+            arm, u = "halve", None
+        else:
+            treat, u = tox_ab_draw(hkey, TOX_HALVE_SALT)
+            arm = "halve" if treat else "control"
+        self._tox_ep[key] = {
+            "start": now_ts, "moving": True, "end": None, "arm": arm, "u": u,
+            "hkey": hkey, "mid": mid, "d": d, "logged": False, "moves": 1,
+            "cut_at": None, "cut_cycles": 0, "cut_max": 0, "quoting": None,
+            "rate_usd": 0.0, "rate_s": 0.0, "rate_last": None, "held": ""}
+        self._tox_new.append(key)
+        self._tox_st["halve_open"] += 1
+        self._tox_st["halve_" + arm] += 1
+
+    def _tox_halve_log_open(self, key: Tuple[str, str], ep: dict,
+                            quoting: Optional[int], now_ts: float) -> None:
+        """An episode's open line: its draw, the move, and the side's non-pad
+        contracts in the cycle's quotes before any cut ("quoting")."""
+        t, side = key
+        held = self._tox_held(t, side, now_ts)
+        ep["held"], ep["quoting"], ep["logged"] = held, quoting, True
+        if held:
+            self._tox_st["halve_held"] += 1
+        m = self.state.selected.get(t)
+        d, mid, u = ep["d"], ep["mid"], ep["u"]
+        sgn = 1.0 if side == "bid" else -1.0
+        self._sink("tox_ab", {
+            "ab": "halve", "ev": "open", "ts": round(ep["start"], 1), "ticker": t,
+            "event": self._event_of(t), "series": series_of(t),
+            "family": series_family(series_of(t)), "side": side, "arm": ep["arm"],
+            "u": None if u is None else round(u, 8), "frac": TOX_AB_FRAC,
+            "mode": TOX_HALVE, "hkey": ep["hkey"], "salt": TOX_HALVE_SALT,
+            "mid": mid, "prev_mid": (None if d is None or mid is None
+                                     else round(mid - d * sgn, 2)),
+            "drift": None if d is None else round(d, 2), "quoting": quoting,
+            "held": held,
+            "est_day": (None if m is None else
+                        round(float(getattr(m, "est_dollars_per_day", 0.0) or 0.0), 4)),
+            "pool_day": (None if m is None else
+                         round(float(getattr(m, "dollars_per_day", 0.0) or 0.0), 2))})
+
+    def _tox_halve_close(self, key: Tuple[str, str], now_ts: float,
+                         reason: str) -> None:
+        """An episode's close line (reason end / off) and its removal."""
+        ep = self._tox_ep.pop(key, None)
+        if ep is None:
+            return
+        if not ep["logged"]:
+            self._tox_halve_log_open(key, ep, None, now_ts)
+        t, side = key
+        self._tox_st["halve_closed"] += 1
+        self._sink("tox_ab", {
+            "ab": "halve", "ev": "close", "ts": round(now_ts, 1), "ticker": t,
+            "side": side, "arm": ep["arm"], "hkey": ep["hkey"],
+            "start": round(ep["start"], 1),
+            "move_end": None if ep["end"] is None else round(ep["end"], 1),
+            "reason": reason, "moves": ep["moves"],
+            "cut_at": None if ep["cut_at"] is None else round(ep["cut_at"], 1),
+            "cut_cycles": ep["cut_cycles"], "cut_max": ep["cut_max"],
+            "quoting": ep["quoting"], "held": ep["held"],
+            "rate_usd": round(float(ep["rate_usd"]), 6),
+            "rate_s": round(float(ep["rate_s"]), 1)})
+
+    def _tox_halve_step(self, desired: List["Quote"], now_ts: float) -> List["Quote"]:
+        """The halving A/B after the loop (TOX_HALVE): judge the episodes of
+        markets the loop did not read on their last read, write the new
+        episodes' open lines with the side's size, then rest every HALVE-arm
+        side at x TOX_HALVE_FACTOR (tox_halve_quotes). Switched off (the mode
+        or the off file): every open episode closes, reason "off". Never
+        raises."""
+        try:
+            if not tox_halve_live():
+                for key in list(self._tox_ep):
+                    self._tox_halve_close(key, now_ts, "off")
+                self._tox_new.clear()
+                self._tox_seen.clear()
+                self._tox_mid.clear()
+                self._tox_cur.clear()
+                return desired
+            for t in {k[0] for k in self._tox_ep} - self._tox_seen:
+                self._tox_eval(t, now_ts)
+            if self._tox_new:
+                qty: Dict[Tuple[str, str], int] = {}
+                for q in desired:
+                    if not q.is_pad:
+                        qk = (q.ticker, q.book_side)
+                        qty[qk] = qty.get(qk, 0) + int(q.count)
+                for key in self._tox_new:
+                    ep = self._tox_ep.get(key)
+                    if ep is not None and not ep["logged"]:
+                        self._tox_halve_log_open(key, ep, qty.get(key, 0), now_ts)
+                self._tox_new.clear()
+            out = desired
+            halve = {k for k, ep in self._tox_ep.items() if ep["arm"] == "halve"}
+            if halve:
+                out, cut = tox_halve_quotes(desired, halve, TOX_HALVE_FACTOR)
+                for k, (before, after) in cut.items():
+                    n = before - after
+                    if n > 0:
+                        ep = self._tox_ep[k]
+                        if ep["cut_at"] is None:
+                            ep["cut_at"] = now_ts
+                        ep["cut_cycles"] += 1
+                        ep["cut_max"] = max(ep["cut_max"], n)
+                        self._tox_st["halve_cut_ct"] += n
+            self._tox_seen.clear()
+            if now_ts - self._tox_pruned_at >= 600.0:
+                self._tox_pruned_at = now_ts
+                old = now_ts - TOX_HALVE_LOOKBACK_S - TOX_HALVE_TOL_S
+                for t in [t for t, h in self._tox_mid.items() if not h or h[-1][0] < old]:
+                    del self._tox_mid[t]
+                for t in [t for t, c in self._tox_cur.items()
+                          if c[0] < old and (t, "bid") not in self._tox_ep
+                          and (t, "ask") not in self._tox_ep]:
+                    del self._tox_cur[t]
+            self._tox_summary(now_ts)
+            return out
+        except Exception as e:
+            self._tox_seen.clear()
+            self._tox_new.clear()
+            self._tox_error("halve step", e)
+            return desired
+
+    def _tox_rate(self, t: str, frac, pool, now_ts: float) -> None:
+        """The market's modelled reward rate (our resting share x its pool,
+        the cycle log's est) into each open unit on it, both arms."""
+        try:
+            rate = float(frac or 0.0) * float(pool or 0.0)
+            for side in ("bid", "ask"):
+                w = self.state.tox_pause_win.get(f"{t}|{side}")
+                if w is not None and float(w["a"]) <= now_ts < float(w["until"]):
+                    self._tox_accrue(w, rate, now_ts)
+                ep = self._tox_ep.get((t, side))
+                if ep is not None:
+                    self._tox_accrue(ep, rate, now_ts)
+        except Exception as e:
+            self._tox_error("reward rate", e)
+
+    @staticmethod
+    def _tox_accrue(u: dict, rate: float, now_ts: float) -> None:
+        """rate x the time since the unit's last read (a gap over
+        TOX_RATE_GAP_S, a restart or a skipped market, is not counted)."""
+        last = u.get("rate_last")
+        if last is not None:
+            dt = now_ts - float(last)
+            if 0.0 < dt <= TOX_RATE_GAP_S:
+                u["rate_usd"] = float(u.get("rate_usd") or 0.0) + rate * dt / 86400.0
+                u["rate_s"] = float(u.get("rate_s") or 0.0) + dt
+        u["rate_last"] = now_ts
+
+    def _tox_summary(self, now_ts: float) -> None:
+        """The A/Bs' line in the bot log, every TOX_LOG_EVERY_S."""
+        if now_ts - self._tox_logged_at < TOX_LOG_EVERY_S:
+            return
+        self._tox_logged_at = now_ts
+        st, win = self._tox_st, self.state.tox_pause_win
+        dark = sum(1 for w in win.values() if w.get("arm") == "pause"
+                   and float(w["a"]) <= now_ts < float(w["until"]))
+        halved = sum(1 for ep in self._tox_ep.values() if ep["arm"] == "halve")
+        log(f"{self.tag} toxic-fill A/Bs: pause {TOX_PAUSE}: {len(win)} window(s) "
+            f"open, {dark} side(s) dark now; {st['pause_pause']} pause / "
+            f"{st['pause_control']} control this run | halve {TOX_HALVE}: "
+            f"{len(self._tox_ep)} episode(s) open, {halved} halved now; "
+            f"{st['halve_halve']} halve / {st['halve_control']} control, "
+            f"{st['halve_cut_ct']:,} contracts cut this run"
+            + (f" | {st['errors']} error(s)" if st["errors"] else ""))
 
     def _group_note_fill(self, t: str, oid: str, side: str, px: float,
                          n: float, fts: float, now_ts: float,
@@ -56819,6 +57432,12 @@ class IncentiveMarketMaker:
                     self._gskip(t, "scan_mid_tripwire", lambda: dict(mid=mid_s, prev_mid=pm_s, entry_mid=entry_s, jumped=jumped, drifted=drifted), book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
                     continue
 
+            # BOOK-MOVE HALVING A/B (2026-12-15, see TOX_HALVE): this read's
+            # external mid joins the market's record, and each side's episode
+            # opens, runs on or ends on it (the cut is made after the loop)
+            if TOX_HALVE != "off":
+                self._tox_observe(t, ext_bid, ext_ask, now_ts)
+
             # Mid-move circuit breaker (external mid, so our own churn can't trip it).
             if ext_bid is not None and ext_ask is not None:
                 mid = (ext_bid + ext_ask) / 2.0
@@ -59465,6 +60084,12 @@ class IncentiveMarketMaker:
                 "qual_sides": sides, "pool_per_day": meta.dollars_per_day,
                 "is_scan": bool(getattr(meta, "scan", False)),
             }
+            # TOXIC-FILL A/Bs: the market's modelled reward rate (our resting
+            # share x its pool) runs into each open unit on it, both arms, so
+            # the score can set the reward a treated unit gave up against
+            # its model
+            if self._tox_ep or self.state.tox_pause_win:
+                self._tox_rate(t, frac, meta.dollars_per_day, now_ts)
             if t in self.state.selected and not reduce_only and not fast_only:
                 # 2026-08-06: this read `frac <= 0.0 and mq`. `frac` is scored
                 # from est_own (our RESTING orders) but the guard tested `mq`
@@ -59841,6 +60466,13 @@ class IncentiveMarketMaker:
                 desired = [q for q in desired
                            if not self.bait_side_stopped(q.ticker, q.book_side, now_ts)]
 
+        # TOXIC-FILL PAUSE A/B (Jack 2026-12-15, see TOX_PAUSE): the cycle's
+        # maker fills open (or run on) their side's window in ts order, ended
+        # windows close, and a PAUSE-arm side quotes nothing (rungs and pads)
+        # from its fill + TOX_PAUSE_DELAY_S, so the diff cancels what rests
+        if self._tox_pending or self.state.tox_pause_win:
+            desired = self._tox_pause_step(desired, now_ts, fast_only)
+
         # EVENT SWEEP BREAKER (on, 2026-10-04, see SWEEP_BREAKER): an event a
         # sweep tripped quotes nothing until its hold ends, so the diff
         # cancels whatever of ours still rests there
@@ -59885,6 +60517,14 @@ class IncentiveMarketMaker:
         # MARKET_USD_CAP dollars, both sides together (closes free)
         if MARKET_USD_CAP > 0:
             desired = self._market_usd_cap(desired, now_ts)
+        # BOOK-MOVE HALVING A/B (Jack 2026-12-15, see TOX_HALVE): after every
+        # rule that sizes a quote but the hard cap, so a HALVE-arm side rests
+        # half of what it would rest (the cap stays last; it is off on the
+        # primary, so the halving cuts every side it treats there). It only
+        # cuts. Episodes of markets the loop did not read this cycle are
+        # judged on their last read, as the replay judged them.
+        if TOX_HALVE != "off" and (self._tox_ep or self._tox_seen):
+            desired = self._tox_halve_step(desired, now_ts)
         # HARD ORDER CAP (IMM_HARD_ORDER_MAX, Jack 2026-12-07): last, after every
         # rule that sizes a quote, so the diff matches the orders that rest
         if HARD_ORDER_MAX > 0:
@@ -60737,6 +61377,17 @@ class IncentiveMarketMaker:
                                   if u > now),
                 events_guarded=sum(1 for u in self.state.bait_event_until.values()
                                    if u > now))
+            # the toxic-fill A/Bs (2026-12-15, TOX_PAUSE / TOX_HALVE)
+            out["tox_ab"] = dict(
+                self._tox_st, pause=TOX_PAUSE, halve=TOX_HALVE, frac=TOX_AB_FRAC,
+                pause_windows=len(self.state.tox_pause_win),
+                pause_dark_now=sum(1 for w in self.state.tox_pause_win.values()
+                                   if w.get("arm") == "pause"
+                                   and float(w["a"]) <= now < float(w["until"])),
+                halve_episodes=len(self._tox_ep),
+                halve_halved_now=sum(1 for ep in self._tox_ep.values()
+                                     if ep["arm"] == "halve"),
+                mid_markets=len(self._tox_mid))
             out["sweep"] = dict(self._sweep, mode=SWEEP_BREAKER,
                                 hold_s=SWEEP_HOLD_SECS, holdout=SWEEP_HOLDOUT,
                                 hold_by_series=dict(SWEEP_HOLD_BY_SERIES),
@@ -64386,6 +65037,30 @@ class IncentiveMarketMaker:
                + f"; not checked: {','.join(BAIT_STOP_SKIP) or 'nothing'}"
                if _bs_live and LADDER_MODE == "atref"
                else " (inactive: needs IMM_LADDER_MODE=atref)" if _bs_live else ""))
+        log(f"toxic-fill A/Bs (2026-12-15): pause {TOX_PAUSE}"
+            + (f" -- after our maker fill on a side in "
+               f"{', '.join(sorted(TOX_PAUSE_FAMILIES))}, "
+               + ("a coin flip (" + f"{TOX_AB_FRAC:.0%}" + " pause) "
+                  if TOX_PAUSE == "ab" else "every window ")
+               + f"pulls that side from +{TOX_PAUSE_DELAY_S:g}s to "
+               f"+{(TOX_PAUSE_DELAY_S + TOX_PAUSE_SECS) / 60:g}min"
+               if TOX_PAUSE != "off" else "")
+            + f"; halve {TOX_HALVE}"
+            + (f" -- a side whose mid moved over {TOX_HALVE_LOOKBACK_S / 60:g}min "
+               f"more than {TOX_HALVE_TOWARD_C:g}c toward it or "
+               f"{TOX_HALVE_AWAY_C:g}c+ away rests x{TOX_HALVE_FACTOR:g} (pads kept) "
+               f"to {TOX_HALVE_TAIL_S / 60:g}min after the move"
+               + (", on a coin flip" if TOX_HALVE == "ab" else "")
+               if TOX_HALVE != "off" else "")
+            + f"; tox_ab_<date>.jsonl; off files {TOX_PAUSE_OFF_NAME} / "
+            f"{TOX_HALVE_OFF_NAME}")
+        if TOX_PAUSE != "off" or TOX_HALVE != "off":
+            # a halving episode open at the last stop ended there (the score
+            # closes it at this line); open pause windows were saved
+            self._sink("tox_ab", {"ab": "boot", "ts": round(time.time(), 1),
+                                  "pause": TOX_PAUSE, "halve": TOX_HALVE,
+                                  "frac": TOX_AB_FRAC,
+                                  "pause_windows": len(self.state.tox_pause_win)})
         _jw_live = JOIN_WAIT_MODE in ("on", "dry") and JOIN_WAIT_SECS_PER_DOLLAR > 0
         log(f"join wait (2026-11-02): {JOIN_WAIT_MODE if _jw_live else 'off'}"
             + (f" -- an at-ref rung joins a better price only once it has stood "

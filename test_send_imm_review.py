@@ -338,6 +338,19 @@ class RunningTestsBlockTests(unittest.TestCase):
         self.assertEqual(sr.render_tests({"ev": {}, "findings": {}}), "")
         self.assertEqual(sr.tests_text({"ev": {}, "findings": {}}), [])
 
+    def test_a_live_ab_shows_its_own_record(self):
+        """A toxic-fill A/B row (imm_tox_ab_report.review_rows) carries its score as its record."""
+        c = self.ctx({})
+        c["ev"]["tests"]["tests"].append(
+            {"key": "tox-pause", "label": "Toxic-fill pause A/B", "kind": "ab", "status": "RUNNING",
+             "until": rv._ts_of("2027-01-13T00:00:00Z"), "since_from": "2026-12-16",
+             "since": {"net": -1.0, "rew": -0.2, "pnl": None, "days": 1}, "per_day_7": None,
+             "per_day_before": None, "record": "day 1 of 28; 1 treated / 1 control units"})
+        h = sr.render_tests(c)
+        self.assertIn("day 1 of 28; 1 treated / 1 control units", h)
+        self.assertNotIn("over 1 days since 12-16", h)
+        self.assertIn("day 1 of 28; 1 treated / 1 control units", "\n".join(sr.tests_text(c)))
+
 
 if __name__ == "__main__":
     unittest.main()

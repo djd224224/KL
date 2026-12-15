@@ -1985,6 +1985,12 @@ TEST_STOP_RULES = {
     "cheap": "the $100 stop: a side holding $100 stops and unwinds at breakeven or better",
     "cpi-pilot": "out on release days in its blackout window"}
 SAT_OUT_TOP = 12                  # the sat-out-on-price series listed
+# The live A/Bs with a preregistered read (kind "ab": the toxic-fill pause and
+# halving, Jack 2026-12-15 "Yes, build it") come from their own scorer
+# (imm_tox_ab_report.review_rows), not section 1b's books, each row with its
+# record and stop rule. Until its read day an A/B runs as written: the review's
+# call on it is keep or end (tests_checks), never a change mid-run.
+AB_KIND = "ab"
 
 
 def sat_out_on_price(day: date) -> dict:
@@ -2072,11 +2078,20 @@ def sec_tests(day: date, ev: dict) -> dict:
                      "per_day_before": (round((_f(si.get("net")) - _f(w.get("net"))) / (nd - n7), 2)
                                         if nd > n7 and n7 else None),
                      "stop_rule": TEST_STOP_RULES.get(r["key"], "")})
+    ab_error = None
+    try:
+        import imm_tox_ab_report
+        rows.extend(imm_tox_ab_report.review_rows(STATUS_DIR, day))
+    except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
+        ab_error = f"{type(ex).__name__}: {ex}"
     try:
         sat = sat_out_on_price(day)
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         sat = {"error": f"{type(ex).__name__}: {ex}"}
-    return {"tests": rows, "sat_out": sat}
+    out = {"tests": rows, "sat_out": sat}
+    if ab_error:
+        out["ab_error"] = ab_error
+    return out
 
 
 def _ev_tests(ev: dict, a) -> None:
@@ -2101,12 +2116,16 @@ def _ev_tests(ev: dict, a) -> None:
                 if r.get("until") else "no end")
         since = (f"{usd(si.get('net'))} over {si.get('days', 0)}d since {r['since_from'][5:]} (rewards "
                  f"{usd(si.get('rew'))}, trading {usd(si.get('pnl'))})" if r.get("since_from") else "n/a")
+        if r.get("record"):
+            since = _cell(r["record"], 260)
         pd = (f"{usd(r.get('per_day_7'))} / {usd(r.get('per_day_before')) if r.get('per_day_before') is not None else 'n/a'}"
               if r.get("per_day_7") is not None else "n/a")
         a(f"| {r['label']} | {r.get('status') or '?'} | {ends} | {since} | {pd} | {usd(d.get('net'))} | "
           f"{_cell(r.get('stop_rule') or '', 70)} |")
     if not te.get("tests"):
         a("| none running | | | | | | |")
+    if te.get("ab_error"):
+        a(f"\nThe toxic-fill A/B rows FAILED: {te['ab_error']} -- a finding of kind review.")
     so = te.get("sat_out") or {}
     a("\n### Sat out on price while a program paid (where a 1-2c rung could be the next test)")
     if so.get("error"):
@@ -15214,6 +15233,10 @@ def tests_checks(day: date, obj: dict) -> List[dict]:
         elif str(c.get("call") or "").lower() not in TEST_CALLS or not str(c.get("why") or "").strip():
             out.append({"id": f"tests:{r['key']}", "msg": f"{r['label']}'s call needs one of {', '.join(TEST_CALLS)} "
                         "and a why"})
+        elif r.get("kind") == AB_KIND and r.get("status") == "RUNNING" \
+                and str(c.get("call")).lower() not in ("keep", "end"):
+            out.append({"id": f"tests:{r['key']}", "msg": f"{r['label']} is a preregistered A/B before its read "
+                        "day: it runs as written, so the call is keep, or end with the stop rule it crossed"})
         elif str(c.get("call")).lower() not in ("keep", "end") and not c.get("idea"):
             out.append({"id": f"tests:{r['key']}", "msg": f"{r['label']}'s call '{c.get('call')}' changes it: file "
                         "the change as an idea with a plan and put its fingerprint in the call's idea"})
