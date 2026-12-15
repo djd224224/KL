@@ -769,6 +769,129 @@ class TestCheapListWrite(unittest.TestCase):
                          (wr.CUT, 99000, "before the write"))
 
 
+class TestTrialListWrite(unittest.TestCase):
+    """BOTH TRIALS' LISTS TOO (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails overnight
+    12/14-15). The live 12/15 11:32:02Z snapshot: ca_ft_trial.py --trial ls wrote the longshot
+    trial's list at 11:31:43Z, cutting KXTRUMPADMINLEAVE-26DEC31-BPUL from 2,000 at 2c ($40) to
+    1,500 ($30); the bot's 2,000 bid from 11:17:32Z still rested, on the book at 2.0c -- its own
+    cent, so the entry's dollars bound the size at 1,500. Until now the trial lists merged in
+    with no write stamp at all and the finding stood: 3 of the 4 emails were this."""
+
+    T = "KXTRUMPADMINLEAVE-26DEC31-BPUL"
+    OTHER = "KXTRUMPADMINLEAVE-26DEC31-DBUR"     # the write left this one as it was
+    NOW = datetime(2026, 12, 15, 11, 32, 2, tzinfo=timezone.utc)
+    W = datetime(2026, 12, 15, 11, 31, 43, tzinfo=timezone.utc).timestamp()
+    STOP = "2026-12-19T05:00:00Z"
+
+    def entry(self, size, px=2):
+        return {"side": "yes", "px": px, "size": size, "stop": self.STOP}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(dir=_TMP)
+        self.hist = os.path.join(self.d, "ls_history.jsonl")
+        self.k = knobs(market_stop_file=os.path.join(self.d, "ms.json"),
+                       crypto_stop_file=os.path.join(self.d, "cs.json"),
+                       ls_trial_history_file=self.hist)
+        self.write({self.T: self.entry(1500), self.OTHER: self.entry(2000, 1)},
+                   [{self.T: self.entry(2000), self.OTHER: self.entry(2000, 1)},
+                    {self.T: self.entry(1500), self.OTHER: self.entry(2000, 1)}])
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def write(self, markets, history):
+        p = os.path.join(self.d, A.LS_TRIAL_FILE)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"last_write": "ca_ft_trial.py 2026-12-15T11:30Z: test",
+                       "markets": markets}, fh)
+        os.utime(p, (self.W, self.W))
+        with open(self.hist, "w", encoding="utf-8") as fh:
+            for i, m in enumerate(history):
+                fh.write(json.dumps({"at": f"2026-12-15T11:{15 + i * 15:02d}:05Z",
+                                     "markets": m}) + "\n")
+
+    def bid(self, n=2000, made="2026-12-15T11:17:32Z", t=None, px=2.0):
+        o = order(t or self.T, "bid", px, n, "01a2796c")
+        o["created"] = made
+        return o
+
+    def ev(self, os_, now=None, grace=120.0, c=None):
+        c = c or A.read_config(self.d, self.k, now or self.NOW)
+        return A.evaluate(now or self.NOW, c, self.k, os_, {}, write_grace=grace)
+
+    def test_the_trial_list_stamps(self):
+        c = A.read_config(self.d, self.k, self.NOW)
+        e = c["cheap"][self.T]
+        self.assertEqual((e["written"], e["pre"]["size"], e["size"]), (self.W, 2000, 1500))
+        self.assertEqual((c["cheap"][self.OTHER]["written"], c["cheap"][self.OTHER]["pre"]),
+                         (None, None))
+        # the knobs' defaults: each lister's own history, beside the status dir
+        kk = A.resolve_knobs({}, os.path.join("C:", os.sep, "x", "run-logs", "incentive-mm"))
+        base = os.path.join("C:", os.sep, "x", "run-logs")
+        self.assertEqual((kk["ca_trial_history_file"], kk["ls_trial_history_file"]),
+                         (os.path.join(base, "ca-ft-trial", "list_history.jsonl"),
+                          os.path.join(base, "ls-trial", "list_history.jsonl")))
+
+    def test_the_12_15_11_32_run_is_a_race_not_a_breach(self):
+        b, _, _ = self.ev([self.bid()], grace=0.0)                     # until today: a breach
+        self.assertEqual([f["key"] for f in b], [f"cheap_book|{self.T}|bid_size"])
+        self.assertEqual((b[0]["cap"], b[0]["post"]), (1500.0, 2000.0))
+        self.assertEqual((b[0]["written"], b[0]["bot_size"], b[0]["bot_size_from"]),
+                         ("2026-12-15T11:31:43Z", 2000, "before the write"))
+        b, w, _ = self.ev([self.bid()])                                # with the grace: a race
+        self.assertEqual(b, [])
+        x = [x0 for x0 in w if x0["rule"] == "write_race"]
+        self.assertEqual([(x0["key"], x0["race_rule"]) for x0 in x],
+                         [(f"write_race|cheap_book|{self.T}|bid_size", "cheap_book")])
+        self.assertIn("its cheap-side list entry was rewritten at 2026-12-15T11:31:43Z, 19 s "
+                      "before this run", x[0]["detail"])
+
+    def test_a_rung_the_bot_does_not_fix_still_breaches(self):
+        # past the grace (the next run, 5 min on): the bot had its cycle and did not re-size
+        b, _, _ = self.ev([self.bid()], now=self.NOW + timedelta(minutes=5))
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        # ...and the 12/15 08:56:27Z SBES case: placed AFTER the write, off a stale entry
+        b, w, _ = self.ev([self.bid(made="2026-12-15T11:31:50Z")])
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        self.assertEqual([x for x in w if x["rule"] == "write_race"], [])
+        self.assertEqual((b[0]["bot_size"], b[0]["bot_size_from"]), (1500, "now"))
+
+    def test_an_entry_the_write_left_alone_stands(self):
+        b, w, _ = self.ev([self.bid(3000, t=self.OTHER, px=1.0)])
+        self.assertEqual([f["key"] for f in b], [f"cheap_book|{self.OTHER}|bid_size"])
+        self.assertEqual([x for x in w if x["rule"] == "write_race"], [])
+
+    def test_the_foot_traffic_trial_list_stamps_the_same_way(self):
+        hist = os.path.join(self.d, "ca_history.jsonl")
+        k = knobs(market_stop_file=os.path.join(self.d, "ms.json"),
+                  crypto_stop_file=os.path.join(self.d, "cs.json"),
+                  ca_trial_history_file=hist)
+        t = "KXBURGERKINGFT-26DEC-T1"
+        p = os.path.join(self.d, A.CA_TRIAL_FILE)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"markets": {t: self.entry(1500)}}, fh)
+        os.utime(p, (self.W, self.W))
+        with open(hist, "w", encoding="utf-8") as fh:
+            for m in ({t: self.entry(2000)}, {t: self.entry(1500)}):
+                fh.write(json.dumps({"at": "2026-12-15T11:30:00Z", "markets": m}) + "\n")
+        e = A.read_config(self.d, k, self.NOW)["cheap"][t]
+        self.assertEqual((e["written"], e["pre"]["size"]), (self.W, 2000))
+
+    def test_the_kill_switch_and_the_wave_list_still_wins(self):
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_CHEAP_RACE": "0"}):
+            c = A.read_config(self.d, self.k, self.NOW)
+        b, _, _ = self.ev([self.bid()], c=c)
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        # a ticker on the wave list keeps its wave entry, trial stamp or not
+        with open(os.path.join(self.d, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"markets": {self.T: {"kind": "live", "size": 100, "bid_max": 5,
+                                            "ask_min": 95, "stop": self.STOP,
+                                            "event": "KXTRUMPADMINLEAVE-26DEC31"}}}, fh)
+        c = A.read_config(self.d, self.k, self.NOW)
+        self.assertNotIn(self.T, c["cheap"])
+        self.assertIn(self.T, c["waves"])
+
+
 class TestJointWrite(unittest.TestCase):
     """JOINT WRITE (Jack 2026-12-11, of 11 "IMM LIMITS" emails that day: "Yes, build both").
     The live 12/12 03:17:02Z snapshot of KXDPRESPRIMARY-28TX-KHAR: the tuner's 03:16:25Z run

@@ -21662,6 +21662,52 @@ class TestOutageDoesNotBench(unittest.TestCase):
             _clean_persist()
 
 
+class TestSlowCycleIsNotAResume(unittest.TestCase):
+    """A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
+    overnight 12/14-15). Short of RAM 08:20-09:35Z the cycles took 10-13.5 min and every one
+    logged "resume detected" (614-831s gap) with the box never asleep; the grace, re-armed each
+    cycle, froze the universe -- and with it reload_hot_files -- for 78 minutes, so the bot
+    never saw the cheap pass size KXPRESSTATE-NM-28-R's ask 0 at 08:46:49Z and re-placed its
+    250 ask four more times."""
+
+    def test_a_long_cycle_does_not_arm_the_grace(self):
+        # the live 12/15 08:46:58Z cycle: 831 s since the previous TOP, 1 s since its end
+        self.assertIsNone(imm.resume_gap(1000.0 + 831, 1000.0, 1000.0 + 830))
+        # ...and the other five of the six
+        for gap in (626, 757, 728, 704, 614):
+            self.assertIsNone(imm.resume_gap(1000.0 + gap, 1000.0, 1000.0 + gap - 1))
+
+    def test_a_real_resume_still_arms_it(self):
+        # the process did no work across the gap: the whole gap is unexplained
+        self.assertEqual(imm.resume_gap(1000.0 + 3600, 1000.0, 1000.0 + 30), 3570.0)
+        # at the boundary and under it, nothing arms
+        self.assertIsNone(imm.resume_gap(1000.0 + imm.WAKE_GAP_SECS, 1000.0, 1000.0))
+        self.assertEqual(imm.resume_gap(1001.0 + imm.WAKE_GAP_SECS, 1000.0, 1000.0),
+                         imm.WAKE_GAP_SECS + 1.0)
+        # the first cycle of a run has nothing to compare against
+        self.assertIsNone(imm.resume_gap(1000.0, None, None))
+
+    def test_the_knob_restores_the_cycle_top_gap(self):
+        with mock.patch.object(imm, "WAKE_SLOW_CYCLE_RESUME", True):
+            self.assertEqual(imm.resume_gap(1000.0 + 831, 1000.0, 1000.0 + 830), 831.0)
+            self.assertIsNone(imm.resume_gap(1000.0 + 831, None, 1000.0 + 830))
+        # ...and the knob's own default is off (the new rule)
+        env = dict(os.environ)
+        env.pop("IMM_WAKE_SLOW_CYCLE_RESUME", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(os.environ.get("IMM_WAKE_SLOW_CYCLE_RESUME", "0") != "0")
+
+    def test_the_freeze_no_longer_stops_the_hot_file_reload(self):
+        """THE FREEZE IS ABOUT KALSHI READS, NOT LOCAL FILES: reload_hot_files runs on a
+        wake-grace cycle, so a side the cheap pass sizes 0 is seen that cycle."""
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        i = src.index("in_grace = now_ts < self.wake_grace_until")
+        j = src.index("manual_evts = self.manual_events(positions)", i)
+        self.assertIn("if in_grace and not fast_only:", src[i:j])
+        self.assertIn("reload_hot_files(now_utc, self.client, self.tag)", src[i:j])
+
+
 class TestCallWindowFreeze(unittest.TestCase):
     """Jack 2026-08-06: "sit out completely during call windows".
 

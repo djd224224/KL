@@ -5809,6 +5809,35 @@ BENCH_COOLDOWN_SECS = _env_int("IMM_BENCH_COOLDOWN", 4 * 3600)
 COVERAGE_EMA_ALPHA = _env_float("IMM_COVERAGE_EMA_ALPHA", 0.02)
 FAILSAFE_CANCEL_AFTER = _env_int("IMM_FAILSAFE_AFTER", 4)
 WAKE_GAP_SECS = 600
+# A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
+# overnight 12/14-15). The wake grace guards against reads taken right after a sleep, and it
+# armed whenever the gap between two cycle TOPS passed WAKE_GAP_SECS -- which a cycle that
+# simply RUNS long does too. Short of RAM 08:20-09:35Z on 12/15 the cycles took 10-13.5 min,
+# so every one of the 6 logged "resume detected" (614-831s gap) with the box never asleep,
+# and the grace, re-armed each cycle, froze the universe -- and with it reload_hot_files --
+# for 78 minutes (08:17:55Z -> 09:36:09Z, no list reload). The bot therefore never saw the
+# cheap pass turn KXPRESSTATE-NM-28-R's ask OFF at 08:46:49Z and re-placed its 250 ask four
+# more times (last 09:34:32Z, pulled 09:37:13Z), and sized a longshot-trial rung off a
+# 10-minute-old entry (KXTRUMPADMINLEAVE-26DEC31-SBES 1,562 against a 1,250 cap).
+# The gap that arms the grace is now the UNEXPLAINED one: from the END of the previous cycle
+# to the top of this one. A real resume leaves that whole gap unexplained (the process did
+# no work); a slow cycle leaves ~none of it. IMM_WAKE_SLOW_CYCLE_RESUME=1 arms on the
+# cycle-top gap again (the old behaviour exactly).
+WAKE_SLOW_CYCLE_RESUME = os.environ.get("IMM_WAKE_SLOW_CYCLE_RESUME", "0") != "0"
+
+
+def resume_gap(top: float, prev_top: Optional[float],
+               prev_end: Optional[float]) -> Optional[float]:
+    """A SLOW CYCLE IS NOT A RESUME: the gap that arms the wake grace at cycle top
+    `top`, or None when nothing does. The UNEXPLAINED gap -- since the previous
+    cycle ENDED (`prev_end`) -- so a cycle that merely ran long (RAM thrash) is not
+    read as a resume, while a sleep, whose whole gap is unexplained, still is.
+    Under IMM_WAKE_SLOW_CYCLE_RESUME it is the gap between cycle TOPS again."""
+    since = prev_top if WAKE_SLOW_CYCLE_RESUME else prev_end
+    if since is None:
+        return None
+    gap = top - since
+    return gap if gap > WAKE_GAP_SECS else None
 # Hang watchdog: the bot is single-threaded, so one wedged syscall = silent
 # death (observed 2026-07-23: an SSL read inside cancel_order blocked ~50 min
 # with 0 CPU — likely a socket frozen across a lid-close sleep, read timeout
@@ -55550,6 +55579,16 @@ class IncentiveMarketMaker:
         if in_grace:
             log(f"{self.tag} wake grace: standoffs + universe frozen "
                 f"({self.wake_grace_until - now_ts:.0f}s left)")
+        # THE FREEZE IS ABOUT KALSHI READS, NOT LOCAL FILES (2026-12-15). reload_hot_files
+        # sits at the top of refresh_universe, so freezing the universe froze every file the
+        # bot hot-reloads too -- the wave list, the cheap-side list, both trials' lists, the
+        # gates' and the fairs'. Those are OUR OWN writes, and the ones that matter here cut
+        # risk: a side turned OFF, a size cut, a hand stop. On 12/15 a 78-minute freeze left
+        # KXPRESSTATE-NM-28-R resting 250 asks for 49 min after the cheap pass sized that side
+        # 0. It now runs every cycle, grace or not; refresh_universe's own call then finds
+        # every mtime unmoved and each loader returns at once.
+        if in_grace and not fast_only:
+            reload_hot_files(now_utc, self.client, self.tag)
         # One-time orphaned-own-fill cleanup, BEFORE manual_events reads the
         # own-book — so an orphaned fill can't spend even one cycle masquerading
         # as manual. Deferred out of wake grace (positions must be trusted).
@@ -64363,6 +64402,9 @@ class IncentiveMarketMaker:
 
         stopping = {"flag": False}
         prev_top: Optional[float] = None
+        # A SLOW CYCLE IS NOT A RESUME: when the previous cycle ended (its work is
+        # explained time); None until one has run
+        prev_end: Optional[float] = None
 
         def _stop(signame):
             def handler(_sig, _frm):
@@ -64397,10 +64439,15 @@ class IncentiveMarketMaker:
                 _keep_awake()   # re-assert every cycle (wakes can clear it)
                 _power_check()  # log AC <-> battery switches (2026-10-11, POWER)
                 _memory_check()  # log running short of RAM (2026-10-11, MEMORY)
-                if prev_top is not None and top - prev_top > WAKE_GAP_SECS:
+                # A SLOW CYCLE IS NOT A RESUME: the UNEXPLAINED gap arms the grace --
+                # since the previous cycle ENDED, not since it started (resume_gap)
+                _gap = resume_gap(top, prev_top, prev_end)
+                if _gap is not None:
                     self.wake_grace_until = top + WAKE_GRACE_SECS
-                    log(f"{self.tag} resume detected ({top - prev_top:.0f}s gap); "
-                        f"wake grace {WAKE_GRACE_SECS}s")
+                    log(f"{self.tag} resume detected ({_gap:.0f}s gap"
+                        + ("" if WAKE_SLOW_CYCLE_RESUME or prev_top is None else
+                           f", {top - prev_top:.0f}s since the last cycle started")
+                        + f"); wake grace {WAKE_GRACE_SECS}s")
                 prev_top = top
                 try:
                     self._cycle_last_read = 0.0
@@ -64410,8 +64457,10 @@ class IncentiveMarketMaker:
                     # latency.cycle: this full cycle's read phase and length
                     self._cycle_times.append(
                         (top, self._cycle_last_read, time.time()))
+                    prev_end = time.time()
                 except Exception as e:
                     now = time.time()
+                    prev_end = now
                     if now - top > WAKE_GAP_SECS:
                         self.wake_grace_until = now + WAKE_GRACE_SECS
                     self._note_net_error(e)     # (UNIVERSE_NET_GUARD)
@@ -64491,6 +64540,9 @@ class IncentiveMarketMaker:
                         self.run_cycle(fast_only=True)
                     except Exception as e:
                         log(f"{self.tag} ! fast-lane cycle error: {e!r}")
+                    # A SLOW CYCLE IS NOT A RESUME: a fast-lane tick is work too,
+                    # so the sleep window it ran inside stays explained time
+                    prev_end = time.time()
                     self._book_log_flush()
         finally:
             self.shutdown_cancel()
