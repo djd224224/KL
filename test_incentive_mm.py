@@ -53673,7 +53673,9 @@ class TestCloseClampRelativeLine(unittest.TestCase):
     close clamp's reach is the smaller of 5c and 40% of one contract's cost at the usual
     price (a bid: the usual bid; an ask: 100 - the usual ask), or the position's cost
     where that reaches further. KXDPRESPRIMARY-28VA-ABES on 11/28: short 300 @3.1, usual
-    bid 3c, the close followed a 9c bait bid to 8c (3 + 5) and was filled there."""
+    bid 3c, the close followed a 9c bait bid to 8c (3 + 5) and was filled there. Since
+    2026-12-15 the cheaper side's price either way (test_close_reach_is_40pct_of_the_
+    cheaper_side): every case here is unchanged by that."""
     T = "KXDPRESPRIMARY-28VA-ABES"
 
     def test_default_and_knob(self):
@@ -54202,6 +54204,74 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(cycle(frac=0.0), [("bid", 8, 40.0)])
         self.assertEqual(cycle(waves_only=True), [("bid", 4, 40.0)])
         self.assertEqual(cycle(frac=0.0, waves_only=True), [("bid", 8, 40.0)])
+
+    def test_close_reach_is_40pct_of_the_cheaper_side(self):
+        """Jack 2026-12-15 "yes build it" (the 40% line on a long's cheap close): the
+        close's reach is 40% of min(usual, 100 - usual), whichever side closes --
+        KXDPRESPRIMARY-28NY-REMA's long @5.9c, usual ask 6.5c: 2.6c (bound 3.9c), not
+        the flat 5c (bound 1.5c, where it sold at 2.7c)"""
+        r = lambda side, usual: round(imm.pvd_close_reach(side, usual, 5.0, 0.40), 6)
+        self.assertEqual(r("ask", 6.5), 2.6)      # a long's cheap close: was 5 (100 - 6.5 = 93.5)
+        self.assertEqual(r("bid", 3.0), 1.2)      # a short's cheap close: as on 11/28
+        self.assertEqual(r("ask", 97.0), 1.2)     # a long's close at 97c: as before (100 - 97)
+        self.assertEqual(r("bid", 97.0), 1.2)     # a short's close at 97c (cheap NO held): was 5
+        self.assertEqual(r("ask", 50.0), 5.0)     # from 12.5c to 87.5c the flat 5c, as before
+        self.assertEqual(r("bid", 12.5), 5.0)
+        self.assertEqual(imm.pvd_close_reach("ask", 6.5, 5.0, 0.0), 5.0)    # no frac: 5c
+        self.assertAlmostEqual(imm.pvd_close_bound("ask", 6.5, 5.9, 5.0, 0.40), 3.9)
+        self.assertAlmostEqual(imm.pvd_close_bound("ask", 6.5, 3.0, 5.0, 0.40), 3.0)  # cost further
+        self.assertAlmostEqual(imm.pvd_close_bound("bid", 97.0, 90.0, 5.0, 0.40), 98.2)
+        # the knob off: the closing order's own cash cost, as on 11/28
+        with mock.patch.object(imm, "PVD_CLOSE_CHEAP_SIDE", False):
+            self.assertEqual(r("ask", 6.5), 5.0)
+            self.assertEqual(r("bid", 3.0), 1.2)
+            self.assertEqual(r("bid", 97.0), 5.0)
+            self.assertAlmostEqual(imm.pvd_close_bound("ask", 6.5, 5.9, 5.0, 0.40), 1.5)
+        # an adding side keeps the cash-cost line (OFF-USUAL SIZE): an ask at 6.5c ties
+        # up 93.5c, so 3c; a bid at 3c 1.2c
+        self.assertEqual(imm.pvd_off_usual_line("ask", 6.5, 3.0, 0.40), 3.0)
+        self.assertAlmostEqual(imm.pvd_off_usual_line("bid", 3.0, 3.0, 0.40), 1.2)
+
+    def test_long_cheap_close_40pct_line_in_a_cycle(self):
+        """Jack 2026-12-15 "yes build it" -- end to end, NY-REMA's shape: long 40
+        bought at 5.9c, usual ask 6.5c, and the ask side dumped to 3c. The close
+        sells at no less than 6.5 - 2.6 = 3.9c (4c on this whole-cent book), not
+        down to the 3c ask; the 11/28 cost measure with the knob off; the waves'
+        unwind of the same position takes the same bound"""
+        self._write({self.T: {"bid_max": 2, "ask_min": 12, "cushion": 0,
+                              "price_min": 1, "price_max": 99}})    # the wave's 1-99c band
+
+        def cycle(cheap_side=True, waves_only=False):
+            _clean_persist()
+            c = FakeClient()
+            c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.0200",
+                                     yes_ask_dollars="0.0300")
+            c.books[self.T] = {"orderbook_fp": {
+                "yes_dollars": [["0.02", "5000"]],                  # ext bid = 2
+                "no_dollars": [["0.97", "1000"]]}}                  # ext ask dumped to 3
+            bot = IncentiveMarketMaker(client=c, live=False)
+            now = time.time()
+            bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), 2.4, 6.5] for i in range(8)]
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 40.0, 5.9
+            bot.client.positions[self.T] = 40.0
+            flags = [imm.UNWIND_WAVES_ONLY_FILE] if waves_only else []
+            for f in flags:
+                open(f, "w").close()
+            try:
+                with mock.patch.object(imm, "PVD_CLOSE_CHEAP_SIDE", cheap_side), \
+                        mock.patch.object(imm, "log", lambda *a: None):
+                    bot.run_cycle()
+            finally:
+                for f in flags:
+                    if os.path.exists(f):
+                        os.remove(f)
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values()
+                          if o["ticker"] == self.T and o["book_side"] == "ask")
+        self.assertEqual(cycle(), [("ask", 4, 40.0)])
+        self.assertEqual(cycle(cheap_side=False), [("ask", 3, 40.0)])
+        self.assertEqual(cycle(waves_only=True), [("ask", 4, 40.0)])
+        self.assertEqual(cycle(cheap_side=False, waves_only=True), [("ask", 3, 40.0)])
 
     def test_the_waves_switch_spares_a_wave_added_after_it(self):
         """Jack 2026-11-08, on UNWIND_ONLY_WAVES: "yes for existing waves, but

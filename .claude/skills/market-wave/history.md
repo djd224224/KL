@@ -346,6 +346,21 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Then: "should the trip only go off above a certain \$ amount". 12 of the 21 trips 11/03-12/15 were set off by 2c presidential-primary longshot bids of \$2-65 of cash, 6 of them on 12/14 alone during the AOC longshot selling (every election bid dark 20 min each time, ~\$18.50 of modelled reward that day). None was followed by a trade through our prices. The 11/12 KXSENATENOM sweep tripped on \$88 + \$170.
 - Replay (all 1,924 elections maker fills, the shipped `breaker_group_of`): a \$50 floor on each tripping fill = +\$34 (strictly-through tape fills) to +\$101 (at-price too) over 6 weeks at 24 h marks, the 11/12 trip unchanged; \$75 the same; \$100 trips 11/12 on its 3rd fill (SGAR 2,071 @ 9c, -\$128); \$200 -\$159 to -\$228. Jack: "Yes, build it" (\$50, the elections group only, the one replayed; `IMM_SWEEP_GROUP_MIN_USD=0` backs it out).
 
+## 12/15: the close's 40% line on a long's cheap ask (KXDPRESPRIMARY-28NY-REMA)
+
+- The pick-off watch's round-trip alert: "1 wave mkt -\$42 new". Kalshi's tape, the bot's fills / orders sinks and log:
+  - The book sat at 2x7c for hours, our bid 2.4c (56k contracts). The national KXPRESNOMD-28-REMA traded 2.3-2.4c all day.
+  - 18:18Z someone bid 5-6c. Our bid walked 2.4 -> 3 -> 4c (the off-usual cut: "rests 4c, 1.6c nearer the taker than its 6h usual 2.4c ... 8,936 -> 3,975 (base size)") and joined at 5.9c at 19:05:42Z once the 5c bid had stood 1,470 s (join wait). 3,284 rested there; "base size" 3,975 = 300 x the market's x13.25 multiple.
+  - 19:17:21Z a seller hit 1,318 @5.9c (candidate breaker on: REMA bids held 16 min in 46 other states).
+  - The wave unwind rested the close at 5.8 -> 5.6c (no lead), "bound 2c (usual 6.8c - 5c, or cost)".
+  - 21:00:36-21:01:32Z the ask side fell to 2.7c (688 traded there from other makers); the unwind followed to 2.7c at 21:03:56Z ("bound 2c (usual 6.5c - 5c, or cost)") and was lifted at 21:07:07Z: 1,318 @2.7c, -\$42.18 before fees.
+  - Flat again, the bid came back: 21:27:52Z 2,208 sold to us @3.9c (group + candidate breakers tripped then).
+  - MN-REMA did the same that day: 2.6c trades, then a 4.4-4.7c bid sold into (754 @4.4 ours).
+- Why: the 11/28 40% line takes 40% of what the closing ORDER ties up -- a bid's price, an ask's 100 - price. A long's ask at 6.5c read as a 93.5c contract (37c), so the flat 5c held.
+- Fix (Jack: "yes build it", of "on the closing side, take 40% of the YES price for longs too"): the close's reach is 40% of min(usual, 100 - usual). Unchanged: a short's 3c bid (1.2c), a long's 97c ask (1.2c), everything 12.5-87.5c (5c). New: a long's 6.5c ask 2.6c (bound 3.9c, 4c on a whole-cent book), a short's 97c bid 1.2c. Adding sides keep the cost line. `IMM_PVD_CLOSE_CHEAP_SIDE=0` = the 11/28 measure.
+- Replay 11/28-12/15 (the 11/28 model: a capped close fills in full at the first later print at its bound, else held at today's mid): 119 cheap long closes (ask under 12.5c) on the whole book; 11 under the clamp with a logged usual price (the rest are family markets the clamp never covers, or wave closes at or over cost); 3 change, all D primaries: CA-PBUT 11/29 1,450 @4.0 (bound 3.0 -> 4.8, filled 12/01) +\$11.60; AL-AOC 12/15 400 @1.0 (bound 2.0, held, mid 1.6) +\$2.40; NY-REMA 1,318 @2.7 (bound 3.9, held, mid 4.2) +\$19.77. Net +\$33.77 MODELLED. The mirror (short closes over 87.5c): one wave close under the clamp in the window, 11/28 before the 40% line.
+- Open: the buy. A bid joined a book 3.5c past its 6 h usual price on a 2.4c contract, at a "base" that carries the market's own multiple. Jack: "isnt the real problem that it was bought initially too high at 5.9? how to solve that root issue" -- a replay of the candidate rules was running when this landed.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
