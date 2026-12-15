@@ -7301,5 +7301,78 @@ class SizeStepTests(Base):
         self.assertEqual(rv.registry_flags(DAY, {}), [])
 
 
+class ExitValueTests(Base):
+    """2c. The exit book priced (imm_exit_value, R-261214-09; Jack 2026-12-15: "yes"): the
+    block is collected after the moat, rendered after 2b, switched off by its env, and a
+    failure in it leaves the pack standing. Synthetic numbers only."""
+
+    NOW = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()
+
+    def seed(self):
+        self.jsonl("marks_2026-11-25.jsonl", [
+            {"ts": "2026-11-25T09:00:00+00:00", "ticker": "KXHOUSERACE-AZ09-28-R", "series": "KXHOUSERACE",
+             "event_ticker": "KXHOUSERACE-AZ09-28", "pos": -300.0, "avg_cents": 84.0, "mark_cents": 8.0,
+             "last_cents": 8.0}])
+        os.makedirs(os.path.dirname(rv.hourly_path(DAY.isoformat())), exist_ok=True)
+        with open(rv.hourly_path(DAY.isoformat()), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\nKXHOUSERACE,9,0,0,5000,1,1\n")
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        with open(os.path.join(rv.MOAT_DIR, "priors.json"), "w", encoding="utf-8") as fh:
+            json.dump({"as_of": DAY.isoformat(), "book": {"net_per_1k": 1.0}}, fh)
+
+    def collect(self, **env):
+        with mock.patch.dict(os.environ, env), mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            return rv.collect(DAY, bootstrap_days=0, only=["exit_value"])
+
+    def test_the_block_is_collected_rendered_and_written(self):
+        self.seed()
+        ev = self.collect()
+        xv = ev["exit_value"]
+        self.assertNotIn("error", xv)
+        self.assertNotIn("lines", xv)                                   # the pack keeps totals and the top
+        t = xv["totals"]
+        self.assertEqual((t["lines"], t["close"]["lines"]), (1, 1))     # NO at 92c, modelled bid 89c, 2028
+        self.assertEqual(xv["top"][0]["ticker"], "KXHOUSERACE-AZ09-28-R")
+        self.assertEqual(xv["top"][0]["bid_c"], 89.0)
+        p = os.path.join(self.review, DAY.isoformat(), "exit_value.json")
+        with open(p, encoding="utf-8") as fh:
+            self.assertEqual(len(json.load(fh)["lines"]), 1)
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 2c. The exit book priced", md)
+        self.assertIn("**CLOSE: 1 lines free", md)
+        self.assertIn("| 1 | KXHOUSERACE-AZ09-28-R | 300 NO | 92.0c | 89.0c [MOD] |", md)
+        labels = [x[0] for x in rv.EV_SECTIONS]
+        self.assertIn(("2c. Exit book priced", rv._ev_exit_value), rv.EV_SECTIONS)
+        self.assertEqual(labels.index("2c. Exit book priced"), labels.index("2b. Concentration") + 1)
+
+    def test_off_by_its_switch(self):
+        self.seed()
+        self.assertNotIn("exit_value", self.collect(IMM_REVIEW_EXIT_VALUE="0"))
+        self.assertFalse(os.path.exists(os.path.join(self.review, DAY.isoformat(), "exit_value.json")))
+        L = []
+        rv._ev_exit_value({}, L.append)
+        self.assertIn("IMM_REVIEW_EXIT_VALUE=0", "\n".join(L))
+
+    def test_a_failure_leaves_the_pack_standing(self):
+        self.seed()
+        import imm_exit_value
+        with mock.patch.object(imm_exit_value, "build", side_effect=RuntimeError("boom")):
+            ev = self.collect()
+        self.assertIn("RuntimeError: boom", ev["exit_value"]["error"])
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 2c. The exit book priced", md)
+        self.assertIn("- ERROR: RuntimeError: boom", md)
+        self.assertNotIn("FAILED TO RENDER", md)
+        # a render fault costs only its own section
+        L = []
+        with mock.patch.object(imm_exit_value, "render", side_effect=KeyError("x")):
+            text, failed = rv.render_evidence_parts(ev)
+        self.assertEqual([x["section"] for x in failed], ["2c. Exit book priced"])
+        self.assertIn("## 2. Attribution", text)
+
+
 if __name__ == "__main__":
     unittest.main()
