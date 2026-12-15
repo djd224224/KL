@@ -330,6 +330,24 @@ def probe():
             return True, "alive", base + (f" (process list read empty {PID_TRIES}x; "
                                           f"the bot logged {max(0.0, log_age):.0f}s ago)")
         return False, "PROCESS GONE", base
+    if not state and LOG_ALIVE_SECS > 0:
+        # AN UNREAD TASK STATE IS CONFIRMED TOO (review R-261214-02; Jack
+        # 2026-12-15: "fix"). 12/14 21:58 ET "DOWN -- task -- pid=165928 task=?
+        # heartbeat=7.1m (launcher exited)", three minutes into the 21:55 deploy
+        # restart: python was up, the Get-ScheduledTask read came back empty on a
+        # busy box, and the old run's heartbeat had aged past the grace while the
+        # new run's first cycle ran (0 dark minutes that day). An empty state is
+        # no reading, not "exited": it is checked against the bot's own log, as a
+        # missing pid is above. A python writing its log is running; a silent one
+        # pages, under its own name. A state that reads Ready, Disabled or Queued
+        # is judged as before. IMM_HEALTH_LOG_ALIVE_SECS=0 restores the old reading.
+        log_age = bot_log_age_secs()
+        if log_age is not None and log_age <= LOG_ALIVE_SECS:
+            return True, "alive", base + (f" (task state unread; the bot logged "
+                                          f"{max(0.0, log_age):.0f}s ago)")
+        return False, "TASK STATE UNREAD", base + (
+            " (no bot log line found)" if log_age is None
+            else f" (task state unread; the bot last logged {log_age:.0f}s ago)")
     if state != "Running":
         return False, f"task {state}", base + " (launcher exited)"
     if age > STALE_MIN:

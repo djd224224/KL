@@ -13858,7 +13858,7 @@ CA_TRIAL_CATS = frozenset(
 # that carries a result, closes within 7 days, or left the bot's band in the last 24 h is
 # never listed, and leaves the list). The same rung and unwinds as the foot traffic
 # trial; the loader takes a whole cent 1..CHEAP_PX_MAX, size x px <= LS_TRIAL_MAX_USD and
-# an LS_TRIAL_SERIES series. ITS OWN STOP: once the bot's positions on ITS listed markets
+# a series trial_admits takes (LS_TRIAL_SERIES; LS_TRIAL_CA below). ITS OWN STOP: once the bot's positions on ITS listed markets
 # cost LS_TRIAL_STOP_USD or more, no rung of its rests (each trial's stop counts only its
 # own markets: trial_held_usd). IMM_LS_TRIAL=off ignores the file; IMM_LS_TRIAL_STOP_USD=0
 # runs with no stop.
@@ -13869,6 +13869,18 @@ LS_TRIAL_STOP_USD = _env_float("IMM_LS_TRIAL_STOP_USD", 300.0)    # held at cost
 LS_TRIAL_SERIES = frozenset(
     s.strip().upper() for s in os.environ.get(
         "IMM_LS_TRIAL_SERIES", "KXTRUMPADMINLEAVE,KXHEADLINE").split(",") if s.strip())
+# ...AND THE OTHER CARBON ARC LONGSHOTS (Jack 2026-12-15: "For other carbon arc longshots can
+# rest all day", after "what about longshot on other carbon arc markets?"). The same trial --
+# its list, rung, decided guard and $300 stop -- also takes every Carbon Arc-settled series
+# outside the foot traffic trial's own (ca_ft_trial_series: the FT monthlies): credit card,
+# the point-of-sale and app arrays, ad spend; a series the bot blocks stays blocked (the
+# lister lists only an active, unblocked market). The trial's rung picker, run read-only over
+# 508 such markets on 12/14, listed 41 (credit card 24, point-of-sale arrays 10, app 5, ads 2),
+# ~$54/day MODELLED, $1,540 if every rung fills. ALL DAY: no Carbon Arc series is a nights
+# member (series_in_blackout), so their rungs rest around the clock as the foot traffic
+# trial's did (12/10-12/15: 95-100% of its listed markets in every ET hour); the departures
+# and headliners are members and rest 00-07 ET only. IMM_LS_TRIAL_CA=off: LS_TRIAL_SERIES only.
+LS_TRIAL_CA = os.environ.get("IMM_LS_TRIAL_CA", "on").strip().lower() != "off"
 TRIAL_KEYS = ("ca", "ls")             # each trial's list entries carry "trial": its key
 TRIAL_LABELS = {"ca": "foot traffic trial", "ls": "longshot trial"}
 
@@ -13896,12 +13908,21 @@ def trial_path(key: str) -> str:
     return ca_trial_path() if key == "ca" else ls_trial_path()
 
 
+def ca_ft_trial_series(series: str) -> bool:
+    """The foot traffic trial's own scope (its lister's): a Carbon Arc FT MONTHLY -- a
+    series ending FT of a CA_TRIAL_CATS category (no FTD dailies, no arrays)."""
+    return series.endswith("FT") and (ca_category(series) or "") in CA_TRIAL_CATS
+
+
 def trial_admits(key: str, ticker: str) -> bool:
     """Does `key`'s trial take this market: a Carbon Arc CA_TRIAL_CATS series (the
-    foot traffic trial), an LS_TRIAL_SERIES series (the longshot trial)?"""
+    foot traffic trial); an LS_TRIAL_SERIES series or, with LS_TRIAL_CA, any other
+    Carbon Arc series than the foot traffic trial's own (the longshot trial)?"""
     if key == "ca":
         return (ca_category(series_of(ticker)) or "") in CA_TRIAL_CATS
-    return series_of(ticker) in LS_TRIAL_SERIES
+    s = series_of(ticker)
+    return s in LS_TRIAL_SERIES or (LS_TRIAL_CA and carbon_arc_settled(s)
+                                    and not ca_ft_trial_series(s))
 
 
 def cheap_unwind_at_market(ticker: str) -> bool:
@@ -14032,7 +14053,8 @@ def load_cheap_entries(mtime: float, trial=False) -> Dict[str, dict]:
         log(f"[IMM] ! {what}: {len(bad)} market(s) skipped (side yes|no, px 1-"
             f"{CHEAP_PX_MAX}, size x px <= ${trial_max_usd(key):g}, a stop, "
             + (f"a Carbon Arc {'/'.join(sorted(CA_TRIAL_CATS))} series" if key == "ca"
-               else f"a series of {'/'.join(sorted(LS_TRIAL_SERIES)) or '-'}")
+               else f"a series of {'/'.join(sorted(LS_TRIAL_SERIES)) or '-'}"
+               + (" or a Carbon Arc series outside the foot traffic monthlies" if LS_TRIAL_CA else ""))
             + "): " + "; ".join(bad[:10]))
     elif bad:
         log(f"[IMM] ! cheap-side books: {len(bad)} market(s) skipped (side yes|no, px 1-"
@@ -17028,6 +17050,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("far CPI (cpi_far_fair.json)", lambda s, t: bool(cpi_far_priced(t))),
     ("drought (drought_fair.json)", lambda s, t: drought_admit(s, t)),
     ("Pyth hit family (hit_fair)", lambda s, t: hit_admit(s, t)),
+    ("Fear & Greed (fear_fair)", lambda s, t: fear_admit(s, t)),
     ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
     ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
     ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
@@ -20609,6 +20632,8 @@ _CONFIG_CODE_KNOBS = (
     "INDEX_TOUCH_LEAD",           # ...leading off the touch fair (2026-12-03)
     "HIT_FAMILY", "HIT_TTL_SECS", "HIT_REFRESH_SECS",      # Pyth hit family (2026-12-14)
     "HIT_CUTOFF_FROM_CLOSE_MIN",
+    "FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS",         # KXFEAR (2026-12-15)
+    "FEAR_REFRESH_SECS", "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS",
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -26300,6 +26325,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
         return ("cpi-far",) + cpi_far_gate(ticker, now_ts, ext_bid, ext_ask)
     if drought_series(series):
         return ("drought-fair",) + drought_gate(ticker, now_ts, ext_bid, ext_ask)
+    if fear_series(series):
+        return ("fear-fair",) + fear_gate(ticker, now_ts, ext_bid, ext_ask)
     if rain_wknd_series(series):
         if wx_day_fair_off(ticker, now_ts):      # (THE FAIR FROM 14 DAYS: the book)
             return None
@@ -29212,6 +29239,148 @@ def hit_gate(ticker: str, now_ts: float
     if caps == (None, None):
         return "no side inside 1-99c of the fair", dict(inputs, reason="decided"), None
     return "", inputs, caps
+
+
+# THE FEAR & GREED FAMILY (Jack 2026-12-15: "Build v1", of the 12/15 study "how to start
+# quoting KXFEAR? can there be a fair value?"). KXFEAR: one event a Friday, five markets --
+# CNN's Fear & Greed rating at the 4:00 PM ET print is Extreme Fear / Fear / Neutral /
+# Greed / Extreme Greed. Weekly programs since 10/26: $50 a market a week on the listed
+# weeks, $160 a market on the newest week's first ~4.5 days (~$1,550 a week, MODELLED from
+# the program sizes). It sat in the open scan's live-feed exclusions (the 9/02 scan's
+# "live CNN index"; KXFEAR in SCAN_EXCLUDE_PREFIXES, "fear-and-greed" in the live-source
+# keywords), which stay: this family path, not the scan, admits it.
+#   THE FAIR: fear_fair.py (thread "fear-fair", every FEAR_REFRESH_SECS) on CNN's own JSON
+#     (the page Kalshi settles on): the print ~ Normal(center + m, sqrt(v + 3^2)), (m, v)
+#     the h-trading-day change of past days weighted by how near their level was (beat a
+#     random walk and an OU model at 5-17 days, leave-one-year-out 2020-2026); center = the
+#     live score + 2.6 points per 1% the S&P perp moved since CNN's own S&P read. The 4pm
+#     print is not CNN's daily close (3 of 9 settled weeks disagreed); its recorder logs
+#     every CNN read to measure that (FEAR_RECORD_DIR).
+#   OUT FEAR_CUTOFF_DAYS BEFORE THE PRINT -- the series' cutoff (event_day_cutoff_et from
+#     the ticker date's midnight: 16:00 ET less the days) and the gate both. 5 days (Jack
+#     2026-12-15: "Yes, move to 5"; v1 shipped 7, the prior Friday's print): never a
+#     trading day of the print's own week -- a Friday print's quoting ends the Sunday before
+#     at 16:00 ET, a Thursday print's the Saturday -- but the Friday and the weekend before
+#     stay in. At 7 the week-2 event fell under the $1.10 entry bar (DEC24 at x1 projected
+#     $0.59-0.81 for NEUT / XFEAR / FEAR over 2.3 days; $1.30-1.76 at 5 days, the bot's own
+#     estimator on the 12/15 14:22Z books). Kalshi's close is the print + 7 days (DEC18
+#     closes 12/25), so the ticker date, not the close, holds the line.
+#   STAND ASIDE (cancel, fail closed): no read; a read older than FEAR_TTL_SECS; a market
+#     the read lacks or could not price; the read's hold (CNN unread 5 min, a stale perp,
+#     the perp 1% from CNN's S&P read, the perp's 0.35%-in-5-min jump hold); fear_fair's
+#     windows on NYSE days (08:25-08:40, 09:25-09:40 ET, the close through CNN's evening
+#     input updates 15:55-20:15 ET, FOMC 13:55-15:00); past the cutoff.
+#   PRICES: the drought shape (TEN CENTS): a side follows the book while its touch is
+#     within FEAR_TOL_CENTS of the fair, capped at fair +/- that past it (fair_band_verdict),
+#     and every rung, an exit too, within it (fear_bounds, the quote loop's clamp).
+# 1-99c (the tails too), the bot's normal sizes and caps. Off: IMM_FEAR_FAMILY=0 (the
+# recorder keeps running unless IMM_FEAR_RECORD=0; env = task restart).
+FEAR_FAMILY = os.environ.get("IMM_FEAR_FAMILY", "1") == "1"
+FEAR_RECORD = os.environ.get("IMM_FEAR_RECORD", "1") == "1"
+FEAR_SERIES = frozenset(("KXFEAR",))
+FEAR_TTL_SECS = _env_int("IMM_FEAR_TTL_SECS", 120)
+FEAR_REFRESH_SECS = _env_int("IMM_FEAR_REFRESH_SECS", 30)
+FEAR_TOL_CENTS = _env_int("IMM_FEAR_TOL_CENTS", 10)
+FEAR_CUTOFF_DAYS = _env_float("IMM_FEAR_CUTOFF_DAYS", 5.0)   # fear_fair.CUTOFF_DAYS: same var, same default
+FEAR_PRICE_MIN = 1
+FEAR_PRICE_MAX = 99
+FEAR_FAIR_FILE = os.environ.get("IMM_FEAR_FAIR_FILE", os.path.join(STATUS_DIR, "fear_fair.json"))
+FEAR_RECORD_DIR = os.path.join(STATUS_DIR, "fear_record")
+# {"snap": the refresher's last read, "mod": fear_fair once imported}
+_fear_state: dict = {"snap": None, "mod": None}
+
+
+def _fear_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
+    """The family's override on top of whatever else the series' says: 1-99c, out at the
+    print less FEAR_CUTOFF_DAYS (the ticker date's midnight + 16 h - the days)."""
+    return replace(prior or SeriesOverride(), price_min_cents=FEAR_PRICE_MIN,
+                   price_max_cents=FEAR_PRICE_MAX,
+                   event_day_cutoff_et=(16 - int(round(24.0 * FEAR_CUTOFF_DAYS)), 0))
+
+
+if FEAR_FAMILY:
+    for _s in FEAR_SERIES:
+        SERIES_OVERRIDES[_s] = _fear_override(SERIES_OVERRIDES.get(_s))
+
+
+def fear_series(series: str) -> bool:
+    """KXFEAR while the family is on."""
+    return FEAR_FAMILY and (series or "").upper() in FEAR_SERIES
+
+
+def fear_admit(series: str, ticker: str) -> bool:
+    """The "Fear & Greed" admission path: the series by name (the gate owns the prices and
+    fails closed), its override re-asserted if anything replaced it."""
+    if not fear_series(series):
+        return False
+    prior = SERIES_OVERRIDES.get(series)
+    want = _fear_override(prior)
+    if prior != want:
+        SERIES_OVERRIDES[series] = want
+        log(f"[IMM] fear family {series}: joins on its name (1-99c, out {FEAR_CUTOFF_DAYS:g} d "
+            f"before the print, every rung within {FEAR_TOL_CENTS}c of fear_fair's fair)")
+    return True
+
+
+def _fear_entry(ticker: str, now_ts: float) -> Optional[dict]:
+    """The read's entry for `ticker` while the read is fresh and priced it, else None."""
+    snap = _fear_state.get("snap")
+    if snap is None or now_ts - float(snap.get("checked_ts") or 0.0) > FEAR_TTL_SECS:
+        return None
+    e = (snap.get("markets") or {}).get(ticker)
+    if e is None or e.get("err") or e.get("p") is None:
+        return None
+    return e
+
+
+def fear_cutoff_ts(e: dict) -> Optional[float]:
+    """FEAR_CUTOFF_DAYS before the entry's print, else None (no readable print)."""
+    try:
+        return datetime.fromisoformat(str(e["print_et"])).timestamp() - FEAR_CUTOFF_DAYS * 86400.0
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def fear_gate(ticker: str, now_ts: float, ext_bid: Optional[float], ext_ask: Optional[float]
+              ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', {}, None) to quote at the touch; ('', inputs, caps) when a side is capped at the
+    fair +/- FEAR_TOL_CENTS; else (why, guard-skip inputs, None). Fails CLOSED."""
+    snap = _fear_state.get("snap")
+    if snap is None:
+        return "no fear fair read yet", {"reason": "no_read"}, None
+    age = now_ts - float(snap.get("checked_ts") or 0.0)
+    if age > FEAR_TTL_SECS:
+        return f"fear fair read is {age:.0f}s old", {"reason": "stale", "age_s": round(age)}, None
+    e = (snap.get("markets") or {}).get(ticker)
+    if e is None:
+        return "market not in the fear fair read", {"reason": "no_market"}, None
+    if e.get("err") or e.get("p") is None:
+        why = str(e.get("err") or "no fair")[:160]
+        return f"not quoted: {why}", {"reason": "model", "why": why}, None
+    if snap.get("hold"):
+        why = str(snap["hold"])[:160]
+        return f"fear fair hold: {why}", {"reason": "hold", "why": why}, None
+    mod = _fear_state.get("mod")
+    win = mod.hold_reason(datetime.fromtimestamp(now_ts, timezone.utc)) if mod else None
+    if win:
+        return f"fear fair window: {win}", {"reason": "window", "window": win}, None
+    cut = fear_cutoff_ts(e)
+    if cut is None or now_ts >= cut or e.get("why"):
+        why = str(e.get("why") or "past the settling-week cutoff")[:160]
+        return why, {"reason": "cutoff", "why": why}, None
+    return fair_band_verdict(float(e["p"]) * 100.0, ext_bid, ext_ask, FEAR_TOL_CENTS, "fear", True)
+
+
+def fear_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int]]:
+    """(bid cap, ask floor) for a fear market: floor(fair + tol) / ceil(fair - tol) in
+    cents, as drought_bounds (None for a side with no room, and for both with no fresh
+    fair: mort_cap_quotes drops that side)."""
+    e = _fear_entry(ticker, now_ts)
+    if e is None:
+        return None, None
+    f, r = float(e["p"]) * 100.0, max(0, FEAR_TOL_CENTS)
+    b, a = int(math.floor(f + r + 1e-9)), int(math.ceil(f - r - 1e-9))
+    return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
 
 
 # FAR FROM A LIVE FAIR (Jack 2026-11-18, on the w1113-fxmetals relight: "Yes, build it").
@@ -36786,6 +36955,7 @@ def fair_gate_of(series: str) -> str:
         ("fx event", lambda: fx_event_series(series)),
         ("index touch", lambda: index_touch_series(series)),
         ("hit family", lambda: hit_series(series)),
+        ("fear & greed", lambda: fear_series(series)),
         ("pokemon", lambda: poke_series(series)),
         ("nfl props", lambda: nfl_series(series)),
     )
@@ -59041,6 +59211,20 @@ class IncentiveMarketMaker:
                         log(f"{self.tag} drought reach {t}: {list(_dr_b)} -> {list(_dr_a)} "
                             f"(bid<={_dr_lim[0]} ask>={_dr_lim[1]}, position {own_pos:+.0f})")
                     _dr_notes[t] = _dr_key
+            # FEAR & GREED, THE SAME REACH (see FEAR_FAMILY): every KXFEAR rung, an exit
+            # too, within FEAR_TOL_CENTS of fear_fair's fair
+            if fear_series(meta.series):
+                _fg_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _fg_lim = fear_bounds(t, now_ts)
+                mq = mort_cap_quotes(mq, *_fg_lim)
+                _fg_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _fg_notes = self.__dict__.setdefault("_fear_clamp_note", {})
+                _fg_key = (_fg_b, _fg_a) if _fg_a != _fg_b else None
+                if _fg_key != _fg_notes.get(t):
+                    if _fg_key is not None:
+                        log(f"{self.tag} fear reach {t}: {list(_fg_b)} -> {list(_fg_a)} "
+                            f"(bid<={_fg_lim[0]} ask>={_fg_lim[1]}, position {own_pos:+.0f})")
+                    _fg_notes[t] = _fg_key
             # PRICE GRID SNAP (PRICE_GRID_SNAP): the last step that re-prices a
             # rung (after the nominee floor and the far CPI surface) -- each one
             # off its market's grid goes to the nearest price on it away from
@@ -62635,6 +62819,54 @@ class IncentiveMarketMaker:
                     time.sleep(max(5, HIT_REFRESH_SECS))
             threading.Thread(target=_hit_fair_refresh, daemon=True,
                              name="hit-fair").start()
+        if (FEAR_FAMILY or FEAR_RECORD) and not once:
+            # Fear & Greed fair refresher (2026-12-15, see FEAR_FAMILY): Kalshi's KXFEAR list
+            # every 10 min, CNN's history every 6 h, CNN's live read every minute (each
+            # change logged to FEAR_RECORD_DIR), the S&P perp every FEAR_REFRESH_SECS; the
+            # gate reads _fear_state. A refresh that stops leaves checked_ts behind, so the
+            # gate fails closed after FEAR_TTL_SECS. With the family off it only records.
+            def _fear_fair_refresh():
+                try:
+                    import fear_fair
+                except Exception as e:
+                    log(f"{self.tag} ! fear fair refresher disabled: {e}")
+                    return
+                _fear_state["mod"] = fear_fair
+                watch = fear_fair.FearWatch(fair_reader(),
+                                            record_dir=FEAR_RECORD_DIR if FEAR_RECORD else None)
+                last = None
+                status_at = 0.0
+                while True:
+                    try:
+                        snap = watch.refresh()
+                        _fear_state["snap"] = snap
+                        ents = snap.get("markets") or {}
+                        n_p = sum(1 for e in ents.values() if "p" in e)
+                        n_ok = sum(1 for e in ents.values() if "p" in e and not e.get("why"))
+                        cnn = snap.get("cnn") or {}
+                        perp = snap.get("perp") or {}
+                        errs = sorted({str(x).split(":", 1)[0] for x in snap.get("errors") or []})
+                        key = (n_ok, n_p, len(ents), snap.get("hold_kind") or "", tuple(errs))
+                        if last != key:
+                            log(f"{self.tag} fear fair: {n_ok}/{len(ents)} markets in "
+                                f"(priced {n_p}; the rest the settling week or unread); CNN "
+                                f"{cnn.get('score')} ({cnn.get('rating')}), S&P perp "
+                                f"{perp.get('move_pct')}% since CNN's S&P read"
+                                + ("" if FEAR_FAMILY else " [family OFF: recording only]")
+                                + (f"; HOLD {snap['hold']}" if snap.get("hold") else "")
+                                + (f"; {'; '.join(snap['errors'])[:200]}" if snap.get("errors") else ""))
+                        last = key
+                        if time.time() - status_at >= 60:
+                            status_at = time.time()
+                            try:
+                                fear_fair.write_status(FEAR_FAIR_FILE, snap)
+                            except Exception:
+                                pass      # observability only
+                    except Exception as e:
+                        log(f"{self.tag} ! fear fair refresh: {type(e).__name__}: {str(e)[:120]}")
+                    time.sleep(max(5, FEAR_REFRESH_SECS))
+            threading.Thread(target=_fear_fair_refresh, daemon=True,
+                             name="fear-fair").start()
         if LISTED_COMBO_FAIR and not once:
             # listed combo fair refresher (2026-11-17): combo market lists every 10 min, the
             # yes/no leg markets every LISTED_COMBO_REFRESH_SECS, the futures legs every 2 min;
@@ -63277,6 +63509,16 @@ class IncentiveMarketMaker:
                 f"drought-fair every {DROUGHT_REFRESH_SECS}s, nothing from 30 min before a "
                 f"Thursday map release until the map is in), out {DROUGHT_CUTOFF_DAYS:g} d "
                 f"before its window; every rung within {DROUGHT_TOL_CENTS}c of the fair")
+        if FEAR_FAMILY:
+            log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, normal sizes, on "
+                f"fear_fair's CNN fair (thread fear-fair every {FEAR_REFRESH_SECS}s, read "
+                f"under {FEAR_TTL_SECS}s old), out {FEAR_CUTOFF_DAYS:g} d before each print "
+                f"(never a trading day of its week), every rung within {FEAR_TOL_CENTS}c of the fair; stands "
+                f"aside on the read's holds and fear_fair's windows"
+                + ("; recording CNN reads to " + FEAR_RECORD_DIR if FEAR_RECORD else ""))
+        elif FEAR_RECORD:
+            log(f"fear & greed: family OFF (IMM_FEAR_FAMILY=0); recording CNN reads to "
+                f"{FEAR_RECORD_DIR}")
         if RELEASE_PAUSE:
             _cal = load_release_calendar(force=True)
             _now = datetime.now(timezone.utc)

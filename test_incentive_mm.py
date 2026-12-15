@@ -56519,6 +56519,57 @@ class TestLongshotTrial(unittest.TestCase):
         imm.load_pvd_markets()
         self.assertEqual(imm.PVD_MARKETS, {})
 
+    def test_the_other_carbon_arc_longshots(self):
+        # Jack 2026-12-15: "For other carbon arc longshots can rest all day": the trial also
+        # takes any Carbon Arc series but the foot traffic trial's FT monthlies;
+        # IMM_LS_TRIAL_CA=off leaves it to LS_TRIAL_SERIES
+        self.assertTrue(imm.LS_TRIAL_CA)
+        ca = {"KXDGCC": "credit card", "KXSODAARRAY": "point of sale", "KXAMUSEMENTADS": "advertising",
+              "KXMCDFT": "foot traffic", "KXMCDFTD": "foot traffic"}
+        with mock.patch.object(imm, "carbon_arc_settled", lambda s: s in ca), \
+                mock.patch.object(imm, "ca_category", lambda s: ca.get(s)):
+            for t in ("KXDGCC-05JAN27B-T81", "KXSODAARRAY-10JAN27-T96", "KXAMUSEMENTADS-10JAN27-T161",
+                      "KXMCDFTD-26DEC20-T5", self.T):
+                self.assertTrue(imm.trial_admits("ls", t), t)
+            self.assertFalse(imm.trial_admits("ls", "KXMCDFT-06JAN27-T93"))     # the foot traffic trial's
+            self.assertTrue(imm.trial_admits("ca", "KXMCDFT-06JAN27-T93"))
+            self.assertTrue(imm.ca_ft_trial_series("KXMCDFT"))
+            self.assertFalse(imm.ca_ft_trial_series("KXMCDFTD"))
+            self.assertFalse(imm.trial_admits("ls", "KXWIDE-99DEC31-F"))        # not Carbon Arc
+            with mock.patch.object(imm, "LS_TRIAL_CA", False):
+                self.assertFalse(imm.trial_admits("ls", "KXDGCC-05JAN27B-T81"))
+                self.assertTrue(imm.trial_admits("ls", self.T))
+            # its list loads them as its own; an FT monthly on it is skipped (the other trial's)
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                self._write({"KXDGCC-05JAN27B-T81": {"side": "no", "px": 2, "size": 2000},
+                             "KXMCDFT-06JAN27-T93": {"side": "no", "px": 2, "size": 1000}})
+            e = imm.cheap_entry("KXDGCC-05JAN27B-T81")
+            self.assertEqual((imm.trial_key(e), e["cheap"], e["size"]), ("ls", {"side": "no", "px": 2}, 2000))
+            self.assertIsNone(imm.cheap_entry("KXMCDFT-06JAN27-T93"))
+            self.assertTrue(any("longshot trial: 1 market(s) skipped" in x and "series KXMCDFT)" in x
+                                and "or a Carbon Arc series outside the foot traffic monthlies" in x
+                                for x in lines), lines)
+
+    def test_a_carbon_arc_longshot_rests_its_rung(self):
+        # a credit card market's rung rests through the bot's Carbon Arc path (no nights window)
+        self._write({self.T: {"side": "yes", "px": 2, "size": 1000}})
+        c = TestCheapSideBooks._long_shot(FakeClient())
+        bot = IncentiveMarketMaker(client=c, live=False)
+        lines = []
+        with mock.patch.object(imm, "log", lines.append), \
+                mock.patch.object(imm, "CHEAP_MODE", "on"), \
+                mock.patch.object(imm, "LS_TRIAL_SERIES", frozenset()), \
+                mock.patch.dict(imm._fair_gate_memo), mock.patch.dict(imm._event_room_memo), \
+                mock.patch.dict(imm.SERIES_OVERRIDES), \
+                mock.patch.object(imm, "carbon_arc_settled", lambda s: s == "KXGOOD"), \
+                mock.patch.object(imm, "ca_category", lambda s: "credit card" if s == "KXGOOD" else None):
+            self.assertTrue(imm.trial_admits("ls", self.T))
+            self.assertFalse(imm.series_in_blackout("KXGOOD", datetime.now(timezone.utc)))
+            bot.run_cycle()
+        self.assertEqual(self._orders(bot), [("bid", 2, 1000.0)],
+                         [x for x in lines if "cheap" in x or "trial" in x or "Carbon" in x])
+
     def test_each_trial_its_own_stop(self):
         # 200 YES held at 2c ($4) on the longshot trial's market: ITS $3 stop rests no rung;
         # the foot traffic trial's $3 stop leaves it resting the 800 left of its 1,000
@@ -65042,3 +65093,196 @@ class TestBreakerKeepSide(unittest.TestCase):
         self.assertEqual(self._pulled(), ["o5", "o6"])
         self.assertEqual((self.bot._keep_st["taken"], self.bot._keep_st["taken_pulled"]),
                          (1, 2))
+
+
+class TestFearFamily(unittest.TestCase):
+    """THE FEAR & GREED FAMILY (Jack 2026-12-15: "Build v1", of the KXFEAR study): KXFEAR
+    by name, 1-99c, out 5 days before each 4:00 PM ET print (Jack 2026-12-15: "Yes, move
+    to 5"; Kalshi's close is the print + 7 days, so the ticker date holds the line), every
+    rung within 10c
+    of fear_fair's fair; the gate fails closed. Fixture: a 2068 week (no clock reaches it)
+    on a 29x31 book."""
+
+    T = "KXFEAR-68DEC14-XFEAR"
+    EV = "KXFEAR-68DEC14"
+    PATH = "Fear & Greed (fear_fair)"
+    PRINT = "2068-12-14T16:00:00-05:00"
+
+    def setUp(self):
+        _clean_persist()
+        import fear_fair
+        self._saved = dict(imm._fear_state)
+        imm._fear_state.update(snap=None, mod=fear_fair)
+        self._ov = imm.SERIES_OVERRIDES.get("KXFEAR")
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        for p_ in (mock.patch.object(imm, "ALLOWLIST_ONLY", True),
+                   mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(fear_fair, "hold_reason", lambda now: None)):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._fear_state.clear()
+        imm._fear_state.update(self._saved)
+        if self._ov is None:
+            imm.SERIES_OVERRIDES.pop("KXFEAR", None)
+        else:
+            imm.SERIES_OVERRIDES["KXFEAR"] = self._ov
+        _clean_persist()
+
+    def _snap(self, now=None, p=0.30, hold="", **kw):
+        now = time.time() if now is None else now
+        e = {"event": self.EV, "bucket": "Extreme Fear", "print_et": self.PRINT, "p": p,
+             "h": 12.0, "why": ""}
+        e.update(kw)
+        snap = {"checked_ts": now, "hold": hold, "hold_kind": "perp_move" if hold else "",
+                "markets": {self.T: e}, "errors": []}
+        imm._fear_state["snap"] = snap
+        return snap
+
+    def test_wiring(self):
+        A = IncentiveMarketMaker._allowed
+        self.assertTrue(imm.fear_series("KXFEAR"))
+        self.assertTrue(A(self.T))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
+        ov = imm.SERIES_OVERRIDES["KXFEAR"]
+        self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
+                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, None))
+        self.assertEqual(imm.fair_gate_of("KXFEAR"), "fear & greed")
+        self.assertEqual(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31)[0], "fear-fair")
+        # the open scan still leaves it out: this path, not the scan, admits it
+        self.assertIn("KXFEAR", imm.SCAN_EXCLUDE_PREFIXES)
+        for s_ in ("KXFEARX", "XKXFEAR", "KXFEARGREED"):
+            self.assertFalse(imm.fear_series(s_), s_)
+            self.assertNotIn(self.PATH, IncentiveMarketMaker.admission_paths(f"{s_}-68DEC14-X"), s_)
+        with mock.patch.object(imm, "FEAR_FAMILY", False):
+            self.assertFalse(imm.fear_series("KXFEAR"))
+            self.assertFalse(A(self.T))
+            self.assertIsNone(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31))
+        for k in ("FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS", "FEAR_REFRESH_SECS",
+                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.FEAR_TTL_SECS, imm.FEAR_REFRESH_SECS, imm.FEAR_TOL_CENTS,
+                          imm.FEAR_CUTOFF_DAYS), (120, 30, 10, 5.0))
+        # fear_fair's settling-week mark and the bot's cutoff read one var with one default
+        import fear_fair
+        self.assertEqual(fear_fair.CUTOFF_DAYS, imm.FEAR_CUTOFF_DAYS)
+        import imm_risk_controls
+        self.assertIn("fear_fair", imm_risk_controls.GATE_GUARDS)
+        self.assertEqual(imm_risk_controls.GUARD_LABELS["fear_fair"], "Fear & Greed")
+        import imm_sibling
+        self.assertIn("fear_fair.json", imm_sibling.OWN_FILES)
+        self.assertIn("fear_record", imm_sibling.OWN_FILES)
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="fear-fair"', src)
+        self.assertIn("fear_fair.FearWatch(fair_reader(),", src)
+        self.assertIn("mq = mort_cap_quotes(mq, *_fg_lim)", src)
+
+    def test_an_override_set_elsewhere_keeps_its_fields(self):
+        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(size_mult=2.0)
+        self.assertTrue(IncentiveMarketMaker._allowed(self.T))
+        ov = imm.SERIES_OVERRIDES["KXFEAR"]
+        self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
+                          ov.size_mult), (1, 99, (-104, 0), 2.0))
+
+    def test_out_five_days_before_the_print(self):
+        # Kalshi's expiration is the print + 7 days: it corroborates the ticker date, and the
+        # series' cutoff is 5 days before the print (16:00 ET), not the close
+        exp = datetime(2068, 12, 21, 21, tzinfo=timezone.utc)
+        cutoff, src = imm.trade_cutoff_source(self.EV, None, exp)
+        want = imm.ET.localize(datetime(2068, 12, 9, 16)).astimezone(timezone.utc)
+        self.assertEqual(cutoff, want)
+        self.assertEqual(src, imm.CUTOFF_SRC_TICKER)
+        self.assertEqual(imm.apply_series_cutoff_adjustments("KXFEAR", self.EV, cutoff, exp), want)
+        self.assertEqual(imm.fear_cutoff_ts({"print_et": self.PRINT}), want.timestamp())
+        self.assertIsNone(imm.fear_cutoff_ts({}))
+        with mock.patch.object(imm, "FEAR_CUTOFF_DAYS", 14.0):
+            self.assertEqual(imm._fear_override(None).event_day_cutoff_et, (16 - 336, 0))
+
+    def test_the_gate_fails_closed_and_caps(self):
+        now = time.time()
+        g = imm.fear_gate
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "no_read")
+        self.assertEqual(imm.fear_bounds(self.T, now), (None, None))
+        self._snap(now, p=0.30)
+        self.assertEqual(g(self.T, now, 29, 31), ("", {}, None))      # within 10c: the book
+        why, inp, caps = g(self.T, now, 16, 18)                      # the ask 12c under: capped
+        self.assertEqual((why, caps), ("", (40, 20)))
+        self.assertEqual(imm.fear_bounds(self.T, now), (40, 20))
+        self._snap(now, p=0.02)
+        self.assertEqual(imm.fear_bounds(self.T, now), (12, 0))      # a tail: no ask floor
+        # stale
+        self._snap(now - imm.FEAR_TTL_SECS - 5)
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "stale")
+        self.assertEqual(imm.fear_bounds(self.T, now), (None, None))
+        # a market the read lacks; one it could not price
+        self._snap(now)
+        self.assertEqual(g("KXFEAR-68DEC14-FEAR", now, 29, 31)[1]["reason"], "no_market")
+        self._snap(now, err="no CNN history")
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "model")
+        self.assertEqual(imm.fear_bounds(self.T, now), (None, None))
+        # the read's hold (the perp 1% from CNN's S&P read, a jump, CNN unread ...)
+        self._snap(now, hold="S&P perp -1.20% since CNN's S&P read (hold at 1%)")
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "hold")
+        # fear_fair's windows
+        self._snap(now)
+        with mock.patch.object(imm._fear_state["mod"], "hold_reason", lambda t: "the open"):
+            self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "window")
+        # the settling week: by the print, whatever the read says, and by the read's why
+        soon = (datetime.now(imm.ET) + timedelta(days=4)).isoformat()
+        self._snap(now, print_et=(datetime.now(imm.ET) + timedelta(days=6)).isoformat())
+        self.assertEqual(g(self.T, now, 29, 31), ("", {}, None))   # 6 days out: still in
+        self._snap(now, print_et=soon)
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "cutoff")
+        self._snap(now, why="the settling week: out from ...")
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "cutoff")
+        self._snap(now, print_et="garbage")
+        self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "cutoff")
+
+    def _bot(self):
+        client = FakeClient()
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 5000000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": "2068-12-21T21:00:00Z",
+            "expected_expiration_time": "2068-12-21T21:00:00Z",
+            "yes_bid_dollars": "0.2900", "yes_ask_dollars": "0.3100", "volume_fp": "500.00"}
+        yes = [["0.25", "400"], ["0.26", "400"], ["0.27", "400"], ["0.28", "400"], ["0.29", "300"]]
+        no = [["0.65", "400"], ["0.66", "400"], ["0.67", "400"], ["0.68", "400"], ["0.69", "300"]]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": yes, "no_dollars": no}}
+        return IncentiveMarketMaker(client=client, live=False)
+
+    def _quotes(self, bot):
+        return sorted((o["book_side"], o["yes_price"])
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+
+    def test_quotes_through_the_gate(self):
+        bot = self._bot()
+        bot.run_cycle()                                       # no read: closed
+        self.assertEqual(self._quotes(bot), [])
+        self.assertIn(self.T, bot._rain_monthly_stood)
+        self._snap(p=0.30)
+        bot.run_cycle()
+        q = self._quotes(bot)
+        self.assertIn(("bid", 29), q)
+        self.assertIn(("ask", 31), q)
+        self.assertNotIn(self.T, bot._rain_monthly_stood)
+        # the fair rises to 45: no ask under 35 (the cap and the reach), bids untouched
+        self._snap(p=0.45)
+        bot.run_cycle()
+        q = self._quotes(bot)
+        self.assertTrue(all(px >= 35 for s, px in q if s == "ask"), q)
+        self.assertIn(("bid", 29), q)
+        # a hold: everything cancelled
+        self._snap(p=0.30, hold="S&P perp jump hold (4m left)")
+        bot.run_cycle()
+        self.assertEqual(self._quotes(bot), [])
+        self.assertIn(self.T, bot._rain_monthly_stood)

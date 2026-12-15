@@ -237,6 +237,37 @@ _SUB_BEFORE_RE = re.compile(r"^\s*(?:before|by|after listing)\b", re.I)
 _MEMBER_VOTE_RE = re.compile(
     r"\b(?:will\s+(?-i:X)\s+(?:vote|dissent|abstain)|"
     r"if\s+(?-i:X)\s+(?:formally\s+)?(?:votes?|voted|dissent\w*|abstain\w*))\b", re.I)
+# A ROLL-CALL COUNT (Jack 2026-12-15: "going forward, dont quote markets with
+# this shape KXJEFFRIESDEFECT, KXJEFFRIESVOTES as too much insider
+# information"): a number struck on how many members of a legislature, a
+# caucus or a conference vote one way on one vote -- "the number of
+# Democratic Representatives who vote for a candidate other than Hakeem
+# Jeffries ... on the first roll call for Speaker", "the number of votes cast
+# for Hakeem Jeffries on the first roll call", "the number of Senators voting
+# Yea on the farm bill", "the number of Knesset members voting in favor of the
+# government". The members and their whips know the count before the vote,
+# and the strikes near it turn on a few members' own choices. Read on Kalshi's
+# rules and titles (labels out), for a numeric series in a political category
+# only: a vote share, a turnout, the popular vote or a count of confirmations
+# is no member's roll call; a pass or fail of the same vote ("elected Speaker
+# on the first ballot", a bill that passes) is not a count and stays open.
+_ROLL_CALL_COUNT_RE = re.compile(
+    r"\bnumber of (?:"
+    # the members, counted as they vote
+    r"(?:[\w'.-]+\s+){0,2}?(?:representatives|senators|members|deputies|MPs|lawmakers|"
+    r"legislators|delegates|councill?ors|council\s?members|democrats|republicans)\s+"
+    r"(?:who\s+)?vot(?:e|es|ed|ing)\b|"
+    # the votes or ballots, counted on one roll call, caucus or conference
+    # ballot, investiture or confidence vote
+    r"(?:[\w'.-]+\s+){0,2}?(?:votes?|ballots?)\b[^.]{0,160}?\b(?:roll[- ]?call|"
+    r"caucus\s+(?:vote|election|ballot)|conference\s+(?:vote|election|ballot)|investiture|"
+    r"confidence\s+vote|vote\s+of\s+(?:no[- ])?confidence))|"
+    # the count as the strike itself: "If 60 to 100 members of the Senate vote
+    # Yea" (KXSENATETARIFFCOUNT, its label taken out: "If X members of ...")
+    r"\b(?:representatives|senators|members|deputies|MPs|lawmakers|legislators)\s+"
+    r"(?:of\s+the\s+[\w.]+(?:\s+[\w.]+){0,3}?\s+)?vot(?:e|es|ed|ing)\s+"
+    r"(?:yea|nay|aye|in\s+favou?r)\b", re.I)
+_ROLL_CALL_CATS = frozenset({"Elections", "Politics", "World"})
 _NUMERIC_STRIKES =frozenset({"greater", "greater_or_equal", "less", "less_or_equal", "between"})
 _WHO_STRIKE_KEYS = ("person", "company", "entity", "candidate", "nominee", "name", "player",
                     "team", "artist", "song", "album")
@@ -366,13 +397,25 @@ def classify(series: dict, markets: List[dict], events: List[dict],
     # (KXVOTEJEFFRIES), an FOMC member's dissent (KXFEDDISSENT). The member
     # knows first and can say so any day before the roll call; a legislature's
     # process, a set meeting or a numeric strike does not make it open. A COUNT
-    # of the votes (KXFARMBILLSENATEVOTES) is many people's: it stays open.
+    # of the members' votes is the next class (a roll-call count, 2026-12-15).
     w = _first(_MEMBER_VOTE_RE, tx["titles"] + tx["rules"])
     if w:
         w = " ".join(w.split())                       # "Will X vote" (X: the member)
         return out(HOLD, "one member's vote", f"one named person's own vote decides it "
                    f"(\"{w}\")", w, "2026-12-11 one member's vote (KXVOTEFARMBILLS)")
-    # A NUMBER someone publishes: a statistic, a price, a count, a vote tally
+    # A ROLL-CALL COUNT (Jack 2026-12-15, _ROLL_CALL_COUNT_RE): how many
+    # members vote one way on one vote -- a defection count on the Speaker
+    # ballot (KXJEFFRIESDEFECT), a candidate's votes on it (KXJEFFRIESVOTES), a
+    # bill's Yea count, an investiture's. Whip counts know it first; the
+    # numeric strike does not make it a published statistic.
+    if numeric and cat in _ROLL_CALL_CATS:
+        w = _first(_ROLL_CALL_COUNT_RE, tx["rules"] + tx["titles"])
+        if w:
+            w = " ".join(w.split())
+            return out(HOLD, "a roll-call count", f"a count of members' votes on one vote: "
+                       f"the members and their whips know it first (\"{w}\")", w,
+                       "2026-12-15 roll-call count (KXJEFFRIESDEFECT, KXJEFFRIESVOTES)")
+    # A NUMBER someone publishes: a statistic, a price, a count, a public tally
     if numeric:
         return out(OPEN, "measure", "a number someone publishes (a statistic, a price, a count)")
     # A LEGISLATURE'S PROCESS (open on Jack's 11/06 rule and 11/30 keep), unless
