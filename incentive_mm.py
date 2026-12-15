@@ -5285,6 +5285,28 @@ HOURLY_ACTIVATION_WINDOW_SECS = _env_int("IMM_HOURLY_ACTIVATION_WINDOW", 720)
 HOURLY_ACTIVATION_AUTO = os.environ.get("IMM_HOURLY_ACTIVATION_AUTO", "1") == "1"
 HOURLY_PROGRAM_MAX_HOURS = _env_float("IMM_HOURLY_PROGRAM_MAX_HOURS", 2.0)
 ORDER_TTL_SECS = _env_int("IMM_ORDER_TTL_SECS", 600)
+# THE TTL MUST OUTLAST A CYCLE (2026-12-15, of ~3,150 orders that expired off the book
+# 08:00-10:00Z and left ~216 market-hours dark above baseline). A renewal the per-cycle
+# placement cap defers "keeps its identical order resting until the next cycle"
+# (place_with_caps) -- true only while the order outlives that cycle. Its slack is
+# ORDER_TTL_SECS - ORDER_REFRESH_SECS: 300 s on the launcher's 1800/1500, written for
+# 45-90 s cycles. Short of RAM on 12/15 the cycles ran 542-772 s and five in a row pinned
+# the 1,500 cap (08:33:07Z-09:23:27Z), deferring 321-709 renewals a cycle; with 300 s of
+# slack against a ~690 s cycle every deferral lapsed, each lapse turned into a dark side
+# the NEXT cycle had to re-light ahead of them (tier 0), and the queue never drained until
+# the cycles came back at 09:33Z.
+# So the TTL each order is stamped with now covers the cycle it may have to wait out:
+# ORDER_REFRESH_SECS + ORDER_TTL_CYCLE_MULT x the recent cycle period, never under
+# ORDER_TTL_SECS, never over ORDER_TTL_MAX_SECS. At 45-90 s cycles that is the nominal
+# TTL unchanged; it stretches only while cycles are slow and comes back when they are not,
+# so the window in which a hard kill leaves orders resting grows only when it must.
+# Renewal volume is unchanged -- ORDER_REFRESH_SECS alone drives when an order is renewed.
+# IMM_ORDER_TTL_CYCLE_MULT=0 restores the fixed TTL exactly.
+ORDER_TTL_CYCLE_MULT = _env_float("IMM_ORDER_TTL_CYCLE_MULT", 2.0)
+ORDER_TTL_MAX_SECS = _env_int("IMM_ORDER_TTL_MAX_SECS", 3600)
+# the cycle periods the two adaptive clocks read (the newest full cycles, worst of them:
+# a slowdown must register at once, not after a median catches up)
+CYCLE_PERIOD_SAMPLES = _env_int("IMM_CYCLE_PERIOD_SAMPLES", 5)
 # our_order_ids RETENTION (2026-10-10). The map is the fills read's ownership
 # test (fetch_new_fills; the startup reconcile tries it before asking Kalshi
 # for the order's client id), and an order fills only while it rests:
@@ -5723,6 +5745,12 @@ PLACE_RATE_PER_SEC = _env_float("IMM_PLACE_RATE_PER_SEC", 24.0)
 # restores the market order.
 PLACE_PRIORITY = os.environ.get("IMM_PLACE_PRIORITY", "1") == "1"
 RENEW_URGENT_SECS = _env_float("IMM_RENEW_URGENT_SECS", 240.0)
+# ...and the horizon stretches with the cycle too (2026-12-15): a renewal is "urgent"
+# when its order will not survive to the next cycle, so a fixed 240 s read 622 of the
+# 631 renewals deferred at 08:59:33Z as "time to spare" against a 664 s cycle. The
+# horizon is the larger of RENEW_URGENT_SECS and this multiple of the recent cycle
+# period. IMM_RENEW_URGENT_CYCLE_MULT=0 restores the fixed horizon.
+RENEW_URGENT_CYCLE_MULT = _env_float("IMM_RENEW_URGENT_CYCLE_MULT", 2.0)
 _PLACE_TIER_NAMES = ("dark side", "re-price/urgent renewal", "extra rung/pad", "renewal")
 
 
@@ -20433,6 +20461,8 @@ CONFIG_HASH = "unset"
 _CONFIG_CODE_KNOBS = (
     "MODEL_VERSION", "LADDER_MODE", "LEVELS", "FAST_LANE_SECS", "POLL_SECS",
     "ORDER_TTL_SECS", "PAD_BID_CENTS", "PAD_ASK_CENTS", "PAD_MIN_TICKS_BEHIND",
+    # THE TTL MUST OUTLAST A CYCLE (2026-12-15)
+    "ORDER_TTL_CYCLE_MULT", "ORDER_TTL_MAX_SECS", "CYCLE_PERIOD_SAMPLES",
     "QUALIFY_PATIENCE_CYCLES", "BENCH_COOLDOWN_SECS", "MAX_MARKETS",
     "MAX_POSITION_CONTRACTS", "MAX_EVENT_CONTRACTS",
     "COLLATERAL_BUDGET", "DAILY_LOSS_LIMIT", "NET_LOSS_LIMIT", "ACCOUNT_DROP_HALT", "RATE_FLOOR_TOTAL_ALT",
@@ -20803,7 +20833,7 @@ _CONFIG_CODE_KNOBS = (
     "HOME_CLOSE_PAST_CHECK",      # THE CLOSE PAST THE CHECK (2026-12-12)
     "HOME_AUTO", "HOME_AUTO_PATTERN",
     # placement queue priority (2026-11-14)
-    "PLACE_PRIORITY", "RENEW_URGENT_SECS",
+    "PLACE_PRIORITY", "RENEW_URGENT_SECS", "RENEW_URGENT_CYCLE_MULT",
     # crypto event fair (2026-11-13)
     "CRYPTO_EVENT_FAIR", "CRYPTO_EVENT_LEAD", "CRYPTO_EVENT_TOL_CENTS",
     "CRYPTO_EVENT_ONE_SIDE_TOL_CENTS",
@@ -42981,7 +43011,10 @@ class IncentiveMarketMaker:
         now = time.time()
         cursor = float(self.state.last_fill_ts or 0)
         anchor = min(now, cursor) if cursor > 0 else now
-        return anchor - max(ORDER_ID_KEEP_HOURS * 3600.0, ORDER_TTL_SECS + 7200.0)
+        # the TTL IN USE, which THE TTL MUST OUTLAST A CYCLE stretches while cycles are
+        # slow; the 2 h of slack already covers an order stamped before it came back down
+        return anchor - max(ORDER_ID_KEEP_HOURS * 3600.0,
+                            self.order_ttl_secs() + 7200.0)
 
     def _strike_kept(self, ev: str) -> bool:
         """A fill-burst strike the state file keeps: its halt still runs, or
@@ -43647,7 +43680,8 @@ class IncentiveMarketMaker:
         self._heartbeat = time.time()      # see cancel_order heartbeat note
         q = self._hard_cap(q, "place")     # IMM_HARD_ORDER_MAX (0 = off)
         client_order_id = f"{CLIENT_ORDER_PREFIX}-{RUN_ID}-{uuid.uuid4().hex[:12]}"
-        expiration_ts = int(time.time() + ORDER_TTL_SECS)   # stamped per-send
+        # stamped per-send; THE TTL MUST OUTLAST A CYCLE stretches it while cycles are slow
+        expiration_ts = int(time.time() + self.order_ttl_secs())
         # Never let an order outlive the market's event-start cutoff: the
         # exchange enforces the user's hard rule even if this process dies.
         cutoff_ts = self.state.cutoff_ts.get(q.ticker)
@@ -47774,7 +47808,7 @@ class IncentiveMarketMaker:
             if oid in seen_ids:
                 entry["_confirmed"] = True
                 continue
-            if entry["_confirmed"] or now_ts >= entry["_placed_at"] + ORDER_TTL_SECS:
+            if entry["_confirmed"] or now_ts >= entry["_placed_at"] + self.order_ttl_secs():
                 self.state.ledger.pop(oid, None)
                 self.state.order_ages.pop(oid, None)
                 continue
@@ -59922,6 +59956,33 @@ class IncentiveMarketMaker:
         since = self._pad_release_since.setdefault(key, now)
         return keep if now - since < hold else n
 
+    def recent_cycle_period(self) -> Optional[float]:
+        """The worst of the newest CYCLE_PERIOD_SAMPLES full-cycle periods (top to top),
+        None before two have run. The worst, not the median: a slowdown has to register on
+        the cycle it starts, and both clocks that read this only ever widen a margin."""
+        ct = list(self._cycle_times)[-(max(CYCLE_PERIOD_SAMPLES, 2) + 1):]
+        periods = [b[0] - a[0] for a, b in zip(ct, ct[1:]) if b[0] > a[0]]
+        return max(periods) if periods else None
+
+    def order_ttl_secs(self) -> int:
+        """THE TTL MUST OUTLAST A CYCLE: the expiration each placement is stamped with --
+        ORDER_TTL_SECS, or enough to wait out a deferral at the current cycle period."""
+        if ORDER_TTL_CYCLE_MULT <= 0:
+            return ORDER_TTL_SECS
+        p = self.recent_cycle_period()
+        if p is None:
+            return ORDER_TTL_SECS
+        want = ORDER_REFRESH_SECS + ORDER_TTL_CYCLE_MULT * p
+        return int(min(max(float(ORDER_TTL_SECS), want), float(ORDER_TTL_MAX_SECS)))
+
+    def renew_urgent_secs(self) -> float:
+        """PLACE PRIORITY's urgency horizon, stretched to the cycle period."""
+        if RENEW_URGENT_CYCLE_MULT <= 0:
+            return RENEW_URGENT_SECS
+        p = self.recent_cycle_period()
+        return (RENEW_URGENT_SECS if p is None
+                else max(RENEW_URGENT_SECS, RENEW_URGENT_CYCLE_MULT * p))
+
     @staticmethod
     def _identical_quote(o: dict, q: Quote) -> bool:
         """Is resting order `o` already exactly quote `q` (a pure TTL
@@ -59959,6 +60020,7 @@ class IncentiveMarketMaker:
                 continue
             live_sides.add((o.get("ticker", ""), parsed[0]))
         by_id = {o.get("order_id"): o for o in resting}
+        urgent = self.renew_urgent_secs()
         tiers = []
         for i, q in enumerate(to_place):
             old = replaces.get(i)
@@ -59970,7 +60032,7 @@ class IncentiveMarketMaker:
                 tiers.append(1)
                 continue
             exp = order_expiry_ts(o)
-            tiers.append(1 if exp is None or exp - now_ts < RENEW_URGENT_SECS else 3)
+            tiers.append(1 if exp is None or exp - now_ts < urgent else 3)
         return tiers
 
     def place_with_caps(self, to_place: List[Quote], resting: List[dict],
@@ -61142,7 +61204,8 @@ class IncentiveMarketMaker:
             log(f"{self.tag} shutdown: cancelled {n} resting bot orders")
         except Exception as e:
             log(f"{self.tag} ! shutdown cancel failed: {e} "
-                f"(orders TTL-expire within {ORDER_TTL_SECS}s)")
+                # the STAMPED TTL, not the nominal one: what a failed cancel really leaves
+                f"(orders TTL-expire within {self.order_ttl_secs()}s)")
 
     def run(self, once: bool = False) -> None:
         mode = "LIVE" if self.live else "DRY RUN (no orders placed; --live to trade)"
