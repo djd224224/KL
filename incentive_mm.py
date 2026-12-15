@@ -6879,6 +6879,37 @@ SWEEP_GROUP_MIN_CT = max(0.0, _env_float("IMM_SWEEP_GROUP_MIN_CT", 200.0))
 # different events with a qualifying fill inside the window that trip it
 # (the 2nd event's fill trips, Jack 2026-11-13; it was the 3rd on 11/12)
 SWEEP_GROUP_MIN_EVENTS = max(2, _env_int("IMM_SWEEP_GROUP_MIN_EVENTS", 2))
+# THE ELECTIONS $ FLOOR (Jack 2026-12-14: "Yes, build it", to a $50 floor
+# after "so should the trip only go off above a certain $ amount"). In the
+# groups of SWEEP_GROUP_USD_GROUPS a fill counts toward a trip only when it
+# also ties up SWEEP_GROUP_MIN_USD+ of the bot's cash (cand_fill_cost: count
+# x px for a bid, count x (100 - px) for an ask), so BOTH fills of a trip
+# must; a 200+ fill under it is a `below_usd` line (ws_group) and counts in
+# the status's below_usd. Why: 12 of the 21 trips 11/03-12/15 were 2c
+# presidential-primary longshot bids of $2-65 of cash (6 of them on 12/14,
+# ~$18.50 of modelled reward dark that day, every election bid out 20 min
+# each time) and none was followed by a trade through our prices; the 11/12
+# KXSENATENOM sweep the breaker was built for tripped on $88 and $170 fills.
+# Replay (all 1,924 elections maker fills 11/03-12/15, the shipped
+# breaker_group_of; trading at the Kalshi tape + hourly candle mids, rewards
+# MODELLED from each trip's side_day): $50 = $75 = +$34 (strictly-through
+# fills) to +$101 (at-price too) over 6 weeks at 24 h marks, the 11/12 trip
+# unchanged; $100 moves the 11/12 trip to its 3rd fill (SGAR 2,071 @ 9c,
+# -$128 at 24 h): -$26 to -$93; $200 -$159 to -$228. Only the elections
+# group was replayed, so the other groups keep any cash cost.
+#    IMM_SWEEP_GROUP_MIN_USD=50 (0 = any cash cost, the rule before 12/14)
+#    IMM_SWEEP_GROUP_USD_GROUPS="US general elections" (comma-separated)
+SWEEP_GROUP_MIN_USD = max(0.0, _env_float("IMM_SWEEP_GROUP_MIN_USD", 50.0))
+SWEEP_GROUP_USD_GROUPS = tuple(sorted({
+    g.strip() for g in os.environ.get("IMM_SWEEP_GROUP_USD_GROUPS",
+                                      "US general elections").split(",")
+    if g.strip()}))
+
+
+def group_breaker_min_usd(group: str) -> float:
+    """The cash a fill must tie up ($) to count toward a trip of `group`:
+    SWEEP_GROUP_MIN_USD in SWEEP_GROUP_USD_GROUPS, else 0 (any)."""
+    return SWEEP_GROUP_MIN_USD if group in SWEEP_GROUP_USD_GROUPS else 0.0
 
 
 def group_breaker_params(group: str) -> Tuple[float, float, float, int]:
@@ -20881,6 +20912,7 @@ _CONFIG_CODE_KNOBS = (
     # cross-event breaker and the dollar limits + skew, dry (2026-10-17)
     "SWEEP_GROUP", "SWEEP_GROUP_WINDOW_SECS", "SWEEP_GROUP_HOLD_SECS",
     "SWEEP_GROUP_MIN_CT", "SWEEP_GROUP_MIN_EVENTS", "RISK_LIMITS", "RISK_EVENT_FLOOR", "RISK_EVENT_DAYS",
+    "SWEEP_GROUP_MIN_USD", "SWEEP_GROUP_USD_GROUPS",   # the elections $ floor (2026-12-14)
     # the Zillow city breaker (2026-12-12)
     "HOME_CITY_BREAKER", "HOME_BREAKER_WINDOW_SECS", "HOME_BREAKER_HOLD_SECS",
     "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES",
@@ -40809,7 +40841,7 @@ class IncentiveMarketMaker:
                          "skipped_budget": 0}
         self._grp = {"fills": 0, "trips": 0, "trips_live": 0, "held_fills": 0,
                      "held_ct": 0.0, "cancels": 0, "skipped_budget": 0,
-                     "skipped_writes": 0}
+                     "skipped_writes": 0, "below_usd": 0}
         # candidate breaker (2026-11-15, CAND_BREAKER): (series, name, side)
         # -> a trip's window end (dry or on); -> a LIVE hold's end
         self._cand_win: Dict[Tuple[str, str, str], float] = {}
@@ -45185,13 +45217,25 @@ class IncentiveMarketMaker:
             return
         if n + 1e-9 < min_ct:
             return
+        # THE ELECTIONS $ FLOOR (2026-12-14): a fill under the group's cash
+        # floor never counts toward a trip
+        cost = cand_fill_cost(side, px, n)
+        min_usd = group_breaker_min_usd(g)
+        if min_usd > 0 and cost + 1e-9 < min_usd:
+            st["below_usd"] = st.get("below_usd", 0) + 1
+            self._sink("ws_group", {
+                "ev": "below_usd", "ts": round(now_ts, 3), "group": g,
+                "side": side, "event": ev, "ticker": t, "order_id": oid,
+                "px": px, "count": n, "cost_usd": round(cost, 2),
+                "min_usd": min_usd, "fill_ts": fts, "trade_id": trade_id})
+            return
         # the side's qualifying fills inside the window, this one last; a trip
         # needs `min_units` different events (the Zillow group: cities) among them
         recent = [p for p in self._grp_last.get(key) or ()
                   if fts - p["ts"] <= win_s]
         recent.append({"ts": fts, "event": ev, "unit": unit, "ticker": t,
                        "count": n, "px": px, "order_id": oid,
-                       "trade_id": trade_id})
+                       "trade_id": trade_id, "cost_usd": round(cost, 2)})
         self._grp_last[key] = recent[-100:]
         evs: List[str] = []
         for p in recent:
@@ -45257,9 +45301,12 @@ class IncentiveMarketMaker:
             "first": {"event": prev["event"], "ticker": prev["ticker"],
                       "count": prev["count"], "px": prev["px"],
                       "fill_ts": prev["ts"], "order_id": prev["order_id"],
-                      "trade_id": prev["trade_id"]},
+                      "trade_id": prev["trade_id"],
+                      "cost_usd": prev.get("cost_usd")},
             "second": {"event": ev, "ticker": t, "count": n, "px": px,
-                       "fill_ts": fts, "order_id": oid, "trade_id": trade_id},
+                       "fill_ts": fts, "order_id": oid, "trade_id": trade_id,
+                       "cost_usd": round(cost, 2)},
+            "min_usd": min_usd,
             "events": evs, "window_fills": len(recent),
             "markets": n_mkts, "group_day": round(grp_day, 2),
             "side_day": round(grp_day / 2.0, 2),
@@ -60002,6 +60049,7 @@ class IncentiveMarketMaker:
                 window_min=SWEEP_GROUP_WINDOW_SECS / 60,
                 hold_min=SWEEP_GROUP_HOLD_SECS / 60, min_ct=SWEEP_GROUP_MIN_CT,
                 min_events=SWEEP_GROUP_MIN_EVENTS,
+                min_usd=SWEEP_GROUP_MIN_USD, usd_groups=list(SWEEP_GROUP_USD_GROUPS),
                 home_city=dict(on=HOME_CITY_BREAKER, group=HOME_BREAKER_GROUP,
                                window_min=HOME_BREAKER_WINDOW_SECS / 60,
                                hold_min=HOME_BREAKER_HOLD_SECS / 60,
@@ -63147,6 +63195,9 @@ class IncentiveMarketMaker:
                f"{SWEEP_GROUP_WINDOW_SECS / 60:g} min hold that side of the "
                f"group {SWEEP_GROUP_HOLD_SECS / 60:g} min"
                + (f" (fills of {SWEEP_GROUP_MIN_CT:g}+)" if SWEEP_GROUP_MIN_CT > 0 else "")
+               + ((f"; in {', '.join(SWEEP_GROUP_USD_GROUPS)} each such fill must "
+                   f"also tie up ${SWEEP_GROUP_MIN_USD:g}+ of cash (2026-12-14)")
+                  if SWEEP_GROUP_MIN_USD > 0 and SWEEP_GROUP_USD_GROUPS else "")
                + (" -- LOGGED only (ws_group_<date>.jsonl), nothing pulled"
                   if SWEEP_GROUP == "dry" else "")
                + ((f"; THE CITY BREAKER (2026-12-12): fills on one side in "

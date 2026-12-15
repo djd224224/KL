@@ -48406,6 +48406,93 @@ class TestGroupBreaker(unittest.TestCase):
                      '_env_float("IMM_SWEEP_GROUP_WINDOW_MIN", 10.0)'):
             self.assertIn(want, src)
 
+    # THE ELECTIONS $ FLOOR (Jack 2026-12-14: "Yes, build it", a $50 floor on
+    # each tripping fill's cash in the US general elections group)
+    E = "US general elections"
+
+    def _elections(self):
+        """A, B and C in the US general elections group, fills partial."""
+        imm._risk_group_memo.update({self.A: self.E, self.B: self.E, self.C: self.E})
+        p = mock.patch.object(imm, "_risk_group_memo_at", [time.time() + 3600])
+        p.start()
+        self.addCleanup(p.stop)
+        for lst in self.bot._resting_view.values():
+            for o in lst:
+                o["rem"] = 1000.0
+        for name, v in (("SWEEP_GROUP_MIN_USD", 50.0),
+                        ("SWEEP_GROUP_USD_GROUPS", (self.E,))):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_elections_fills_under_the_dollar_floor_never_trip(self):
+        self._elections()
+        with mock.patch.object(imm, "SWEEP_GROUP", "on"):
+            self._fill(0, self.A, count=100.0)      # 100 x 40c = $40
+            self._fill(60, self.B, count=100.0)
+            self.assertEqual((self._lines("trip"), self.cancelled), ([], []))
+            self.assertEqual([(r["ticker"], r["side"], r["cost_usd"], r["min_usd"])
+                              for r in self._lines("below_usd")],
+                             [(self.A, "bid", 40.0, 50.0), (self.B, "bid", 40.0, 50.0)])
+            self.assertEqual(self.bot._grp["below_usd"], 2)
+            self.assertFalse(self.bot.group_held(self.C, "bid", self.now + 61))
+            self._fill(120, self.A, count=125.0)    # $50 counts
+            self.assertEqual(self._lines("trip"), [])
+            self._fill(180, self.C, count=200.0)    # $80 in another event trips
+            trip, = self._lines("trip")
+            self.assertEqual((trip["group"], trip["side"], trip["first"]["ticker"],
+                              trip["second"]["ticker"]), (self.E, "bid", self.A, self.C))
+            self.assertEqual((trip["first"]["cost_usd"], trip["second"]["cost_usd"],
+                              trip["min_usd"]), (50.0, 80.0, 50.0))
+            self.assertTrue(self.bot.group_held(self.B, "bid", self.now + 181))
+            self.assertFalse(self.bot.group_held(self.B, "ask", self.now + 181))
+
+    def test_one_dear_fill_never_pairs_with_a_cheap_one(self):
+        self._elections()
+        self._fill(0, self.A, count=300.0)          # $120
+        self._fill(60, self.B, count=50.0)          # $20: below
+        self.assertEqual(self._lines("trip"), [])
+        self._fill(90, self.C, count=150.0)         # $60: trips with A
+        trip, = self._lines("trip")
+        self.assertEqual((trip["first"]["ticker"], trip["second"]["ticker"]), (self.A, self.C))
+
+    def test_an_ask_ties_up_100_minus_its_price(self):
+        self._elections()
+        self._fill(0, self.A, "ask", count=100.0)   # 100 x (100 - 45c) = $55
+        self._fill(60, self.B, "ask", count=100.0)
+        trip, = self._lines("trip")
+        self.assertEqual((trip["side"], trip["first"]["cost_usd"],
+                          trip["second"]["cost_usd"]), ("ask", 55.0, 55.0))
+        self._fill(70, self.A, count=100.0)         # the bids: $40 each, below
+        self._fill(80, self.B, count=100.0)
+        self.assertEqual(len(self._lines("trip")), 1)
+        self.assertEqual([r["side"] for r in self._lines("below_usd")], ["bid", "bid"])
+
+    def test_other_groups_keep_any_cash_cost(self):
+        with mock.patch.object(imm, "SWEEP_GROUP_MIN_USD", 50.0), \
+                mock.patch.object(imm, "SWEEP_GROUP_USD_GROUPS", (self.E,)):
+            self._fill(0, self.A)                   # an NFL game: 5 x 40c = $2
+            self._fill(60, self.B)
+            self.assertEqual(len(self._lines("trip")), 1)
+            self.assertEqual(self._lines("below_usd"), [])
+            self.assertEqual(imm.group_breaker_min_usd(self.G), 0.0)
+            self.assertEqual(imm.group_breaker_min_usd(self.E), 50.0)
+
+    def test_a_zero_floor_is_the_rule_before(self):
+        self._elections()
+        with mock.patch.object(imm, "SWEEP_GROUP_MIN_USD", 0.0):
+            self._fill(0, self.A)                   # $2 fills trip again
+            self._fill(60, self.B)
+        self.assertEqual(len(self._lines("trip")), 1)
+        self.assertEqual(self._lines("below_usd"), [])
+
+    def test_live_default_is_50_dollars_in_the_elections(self):
+        src = open(imm.__file__, encoding="utf-8").read()
+        self.assertIn('_env_float("IMM_SWEEP_GROUP_MIN_USD", 50.0)', src)
+        self.assertIn('"US general elections").split(",")', src)
+        for name in ("SWEEP_GROUP_MIN_USD", "SWEEP_GROUP_USD_GROUPS"):
+            self.assertIn(name, imm._CONFIG_CODE_KNOBS)
+
     def _three_events(self):
         """A, B (one game) and C (another game) in one group: the 3-event
         tests put all three in the test group."""

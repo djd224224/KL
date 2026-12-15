@@ -340,6 +340,12 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Replay 11/13-12/12 (every *EVENT cycle row, 35 wave fills, all on Kalshi's list too; strikes priced at the model fair from hourly spot, since thin books' mids misread: EUR/USD T11075 read 89c on 12/03, fair 0c): a cap on the FILLED book's 2-sigma loss, per underlying, costs \$105 net at \$1,000 and \$0 at \$3,000 (it never bound). Capping what RESTS instead cost \$462-8,280 net at the levels tried (\$813-10,373 of reward given up).
 - Jack: "build A at \$3k", then, before it landed, "set it at \$5k" (shown that at \$3,000 a BTC drift down into the 45-48k short strikes would stop every BTC ask: -1% with 1.5 days left read \$3,051; at \$5,000 that takes about -4% with half a day left). Built as a correlated-groups kind (`und:<NAME>`), each strike's move off its live fair; see SKILL.md's MARKET \$ CAP list and the Correlated groups row.
 
+## 12/14: the elections group breaker trips only on \$50+ fills
+
+- Jack 12/14 first asked whether the 20-min hold was right. Replay of the 16 live US-elections trips 11/15-12/14 plus the 11/12 sweep (pulled orders' fills from the Kalshi tape, hourly candle mids, reward MODELLED from each trip's side_day): keep 20. 15 ties; 10 or less lets the 11/12 sweep's fills 11-19 min after the trip through (-\$100 at 4 h, -\$158 at 24 h); 30+ gives up about \$2.40 of reward a trip per 10 min for almost nothing.
+- Then: "should the trip only go off above a certain \$ amount". 12 of the 21 trips 11/03-12/15 were set off by 2c presidential-primary longshot bids of \$2-65 of cash, 6 of them on 12/14 alone during the AOC longshot selling (every election bid dark 20 min each time, ~\$18.50 of modelled reward that day). None was followed by a trade through our prices. The 11/12 KXSENATENOM sweep tripped on \$88 + \$170.
+- Replay (all 1,924 elections maker fills, the shipped `breaker_group_of`): a \$50 floor on each tripping fill = +\$34 (strictly-through tape fills) to +\$101 (at-price too) over 6 weeks at 24 h marks, the 11/12 trip unchanged; \$75 the same; \$100 trips 11/12 on its 3rd fill (SGAR 2,071 @ 9c, -\$128); \$200 -\$159 to -\$228. Jack: "Yes, build it" (\$50, the elections group only, the one replayed; `IMM_SWEEP_GROUP_MIN_USD=0` backs it out).
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
