@@ -241,6 +241,24 @@ class TestTheLongshotTrial(unittest.TestCase):
         self.assertTrue(F.ls_in_scope("KXHEADLINE-BOS27DEC31-ZAC"))
         self.assertFalse(F.ls_in_scope(T))
 
+    def test_the_other_carbon_arc_markets(self):
+        # Jack 2026-12-15: "For other carbon arc longshots can rest all day": the longshot
+        # trial's scope (the bot's) takes every Carbon Arc market the foot traffic trial's doesn't
+        cats = {"KXMCDFT": "foot traffic", "KXMCDFTD": "foot traffic", "KXDGCC": "credit card",
+                "KXSODAARRAY": "point of sale", "KXAMUSEMENTADS": "advertising"}
+        with mock.patch.object(imm, "ca_category", lambda s: cats.get(s)), \
+                mock.patch.object(imm, "carbon_arc_settled", lambda s: s in cats):
+            for t in ("KXDGCC-05JAN27B-T81", "KXSODAARRAY-10JAN27-T96", "KXAMUSEMENTADS-10JAN27-T161",
+                      "KXMCDFTD-26DEC20-T5"):
+                self.assertTrue(F.ls_in_scope(t), t)
+                self.assertFalse(F.in_scope(t), t)
+            self.assertTrue(F.in_scope("KXMCDFT-06JAN27-T93"))
+            self.assertFalse(F.ls_in_scope("KXMCDFT-06JAN27-T93"))     # the foot traffic trial's
+            self.assertFalse(F.ls_in_scope("KXOTHERCC-05JAN27B-T5"))   # not Carbon Arc
+            with mock.patch.object(imm, "LS_TRIAL_CA", False):
+                self.assertFalse(F.ls_in_scope("KXDGCC-05JAN27B-T81"))
+                self.assertTrue(F.ls_in_scope("KXHEADLINE-BOS27DEC31-ZAC"))
+
     def test_its_end_and_its_task(self):
         self.assertEqual(F.LS_UNTIL, "2027-01-01T05:00:00Z")
         here = os.path.dirname(os.path.abspath(F.__file__))
