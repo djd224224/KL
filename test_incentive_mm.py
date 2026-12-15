@@ -65051,8 +65051,9 @@ class TestBreakerKeepSide(unittest.TestCase):
 
 class TestFearFamily(unittest.TestCase):
     """THE FEAR & GREED FAMILY (Jack 2026-12-15: "Build v1", of the KXFEAR study): KXFEAR
-    by name, 1-99c, out 7 days before each 4:00 PM ET print (weeks 2-4 only: Kalshi's
-    close is the print + 7 days, so the ticker date holds the line), every rung within 10c
+    by name, 1-99c, out 5 days before each 4:00 PM ET print (Jack 2026-12-15: "Yes, move
+    to 5"; Kalshi's close is the print + 7 days, so the ticker date holds the line), every
+    rung within 10c
     of fear_fair's fair; the gate fails closed. Fixture: a 2068 week (no clock reaches it)
     on a 29x31 book."""
 
@@ -65102,7 +65103,7 @@ class TestFearFamily(unittest.TestCase):
         self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.safe_join, ov.size_mult), (1, 99, (-152, 0), False, None))
+                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, None))
         self.assertEqual(imm.fair_gate_of("KXFEAR"), "fear & greed")
         self.assertEqual(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31)[0], "fear-fair")
         # the open scan still leaves it out: this path, not the scan, admits it
@@ -65118,7 +65119,10 @@ class TestFearFamily(unittest.TestCase):
                   "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual((imm.FEAR_TTL_SECS, imm.FEAR_REFRESH_SECS, imm.FEAR_TOL_CENTS,
-                          imm.FEAR_CUTOFF_DAYS), (120, 30, 10, 7.0))
+                          imm.FEAR_CUTOFF_DAYS), (120, 30, 10, 5.0))
+        # fear_fair's settling-week mark and the bot's cutoff read one var with one default
+        import fear_fair
+        self.assertEqual(fear_fair.CUTOFF_DAYS, imm.FEAR_CUTOFF_DAYS)
         import imm_risk_controls
         self.assertIn("fear_fair", imm_risk_controls.GATE_GUARDS)
         self.assertEqual(imm_risk_controls.GUARD_LABELS["fear_fair"], "Fear & Greed")
@@ -65136,14 +65140,14 @@ class TestFearFamily(unittest.TestCase):
         self.assertTrue(IncentiveMarketMaker._allowed(self.T))
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.size_mult), (1, 99, (-152, 0), 2.0))
+                          ov.size_mult), (1, 99, (-104, 0), 2.0))
 
-    def test_out_seven_days_before_the_print(self):
+    def test_out_five_days_before_the_print(self):
         # Kalshi's expiration is the print + 7 days: it corroborates the ticker date, and the
-        # series' cutoff is the prior Friday's print (16:00 ET), not the close
+        # series' cutoff is 5 days before the print (16:00 ET), not the close
         exp = datetime(2068, 12, 21, 21, tzinfo=timezone.utc)
         cutoff, src = imm.trade_cutoff_source(self.EV, None, exp)
-        want = imm.ET.localize(datetime(2068, 12, 7, 16)).astimezone(timezone.utc)
+        want = imm.ET.localize(datetime(2068, 12, 9, 16)).astimezone(timezone.utc)
         self.assertEqual(cutoff, want)
         self.assertEqual(src, imm.CUTOFF_SRC_TICKER)
         self.assertEqual(imm.apply_series_cutoff_adjustments("KXFEAR", self.EV, cutoff, exp), want)
@@ -65182,7 +65186,9 @@ class TestFearFamily(unittest.TestCase):
         with mock.patch.object(imm._fear_state["mod"], "hold_reason", lambda t: "the open"):
             self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "window")
         # the settling week: by the print, whatever the read says, and by the read's why
-        soon = (datetime.now(imm.ET) + timedelta(days=6)).isoformat()
+        soon = (datetime.now(imm.ET) + timedelta(days=4)).isoformat()
+        self._snap(now, print_et=(datetime.now(imm.ET) + timedelta(days=6)).isoformat())
+        self.assertEqual(g(self.T, now, 29, 31), ("", {}, None))   # 6 days out: still in
         self._snap(now, print_et=soon)
         self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "cutoff")
         self._snap(now, why="the settling week: out from ...")

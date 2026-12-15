@@ -29227,10 +29227,15 @@ def hit_gate(ticker: str, now_ts: float
 #     live score + 2.6 points per 1% the S&P perp moved since CNN's own S&P read. The 4pm
 #     print is not CNN's daily close (3 of 9 settled weeks disagreed); its recorder logs
 #     every CNN read to measure that (FEAR_RECORD_DIR).
-#   v1 QUOTES WEEKS 2-4 ONLY: out FEAR_CUTOFF_DAYS before the print -- the series' cutoff
-#     (event_day_cutoff_et from the ticker date's midnight: 16:00 ET less 7 days, the prior
-#     Friday's print) and the gate both. Kalshi's close is the print + 7 days (DEC18 closes
-#     12/25), so the ticker date, not the close, holds the line.
+#   OUT FEAR_CUTOFF_DAYS BEFORE THE PRINT -- the series' cutoff (event_day_cutoff_et from
+#     the ticker date's midnight: 16:00 ET less the days) and the gate both. 5 days (Jack
+#     2026-12-15: "Yes, move to 5"; v1 shipped 7, the prior Friday's print): never a
+#     trading day of the print's own week -- a Friday print's quoting ends the Sunday before
+#     at 16:00 ET, a Thursday print's the Saturday -- but the Friday and the weekend before
+#     stay in. At 7 the week-2 event fell under the $1.10 entry bar (DEC24 at x1 projected
+#     $0.59-0.81 for NEUT / XFEAR / FEAR over 2.3 days; $1.30-1.76 at 5 days, the bot's own
+#     estimator on the 12/15 14:22Z books). Kalshi's close is the print + 7 days (DEC18
+#     closes 12/25), so the ticker date, not the close, holds the line.
 #   STAND ASIDE (cancel, fail closed): no read; a read older than FEAR_TTL_SECS; a market
 #     the read lacks or could not price; the read's hold (CNN unread 5 min, a stale perp,
 #     the perp 1% from CNN's S&P read, the perp's 0.35%-in-5-min jump hold); fear_fair's
@@ -29247,7 +29252,7 @@ FEAR_SERIES = frozenset(("KXFEAR",))
 FEAR_TTL_SECS = _env_int("IMM_FEAR_TTL_SECS", 120)
 FEAR_REFRESH_SECS = _env_int("IMM_FEAR_REFRESH_SECS", 30)
 FEAR_TOL_CENTS = _env_int("IMM_FEAR_TOL_CENTS", 10)
-FEAR_CUTOFF_DAYS = _env_float("IMM_FEAR_CUTOFF_DAYS", 7.0)   # fear_fair reads the same var
+FEAR_CUTOFF_DAYS = _env_float("IMM_FEAR_CUTOFF_DAYS", 5.0)   # fear_fair.CUTOFF_DAYS: same var, same default
 FEAR_PRICE_MIN = 1
 FEAR_PRICE_MAX = 99
 FEAR_FAIR_FILE = os.environ.get("IMM_FEAR_FAIR_FILE", os.path.join(STATUS_DIR, "fear_fair.json"))
@@ -63469,7 +63474,7 @@ class IncentiveMarketMaker:
             log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, normal sizes, on "
                 f"fear_fair's CNN fair (thread fear-fair every {FEAR_REFRESH_SECS}s, read "
                 f"under {FEAR_TTL_SECS}s old), out {FEAR_CUTOFF_DAYS:g} d before each print "
-                f"(weeks 2-4 only), every rung within {FEAR_TOL_CENTS}c of the fair; stands "
+                f"(never a trading day of its week), every rung within {FEAR_TOL_CENTS}c of the fair; stands "
                 f"aside on the read's holds and fear_fair's windows"
                 + ("; recording CNN reads to " + FEAR_RECORD_DIR if FEAR_RECORD else ""))
         elif FEAR_RECORD:
