@@ -16877,6 +16877,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
     ("far CPI (cpi_far_fair.json)", lambda s, t: bool(cpi_far_priced(t))),
     ("drought (drought_fair.json)", lambda s, t: drought_admit(s, t)),
+    ("Pyth hit family (hit_fair)", lambda s, t: hit_admit(s, t)),
     ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
     ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
     ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
@@ -20456,6 +20457,8 @@ _CONFIG_CODE_KNOBS = (
     "WX_DAY_EVENT_PER_MARKET",                             # their resting room 240 a market
     "INDEX_TOUCH_TTL_SECS", "INDEX_TOUCH_REFRESH_SECS",    # S&P / Nasdaq high-low (2026-12-02)
     "INDEX_TOUCH_LEAD",           # ...leading off the touch fair (2026-12-03)
+    "HIT_FAMILY", "HIT_TTL_SECS", "HIT_REFRESH_SECS",      # Pyth hit family (2026-12-14)
+    "HIT_CUTOFF_FROM_CLOSE_MIN",
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -28884,6 +28887,133 @@ def index_touch_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     return None if (why or caps is None) else float(inputs["fair"])
 
 
+# THE PYTH HIT FAMILY (Jack 2026-12-14: "KXWHENWTIHIT-90-14DEC261700,
+# KXGOLDHIT-30DEC272359-3500V3850, KXSILVERHIT-30DEC272359-40V45 autoquote this shaped family,
+# and build fairs, preferably based on the exact source data that determines the outcome").
+# Kalshi listed two shapes on Pyth's one-minute candle closes on 12/14, every series new:
+#   RACE   KXGOLDHIT / KXSILVERHIT / KXWTIHIT / KXBRENTHIT, one market each: "$A before $B"
+#          to Dec 30, 2027, only candles inside the futures' trading hours counting
+#          (gold 3,500 v 3,850, silver 40 v 45, WTI 73 v 81, Brent 80 v 88);
+#   TOUCH  KXWHENGOLDHIT / KXWHENSILVERHIT / KXWHENWTIHIT, seven deadlines each (Jan 1 ..
+#          Jul 1, 2027): any one-minute close at least $X (gold 4,000, silver 50, WTI 90).
+# Programs from 12/15 23:00Z (WTI touch, $115 a market) and 12/16 00:01Z (the four races,
+# $230 each) to 12/20 05:00Z. Every one sat in the open scan's live-feed exclusions (KXGOLD /
+# KXSILVER / KXWTI / KXBRENT prefixes, "pyth"), so nothing quoted them.
+#   THE FAIR: hit_fair.py (thread "hit-fair", every HIT_REFRESH_SECS) on the EXACT feed: the
+#     newest settled quarter hour of Kalshi's 15-minute market on the same Pyth feed
+#     (KXGOLD15M / KXSILVER15M / KXWTI15M / KXBRENT15M settle on its one-minute close) moved
+#     by the trade.xyz perp since (spot = perp x the median print / perp of the last 8
+#     prints; MEASURED 10/14-12/14: the 15-minute Pyth move less the perp's, 2.3-3.7 bp sd).
+#     hit_math's closed forms; vol = Cboe GVZ / VXSLV / OVX x0.8 reverting to the 3-year vol
+#     (calibrated on 2008-2026 futures: implied beat realized for all four); gold +4%/yr drift.
+#   STAND ASIDE (cancel, fail closed), as the index touch gate: no read; a market the module
+#     does not read; a perp read older than HIT_TTL_SECS; the feed's jump hold (0.35 daily
+#     sigma inside 5 min: 5 min out); the 08:25-08:45 ET data window (every feed's largest
+#     quarter hour, MEASURED), Wednesday's 10:25-10:45 EIA window (oil), FOMC 13:55-14:45;
+#     the spot within 0.35 daily sigma of a price or through it; the perp's high / low since
+#     the market opened within 0.15% of a price (possibly touched); a close earlier than the
+#     rules' deadline; decided (fair > 97c); a Pyth print older than 80 h.
+#   LIMITS: bids at most bid_max, asks at least ask_min -- the fair over a 2-sigma 3-minute
+#     move (the feed's MEASURED 15-minute sd in this ET hour) and, on a touch market, the vol
+#     -/+10%, 1c outside it; a tail's ask (fair < 15c) at least twice the fair. Applied last
+#     to every rung through the index touch gate's own caps (itc_caps): no join-ahead, no
+#     lead, inside the caps on every path that adds a rung.
+# A new series joins on its name (KX...HIT) once hit_fair reads a market of it (a feed it
+# knows, either shape): HIT_FAMILY_SERIES. Each family series takes the 1-99c band (the
+# gate owns the prices) and its cutoff HIT_CUTOFF_FROM_CLOSE_MIN before its close (the
+# touch tickers carry their listing date, not their deadline). Normal sizes, the normal caps.
+# Off: IMM_HIT_FAMILY=0 (env = task restart).
+HIT_FAMILY = os.environ.get("IMM_HIT_FAMILY", "1") == "1"
+HIT_DEFAULT_SERIES = frozenset(("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
+                                "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT"))
+_HIT_SERIES_RE = re.compile(r"KX[A-Z0-9]*HIT")
+HIT_TTL_SECS = _env_int("IMM_HIT_TTL_SECS", 60)
+HIT_REFRESH_SECS = _env_int("IMM_HIT_REFRESH_SECS", 20)
+HIT_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_HIT_CUTOFF_FROM_CLOSE_MIN", 60)
+HIT_FAIR_FILE = os.environ.get("IMM_HIT_FAIR_FILE", os.path.join(STATUS_DIR, "hit_fair.json"))
+# {"snap": the refresher's last read, "mod": hit_fair once imported, "seen": KX...HIT series
+#  the admission check met (the refresher lists them), "known": series with a market it reads}
+_hit_state: dict = {"snap": None, "mod": None, "seen": set(), "known": set()}
+
+
+def _hit_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
+    """The family's override on top of whatever else the series' says (a hand size, ...)."""
+    return replace(prior or SeriesOverride(), price_min_cents=1, price_max_cents=99,
+                   cutoff_from_close_min=HIT_CUTOFF_FROM_CLOSE_MIN)
+
+
+if HIT_FAMILY:
+    for _s in HIT_DEFAULT_SERIES:
+        SERIES_OVERRIDES[_s] = _hit_override(SERIES_OVERRIDES.get(_s))
+
+
+def hit_series(series: str) -> bool:
+    """A Pyth hit-family series (a default one, or a KX...HIT series hit_fair has read a
+    market of) while the family is on."""
+    s = (series or "").upper()
+    return HIT_FAMILY and bool(_HIT_SERIES_RE.fullmatch(s)) and (
+        s in HIT_DEFAULT_SERIES or s in _hit_state["known"])
+
+
+def hit_admit(series: str, ticker: str) -> bool:
+    """The "hit family" admission path: a family series by name. A KX...HIT name the bot
+    meets is handed to the refresher, which lists it; once it reads a market of it the
+    series joins (the 1-99c band, the close cutoff) on its next check."""
+    s = (series or "").upper()
+    if not HIT_FAMILY or not _HIT_SERIES_RE.fullmatch(s):
+        return False
+    if s not in HIT_DEFAULT_SERIES and s not in _hit_state["seen"]:
+        _hit_state["seen"] = set(_hit_state["seen"]) | {s}
+    if not hit_series(s):
+        return False
+    prior = SERIES_OVERRIDES.get(s)
+    want = _hit_override(prior)
+    if prior != want:
+        SERIES_OVERRIDES[s] = want
+        log(f"[IMM] hit family {s}: joins on its name (1-99c, out {HIT_CUTOFF_FROM_CLOSE_MIN} min "
+            f"before the close, the hit_fair gate's limits)")
+    return True
+
+
+def hit_gate(ticker: str, now_ts: float
+             ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', inputs, (bid_cap, ask_floor)) when a hit-family market may quote -- bids at most
+    bid_cap, asks at least ask_floor, None = that side not at all -- else (why, guard-skip
+    inputs, None). Fails CLOSED (the index touch gate's contract)."""
+    snap = _hit_state.get("snap")
+    if snap is None:
+        return "no hit fair read yet", {"reason": "no_read"}, None
+    e = (snap.get("markets") or {}).get(ticker)
+    if e is None:
+        return "market not in the hit fair read", {"reason": "no_market"}, None
+    if e.get("err") or e.get("p") is None:
+        why = str(e.get("err") or "no fair")[:160]
+        return f"not quoted: {why}", {"reason": "model", "why": why}, None
+    age = now_ts - float(e.get("spot_ts") or 0.0)
+    if age > HIT_TTL_SECS:
+        return (f"{e.get('feed')} perp read is {age:.0f}s old",
+                {"reason": "stale", "age_s": round(age)}, None)
+    hold = float(((snap.get("feeds") or {}).get(e.get("feed")) or {}).get("hold_until") or 0.0)
+    if hold > now_ts:
+        return (f"{e.get('feed')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
+                {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
+    mod = _hit_state.get("mod")
+    rw = mod.release_window(datetime.fromtimestamp(now_ts, timezone.utc),
+                            str(e.get("feed"))) if mod else None
+    if rw:
+        return rw, {"reason": "release", "window": rw}, None
+    inputs = {"fair": round(float(e["p"]) * 100.0, 2), "p_lo": e.get("p_lo"), "p_hi": e.get("p_hi"),
+              "spot": e.get("spot"), "dist_pct": e.get("dist_pct"),
+              "bid_max": e.get("bid_max"), "ask_min": e.get("ask_min")}
+    if e.get("why"):
+        return str(e["why"])[:160], dict(inputs, reason="market"), None
+    bmax, amin = int(e["bid_max"]), int(e["ask_min"])
+    caps = (bmax if bmax >= 1 else None, amin if amin <= 99 else None)
+    if caps == (None, None):
+        return "no side inside 1-99c of the fair", dict(inputs, reason="decided"), None
+    return "", inputs, caps
+
+
 # FAR FROM A LIVE FAIR (Jack 2026-11-18, on the w1113-fxmetals relight: "Yes, build it").
 # The join wait and the off-usual size cut are bait defenses: a price that moved toward the
 # taker might be a trap. A wave side resting FAR_FROM_FAIR_C or more on the SAFE side of a
@@ -36455,6 +36585,7 @@ def fair_gate_of(series: str) -> str:
         ("crypto event", lambda: crypto_event_series(series)),
         ("fx event", lambda: fx_event_series(series)),
         ("index touch", lambda: index_touch_series(series)),
+        ("hit family", lambda: hit_series(series)),
         ("pokemon", lambda: poke_series(series)),
         ("nfl props", lambda: nfl_series(series)),
     )
@@ -40483,6 +40614,7 @@ class IncentiveMarketMaker:
         self._cev_one: Dict[str, str] = {}        # ...and its ONE SIDE markets (the side quoting)
         self._fev_stood: Set[str] = set()         # FX event gate stand-asides
         self._itc_stood: Set[str] = set()         # index touch gate stand-asides
+        self._hit_stood: Set[str] = set()         # Pyth hit family stand-asides
         self._lcv_stood: Set[str] = set()         # listed combo gate stand-asides
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
@@ -53685,6 +53817,13 @@ class IncentiveMarketMaker:
                     mort_cap_quotes(out, *_ic), yes_levels, no_levels,
                     own_live if self.live else [],
                     meta.target_size, meta.discount_factor)
+            if hit_series(meta.series):
+                # PYTH HIT FAMILY: the index touch gate's estimate, on hit_gate's limits
+                _hw, _hi, _hc = hit_gate(meta.ticker, _now.timestamp())
+                out = [] if (_hw or _hc is None) else drop_unearning_sides(
+                    mort_cap_quotes(out, *_hc), yes_levels, no_levels,
+                    own_live if self.live else [],
+                    meta.target_size, meta.discount_factor)
             if fx_event_series(meta.series):
                 # FX event gate: the same, inside the live limits
                 _fw, _fi, _fc = fx_event_gate(meta.ticker, _now.timestamp())
@@ -57091,6 +57230,23 @@ class IncentiveMarketMaker:
             if t in self._itc_stood:
                 self._itc_stood.discard(t)
                 log(f"{self.tag} index-touch resume {t}")
+            # PYTH HIT FAMILY (Jack 2026-12-14, see HIT_FAMILY): the index touch gate's
+            # contract on hit_fair's read -- stand aside (cancel) on any of its reasons,
+            # otherwise its limits ride the same caps (itc_caps), so every rule below that
+            # keeps the index touch family inside its limits (no lead, no join-ahead, the
+            # caps applied last) keeps this family inside its own.
+            if hit_series(meta.series):
+                ht_why, ht_in, itc_caps = hit_gate(t, now_ts)
+                if ht_why or itc_caps is None:
+                    if t not in self._hit_stood:
+                        self._hit_stood.add(t)
+                        log(f"{self.tag} hit-family stand-aside {t}: {ht_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "hit_fair", lambda: ht_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._hit_stood:
+                self._hit_stood.discard(t)
+                log(f"{self.tag} hit-family resume {t}")
 
             # LISTED COMBO GATE (Jack 2026-11-17, see LISTED_COMBO_FAIR): stand aside (cancel)
             # with no fair, a stale leg read, in a leg hold, near a leg's decision, or when the
@@ -62197,6 +62353,62 @@ class IncentiveMarketMaker:
                     time.sleep(max(5, INDEX_TOUCH_REFRESH_SECS))
             threading.Thread(target=_index_touch_fair_refresh, daemon=True,
                              name="index-touch-fair").start()
+        if HIT_FAMILY and not once:
+            # Pyth hit family fair refresher (2026-12-14, see HIT_FAMILY): market lists every
+            # 10 min (at once for a new KX...HIT name the bot met), the exact Pyth prints each
+            # quarter hour, vol every 30 min, Cboe's implied every 6 h, the perps every
+            # HIT_REFRESH_SECS; the gate reads _hit_state. A failed perp read leaves spot_ts
+            # behind, so the gate fails closed after HIT_TTL_SECS.
+            def _hit_fair_refresh():
+                try:
+                    import hit_fair
+                except Exception as e:
+                    log(f"{self.tag} ! hit family refresher disabled: {e}")
+                    return
+                _hit_state["mod"] = hit_fair
+                watch = hit_fair.HitWatch(
+                    fair_reader(), lambda: sorted(set(HIT_DEFAULT_SERIES) | set(_hit_state["seen"])))
+                last = None
+                status_at = 0.0
+                while True:
+                    try:
+                        snap = watch.refresh()
+                        _hit_state["snap"] = snap
+                        ents = snap.get("markets") or {}
+                        # a series joins once a market of it reads (a known feed, either shape)
+                        _hit_state["known"] = {str(e.get("series")) for e in ents.values()
+                                               if e.get("feed")}
+                        n_ok = sum(1 for e in ents.values() if "p" in e and not e.get("why"))
+                        n_why = sum(1 for e in ents.values() if e.get("why"))
+                        n_err = sum(1 for e in ents.values() if e.get("err"))
+                        fd = snap.get("feeds") or {}
+                        holds = sorted(k for k, v in fd.items() if (v.get("hold_until") or 0) > time.time())
+                        bad = sorted(k for k, v in fd.items() if v.get("err"))
+                        key = (n_ok, len(ents), n_why, n_err, tuple(holds), tuple(bad),
+                               tuple(str(v.get("vol_src")) for _k, v in sorted(fd.items())))
+                        if last != key:
+                            log(f"{self.tag} hit-family fair: {n_ok}/{len(ents)} markets quotable, "
+                                f"{n_why} stood aside on a price (near / touched / early close / "
+                                f"decided), {n_err} unread; "
+                                + ", ".join(f"{k} {v.get('spot') or 0:,.2f} sigma "
+                                            f"{100 * (v.get('sigma_d') or 0):.2f}%/day "
+                                            f"({v.get('vol_src')})"
+                                            for k, v in sorted(fd.items()) if v.get("spot"))
+                                + (f"; JUMP HOLD {', '.join(holds)}" if holds else "")
+                                + (f"; NO FAIR {', '.join(bad)}: {fd[bad[0]].get('err')}" if bad else "")
+                                + (f"; {'; '.join(snap['errors'])[:200]}" if snap.get("errors") else ""))
+                        last = key
+                        if time.time() - status_at >= 60:
+                            status_at = time.time()
+                            try:
+                                hit_fair.write_status(HIT_FAIR_FILE, snap)
+                            except Exception:
+                                pass      # observability only
+                    except Exception as e:
+                        log(f"{self.tag} ! hit-family fair refresh: {type(e).__name__}: {str(e)[:120]}")
+                    time.sleep(max(5, HIT_REFRESH_SECS))
+            threading.Thread(target=_hit_fair_refresh, daemon=True,
+                             name="hit-fair").start()
         if LISTED_COMBO_FAIR and not once:
             # listed combo fair refresher (2026-11-17): combo market lists every 10 min, the
             # yes/no leg markets every LISTED_COMBO_REFRESH_SECS, the futures legs every 2 min;
