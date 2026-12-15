@@ -34,11 +34,26 @@ Writes only when a rung changes; each write appends the whole list to
 run-logs/ca-ft-trial/list_history.jsonl (the trial email's spans:
 send_cheap_report.py --trial). Log: run-logs/ca-ft-trial/lister.log.
 
+THE LONGSHOT TRIAL (--trial ls; Jack 2026-12-14: "Yes, build it", to "Should I
+build a second longshot trial on the departures and headliner series (1-2c, $50 a
+market, its own $300 stop, skipping markets already decided)?"): the same lister
+on incentive_mm LS_TRIAL_SERIES (KXTRUMPADMINLEAVE, KXHEADLINE), writing
+run-logs/incentive-mm/longshot_trial.json (LS_TRIAL_FILE; the bot stops its rungs
+at its own $300), logging to run-logs/ls-trial/, to LS_UNTIL (12/31 ET). Plus THE
+DECIDED GUARD (decided_why, on Kalshi's own market record): a market that carries
+a result, closes within DECIDED_CLOSE_DAYS (7), or left the bot's band in the last
+24 h (its price 24 h ago inside 5-90c, or a move of DECIDED_MOVE_C (5c)+ since:
+news may have landed) is never listed, and leaves the list, held or not (a held
+position rides to settlement: no rung buys more of a decided market).
+
 USAGE:
   python ca_ft_trial.py                 # dry: print what it would list
   python ca_ft_trial.py --write         # write the bot's trial list
-OFF: IMM_CA_CHEAP_TRIAL=off in the bot's env, or an empty list; the task:
+  python ca_ft_trial.py --trial ls [--write]    # the longshot trial's
+OFF: IMM_CA_CHEAP_TRIAL=off (IMM_LS_TRIAL=off) in the bot's env, or an empty
+list; the tasks:
   Unregister-ScheduledTask -TaskName 'KL ca-ft-trial' -Confirm:$false
+  Unregister-ScheduledTask -TaskName 'KL ls-trial' -Confirm:$false
 """
 import argparse
 import json
@@ -63,6 +78,10 @@ UNTIL = "2027-01-01T05:00:00Z"      # the trial's end: 12/31 24:00 ET (Jack 2026
                                    # to "Extend the trial to 12/31 with the same 1-2c rungs, $50 a
                                    # market and $300 stop"; it first ran one period, to 12/16 05:00Z)
 KEYS = ("side", "px", "size", "stop")
+LS_UNTIL = "2027-01-01T05:00:00Z"   # THE LONGSHOT TRIAL's end, the foot traffic trial's (Jack
+                                   # 2026-12-14: "Yes, build it"; register_ls_trial.ps1's task)
+DECIDED_CLOSE_DAYS = 7.0            # THE DECIDED GUARD: a market closing this soon is the clock's
+DECIDED_MOVE_C = 5.0                # ...and one that moved this much in 24 h, news's
 
 
 def log(msg: str) -> None:
@@ -81,6 +100,79 @@ def in_scope(t: str) -> bool:
     admits (CA_TRIAL_CATS) and a series ending FT (no FTD dailies, no arrays)."""
     s = cs.series_of(t)
     return s.endswith("FT") and (imm.ca_category(s) or "") in imm.CA_TRIAL_CATS
+
+
+def ls_in_scope(t: str) -> bool:
+    """THE LONGSHOT TRIAL's market: a series the bot's loader admits (LS_TRIAL_SERIES)."""
+    return imm.trial_admits("ls", t)
+
+
+# each trial's lister: its scope, its list, its log folder, its end, and whether
+# THE DECIDED GUARD runs (the foot traffic trial is unchanged)
+PROFILES = {
+    "ca": {"label": "foot traffic trial", "scope": in_scope, "path": lambda: imm.ca_trial_path(),
+           "out": "ca-ft-trial", "until": UNTIL, "decided": False, "task": "KL ca-ft-trial"},
+    "ls": {"label": "longshot trial", "scope": ls_in_scope, "path": lambda: imm.ls_trial_path(),
+           "out": "ls-trial", "until": LS_UNTIL, "decided": True, "task": "KL ls-trial"},
+}
+
+
+def use(key: str) -> dict:
+    """Point the log, the lock and the history at `key`'s trial; its profile."""
+    global OUT_DIR, LOCK, HISTORY
+    p = PROFILES[key]
+    OUT_DIR = os.path.join(HERE, "run-logs", p["out"])
+    LOCK = os.path.join(OUT_DIR, "lister.lock")
+    HISTORY = os.path.join(OUT_DIR, "list_history.jsonl")
+    return p
+
+
+def _cents(m: dict, k: str):
+    """A market record's price in cents (Kalshi's *_dollars field), None when absent."""
+    v = m.get(k + "_dollars")
+    if v in (None, ""):
+        v = m.get(k)
+        return None if v in (None, "") else float(v)
+    try:
+        return float(v) * 100.0
+    except (TypeError, ValueError):
+        return None
+
+
+def decided_why(m: dict, now, mid=None) -> str:
+    """THE DECIDED GUARD on Kalshi's own market record: why a market is decided or
+    may be ("" when not): a result; a close within DECIDED_CLOSE_DAYS; a mid 24 h
+    ago inside the bot's band, both sides quoted, with `mid` (now) outside it (it
+    left the band since: news may have landed); or, when it traded in the 24 h, a
+    move of DECIDED_MOVE_C+ since the price 24 h ago."""
+    if not m:
+        return ""
+    if str(m.get("result") or "").strip():
+        return f"result {m.get('result')}"
+    close = m.get("close_time")
+    if close:
+        try:
+            days = (cs.ts(close) - now).total_seconds() / 86400
+        except (TypeError, ValueError):
+            days = None
+        if days is not None and days < DECIDED_CLOSE_DAYS:
+            return f"closes in {days:.1f} days"
+    # the book 24 h ago (both sides quoted): a mid inside the band then, outside now
+    # (`mid`, the book without the bot's orders; None, a side empty, reads outside)
+    pb, pa = _cents(m, "previous_yes_bid"), _cents(m, "previous_yes_ask")
+    if pb and pa and 0 < pb <= pa < 100 and imm.MID_BAND_LO <= (pb + pa) / 2.0 <= imm.MID_BAND_HI \
+            and (mid is None or out_of_band(mid)):
+        return f"left the band: its mid 24 h ago was {(pb + pa) / 2.0:.1f}c"
+    # ...and the tape: a move since the price 24 h ago, only when it traded in the 24 h
+    # (a thin longshot's last trade can be weeks old)
+    try:
+        vol = float(m.get("volume_24h_fp") or m.get("volume_24h") or 0)
+    except (TypeError, ValueError):
+        vol = 0.0
+    last, pl = _cents(m, "last_price"), _cents(m, "previous_price")
+    if vol > 0 and last and pl and abs(last - pl) >= DECIDED_MOVE_C - 1e-9:
+        return f"moved {last - pl:+.0f}c in 24 h"
+    return ""
 
 
 def active_programs(client, keep, now):
@@ -131,10 +223,16 @@ def pick(t, pr, ob, own, own_exact, max_usd, hrs, step):
     return cs.pick_rung(cands, max_usd)
 
 
-def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step):
-    """(entry or None, why): what the list holds for `t` after this run."""
+def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, market=None):
+    """(entry or None, why): what the list holds for `t` after this run. With
+    `a.decided` (THE LONGSHOT TRIAL), a market THE DECIDED GUARD calls decided
+    (decided_why on its `market` record) is off the list, held or not."""
     hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
     old = listed.get(t)
+    if getattr(a, "decided", False):
+        dw = decided_why(market or {}, now, mid)
+        if dw:
+            return None, f"decided ({dw})"
     if old is not None and abs(held) >= 1:
         return old, "held: kept as listed to its stop"
     if old is None:
@@ -184,7 +282,8 @@ def write_list(path, doc, now) -> None:
 def run(a) -> int:
     now = datetime.now(timezone.utc)
     until = cs.ts(a.until)
-    path = imm.ca_trial_path()
+    prof = PROFILES[getattr(a, "trial", "ca")]
+    path = prof["path"]()
     try:
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh) or {}
@@ -198,7 +297,7 @@ def run(a) -> int:
     if now < until:
         try:
             client = imm._fair_reader_client()
-            progs = {t: p for t, p in active_programs(client, in_scope, now).items()
+            progs = {t: p for t, p in active_programs(client, prof["scope"], now).items()
                      if p["end"] <= until}
             own, own_exact, foreign = cs.own_orders(client)
         except Exception as e:  # noqa: BLE001  (the list stays as it is)
@@ -238,7 +337,8 @@ def run(a) -> int:
             ob = books[t]
             mid = book_mid(ob, own.get(t, []))
             e, w = decide(t, listed, progs[t], ob, own.get(t, []), own_exact.get(t, []), foreign,
-                          (held.get(t) or (0.0, None))[0], mid, now, a, imm.market_price_step(mk[t]))
+                          (held.get(t) or (0.0, None))[0], mid, now, a, imm.market_price_step(mk[t]),
+                          market=mk[t])
             why[t] = w
             if e is not None:
                 L[t] = e
@@ -257,7 +357,8 @@ def run(a) -> int:
         counts[k] = counts.get(k, 0) + 1
     risk = sum(e["size"] * e["px"] / 100.0 for e in L.values())
     est = sum(float(e.get("est_usd_day") or 0) for e in L.values())
-    log(f"ca_ft_trial: {len(L)} listed (${risk:,.0f} if every rung fills, ~${est:,.2f}/day "
+    log(f"ca_ft_trial{'' if prof is PROFILES['ca'] else ' --trial ' + a.trial}: {len(L)} listed "
+        f"(${risk:,.0f} if every rung fills, ~${est:,.2f}/day "
         f"modelled){' -- the trial is over (--until passed)' if now >= until else ''}; {counts}")
     for t in sorted(L, key=lambda t: -float(L[t].get("est_usd_day") or 0)):
         e = L[t]
@@ -288,14 +389,22 @@ def run(a) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--write", action="store_true", help="write the bot's trial list (it hot-loads it)")
-    ap.add_argument("--until", default=UNTIL, help="the trial's end: programs ending later are not listed")
+    ap.add_argument("--trial", choices=sorted(PROFILES), default="ca",
+                    help="ca: the foot traffic trial (default); ls: the longshot trial")
+    ap.add_argument("--until", default=None,
+                    help="the trial's end: programs ending later are not listed (default: its own)")
     ap.add_argument("--max-usd", type=float, default=50.0, help="size x px a market, at most")
     ap.add_argument("--bar", type=float, default=1.10, help="$ a new rung must project by its program end")
     a = ap.parse_args(argv)
-    if a.max_usd > imm.CA_TRIAL_MAX_USD + 1e-9:
-        log(f"! --max-usd {a.max_usd:g} is past the bot's CA_TRIAL_MAX_USD {imm.CA_TRIAL_MAX_USD:g}: "
+    # the module's paths are the foot traffic trial's; another trial points them at its own
+    prof = use(a.trial) if a.trial != "ca" else PROFILES["ca"]
+    a.until = a.until or prof["until"]
+    a.decided = prof["decided"]
+    cap = imm.trial_max_usd(a.trial)
+    if a.max_usd > cap + 1e-9:
+        log(f"! --max-usd {a.max_usd:g} is past the bot's {a.trial.upper()}_TRIAL_MAX_USD {cap:g}: "
             f"capped (the bot would skip the market)")
-        a.max_usd = imm.CA_TRIAL_MAX_USD
+        a.max_usd = cap
     os.makedirs(OUT_DIR, exist_ok=True)
     if os.path.exists(LOCK) and time.time() - os.path.getmtime(LOCK) < 1800:
         log("another ca_ft_trial run is going -- skipped")

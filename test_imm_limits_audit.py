@@ -458,6 +458,32 @@ class TestEvaluate(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_longshot_trial_file_read_and_checked(self):
+        # THE LONGSHOT TRIAL (Jack 2026-12-14: "Yes, build it"): its list is read after
+        # the foot traffic trial's (a ticker on both keeps that entry), $50 a market at
+        # most; "off" ignores it
+        d = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(d, A.LS_TRIAL_FILE), "w", encoding="utf-8") as fh:
+                json.dump({"markets": {"KX-L": {"stop": AHEAD, "side": "yes", "px": 1, "size": 4000},
+                                       "KX-T": {"stop": AHEAD, "side": "yes", "px": 1, "size": 100},
+                                       "KX-B": {"stop": AHEAD, "side": "yes", "px": 2, "size": 3000}}}, fh)
+            with open(os.path.join(d, A.CA_TRIAL_FILE), "w", encoding="utf-8") as fh:
+                json.dump({"markets": {"KX-T": {"stop": AHEAD, "side": "no", "px": 2, "size": 2500}}}, fh)
+            files = dict(market_stop_file=os.path.join(d, "ms.json"), crypto_stop_file=os.path.join(d, "cs.json"))
+            c = A.read_config(d, knobs(**files), datetime.now(timezone.utc))
+            self.assertEqual(c["cheap"]["KX-L"]["size"], 4000)
+            self.assertEqual(c["cheap"]["KX-T"]["side"], "no")         # the foot traffic trial's entry
+            self.assertIn("KX-B", c["cheap_bad"])                       # $60: past its $50
+            b, _, _ = self.ev(c, [order("KX-L", "bid", 1, 4000)])
+            self.assertEqual(b, [])
+            b, _, _ = self.ev(c, [order("KX-L", "bid", 3, 4000)])       # past its 1c rung
+            self.assertTrue(b)
+            c = A.read_config(d, knobs(ls_trial_mode="off", **files), datetime.now(timezone.utc))
+            self.assertNotIn("KX-L", c["cheap"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_both_lists_wave_wins(self):
         c = cfg(waves={"KX-A": FULL}, cheap={"KX-A": {"stop": AHEAD, "side": "yes", "px": 2, "size": 5}})
         self.assertEqual(c["cheap"], {})
@@ -1694,6 +1720,8 @@ class TestBotSourceDrift(unittest.TestCase):
                   'CHEAP_MAX_USD = _env_float("IMM_CHEAP_MAX_USD", 200.0)',
                   'CA_TRIAL_MODE = os.environ.get("IMM_CA_CHEAP_TRIAL", "on").strip().lower()',
                   'CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 50.0)',
+                  'LS_TRIAL_MODE = os.environ.get("IMM_LS_TRIAL", "on").strip().lower()',
+                  'LS_TRIAL_MAX_USD = _env_float("IMM_LS_TRIAL_MAX_USD", 50.0)',
                   'CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"',
                   '"IMM_ENS_EVENTS", "").split(",")',
                   'LADDER_MODE = os.environ.get("IMM_LADDER_MODE", "offsets").strip().lower()',
@@ -1706,6 +1734,7 @@ class TestBotSourceDrift(unittest.TestCase):
                           "IMM_WAVE_UNWIND_MIN_CONTRACTS", "IMM_CHEAP_SIDE", "IMM_CHEAP_PX_MAX",
                           "IMM_CHEAP_PX_MIN", "IMM_CHEAP_MAX_SIZE", "IMM_CHEAP_MAX_USD",
                           "IMM_CA_CHEAP_TRIAL", "IMM_CA_TRIAL_MAX_USD",
+                          "IMM_LS_TRIAL", "IMM_LS_TRIAL_MAX_USD",
                           "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
                           "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS"})
 
@@ -1725,6 +1754,10 @@ class TestBotSourceDrift(unittest.TestCase):
         self.has('PVD_FILE = "post_vote_dead_books.json"')
         self.has('CHEAP_FILE = "cheap_side_books.json"')
         self.has('CA_TRIAL_FILE = "ca_cheap_trial.json"')
+        self.has('LS_TRIAL_FILE = "longshot_trial.json"')
+        # each trial's list loads after the ones before it, and a ticker on an earlier
+        # list keeps that entry
+        self.has('ls_trial = load_cheap_entries(lmtime, trial="ls")')
         for n in ("HALT", "UNWIND_ONLY", "UNWIND_ONLY_EXCEPT_WAVES", "UNWIND_ONLY_WAVES"):
             self.has(f'os.path.join(STATUS_DIR, "{n}")')
         self.has('os.path.join(STATUS_DIR, "market_stop.json")')

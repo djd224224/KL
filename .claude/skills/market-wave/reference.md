@@ -50,6 +50,8 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 
 **Decided markets** (last TRADE >= 90 / <= 10, `IMM_PVD_DECIDED_HI/LO`): the decided side bypasses limits AND band. Cap it with `--side-cap`.
 
+**The other lists beside a wave's** (`load_pvd_markets`, one load): the wave lists, then the cheap-side list (`cheap_side_books.json`), then the foot traffic trial's (`ca_cheap_trial.json`), then the longshot trial's (`longshot_trial.json`, since 12/14: KXTRUMPADMINLEAVE / KXHEADLINE 1-2c, \$50 a market, its own \$300 stop). A ticker on an earlier list keeps that entry: listing a trial market on a wave takes it off the trial, with a log line `! longshot trial: N market(s) also on the wave, cheap-side or ...`. A trial's rung is never a wave book: no wave tune, pacer or relight reads it.
+
 ## Bot guard knobs (launcher `run_incentive_mm.ps1` $ProbeEnv or code defaults; a launcher change needs `restart_imm.ps1 -Task`)
 
 | Knob | Live (11/19) |

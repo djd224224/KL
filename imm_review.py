@@ -985,24 +985,30 @@ def cheap_book() -> Tuple[Dict[str, set], Dict[str, Tuple[Optional[float], Optio
 # (the lister's --until). IMM_REVIEW_CA_TRIAL=0 leaves the row out.
 CA_TRIAL_LIST = "ca_cheap_trial.json"       # in STATUS_DIR (incentive_mm CA_TRIAL_FILE)
 CA_TRIAL_STORE = "ca_trial_report.json"     # in STATUS_DIR (send_cheap_report.py --trial's store)
+# ...and THE LONGSHOT TRIAL (Jack 2026-12-14: "Yes, build it"; incentive_mm LS_TRIAL_FILE,
+# `ca_ft_trial.py --trial ls`): its own row the same way. IMM_REVIEW_LS_TRIAL=0 leaves it out.
+LS_TRIAL_LIST = "longshot_trial.json"       # in STATUS_DIR (incentive_mm LS_TRIAL_FILE)
+TRIAL_FILES = {"ca": (CA_TRIAL_LIST, "ca-ft-trial"), "ls": (LS_TRIAL_LIST, "ls-trial")}
 
 
-def trial_book() -> dict:
-    """The trial's list over time: {"writes": [(ts, {markets})] in order (its
-    list_history.jsonl), "launch" (the first write), "until" (the live list's
-    "stop"), "now" (the markets it lists now), "series" (every series it ever
-    listed)}. Empty when it never ran."""
-    memo = _BOOK_MEMO.get("ca_trial")
+def trial_book(key: str = "ca") -> dict:
+    """A trial's list over time ("ca" the foot traffic trial, "ls" the longshot
+    trial): {"writes": [(ts, {markets})] in order (its list_history.jsonl),
+    "launch" (the first write), "until" (the live list's "stop"), "now" (the
+    markets it lists now), "series" (every series it ever listed)}. Empty when
+    it never ran."""
+    memo = _BOOK_MEMO.get(f"{key}_trial")
     if memo is not None:
         return memo
+    lst, sub = TRIAL_FILES[key]
     writes = []
-    for r in _iter_jsonl(os.path.join(RUN_LOGS, "ca-ft-trial", "list_history.jsonl")):
+    for r in _iter_jsonl(os.path.join(RUN_LOGS, sub, "list_history.jsonl")):
         ts = _ts_of(r.get("at"))
         mk = r.get("markets")
         if ts is not None and isinstance(mk, dict):
             writes.append((ts, set(mk)))
     writes.sort(key=lambda x: x[0])
-    cur = _load_json(os.path.join(STATUS_DIR, CA_TRIAL_LIST), {}) or {}
+    cur = _load_json(os.path.join(STATUS_DIR, lst), {}) or {}
     cur = cur if isinstance(cur, dict) else {}
     now_mk = set(cur.get("markets") or {}) if isinstance(cur.get("markets"), dict) else set()
     ever = set(now_mk)
@@ -1010,7 +1016,7 @@ def trial_book() -> dict:
         ever |= mk
     out = {"writes": writes, "launch": writes[0][0] if writes else None, "until": _ts_of(cur.get("stop")),
            "now": now_mk, "series": {series_of(t) for t in ever}}
-    _BOOK_MEMO["ca_trial"] = out
+    _BOOK_MEMO[f"{key}_trial"] = out
     return out
 
 
@@ -1201,6 +1207,20 @@ def book_specs(day: date, status: bool = False) -> List[dict]:
             u = tb.get("until")
             sp["how"] = ("one 1-2c longshot rung a market on Carbon Arc foot traffic markets the bot sits out, "
                          f"{len(tb.get('now') or ())} listed now" + (f", to {_until_words(u)}" if u else ""))
+            sp["status"] = ("ended" if u is not None and u <= s else
+                            "live" if (tb.get("now") or sp["markets"]) else "off")
+        specs.append(sp)
+    # ...and the longshot trial, after it (the bot loads its list last)
+    if os.environ.get("IMM_REVIEW_LS_TRIAL", "1") != "0":
+        tb = trial_book("ls")
+        sp = {"key": "ls-trial", "kind": "trial", "label": "Longshot trial", "series": set(),
+              "events": set(), "markets": trial_markets(day, tb), "launch": tb.get("launch"),
+              "until": tb.get("until"), "own_series": set(tb.get("series") or ())}
+        if status:
+            u = tb.get("until")
+            sp["how"] = ("one 1-2c longshot rung a market on administration departures and festival "
+                         f"headliners the bot sits out, decided markets skipped, {len(tb.get('now') or ())} "
+                         "listed now" + (f", to {_until_words(u)}" if u else ""))
             sp["status"] = ("ended" if u is not None and u <= s else
                             "live" if (tb.get("now") or sp["markets"]) else "off")
         specs.append(sp)
@@ -1960,6 +1980,7 @@ TEST_KINDS = ("pilot", "trial", "book")
 TEST_STOP_RULES = {
     "nights": "the family's $100/day loss halt; a member ends on any night worse than -$15",
     "ca-trial": "no trial rung rests once its markets hold $300 at cost (IMM_CA_TRIAL_STOP_USD)",
+    "ls-trial": "no rung of its rests once its markets hold $300 at cost (IMM_LS_TRIAL_STOP_USD)",
     "cheap": "the $100 stop: a side holding $100 stops and unwinds at breakeven or better",
     "cpi-pilot": "out on release days in its blackout window"}
 SAT_OUT_TOP = 12                  # the sat-out-on-price series listed
@@ -2004,7 +2025,8 @@ def sat_out_on_price(day: date) -> dict:
     if not files:
         return {"error": "no selection snapshot for the day"}
     books = _load_json(os.path.join(STATUS_DIR, "cheap_side_books.json"), {}) or {}
-    covered = set((books.get("markets") or {}) if isinstance(books, dict) else {}) | set(trial_book().get("now") or ())
+    covered = (set((books.get("markets") or {}) if isinstance(books, dict) else {})
+               | set(trial_book().get("now") or ()) | set(trial_book("ls").get("now") or ()))
     by: Dict[str, dict] = {}
     for t, r in last.items():
         b = by.setdefault(r["series"], {"series": r["series"], "family": family_of(r["series"])[0], "markets": 0,

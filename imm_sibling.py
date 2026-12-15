@@ -109,6 +109,7 @@ INPUT_FILES: Tuple[str, ...] = (
     "post_vote_dead_books.json",
     "cheap_side_books.json",
     "ca_cheap_trial.json",          # ca_ft_trial.py, every 15 min (the CA cheap trial)
+    "longshot_trial.json",          # ca_ft_trial.py --trial ls, every 15 min (the longshot trial)
     "astest_picks.json",
     "event_start_overrides.json",
     "extra_allow_series.json", "finecon_extra_series.json",
