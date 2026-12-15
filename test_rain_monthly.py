@@ -355,7 +355,12 @@ class TestModelGuide(unittest.TestCase):
                          [0.65, 0.65, 0.65, 1.0, 1.0])
         self.assertEqual(rm._parse_key_floats("gfs_seamless:114, X:2,bad"), {"gfs_seamless": 114.0, "X": 2.0})
         self.assertEqual(rm.MODEL_GUIDE_MAX_HOURS, {"gfs_seamless": 114.0})
-        self.assertEqual(rm.MODEL_GUIDE_WEIGHTS, [(4, 1.0), (8, 0.75), (15, 0.25)])
+        # FORECAST ALONE (Jack 2026-12-15: "(11 days)"): a run's day to 11 days out, history
+        # after, and every NWS day its draw; RMM_FORECAST_ALONE=0 brings back the fitted mix
+        self.assertTrue(rm.FORECAST_ALONE)
+        self.assertEqual((rm.FORECAST_WEIGHT, rm.MODEL_GUIDE_WEIGHTS), (1.0, [(11, 1.0)]))
+        self.assertEqual([rm.model_guide_weight(L) for L in (0, 5, 9, 11, 12, 15)], [1.0] * 4 + [0.0] * 2)
+        self.assertEqual(rm._parse_lead_weights(rm.MODEL_GUIDE_WEIGHTS_FITTED), [(4, 1.0), (8, 0.75), (15, 0.25)])
         self.assertEqual(rm.MODEL_GUIDE_SIGMA, 0.5)
 
     def test_an_nws_day_keeps_its_draw_and_the_run_takes_its_history_share(self):
@@ -367,14 +372,20 @@ class TestModelGuide(unittest.TestCase):
             sim = self._sim(run, n=3000)
         self.assertEqual((sim["horizon_days"], sim["model_days"]), (1, 1))     # Dec 4 only
         self.assertEqual({round(x, 6) for x in sim["totals"]}, {1.0})          # never the 5" day
-        # on (the default): the dry NWS draw keeps its FORECAST_WEIGHT share; the run takes
-        # the history share (1 - 0.7), so ~30% of scenarios carry the 5" day
-        with self.mock.patch.object(rm, "MODEL_GUIDE_IN_NWS", True):
+        # on (the default) under the fitted mix (FORECAST_WEIGHT 0.7): the dry NWS draw keeps
+        # its share; the run takes the history share (1 - 0.7), so ~30% of scenarios carry the 5" day
+        with self.mock.patch.object(rm, "MODEL_GUIDE_IN_NWS", True), \
+                self.mock.patch.object(rm, "FORECAST_WEIGHT", 0.7):
             self.assertEqual(self._sim(run, n=500)["model_days"], 2)
             sim = self._sim({"gfs_seamless": {"2026-12-03": 5.0}}, n=4000)
         self.assertEqual((sim["horizon_days"], sim["model_days"]), (1, 1))
         wet = sum(1 for x in sim["totals"] if x > 1.5) / len(sim["totals"])
-        self.assertAlmostEqual(wet, 1 - rm.FORECAST_WEIGHT, delta=0.04)
+        self.assertAlmostEqual(wet, 0.3, delta=0.04)
+        # FORECAST ALONE (the default since 2026-12-15): the NWS day is its own draw in every
+        # scenario (a dry forecast: never the run's 5", never history)
+        self.assertEqual(rm.FORECAST_WEIGHT, 1.0)
+        sim = self._sim({"gfs_seamless": {"2026-12-03": 5.0}}, n=2000)
+        self.assertEqual(sum(1 for x in sim["totals"] if x > 1e-9), 0)
 
     def test_one_model_per_scenario(self):
         two = {"gfs_seamless": {"2026-12-03": 1.0, "2026-12-04": 1.0},

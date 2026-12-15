@@ -68,6 +68,10 @@ From the window's first local day a market is priced as
     precip)) and snow = sum(w x S12) (tenths of an inch; -99 = missing,
     read as 0), then per lead L
         logit P = a_L + b_L logit(c) + g_L logit(q) + h_L log1p(snow / thr)
+    -- the 12/03 fair. SINCE 2026-12-15 (FORECAST ALONE, below FORECAST_COEF):
+    q = 1 - prod(1 - w x psn), psn the plain chance of snow (PSN PLAIN), and
+        logit P = a_L + g_L logit(q) + h_L log1p(snow / thr)
+    with no climatology term. The 12/03 notes follow.
     with L the fit's lead for the day off ITS run (run_lead: the fit read the
     13Z run on day D, so day D+L began 24L - 13 - utc_off hours after it; a
     00Z run reads a day as a lead later than its 12h-fresher age, the
@@ -91,7 +95,7 @@ THE SNOW GUARD (any one trips it, and the market goes to "missing": the gate
 stands it aside and its orders come down):
   - the National Blend over [now, the end of the last guarded day]: the short
     range (NBS, 6-hour periods) and beyond its reach the extended (NBE, 12-hour
-    periods); a period whose PoP x P(snow | precipitation) reaches GUARD_P
+    periods); a period whose chance of snow (psn: PSN PLAIN) reaches GUARD_P
     (5%) or that forecasts any snowfall. No run, a run older than its
     *_MAX_AGE_H, or periods that do not cover the span -> tripped.
   - today's observations at the station (the IEM's ASOS archive, routine and
@@ -175,6 +179,38 @@ FORECAST_COEF: Dict[int, Tuple[float, float, float, float]] = {
     5: (-0.9900, 0.3250, 0.4705, 0.9306), 6: (-1.0213, 0.3560, 0.4135, 0.9367),
     7: (-1.0513, 0.4238, 0.3216, 0.9008), 8: (-0.9922, 0.4629, 0.2803, 0.7834),
     9: (-1.0822, 0.4564, 0.2408, 0.6918), 10: (-0.9391, 0.4903, 0.2184, 0.4840)}
+# FORECAST ALONE (Jack 2026-12-15: "for weather markets, use forecast when its
+# available (11 days), instead of any blending", then "Yes, switch them"): a
+# forecast day is priced off the Blend alone, no climatology term,
+#     logit P = a_L + g_L logit(q) + h_L log1p(snow / thr)
+# with q = 1 - prod(1 - w x psn) -- psn read as the plain chance of snow (PSN
+# PLAIN below). Refit 2026-12-15 on the NBE 13Z runs (IEM archive) at the 23
+# stations, Dec 1 - Apr 1 of 2023-24 .. 2025-26 (the winters since NBM v4.1:
+# before it psn was P(snow | precipitation), and FORECAST_COEF above was fit on
+# 2020-26, both meanings), 84,320 station-day-leads, base rate 5.8%. Brier,
+# leave-one-winter-out, this model / FORECAST_COEF as shipped / the climatology:
+#   day 1 0.0302 / 0.0305 / 0.0530   day 2 0.0326 / 0.0330   day 3 0.0344 / 0.0344
+#   day 4 0.0374 / 0.0381            day 5 0.0396 / 0.0414   day 6 0.0426 / 0.0441
+#   day 7 0.0455 / 0.0463            day 8 0.0472 / 0.0481   day 9 0.0488 / 0.0497
+#   day 10 0.0505 / 0.0512 / 0.0530 (skill over the climatology 43% at day 1 to
+# 5% at day 10); mean p 0.058-0.059 against 0.058 seen at every lead.
+# IMM_SNOW_DAYS_CLIM_INPUT=1 brings back FORECAST_COEF and its q (PoP x psn).
+CLIM_INPUT = os.environ.get("IMM_SNOW_DAYS_CLIM_INPUT", "0") == "1"
+FORECAST_COEF_ALONE: Dict[int, Tuple[float, float, float]] = {
+    1: (-1.8025, 0.6211, 1.5114), 2: (-1.2823, 0.6855, 1.0271), 3: (-1.2718, 0.7193, 0.7806),
+    4: (-1.1350, 0.7835, 0.6294), 5: (-1.1205, 0.8154, 0.6421), 6: (-1.0537, 0.7938, 0.6008),
+    7: (-1.1740, 0.7159, 0.6323), 8: (-1.0982, 0.7279, 0.5626), 9: (-1.1724, 0.6714, 0.5453),
+    10: (-1.1339, 0.6515, 0.5058)}
+# PSN PLAIN (2026-12-15, found refitting FORECAST ALONE). Since NBM v4.1 (early
+# 2023) the Blend's psn is the plain chance of snow, at most the PoP (the IEM
+# archive: psn > PoP + 5 on 0-2% of periods since Feb 2023, on 12-56% of winter
+# periods before; the live NBS and NBE rows on 12/15: 7 of 276 and 13 of 966).
+# Read as P(snow | precipitation), PoP x psn counted the PoP twice: on 12/15
+# the guard read Nashville clear while the NBS gave 17% snow from 21Z. A
+# period's risk is now psn itself (a missing psn: the PoP, read as snow), for
+# THE SNOW GUARD and the forecast days. IMM_SNOW_DAYS_PSN_PLAIN=0: the guard
+# reads PoP x psn again.
+PSN_PLAIN = os.environ.get("IMM_SNOW_DAYS_PSN_PLAIN", "1") != "0"
 FORECAST_SNOW_SCALE = 0.1    # the Blend's S12: tenths of an inch
 CLIM_HALF_WINDOW = 15        # the climatology's +- days around the date
 P_EPS = 0.002                # the logits' clip
@@ -591,11 +627,15 @@ def _f(v) -> Optional[float]:
         return None
 
 
-def _blend_runs(rows: List[dict], pop_key: str, snow_key: str, hours: int
+def _blend_runs(rows: List[dict], pop_key: str, snow_key: str, hours: int,
+                plain: Optional[bool] = None
                 ) -> List[Tuple[datetime, List[Tuple[datetime, datetime, float, float]]]]:
     """[(runtime, [(start, end, risk, snowfall)])], newest first, of the runs
-    in IEM mos.json rows: each period with a PoP, `hours` long, risk = PoP x
-    P(snow | precipitation) (psn; a missing psn reads as snow)."""
+    in IEM mos.json rows: each period with a PoP, `hours` long, risk = psn,
+    the plain chance of snow (PSN PLAIN; `plain` defaults to PSN_PLAIN), or
+    with plain False PoP x psn as before 2026-12-15; a missing psn reads as
+    snow (risk = the PoP)."""
+    plain = PSN_PLAIN if plain is None else plain
     runs: Dict[str, List[dict]] = {}
     for r in rows or []:
         rt = str(r.get("runtime_utc") or r.get("runtime") or "")[:16]
@@ -615,7 +655,12 @@ def _blend_runs(rows: List[dict], pop_key: str, snow_key: str, hours: int
             except ValueError:
                 continue
             psn = _f(r.get("psn"))
-            risk = (pop / 100.0) * (1.0 if psn is None else psn / 100.0)
+            if psn is None:
+                risk = pop / 100.0
+            elif plain:
+                risk = min(psn, 100.0) / 100.0
+            else:
+                risk = (pop / 100.0) * (psn / 100.0)
             out.append((t1 - timedelta(hours=hours), t1, risk, _f(r.get(snow_key)) or 0.0))
         got.append((runtime, sorted(out)))
     return got
@@ -736,8 +781,13 @@ def clim_rate(prior: List[List[int]], k: int, n_days: int) -> float:
 
 
 def day_chance(lead: int, c: float, q: float, snow_in: float, thr: float) -> float:
-    """P(local day `lead` days ahead counts) from its climatology `c` and the
-    Blend's q / snowfall (FORECAST_COEF)."""
+    """P(local day `lead` days ahead counts) from the Blend's q / snowfall
+    alone (FORECAST_COEF_ALONE; `c` unused), or with CLIM_INPUT from its
+    climatology `c` too (FORECAST_COEF)."""
+    if not CLIM_INPUT:
+        a, g, h = FORECAST_COEF_ALONE[lead]
+        z = a + g * _logit(q) + h * math.log1p(max(0.0, snow_in) / thr)
+        return 1.0 / (1.0 + math.exp(-z))
     a, b, g, h = FORECAST_COEF[lead]
     z = a + b * _logit(c) + g * _logit(q) + h * math.log1p(max(0.0, snow_in) / thr)
     return 1.0 / (1.0 + math.exp(-z))
@@ -751,7 +801,7 @@ def forecast_days(blend: Optional[dict], spec: dict, prior: List[List[int]], now
     none covered or no fresh run -> None (fails CLOSED)."""
     if n <= 0:
         return [], None, ""
-    every = _blend_runs((blend or {}).get("nbe") or [], "p12", "s12", 12)
+    every = _blend_runs((blend or {}).get("nbe") or [], "p12", "s12", 12, plain=not CLIM_INPUT)
     runs = [(rt, per) for rt, per in every
             if (now - rt).total_seconds() <= NBE_MAX_AGE_H * 3600]
     if not runs:
@@ -784,7 +834,7 @@ def forecast_days(blend: Optional[dict], spec: dict, prior: List[List[int]], now
             break
         runtime, q, snow = got
         lead = run_lead(spec, runtime, day)
-        if lead not in FORECAST_COEF:
+        if lead not in (FORECAST_COEF if CLIM_INPUT else FORECAST_COEF_ALONE):
             break
         p = day_chance(lead, clim_rate(prior, (day - start).days, n_days), q, snow, spec["thr"])
         out.append((day, p, q, snow))
@@ -1003,7 +1053,8 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                          "fair_seasons": FAIR_SEASONS, "fair_min_seasons": FAIR_MIN_SEASONS,
                          "max_missing_days": MAX_MISSING_DAYS, "in_season": IN_SEASON,
                          "guard_days": GUARD_DAYS, "guard_p": GUARD_P,
-                         "forecast_days": FORECAST_DAYS, "cli_fill": CLI_FILL}}
+                         "forecast_days": FORECAST_DAYS, "cli_fill": CLI_FILL,
+                         "clim_input": CLIM_INPUT, "psn_plain": PSN_PLAIN}}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         json.dump(payload, fo, indent=1)

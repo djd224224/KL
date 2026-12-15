@@ -1336,14 +1336,18 @@ class TestSnowDays(unittest.TestCase):
         ok, miss = r.write_fair_file(self.path, now=now, events=self.events(), nbe_fn=rain_nbe,
                                      snow_nbe_fn=self.snow_nbe(run, [0.3] * 20),
                                      snow_clim_fn=self.clim)
-        self.assertEqual((ok, miss), (2, 1))
+        self.assertEqual((ok, miss), (3, 0))
         d = self.read()
         m = d["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
         want = r.snow_market_fair(snow_periods(run, [0.3] * 20), run, date(2026, 11, 26), 5, 0.2)
         self.assertEqual((m["p"], m["kind"], m["station"], m["src"], m["clim"], m["coverage"]),
                          (want["p"], "snow", "KDTW", "E", 0.2, 2.0))
-        # no snow climatology: no fair (a model input at every lead)
-        self.assertIn("no snow climatology", d["missing"]["KXSNOWTHANKSGIVING-26NOV26-SEA"])
+        # FORECAST ALONE (2026-12-15): the snow model has no climatology term, so
+        # Seattle's failed climatology read no longer costs it its fair
+        self.assertEqual(want, r.snow_market_fair(snow_periods(run, [0.3] * 20), run,
+                                                  date(2026, 11, 26), 5, None))
+        sea = d["markets"]["KXSNOWTHANKSGIVING-26NOV26-SEA"]
+        self.assertEqual((sea["src"], sea["clim"]), ("E", None))
         # the rain market priced as before, and each source read for its own
         # family only
         self.assertIn("KXRAINTHANKSGIVING-26NOV26-NYC", d["markets"])
@@ -1360,6 +1364,19 @@ class TestSnowDays(unittest.TestCase):
                           snow_nbe_fn=self.snow_nbe(run, [0.3] * 20), snow_clim_fn=self.clim)
         self.assertEqual(self.read()["missing"]["KXSNOWTHANKSGIVING-26NOV26-DTW"],
                          "the day started")
+        # IMM_RAIN_WKND_CLIM_BLEND=1: the climatology is a model input again --
+        # none, no fair (fails closed)
+        self.path = os.path.join(self.dir, "blend.json")
+        with mock.patch.object(r, "CLIM_BLEND", True):
+            ok2, miss2 = r.write_fair_file(self.path, now=now, events=self.events(), nbe_fn=rain_nbe,
+                                           snow_nbe_fn=self.snow_nbe(run, [0.3] * 20),
+                                           snow_clim_fn=self.clim)
+            want2 = r.snow_market_fair(snow_periods(run, [0.3] * 20), run, date(2026, 11, 26), 5, 0.2)
+        d2 = self.read()
+        self.assertEqual((ok2, miss2), (2, 1))
+        self.assertIn("no snow climatology", d2["missing"]["KXSNOWTHANKSGIVING-26NOV26-SEA"])
+        self.assertEqual(d2["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]["p"], want2["p"])
+        self.assertNotEqual(want2["p"], want["p"])
 
     def test_a_long_lead_snow_day_prices_on_the_snow_model_alone(self):
         # Jack 2026-12-15 (FORECAST ALONE): lead 206h, the run covers the day
@@ -1376,16 +1393,21 @@ class TestSnowDays(unittest.TestCase):
         self.assertEqual((m["lead_h"], m["w_model"], m["src"], m["p"]),
                          (206.0, 1.0, "E", want["p"]))
         self.assertNotEqual(m["p"], 0.2)
-        # the snow model takes the climatology as an input: none, no fair
-        self.assertIn("no snow climatology", d["missing"]["KXSNOWTHANKSGIVING-26NOV26-SEA"])
-        # the switch: the 11/14 ramp
+        # no climatology term: Seattle (its climatology read fails) prices too
+        sea = d["markets"]["KXSNOWTHANKSGIVING-26NOV26-SEA"]
+        self.assertEqual((sea["w_model"], sea["src"], sea["clim"]), (1.0, "E", None))
+        # the switch: the 11/14 ramp, on the snow model with its climatology input
         with mock.patch.object(r, "CLIM_BLEND", True):
             r.write_fair_file(self.path, now=now, events=self.events(), nbe_fn=rain,
                               snow_nbe_fn=self.snow_nbe(run, [0.3] * 24), snow_clim_fn=self.clim)
-        m = self.read()["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
+            want = r.snow_market_fair(snow_periods(run, [0.3] * 24), run, date(2026, 11, 26), 5,
+                                      0.2, max_lead=r.CLIM_LEAD_HOURS)
+        d = self.read()
+        m = d["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
         w = (264 - 206) / 120
         self.assertEqual((m["w_model"], m["src"]), (round(w, 3), "E+C"))
         self.assertAlmostEqual(m["p"], round(w * want["p"] + (1 - w) * 0.2, 4), places=4)
+        self.assertIn("no snow climatology", d["missing"]["KXSNOWTHANKSGIVING-26NOV26-SEA"])
         # past the run's reach (278h): the climatology alone (a file of its own,
         # so no newer run is read from the one above)
         far = datetime(2026, 11, 14, 12, tzinfo=UTC)
@@ -1393,8 +1415,25 @@ class TestSnowDays(unittest.TestCase):
         r.write_fair_file(self.path, now=far + timedelta(hours=4), events=self.events(),
                           nbe_fn=lambda sid: (far, periods(far, [0.3] * 21)),
                           snow_nbe_fn=self.snow_nbe(far, [0.3] * 30), snow_clim_fn=self.clim)
-        m = self.read()["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
+        d = self.read()
+        m = d["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]
         self.assertEqual((m["w_model"], m["src"], m["p"]), (0.0, "C", 0.2))
+        # ... and there a station without its climatology has no fair
+        self.assertIn("no snow climatology", d["missing"]["KXSNOWTHANKSGIVING-26NOV26-SEA"])
+
+    def test_the_snow_model_alone_has_rows_to_the_runs_reach(self):
+        # FORECAST ALONE: no climatology input; rows of its own past 144h
+        self.assertEqual([row[0] for row in r.SNOW_RECAL_ALONE], [24, 48, 72, 96, 144, 192, 1e9])
+        for lead in (10.0, 100.0, 170.0, 230.0):
+            self.assertEqual(r.snow_recalibrate(0.4, 0.6, 28.0, 0.05, lead),
+                             r.snow_recalibrate(0.4, 0.6, 28.0, 0.9, lead))
+        a, b_ps, b_pp, b_cold, b_early = r.SNOW_RECAL_ALONE[5][1:]
+        z = a + b_ps * r._logit(0.4) + b_pp * r._logit(0.6) + b_cold * 1.2
+        self.assertAlmostEqual(r.snow_recalibrate(0.4, 0.6, 28.0, None, 170.0),
+                               1 / (1 + math.exp(-z)), places=12)
+        with mock.patch.object(r, "CLIM_BLEND", True):
+            self.assertNotEqual(r.snow_recalibrate(0.4, 0.6, 28.0, 0.05, 100.0),
+                                r.snow_recalibrate(0.4, 0.6, 28.0, 0.9, 100.0))
 
     def test_more_snow_in_the_guidance_is_a_dearer_fair(self):
         run = datetime(2026, 11, 22, 12, tzinfo=UTC)

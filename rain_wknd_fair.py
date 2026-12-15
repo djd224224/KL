@@ -528,6 +528,37 @@ SNOW_RECAL = ((24, -0.758, 0.4784, 0.218, 0.2958, 1.1323, 0.5675),
               (72, -0.5347, 0.427, 0.445, 0.2351, 0.9811, 0.7771),
               (96, -0.2951, 0.4891, 0.4115, 0.207, 0.8206, 0.8055),
               (1e9, -0.2042, 0.517, 0.3706, 0.1993, 0.6995, 0.7278))
+# FORECAST ALONE on snow (Jack 2026-12-15: "for weather markets, use forecast
+# when its available (11 days), instead of any blending", then "Yes, switch
+# them"): the SNOW MODEL without its climatology term, the default since
+# 2026-12-15 (IMM_RAIN_WKND_CLIM_BLEND=1 brings back SNOW_RECAL above, with the
+# long-lead ramp). Refit 2026-12-15 on the NBE's 01Z/13Z runs (IEM archive) at
+# the 23 holiday snow stations, Oct-Mar 2023-24 .. 2025-26 -- the winters since
+# NBM v4.1, whose psn is the plain chance of snow (until early 2023 it was
+# P(snow | precipitation): 90%+ under a 30% PoP on 15-30% of winter periods),
+# against ACIS daily snowfall (a "T" is new snow), every station-day 0-264 h
+# out: 231,975 forecasts, base rate 20.3%. Brier, leave-one-winter-out, this
+# model / the same refit WITH the climatology / the climatology alone:
+#     0-24h   0.0739 / 0.0738 / 0.136     24-48h  0.0814 / 0.0803 / 0.137
+#    48-72h   0.0896 / 0.0875 / 0.137     72-96h  0.0928 / 0.0910 / 0.138
+#   96-144h   0.1027 / 0.1012 / 0.139    144-192h 0.1168 / 0.1155 / 0.141
+#  192-264h   0.1275 / 0.1262 / 0.143
+# so dropping the climatology costs 0.1-2.4% of Brier (the price of Jack's
+# rule, stated in the commit). The rows past 144h are new: SNOW_RECAL's last
+# row (fit to 96-144h) ran overconfident there (its 55% calls 46% seen at
+# 192-264h); these sit within ~4 points in every bin. Mean p 0.197-0.208 vs
+# 0.199-0.208 seen.
+SNOW_FIT_ALONE = ("NBE 01Z/13Z x 23 stations x Oct-Mar 2023-26 vs ACIS snow (T = yes), 231,975 "
+                  "forecasts 0-264h; LOWO Brier 0.0739 (0-24h) .. 0.1275 (192-264h) vs 0.0738 .. "
+                  "0.1262 with the climatology, 0.136 .. 0.143 the climatology alone")
+# (lead upper bound, hours, a, b_ps, b_pp, b_cold, b_early)
+SNOW_RECAL_ALONE = ((24, -1.0183, 0.4838, 0.2925, 1.2155, 0.2916),
+                    (48, -1.0543, 0.4554, 0.2663, 1.2492, 0.2835),
+                    (72, -1.1286, 0.4306, 0.2406, 1.169, 0.3064),
+                    (96, -0.8899, 0.4885, 0.2147, 1.0114, 0.3891),
+                    (144, -0.7728, 0.5172, 0.2176, 0.8971, 0.4021),
+                    (192, -0.9803, 0.4594, 0.2679, 0.9131, 0.3313),
+                    (1e9, -1.0478, 0.4087, 0.2855, 0.8574, 0.2048))
 
 
 def snow_day_value(v) -> Optional[int]:
@@ -610,10 +641,17 @@ def snow_day_inputs(periods: SnowPeriods, ws: datetime, we: datetime) -> Optiona
             "tmin": min(temps) if temps else None, "coverage": cov}
 
 
-def snow_recalibrate(ps: float, pp: float, tmin: Optional[float], clim: float,
+def snow_recalibrate(ps: float, pp: float, tmin: Optional[float], clim: Optional[float],
                      lead_h: float, early: bool = False) -> float:
-    """SNOW MODEL's logistic on its inputs, the row for `lead_h`."""
+    """SNOW MODEL's logistic on its inputs, the row for `lead_h`: without the
+    climatology (SNOW_RECAL_ALONE; `clim` unused) unless CLIM_BLEND."""
     cold = 0.0 if tmin is None else min(max((40.0 - tmin) / 10.0, -2.0), 3.0)
+    if not CLIM_BLEND:
+        for hi, a, b_ps, b_pp, b_cold, b_early in SNOW_RECAL_ALONE:
+            if lead_h < hi:
+                z = (a + b_ps * _logit(ps) + b_pp * _logit(pp) + b_cold * cold
+                     + b_early * (1.0 if early else 0.0))
+                return 1.0 / (1.0 + math.exp(-z))
     for hi, a, b_ps, b_clim, b_pp, b_cold, b_early in SNOW_RECAL:
         if lead_h < hi:
             z = (a + b_ps * _logit(ps) + b_clim * _logit(clim) + b_pp * _logit(pp)
@@ -623,7 +661,7 @@ def snow_recalibrate(ps: float, pp: float, tmin: Optional[float], clim: float,
 
 
 def snow_market_fair(periods: SnowPeriods, runtime: datetime, first: date, lst_hours: int,
-                     clim: float, days: int = 1, lag_hours: float = NBE_LAG_HOURS,
+                     clim: Optional[float], days: int = 1, lag_hours: float = NBE_LAG_HOURS,
                      max_lead: Optional[float] = None) -> Optional[dict]:
     """market_fair on SNOW MODEL: {'p', 'p_raw' (Ps), 'p_precip', 'tmin',
     'lead_h', 'coverage'} for one city's window, else None."""
@@ -1423,7 +1461,8 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                           fetched_at=stamp, src="+".join(k for k in ("H", "S", "E") if k in by),
                           runs={k: rt.isoformat() for k, rt, _lag, _p in srcs})
     # 4. SNOW DAYS: each snow station's NBE snow run (once a newer one is due)
-    # and each window's snow climatology (a model input at every lead, kept
+    # and each window's snow climatology (a model input at every lead under
+    # CLIM_BLEND; since FORECAST ALONE only the price past the run's reach; kept
     # CLIM_TTL_DAYS, a failure retried after AUTO_RETRY_SECS), then SNOW MODEL
     snow_cache = old.get("nbe_snow") or {}
     snow_runs: Dict[str, Tuple[Optional[datetime], SnowPeriods]] = {}
@@ -1452,8 +1491,9 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             _log(f"! snow climatology {key} failed: {snow_clim[key]['why']}")
     for t, ev, first, sid, lst, days in snow_todo:
         c = snow_clim.get(f"{sid}|{first.isoformat()}|{days}") or {}
-        if c.get("p") is None:
-            missing[t] = "no snow climatology" + (f" ({c['why']})" if c.get("why") else "")
+        no_clim = "no snow climatology" + (f" ({c['why']})" if c.get("why") else "")
+        if c.get("p") is None and CLIM_BLEND:      # the old model takes it as an input
+            missing[t] = no_clim
             continue
         ws = window(first, lst, days)[0]
         rt, per = snow_runs.get(sid) or (None, [])
@@ -1461,9 +1501,9 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             rt, per = None, []
         lead = ((ws - (rt + timedelta(hours=NBE_LAG_HOURS))).total_seconds() / 3600.0
                 if rt is not None else (ws - now).total_seconds() / 3600.0)
-        base = dict(event=ev, station=sid, fetched_at=stamp, kind="snow", clim=c["p"],
+        base = dict(event=ev, station=sid, fetched_at=stamp, kind="snow", clim=c.get("p"),
                     clim_n=c.get("n"))
-        f = snow_market_fair(per, rt, first, lst, c["p"], days=days) if rt is not None else None
+        f = snow_market_fair(per, rt, first, lst, c.get("p"), days=days) if rt is not None else None
         if f is not None:
             markets[t] = dict(f, run=rt.isoformat(), src="E", runs={"E": rt.isoformat()}, **base)
             continue
@@ -1473,10 +1513,13 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             continue
         # LONG LEADS on snow: the snow model alone where a run covers the
         # window (FORECAST ALONE, 2026-12-15), else the climatology
-        fl = (snow_market_fair(per, rt, first, lst, c["p"], days=days, max_lead=CLIM_LEAD_HOURS)
+        fl = (snow_market_fair(per, rt, first, lst, c.get("p"), days=days, max_lead=CLIM_LEAD_HOURS)
               if rt is not None else None)
         w = long_lead_weight(lead, fl is not None)
-        p = w * (fl["p"] if fl else 0.0) + (1.0 - w) * c["p"]
+        if w < 1.0 and c.get("p") is None:
+            missing[t] = no_clim
+            continue
+        p = w * (fl["p"] if fl else 0.0) + ((1.0 - w) * c["p"] if w < 1.0 else 0.0)
         markets[t] = dict(p=round(min(max(p, 0.01), 0.99), 4),
                           p_raw=fl["p_raw"] if fl else None, lead_h=round(lead, 1),
                           coverage=fl["coverage"] if fl else None,
@@ -1518,6 +1561,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                "snow_clim": snow_clim,
                "model": {"w": W, "recal": RECAL, "min_coverage": MIN_COVERAGE,
                          "snow_recal": SNOW_RECAL, "snow_fit": SNOW_FIT,
+                         "snow_recal_alone": SNOW_RECAL_ALONE, "snow_fit_alone": SNOW_FIT_ALONE,
                          "max_lead_h": MAX_LEAD_HOURS, "nbe_max_age_h": NBE_MAX_AGE_HOURS,
                          "clim": CLIM_ENABLE, "clim_lead_h": CLIM_LEAD_HOURS,
                          "clim_blend": CLIM_BLEND,

@@ -5,6 +5,7 @@ they come online")."""
 import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
 imm_test_sandbox.install()
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -505,6 +506,15 @@ class TestInSeason(unittest.TestCase):
         self.assertGreater(s.day_chance(1, c, 0.9, 1.0, 0.1), s.day_chance(10, c, 0.9, 1.0, 0.1))
         # a 1 in threshold needs more snow for the same chance
         self.assertGreater(s.day_chance(2, c, 0.6, 0.5, 0.1), s.day_chance(2, c, 0.6, 0.5, 1.0))
+        # FORECAST ALONE (2026-12-15): no climatology term ...
+        self.assertEqual(s.day_chance(3, 0.01, 0.4, 0.2, 0.1), s.day_chance(3, 0.5, 0.4, 0.2, 0.1))
+        a, g, h = s.FORECAST_COEF_ALONE[3]
+        z = a + g * s._logit(0.4) + h * math.log1p(0.2 / 0.1)
+        self.assertAlmostEqual(s.day_chance(3, 0.5, 0.4, 0.2, 0.1), 1 / (1 + math.exp(-z)), places=12)
+        self.assertEqual(sorted(s.FORECAST_COEF_ALONE), list(range(1, 11)))
+        # ... IMM_SNOW_DAYS_CLIM_INPUT=1: the 12/03 model, the climatology an input
+        with mock.patch.object(s, "CLIM_INPUT", True):
+            self.assertLess(s.day_chance(3, 0.01, 0.4, 0.2, 0.1), s.day_chance(3, 0.5, 0.4, 0.2, 0.1))
         # independent days; the mixture with no forecast days is the counts' fair
         pmf = s.poisson_binomial([0.5, 0.2, 0.9])
         self.assertAlmostEqual(sum(pmf), 1.0)
@@ -639,7 +649,7 @@ class TestInSeason(unittest.TestCase):
 
     def test_the_snow_guard(self):
         cases = [
-            ("nbs", dict(pop=40, psn=50, wet_at=3), "snow possible"),     # 20% snow tonight
+            ("nbs", dict(pop=40, psn=50, wet_at=3), "snow possible"),     # 50% snow tonight (psn)
             ("nbs", dict(pop=0, psn=0, snow=0.2, wet_at=2), "snow possible"),
             # tomorrow (Dec 11 14Z-20Z) is a forecast day since 12/03: priced, no trip
             ("nbs", dict(pop=0, psn=0, snow=0.2, wet_at=5), None),
@@ -672,6 +682,25 @@ class TestInSeason(unittest.TestCase):
                 self.assertNotIn(ATL_T, d["markets"], (kind, arg))
                 self.assertIn(want, d["missing"][ATL_T], (kind, arg))
                 self.assertIn("snow guard", d["missing"][ATL_T])
+
+    def test_the_guard_reads_psn_as_the_plain_chance_of_snow(self):
+        # PSN PLAIN (2026-12-15): psn is the chance of snow itself since NBM v4.1;
+        # PoP 30%, psn 10% is a 10% chance of snow (it read 3% as PoP x psn,
+        # under GUARD_P: Nashville's 17% on 12/15 read clear)
+        self.nbs = blend_rows(self.run, 6, 12, "p06", "s06", pop=30, psn=10, wet_at=3)
+        self.write()
+        d = self.read()
+        self.assertNotIn(ATL_T, d["markets"])
+        self.assertIn("NBS 10%", d["missing"][ATL_T])
+        with mock.patch.object(s, "PSN_PLAIN", False):           # IMM_SNOW_DAYS_PSN_PLAIN=0
+            self.write(now=self.NOW + timedelta(minutes=1))
+        self.assertIn(ATL_T, self.read()["markets"])
+        rows = blend_rows(self.run, 12, 2, "p12", "s12", pop=30, psn=10)
+        rows[1]["psn"] = None                                    # a missing psn reads as snow
+        risks = [r for _a, _b, r, _s in s._blend_runs(rows, "p12", "s12", 12)[0][1]]
+        self.assertEqual([round(x, 6) for x in risks], [0.1, 0.3])
+        risks = [r for _a, _b, r, _s in s._blend_runs(rows, "p12", "s12", 12, plain=False)[0][1]]
+        self.assertEqual([round(x, 6) for x in risks], [0.03, 0.3])
 
     def test_the_extended_blend_covers_past_the_short_range(self):
         # the guard reads to the end of today: a 6h short range leaves the

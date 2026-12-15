@@ -99,9 +99,28 @@ CACHE_DIR = os.path.join(STATE_DIR, "cache")
 # Model knobs
 N_SAMPLES = _env_int("RMM_SAMPLES", 20000)
 HIST_YEARS = _env_int("RMM_HIST_YEARS", 46)          # ACIS window (1980+)
-FORECAST_WEIGHT = _env_float("RMM_FORECAST_WEIGHT", 0.7)  # P(horizon day uses
-#   the forecast draw instead of the historical segment's day) — hedges
-#   deterministic-QPF underdispersion with climatological variety
+# FORECAST ALONE (Jack 2026-12-15: "for weather markets, use forecast when its
+# available (11 days), instead of any blending", then "Yes, switch them" for
+# this fair). A day the NWS grid forecasts takes its forecast draw in every
+# scenario (FORECAST_WEIGHT 1.0; it was 0.7, the other 0.3 a model run or the
+# historical segment's day), and a day past the NWS horizon a GFS / ECMWF run
+# covers takes that run in every scenario out to 11 days -- Jack's "(11 days)"
+# (MODEL_GUIDE_WEIGHTS "11:1.0"; it was "4:1.0,8:0.75,15:0.25"). History prices
+# the days after, as it does where no run reaches. The old mix was picked
+# leave-one-month-out and scored (MODEL GUIDANCE below). rain_monthly_backtest.py
+# on 2026-12-15, Brier against it (95% CI, month-block bootstrap): May-Oct 2026
+# +4.6% worse (+1.4 .. +8.3%; the runs' full 15 days +6.9%), Nov-Mar 2024-26
+# +1.3% worse (+0.6 .. +1.9%; that archive reaches 6 days, so the NWS days'
+# 0.7 -> 1.0 is not in either score: no NWS archive). A scenario takes one run's
+# days times one error, so past a week the run's storm is in nearly every
+# scenario: the 15-day version moved the 12/15 Northeast fairs 20-27c.
+# RMM_FORECAST_ALONE=0 brings back the old mix (both defaults; an explicit
+# RMM_FORECAST_WEIGHT / RMM_MODEL_GUIDE_WEIGHTS still wins either way).
+FORECAST_ALONE = os.environ.get("RMM_FORECAST_ALONE", "1") != "0"
+FORECAST_WEIGHT = _env_float("RMM_FORECAST_WEIGHT", 1.0 if FORECAST_ALONE else 0.7)
+#   P(horizon day uses the forecast draw instead of the historical segment's
+#   day); 0.7 hedged deterministic-QPF underdispersion with climatological
+#   variety until FORECAST ALONE
 GAMMA_SHAPE = _env_float("RMM_GAMMA_SHAPE", 0.8)     # daily wet-amount shape
 REGIME_SIGMA = _env_float("RMM_REGIME_SIGMA", 0.35)  # lognormal on forecast
 #   amounts, shared across a scenario's horizon days (synoptic correlation)
@@ -177,8 +196,11 @@ def _parse_key_floats(spec: str) -> Dict[str, float]:
 
 
 # Leads 0-4 1.0, 5-8 0.75, 9-15 0.25: the leave-one-month-out picks on May-Oct
-# (5 of 6 months picked 0.75 at 5-8 and 0.25 or 0.5 at 9-15).
-MODEL_GUIDE_WEIGHTS = _parse_lead_weights(os.environ.get("RMM_MODEL_GUIDE_WEIGHTS", "4:1.0,8:0.75,15:0.25"))
+# (5 of 6 months picked 0.75 at 5-8 and 0.25 or 0.5 at 9-15) -- until FORECAST
+# ALONE (above): 1.0 to 11 days, then history.
+MODEL_GUIDE_WEIGHTS_FITTED = "4:1.0,8:0.75,15:0.25"
+MODEL_GUIDE_WEIGHTS = _parse_lead_weights(os.environ.get(
+    "RMM_MODEL_GUIDE_WEIGHTS", "11:1.0" if FORECAST_ALONE else MODEL_GUIDE_WEIGHTS_FITTED))
 MODEL_GUIDE_SCALE = _env_float("RMM_MODEL_GUIDE_SCALE", 1.0)
 MODEL_GUIDE_SIGMA = _env_float("RMM_MODEL_GUIDE_SIGMA", 0.5)
 # a model's hours past this many from the series start are dropped (the day is
