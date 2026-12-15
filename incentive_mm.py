@@ -7272,6 +7272,33 @@ ORDER_GROUPS = os.environ.get("IMM_ORDER_GROUPS", "on").strip().lower()
 if ORDER_GROUPS not in ("on", "off"):
     ORDER_GROUPS = "off"
 ORDER_GROUP_LIMIT = max(1, _env_int("IMM_ORDER_GROUP_LIMIT", 20))
+# AN EXCLUSIVE EVENT IS ONE GROUP (Jack 2026-12-14: "Build it", to "Build
+# per-event order groups for exclusive events?"). In an event Kalshi marks
+# mutually exclusive, our bid on one outcome and our ask on another are the
+# same bet (A wins = B loses), and a taker who knows hits both in the same
+# second. So such an event's orders, BOTH sides, share one group per shard
+# (key "event|both|shard"): the fill that passes the limit cancels the other
+# outcomes' asks too. An event whose flag is not read yet counts as
+# exclusive, as the breakers treat it (THE HIT SIDE ONLY); an event Kalshi
+# does not mark exclusive stays by side. Orders already resting stay in the
+# group they joined (an amend keeps membership) until they are replaced, as
+# at the 12/12 split; a read that finds the event not exclusive sends its
+# next orders to side groups the same way. The flag is read
+# (_refresh_event_excl) while this is on, whatever IMM_BREAKER_KEEP_SIDE says.
+# Replay, 11/11 - 12/12 13:07Z (31.5 days before any group, so removal is
+# the whole counterfactual; limit 20, the side back in 60 s; same-second
+# fills count, since live, 0 of 558 triggers to 12/15 had a grouped fill
+# after it): in exclusive events of 3+ markets one group per event removes 9
+# fills by side keeps -- +$50.5 at 4 h / +$267.6 at 24 h, two KXGOODREADS
+# fills on 11/27 being $264 of it -- for $1.8-3.6 of reward the other side's
+# dark minute gives up (MODELLED, est_dollars_per_day / 2). 2-market
+# exclusive events had no follow-on fill of ours within 5 min.
+#    IMM_ORDER_GROUP_EXCL_EVENT=on (default) | off -- off = by side in every
+#                                                    event, as 12/12-12/14
+ORDER_GROUP_EXCL_EVENT = os.environ.get(
+    "IMM_ORDER_GROUP_EXCL_EVENT", "on").strip().lower()
+if ORDER_GROUP_EXCL_EVENT not in ("on", "off"):
+    ORDER_GROUP_EXCL_EVENT = "off"
 ORDER_GROUP_AUDIT_SECS = max(0.0, _env_float("IMM_ORDER_GROUP_AUDIT_SECS", 600.0))
 ORDER_GROUP_AUDIT_N = max(0, _env_int("IMM_ORDER_GROUP_AUDIT_N", 10))
 ORDER_GROUP_RETRY_SECS = 300.0     # a key whose group create failed waits this long
@@ -43372,7 +43399,9 @@ class IncentiveMarketMaker:
     def _og_key(self, ticker: str, side: str) -> Optional[Tuple[str, int]]:
         """The order group a quote on `ticker`'s `side` (bid / ask) joins, as
         ("event|side|shard", shard) -- one event's bids together, its asks
-        together (Jack 2026-12-12: "Yes, split by side") -- or None: groups
+        together (Jack 2026-12-12: "Yes, split by side") -- or, in an event
+        Kalshi marks mutually exclusive or not read yet, ("event|both|shard",
+        shard): both sides in one (ORDER_GROUP_EXCL_EVENT) -- or None: groups
         off, a dry run, no side, a series the sweep breaker exempts
         (mentions), a market whose shard no read has named yet."""
         side = str(side or "").lower()
@@ -43384,7 +43413,10 @@ class IncentiveMarketMaker:
         shard = self._ticker_shard.get(ticker)
         if shard is None:
             return None
-        return f"{self._event_of(ticker)}|{side}|{int(shard)}", int(shard)
+        ev = self._event_of(ticker)
+        if ORDER_GROUP_EXCL_EVENT == "on" and self._event_exclusive(ev) is not False:
+            return f"{ev}|both|{int(shard)}", int(shard)
+        return f"{ev}|{side}|{int(shard)}", int(shard)
 
     def _og_for(self, ticker: str, side: str, now_ts: float) -> Optional[str]:
         """The live group id for `ticker`'s event, `side` and shard, made on
@@ -43664,7 +43696,9 @@ class IncentiveMarketMaker:
         if self._cash_pause and self._cash_waiting(q, time.time()):
             return False       # its shard just refused one this costly for cash
         # ORDER GROUPS (2026-12-12): the order joins its event's group for its
-        # side (made on first use); None = sent without one, as before
+        # side -- both sides' one in an exclusive or unread event
+        # (ORDER_GROUP_EXCL_EVENT) -- made on first use; None = sent without
+        # one, as before
         og_gid = self._og_for(q.ticker, q.book_side, time.time())
         if og_gid:
             kwargs["order_group_id"] = og_gid
@@ -44808,8 +44842,11 @@ class IncentiveMarketMaker:
         """Read Kalshi's mutually_exclusive flag for the events we rest in or
         quote that are not read yet, EVENT_EXCL_READS at most, and write the
         file when one changed. An unread event's tape trips pull both sides on
-        its other markets meanwhile. Never raises."""
-        if BREAKER_KEEP_SIDE != "on" or EVENT_EXCL_READS <= 0:
+        its other markets meanwhile, and its orders share one group
+        (ORDER_GROUP_EXCL_EVENT). Read while either rule is on. Never raises."""
+        if EVENT_EXCL_READS <= 0 or not (
+                BREAKER_KEEP_SIDE == "on"
+                or (ORDER_GROUPS == "on" and ORDER_GROUP_EXCL_EVENT == "on")):
             return
         try:
             evs = {self._event_of(str(o.get("ticker") or ""))
@@ -60420,7 +60457,9 @@ class IncentiveMarketMaker:
             out["order_groups"] = dict(
                 self._og_st, on=ORDER_GROUPS, limit=ORDER_GROUP_LIMIT,
                 live_groups=len(self._og), dead_pending=len(self._og_dead),
-                members=len(self._og_members), amended=len(self._og_amended))
+                members=len(self._og_members), amended=len(self._og_amended),
+                excl_event=ORDER_GROUP_EXCL_EVENT,
+                both_groups=sum(1 for k in self._og if "|both|" in k))
             out["fast_pull"] = dict(
                 self._pull_st, batch=PULL_BATCH,
                 tokens_per_sec=PULL_TOKENS_PER_SEC,
@@ -63691,7 +63730,12 @@ class IncentiveMarketMaker:
                f" -- each event's orders join one Kalshi order group per side "
                f"(bids together, asks together) and shard; past "
                f"{ORDER_GROUP_LIMIT} contracts filled in 15 s Kalshi cancels that "
-               f"side's orders, and the next one opens a fresh group; mention series "
+               f"side's orders, and the next one opens a fresh group; "
+               + ("an event Kalshi marks mutually exclusive, or not read yet, puts "
+                  "both sides in one group (IMM_ORDER_GROUP_EXCL_EVENT=off: by side "
+                  "everywhere); " if ORDER_GROUP_EXCL_EVENT == "on" else
+                  "by side in every event (IMM_ORDER_GROUP_EXCL_EVENT=off); ")
+               + f"mention series "
                f"and markets of unknown shard go without; ws_ogroup_<date>.jsonl; "
                f"amend audit every {ORDER_GROUP_AUDIT_SECS / 60:g} min; "
                f"IMM_ORDER_GROUPS=off restores the old send"
