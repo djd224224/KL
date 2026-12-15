@@ -32891,7 +32891,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # +1 2026-12-07: the first-snow guard's stand-aside (KXFIRSTSNOWCHI)
         # +1 2026-12-09: the crypto touch near-spot holdout (CRYPTO_TOUCH_NEAR)
         # +1 2026-12-09: the crypto open family's fair gate (CRYPTO_OPEN_FAIR)
-        self.assertEqual(len(conts), 73)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # +1 2026-12-14: the Pyth hit family's gate (HIT_FAMILY)
+        self.assertEqual(len(conts), 74)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -43924,6 +43925,199 @@ class TestIndexTouchEstimate(unittest.TestCase):
                       for o in bot.state.sim_orders.values()
                       if o["ticker"] == self.T and 1 < o["yes_price"] < 99)
         self.assertEqual(rest, [("ask", 51, 40)])
+
+
+class TestHitFamily(unittest.TestCase):
+    """THE PYTH HIT FAMILY (Jack 2026-12-14: "KXWHENWTIHIT-90-14DEC261700,
+    KXGOLDHIT-30DEC272359-3500V3850, KXSILVERHIT-30DEC272359-40V45 autoquote this shaped
+    family, and build fairs, preferably based on the exact source data that determines the
+    outcome"): the seven KX...HIT series by name -- a new one once hit_fair reads a market of
+    it -- at 1-99c, out an hour before the close, every rung inside hit_gate's limits
+    through the index touch caps; the gate fails closed. Fixture: a far gold race on
+    TestCpiFairGate's 49x51 book."""
+
+    T = "KXGOLDHIT-30DEC682359-3500V3850-YES"
+    EV = "KXGOLDHIT-30DEC682359-3500V3850"
+    PATH = "Pyth hit family (hit_fair)"
+    _bot, _quotes = TestCpiFairGate._bot, TestCpiFairGate._quotes
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        import hit_fair
+        self._saved = dict(imm._hit_state)
+        imm._hit_state.update(snap=None, mod=hit_fair, seen=set(), known=set())
+        self._ov = {s: v for s, v in imm.SERIES_OVERRIDES.items() if s.endswith("HIT")}
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "ALLOWLIST_ONLY", True),
+                   mock.patch.object(hit_fair, "release_window", lambda t, k: None)):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._hit_state.clear()
+        imm._hit_state.update(self._saved)
+        for s in [s for s in imm.SERIES_OVERRIDES if s.endswith("HIT")]:
+            del imm.SERIES_OVERRIDES[s]
+        imm.SERIES_OVERRIDES.update(self._ov)
+        _clean_persist()
+
+    def _snap(self, now=None, **kw):
+        now = time.time() if now is None else now
+        e = {"series": "KXGOLDHIT", "feed": "GOLD", "shape": "race", "p": 0.50, "p_lo": 0.48,
+             "p_hi": 0.52, "bid_max": 46, "ask_min": 54, "spot": 3670.0, "spot_ts": now,
+             "dist_pct": 4.7, "why": None}
+        e.update(kw)
+        snap = {"checked_ts": now, "feeds": {"GOLD": {"spot": 3670.0, "hold_until": None}},
+                "markets": {self.T: e}, "errors": []}
+        imm._hit_state["snap"] = snap
+        return snap
+
+    def test_wiring(self):
+        A = IncentiveMarketMaker._allowed
+        for s_ in ("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
+                   "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT"):
+            self.assertTrue(imm.hit_series(s_), s_)
+            self.assertEqual(imm.fair_gate_of(s_), "hit family", s_)
+            t = f"{s_}-30DEC682359-1V2-YES"
+            self.assertTrue(A(t), s_)
+            self.assertEqual(IncentiveMarketMaker.admission_paths(t), [self.PATH], s_)
+            ov = imm.SERIES_OVERRIDES[s_]
+            self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min,
+                              ov.safe_join, ov.size_mult), (1, 99, 60, False, None), s_)
+        # the scan's own live-feed exclusions stay (KXGOLD..., the 15-minute series)
+        for s_ in ("KXGOLD15M", "KXGOLD", "KXGOLDHITX", "KXHITLIST", "XKXGOLDHIT"):
+            self.assertFalse(imm.hit_series(s_), s_)
+            self.assertNotIn(self.PATH, IncentiveMarketMaker.admission_paths(f"{s_}-26DEC31-1"), s_)
+        with mock.patch.object(imm, "HIT_FAMILY", False):
+            self.assertFalse(imm.hit_series("KXGOLDHIT"))
+            self.assertFalse(A(self.T))
+        for k in ("HIT_FAMILY", "HIT_TTL_SECS", "HIT_REFRESH_SECS", "HIT_CUTOFF_FROM_CLOSE_MIN"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.HIT_TTL_SECS, imm.HIT_REFRESH_SECS, imm.HIT_CUTOFF_FROM_CLOSE_MIN),
+                         (60, 20, 60))
+        import imm_risk_controls
+        self.assertIn("hit_fair", imm_risk_controls.GATE_GUARDS)
+        self.assertEqual(imm_risk_controls.GUARD_LABELS["hit_fair"], "Pyth hit family")
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="hit-fair"', src)
+        self.assertIn("ht_why, ht_in, itc_caps = hit_gate(t, now_ts)", src)
+        self.assertIn('_hit_state["known"] = ', src)
+        self.assertIn('self._gskip(t, "hit_fair"', src)
+
+    def test_an_hour_before_the_close(self):
+        # a when-hit ticker carries its LISTING date, not its deadline: the close sets it
+        ev = "KXWHENWTIHIT-90-14DEC681700"
+        close = datetime(2069, 5, 1, 4, tzinfo=timezone.utc)
+        cutoff, _src = imm.trade_cutoff_source(ev, None, close)
+        self.assertEqual(imm.apply_series_cutoff_adjustments("KXWHENWTIHIT", ev, cutoff, close),
+                         close - timedelta(minutes=60))
+
+    def test_a_new_series_joins_once_read(self):
+        A = IncentiveMarketMaker._allowed
+        t = "KXCOPPERHIT-30DEC682359-5V6-YES"
+        self.assertFalse(A(t))                               # met, not yet read
+        self.assertIn("KXCOPPERHIT", imm._hit_state["seen"])  # ...handed to the refresher
+        self.assertNotIn("KXCOPPERHIT", imm.SERIES_OVERRIDES)
+        imm.SERIES_OVERRIDES["KXCOPPERHIT"] = imm.SeriesOverride(size_mult=2.0)
+        imm._hit_state["known"] = {"KXCOPPERHIT"}             # a market of it reads
+        self.assertTrue(A(t))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(t), [self.PATH])
+        ov = imm.SERIES_OVERRIDES["KXCOPPERHIT"]
+        # the family's band and cutoff on top of the override already there
+        self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min,
+                          ov.size_mult), (1, 99, 60, 2.0))
+        self.assertEqual(imm.fair_gate_of("KXCOPPERHIT"), "hit family")
+
+    def test_the_gate_fails_closed_and_caps(self):
+        now = time.time()
+        g = imm.hit_gate
+        why, inp, caps = g(self.T, now)
+        self.assertEqual((inp["reason"], caps), ("no_read", None))
+        self._snap(now)
+        why, inp, caps = g(self.T, now)
+        self.assertEqual((why, caps), ("", (46, 54)))
+        self.assertEqual(inp["fair"], 50.0)
+        self.assertEqual(g("KXGOLDHIT-30DEC682359-3400V3900-YES", now)[1]["reason"], "no_market")
+        # a stale perp read
+        self._snap(now - imm.HIT_TTL_SECS - 5)
+        self.assertEqual(g(self.T, now)[1]["reason"], "stale")
+        # the feed's jump hold
+        snap = self._snap(now)
+        snap["feeds"]["GOLD"]["hold_until"] = now + 120
+        self.assertEqual(g(self.T, now)[1]["reason"], "jump_hold")
+        # a release window
+        self._snap(now)
+        with mock.patch.object(imm._hit_state["mod"], "release_window",
+                               lambda t, k: "US data window 08:25-08:45 ET"):
+            self.assertEqual(g(self.T, now)[1]["reason"], "release")
+        # the market's own stand-asides (near / through / touched / early close / decided)
+        self._snap(now, why="gold 3,510.00 within 0.35 daily sigma (0.53%) of a price")
+        self.assertEqual(g(self.T, now)[1]["reason"], "market")
+        # a market the module could not price
+        imm._hit_state["snap"]["markets"][self.T] = {"series": "KXGOLDHIT", "feed": "GOLD",
+                                                     "err": "no vol yet"}
+        self.assertEqual(g(self.T, now)[1]["reason"], "model")
+        # no side inside 1-99c; one side only
+        self._snap(now, bid_max=0, ask_min=100)
+        self.assertEqual(g(self.T, now)[1]["reason"], "decided")
+        self._snap(now, bid_max=0, ask_min=7)
+        self.assertEqual(g(self.T, now)[2], (None, 7))
+
+    def test_a_cycle_rests_inside_the_limits_and_stands_aside(self):
+        pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+        bot = self._bot()
+        self._snap(bid_max=47, ask_min=53)
+        bot.run_cycle()
+        q = [(s_, px) for s_, px in self._quotes(bot) if px not in pads]
+        self.assertTrue(q, "nothing rested")
+        self.assertTrue(all(px <= 47 for s_, px in q if s_ == "bid"), q)
+        self.assertTrue(all(px >= 53 for s_, px in q if s_ == "ask"), q)
+        self.assertEqual({s_ for s_, _px in q}, {"bid", "ask"})
+        # near a price: everything cancels
+        self._snap(why="gold 3,510.00 within 0.35 daily sigma (0.53%) of a price")
+        bot.run_cycle()
+        self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
+        self.assertIn(self.T, bot._hit_stood)
+        # back: it rests again
+        self._snap(bid_max=47, ask_min=53)
+        bot.run_cycle()
+        self.assertTrue([x for x in self._quotes(bot) if x[1] not in pads])
+        self.assertNotIn(self.T, bot._hit_stood)
+        # no read at all: nothing rests (fails closed)
+        _clean_persist()
+        bot = self._bot()
+        imm._hit_state["snap"] = None
+        bot.run_cycle()
+        self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
+
+    def test_the_estimate_scores_what_the_gate_lets_rest(self):
+        def est(**kw):
+            bot = self._bot()
+            meta = imm.MarketMeta(
+                ticker=self.T, event_ticker=self.EV, series="KXGOLDHIT",
+                dollars_per_day=20.0, program_end=None, target_size=1000.0,
+                discount_factor=0.5, cutoff=None,
+                close_time=datetime.now(timezone.utc) + timedelta(days=30),
+                mid_cents=50.0, spread_cents=2, volume=500.0)
+            if kw.pop("read", True):
+                self._snap(**kw)
+            else:
+                imm._hit_state["snap"] = None
+            self.assertTrue(bot._estimate_candidate_yield(meta, []))
+            return meta.est_frac
+        with mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0), \
+                mock.patch.object(imm, "EARN_ONLY_MODE", _EARN_ONLY_CODE_DEFAULT):
+            both = est(bid_max=49, ask_min=51)
+            self.assertGreater(both, 0.0)
+            self.assertAlmostEqual(est(bid_max=0, ask_min=51), both / 2, places=9)
+            self.assertEqual(est(why="gold through a price"), 0.0)
+            self.assertEqual(est(read=False), 0.0)
 
 
 class TestIndexEventRoom(unittest.TestCase):
