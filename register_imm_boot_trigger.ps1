@@ -68,10 +68,22 @@ $settings = $task.Settings
 $action = $task.Actions
 $logon = $task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }
 
+# AN EMPTY DESCRIPTION IS NOT A DESCRIPTION (2026-12-15). "KL incentive_mm" carries none, and
+# Register-ScheduledTask REJECTS -Description "" ("the argument is null or empty") -- so
+# passing the task's own description straight through failed after every guard had passed.
+# The parameter is only supplied when there is something to supply; the arm path, which is
+# changing what the task means, writes one when the task has none.
+function New-RegArgs([object]$Trigger, [object]$Principal, [string]$Desc) {
+    $a = @{ TaskName = $TaskName; Force = $true; Action = $action; Trigger = $Trigger
+            Principal = $Principal; Settings = $settings }
+    if (-not [string]::IsNullOrWhiteSpace($Desc)) { $a.Description = $Desc }
+    return $a
+}
+
 if ($Revert) {
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $TaskName -Force -Action $action -Trigger $logon `
-        -Principal $principal -Settings $settings -Description $task.Description | Out-Null
+    $reg = New-RegArgs $logon $principal $task.Description
+    Register-ScheduledTask @reg | Out-Null
     Write-Host "reverted '$TaskName': Interactive, logon trigger only (today's behaviour)."
     Write-Host "The bot is NOT restarted; this only changes how it starts next time."
     Done 0
@@ -107,8 +119,15 @@ if (-not $Force) {
 $atBoot = New-ScheduledTaskTrigger -AtStartup
 $atBoot.Delay = "PT3M"      # let the network and Tailscale come up first
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited
-Register-ScheduledTask -TaskName $TaskName -Force -Action $action -Trigger @($logon, $atBoot) `
-    -Principal $principal -Settings $settings -Description $task.Description | Out-Null
+$desc = $task.Description
+if ([string]::IsNullOrWhiteSpace($desc)) {
+    $desc = "The IMM bot. S4U with a boot trigger (2026-12-15) so the box recovers from a " +
+            "restart with nobody logged on -- every other KL task waits for an interactive " +
+            "logon. Proven by 'KL imm boot-probe' before this was armed. " +
+            "Revert: register_imm_boot_trigger.ps1 -Revert"
+}
+$reg = New-RegArgs @($logon, $atBoot) $principal $desc
+Register-ScheduledTask @reg | Out-Null
 Write-Host "'$TaskName' now starts at boot (3 min in) as well as at logon, S4U."
 Write-Host "The running bot is untouched -- this only changes how the next start happens."
 Write-Host "Revert with:  .\register_imm_boot_trigger.ps1 -Revert"
