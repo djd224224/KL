@@ -20634,6 +20634,7 @@ _CONFIG_CODE_KNOBS = (
     "HIT_CUTOFF_FROM_CLOSE_MIN",
     "FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS",         # KXFEAR (2026-12-15)
     "FEAR_REFRESH_SECS", "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS",
+    "FEAR_SIZE_MULT",                                      # x2 (2026-12-15)
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -29301,7 +29302,12 @@ def hit_gate(ticker: str, now_ts: float
 #   PRICES: the drought shape (TEN CENTS): a side follows the book while its touch is
 #     within FEAR_TOL_CENTS of the fair, capped at fair +/- that past it (fair_band_verdict),
 #     and every rung, an exit too, within it (fear_bounds, the quote loop's clamp).
-# 1-99c (the tails too), the bot's normal sizes and caps. Off: IMM_FEAR_FAMILY=0 (the
+#   SIZE x FEAR_SIZE_MULT (Jack 2026-12-15: "quote at 2x", after the 12/15 question of
+#     what size lifts DEC24 over the $1 floor -- x1.4-2 at the 7-day cutoff): the family
+#     override's size_mult, the mention x1.5 wire (applied_mention_mult), so the rungs, the
+#     per-market and per-event caps, the skew knees and the payout-floor projection all scale
+#     together; the hour and side multipliers stack on top. IMM_FEAR_SIZE_MULT=1 reverts.
+# 1-99c (the tails too), the bot's normal caps x the size. Off: IMM_FEAR_FAMILY=0 (the
 # recorder keeps running unless IMM_FEAR_RECORD=0; env = task restart).
 FEAR_FAMILY = os.environ.get("IMM_FEAR_FAMILY", "1") == "1"
 FEAR_RECORD = os.environ.get("IMM_FEAR_RECORD", "1") == "1"
@@ -29310,6 +29316,7 @@ FEAR_TTL_SECS = _env_int("IMM_FEAR_TTL_SECS", 120)
 FEAR_REFRESH_SECS = _env_int("IMM_FEAR_REFRESH_SECS", 30)
 FEAR_TOL_CENTS = _env_int("IMM_FEAR_TOL_CENTS", 10)
 FEAR_CUTOFF_DAYS = _env_float("IMM_FEAR_CUTOFF_DAYS", 5.0)   # fear_fair.CUTOFF_DAYS: same var, same default
+FEAR_SIZE_MULT = _env_float("IMM_FEAR_SIZE_MULT", 2.0)       # x2 (Jack 2026-12-15: "quote at 2x")
 FEAR_PRICE_MIN = 1
 FEAR_PRICE_MAX = 99
 FEAR_FAIR_FILE = os.environ.get("IMM_FEAR_FAIR_FILE", os.path.join(STATUS_DIR, "fear_fair.json"))
@@ -29320,10 +29327,12 @@ _fear_state: dict = {"snap": None, "mod": None}
 
 def _fear_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
     """The family's override on top of whatever else the series' says: 1-99c, out at the
-    print less FEAR_CUTOFF_DAYS (the ticker date's midnight + 16 h - the days)."""
+    print less FEAR_CUTOFF_DAYS (the ticker date's midnight + 16 h - the days), x
+    FEAR_SIZE_MULT on the global geometry."""
     return replace(prior or SeriesOverride(), price_min_cents=FEAR_PRICE_MIN,
                    price_max_cents=FEAR_PRICE_MAX,
-                   event_day_cutoff_et=(16 - int(round(24.0 * FEAR_CUTOFF_DAYS)), 0))
+                   event_day_cutoff_et=(16 - int(round(24.0 * FEAR_CUTOFF_DAYS)), 0),
+                   size_mult=FEAR_SIZE_MULT)
 
 
 if FEAR_FAMILY:
@@ -29345,8 +29354,9 @@ def fear_admit(series: str, ticker: str) -> bool:
     want = _fear_override(prior)
     if prior != want:
         SERIES_OVERRIDES[series] = want
-        log(f"[IMM] fear family {series}: joins on its name (1-99c, out {FEAR_CUTOFF_DAYS:g} d "
-            f"before the print, every rung within {FEAR_TOL_CENTS}c of fear_fair's fair)")
+        log(f"[IMM] fear family {series}: joins on its name (1-99c, x{FEAR_SIZE_MULT:g}, out "
+            f"{FEAR_CUTOFF_DAYS:g} d before the print, every rung within {FEAR_TOL_CENTS}c of "
+            f"fear_fair's fair)")
     return True
 
 
@@ -63542,7 +63552,7 @@ class IncentiveMarketMaker:
                 f"Thursday map release until the map is in), out {DROUGHT_CUTOFF_DAYS:g} d "
                 f"before its window; every rung within {DROUGHT_TOL_CENTS}c of the fair")
         if FEAR_FAMILY:
-            log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, normal sizes, on "
+            log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, x{FEAR_SIZE_MULT:g} size, on "
                 f"fear_fair's CNN fair (thread fear-fair every {FEAR_REFRESH_SECS}s, read "
                 f"under {FEAR_TTL_SECS}s old), out {FEAR_CUTOFF_DAYS:g} d before each print "
                 f"(never a trading day of its week), every rung within {FEAR_TOL_CENTS}c of the fair; stands "
