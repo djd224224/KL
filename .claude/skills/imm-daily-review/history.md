@@ -4,6 +4,7 @@ Standing decisions, then dated lessons, newest last. Sessions promote durable li
 
 ## Standing decisions (Jack)
 
+- **12/14, a second longshot trial (Jack: "Yes, build it",** to "Should I build a second longshot trial on the departures and headliner series (1-2c, \$50 a market, its own \$300 stop, skipping markets already decided)?"). KXTRUMPADMINLEAVE (one person decides: allowed in a cheap book, his 12/10 rule) and KXHEADLINE, to 12/31 ET. Its 1b and 1c rows are its record; the review calls it daily like any running test.
 - **12/14, running tests reviewed every day (Jack: "is the bot coming up with new ideas to test? and suggestions on improving the existing test? it should"),** after he asked why the cheap-side books, the nights pilot and the foot traffic trial never came up in the review.
   - **The gap:** the review offered 20 farming ideas 11/27-12/11 (most of them night-family members) and none on 12/12-12/13, and no lever looked at the tests already running. The trial had no 1b row (its markets fell into Carbon Arc consumer), no rule raised its 12/16 end, and the 12/13 review judged the nights x6 step inside a cluster and called it "worked" while its own readout read -\$20.56/day.
   - **Built:** the trial's 1b row; a section 0 flag 3 days before any strategy's end; a size step's own verdict (section 0 flag, the SIZE STEP row note); section 1c (each running test, and what the bot sat out on price) with findings.json `tests` / `tests_next`, put's TESTS CHECK and the email's Running tests block.

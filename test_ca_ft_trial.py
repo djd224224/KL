@@ -173,6 +173,107 @@ class TestScope(unittest.TestCase):
         self.assertAlmostEqual(out[T]["pd"], 100.0)                        # $700 over 7 days
 
 
+class TestTheDecidedGuard(unittest.TestCase):
+    """THE DECIDED GUARD (THE LONGSHOT TRIAL; Jack 2026-12-14: "skipping markets already
+    decided"), on Kalshi's own market record."""
+    NOW = datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc)
+
+    def m(self, **kw):
+        base = {"ticker": "KXHEADLINE-BOS27DEC31-ZAC", "status": "active", "result": "",
+                "close_time": "2027-12-31T04:59:00Z", "previous_yes_bid_dollars": "0.0100",
+                "previous_yes_ask_dollars": "0.0200", "last_price_dollars": "0.0100",
+                "previous_price_dollars": "0.0100", "volume_24h_fp": "0.00"}
+        base.update(kw)
+        return base
+
+    def test_what_reads_decided(self):
+        w = F.decided_why
+        self.assertEqual(w(self.m(), self.NOW, 1.5), "")
+        self.assertEqual(w({}, self.NOW), "")
+        self.assertEqual(w(self.m(result="no"), self.NOW, 1.5), "result no")
+        self.assertEqual(w(self.m(close_time="2026-12-20T04:59:00Z"), self.NOW, 1.5), "closes in 5.1 days")
+        left = self.m(previous_yes_bid_dollars="0.1200", previous_yes_ask_dollars="0.1300")
+        self.assertEqual(w(left, self.NOW, 1.5), "left the band: its mid 24 h ago was 12.5c")
+        self.assertEqual(w(left, self.NOW, None), "left the band: its mid 24 h ago was 12.5c")  # one-sided now
+        self.assertEqual(w(left, self.NOW, 14.0), "")          # in the band now too: the lister's "in band"
+        self.assertEqual(w(self.m(previous_yes_bid_dollars="0.0000", previous_yes_ask_dollars="0.1300"),
+                           self.NOW, 1.5), "")                  # a side empty 24 h ago: no read
+        moved = self.m(last_price_dollars="0.0200", previous_price_dollars="0.0800", volume_24h_fp="3000.00")
+        self.assertEqual(w(moved, self.NOW, 1.5), "moved -6c in 24 h")
+        moved["volume_24h_fp"] = "0.00"                          # no trade in 24 h: a stale last price
+        self.assertEqual(w(moved, self.NOW, 1.5), "")
+
+    def test_decide_drops_a_decided_market_held_or_not(self):
+        pr = TestDecide.PR
+        mid = F.book_mid(LONG, [])
+        listed = {T: {"side": "no", "px": 2, "size": 1000, "stop": "2026-12-13T05:00:00Z"}}
+        done = self.m(result="yes")
+        for held in (0.0, -1000.0):
+            e, why = F.decide(T, listed, pr, LONG, [], [], set(), held, mid, TestDecide.NOW,
+                              args(decided=True), 0.01, market=done)
+            self.assertEqual((e, why), (None, "decided (result yes)"), held)
+        # the foot traffic trial (no guard): held, it stays as listed
+        e, why = F.decide(T, listed, pr, LONG, [], [], set(), -1000.0, mid, TestDecide.NOW, args(), 0.01,
+                          market=done)
+        self.assertEqual(why, "held: kept as listed to its stop")
+        # undecided: it lists as before
+        e, why = F.decide(T, {}, pr, LONG, [], [], set(), 0.0, mid, TestDecide.NOW, args(decided=True), 0.01,
+                          market=self.m())
+        self.assertEqual(why, "LIST")
+
+
+class TestTheLongshotTrial(unittest.TestCase):
+    """THE LONGSHOT TRIAL's lister: its scope, its list, its log folder, its end and its task."""
+
+    def test_its_profile_and_scope(self):
+        try:
+            p = F.use("ls")
+            self.assertTrue(F.OUT_DIR.endswith(os.path.join("run-logs", "ls-trial")))
+            self.assertEqual(F.HISTORY, os.path.join(F.OUT_DIR, "list_history.jsonl"))
+            self.assertEqual(F.LOCK, os.path.join(F.OUT_DIR, "lister.lock"))
+            self.assertEqual(p["path"](), imm.ls_trial_path())
+            self.assertTrue(p["decided"])
+        finally:
+            F.use("ca")
+        self.assertTrue(F.OUT_DIR.endswith(os.path.join("run-logs", "ca-ft-trial")))
+        self.assertFalse(F.PROFILES["ca"]["decided"])
+        self.assertTrue(F.ls_in_scope("KXTRUMPADMINLEAVE-26DEC31-DCOL"))
+        self.assertTrue(F.ls_in_scope("KXHEADLINE-BOS27DEC31-ZAC"))
+        self.assertFalse(F.ls_in_scope(T))
+
+    def test_its_end_and_its_task(self):
+        self.assertEqual(F.LS_UNTIL, "2027-01-01T05:00:00Z")
+        here = os.path.dirname(os.path.abspath(F.__file__))
+        with open(os.path.join(here, "register_ls_trial.ps1"), encoding="utf-8") as fh:
+            ps = fh.read()
+        end = datetime.fromisoformat(F.LS_UNTIL.replace("Z", "+00:00")).astimezone(imm.ET).replace(tzinfo=None)
+        lst = datetime.fromisoformat(ps.split('$listEnd = Get-Date "')[1].split('"')[0])
+        self.assertTrue(timedelta(0) <= lst - end <= timedelta(hours=2), (lst, end))
+        self.assertIn('-TaskName "KL ls-trial"', ps)
+        self.assertIn("run_ls_trial_hidden.vbs", ps)
+        with open(os.path.join(here, "run_ls_trial_hidden.vbs"), encoding="utf-8") as fh:
+            vbs = fh.read()
+        self.assertIn('ca_ft_trial.py"""" --trial ls --write', vbs)
+        self.assertIn(r"run-logs\ls-trial\lister-task.log", vbs)
+
+    def test_main_runs_it_to_its_own_end_and_cap(self):
+        d = tempfile.mkdtemp(prefix="ls_trial_main_")
+        seen = {}
+        try:
+            with mock.patch.object(F, "HERE", d), \
+                    mock.patch.object(F, "run", lambda a: seen.setdefault("a", a) and 0):
+                F.main(["--trial", "ls", "--max-usd", "200"])
+                lock = F.LOCK
+        finally:
+            F.use("ca")
+            shutil.rmtree(d, ignore_errors=True)
+        a = seen["a"]
+        self.assertEqual((a.trial, a.until, a.decided, a.max_usd),
+                         ("ls", F.LS_UNTIL, True, imm.LS_TRIAL_MAX_USD))
+        self.assertTrue(lock.startswith(d))
+        self.assertFalse(os.path.exists(lock))
+
+
 class TestRun(unittest.TestCase):
     """run(): the whole pass against stubbed reads, writing to a temp dir."""
 
@@ -282,6 +383,25 @@ class TestRun(unittest.TestCase):
             doc = json.load(fh)
         self.assertEqual((doc["stop"], sorted(doc["markets"])), (later, [T]))
         self.assertIn(f"until {later}", doc["last_write"])
+
+    def test_the_longshot_trial_writes_its_own_list_and_skips_decided(self):
+        def rd(path, params=None):
+            if path == "/markets":
+                return {"markets": [dict({"ticker": t, "status": "active"},
+                                         **({"result": "no"} if t == T2 else {}))
+                                    for t in params["tickers"].split(",")]}
+            return self.books.get(path.split("/")[2])
+        self.books[T2] = LONG
+        other = os.path.join(self.dir, "not_this_one.json")
+        with mock.patch.object(cs, "rd", rd), mock.patch.object(imm, "ls_trial_path", lambda: self.path), \
+                mock.patch.object(imm, "ca_trial_path", lambda: other):
+            self.assertEqual(F.run(args(trial="ls", decided=True)), 0)
+        self.assertEqual(sorted(self.listed()), [T])                 # T2 carries a result
+        self.assertFalse(os.path.exists(other))
+        with open(os.path.join(self.dir, "lister.log"), encoding="utf-8") as fh:
+            log = fh.read()
+        self.assertIn("ca_ft_trial --trial ls: 1 listed", log)
+        self.assertIn("'decided': 1", log)
 
     def test_dry_writes_nothing(self):
         self.assertEqual(F.run(args(write=False)), 0)

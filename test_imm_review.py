@@ -7153,6 +7153,31 @@ class TrialRowAndEndingTests(BooksTests):
             self.assertFalse([x for x in rv.book_flags(DAY, {"books": bk}) if x["fingerprint"].startswith(
                 "book:ending")], stop)
 
+    def test_the_longshot_trial_has_its_own_row(self):
+        # THE LONGSHOT TRIAL (Jack 2026-12-14: "Yes, build it"): its own row from its own
+        # list history, after the foot traffic trial's (the bot loads its list first)
+        L1, L2 = "KXTRUMPADMINLEAVE-26DEC31-DCOL", "KXHEADLINE-BOS27DEC31-ZAC"
+        e = {"side": "yes", "px": 2, "size": 1000, "stop": "2026-11-27T05:00:00Z"}
+        self.jsonl(os.path.join("..", "ls-trial", "list_history.jsonl"), [
+            {"at": "2026-11-24T09:00:00Z", "markets": {L1: e, L2: e, self.MCD: e}}])
+        self.write("longshot_trial.json", json.dumps({"stop": "2026-12-31T05:00:00Z", "markets": {L1: e}}))
+        self.archive(DAY, dict(self.rows, **{self.MCD: _row(rew=1.5, pnl=0.2), self.BK: _row(rew=0.5),
+                                             L1: _row(rew=0.7, pnl=-0.1), L2: _row(rew=0.2)}))
+        rv._BOOK_MEMO.clear()
+        with mock.patch.object(rv, "program_lives", return_value=self.lives):
+            bk = self.books()
+        by = {r["key"]: r for r in bk["strategies"]}
+        ls = by["ls-trial"]
+        self.assertEqual((ls["label"], ls["kind"], ls["status"], ls["day"]["markets"], round(ls["day"]["rew"], 2)),
+                         ("Longshot trial", "trial", "live", 2, 0.9))
+        self.assertEqual(by["ca-trial"]["day"]["markets"], 2)          # MCD stays the foot traffic trial's
+        self.assertIn("1 listed now, to Dec 30 ET (12-31 05:00Z)", ls["how"])
+        self.assertTrue(bk["tie"]["ok"])
+        self.assertEqual(rv.TEST_STOP_RULES["ls-trial"][:22], "no rung of its rests o")
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_LS_TRIAL": "0"}):
+            rv._BOOK_MEMO.clear()
+            self.assertNotIn("ls-trial", [sp["key"] for sp in rv.book_specs(DAY)])
+
     def test_the_nights_pilot_ending_flags_too_and_the_row_can_be_off(self):
         self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-26 05:00:00+00:00"}))
         self.write("ca_cheap_trial.json", json.dumps({"stop": "2026-12-31T05:00:00Z", "markets": {}}))
