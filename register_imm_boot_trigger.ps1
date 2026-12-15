@@ -30,17 +30,39 @@ param(
     [switch]$Force      # skip the probe gate (say why in chat before you use it)
 )
 $ErrorActionPreference = "Stop"
+
+# A RUN MUST LEAVE EVIDENCE (2026-12-15). Launched with Start-Process -Verb RunAs this runs
+# in a NEW window that closes the instant the script ends, so on 12/15 a run left nothing at
+# all behind: no task registered, no registration event, and nothing on screen to say why
+# (the elevation check had refused, or UAC was dismissed). Every run now appends a transcript
+# to run-logs\boot-probe\register.log, and the window is told to stay open.
+$LogDir = "C:\Users\jackd\Documents\KL\run-logs\boot-probe"
+New-Item -ItemType Directory -Force $LogDir | Out-Null
+$LogPath = Join-Path $LogDir "register.log"
+try { Start-Transcript -Path $LogPath -Append | Out-Null } catch { }
+function Done([int]$code) {
+    try { Stop-Transcript | Out-Null } catch { }
+    Write-Host ""
+    Write-Host "---- this run is logged in $LogPath ----"
+    if ($Host.Name -eq "ConsoleHost" -and -not $env:KL_NO_PAUSE) {
+        Write-Host "Press Enter to close..."
+        try { [void][System.Console]::ReadLine() } catch { }
+    }
+    exit $code
+}
+Write-Host "=== $($MyInvocation.MyCommand.Name) $(Get-Date -Format u) ==="
+Write-Host "elevated: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
 $Repo = "C:\Users\jackd\Documents\KL"
 $TaskName = "KL incentive_mm"
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
         ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Changing an S4U principal needs an ELEVATED PowerShell -- this one is not."
-    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -File ""$PSCommandPath""'"
-    exit 1
+    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -NoExit -File ""$PSCommandPath""'"
+    Done 1
 }
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if (-not $task) { Write-Host "No task '$TaskName'"; exit 1 }
+if (-not $task) { Write-Host "No task '$TaskName'"; Done 1 }
 
 $settings = $task.Settings
 $action = $task.Actions
@@ -52,7 +74,7 @@ if ($Revert) {
         -Principal $principal -Settings $settings -Description $task.Description | Out-Null
     Write-Host "reverted '$TaskName': Interactive, logon trigger only (today's behaviour)."
     Write-Host "The bot is NOT restarted; this only changes how it starts next time."
-    exit 0
+    Done 0
 }
 
 # ---- the gate: a recent, ok, session-0 probe run ----
@@ -60,24 +82,24 @@ $last = Join-Path $Repo "run-logs\boot-probe\last.json"
 if (-not $Force) {
     if (-not (Test-Path $last)) {
         Write-Host "REFUSED: no $last -- run .\register_imm_boot_probe.ps1 (elevated) first."
-        exit 2
+        Done 2
     }
     $row = Get-Content $last -Raw | ConvertFrom-Json
     $age = ((Get-Date).ToUniversalTime() - [datetime]::Parse($row.at).ToUniversalTime()).TotalHours
     if (-not $row.ok) {
         Write-Host "REFUSED: the last probe says a boot-started bot would NOT work:"
         Write-Host "  $($row.verdict)"
-        exit 2
+        Done 2
     }
     if ($row.session.session_id -ne 0) {
         Write-Host ("REFUSED: the last probe ran in session $($row.session.session_id), not 0 -- " +
                     "that was an interactive run, so it proves nothing about S4U. " +
                     "Run the registered 'KL imm boot-probe' task.")
-        exit 2
+        Done 2
     }
     if ($age -gt $MaxAgeHours) {
         Write-Host ("REFUSED: the last probe is {0:N1} h old (limit $MaxAgeHours). Run it again." -f $age)
-        exit 2
+        Done 2
     }
     Write-Host ("probe gate OK: session 0, ok, {0:N1} h old" -f $age)
 }
@@ -90,3 +112,4 @@ Register-ScheduledTask -TaskName $TaskName -Force -Action $action -Trigger @($lo
 Write-Host "'$TaskName' now starts at boot (3 min in) as well as at logon, S4U."
 Write-Host "The running bot is untouched -- this only changes how the next start happens."
 Write-Host "Revert with:  .\register_imm_boot_trigger.ps1 -Revert"
+Done 0

@@ -132,6 +132,21 @@ class TestRegisterScripts(unittest.TestCase):
         self.assertIn("New-ScheduledTaskTrigger -AtStartup", s)
         self.assertIn("IsInRole", s)          # refuses unelevated rather than half-doing it
 
+    def test_both_scripts_leave_evidence(self):
+        """A RUN MUST LEAVE EVIDENCE: launched with -Verb RunAs the window closes the instant
+        the script ends. On 12/15 a run left no task, no registration event and nothing on
+        screen. Every run now transcripts to run-logs/boot-probe/register.log and pauses."""
+        for name in ("register_imm_boot_probe.ps1", "register_imm_boot_trigger.ps1"):
+            s = self._read(name)
+            self.assertIn("Start-Transcript", s, name)
+            self.assertIn("register.log", s, name)
+            self.assertIn("function Done", s, name)
+            self.assertIn("-NoExit -File", s, name)      # the window it tells you to open stays
+            # every exit goes through Done, so the transcript always closes
+            bare = [n for n, L in enumerate(s.splitlines(), 1)
+                    if L.strip().startswith("exit ") and "$code" not in L]
+            self.assertEqual(bare, [], f"{name}: bare exit on line(s) {bare}")
+
     def test_the_trigger_script_is_gated_and_revertible(self):
         s = self._read("register_imm_boot_trigger.ps1")
         self.assertIn("last.json", s)                  # the probe gate

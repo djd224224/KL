@@ -22,18 +22,40 @@
 # Off:       Disable-ScheduledTask -TaskName 'KL imm boot-probe'
 # Remove:    Unregister-ScheduledTask -TaskName 'KL imm boot-probe' -Confirm:$false
 $ErrorActionPreference = "Stop"
+
+# A RUN MUST LEAVE EVIDENCE (2026-12-15). Launched with Start-Process -Verb RunAs this runs
+# in a NEW window that closes the instant the script ends, so on 12/15 a run left nothing at
+# all behind: no task registered, no registration event, and nothing on screen to say why
+# (the elevation check had refused, or UAC was dismissed). Every run now appends a transcript
+# to run-logs\boot-probe\register.log, and the window is told to stay open.
+$LogDir = "C:\Users\jackd\Documents\KL\run-logs\boot-probe"
+New-Item -ItemType Directory -Force $LogDir | Out-Null
+$LogPath = Join-Path $LogDir "register.log"
+try { Start-Transcript -Path $LogPath -Append | Out-Null } catch { }
+function Done([int]$code) {
+    try { Stop-Transcript | Out-Null } catch { }
+    Write-Host ""
+    Write-Host "---- this run is logged in $LogPath ----"
+    if ($Host.Name -eq "ConsoleHost" -and -not $env:KL_NO_PAUSE) {
+        Write-Host "Press Enter to close..."
+        try { [void][System.Console]::ReadLine() } catch { }
+    }
+    exit $code
+}
+Write-Host "=== $($MyInvocation.MyCommand.Name) $(Get-Date -Format u) ==="
+Write-Host "elevated: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
 $Repo = "C:\Users\jackd\Documents\KL"
 $TaskName = "KL imm boot-probe"
 $Py = "C:\Users\jackd\AppData\Local\Programs\Python\Python312\python.exe"
 $Script = Join-Path $Repo "imm_boot_probe.py"
 
-if (-not (Test-Path $Script)) { Write-Host "Missing $Script"; exit 1 }
-if (-not (Test-Path $Py)) { Write-Host "Missing $Py"; exit 1 }
+if (-not (Test-Path $Script)) { Write-Host "Missing $Script"; Done 1 }
+if (-not (Test-Path $Py)) { Write-Host "Missing $Py"; Done 1 }
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
         ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Registering an S4U task needs an ELEVATED PowerShell -- this one is not."
-    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -File ""$PSCommandPath""'"
-    exit 1
+    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -NoExit -File ""$PSCommandPath""'"
+    Done 1
 }
 New-Item -ItemType Directory -Force (Join-Path $Repo "run-logs\boot-probe") | Out-Null
 
@@ -63,3 +85,4 @@ $info = Get-ScheduledTaskInfo -TaskName $TaskName
 Write-Host ("last result: 0x{0:X}" -f $info.LastTaskResult)
 $last = Join-Path $Repo "run-logs\boot-probe\last.json"
 if (Test-Path $last) { Get-Content $last } else { Write-Host "no row written -- the probe did not run" }
+Done 0
