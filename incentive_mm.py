@@ -6879,6 +6879,37 @@ SWEEP_GROUP_MIN_CT = max(0.0, _env_float("IMM_SWEEP_GROUP_MIN_CT", 200.0))
 # different events with a qualifying fill inside the window that trip it
 # (the 2nd event's fill trips, Jack 2026-11-13; it was the 3rd on 11/12)
 SWEEP_GROUP_MIN_EVENTS = max(2, _env_int("IMM_SWEEP_GROUP_MIN_EVENTS", 2))
+# THE ELECTIONS $ FLOOR (Jack 2026-12-14: "Yes, build it", to a $50 floor
+# after "so should the trip only go off above a certain $ amount"). In the
+# groups of SWEEP_GROUP_USD_GROUPS a fill counts toward a trip only when it
+# also ties up SWEEP_GROUP_MIN_USD+ of the bot's cash (cand_fill_cost: count
+# x px for a bid, count x (100 - px) for an ask), so BOTH fills of a trip
+# must; a 200+ fill under it is a `below_usd` line (ws_group) and counts in
+# the status's below_usd. Why: 12 of the 21 trips 11/03-12/15 were 2c
+# presidential-primary longshot bids of $2-65 of cash (6 of them on 12/14,
+# ~$18.50 of modelled reward dark that day, every election bid out 20 min
+# each time) and none was followed by a trade through our prices; the 11/12
+# KXSENATENOM sweep the breaker was built for tripped on $88 and $170 fills.
+# Replay (all 1,924 elections maker fills 11/03-12/15, the shipped
+# breaker_group_of; trading at the Kalshi tape + hourly candle mids, rewards
+# MODELLED from each trip's side_day): $50 = $75 = +$34 (strictly-through
+# fills) to +$101 (at-price too) over 6 weeks at 24 h marks, the 11/12 trip
+# unchanged; $100 moves the 11/12 trip to its 3rd fill (SGAR 2,071 @ 9c,
+# -$128 at 24 h): -$26 to -$93; $200 -$159 to -$228. Only the elections
+# group was replayed, so the other groups keep any cash cost.
+#    IMM_SWEEP_GROUP_MIN_USD=50 (0 = any cash cost, the rule before 12/14)
+#    IMM_SWEEP_GROUP_USD_GROUPS="US general elections" (comma-separated)
+SWEEP_GROUP_MIN_USD = max(0.0, _env_float("IMM_SWEEP_GROUP_MIN_USD", 50.0))
+SWEEP_GROUP_USD_GROUPS = tuple(sorted({
+    g.strip() for g in os.environ.get("IMM_SWEEP_GROUP_USD_GROUPS",
+                                      "US general elections").split(",")
+    if g.strip()}))
+
+
+def group_breaker_min_usd(group: str) -> float:
+    """The cash a fill must tie up ($) to count toward a trip of `group`:
+    SWEEP_GROUP_MIN_USD in SWEEP_GROUP_USD_GROUPS, else 0 (any)."""
+    return SWEEP_GROUP_MIN_USD if group in SWEEP_GROUP_USD_GROUPS else 0.0
 
 
 def group_breaker_params(group: str) -> Tuple[float, float, float, int]:
@@ -16934,6 +16965,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
     ("far CPI (cpi_far_fair.json)", lambda s, t: bool(cpi_far_priced(t))),
     ("drought (drought_fair.json)", lambda s, t: drought_admit(s, t)),
+    ("Pyth hit family (hit_fair)", lambda s, t: hit_admit(s, t)),
     ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
     ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
     ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
@@ -20513,6 +20545,8 @@ _CONFIG_CODE_KNOBS = (
     "WX_DAY_EVENT_PER_MARKET",                             # their resting room 240 a market
     "INDEX_TOUCH_TTL_SECS", "INDEX_TOUCH_REFRESH_SECS",    # S&P / Nasdaq high-low (2026-12-02)
     "INDEX_TOUCH_LEAD",           # ...leading off the touch fair (2026-12-03)
+    "HIT_FAMILY", "HIT_TTL_SECS", "HIT_REFRESH_SECS",      # Pyth hit family (2026-12-14)
+    "HIT_CUTOFF_FROM_CLOSE_MIN",
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -20969,6 +21003,7 @@ _CONFIG_CODE_KNOBS = (
     # cross-event breaker and the dollar limits + skew, dry (2026-10-17)
     "SWEEP_GROUP", "SWEEP_GROUP_WINDOW_SECS", "SWEEP_GROUP_HOLD_SECS",
     "SWEEP_GROUP_MIN_CT", "SWEEP_GROUP_MIN_EVENTS", "RISK_LIMITS", "RISK_EVENT_FLOOR", "RISK_EVENT_DAYS",
+    "SWEEP_GROUP_MIN_USD", "SWEEP_GROUP_USD_GROUPS",   # the elections $ floor (2026-12-14)
     # the Zillow city breaker (2026-12-12)
     "HOME_CITY_BREAKER", "HOME_BREAKER_WINDOW_SECS", "HOME_BREAKER_HOLD_SECS",
     "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES",
@@ -28940,6 +28975,134 @@ def index_touch_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     return None if (why or caps is None) else float(inputs["fair"])
 
 
+# THE PYTH HIT FAMILY (Jack 2026-12-14: "KXWHENWTIHIT-90-14DEC261700,
+# KXGOLDHIT-30DEC272359-3500V3850, KXSILVERHIT-30DEC272359-40V45 autoquote this shaped family,
+# and build fairs, preferably based on the exact source data that determines the outcome").
+# Kalshi listed two shapes on Pyth's one-minute candle closes on 12/14, every series new:
+#   RACE   KXGOLDHIT / KXSILVERHIT / KXWTIHIT / KXBRENTHIT, one market each: "$A before $B"
+#          to Dec 30, 2027, only candles inside the futures' trading hours counting
+#          (gold 3,500 v 3,850, silver 40 v 45, WTI 73 v 81, Brent 80 v 88);
+#   TOUCH  KXWHENGOLDHIT / KXWHENSILVERHIT / KXWHENWTIHIT, seven deadlines each (Jan 1 ..
+#          Jul 1, 2027): any one-minute close at least $X (gold 4,000, silver 50, WTI 90).
+# Programs from 12/15 23:00Z (WTI touch, $115 a market) and 12/16 00:01Z (the four races,
+# $230 each) to 12/20 05:00Z. Every one sat in the open scan's live-feed exclusions (KXGOLD /
+# KXSILVER / KXWTI / KXBRENT prefixes, "pyth"), so nothing quoted them.
+#   THE FAIR: hit_fair.py (thread "hit-fair", every HIT_REFRESH_SECS) on the EXACT feed: the
+#     newest settled quarter hour of Kalshi's 15-minute market on the same Pyth feed
+#     (KXGOLD15M / KXSILVER15M / KXWTI15M / KXBRENT15M settle on its one-minute close) moved
+#     by the trade.xyz perp since (spot = perp x the median print / perp of the last 8
+#     prints; MEASURED 10/14-12/14: the 15-minute Pyth move less the perp's, 2.3-3.7 bp sd).
+#     hit_math's closed forms; vol = Cboe GVZ / VXSLV / OVX x0.8 reverting to the 3-year vol
+#     (calibrated on 2008-2026 futures: implied beat realized for all four); gold +4%/yr drift.
+#   STAND ASIDE (cancel, fail closed), as the index touch gate: no read; a market the module
+#     does not read; a perp read older than HIT_TTL_SECS; the feed's jump hold (0.35 daily
+#     sigma inside 5 min: 5 min out); the 08:25-08:45 ET data window (every feed's largest
+#     quarter hour, MEASURED), Wednesday's 10:25-10:45 EIA window (oil), FOMC 13:55-14:45;
+#     the spot within 0.35 daily sigma of a price or through it; the perp's high / low since
+#     the market opened within 0.15% of a price (possibly touched); a close earlier than the
+#     rules' deadline; decided (fair > 97c); a Pyth print older than 80 h.
+#   LIMITS: bids at most bid_max, asks at least ask_min -- the fair over a 2-sigma 3-minute
+#     move (the feed's MEASURED 15-minute sd in this ET hour) and, on a touch market, the vol
+#     -/+10%, 1c outside it (none on a market closing over a year out: Jack 2026-11-21's "no
+#     pad a year out", IMM_HIT_FAR_DAYS); a tail's ask (fair < 15c) at least twice the fair. Applied last
+#     to every rung through the index touch gate's own caps (itc_caps): no join-ahead, no
+#     lead, inside the caps on every path that adds a rung.
+# A new series joins on its name (KX...HIT) once hit_fair reads a market of it (a feed it
+# knows, either shape): HIT_FAMILY_SERIES. Each family series takes the 1-99c band (the
+# gate owns the prices) and its cutoff HIT_CUTOFF_FROM_CLOSE_MIN before its close (the
+# touch tickers carry their listing date, not their deadline). Normal sizes, the normal caps.
+# Off: IMM_HIT_FAMILY=0 (env = task restart).
+HIT_FAMILY = os.environ.get("IMM_HIT_FAMILY", "1") == "1"
+HIT_DEFAULT_SERIES = frozenset(("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
+                                "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT"))
+_HIT_SERIES_RE = re.compile(r"KX[A-Z0-9]*HIT")
+HIT_TTL_SECS = _env_int("IMM_HIT_TTL_SECS", 60)
+HIT_REFRESH_SECS = _env_int("IMM_HIT_REFRESH_SECS", 20)
+HIT_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_HIT_CUTOFF_FROM_CLOSE_MIN", 60)
+HIT_FAIR_FILE = os.environ.get("IMM_HIT_FAIR_FILE", os.path.join(STATUS_DIR, "hit_fair.json"))
+# {"snap": the refresher's last read, "mod": hit_fair once imported, "seen": KX...HIT series
+#  the admission check met (the refresher lists them), "known": series with a market it reads}
+_hit_state: dict = {"snap": None, "mod": None, "seen": set(), "known": set()}
+
+
+def _hit_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
+    """The family's override on top of whatever else the series' says (a hand size, ...)."""
+    return replace(prior or SeriesOverride(), price_min_cents=1, price_max_cents=99,
+                   cutoff_from_close_min=HIT_CUTOFF_FROM_CLOSE_MIN)
+
+
+if HIT_FAMILY:
+    for _s in HIT_DEFAULT_SERIES:
+        SERIES_OVERRIDES[_s] = _hit_override(SERIES_OVERRIDES.get(_s))
+
+
+def hit_series(series: str) -> bool:
+    """A Pyth hit-family series (a default one, or a KX...HIT series hit_fair has read a
+    market of) while the family is on."""
+    s = (series or "").upper()
+    return HIT_FAMILY and bool(_HIT_SERIES_RE.fullmatch(s)) and (
+        s in HIT_DEFAULT_SERIES or s in _hit_state["known"])
+
+
+def hit_admit(series: str, ticker: str) -> bool:
+    """The "hit family" admission path: a family series by name. A KX...HIT name the bot
+    meets is handed to the refresher, which lists it; once it reads a market of it the
+    series joins (the 1-99c band, the close cutoff) on its next check."""
+    s = (series or "").upper()
+    if not HIT_FAMILY or not _HIT_SERIES_RE.fullmatch(s):
+        return False
+    if s not in HIT_DEFAULT_SERIES and s not in _hit_state["seen"]:
+        _hit_state["seen"] = set(_hit_state["seen"]) | {s}
+    if not hit_series(s):
+        return False
+    prior = SERIES_OVERRIDES.get(s)
+    want = _hit_override(prior)
+    if prior != want:
+        SERIES_OVERRIDES[s] = want
+        log(f"[IMM] hit family {s}: joins on its name (1-99c, out {HIT_CUTOFF_FROM_CLOSE_MIN} min "
+            f"before the close, the hit_fair gate's limits)")
+    return True
+
+
+def hit_gate(ticker: str, now_ts: float
+             ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', inputs, (bid_cap, ask_floor)) when a hit-family market may quote -- bids at most
+    bid_cap, asks at least ask_floor, None = that side not at all -- else (why, guard-skip
+    inputs, None). Fails CLOSED (the index touch gate's contract)."""
+    snap = _hit_state.get("snap")
+    if snap is None:
+        return "no hit fair read yet", {"reason": "no_read"}, None
+    e = (snap.get("markets") or {}).get(ticker)
+    if e is None:
+        return "market not in the hit fair read", {"reason": "no_market"}, None
+    if e.get("err") or e.get("p") is None:
+        why = str(e.get("err") or "no fair")[:160]
+        return f"not quoted: {why}", {"reason": "model", "why": why}, None
+    age = now_ts - float(e.get("spot_ts") or 0.0)
+    if age > HIT_TTL_SECS:
+        return (f"{e.get('feed')} perp read is {age:.0f}s old",
+                {"reason": "stale", "age_s": round(age)}, None)
+    hold = float(((snap.get("feeds") or {}).get(e.get("feed")) or {}).get("hold_until") or 0.0)
+    if hold > now_ts:
+        return (f"{e.get('feed')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
+                {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
+    mod = _hit_state.get("mod")
+    rw = mod.release_window(datetime.fromtimestamp(now_ts, timezone.utc),
+                            str(e.get("feed"))) if mod else None
+    if rw:
+        return rw, {"reason": "release", "window": rw}, None
+    inputs = {"fair": round(float(e["p"]) * 100.0, 2), "p_lo": e.get("p_lo"), "p_hi": e.get("p_hi"),
+              "spot": e.get("spot"), "dist_pct": e.get("dist_pct"),
+              "bid_max": e.get("bid_max"), "ask_min": e.get("ask_min")}
+    if e.get("why"):
+        return str(e["why"])[:160], dict(inputs, reason="market"), None
+    bmax, amin = int(e["bid_max"]), int(e["ask_min"])
+    caps = (bmax if bmax >= 1 else None, amin if amin <= 99 else None)
+    if caps == (None, None):
+        return "no side inside 1-99c of the fair", dict(inputs, reason="decided"), None
+    return "", inputs, caps
+
+
 # FAR FROM A LIVE FAIR (Jack 2026-11-18, on the w1113-fxmetals relight: "Yes, build it").
 # The join wait and the off-usual size cut are bait defenses: a price that moved toward the
 # taker might be a trap. A wave side resting FAR_FROM_FAIR_C or more on the SAFE side of a
@@ -32286,7 +32449,8 @@ def rain_period_days(ticker: str) -> Optional[Tuple[date, date]]:
 # learn_ticker_date_order, called by trade_cutoff_source on each market row it
 # reads, takes the day-first reading when ticker_date_source's test
 # (TICKER_DATE_CORROBORATE_DAYS) passes on it and fails on the year-first one,
-# and keeps the year-first reading on any other row. The verdict is per series
+# and keeps the year-first reading on any other row (the crypto open family:
+# its nearer-now default, CRYPTO DATE BY KALSHI'S DATE). The verdict is per series
 # and date segment ("KXOSCARNOMSCOUNT-21JAN27", one for an event's every
 # market and every event sharing the date), in memory, from the first row with
 # an expiration. Until a row settles it, the 24h pre-filter keeps a ticker
@@ -32307,10 +32471,38 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
 
 
 def ticker_date_unsettled(ticker: str) -> Optional[datetime]:
-    """The day-first reading of a ticker whose date reads both ways and that no
-    market row has settled yet (TICKER DATE ORDER), else None."""
+    """The reading parse_event_date did NOT take (the day-first one, but for a
+    crypto default of day first, the year-first one) of a ticker whose date
+    reads both ways and that no market row has settled yet (TICKER DATE
+    ORDER), else None."""
     amb = _event_date_read(ticker)[1]
-    return amb[2] if amb else None
+    if not amb:
+        return None
+    return amb[1] if amb[3] else amb[2]
+
+
+def crypto_reads_day_first(yy: str, mon: str, dd: str) -> bool:
+    """The crypto open family's default order for a ticker date (CRYPTO DATE BY
+    KALSHI'S DATE): day first when that reading lies nearer now (time.time())
+    than the year-first one. Within ~5 months of now the true reading always
+    does: the other differs by a year or more. Farther out, Kalshi's date
+    settles it."""
+    month = _MONTHS.get(mon)
+    if month is None:
+        return False
+    now = datetime.fromtimestamp(time.time(), timezone.utc).replace(tzinfo=None)
+
+    def at(y, d):
+        try:
+            return datetime(2000 + int(y), month, int(d))
+        except ValueError:
+            return None
+    ymd, dmy = at(yy, dd), at(dd, yy)
+    if dmy is None:
+        return False
+    if ymd is None:
+        return True
+    return abs((dmy - now).total_seconds()) < abs((ymd - now).total_seconds())
 
 
 def learn_ticker_date_order(event_ticker: str,
@@ -32320,11 +32512,19 @@ def learn_ticker_date_order(event_ticker: str,
     amb = _event_date_read(event_ticker)[1]
     if amb is None or expected_expiration is None:
         return
-    key, ymd, dmy = amb
-    day_first = (ticker_date_source(dmy, expected_expiration) == CUTOFF_SRC_TICKER
-                 and ticker_date_source(ymd, expected_expiration) != CUTOFF_SRC_TICKER)
+    key, ymd, dmy, dflt_dmy = amb
+    dmy_ok = ticker_date_source(dmy, expected_expiration) == CUTOFF_SRC_TICKER
+    ymd_ok = ticker_date_source(ymd, expected_expiration) == CUTOFF_SRC_TICKER
+    # one reading corroborated takes it; neither (or both) keeps the family's
+    # default: year first, the crypto family's nearer one (CRYPTO DATE BY
+    # KALSHI'S DATE)
+    day_first = dmy_ok if dmy_ok != ymd_ok else dflt_dmy
     TICKER_DATE_ORDER[key] = day_first
-    if day_first:
+    if dflt_dmy and not day_first:
+        log(f"[IMM] ticker date read year first: {key} -> {ymd.astimezone(ET):%Y-%m-%d} "
+            f"(Kalshi expects {event_ticker} to expire {expected_expiration:%Y-%m-%d %H:%MZ}; "
+            f"the crypto default read {dmy.astimezone(ET):%Y-%m-%d})")
+    if day_first and not dflt_dmy:
         log(f"[IMM] ticker date read day first: {key} -> {dmy.astimezone(ET):%Y-%m-%d} "
             f"(Kalshi expects {event_ticker} to expire {expected_expiration:%Y-%m-%d %H:%MZ}; "
             f"year first it read {ymd.astimezone(ET):%Y-%m-%d})")
@@ -32335,7 +32535,7 @@ def _event_date_read(event_ticker: str
     """parse_event_date's date, and for a ticker whose date reads both ways with
     nothing settling it yet -- no family reader, not the year, no market row
     (TICKER DATE ORDER) -- (its key, the year-first reading, the day-first
-    reading); else None."""
+    reading, True when the family's default is day first); else None."""
     per = rain_period_days(event_ticker)
     if per is not None:
         return ET.localize(datetime(per[0].year, per[0].month, per[0].day)) \
@@ -32390,15 +32590,22 @@ def _event_date_read(event_ticker: str
         # The six, and every resort series the writer has mapped since.
         yy, dd = dd, yy
         settled = True
+    dflt_dmy = False                # the family's reading until Kalshi's date settles it
     _cos = globals().get("crypto_open_series")
     if _cos is not None and _cos(parts[0]):
         # CRYPTO OPEN FAMILY (2026-11-13): DDMMMYY(HHMM) on the price-by-date
-        # and after-event series, YYMMMDDHH on the hourly ones -- the reading
-        # nearer this year
-        _yy = datetime.now(timezone.utc).year % 100
-        if abs(int(dd) - _yy) < abs(int(yy) - _yy):
-            yy, dd = dd, yy
-        settled = True
+        # and after-event series, YYMMMDDHH on the hourly ones. CRYPTO DATE BY
+        # KALSHI'S DATE (2026-12-15, Jack: "fix the date bomb"): the family read
+        # the two digits nearer this year's as the year and SETTLED it, so
+        # Kalshi's date never could: a 2027 date on the 25th ties (25 vs 27 from
+        # 26) and the 26th loses, so KXBTCHITBY-25JAN27 read 2025-01-27 and
+        # 26JAN27 2026-01-27 -- both past, the market dropped unquoted (the
+        # crypto near-spot and open-fair tests broke 12/15 on exactly that). Now
+        # the reading nearer NOW in time is only the default (crypto_reads_day_
+        # first): a date that reads both ways is settled by Kalshi's expected
+        # expiration like every other series (TICKER DATE ORDER, below), and
+        # one that reads one way (day 01-20) by the year, as before.
+        dflt_dmy = crypto_reads_day_first(yy, mon, dd)
     if _DROUGHT_RE.fullmatch(parts[0]):
         # the drought family (2026-12-10) writes its window DDMONYY-DDMONYY:
         # KXDROUGHTURBAN-01JUN27-31AUG27 opens June 1, 2027. DAY-FIRST BY THE YEAR
@@ -32448,10 +32655,14 @@ def _event_date_read(event_ticker: str
         if ymd is not None and dmy is not None:
             key = f"{parts[0]}-{m.group(0)}"
             day_first = TICKER_DATE_ORDER.get(key)
-            if day_first:
-                return dmy, None
             if day_first is None:
-                amb = (key, ymd, dmy)
+                # unsettled: the family's reading (year first but the crypto
+                # family's nearer one), and the other kept in view
+                if dflt_dmy:
+                    return dmy, (key, ymd, dmy, True)
+                amb = (key, ymd, dmy, False)
+            elif day_first:
+                return dmy, None
     try:
         naive = datetime(2000 + int(yy), month, int(dd))
     except ValueError:
@@ -36463,6 +36674,7 @@ def fair_gate_of(series: str) -> str:
         ("crypto event", lambda: crypto_event_series(series)),
         ("fx event", lambda: fx_event_series(series)),
         ("index touch", lambda: index_touch_series(series)),
+        ("hit family", lambda: hit_series(series)),
         ("pokemon", lambda: poke_series(series)),
         ("nfl props", lambda: nfl_series(series)),
     )
@@ -40491,6 +40703,7 @@ class IncentiveMarketMaker:
         self._cev_one: Dict[str, str] = {}        # ...and its ONE SIDE markets (the side quoting)
         self._fev_stood: Set[str] = set()         # FX event gate stand-asides
         self._itc_stood: Set[str] = set()         # index touch gate stand-asides
+        self._hit_stood: Set[str] = set()         # Pyth hit family stand-asides
         self._lcv_stood: Set[str] = set()         # listed combo gate stand-asides
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
@@ -40897,7 +41110,7 @@ class IncentiveMarketMaker:
                          "skipped_budget": 0}
         self._grp = {"fills": 0, "trips": 0, "trips_live": 0, "held_fills": 0,
                      "held_ct": 0.0, "cancels": 0, "skipped_budget": 0,
-                     "skipped_writes": 0}
+                     "skipped_writes": 0, "below_usd": 0}
         # candidate breaker (2026-11-15, CAND_BREAKER): (series, name, side)
         # -> a trip's window end (dry or on); -> a LIVE hold's end
         self._cand_win: Dict[Tuple[str, str, str], float] = {}
@@ -45273,13 +45486,25 @@ class IncentiveMarketMaker:
             return
         if n + 1e-9 < min_ct:
             return
+        # THE ELECTIONS $ FLOOR (2026-12-14): a fill under the group's cash
+        # floor never counts toward a trip
+        cost = cand_fill_cost(side, px, n)
+        min_usd = group_breaker_min_usd(g)
+        if min_usd > 0 and cost + 1e-9 < min_usd:
+            st["below_usd"] = st.get("below_usd", 0) + 1
+            self._sink("ws_group", {
+                "ev": "below_usd", "ts": round(now_ts, 3), "group": g,
+                "side": side, "event": ev, "ticker": t, "order_id": oid,
+                "px": px, "count": n, "cost_usd": round(cost, 2),
+                "min_usd": min_usd, "fill_ts": fts, "trade_id": trade_id})
+            return
         # the side's qualifying fills inside the window, this one last; a trip
         # needs `min_units` different events (the Zillow group: cities) among them
         recent = [p for p in self._grp_last.get(key) or ()
                   if fts - p["ts"] <= win_s]
         recent.append({"ts": fts, "event": ev, "unit": unit, "ticker": t,
                        "count": n, "px": px, "order_id": oid,
-                       "trade_id": trade_id})
+                       "trade_id": trade_id, "cost_usd": round(cost, 2)})
         self._grp_last[key] = recent[-100:]
         evs: List[str] = []
         for p in recent:
@@ -45345,9 +45570,12 @@ class IncentiveMarketMaker:
             "first": {"event": prev["event"], "ticker": prev["ticker"],
                       "count": prev["count"], "px": prev["px"],
                       "fill_ts": prev["ts"], "order_id": prev["order_id"],
-                      "trade_id": prev["trade_id"]},
+                      "trade_id": prev["trade_id"],
+                      "cost_usd": prev.get("cost_usd")},
             "second": {"event": ev, "ticker": t, "count": n, "px": px,
-                       "fill_ts": fts, "order_id": oid, "trade_id": trade_id},
+                       "fill_ts": fts, "order_id": oid, "trade_id": trade_id,
+                       "cost_usd": round(cost, 2)},
+            "min_usd": min_usd,
             "events": evs, "window_fills": len(recent),
             "markets": n_mkts, "group_day": round(grp_day, 2),
             "side_day": round(grp_day / 2.0, 2),
@@ -53678,6 +53906,13 @@ class IncentiveMarketMaker:
                     mort_cap_quotes(out, *_ic), yes_levels, no_levels,
                     own_live if self.live else [],
                     meta.target_size, meta.discount_factor)
+            if hit_series(meta.series):
+                # PYTH HIT FAMILY: the index touch gate's estimate, on hit_gate's limits
+                _hw, _hi, _hc = hit_gate(meta.ticker, _now.timestamp())
+                out = [] if (_hw or _hc is None) else drop_unearning_sides(
+                    mort_cap_quotes(out, *_hc), yes_levels, no_levels,
+                    own_live if self.live else [],
+                    meta.target_size, meta.discount_factor)
             if fx_event_series(meta.series):
                 # FX event gate: the same, inside the live limits
                 _fw, _fi, _fc = fx_event_gate(meta.ticker, _now.timestamp())
@@ -57084,6 +57319,23 @@ class IncentiveMarketMaker:
             if t in self._itc_stood:
                 self._itc_stood.discard(t)
                 log(f"{self.tag} index-touch resume {t}")
+            # PYTH HIT FAMILY (Jack 2026-12-14, see HIT_FAMILY): the index touch gate's
+            # contract on hit_fair's read -- stand aside (cancel) on any of its reasons,
+            # otherwise its limits ride the same caps (itc_caps), so every rule below that
+            # keeps the index touch family inside its limits (no lead, no join-ahead, the
+            # caps applied last) keeps this family inside its own.
+            if hit_series(meta.series):
+                ht_why, ht_in, itc_caps = hit_gate(t, now_ts)
+                if ht_why or itc_caps is None:
+                    if t not in self._hit_stood:
+                        self._hit_stood.add(t)
+                        log(f"{self.tag} hit-family stand-aside {t}: {ht_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "hit_fair", lambda: ht_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._hit_stood:
+                self._hit_stood.discard(t)
+                log(f"{self.tag} hit-family resume {t}")
 
             # LISTED COMBO GATE (Jack 2026-11-17, see LISTED_COMBO_FAIR): stand aside (cancel)
             # with no fair, a stale leg read, in a leg hold, near a leg's decision, or when the
@@ -60092,6 +60344,7 @@ class IncentiveMarketMaker:
                 window_min=SWEEP_GROUP_WINDOW_SECS / 60,
                 hold_min=SWEEP_GROUP_HOLD_SECS / 60, min_ct=SWEEP_GROUP_MIN_CT,
                 min_events=SWEEP_GROUP_MIN_EVENTS,
+                min_usd=SWEEP_GROUP_MIN_USD, usd_groups=list(SWEEP_GROUP_USD_GROUPS),
                 home_city=dict(on=HOME_CITY_BREAKER, group=HOME_BREAKER_GROUP,
                                window_min=HOME_BREAKER_WINDOW_SECS / 60,
                                hold_min=HOME_BREAKER_HOLD_SECS / 60,
@@ -62191,6 +62444,62 @@ class IncentiveMarketMaker:
                     time.sleep(max(5, INDEX_TOUCH_REFRESH_SECS))
             threading.Thread(target=_index_touch_fair_refresh, daemon=True,
                              name="index-touch-fair").start()
+        if HIT_FAMILY and not once:
+            # Pyth hit family fair refresher (2026-12-14, see HIT_FAMILY): market lists every
+            # 10 min (at once for a new KX...HIT name the bot met), the exact Pyth prints each
+            # quarter hour, vol every 30 min, Cboe's implied every 6 h, the perps every
+            # HIT_REFRESH_SECS; the gate reads _hit_state. A failed perp read leaves spot_ts
+            # behind, so the gate fails closed after HIT_TTL_SECS.
+            def _hit_fair_refresh():
+                try:
+                    import hit_fair
+                except Exception as e:
+                    log(f"{self.tag} ! hit family refresher disabled: {e}")
+                    return
+                _hit_state["mod"] = hit_fair
+                watch = hit_fair.HitWatch(
+                    fair_reader(), lambda: sorted(set(HIT_DEFAULT_SERIES) | set(_hit_state["seen"])))
+                last = None
+                status_at = 0.0
+                while True:
+                    try:
+                        snap = watch.refresh()
+                        _hit_state["snap"] = snap
+                        ents = snap.get("markets") or {}
+                        # a series joins once a market of it reads (a known feed, either shape)
+                        _hit_state["known"] = {str(e.get("series")) for e in ents.values()
+                                               if e.get("feed")}
+                        n_ok = sum(1 for e in ents.values() if "p" in e and not e.get("why"))
+                        n_why = sum(1 for e in ents.values() if e.get("why"))
+                        n_err = sum(1 for e in ents.values() if e.get("err"))
+                        fd = snap.get("feeds") or {}
+                        holds = sorted(k for k, v in fd.items() if (v.get("hold_until") or 0) > time.time())
+                        bad = sorted(k for k, v in fd.items() if v.get("err"))
+                        key = (n_ok, len(ents), n_why, n_err, tuple(holds), tuple(bad),
+                               tuple(str(v.get("vol_src")) for _k, v in sorted(fd.items())))
+                        if last != key:
+                            log(f"{self.tag} hit-family fair: {n_ok}/{len(ents)} markets quotable, "
+                                f"{n_why} stood aside on a price (near / touched / early close / "
+                                f"decided), {n_err} unread; "
+                                + ", ".join(f"{k} {v.get('spot') or 0:,.2f} sigma "
+                                            f"{100 * (v.get('sigma_d') or 0):.2f}%/day "
+                                            f"({v.get('vol_src')})"
+                                            for k, v in sorted(fd.items()) if v.get("spot"))
+                                + (f"; JUMP HOLD {', '.join(holds)}" if holds else "")
+                                + (f"; NO FAIR {', '.join(bad)}: {fd[bad[0]].get('err')}" if bad else "")
+                                + (f"; {'; '.join(snap['errors'])[:200]}" if snap.get("errors") else ""))
+                        last = key
+                        if time.time() - status_at >= 60:
+                            status_at = time.time()
+                            try:
+                                hit_fair.write_status(HIT_FAIR_FILE, snap)
+                            except Exception:
+                                pass      # observability only
+                    except Exception as e:
+                        log(f"{self.tag} ! hit-family fair refresh: {type(e).__name__}: {str(e)[:120]}")
+                    time.sleep(max(5, HIT_REFRESH_SECS))
+            threading.Thread(target=_hit_fair_refresh, daemon=True,
+                             name="hit-fair").start()
         if LISTED_COMBO_FAIR and not once:
             # listed combo fair refresher (2026-11-17): combo market lists every 10 min, the
             # yes/no leg markets every LISTED_COMBO_REFRESH_SECS, the futures legs every 2 min;
@@ -63237,6 +63546,9 @@ class IncentiveMarketMaker:
                f"{SWEEP_GROUP_WINDOW_SECS / 60:g} min hold that side of the "
                f"group {SWEEP_GROUP_HOLD_SECS / 60:g} min"
                + (f" (fills of {SWEEP_GROUP_MIN_CT:g}+)" if SWEEP_GROUP_MIN_CT > 0 else "")
+               + ((f"; in {', '.join(SWEEP_GROUP_USD_GROUPS)} each such fill must "
+                   f"also tie up ${SWEEP_GROUP_MIN_USD:g}+ of cash (2026-12-14)")
+                  if SWEEP_GROUP_MIN_USD > 0 and SWEEP_GROUP_USD_GROUPS else "")
                + (" -- LOGGED only (ws_group_<date>.jsonl), nothing pulled"
                   if SWEEP_GROUP == "dry" else "")
                + ((f"; THE CITY BREAKER (2026-12-12): fills on one side in "

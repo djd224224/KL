@@ -32891,7 +32891,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # +1 2026-12-07: the first-snow guard's stand-aside (KXFIRSTSNOWCHI)
         # +1 2026-12-09: the crypto touch near-spot holdout (CRYPTO_TOUCH_NEAR)
         # +1 2026-12-09: the crypto open family's fair gate (CRYPTO_OPEN_FAIR)
-        self.assertEqual(len(conts), 73)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # +1 2026-12-14: the Pyth hit family's gate (HIT_FAMILY)
+        self.assertEqual(len(conts), 74)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -43926,6 +43927,199 @@ class TestIndexTouchEstimate(unittest.TestCase):
         self.assertEqual(rest, [("ask", 51, 40)])
 
 
+class TestHitFamily(unittest.TestCase):
+    """THE PYTH HIT FAMILY (Jack 2026-12-14: "KXWHENWTIHIT-90-14DEC261700,
+    KXGOLDHIT-30DEC272359-3500V3850, KXSILVERHIT-30DEC272359-40V45 autoquote this shaped
+    family, and build fairs, preferably based on the exact source data that determines the
+    outcome"): the seven KX...HIT series by name -- a new one once hit_fair reads a market of
+    it -- at 1-99c, out an hour before the close, every rung inside hit_gate's limits
+    through the index touch caps; the gate fails closed. Fixture: a far gold race on
+    TestCpiFairGate's 49x51 book."""
+
+    T = "KXGOLDHIT-30DEC682359-3500V3850-YES"
+    EV = "KXGOLDHIT-30DEC682359-3500V3850"
+    PATH = "Pyth hit family (hit_fair)"
+    _bot, _quotes = TestCpiFairGate._bot, TestCpiFairGate._quotes
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        import hit_fair
+        self._saved = dict(imm._hit_state)
+        imm._hit_state.update(snap=None, mod=hit_fair, seen=set(), known=set())
+        self._ov = {s: v for s, v in imm.SERIES_OVERRIDES.items() if s.endswith("HIT")}
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "ALLOWLIST_ONLY", True),
+                   mock.patch.object(hit_fair, "release_window", lambda t, k: None)):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._hit_state.clear()
+        imm._hit_state.update(self._saved)
+        for s in [s for s in imm.SERIES_OVERRIDES if s.endswith("HIT")]:
+            del imm.SERIES_OVERRIDES[s]
+        imm.SERIES_OVERRIDES.update(self._ov)
+        _clean_persist()
+
+    def _snap(self, now=None, **kw):
+        now = time.time() if now is None else now
+        e = {"series": "KXGOLDHIT", "feed": "GOLD", "shape": "race", "p": 0.50, "p_lo": 0.48,
+             "p_hi": 0.52, "bid_max": 46, "ask_min": 54, "spot": 3670.0, "spot_ts": now,
+             "dist_pct": 4.7, "why": None}
+        e.update(kw)
+        snap = {"checked_ts": now, "feeds": {"GOLD": {"spot": 3670.0, "hold_until": None}},
+                "markets": {self.T: e}, "errors": []}
+        imm._hit_state["snap"] = snap
+        return snap
+
+    def test_wiring(self):
+        A = IncentiveMarketMaker._allowed
+        for s_ in ("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
+                   "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT"):
+            self.assertTrue(imm.hit_series(s_), s_)
+            self.assertEqual(imm.fair_gate_of(s_), "hit family", s_)
+            t = f"{s_}-30DEC682359-1V2-YES"
+            self.assertTrue(A(t), s_)
+            self.assertEqual(IncentiveMarketMaker.admission_paths(t), [self.PATH], s_)
+            ov = imm.SERIES_OVERRIDES[s_]
+            self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min,
+                              ov.safe_join, ov.size_mult), (1, 99, 60, False, None), s_)
+        # the scan's own live-feed exclusions stay (KXGOLD..., the 15-minute series)
+        for s_ in ("KXGOLD15M", "KXGOLD", "KXGOLDHITX", "KXHITLIST", "XKXGOLDHIT"):
+            self.assertFalse(imm.hit_series(s_), s_)
+            self.assertNotIn(self.PATH, IncentiveMarketMaker.admission_paths(f"{s_}-26DEC31-1"), s_)
+        with mock.patch.object(imm, "HIT_FAMILY", False):
+            self.assertFalse(imm.hit_series("KXGOLDHIT"))
+            self.assertFalse(A(self.T))
+        for k in ("HIT_FAMILY", "HIT_TTL_SECS", "HIT_REFRESH_SECS", "HIT_CUTOFF_FROM_CLOSE_MIN"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.HIT_TTL_SECS, imm.HIT_REFRESH_SECS, imm.HIT_CUTOFF_FROM_CLOSE_MIN),
+                         (60, 20, 60))
+        import imm_risk_controls
+        self.assertIn("hit_fair", imm_risk_controls.GATE_GUARDS)
+        self.assertEqual(imm_risk_controls.GUARD_LABELS["hit_fair"], "Pyth hit family")
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="hit-fair"', src)
+        self.assertIn("ht_why, ht_in, itc_caps = hit_gate(t, now_ts)", src)
+        self.assertIn('_hit_state["known"] = ', src)
+        self.assertIn('self._gskip(t, "hit_fair"', src)
+
+    def test_an_hour_before_the_close(self):
+        # a when-hit ticker carries its LISTING date, not its deadline: the close sets it
+        ev = "KXWHENWTIHIT-90-14DEC681700"
+        close = datetime(2069, 5, 1, 4, tzinfo=timezone.utc)
+        cutoff, _src = imm.trade_cutoff_source(ev, None, close)
+        self.assertEqual(imm.apply_series_cutoff_adjustments("KXWHENWTIHIT", ev, cutoff, close),
+                         close - timedelta(minutes=60))
+
+    def test_a_new_series_joins_once_read(self):
+        A = IncentiveMarketMaker._allowed
+        t = "KXCOPPERHIT-30DEC682359-5V6-YES"
+        self.assertFalse(A(t))                               # met, not yet read
+        self.assertIn("KXCOPPERHIT", imm._hit_state["seen"])  # ...handed to the refresher
+        self.assertNotIn("KXCOPPERHIT", imm.SERIES_OVERRIDES)
+        imm.SERIES_OVERRIDES["KXCOPPERHIT"] = imm.SeriesOverride(size_mult=2.0)
+        imm._hit_state["known"] = {"KXCOPPERHIT"}             # a market of it reads
+        self.assertTrue(A(t))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(t), [self.PATH])
+        ov = imm.SERIES_OVERRIDES["KXCOPPERHIT"]
+        # the family's band and cutoff on top of the override already there
+        self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min,
+                          ov.size_mult), (1, 99, 60, 2.0))
+        self.assertEqual(imm.fair_gate_of("KXCOPPERHIT"), "hit family")
+
+    def test_the_gate_fails_closed_and_caps(self):
+        now = time.time()
+        g = imm.hit_gate
+        why, inp, caps = g(self.T, now)
+        self.assertEqual((inp["reason"], caps), ("no_read", None))
+        self._snap(now)
+        why, inp, caps = g(self.T, now)
+        self.assertEqual((why, caps), ("", (46, 54)))
+        self.assertEqual(inp["fair"], 50.0)
+        self.assertEqual(g("KXGOLDHIT-30DEC682359-3400V3900-YES", now)[1]["reason"], "no_market")
+        # a stale perp read
+        self._snap(now - imm.HIT_TTL_SECS - 5)
+        self.assertEqual(g(self.T, now)[1]["reason"], "stale")
+        # the feed's jump hold
+        snap = self._snap(now)
+        snap["feeds"]["GOLD"]["hold_until"] = now + 120
+        self.assertEqual(g(self.T, now)[1]["reason"], "jump_hold")
+        # a release window
+        self._snap(now)
+        with mock.patch.object(imm._hit_state["mod"], "release_window",
+                               lambda t, k: "US data window 08:25-08:45 ET"):
+            self.assertEqual(g(self.T, now)[1]["reason"], "release")
+        # the market's own stand-asides (near / through / touched / early close / decided)
+        self._snap(now, why="gold 3,510.00 within 0.35 daily sigma (0.53%) of a price")
+        self.assertEqual(g(self.T, now)[1]["reason"], "market")
+        # a market the module could not price
+        imm._hit_state["snap"]["markets"][self.T] = {"series": "KXGOLDHIT", "feed": "GOLD",
+                                                     "err": "no vol yet"}
+        self.assertEqual(g(self.T, now)[1]["reason"], "model")
+        # no side inside 1-99c; one side only
+        self._snap(now, bid_max=0, ask_min=100)
+        self.assertEqual(g(self.T, now)[1]["reason"], "decided")
+        self._snap(now, bid_max=0, ask_min=7)
+        self.assertEqual(g(self.T, now)[2], (None, 7))
+
+    def test_a_cycle_rests_inside_the_limits_and_stands_aside(self):
+        pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+        bot = self._bot()
+        self._snap(bid_max=47, ask_min=53)
+        bot.run_cycle()
+        q = [(s_, px) for s_, px in self._quotes(bot) if px not in pads]
+        self.assertTrue(q, "nothing rested")
+        self.assertTrue(all(px <= 47 for s_, px in q if s_ == "bid"), q)
+        self.assertTrue(all(px >= 53 for s_, px in q if s_ == "ask"), q)
+        self.assertEqual({s_ for s_, _px in q}, {"bid", "ask"})
+        # near a price: everything cancels
+        self._snap(why="gold 3,510.00 within 0.35 daily sigma (0.53%) of a price")
+        bot.run_cycle()
+        self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
+        self.assertIn(self.T, bot._hit_stood)
+        # back: it rests again
+        self._snap(bid_max=47, ask_min=53)
+        bot.run_cycle()
+        self.assertTrue([x for x in self._quotes(bot) if x[1] not in pads])
+        self.assertNotIn(self.T, bot._hit_stood)
+        # no read at all: nothing rests (fails closed)
+        _clean_persist()
+        bot = self._bot()
+        imm._hit_state["snap"] = None
+        bot.run_cycle()
+        self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
+
+    def test_the_estimate_scores_what_the_gate_lets_rest(self):
+        def est(**kw):
+            bot = self._bot()
+            meta = imm.MarketMeta(
+                ticker=self.T, event_ticker=self.EV, series="KXGOLDHIT",
+                dollars_per_day=20.0, program_end=None, target_size=1000.0,
+                discount_factor=0.5, cutoff=None,
+                close_time=datetime.now(timezone.utc) + timedelta(days=30),
+                mid_cents=50.0, spread_cents=2, volume=500.0)
+            if kw.pop("read", True):
+                self._snap(**kw)
+            else:
+                imm._hit_state["snap"] = None
+            self.assertTrue(bot._estimate_candidate_yield(meta, []))
+            return meta.est_frac
+        with mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0), \
+                mock.patch.object(imm, "EARN_ONLY_MODE", _EARN_ONLY_CODE_DEFAULT):
+            both = est(bid_max=49, ask_min=51)
+            self.assertGreater(both, 0.0)
+            self.assertAlmostEqual(est(bid_max=0, ask_min=51), both / 2, places=9)
+            self.assertEqual(est(why="gold through a price"), 0.0)
+            self.assertEqual(est(read=False), 0.0)
+
+
 class TestIndexEventRoom(unittest.TestCase):
     """Jack 2026-12-03: "raise the event room to 5000 for these". INDEX EVENT ROOM: the
     S&P 500 / Nasdaq-100 high-low events rest INDEX_EVENT_CAP (5,000) net an event, where
@@ -48405,6 +48599,93 @@ class TestGroupBreaker(unittest.TestCase):
                      '_env_int("IMM_SWEEP_GROUP_MIN_EVENTS", 2)',
                      '_env_float("IMM_SWEEP_GROUP_WINDOW_MIN", 10.0)'):
             self.assertIn(want, src)
+
+    # THE ELECTIONS $ FLOOR (Jack 2026-12-14: "Yes, build it", a $50 floor on
+    # each tripping fill's cash in the US general elections group)
+    E = "US general elections"
+
+    def _elections(self):
+        """A, B and C in the US general elections group, fills partial."""
+        imm._risk_group_memo.update({self.A: self.E, self.B: self.E, self.C: self.E})
+        p = mock.patch.object(imm, "_risk_group_memo_at", [time.time() + 3600])
+        p.start()
+        self.addCleanup(p.stop)
+        for lst in self.bot._resting_view.values():
+            for o in lst:
+                o["rem"] = 1000.0
+        for name, v in (("SWEEP_GROUP_MIN_USD", 50.0),
+                        ("SWEEP_GROUP_USD_GROUPS", (self.E,))):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_elections_fills_under_the_dollar_floor_never_trip(self):
+        self._elections()
+        with mock.patch.object(imm, "SWEEP_GROUP", "on"):
+            self._fill(0, self.A, count=100.0)      # 100 x 40c = $40
+            self._fill(60, self.B, count=100.0)
+            self.assertEqual((self._lines("trip"), self.cancelled), ([], []))
+            self.assertEqual([(r["ticker"], r["side"], r["cost_usd"], r["min_usd"])
+                              for r in self._lines("below_usd")],
+                             [(self.A, "bid", 40.0, 50.0), (self.B, "bid", 40.0, 50.0)])
+            self.assertEqual(self.bot._grp["below_usd"], 2)
+            self.assertFalse(self.bot.group_held(self.C, "bid", self.now + 61))
+            self._fill(120, self.A, count=125.0)    # $50 counts
+            self.assertEqual(self._lines("trip"), [])
+            self._fill(180, self.C, count=200.0)    # $80 in another event trips
+            trip, = self._lines("trip")
+            self.assertEqual((trip["group"], trip["side"], trip["first"]["ticker"],
+                              trip["second"]["ticker"]), (self.E, "bid", self.A, self.C))
+            self.assertEqual((trip["first"]["cost_usd"], trip["second"]["cost_usd"],
+                              trip["min_usd"]), (50.0, 80.0, 50.0))
+            self.assertTrue(self.bot.group_held(self.B, "bid", self.now + 181))
+            self.assertFalse(self.bot.group_held(self.B, "ask", self.now + 181))
+
+    def test_one_dear_fill_never_pairs_with_a_cheap_one(self):
+        self._elections()
+        self._fill(0, self.A, count=300.0)          # $120
+        self._fill(60, self.B, count=50.0)          # $20: below
+        self.assertEqual(self._lines("trip"), [])
+        self._fill(90, self.C, count=150.0)         # $60: trips with A
+        trip, = self._lines("trip")
+        self.assertEqual((trip["first"]["ticker"], trip["second"]["ticker"]), (self.A, self.C))
+
+    def test_an_ask_ties_up_100_minus_its_price(self):
+        self._elections()
+        self._fill(0, self.A, "ask", count=100.0)   # 100 x (100 - 45c) = $55
+        self._fill(60, self.B, "ask", count=100.0)
+        trip, = self._lines("trip")
+        self.assertEqual((trip["side"], trip["first"]["cost_usd"],
+                          trip["second"]["cost_usd"]), ("ask", 55.0, 55.0))
+        self._fill(70, self.A, count=100.0)         # the bids: $40 each, below
+        self._fill(80, self.B, count=100.0)
+        self.assertEqual(len(self._lines("trip")), 1)
+        self.assertEqual([r["side"] for r in self._lines("below_usd")], ["bid", "bid"])
+
+    def test_other_groups_keep_any_cash_cost(self):
+        with mock.patch.object(imm, "SWEEP_GROUP_MIN_USD", 50.0), \
+                mock.patch.object(imm, "SWEEP_GROUP_USD_GROUPS", (self.E,)):
+            self._fill(0, self.A)                   # an NFL game: 5 x 40c = $2
+            self._fill(60, self.B)
+            self.assertEqual(len(self._lines("trip")), 1)
+            self.assertEqual(self._lines("below_usd"), [])
+            self.assertEqual(imm.group_breaker_min_usd(self.G), 0.0)
+            self.assertEqual(imm.group_breaker_min_usd(self.E), 50.0)
+
+    def test_a_zero_floor_is_the_rule_before(self):
+        self._elections()
+        with mock.patch.object(imm, "SWEEP_GROUP_MIN_USD", 0.0):
+            self._fill(0, self.A)                   # $2 fills trip again
+            self._fill(60, self.B)
+        self.assertEqual(len(self._lines("trip")), 1)
+        self.assertEqual(self._lines("below_usd"), [])
+
+    def test_live_default_is_50_dollars_in_the_elections(self):
+        src = open(imm.__file__, encoding="utf-8").read()
+        self.assertIn('_env_float("IMM_SWEEP_GROUP_MIN_USD", 50.0)', src)
+        self.assertIn('"US general elections").split(",")', src)
+        for name in ("SWEEP_GROUP_MIN_USD", "SWEEP_GROUP_USD_GROUPS"):
+            self.assertIn(name, imm._CONFIG_CODE_KNOBS)
 
     def _three_events(self):
         """A, B (one game) and C (another game) in one group: the 3-event
@@ -59188,6 +59469,103 @@ class TestCryptoOpenFair(unittest.TestCase):
         # (a market stood aside in the loop logs its resume when it quotes again)
         self.assertTrue(any(f"crypto open-fair resume {near}" in s_ for s_ in lines)
                         or near not in bot.state.selected)
+
+
+class TestCryptoDateByKalshisDate(unittest.TestCase):
+    """CRYPTO DATE BY KALSHI'S DATE (Jack 2026-12-15: "fix the date bomb and land the floor").
+    The crypto open family read a ticker date's year as the two digits nearer this year's and
+    SETTLED it, so Kalshi's date never could: a 2027 date on the 25th or 26th read 2025 / 2026,
+    past, and the market was dropped (the near-spot and open-fair loops' far fixture,
+    KXBTCHITBY-25JAN27, from 12/15). The reading nearer now is only the default; a date that
+    reads both ways is settled by Kalshi's expected expiration (TICKER DATE ORDER)."""
+
+    CATEGORY = TestCryptoTouchNearSpot.CATEGORY
+    setUp_ = TestCryptoOpenFamily.setUp
+
+    def setUp(self):
+        self.setUp_()
+        saved = dict(imm.TICKER_DATE_ORDER)
+
+        def restore():
+            imm.TICKER_DATE_ORDER.clear()
+            imm.TICKER_DATE_ORDER.update(saved)
+        self.addCleanup(restore)
+        imm.TICKER_DATE_ORDER.clear()
+        imm._crypto_open_enroll(["KXBTCHITBY"])
+        self.assertTrue(imm.crypto_open_series("KXBTCHITBY"))
+        self.clock = pin_imm_clock(self, utc(2026, 12, 15, 2, 0))
+
+    def _et(self, d):
+        d = d.astimezone(imm.ET)
+        return (d.year, d.month, d.day)
+
+    def test_the_25th_and_26th_of_next_year_read_that_day(self):
+        for seg, want in (("24JAN270000", (2027, 1, 24)), ("25JAN270000", (2027, 1, 25)),
+                          ("26JAN270000", (2027, 1, 26)), ("27JAN270000", (2027, 1, 27))):
+            self.assertEqual(self._et(parse_event_date("KXBTCHITBY-" + seg)), want, seg)
+        # the reading not taken stays in view, so the 24h pre-filter keeps it for its row
+        self.assertEqual(self._et(imm.ticker_date_unsettled("KXBTCHITBY-25JAN270000-10000000-YES")),
+                         (2025, 1, 27))
+        # one way only (day 01-20): the year chose it, nothing to settle
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-15JAN270000")), (2027, 1, 15))
+        self.assertIsNone(imm.ticker_date_unsettled("KXBTCHITBY-15JAN270000"))
+        # an hourly YYMMMDDHH date this month: year first, the other reading in view
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-26DEC2717")), (2026, 12, 27))
+        self.assertEqual(self._et(imm.ticker_date_unsettled("KXBTCHITBY-26DEC2717")), (2027, 12, 26))
+        self.assertEqual(imm.TICKER_DATE_ORDER, {})          # reading settles nothing
+
+    def test_every_date_within_five_months_reads_its_own_day(self):
+        # the class: every DDMMMYY(HHMM) and YYMMMDDHH date from 30 days back to 150 ahead,
+        # seen from every other week of two years, reads its own day before any row is read
+        bad = []
+        start = utc(2026, 1, 4, 12)
+        for w in range(53):
+            now = start + timedelta(days=14 * w)
+            self.clock.ts = now.timestamp()
+            for off in range(-30, 151):
+                d = now + timedelta(days=off)
+                mon = d.strftime("%b").upper()
+                for seg in (f"{d.day:02d}{mon}{d.year % 100:02d}0000",
+                            f"{d.year % 100:02d}{mon}{d.day:02d}17"):
+                    got = parse_event_date("KXBTCHITBY-" + seg)
+                    if got is None or self._et(got) != (d.year, d.month, d.day):
+                        bad.append((now.date().isoformat(), seg, got))
+        self.assertEqual((len(bad), bad[:5]), (0, []))
+
+    def test_kalshis_date_settles_it_either_way(self):
+        # by Dec 26 2027, listed a year ahead: the nearer reading (2026-12-27) is wrong
+        # until the row is read
+        ev = "KXBTCHITBY-26DEC270000"
+        self.assertEqual(self._et(parse_event_date(ev)), (2026, 12, 27))
+        self.assertEqual(self._et(imm.ticker_date_unsettled(ev)), (2027, 12, 26))
+        imm.trade_cutoff_source(ev, None, utc(2027, 12, 27, 5, 0))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-26DEC27"], True)
+        self.assertEqual(self._et(parse_event_date(ev + "-150000-YES")), (2027, 12, 26))
+        self.assertIsNone(imm.ticker_date_unsettled(ev))
+        # Kalshi's year-first date overrules the crypto default, and says so
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            imm.learn_ticker_date_order("KXBTCHITBY-25JAN270000", utc(2025, 1, 27, 5))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-25JAN27"], False)
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-25JAN270000")), (2025, 1, 27))
+        self.assertTrue(any("ticker date read year first: KXBTCHITBY-25JAN27" in l_
+                            for l_ in lines), lines)
+        # a row near neither reading keeps the crypto default, not year first
+        imm.learn_ticker_date_order("KXBTCHITBY-26JAN270000", utc(2027, 9, 30))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-26JAN27"], True)
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-26JAN270000")), (2027, 1, 26))
+        # Kalshi confirming the default logs nothing
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            imm.learn_ticker_date_order("KXBTCHITBY-24JAN270000", utc(2027, 1, 24, 5))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-24JAN27"], True)
+        self.assertEqual([l_ for l_ in lines if "ticker date read" in l_], [])
+
+    def test_other_series_keep_the_year_first_default(self):
+        # a row near neither reading still settles year first outside the crypto family
+        imm.learn_ticker_date_order("KXTDOTEST-25JAN27", utc(2027, 9, 30))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXTDOTEST-25JAN27"], False)
+        self.assertEqual(self._et(parse_event_date("KXTDOTEST-25JAN27")), (2025, 1, 27))
 
 
 class TestHomeCityBreaker(unittest.TestCase):
