@@ -1218,8 +1218,9 @@ def book_specs(day: date, status: bool = False) -> List[dict]:
               "until": tb.get("until"), "own_series": set(tb.get("series") or ())}
         if status:
             u = tb.get("until")
-            sp["how"] = ("one 1-2c longshot rung a market on administration departures and festival "
-                         f"headliners the bot sits out, decided markets skipped, {len(tb.get('now') or ())} "
+            sp["how"] = ("one 1-2c longshot rung a market on administration departures (00-07 ET), festival "
+                         "headliners (00-07 ET) and Carbon Arc markets other than foot traffic (all day) the "
+                         f"bot sits out, decided markets skipped, {len(tb.get('now') or ())} "
                          "listed now" + (f", to {_until_words(u)}" if u else ""))
             sp["status"] = ("ended" if u is not None and u <= s else
                             "live" if (tb.get("now") or sp["markets"]) else "off")
@@ -2372,8 +2373,15 @@ def sec_exits(day: date) -> dict:
     absent from it (nothing rests: riding to settlement). 11/27: two House
     races shed exactly 175 contracts each, at a loss, and nothing said whether
     the exit was working."""
-    import imm_quoted_windows as qw
     ensure_hourly(day)             # the day's hourly moat (memoised: the moat section reuses it)
+    return exit_book(day)
+
+
+def exit_book(day: date, top: Optional[int] = EXIT_TOP) -> dict:
+    """sec_exits' book from the hourly moat already on disk: read-only (no
+    ensure_hourly, which writes the moat), so imm_exit_value (R-261214-09) reads
+    the same book outside collect. `top` None keeps every row."""
+    import imm_quoted_windows as qw
     snap, snap_at = qw.latest_snapshot(STATUS_DIR, time.time())
     paid, seen = set(), set()
     p = hourly_path(day.isoformat())
@@ -2405,6 +2413,7 @@ def sec_exits(day: date) -> dict:
         avg, mark = qw._fn(r.get("avg_cents")), qw._fn(r.get("mark_cents"))
         c = closed.get(t, 0.0)
         rows.append({"ticker": t, "series": s, "family": family_of(s)[0], "pos": pos, "avg_c": avg,
+                     "event": r.get("event_ticker") or event_of(t),
                      "mark_c": mark, "last_c": qw._fn(r.get("last_cents")),
                      "unrealized": round((mark - avg) * pos / 100.0, 2) if avg is not None and mark is not None else None,
                      "closed_day": round(c, 1), "days_to_flat": round(abs(pos) / c, 1) if c > 0 else None,
@@ -2422,13 +2431,31 @@ def sec_exits(day: date) -> dict:
     for a in fam.values():
         a["contracts"], a["unrealized"], a["closed_day"] = (round(a["contracts"]), round(a["unrealized"], 2),
                                                             round(a["closed_day"], 1))
-    return {"snapshot_at": et_str(snap_at) if snap_at else None, "markets": len(rows),
+    return {"snapshot_at": et_str(snap_at) if snap_at else None, "snapshot_ts": snap_at, "markets": len(rows),
             "contracts": round(sum(abs(x["pos"]) for x in rows)),
             "unrealized": round(sum(_f(x["unrealized"]) for x in rows), 2),
             "closed_day": round(sum(x["closed_day"] for x in rows), 1),
             "riding": sum(1 for x in rows if not x["closed_day"]),
             "by_family": dict(sorted(fam.items(), key=lambda kv: kv[1]["unrealized"])),
-            "rows": rows[:EXIT_TOP]}
+            "rows": rows if top is None else rows[:top]}
+
+
+def sec_exit_value(day: date) -> dict:
+    """2c. The exit book priced (imm_exit_value, R-261214-09): for every exit-book
+    market, the cash a close frees (bid x contracts, less the taker fee and the
+    collateral Kalshi released early that the close takes back) against what it
+    gives up at the mark, and a CLOSE / HOLD / NOTHING TO FREE call ranked by cash
+    per dollar given up. Writes daily_review/<day>/exit_value.json (every line);
+    the pack keeps the totals and the top CLOSE lines. Read-only on the bot."""
+    import imm_exit_value
+    ensure_hourly(day)             # the exit book's paying-pool test (memoised: the exits section built it)
+    return imm_exit_value.review_block(imm_exit_value.run(day, sys.modules[__name__]))
+
+
+def _ev_exit_value(ev: dict, a) -> None:
+    # 2c the exit book's collateral against its residual upside (R-261214-09)
+    import imm_exit_value
+    imm_exit_value.render(ev.get("exit_value"), a)
 
 
 # ---------------------------------------------------------------------------
@@ -12830,6 +12857,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["tests"] = _section("tests", sec_tests, day, ev)
     if want("moat"):          # before the counterfactual: it nets estimates with the priors
         ev["moat"] = _section("moat", sec_moat, day)
+    # 2c. the exit book priced: what closing each held market whose program ended frees against what
+    # it gives up (imm_exit_value, R-261214-09; Jack 2026-12-15: "yes"); after the moat, whose priors
+    # give the book's net per $1k; read-only, places nothing; IMM_REVIEW_EXIT_VALUE=0 turns it off
+    if want("exit_value") and os.environ.get("IMM_REVIEW_EXIT_VALUE", "1") != "0":
+        ev["exit_value"] = _section("exit_value", sec_exit_value, day)
     if want("counterfactual"):
         ev["counterfactual"] = _section("counterfactual", sec_counterfactual, day)
     if want("coverage"):
@@ -13753,6 +13785,7 @@ EV_SECTIONS = (
     ("1c. Running tests", _ev_tests),
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
+    ("2c. Exit book priced", _ev_exit_value),
     ("3. Adverse selection", _ev_adverse),
     ("3b. Fills before the decision", _ev_eve_fills),
     ("3c. Kept sides of the breakers", _ev_keep),

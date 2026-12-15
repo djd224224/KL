@@ -208,5 +208,73 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(self.judge("KXZZLEAVE", elec, n_events=1, per=40)["verdict"], "FEW")
 
 
+class FamilyTestTests(unittest.TestCase):
+    """THE FAMILY TEST (Jack 2026-12-15: "Yes, build it", after "KXSAGNOM should quote as an award.
+    why is it my call ?"): a would-be new shape that an automatic family takes at the family watch's
+    next run reads MEMBER -- the enroller's own test (imm_earnings_overrides.family_for), so the two
+    checks cannot disagree -- and is never Jack's call. The 15:03Z upcoming pass of 12/15 texted him
+    KXSAGNOM (13 events, $5,875/day) 17 min before the family watch enrolled it by its Awards tag."""
+    SAG = {"category": "Entertainment", "tags": ["Awards"], "title": "who will be nominated for a Sag award",
+           "settlement_sources": [{"name": "The Actor Awards", "url": "https://www.actorawards.org/"}]}
+
+    setUp = ShapeTests.setUp
+    tearDown = ShapeTests.tearDown
+    judge = ShapeTests.judge
+
+    def test_an_award_tagged_series_is_the_awards_familys_not_a_new_shape(self):
+        r = self.judge("KXSAGNOM", self.SAG, n_events=13, per=20, days=22)
+        self.assertEqual(r["verdict"], "MEMBER")
+        self.assertEqual(r["why"], ["awards family: Kalshi awards tag -> awards family -- the family watch "
+                                    "enrolls it at its next run (every 30 min) and its rules decide "
+                                    "(wave_detect lists nothing)"])
+        c = wd.wave_call([r], {}, Args())
+        self.assertFalse(c["wave"] or c["needs_jack"] or c["new_shape_over_bar"])
+
+    def test_what_no_family_takes_is_still_a_new_shape(self):
+        # no award tag (the Billboard singles), an award's count ladder (not a nominee binary), the
+        # awards family switched off: Jack's call, as before
+        r = self.judge("KXZZSINGLE", {"category": "Entertainment", "tags": ["Music charts", "Music", "Singles"],
+                                      "title": "Top Billboard single"}, n_events=9, per=11)
+        self.assertEqual(r["verdict"], "NEW")
+        r = self.judge("KXZZAWARDCOUNT", {"category": "Entertainment", "tags": ["Oscars"],
+                                          "title": "Award wins for the film"})
+        self.assertEqual(r["verdict"], "NEW")
+        with mock.patch.object(wd.imm, "AWARDS_AUTO", False):
+            self.assertEqual(self.judge("KXSAGNOM", self.SAG)["verdict"], "NEW")
+
+    def test_an_award_on_a_live_feed_stays_jacks_call(self):
+        r = self.judge("KXZZAWARDYT", dict(self.SAG, settlement_sources=YT))
+        self.assertEqual(r["verdict"], "NEW")
+        self.assertTrue(any(w.startswith("settles on a live feed (charts.youtube.com)") for w in r["why"]))
+
+    def test_a_failed_family_test_leaves_it_to_jack(self):
+        import imm_earnings_overrides as ieo
+        with mock.patch.object(ieo, "family_for", side_effect=RuntimeError("no read")):
+            r = self.judge("KXSAGNOM", self.SAG)
+        self.assertEqual(r["verdict"], "NEW")
+        self.assertIn("the family test failed (RuntimeError: no read): left to Jack", r["why"])
+
+    def test_the_screens_still_come_first_for_an_award(self):
+        # an info-risk title is CHECK, under 5 events FEW, Elections still a wave (FIT)
+        self.assertEqual(self.judge("KXZZSHOW", dict(self.SAG, title="Who will perform at the awards"))["verdict"],
+                         "CHECK")
+        self.assertEqual(self.judge("KXSAGNOM", self.SAG, n_events=2)["verdict"], "FEW")
+        self.assertEqual(self.judge("KXMAYORRACE", {"category": "Elections", "settlement_sources": NEWS})["verdict"],
+                         "FIT")
+
+    def test_the_wave_check_asks_the_enrollers_own_test(self):
+        import imm_earnings_overrides as ieo
+        calls = []
+
+        def fake(client, s, sample, se, tickers=None):
+            calls.append((s, sample, se.get("title"), len(tickers), client.get.__name__))
+            return "graduate", "a test family"
+        with mock.patch.object(ieo, "family_for", side_effect=fake):
+            r = self.judge("KXSCIX", {"category": "Science and Technology", "title": "Which lab"})
+        self.assertEqual(r["verdict"], "MEMBER")
+        self.assertTrue(r["why"][0].startswith("graduate family: a test family -- "))
+        self.assertEqual(calls, [("KXSCIX", "KXSCIX-E0-M0", "Which lab", 48, "get")])
+
+
 if __name__ == "__main__":
     unittest.main()

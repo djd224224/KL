@@ -1156,5 +1156,55 @@ class TestElectionRowCheck(unittest.TestCase):
             ["KXJEFF-27FEB01-AL1", "KXJEFF-27FEB01-AL2", "KXOTHER-28-X", ""]), ["KXOTHER-28"])
 
 
+class TestTheFamilyTest(unittest.TestCase):
+    """THE FAMILY TEST, one for both checks (Jack 2026-12-15: "Yes, build it",
+    after "KXSAGNOM should quote as an award. why is it my call ?"): the
+    enroller's chain is review_family, behind family_for, which the wave check
+    (wave_detect.family_join) asks too. These branches read nothing."""
+    SAG = {"ticker": "KXSAGNOM", "title": "who will be nominated for a Sag award",
+           "category": "Entertainment", "tags": ["Awards"],
+           "settlement_sources": [{"name": "The Actor Awards", "url": "https://www.actorawards.org/"}]}
+
+    class _NoReads:
+        def get(self, path, params=None):
+            raise AssertionError(f"no read expected: {path}")
+
+    def test_an_award_tagged_nominee_series_joins_the_awards_family(self):
+        c = self._NoReads()
+        self.assertEqual(ieo.review_family(c, "KXSAGNOM", "KXSAGNOM-ACTO27-SUL", self.SAG),
+                         ("awards", ieo.AWARDS_ENROLL_WHY, None))
+        self.assertEqual(ieo.family_for(c, "KXSAGNOM", "KXSAGNOM-ACTO27-SUL", self.SAG),
+                         ("awards", ieo.AWARDS_ENROLL_WHY))
+
+    def test_an_award_count_ladder_says_why_not(self):
+        se = {"category": "Entertainment", "tags": ["Oscars"], "title": "Award wins for the film"}
+        self.assertEqual(ieo.family_for(self._NoReads(), "KXZZAWARDCOUNT", "KXZZAWARDCOUNT-27-X", se),
+                         ("", "awards: a count / threshold ladder, not a nominee binary"))
+
+    def test_the_awards_switch_turns_the_family_off(self):
+        with mock.patch.object(ieo.imm, "AWARDS_AUTO", False):
+            self.assertEqual(ieo.family_for(self._NoReads(), "KXSAGNOM", "KXSAGNOM-ACTO27-SUL",
+                                            self.SAG), ("", "unclassified"))
+
+    def test_elections_join_the_election_family(self):
+        self.assertEqual(ieo.family_for(self._NoReads(), "KXZZMAYOR", "KXZZMAYOR-28-X",
+                                        {"category": "Elections", "title": "Mayor race"}),
+                         ("election", ieo.ELECTION_ENROLL_WHY))
+
+    def test_an_endorsement_is_never_enrolled(self):
+        se = {"category": "Politics", "title": "Who will Trump endorse"}
+        self.assertEqual(ieo.review_family(self._NoReads(), "KXZZPICK", "KXZZPICK-28-X", se),
+                         ("skip", "an endorsement market (2026-11-26)", None))
+        self.assertEqual(ieo.family_for(self._NoReads(), "KXZZPICK", "KXZZPICK-28-X", se),
+                         ("", "an endorsement market (2026-11-26)"))
+
+    def test_a_name_family_counts_and_no_family_says_why(self):
+        self.assertEqual(ieo.family_for(self._NoReads(), "KXZZMENTION", "KXZZMENTION-26DEC20-X", {}),
+                         ("extra-allow", "mention family (tailed variant)"))
+        self.assertEqual(ieo.family_for(self._NoReads(), "KXZZLAB", "KXZZLAB-27-X",
+                                        {"category": "Science and Technology", "title": "Which lab"}),
+                         ("", "unclassified"))
+
+
 if __name__ == "__main__":
     unittest.main()
