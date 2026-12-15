@@ -20633,6 +20633,7 @@ _CONFIG_CODE_KNOBS = (
     "PRECIP_DAYS_MAX_POSITION", "PRECIP_DAYS_EVENT_CAP",
     "PRECIP_DAYS_TOUCH_MIN_CT", "PRECIP_DAYS_EDGE_SIDE",   # sized touch + edge side (2026-11-30)
     "PRECIP_DAYS_FAIR_DAYS",                               # book mode until 14 days out (2026-12-01)
+    "PRECIP_DAYS_BOOK_BAND_CENTS",                         # book mode's 20c fair band (2026-12-15)
     "PRECIP_DAYS_AUTO", "PRECIP_DAYS_ASIDE_LEAD_MIN",      # auto-enroll + each contract's window (2026-12-01)
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
@@ -24322,6 +24323,17 @@ PRECIP_DAYS_EDGE_SIDE = os.environ.get("IMM_PRECIP_DAYS_EDGE_SIDE", "1") == "1"
 # Inside the last PRECIP_DAYS_FAIR_DAYS days the fair gate as built. 0 = book mode to
 # the end; a large number = the fair gate always (the 11/29-12/01 behavior).
 PRECIP_DAYS_FAIR_DAYS = max(0, _env_int("IMM_PRECIP_DAYS_FAIR_DAYS", 14))
+# BOOK MODE'S FAIR BAND (Jack 2026-12-15: "Build it at 20c", review R-261211-03): in book
+# mode a side whose (sized) touch sits more than PRECIP_DAYS_BOOK_BAND_CENTS past a FRESH
+# fair comes off -- a bid over fair + band: our bids off, the asks quote as before; an ask
+# under fair - band: the reverse. Nothing else in book mode moves: no fair caps on the
+# rungs, no fair lead, and a missing or stale fair still quotes on the book (it fails
+# OPEN, as book mode always has). Replayed on Dec 1-15 (both series, raw touch): at 20c it
+# would have blocked 7 fills, -$108.60 marked to the 12/15 book, for $18-37 of modelled
+# rewards in the hours a side was off (+$72 to +$91 over 15 days); 10c gave up $119-239
+# for -$183. Thin: one Chicago weekend-nights fill (205 sold at 20c on a 44c fair) is half
+# the 20c saving, and the fair has never settled an event. 0 = the old book mode.
+PRECIP_DAYS_BOOK_BAND_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_BOOK_BAND_CENTS", 20))
 # AUTO-ENROLL (Jack 2026-12-01: "this should be governed by the same rules. why wouldnt it be autoincluded", on KXPRECIPNIGHTSWEEKENDS: the same PRECIPDAYSSCALAR contract
 # on Friday-Sunday evenings, 5-10 PM local -- a fixed series list had no place for it).
 # precip_days_fair.py discovers every Climate and Weather series whose open markets all
@@ -24436,7 +24448,23 @@ def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
         why = precip_days_aside(e, now_ts) if e is not None else ""
         if why:
             return why, {"reason": "window", "mode": "book"}, None
-        return "", {"mode": "book", "days_left": precip_days_days_left(ticker, now_ts)}, (99, 1)
+        out = {"mode": "book", "days_left": precip_days_days_left(ticker, now_ts)}
+        caps: Tuple[Optional[int], Optional[int]] = (99, 1)
+        # BOOK MODE'S FAIR BAND (PRECIP_DAYS_BOOK_BAND_CENTS): only off a fresh fair
+        if (PRECIP_DAYS_BOOK_BAND_CENTS > 0 and e is not None and e.get("p") is not None
+                and now_ts - float(e["ts"]) <= PRECIP_DAYS_TTL_MIN * 60):
+            fair = float(e["p"]) * 100.0
+            out.update(fair=round(fair, 2), tol=PRECIP_DAYS_BOOK_BAND_CENTS)
+            bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair,
+                                                PRECIP_DAYS_BOOK_BAND_CENTS)
+            if bid_bad and ask_bad:         # (no side to keep: a crossed sized touch)
+                return (f"book {ext_bid}x{ext_ask} past the {fair:.0f}c fair by more than "
+                        f"{PRECIP_DAYS_BOOK_BAND_CENTS}c on both sides (book mode's band)",
+                        dict(out, reason="band", bid_bad=True, ask_bad=True), None)
+            if bid_bad or ask_bad:
+                caps = (None, 1) if bid_bad else (99, None)
+                out.update(side_out="bid" if bid_bad else "ask", touch=[ext_bid, ext_ask])
+        return "", out, caps
     if e is None:
         return "no precip-days fair for this market", {"reason": "no_fair"}, None
     age = now_ts - float(e["ts"])
@@ -57678,13 +57706,17 @@ class IncentiveMarketMaker:
                 if _pd_out and self._pd_side.get(t) != _pd_out:
                     self._pd_side[t] = _pd_out
                     log(f"{self.tag} precip-days one side {t}: book {pd_eb}x{pd_ea} vs fair "
-                        f"{pd_in['fair']:.1f}c (tol {PRECIP_DAYS_TOL_CENTS}c): {_pd_out}s off, "
+                        f"{pd_in['fair']:.1f}c (tol {pd_in.get('tol', PRECIP_DAYS_TOL_CENTS)}c"
+                        + (", book mode's band" if pd_in.get("mode") == "book" else "")
+                        + f"): {_pd_out}s off, "
                         + ("asks quote at " + str(pd_caps[1]) + "c+" if _pd_out == "bid"
                            else "bids quote at " + str(pd_caps[0]) + "c or under"))
                 elif not _pd_out and t in self._pd_side:
                     self._pd_side.pop(t, None)
                     log(f"{self.tag} precip-days both sides {t}: book {pd_eb}x{pd_ea} back "
-                        f"inside {PRECIP_DAYS_TOL_CENTS}c of the {pd_in['fair']:.1f}c fair")
+                        + (f"inside {pd_in.get('tol', PRECIP_DAYS_TOL_CENTS)}c of the "
+                           f"{pd_in['fair']:.1f}c fair" if "fair" in pd_in
+                           else "on the book (no fresh fair)"))
 
             # POKEMON GATE (Jack 2026-10-03, see POKE_ENABLE): stand aside
             # (cancel) without a fresh TCGplayer fair, on an unmapped event
@@ -63696,8 +63728,11 @@ class IncentiveMarketMaker:
                 f"{'on' if PRECIP_DAYS_LEAD else 'off'}, x{PRECIP_DAYS_SIZE_MULT:g} (city "
                 f"{PRECIP_DAYS_MAX_POSITION:g}, event {PRECIP_DAYS_EVENT_CAP:g}), 1-99c, "
                 f"out 00:00 ET of the window's last day, ttl {PRECIP_DAYS_TTL_MIN}m; BOOK MODE "
-                f"(no fair, the rungs on the book; the weekday window still stands aside) until "
-                f"{PRECIP_DAYS_FAIR_DAYS} days before the window's last day")
+                f"(no fair, the rungs on the book; the weekday window still stands aside"
+                + (f"; a side whose touch is past a fresh fair by more than "
+                   f"{PRECIP_DAYS_BOOK_BAND_CENTS}c comes off (2026-12-15)"
+                   if PRECIP_DAYS_BOOK_BAND_CENTS > 0 else "; no fair band")
+                + f") until {PRECIP_DAYS_FAIR_DAYS} days before the window's last day")
         if HOME_ENABLE and (HOME_SERIES or HOME_AUTO):
             log(f"zillow home gate: {','.join(sorted(HOME_SERIES))}"
                 + (f" + auto {','.join(sorted(home_auto_series())) or '-'} "
