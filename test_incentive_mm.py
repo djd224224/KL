@@ -65227,7 +65227,10 @@ class TestFearFamily(unittest.TestCase):
         self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, None))
+                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, 2.0))
+        # x2 (Jack 2026-12-15: "quote at 2x") rides the family size wire: rungs, caps, skew
+        # knees and the payout-floor projection scale together
+        self.assertEqual(imm.applied_mention_mult("KXFEAR"), 2.0)
         self.assertEqual(imm.fair_gate_of("KXFEAR"), "fear & greed")
         self.assertEqual(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31)[0], "fear-fair")
         # the open scan still leaves it out: this path, not the scan, admits it
@@ -65240,10 +65243,10 @@ class TestFearFamily(unittest.TestCase):
             self.assertFalse(A(self.T))
             self.assertIsNone(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31))
         for k in ("FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS", "FEAR_REFRESH_SECS",
-                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS"):
+                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS", "FEAR_SIZE_MULT"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual((imm.FEAR_TTL_SECS, imm.FEAR_REFRESH_SECS, imm.FEAR_TOL_CENTS,
-                          imm.FEAR_CUTOFF_DAYS), (120, 30, 10, 5.0))
+                          imm.FEAR_CUTOFF_DAYS, imm.FEAR_SIZE_MULT), (120, 30, 10, 5.0, 2.0))
         # fear_fair's settling-week mark and the bot's cutoff read one var with one default
         import fear_fair
         self.assertEqual(fear_fair.CUTOFF_DAYS, imm.FEAR_CUTOFF_DAYS)
@@ -65260,11 +65263,17 @@ class TestFearFamily(unittest.TestCase):
         self.assertIn("mq = mort_cap_quotes(mq, *_fg_lim)", src)
 
     def test_an_override_set_elsewhere_keeps_its_fields(self):
-        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(size_mult=2.0)
+        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(unwind_full_position=True,
+                                                            size_mult=5.0)
         self.assertTrue(IncentiveMarketMaker._allowed(self.T))
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
+        # the family's own fields (the size too) win; any other field stays
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.size_mult), (1, 99, (-104, 0), 2.0))
+                          ov.size_mult, ov.unwind_full_position), (1, 99, (-104, 0), 2.0, True))
+        with mock.patch.object(imm, "FEAR_SIZE_MULT", 1.0):     # IMM_FEAR_SIZE_MULT=1
+            self.assertEqual(imm._fear_override(None).size_mult, 1.0)
+            imm.SERIES_OVERRIDES["KXFEAR"] = imm._fear_override(None)
+            self.assertEqual(imm.applied_mention_mult("KXFEAR"), 1.0)
 
     def test_out_five_days_before_the_print(self):
         # Kalshi's expiration is the print + 7 days: it corroborates the ticker date, and the
