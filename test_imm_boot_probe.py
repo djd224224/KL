@@ -141,7 +141,12 @@ class TestRegisterScripts(unittest.TestCase):
             self.assertIn("Start-Transcript", s, name)
             self.assertIn("register.log", s, name)
             self.assertIn("function Done", s, name)
-            self.assertIn("-NoExit -File", s, name)      # the window it tells you to open stays
+            # The window it tells you to open must stay open AND be able to load the script:
+            # LocalMachine is RemoteSigned on this box, so an unsigned local .ps1 is refused
+            # with UnauthorizedAccess unless the policy is relaxed for that process -- which is
+            # what every run_*_hidden.vbs in the repo already does. On 2026-12-15 the line this
+            # script printed omitted it and the elevated window refused.
+            self.assertIn("-NoExit -ExecutionPolicy Bypass -File", s, name)
             # every exit goes through Done, so the transcript always closes
             bare = [n for n, L in enumerate(s.splitlines(), 1)
                     if L.strip().startswith("exit ") and "$code" not in L]

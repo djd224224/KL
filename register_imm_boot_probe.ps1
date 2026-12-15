@@ -54,7 +54,7 @@ if (-not (Test-Path $Py)) { Write-Host "Missing $Py"; Done 1 }
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
         ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Registering an S4U task needs an ELEVATED PowerShell -- this one is not."
-    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -NoExit -File ""$PSCommandPath""'"
+    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -NoExit -ExecutionPolicy Bypass -File ""$PSCommandPath""'"
     Done 1
 }
 New-Item -ItemType Directory -Force (Join-Path $Repo "run-logs\boot-probe") | Out-Null

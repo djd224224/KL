@@ -58,7 +58,7 @@ $TaskName = "KL incentive_mm"
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
         ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Changing an S4U principal needs an ELEVATED PowerShell -- this one is not."
-    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -NoExit -File ""$PSCommandPath""'"
+    Write-Host "Run:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -NoExit -ExecutionPolicy Bypass -File ""$PSCommandPath""'"
     Done 1
 }
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
