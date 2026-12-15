@@ -59157,6 +59157,103 @@ class TestCryptoOpenFair(unittest.TestCase):
                         or near not in bot.state.selected)
 
 
+class TestCryptoDateByKalshisDate(unittest.TestCase):
+    """CRYPTO DATE BY KALSHI'S DATE (Jack 2026-12-15: "fix the date bomb and land the floor").
+    The crypto open family read a ticker date's year as the two digits nearer this year's and
+    SETTLED it, so Kalshi's date never could: a 2027 date on the 25th or 26th read 2025 / 2026,
+    past, and the market was dropped (the near-spot and open-fair loops' far fixture,
+    KXBTCHITBY-25JAN27, from 12/15). The reading nearer now is only the default; a date that
+    reads both ways is settled by Kalshi's expected expiration (TICKER DATE ORDER)."""
+
+    CATEGORY = TestCryptoTouchNearSpot.CATEGORY
+    setUp_ = TestCryptoOpenFamily.setUp
+
+    def setUp(self):
+        self.setUp_()
+        saved = dict(imm.TICKER_DATE_ORDER)
+
+        def restore():
+            imm.TICKER_DATE_ORDER.clear()
+            imm.TICKER_DATE_ORDER.update(saved)
+        self.addCleanup(restore)
+        imm.TICKER_DATE_ORDER.clear()
+        imm._crypto_open_enroll(["KXBTCHITBY"])
+        self.assertTrue(imm.crypto_open_series("KXBTCHITBY"))
+        self.clock = pin_imm_clock(self, utc(2026, 12, 15, 2, 0))
+
+    def _et(self, d):
+        d = d.astimezone(imm.ET)
+        return (d.year, d.month, d.day)
+
+    def test_the_25th_and_26th_of_next_year_read_that_day(self):
+        for seg, want in (("24JAN270000", (2027, 1, 24)), ("25JAN270000", (2027, 1, 25)),
+                          ("26JAN270000", (2027, 1, 26)), ("27JAN270000", (2027, 1, 27))):
+            self.assertEqual(self._et(parse_event_date("KXBTCHITBY-" + seg)), want, seg)
+        # the reading not taken stays in view, so the 24h pre-filter keeps it for its row
+        self.assertEqual(self._et(imm.ticker_date_unsettled("KXBTCHITBY-25JAN270000-10000000-YES")),
+                         (2025, 1, 27))
+        # one way only (day 01-20): the year chose it, nothing to settle
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-15JAN270000")), (2027, 1, 15))
+        self.assertIsNone(imm.ticker_date_unsettled("KXBTCHITBY-15JAN270000"))
+        # an hourly YYMMMDDHH date this month: year first, the other reading in view
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-26DEC2717")), (2026, 12, 27))
+        self.assertEqual(self._et(imm.ticker_date_unsettled("KXBTCHITBY-26DEC2717")), (2027, 12, 26))
+        self.assertEqual(imm.TICKER_DATE_ORDER, {})          # reading settles nothing
+
+    def test_every_date_within_five_months_reads_its_own_day(self):
+        # the class: every DDMMMYY(HHMM) and YYMMMDDHH date from 30 days back to 150 ahead,
+        # seen from every other week of two years, reads its own day before any row is read
+        bad = []
+        start = utc(2026, 1, 4, 12)
+        for w in range(53):
+            now = start + timedelta(days=14 * w)
+            self.clock.ts = now.timestamp()
+            for off in range(-30, 151):
+                d = now + timedelta(days=off)
+                mon = d.strftime("%b").upper()
+                for seg in (f"{d.day:02d}{mon}{d.year % 100:02d}0000",
+                            f"{d.year % 100:02d}{mon}{d.day:02d}17"):
+                    got = parse_event_date("KXBTCHITBY-" + seg)
+                    if got is None or self._et(got) != (d.year, d.month, d.day):
+                        bad.append((now.date().isoformat(), seg, got))
+        self.assertEqual((len(bad), bad[:5]), (0, []))
+
+    def test_kalshis_date_settles_it_either_way(self):
+        # by Dec 26 2027, listed a year ahead: the nearer reading (2026-12-27) is wrong
+        # until the row is read
+        ev = "KXBTCHITBY-26DEC270000"
+        self.assertEqual(self._et(parse_event_date(ev)), (2026, 12, 27))
+        self.assertEqual(self._et(imm.ticker_date_unsettled(ev)), (2027, 12, 26))
+        imm.trade_cutoff_source(ev, None, utc(2027, 12, 27, 5, 0))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-26DEC27"], True)
+        self.assertEqual(self._et(parse_event_date(ev + "-150000-YES")), (2027, 12, 26))
+        self.assertIsNone(imm.ticker_date_unsettled(ev))
+        # Kalshi's year-first date overrules the crypto default, and says so
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            imm.learn_ticker_date_order("KXBTCHITBY-25JAN270000", utc(2025, 1, 27, 5))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-25JAN27"], False)
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-25JAN270000")), (2025, 1, 27))
+        self.assertTrue(any("ticker date read year first: KXBTCHITBY-25JAN27" in l_
+                            for l_ in lines), lines)
+        # a row near neither reading keeps the crypto default, not year first
+        imm.learn_ticker_date_order("KXBTCHITBY-26JAN270000", utc(2027, 9, 30))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-26JAN27"], True)
+        self.assertEqual(self._et(parse_event_date("KXBTCHITBY-26JAN270000")), (2027, 1, 26))
+        # Kalshi confirming the default logs nothing
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            imm.learn_ticker_date_order("KXBTCHITBY-24JAN270000", utc(2027, 1, 24, 5))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXBTCHITBY-24JAN27"], True)
+        self.assertEqual([l_ for l_ in lines if "ticker date read" in l_], [])
+
+    def test_other_series_keep_the_year_first_default(self):
+        # a row near neither reading still settles year first outside the crypto family
+        imm.learn_ticker_date_order("KXTDOTEST-25JAN27", utc(2027, 9, 30))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXTDOTEST-25JAN27"], False)
+        self.assertEqual(self._et(parse_event_date("KXTDOTEST-25JAN27")), (2025, 1, 27))
+
+
 class TestHomeCityBreaker(unittest.TestCase):
     """THE CITY BREAKER (Jack 2026-12-11: "cross-city breaker -- 2 fills within
     10min, not 30min"): the group breaker's Zillow group -- maker fills on one

@@ -32230,7 +32230,8 @@ def rain_period_days(ticker: str) -> Optional[Tuple[date, date]]:
 # learn_ticker_date_order, called by trade_cutoff_source on each market row it
 # reads, takes the day-first reading when ticker_date_source's test
 # (TICKER_DATE_CORROBORATE_DAYS) passes on it and fails on the year-first one,
-# and keeps the year-first reading on any other row. The verdict is per series
+# and keeps the year-first reading on any other row (the crypto open family:
+# its nearer-now default, CRYPTO DATE BY KALSHI'S DATE). The verdict is per series
 # and date segment ("KXOSCARNOMSCOUNT-21JAN27", one for an event's every
 # market and every event sharing the date), in memory, from the first row with
 # an expiration. Until a row settles it, the 24h pre-filter keeps a ticker
@@ -32251,10 +32252,38 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
 
 
 def ticker_date_unsettled(ticker: str) -> Optional[datetime]:
-    """The day-first reading of a ticker whose date reads both ways and that no
-    market row has settled yet (TICKER DATE ORDER), else None."""
+    """The reading parse_event_date did NOT take (the day-first one, but for a
+    crypto default of day first, the year-first one) of a ticker whose date
+    reads both ways and that no market row has settled yet (TICKER DATE
+    ORDER), else None."""
     amb = _event_date_read(ticker)[1]
-    return amb[2] if amb else None
+    if not amb:
+        return None
+    return amb[1] if amb[3] else amb[2]
+
+
+def crypto_reads_day_first(yy: str, mon: str, dd: str) -> bool:
+    """The crypto open family's default order for a ticker date (CRYPTO DATE BY
+    KALSHI'S DATE): day first when that reading lies nearer now (time.time())
+    than the year-first one. Within ~5 months of now the true reading always
+    does: the other differs by a year or more. Farther out, Kalshi's date
+    settles it."""
+    month = _MONTHS.get(mon)
+    if month is None:
+        return False
+    now = datetime.fromtimestamp(time.time(), timezone.utc).replace(tzinfo=None)
+
+    def at(y, d):
+        try:
+            return datetime(2000 + int(y), month, int(d))
+        except ValueError:
+            return None
+    ymd, dmy = at(yy, dd), at(dd, yy)
+    if dmy is None:
+        return False
+    if ymd is None:
+        return True
+    return abs((dmy - now).total_seconds()) < abs((ymd - now).total_seconds())
 
 
 def learn_ticker_date_order(event_ticker: str,
@@ -32264,11 +32293,19 @@ def learn_ticker_date_order(event_ticker: str,
     amb = _event_date_read(event_ticker)[1]
     if amb is None or expected_expiration is None:
         return
-    key, ymd, dmy = amb
-    day_first = (ticker_date_source(dmy, expected_expiration) == CUTOFF_SRC_TICKER
-                 and ticker_date_source(ymd, expected_expiration) != CUTOFF_SRC_TICKER)
+    key, ymd, dmy, dflt_dmy = amb
+    dmy_ok = ticker_date_source(dmy, expected_expiration) == CUTOFF_SRC_TICKER
+    ymd_ok = ticker_date_source(ymd, expected_expiration) == CUTOFF_SRC_TICKER
+    # one reading corroborated takes it; neither (or both) keeps the family's
+    # default: year first, the crypto family's nearer one (CRYPTO DATE BY
+    # KALSHI'S DATE)
+    day_first = dmy_ok if dmy_ok != ymd_ok else dflt_dmy
     TICKER_DATE_ORDER[key] = day_first
-    if day_first:
+    if dflt_dmy and not day_first:
+        log(f"[IMM] ticker date read year first: {key} -> {ymd.astimezone(ET):%Y-%m-%d} "
+            f"(Kalshi expects {event_ticker} to expire {expected_expiration:%Y-%m-%d %H:%MZ}; "
+            f"the crypto default read {dmy.astimezone(ET):%Y-%m-%d})")
+    if day_first and not dflt_dmy:
         log(f"[IMM] ticker date read day first: {key} -> {dmy.astimezone(ET):%Y-%m-%d} "
             f"(Kalshi expects {event_ticker} to expire {expected_expiration:%Y-%m-%d %H:%MZ}; "
             f"year first it read {ymd.astimezone(ET):%Y-%m-%d})")
@@ -32279,7 +32316,7 @@ def _event_date_read(event_ticker: str
     """parse_event_date's date, and for a ticker whose date reads both ways with
     nothing settling it yet -- no family reader, not the year, no market row
     (TICKER DATE ORDER) -- (its key, the year-first reading, the day-first
-    reading); else None."""
+    reading, True when the family's default is day first); else None."""
     per = rain_period_days(event_ticker)
     if per is not None:
         return ET.localize(datetime(per[0].year, per[0].month, per[0].day)) \
@@ -32334,15 +32371,22 @@ def _event_date_read(event_ticker: str
         # The six, and every resort series the writer has mapped since.
         yy, dd = dd, yy
         settled = True
+    dflt_dmy = False                # the family's reading until Kalshi's date settles it
     _cos = globals().get("crypto_open_series")
     if _cos is not None and _cos(parts[0]):
         # CRYPTO OPEN FAMILY (2026-11-13): DDMMMYY(HHMM) on the price-by-date
-        # and after-event series, YYMMMDDHH on the hourly ones -- the reading
-        # nearer this year
-        _yy = datetime.now(timezone.utc).year % 100
-        if abs(int(dd) - _yy) < abs(int(yy) - _yy):
-            yy, dd = dd, yy
-        settled = True
+        # and after-event series, YYMMMDDHH on the hourly ones. CRYPTO DATE BY
+        # KALSHI'S DATE (2026-12-15, Jack: "fix the date bomb"): the family read
+        # the two digits nearer this year's as the year and SETTLED it, so
+        # Kalshi's date never could: a 2027 date on the 25th ties (25 vs 27 from
+        # 26) and the 26th loses, so KXBTCHITBY-25JAN27 read 2025-01-27 and
+        # 26JAN27 2026-01-27 -- both past, the market dropped unquoted (the
+        # crypto near-spot and open-fair tests broke 12/15 on exactly that). Now
+        # the reading nearer NOW in time is only the default (crypto_reads_day_
+        # first): a date that reads both ways is settled by Kalshi's expected
+        # expiration like every other series (TICKER DATE ORDER, below), and
+        # one that reads one way (day 01-20) by the year, as before.
+        dflt_dmy = crypto_reads_day_first(yy, mon, dd)
     if _DROUGHT_RE.fullmatch(parts[0]):
         # the drought family (2026-12-10) writes its window DDMONYY-DDMONYY:
         # KXDROUGHTURBAN-01JUN27-31AUG27 opens June 1, 2027. DAY-FIRST BY THE YEAR
@@ -32392,10 +32436,14 @@ def _event_date_read(event_ticker: str
         if ymd is not None and dmy is not None:
             key = f"{parts[0]}-{m.group(0)}"
             day_first = TICKER_DATE_ORDER.get(key)
-            if day_first:
-                return dmy, None
             if day_first is None:
-                amb = (key, ymd, dmy)
+                # unsettled: the family's reading (year first but the crypto
+                # family's nearer one), and the other kept in view
+                if dflt_dmy:
+                    return dmy, (key, ymd, dmy, True)
+                amb = (key, ymd, dmy, False)
+            elif day_first:
+                return dmy, None
     try:
         naive = datetime(2000 + int(yy), month, int(dd))
     except ValueError:
