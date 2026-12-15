@@ -20701,6 +20701,7 @@ _CONFIG_CODE_KNOBS = (
     # crypto open family near-spot holdout: touch markets at any time (2026-12-09)
     "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS", "CRYPTO_OPEN_FAIR", "CRYPTO_OPEN_FAIR_TOL_CENTS",
     "CRYPTO_OPEN_FAIR_SIGMA", "CRYPTO_OPEN_FAIR_SAFE_SIDE", "CRYPTO_OPEN_FAIR_BIDS",
+    "CRYPTO_OPEN_BOOK_DAYS",
     # FX NEAR SPOT: the 2% / 24 h holdout on the FX event fair's strikes (2026-12-09)
     "FX_EVENT_NEAR_PCT", "FX_EVENT_NEAR_HOURS",
     # upcoming programs (2026-11-12)
@@ -28025,7 +28026,19 @@ CRYPTO_TOUCH_NEAR_HOURS = _env_float("IMM_CRYPTO_TOUCH_NEAR_HOURS", 0.0)
 #   (Mar 31: the 12c bid against a 4.4c shrunk fair): the max sigma is the safe side for the
 #   asks only. Logs nothing new: a bid rests as any rung does.
 #   IMM_CRYPTO_OPEN_FAIR_BIDS=0 puts the family back to NO side only (task-level restart).
+#   ON THE BOOK (CRYPTO_OPEN_BOOK_DAYS; Jack 2026-12-14: "For 1M out or further, can rest on
+#   book"): a market whose deadline (the read's t_days: the earlier of close and expected
+#   expiration) is CRYPTO_OPEN_BOOK_DAYS (30) days or more away quotes off the book -- the band
+#   neither caps a rung nor stands it aside on a fight; bids and asks rest where the family's
+#   ladder puts them (joined at the touch, never leading: the family has no book lead). Still
+#   fail closed first: no read, no fair, a stale spot, a jump hold; the NEAR SPOT holdout runs
+#   before this gate and is unchanged. With CRYPTO_OPEN_FAIR_BIDS off its asks alone. A market
+#   crosses back under the band when its deadline comes inside the line. On 12/14 ~05Z 12 of the
+#   20 family markets with a live program were 30+ days out (KXBTCPRICE-25000 / -40000, Jan 31 -
+#   Jun 30), the 8 nearer ones (Dec 20 - Jan 10) keep the band. The inputs carry on_book=True.
+#   IMM_CRYPTO_OPEN_BOOK_DAYS=0 puts every market back on the band (task-level restart).
 CRYPTO_OPEN_FAIR = os.environ.get("IMM_CRYPTO_OPEN_FAIR", "1").strip() != "0"
+CRYPTO_OPEN_BOOK_DAYS = max(0.0, _env_float("IMM_CRYPTO_OPEN_BOOK_DAYS", 30.0))
 CRYPTO_OPEN_FAIR_SAFE_SIDE = os.environ.get("IMM_CRYPTO_OPEN_FAIR_SAFE_SIDE", "1").strip() != "0"
 CRYPTO_OPEN_FAIR_BIDS = os.environ.get("IMM_CRYPTO_OPEN_FAIR_BIDS", "1").strip() != "0"
 CRYPTO_OPEN_FAIR_TOL_CENTS = max(0, _env_int("IMM_CRYPTO_OPEN_FAIR_TOL_CENTS", 2))
@@ -28435,7 +28448,8 @@ def crypto_open_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     quote -- bids at most bid_cap, asks at least ask_floor, None = that side not at all -- else
     (why, guard-skip inputs, None). Fails CLOSED: no read, a market the read does not price, a
     stale spot, a jump hold, a book whose bid fights the band (an ask-side fight keeps the asks
-    over the band: SAFE SIDE), no side left."""
+    over the band: SAFE SIDE), no side left. A market CRYPTO_OPEN_BOOK_DAYS or more from its
+    deadline quotes off the book once those first four pass: (99, 1), no fight (ON THE BOOK)."""
     snap = _crypto_event_state.get("snap")
     if snap is None:
         return "no crypto fair read yet", {"reason": "no_read"}, None
@@ -28465,6 +28479,14 @@ def crypto_open_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     inputs = {"fair": round(fair, 2), "band": [round(lo_c, 2), round(hi_c, 2)],
               "kind": e.get("kind"), "spot": e.get("spot"), "sigma": e.get("sigma"),
               "t_days": e.get("t_days"), "tol": tol}
+    try:
+        t_days = float(e.get("t_days"))
+    except (TypeError, ValueError):
+        t_days = None                    # unread: the band binds (the safer side)
+    if CRYPTO_OPEN_BOOK_DAYS > 0 and t_days is not None and t_days >= CRYPTO_OPEN_BOOK_DAYS:
+        # ON THE BOOK (Jack 2026-12-14: "For 1M out or further, can rest on book"): no band
+        # caps and no fights -- every rung rests where the ladder puts it (joined at the touch)
+        return "", dict(inputs, on_book=True, book_days=CRYPTO_OPEN_BOOK_DAYS), (99, 1)
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, lo_c, tol, hi_c)
     fights = ""
     if bid_bad or ask_bad:
