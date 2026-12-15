@@ -1,0 +1,16 @@
+{
+ "at": "2026-12-15T17:30:26Z",
+ "exchange_status": "trading",
+ "key": "loaded",
+ "launcher_env": "applied",
+ "missing": [],
+ "ok": true,
+ "session": {
+  "session_id": 1,
+  "session_name": null,
+  "user": "jackd",
+  "userprofile": true
+ },
+ "verdict": "a boot-started bot would have what it needs",
+ "warn": []
+}
