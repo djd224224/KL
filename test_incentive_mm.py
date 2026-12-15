@@ -59165,6 +59165,12 @@ class TestCryptoOpenFair(unittest.TestCase):
         p_ = mock.patch.object(imm, "CRYPTO_OPEN_FAIR", True)     # (the family's setUp turns it off)
         p_.start()
         self.addCleanup(p_.stop)
+        # the band's own tests: ON THE BOOK off (the touch harness's markets are 40-41 days out);
+        # test_on_the_book_* turn it on
+        self.book_days_default = imm.CRYPTO_OPEN_BOOK_DAYS
+        p_ = mock.patch.object(imm, "CRYPTO_OPEN_BOOK_DAYS", 0.0)
+        p_.start()
+        self.addCleanup(p_.stop)
         saved = (dict(imm._crypto_open_strikes), dict(imm._crypto_touch_through),
                  dict(imm._crypto_open_shapes))
 
@@ -59295,9 +59301,14 @@ class TestCryptoOpenFair(unittest.TestCase):
             self.assertEqual(self.gate(t, 20, 25)[1]["reason"], "band")
         with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_TOL_CENTS", 0):
             self.assertEqual(self.gate(t, 25, 31)[2], (28, 33))
-        # an ask floor past 99c: no ask left, and the family rests asks alone
+        # an ask floor past 99c: no ask left -- BOTH SIDES (Jack 2026-12-14) quotes the bid alone;
+        # NO side only (the bids switched off), no ask left is no side left, as before
         self._snap({t: {"kind": "touch_min", "p": 0.96, "p_lo": 0.95, "p_hi": 0.975}})
-        why, inp, caps = self.gate(t)
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", True):
+            why, inp, caps = self.gate(t)
+        self.assertEqual((why, caps), ("", (93, None)))
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", False):
+            why, inp, caps = self.gate(t)
         self.assertEqual((inp["reason"], caps), ("decided", None))
         self.assertIn("no ask 2c over the band 95.0-97.5c at 99c or under", why)
         # mort_cap_quotes moves the ask up to the floor, the order book's side as the bot rests it
@@ -59365,6 +59376,93 @@ class TestCryptoOpenFair(unittest.TestCase):
         self.assertEqual((inp["reason"], caps), ("decided", None))
         self.assertIn("no ask 2c over the band", why)
         self.assertIn("book 80x85 vs fair 97.0c", why)
+
+    def test_both_sides_off_the_fair(self):
+        """BOTH SIDES (Jack 2026-12-14: "Don't just sell yes anymore since there's a fair"): a
+        family market quoted off the open fair is no longer NO side only -- its YES bids rest at
+        p_lo - 2c or under, its asks as before; an ask-side fight keeps the asks alone, a
+        bid-side fight stands it aside, no side left stands it aside; switched off (or with the
+        fair off) the family is NO side only again. The *EVENT ladders and KXPRESRUN-28 are
+        unchanged."""
+        self.assertIn("CRYPTO_OPEN_FAIR_BIDS", imm._CONFIG_CODE_KNOBS)
+        if os.environ.get("IMM_CRYPTO_OPEN_FAIR_BIDS") is None:
+            self.assertTrue(imm.CRYPTO_OPEN_FAIR_BIDS)
+        t = "KXBTCPRICE-25000-27MAR31"
+        ev = "KXBTCEVENT-11DEC260300-T5000000"
+        now = datetime.now(timezone.utc)
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", True):
+            self.assertFalse(imm.no_side_only(t))
+            self.assertFalse(imm.no_side_only(ev))
+            self.assertTrue(imm.no_side_only("KXPRESRUN-28-28NOV07-TMAS"))
+            self.assertGreater(imm.side_size_mults(t, now)[0], 0.0)     # the estimate scores bids
+            # the 12/14 book: 12x13 on a band of 15.0-27.2 -- a bid at 13c or under, joins 12
+            self._snap({t: {"kind": "touch_min", "p": 0.208, "p_lo": 0.150, "p_hi": 0.272}})
+            why, inp, caps = self.gate(t, 12, 13)
+            self.assertEqual((why, caps), ("", (13, 30)))
+            self.assertEqual((inp["bid_cap"], inp["ask_floor"]), (13, 30))
+            q = [imm.Quote(t, "bid", 12, 150), imm.Quote(t, "bid", 20, 150),
+                 imm.Quote(t, "ask", 13, 150)]
+            self.assertEqual([(x.book_side, x.price_cents) for x in imm.mort_cap_quotes(q, *caps)],
+                             [("bid", 12), ("bid", 13), ("ask", 30)])
+            # an ask-side fight (YES offered under p_lo - 2c): the asks alone, no bid
+            self._snap({t: {"kind": "touch_min", "p": 0.277, "p_lo": 0.212, "p_hi": 0.345}})
+            why, inp, caps = self.gate(t, 14, 15)
+            self.assertEqual((why, caps, inp["safe_side"]), ("", (None, 37), "ask"))
+            # a bid-side fight: aside, both sides
+            self.assertEqual(self.gate(t, 40, 45)[1]["reason"], "band")
+            # p_lo under 3c (no bid at 1c or over) and p_hi + 2c past 99c: no side left
+            self._snap({t: {"kind": "touch_min", "p": 0.5, "p_lo": 0.02, "p_hi": 0.985}})
+            why, inp, caps = self.gate(t)
+            self.assertEqual((inp["reason"], caps), ("decided", None))
+            self.assertIn("no side left: no bid 2c under and no ask 2c over the band 2.0-98.5c", why)
+            # a fair under 3c: no bid, the asks rest
+            self._snap({t: {"kind": "touch_min", "p": 0.004, "p_lo": 0.001, "p_hi": 0.012}})
+            self.assertEqual(self.gate(t, 2, 3)[2], (None, 4))
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", False):
+            self.assertTrue(imm.no_side_only(t))
+            self.assertEqual(imm.side_size_mults(t, now)[0], 0.0)
+            self.assertFalse(imm.no_side_only(ev))
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", True), \
+                mock.patch.object(imm, "CRYPTO_OPEN_FAIR", False):
+            self.assertTrue(imm.no_side_only(t))            # no fair: off the book, NO side only
+
+    def test_on_the_book_a_month_out(self):
+        """ON THE BOOK (Jack 2026-12-14: "For 1M out or further, can rest on book"): a market 30+
+        days from its deadline quotes off the book -- no band caps, no fight -- once the read,
+        the fair, the spot and the jump hold pass; nearer it keeps the band."""
+        self.assertIn("CRYPTO_OPEN_BOOK_DAYS", imm._CONFIG_CODE_KNOBS)
+        if os.environ.get("IMM_CRYPTO_OPEN_BOOK_DAYS") is None:
+            self.assertEqual(self.book_days_default, 30.0)
+        t = "KXBTCPRICE-25000-27APR30"
+        band = {"kind": "touch_min", "p": 0.277, "p_lo": 0.212, "p_hi": 0.345}
+        with mock.patch.object(imm, "CRYPTO_OPEN_BOOK_DAYS", 30.0):
+            # the 12/14 book 14x15 on a 21.2-34.5c band, 137 days out: on the book
+            self._snap({t: dict(band, t_days=137.0)})
+            why, inp, caps = self.gate(t, 14, 15)
+            self.assertEqual((why, caps, inp["on_book"], inp["book_days"]), ("", (99, 1), True, 30.0))
+            q = [imm.Quote(t, "bid", 14, 150), imm.Quote(t, "ask", 15, 150)]
+            self.assertEqual([(x.book_side, x.price_cents) for x in imm.mort_cap_quotes(q, *caps)],
+                             [("bid", 14), ("ask", 15)])
+            self.assertEqual(self.gate(t, 40, 45)[2], (99, 1))      # a bid-side fight too
+            # exactly 30 days: on the book; just under: the band (an ask-side fight: asks alone)
+            self._snap({t: dict(band, t_days=30.0)})
+            self.assertEqual(self.gate(t, 14, 15)[2], (99, 1))
+            self._snap({t: dict(band, t_days=29.9)})
+            why, inp, caps = self.gate(t, 14, 15)
+            self.assertEqual((caps, inp.get("on_book")), ((None, 37), None))
+            # no days in the read: the band
+            self._snap({t: dict(band, t_days=None)})
+            self.assertEqual(self.gate(t, 14, 15)[2], (None, 37))
+            # still fails closed first: a stale spot, a jump hold, no fair
+            self._snap({t: dict(band, t_days=137.0)}, age=imm.CRYPTO_EVENT_TTL_SECS + 5)
+            self.assertEqual(self.gate(t, 14, 15)[1]["reason"], "stale")
+            self._snap({t: dict(band, t_days=137.0)}, hold=time.time() + 120)
+            self.assertEqual(self.gate(t, 14, 15)[1]["reason"], "jump_hold")
+            self._snap({t: {"err": "shape not modelled", "t_days": 137.0}})
+            self.assertEqual(self.gate(t, 14, 15)[1]["reason"], "model")
+        with mock.patch.object(imm, "CRYPTO_OPEN_BOOK_DAYS", 0.0):        # off: the band everywhere
+            self._snap({t: dict(band, t_days=137.0)})
+            self.assertEqual(self.gate(t, 14, 15)[2], (None, 37))
 
     def test_a_race_reads_through_either_threshold(self):
         r = "KXBTC45VS50-BTC-27DEC31"
@@ -59469,6 +59567,105 @@ class TestCryptoOpenFair(unittest.TestCase):
         # (a market stood aside in the loop logs its resume when it quotes again)
         self.assertTrue(any(f"crypto open-fair resume {near}" in s_ for s_ in lines)
                         or near not in bot.state.selected)
+
+    def test_the_loop_rests_bids_under_the_band(self):
+        # BOTH SIDES (Jack 2026-12-14): the touch harness's $50k KXBTCHITBY (book 3c x 5c) at a
+        # spot where its band's bottom sits 5.5-6.8c -- the bid cap (p_lo - 2c) reaches the book's
+        # 3c bid and the book's 5c ask does not fight the band. A YES bid rests, at the cap or
+        # under; every ask stays over the band. Switched off: the bids go, the asks stay.
+        import math
+        h = TestCryptoTouchNearSpot.__new__(TestCryptoTouchNearSpot)
+        h.addCleanup = self.addCleanup
+        h._spot = lambda sp, age=5.0, asset="BTC": self._watch_spot(sp)
+        p_ = mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", True)
+        p_.start()
+        self.addCleanup(p_.stop)
+        bot, near, far, lines = TestCryptoTouchNearSpot._cycle(h, 30000.0)
+
+        def run(spot, refresh=False, n=1):
+            out = []
+            with mock.patch.object(imm, "log", out.append):
+                for _ in range(n):
+                    self._watch_spot(spot)
+                    if refresh:
+                        bot.state.universe_at = 0.0
+                        refresh = False
+                    bot.run_cycle()
+            return out
+        # the book 3c x 5c (the harness's 1c bid leaves a 1c cap no room to join above the floor)
+        bot.client.books[near] = {"orderbook_fp": {
+            "yes_dollars": [["0.03", "3300"]], "no_dollars": [["0.95", "1113"]]}}
+        bot.client.markets[near]["yes_bid_dollars"] = "0.0300"
+        run(30000.0, refresh=True, n=2)                 # the refresher prices the noted markets
+        spot = None
+        for sp in range(36000, 48001, 100):
+            self._watch_spot(float(sp))
+            if 5.5 <= 100 * imm._crypto_event_state["snap"]["markets"][near]["p_lo"] <= 6.8:
+                spot = float(sp)
+                break
+        self.assertIsNotNone(spot)
+        lines = run(spot, refresh=True, n=3)
+        e = imm._crypto_event_state["snap"]["markets"][near]
+        cap = math.floor(100 * e["p_lo"] - 2 + 1e-9)
+        floor = math.ceil(100 * e["p_hi"] + 2 - 1e-9)
+        rest = self._rest(bot, near)
+        bids = [px for side, px in rest if side == "bid"]
+        self.assertTrue(bids, (rest, cap, [s_ for s_ in lines if near in s_][-10:]))
+        self.assertTrue(all(px <= cap for px in bids), (bids, cap))
+        self.assertTrue(all(px >= floor for side, px in rest if side == "ask"), (rest, floor))
+        self.assertNotIn(near, bot._cof_stood)
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_BIDS", False):
+            run(spot, n=2)
+        rest = self._rest(bot, near)
+        self.assertEqual([px for side, px in rest if side == "bid"], [], rest)
+        self.assertTrue(all(side == "ask" and px >= floor for side, px in rest), rest)
+
+    def test_on_the_book_the_loop_joins_the_touch(self):
+        # ON THE BOOK (Jack 2026-12-14): the touch harness's $50k KXBTCHITBY, 40 days out, book
+        # 3c x 5c, BTC at $47,500 -- the band (40c+) would hold the asks far over the book and
+        # the bids out (an ask-side fight). 30+ days out it rests on the book: bids at the 3c
+        # touch or under, asks at the 5c touch or over. With the line past its 40 days: the band.
+        import math
+        h = TestCryptoTouchNearSpot.__new__(TestCryptoTouchNearSpot)
+        h.addCleanup = self.addCleanup
+        h._spot = lambda sp, age=5.0, asset="BTC": self._watch_spot(sp)
+        for name, val in (("CRYPTO_OPEN_FAIR_BIDS", True), ("CRYPTO_OPEN_BOOK_DAYS", 30.0)):
+            p_ = mock.patch.object(imm, name, val)
+            p_.start()
+            self.addCleanup(p_.stop)
+        bot, near, far, lines = TestCryptoTouchNearSpot._cycle(h, 30000.0)
+        bot.client.books[near] = {"orderbook_fp": {
+            "yes_dollars": [["0.03", "3300"]], "no_dollars": [["0.95", "1113"]]}}
+        bot.client.markets[near]["yes_bid_dollars"] = "0.0300"
+
+        def run(spot, refresh=False, n=1):
+            out = []
+            with mock.patch.object(imm, "log", out.append):
+                for _ in range(n):
+                    self._watch_spot(spot)
+                    if refresh:
+                        bot.state.universe_at = 0.0
+                        refresh = False
+                    bot.run_cycle()
+            return out
+        run(30000.0, refresh=True, n=2)                 # the refresher prices the noted markets
+        lines = run(47500.0, refresh=True, n=3)
+        e = imm._crypto_event_state["snap"]["markets"][near]
+        self.assertGreater(e["p_lo"], 0.4)
+        self.assertGreaterEqual(e["t_days"], 30.0)
+        rest = self._rest(bot, near)
+        bids = [px for side, px in rest if side == "bid"]
+        asks = [px for side, px in rest if side == "ask"]
+        self.assertTrue(bids and asks, (rest, [s_ for s_ in lines if near in s_][-10:]))
+        self.assertEqual((max(bids), min(asks)), (3, 5), rest)     # joined at the touch, no lead
+        self.assertNotIn(near, bot._cof_stood)
+        # the line past its deadline: the band again -- the asks over it, no bid
+        with mock.patch.object(imm, "CRYPTO_OPEN_BOOK_DAYS", 60.0):
+            run(47500.0, n=2)
+        floor = math.ceil(100 * imm._crypto_event_state["snap"]["markets"][near]["p_hi"] + 2 - 1e-9)
+        rest = self._rest(bot, near)
+        self.assertTrue(rest)
+        self.assertTrue(all(side == "ask" and px >= floor for side, px in rest), (rest, floor))
 
 
 class TestCryptoDateByKalshisDate(unittest.TestCase):
