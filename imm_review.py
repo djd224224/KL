@@ -1218,8 +1218,9 @@ def book_specs(day: date, status: bool = False) -> List[dict]:
               "until": tb.get("until"), "own_series": set(tb.get("series") or ())}
         if status:
             u = tb.get("until")
-            sp["how"] = ("one 1-2c longshot rung a market on administration departures and festival "
-                         f"headliners the bot sits out, decided markets skipped, {len(tb.get('now') or ())} "
+            sp["how"] = ("one 1-2c longshot rung a market on administration departures (00-07 ET), festival "
+                         "headliners (00-07 ET) and Carbon Arc markets other than foot traffic (all day) the "
+                         f"bot sits out, decided markets skipped, {len(tb.get('now') or ())} "
                          "listed now" + (f", to {_until_words(u)}" if u else ""))
             sp["status"] = ("ended" if u is not None and u <= s else
                             "live" if (tb.get("now") or sp["markets"]) else "off")

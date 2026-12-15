@@ -13829,7 +13829,7 @@ CA_TRIAL_CATS = frozenset(
 # that carries a result, closes within 7 days, or left the bot's band in the last 24 h is
 # never listed, and leaves the list). The same rung and unwinds as the foot traffic
 # trial; the loader takes a whole cent 1..CHEAP_PX_MAX, size x px <= LS_TRIAL_MAX_USD and
-# an LS_TRIAL_SERIES series. ITS OWN STOP: once the bot's positions on ITS listed markets
+# a series trial_admits takes (LS_TRIAL_SERIES; LS_TRIAL_CA below). ITS OWN STOP: once the bot's positions on ITS listed markets
 # cost LS_TRIAL_STOP_USD or more, no rung of its rests (each trial's stop counts only its
 # own markets: trial_held_usd). IMM_LS_TRIAL=off ignores the file; IMM_LS_TRIAL_STOP_USD=0
 # runs with no stop.
@@ -13840,6 +13840,18 @@ LS_TRIAL_STOP_USD = _env_float("IMM_LS_TRIAL_STOP_USD", 300.0)    # held at cost
 LS_TRIAL_SERIES = frozenset(
     s.strip().upper() for s in os.environ.get(
         "IMM_LS_TRIAL_SERIES", "KXTRUMPADMINLEAVE,KXHEADLINE").split(",") if s.strip())
+# ...AND THE OTHER CARBON ARC LONGSHOTS (Jack 2026-12-15: "For other carbon arc longshots can
+# rest all day", after "what about longshot on other carbon arc markets?"). The same trial --
+# its list, rung, decided guard and $300 stop -- also takes every Carbon Arc-settled series
+# outside the foot traffic trial's own (ca_ft_trial_series: the FT monthlies): credit card,
+# the point-of-sale and app arrays, ad spend; a series the bot blocks stays blocked (the
+# lister lists only an active, unblocked market). The trial's rung picker, run read-only over
+# 508 such markets on 12/14, listed 41 (credit card 24, point-of-sale arrays 10, app 5, ads 2),
+# ~$54/day MODELLED, $1,540 if every rung fills. ALL DAY: no Carbon Arc series is a nights
+# member (series_in_blackout), so their rungs rest around the clock as the foot traffic
+# trial's did (12/10-12/15: 95-100% of its listed markets in every ET hour); the departures
+# and headliners are members and rest 00-07 ET only. IMM_LS_TRIAL_CA=off: LS_TRIAL_SERIES only.
+LS_TRIAL_CA = os.environ.get("IMM_LS_TRIAL_CA", "on").strip().lower() != "off"
 TRIAL_KEYS = ("ca", "ls")             # each trial's list entries carry "trial": its key
 TRIAL_LABELS = {"ca": "foot traffic trial", "ls": "longshot trial"}
 
@@ -13867,12 +13879,21 @@ def trial_path(key: str) -> str:
     return ca_trial_path() if key == "ca" else ls_trial_path()
 
 
+def ca_ft_trial_series(series: str) -> bool:
+    """The foot traffic trial's own scope (its lister's): a Carbon Arc FT MONTHLY -- a
+    series ending FT of a CA_TRIAL_CATS category (no FTD dailies, no arrays)."""
+    return series.endswith("FT") and (ca_category(series) or "") in CA_TRIAL_CATS
+
+
 def trial_admits(key: str, ticker: str) -> bool:
     """Does `key`'s trial take this market: a Carbon Arc CA_TRIAL_CATS series (the
-    foot traffic trial), an LS_TRIAL_SERIES series (the longshot trial)?"""
+    foot traffic trial); an LS_TRIAL_SERIES series or, with LS_TRIAL_CA, any other
+    Carbon Arc series than the foot traffic trial's own (the longshot trial)?"""
     if key == "ca":
         return (ca_category(series_of(ticker)) or "") in CA_TRIAL_CATS
-    return series_of(ticker) in LS_TRIAL_SERIES
+    s = series_of(ticker)
+    return s in LS_TRIAL_SERIES or (LS_TRIAL_CA and carbon_arc_settled(s)
+                                    and not ca_ft_trial_series(s))
 
 
 def cheap_unwind_at_market(ticker: str) -> bool:
@@ -14003,7 +14024,8 @@ def load_cheap_entries(mtime: float, trial=False) -> Dict[str, dict]:
         log(f"[IMM] ! {what}: {len(bad)} market(s) skipped (side yes|no, px 1-"
             f"{CHEAP_PX_MAX}, size x px <= ${trial_max_usd(key):g}, a stop, "
             + (f"a Carbon Arc {'/'.join(sorted(CA_TRIAL_CATS))} series" if key == "ca"
-               else f"a series of {'/'.join(sorted(LS_TRIAL_SERIES)) or '-'}")
+               else f"a series of {'/'.join(sorted(LS_TRIAL_SERIES)) or '-'}"
+               + (" or a Carbon Arc series outside the foot traffic monthlies" if LS_TRIAL_CA else ""))
             + "): " + "; ".join(bad[:10]))
     elif bad:
         log(f"[IMM] ! cheap-side books: {len(bad)} market(s) skipped (side yes|no, px 1-"
