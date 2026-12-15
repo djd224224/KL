@@ -7266,6 +7266,53 @@ class RunningTestsSectionTests(BooksTests):
         os.remove(os.path.join(d, "evidence.json"))           # no section 1c that day: nothing to check
         self.assertEqual(rv.tests_checks(DAY, {}), [])
 
+    AB_ROW = {"key": "tox-pause", "label": "Toxic-fill pause A/B", "kind": "ab", "status": "RUNNING",
+              "how": "live A/B", "until": 1799798400.0, "days_left": 27.0, "since_from": "2026-12-16",
+              "day": {"net": -1.0, "rew": None, "pnl": None, "markets": None}, "d7": {},
+              "since": {"net": -1.0, "rew": -0.2, "pnl": None, "days": 1}, "per_day_7": None,
+              "per_day_before": None, "stop_rule": "STOP: treated trail control by $150 at 4 h",
+              "record": "day 1 of 28; 1 treated / 1 control units", "verdict": "RUNNING"}
+
+    def test_the_live_ab_rows_join_and_a_failure_is_a_line(self):
+        """The toxic-fill A/Bs (Jack 2026-12-15: "Yes, build it") come from their own scorer."""
+        import imm_tox_ab_report
+        with mock.patch.object(imm_tox_ab_report, "review_rows", return_value=[dict(self.AB_ROW)]) as m:
+            te = rv.sec_tests(DAY, {"books": self.books()})
+        m.assert_called_once_with(rv.STATUS_DIR, DAY)
+        self.assertEqual(te["tests"][-1]["key"], "tox-pause")
+        self.assertNotIn("ab_error", te)
+        L = []
+        rv._ev_tests({"tests": te}, L.append)
+        md = "\n".join(L)
+        self.assertIn("| Toxic-fill pause A/B | RUNNING |", md)
+        self.assertIn("day 1 of 28; 1 treated / 1 control units", md)
+        with mock.patch.object(imm_tox_ab_report, "review_rows", side_effect=ValueError("bad line")):
+            te = rv.sec_tests(DAY, {"books": self.books()})
+        self.assertEqual(te["ab_error"], "ValueError: bad line")
+        self.assertIn("nights", [x["key"] for x in te["tests"]])      # the books' rows stand
+        L = []
+        rv._ev_tests({"tests": te}, L.append)
+        self.assertIn("The toxic-fill A/B rows FAILED: ValueError: bad line", "\n".join(L))
+        self.assertEqual(rv.sec_tests(DAY, {"books": self.books()}).get("ab_error"), None)   # no file: no row
+
+    def test_a_running_ab_takes_keep_or_end_only(self):
+        d = os.path.join(self.review, DAY.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "evidence.json"), "w", encoding="utf-8") as fh:
+            json.dump({"tests": {"tests": [dict(self.AB_ROW),
+                                           dict(self.AB_ROW, key="tox-halve", label="Book-move halving A/B",
+                                                status="INCONCLUSIVE")]}}, fh)
+        obj = {"ideas": [{"fingerprint": "x"}], "tests_next": {"idea": "x"},
+               "tests": [{"key": "tox-pause", "call": "narrow", "why": "w", "idea": "x"},
+                         {"key": "tox-halve", "call": "extend", "why": "w", "idea": "x"}]}
+        got = {c["id"]: c["msg"] for c in rv.tests_checks(DAY, obj)}
+        self.assertEqual(sorted(got), ["tests:tox-pause"])            # past its read: Jack's call, any idea
+        self.assertIn("preregistered A/B before its read day", got["tests:tox-pause"])
+        obj["tests"][0]["call"] = "keep"
+        self.assertEqual(rv.tests_checks(DAY, obj), [])
+        obj["tests"][0]["call"] = "end"
+        self.assertEqual(rv.tests_checks(DAY, obj), [])
+
 
 class SizeStepTests(Base):
     """A size step is judged on its own readout, never inside its cluster (Jack 2026-12-14)."""
