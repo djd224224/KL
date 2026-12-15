@@ -1435,6 +1435,8 @@ def tests_view(ctx: dict) -> Tuple[List[dict], dict, Optional[str]]:
         if r.get("per_day_7") is not None:
             rec += f"; last 7 days {money(r['per_day_7'])}/day" + (
                 f" against {money(r['per_day_before'])}/day before" if r.get("per_day_before") is not None else "")
+        if r.get("record"):           # a live A/B's own score (imm_tox_ab_report.review_rows)
+            rec = str(r["record"])
         c = calls.get(r["key"])
         idea = rv._slug(str((c or {}).get("idea") or ""))
         rows.append({"label": r["label"], "status": r.get("status") or "?",

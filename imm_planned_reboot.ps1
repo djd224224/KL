@@ -1,0 +1,156 @@
+# THE PLANNED REBOOT (Jack 2026-12-15: "yes schedule it for 19:00-00:00 ET").
+#
+# WHY. The box had been up 80 days (since 09/26) and carried the cost: 1,066,869 leaked access
+# tokens holding 2,210 MB of paged pool, never released since that boot (high-water 1,066,995
+# = current), and MoUsoCoreWorker.exe wedged with 9,422 threads -- 39% of every thread on the
+# box -- plus 702 MB private and 66 orphaned UIEOrchestrator.exe processes. RebootRequired and
+# RebootPending had been set that whole time. A restart clears all of it; nothing else does.
+#
+# WHY IT COSTS NO REWARD TIME. Rewards accrue on orders RESTING on Kalshi, whether or not our
+# process is alive. So the bot is asked to hand its book over (RESTART_REQUEST_FILE, the same
+# path restart_imm.ps1 uses) and exit WITHOUT cancelling: its ~4,000 orders stay on the book
+# across the restart and the relaunch adopts them. What it does cost is management: for the
+# few minutes between the last quote pass and the first one after boot nothing re-prices, so
+# the book is stale rather than empty. That is why the window is 19:00-00:00 ET -- 00-05Z
+# measured $43-49/h of modelled accrual against $60-68/h for 05-13Z, the cheapest hours of the
+# day, and thin overnight flow is the least likely to hit a stale quote.
+#
+# THE GUARDS, ALL OF WHICH ABORT RATHER THAN REBOOT. Every one of these has to hold:
+#   1. "KL incentive_mm" has a BOOT trigger and LogonType S4U. Without it the box comes back
+#      dark -- all 97 KL tasks wait for an interactive logon -- and the handed-over orders
+#      would rest unmanaged to their TTL. This is the guard that matters most.
+#   2. A boot probe row that is ok, from session 0, under -MaxProbeAgeHours old: proof the
+#      S4U context can actually reach the launcher env and the signing key.
+#   3. The clock is inside -WindowStart..-WindowEnd ET (default 19:00-00:00).
+#   4. No HALT / UNWIND_ONLY switch is set, and the bot is actually running.
+#   5. The handoff completes: the bot exits and leaves restart_handoff.json. If it will not
+#      hand over, this does NOT reboot -- a hard shutdown would have the exit cancel the book.
+# It also checks the handoff can still be adopted in time: the relaunch has to start within
+# IMM_RESTART_HANDOFF_MAX_AGE_SECS (1200 s) of the handoff, and the boot trigger's own delay
+# plus boot time eats into that. -BootBudgetSecs (420) is what it assumes boot takes.
+#
+#   .\imm_planned_reboot.ps1 -DryRun     # check every guard, touch nothing (do this first)
+#   .\imm_planned_reboot.ps1             # the real thing: handoff, then restart the box
+#
+# Registered as a one-off task by register_imm_planned_reboot.ps1. Every run appends to
+# run-logs\planned-reboot\reboot.log. ABORT leaves the bot exactly as it was.
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [string]$WindowStart = "19:00",
+    [string]$WindowEnd = "00:00",
+    [int]$MaxProbeAgeHours = 72,
+    [int]$HandoffWaitSecs = 600,
+    [int]$BootBudgetSecs = 420,
+    [switch]$SkipWindow          # for a run Jack asks for outside the window; logged loudly
+)
+$ErrorActionPreference = "Stop"
+$Repo = "C:\Users\jackd\Documents\KL"
+$LogDir = Join-Path $Repo "run-logs\planned-reboot"
+New-Item -ItemType Directory -Force $LogDir | Out-Null
+$LogPath = Join-Path $LogDir "reboot.log"
+
+function Say([string]$m) {
+    $line = "{0} {1}" -f (Get-Date -Format u), $m
+    Write-Host $line
+    try { Add-Content -Path $LogPath -Value $line -Encoding utf8 } catch { }
+}
+function Abort([string]$why) {
+    Say "ABORT: $why"
+    Say "the bot is untouched; nothing was restarted"
+    exit 2
+}
+
+Say "=== imm_planned_reboot $(if ($DryRun) { '(DRY RUN)' } else { '(LIVE)' }) ==="
+
+# ---- guard 1: can the box come back on its own? -------------------------------------------
+$task = Get-ScheduledTask -TaskName 'KL incentive_mm' -ErrorAction SilentlyContinue
+if (-not $task) { Abort "no 'KL incentive_mm' task" }
+$kinds = @($task.Triggers | ForEach-Object { $_.CimClass.CimClassName })
+$logonType = $task.Principal.LogonType
+Say "task: triggers $($kinds -join ', '); logontype $logonType"
+if ($kinds -notcontains 'MSFT_TaskBootTrigger') {
+    Abort ("'KL incentive_mm' has NO boot trigger, so the box would come back with nothing " +
+           "trading until a logon. Run register_imm_boot_trigger.ps1 (elevated) first.")
+}
+if ("$logonType" -ne 'S4U') {
+    Abort ("'KL incentive_mm' is LogonType $logonType, not S4U: its boot trigger cannot fire " +
+           "without an interactive session. Run register_imm_boot_trigger.ps1 (elevated).")
+}
+
+# ---- guard 2: the S4U context is proven ---------------------------------------------------
+$probe = Join-Path $Repo "run-logs\boot-probe\last.json"
+if (-not (Test-Path $probe)) { Abort "no boot-probe row ($probe): run 'KL imm boot-probe'" }
+$row = Get-Content $probe -Raw | ConvertFrom-Json
+$probeAge = ((Get-Date).ToUniversalTime() - [datetime]::Parse($row.at).ToUniversalTime()).TotalHours
+Say ("probe: ok=$($row.ok) session=$($row.session.session_id) age={0:N1} h" -f $probeAge)
+if (-not $row.ok) { Abort "the boot probe says a boot-started bot would NOT work: $($row.verdict)" }
+if ($row.session.session_id -ne 0) {
+    Abort "the last probe ran in session $($row.session.session_id), not 0: it proves nothing about S4U"
+}
+if ($probeAge -gt $MaxProbeAgeHours) {
+    Abort ("the probe row is {0:N1} h old (limit $MaxProbeAgeHours): run 'KL imm boot-probe' again" -f $probeAge)
+}
+
+# ---- guard 3: the window (ET = the box's local clock) --------------------------------------
+$now = Get-Date
+$ws = [datetime]::ParseExact($WindowStart, "HH:mm", $null)
+$we = [datetime]::ParseExact($WindowEnd, "HH:mm", $null)
+$mins = $now.Hour * 60 + $now.Minute
+$wsM = $ws.Hour * 60 + $ws.Minute
+$weM = $we.Hour * 60 + $we.Minute
+if ($weM -le $wsM) { $weM += 24 * 60 }                 # 19:00-00:00 wraps midnight
+$inWindow = ($mins -ge $wsM -and $mins -lt $weM) -or ($mins + 24 * 60 -ge $wsM -and $mins + 24 * 60 -lt $weM)
+Say "clock: $($now.ToString('HH:mm')) local; window $WindowStart-$WindowEnd; in window: $inWindow"
+if (-not $inWindow) {
+    if (-not $SkipWindow) { Abort "outside $WindowStart-$WindowEnd (pass -SkipWindow to override)" }
+    Say "! OUTSIDE THE WINDOW, running anyway (-SkipWindow)"
+}
+
+# ---- guard 4: the bot is running and nothing is halted ------------------------------------
+foreach ($sw in @('HALT', 'UNWIND_ONLY')) {
+    if (Test-Path (Join-Path $Repo "run-logs\incentive-mm\$sw")) {
+        Abort "$sw is set: sort that out before restarting the box"
+    }
+}
+. (Join-Path $Repo "restart_imm.ps1") -LibraryOnly      # Invoke-BotHandoff, Stop-SupervisorChain
+$bots = @(Get-BotProcs)
+if ($bots.Count -eq 0) { Abort "no incentive_mm.py running: nothing to hand over (start it first)" }
+Say "bot pids: $(($bots | ForEach-Object { $_.ProcessId }) -join ', ')"
+
+# ---- the adoption budget -------------------------------------------------------------------
+$maxAge = 1200
+if ($env:IMM_RESTART_HANDOFF_MAX_AGE_SECS) { $maxAge = [int]$env:IMM_RESTART_HANDOFF_MAX_AGE_SECS }
+$bootDelay = 180
+$bt = $task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' } | Select-Object -First 1
+if ($bt.Delay -match 'PT(\d+)M') { $bootDelay = [int]$Matches[1] * 60 }
+$need = $bootDelay + $BootBudgetSecs
+Say "adoption budget: handoff valid $maxAge s; boot trigger delay $bootDelay s + boot $BootBudgetSecs s = $need s"
+if ($need -ge $maxAge) {
+    Abort ("the relaunch would start $need s after the handoff, past the $maxAge s adoption " +
+           "limit: the book would be cancelled and rebuilt. Lower the boot trigger's delay " +
+           "or raise IMM_RESTART_HANDOFF_MAX_AGE_SECS.")
+}
+
+if ($DryRun) {
+    Say "DRY RUN: every guard holds. A live run would hand the book over and restart the box."
+    exit 0
+}
+
+# ---- hand the book over, then restart -------------------------------------------------------
+Say "asking the bot to hand its book over (it keeps its ~orders resting)..."
+$ok = Invoke-BotHandoff
+if (-not $ok) { Abort "the bot did not hand over and exit within $HandoffWaitSecs s" }
+Say "the bot handed over and exited"
+$handoff = Join-Path $Repo "run-logs\incentive-mm\restart_handoff.json"
+if (-not (Test-Path $handoff)) {
+    Abort "no restart_handoff.json: the exit did not keep the book, so a reboot now would leave nothing to adopt"
+}
+Say "handoff file written $( (Get-Item $handoff).LastWriteTimeUtc.ToString('u') )"
+Say "stopping the launcher chain so nothing relaunches python before the reboot..."
+[void](Stop-SupervisorChain)
+try { Stop-ScheduledTask -TaskName 'KL incentive_mm' -ErrorAction SilentlyContinue } catch { }
+Say "RESTARTING THE BOX NOW -- the boot trigger brings the bot back ~$bootDelay s after boot and it adopts the book"
+shutdown.exe /r /t 5 /c "KL planned reboot: clears the 80-day token leak; the IMM's book is handed over and adopted on the way back"
+Say "shutdown /r issued"
+exit 0
