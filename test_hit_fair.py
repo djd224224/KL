@@ -198,6 +198,7 @@ class TestCalendarAndLimits(unittest.TestCase):
 
     def test_limits(self):
         self.assertEqual(f.limits(0.50, 0.48, 0.52), (47, 53))
+        self.assertEqual(f.limits(0.50, 0.48, 0.52, 0.0), (48, 52))      # no pad (a year out)
         # a tail: the ask at least twice the fair
         self.assertEqual(f.limits(0.05, 0.04, 0.06), (3, 10))
         # clamped to the book
@@ -346,12 +347,23 @@ class TestWatch(unittest.TestCase):
         self.assertAlmostEqual(m["p"], want, places=5)
         self.assertTrue(0.40 < m["p"] < 0.55, m["p"])                 # near the martingale's 51.4c
         self.assertIsNone(m["why"])
-        self.assertTrue(m["p_lo"] <= m["p"] <= m["p_hi"])
-        self.assertLessEqual(m["bid_max"], math.floor(100 * m["p"]) - 1)
-        self.assertGreaterEqual(m["ask_min"], math.ceil(100 * m["p"]) + 1)
+        self.assertTrue(m["p_lo"] < m["p"] < m["p_hi"])
+        # NO PAD A YEAR OUT (Jack 2026-11-21): the race closes 381 days on, so it rests at the
+        # band's own edges; the WTI touch (May 1) keeps the 1c pad past its band
+        self.assertTrue(m["far"])
+        self.assertEqual((m["bid_max"], m["ask_min"]),
+                         (math.floor(100 * m["p_lo"] + 1e-9), math.ceil(100 * m["p_hi"] - 1e-9)))
         t = snap["markets"][self.W]
         self.assertTrue(0.30 < t["p"] < 0.60, t["p"])                 # WTI $90 by May 1
         self.assertIsNone(t["why"])
+        self.assertFalse(t["far"])
+        self.assertEqual((t["bid_max"], t["ask_min"]),
+                         (math.floor(100 * t["p_lo"] - 1 + 1e-9), math.ceil(100 * t["p_hi"] + 1 - 1e-9)))
+        # ...and the race's pad returns inside the year (a day past 12/31/2026), or with it off
+        with mock.patch.object(f, "FAR_DAYS", 0.0):
+            m0 = self.w.refresh(NOW + 20)["markets"][self.G]
+        self.assertFalse(m0["far"])
+        self.assertEqual(m0["bid_max"], math.floor(100 * m0["p_lo"] - 1 + 1e-9))
         # the touch band takes the vol -+10% too: wider than the spot shock alone
         self.assertGreater(t["p_hi"] - t["p_lo"], 0.04)
         # the standard fair-file shape, for the scorecard

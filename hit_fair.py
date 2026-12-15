@@ -150,6 +150,11 @@ VOL_UNC = _envf("IMM_HIT_VOL_UNC", 0.10)
 SHOCK_SD = _envf("IMM_HIT_SHOCK_SD", 2.0)
 SHOCK_MIN = _envf("IMM_HIT_SHOCK_MIN", 3.0)
 EDGE_C = _envf("IMM_HIT_EDGE_C", 1.0)
+# NO PAD A YEAR OUT (Jack 2026-11-21: "Anything more than 1 year out doesn't need 2c edge pads,
+# since it's not really knowable"; apply it to any new fair gate): a market whose close is over
+# FAR_DAYS away rests at the band's own edges (the races to Dec 30, 2027 until Dec 31, 2026);
+# the band, the stand-asides and the tail rule stay. 0 = off.
+FAR_DAYS = _envf("IMM_HIT_FAR_DAYS", 365.0)
 NEAR_SIGMA = _envf("IMM_HIT_NEAR_SIGMA", 0.35)
 TOUCH_TOL_PCT = _envf("IMM_HIT_TOUCH_TOL_PCT", 0.15)
 TOUCH_LOOKBACK_H = _envf("IMM_HIT_TOUCH_LOOKBACK_H", 30.0)
@@ -388,10 +393,11 @@ def fair(spec: dict, spot: float, sig_d: float, lr_d: Optional[float], days: flo
     return one_touch(math.log(spot / lvl), V, -m)
 
 
-def limits(p: float, p_lo: float, p_hi: float) -> Tuple[int, int]:
-    """(bid_max, ask_min) in YES cents."""
-    bid_max = int(math.floor(100.0 * p_lo - EDGE_C + 1e-9))
-    ask_min = int(math.ceil(100.0 * p_hi + EDGE_C - 1e-9))
+def limits(p: float, p_lo: float, p_hi: float, edge_c: Optional[float] = None) -> Tuple[int, int]:
+    """(bid_max, ask_min) in YES cents, `edge_c` (default EDGE_C) outside the band."""
+    e = EDGE_C if edge_c is None else edge_c
+    bid_max = int(math.floor(100.0 * p_lo - e + 1e-9))
+    ask_min = int(math.ceil(100.0 * p_hi + e - 1e-9))
     if 100.0 * p < TAIL_FAIR_C:
         ask_min = max(ask_min, int(math.ceil(TAIL_ASK_MULT * 100.0 * p - 1e-9)))
     return max(0, min(99, bid_max)), max(1, min(100, ask_min))
@@ -710,9 +716,10 @@ class HitWatch:
                 mk[t] = {"series": s, "feed": k, "err": f"price: {type(e).__name__}: {str(e)[:80]}"}
                 continue
             lo_, hi_ = min(band + [p]), max(band + [p])
-            bmax, amin = limits(p, lo_, hi_)
-            why = None
             ct = _ts(m.get("close_time"))
+            far = FAR_DAYS > 0 and (ct or spec["deadline"]) - now_ts > FAR_DAYS * 86400.0
+            bmax, amin = limits(p, lo_, hi_, 0.0 if far else EDGE_C)
+            why = None
             dists = [abs(math.log(spot / x)) for x in prices_of(spec)]
             through = (spec["shape"] == "race" and not (spec["lo"] < spot < spec["hi"])) or \
                       (spec["shape"] == "touch" and ((spec["dir"] == "up" and spot >= spec["level"]) or
@@ -745,13 +752,13 @@ class HitWatch:
                      "dist_pct": round(100 * min(dists), 3), "why": why,
                      **({"lo": spec["lo"], "hi": spec["hi"], "yes": spec["yes"]} if spec["shape"] == "race"
                         else {"level": spec["level"], "dir": spec["dir"]}),
-                     "deadline": spec["deadline"], "close_ts": ct}
+                     "deadline": spec["deadline"], "close_ts": ct, "far": far}
         self.snap = {
             "checked_ts": now_ts, "feeds": feeds, "markets": mk, "errors": errors,
             "model": {"vol_src": VOL_SRC, "implied_k": IMPLIED_K, "realized_k": REALIZED_K,
                       "tau_days": TAU_DAYS, "long_run_d": LONG_RUN, "drift_annual": DRIFT_ANNUAL,
                       "vol_unc": VOL_UNC, "shock_sd": SHOCK_SD, "shock_min": SHOCK_MIN,
-                      "edge_c": EDGE_C, "near_sigma": NEAR_SIGMA, "touch_tol_pct": TOUCH_TOL_PCT,
+                      "edge_c": EDGE_C, "far_days": FAR_DAYS, "near_sigma": NEAR_SIGMA, "touch_tol_pct": TOUCH_TOL_PCT,
                       "decided_p": DECIDED_P, "tail_fair_c": TAIL_FAIR_C,
                       "tail_ask_mult": TAIL_ASK_MULT, "jump_sd": JUMP_SD, "basis_n": BASIS_N,
                       "basis_max_age_h": BASIS_MAX_AGE_H},

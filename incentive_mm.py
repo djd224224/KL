@@ -28883,7 +28883,8 @@ def index_touch_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 #     rules' deadline; decided (fair > 97c); a Pyth print older than 80 h.
 #   LIMITS: bids at most bid_max, asks at least ask_min -- the fair over a 2-sigma 3-minute
 #     move (the feed's MEASURED 15-minute sd in this ET hour) and, on a touch market, the vol
-#     -/+10%, 1c outside it; a tail's ask (fair < 15c) at least twice the fair. Applied last
+#     -/+10%, 1c outside it (none on a market closing over a year out: Jack 2026-11-21's "no
+#     pad a year out", IMM_HIT_FAR_DAYS); a tail's ask (fair < 15c) at least twice the fair. Applied last
 #     to every rung through the index touch gate's own caps (itc_caps): no join-ahead, no
 #     lead, inside the caps on every path that adds a rung.
 # A new series joins on its name (KX...HIT) once hit_fair reads a market of it (a feed it
