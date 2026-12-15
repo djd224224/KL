@@ -222,7 +222,9 @@ class TestWatch(unittest.TestCase):
         near = mk["KXFEAR-26DEC18-XFEAR"]
         self.assertIn("p", near)
         self.assertIn("the settling week", near["why"])
-        self.assertEqual(near["cutoff_ts"], datetime(2026, 12, 11, 16, tzinfo=ET).timestamp())
+        # 5 days before the Friday print: the Sunday before, 16:00 ET (Jack 2026-12-15)
+        self.assertEqual(near["cutoff_ts"], datetime(2026, 12, 13, 16, tzinfo=ET).timestamp())
+        self.assertEqual(ff.CUTOFF_DAYS, 5.0)
         # the scorecard's reader takes the file's markets -> ticker -> p
         import imm_fair_marks
         path = os.path.join(self.tmp, "fear_fair.json")

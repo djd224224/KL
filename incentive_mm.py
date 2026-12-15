@@ -5949,6 +5949,35 @@ BENCH_COOLDOWN_SECS = _env_int("IMM_BENCH_COOLDOWN", 4 * 3600)
 COVERAGE_EMA_ALPHA = _env_float("IMM_COVERAGE_EMA_ALPHA", 0.02)
 FAILSAFE_CANCEL_AFTER = _env_int("IMM_FAILSAFE_AFTER", 4)
 WAKE_GAP_SECS = 600
+# A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
+# overnight 12/14-15). The wake grace guards against reads taken right after a sleep, and it
+# armed whenever the gap between two cycle TOPS passed WAKE_GAP_SECS -- which a cycle that
+# simply RUNS long does too. Short of RAM 08:20-09:35Z on 12/15 the cycles took 10-13.5 min,
+# so every one of the 6 logged "resume detected" (614-831s gap) with the box never asleep,
+# and the grace, re-armed each cycle, froze the universe -- and with it reload_hot_files --
+# for 78 minutes (08:17:55Z -> 09:36:09Z, no list reload). The bot therefore never saw the
+# cheap pass turn KXPRESSTATE-NM-28-R's ask OFF at 08:46:49Z and re-placed its 250 ask four
+# more times (last 09:34:32Z, pulled 09:37:13Z), and sized a longshot-trial rung off a
+# 10-minute-old entry (KXTRUMPADMINLEAVE-26DEC31-SBES 1,562 against a 1,250 cap).
+# The gap that arms the grace is now the UNEXPLAINED one: from the END of the previous cycle
+# to the top of this one. A real resume leaves that whole gap unexplained (the process did
+# no work); a slow cycle leaves ~none of it. IMM_WAKE_SLOW_CYCLE_RESUME=1 arms on the
+# cycle-top gap again (the old behaviour exactly).
+WAKE_SLOW_CYCLE_RESUME = os.environ.get("IMM_WAKE_SLOW_CYCLE_RESUME", "0") != "0"
+
+
+def resume_gap(top: float, prev_top: Optional[float],
+               prev_end: Optional[float]) -> Optional[float]:
+    """A SLOW CYCLE IS NOT A RESUME: the gap that arms the wake grace at cycle top
+    `top`, or None when nothing does. The UNEXPLAINED gap -- since the previous
+    cycle ENDED (`prev_end`) -- so a cycle that merely ran long (RAM thrash) is not
+    read as a resume, while a sleep, whose whole gap is unexplained, still is.
+    Under IMM_WAKE_SLOW_CYCLE_RESUME it is the gap between cycle TOPS again."""
+    since = prev_top if WAKE_SLOW_CYCLE_RESUME else prev_end
+    if since is None:
+        return None
+    gap = top - since
+    return gap if gap > WAKE_GAP_SECS else None
 # Hang watchdog: the bot is single-threaded, so one wedged syscall = silent
 # death (observed 2026-07-23: an SSL read inside cancel_order blocked ~50 min
 # with 0 CPU — likely a socket frozen across a lid-close sleep, read timeout
@@ -20745,6 +20774,7 @@ _CONFIG_CODE_KNOBS = (
     "HIT_CUTOFF_FROM_CLOSE_MIN",
     "FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS",         # KXFEAR (2026-12-15)
     "FEAR_REFRESH_SECS", "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS",
+    "FEAR_SIZE_MULT",                                      # x2 (2026-12-15)
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -20773,6 +20803,7 @@ _CONFIG_CODE_KNOBS = (
     "PRECIP_DAYS_MAX_POSITION", "PRECIP_DAYS_EVENT_CAP",
     "PRECIP_DAYS_TOUCH_MIN_CT", "PRECIP_DAYS_EDGE_SIDE",   # sized touch + edge side (2026-11-30)
     "PRECIP_DAYS_FAIR_DAYS",                               # book mode until 14 days out (2026-12-01)
+    "PRECIP_DAYS_BOOK_BAND_CENTS",                         # book mode's 20c fair band (2026-12-15)
     "PRECIP_DAYS_AUTO", "PRECIP_DAYS_ASIDE_LEAD_MIN",      # auto-enroll + each contract's window (2026-12-01)
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
@@ -24467,6 +24498,17 @@ PRECIP_DAYS_EDGE_SIDE = os.environ.get("IMM_PRECIP_DAYS_EDGE_SIDE", "1") == "1"
 # Inside the last PRECIP_DAYS_FAIR_DAYS days the fair gate as built. 0 = book mode to
 # the end; a large number = the fair gate always (the 11/29-12/01 behavior).
 PRECIP_DAYS_FAIR_DAYS = max(0, _env_int("IMM_PRECIP_DAYS_FAIR_DAYS", 14))
+# BOOK MODE'S FAIR BAND (Jack 2026-12-15: "Build it at 20c", review R-261211-03): in book
+# mode a side whose (sized) touch sits more than PRECIP_DAYS_BOOK_BAND_CENTS past a FRESH
+# fair comes off -- a bid over fair + band: our bids off, the asks quote as before; an ask
+# under fair - band: the reverse. Nothing else in book mode moves: no fair caps on the
+# rungs, no fair lead, and a missing or stale fair still quotes on the book (it fails
+# OPEN, as book mode always has). Replayed on Dec 1-15 (both series, raw touch): at 20c it
+# would have blocked 7 fills, -$108.60 marked to the 12/15 book, for $18-37 of modelled
+# rewards in the hours a side was off (+$72 to +$91 over 15 days); 10c gave up $119-239
+# for -$183. Thin: one Chicago weekend-nights fill (205 sold at 20c on a 44c fair) is half
+# the 20c saving, and the fair has never settled an event. 0 = the old book mode.
+PRECIP_DAYS_BOOK_BAND_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_BOOK_BAND_CENTS", 20))
 # AUTO-ENROLL (Jack 2026-12-01: "this should be governed by the same rules. why wouldnt it be autoincluded", on KXPRECIPNIGHTSWEEKENDS: the same PRECIPDAYSSCALAR contract
 # on Friday-Sunday evenings, 5-10 PM local -- a fixed series list had no place for it).
 # precip_days_fair.py discovers every Climate and Weather series whose open markets all
@@ -24581,7 +24623,23 @@ def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
         why = precip_days_aside(e, now_ts) if e is not None else ""
         if why:
             return why, {"reason": "window", "mode": "book"}, None
-        return "", {"mode": "book", "days_left": precip_days_days_left(ticker, now_ts)}, (99, 1)
+        out = {"mode": "book", "days_left": precip_days_days_left(ticker, now_ts)}
+        caps: Tuple[Optional[int], Optional[int]] = (99, 1)
+        # BOOK MODE'S FAIR BAND (PRECIP_DAYS_BOOK_BAND_CENTS): only off a fresh fair
+        if (PRECIP_DAYS_BOOK_BAND_CENTS > 0 and e is not None and e.get("p") is not None
+                and now_ts - float(e["ts"]) <= PRECIP_DAYS_TTL_MIN * 60):
+            fair = float(e["p"]) * 100.0
+            out.update(fair=round(fair, 2), tol=PRECIP_DAYS_BOOK_BAND_CENTS)
+            bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair,
+                                                PRECIP_DAYS_BOOK_BAND_CENTS)
+            if bid_bad and ask_bad:         # (no side to keep: a crossed sized touch)
+                return (f"book {ext_bid}x{ext_ask} past the {fair:.0f}c fair by more than "
+                        f"{PRECIP_DAYS_BOOK_BAND_CENTS}c on both sides (book mode's band)",
+                        dict(out, reason="band", bid_bad=True, ask_bad=True), None)
+            if bid_bad or ask_bad:
+                caps = (None, 1) if bid_bad else (99, None)
+                out.update(side_out="bid" if bid_bad else "ask", touch=[ext_bid, ext_ask])
+        return "", out, caps
     if e is None:
         return "no precip-days fair for this market", {"reason": "no_fair"}, None
     age = now_ts - float(e["ts"])
@@ -29372,10 +29430,15 @@ def hit_gate(ticker: str, now_ts: float
 #     live score + 2.6 points per 1% the S&P perp moved since CNN's own S&P read. The 4pm
 #     print is not CNN's daily close (3 of 9 settled weeks disagreed); its recorder logs
 #     every CNN read to measure that (FEAR_RECORD_DIR).
-#   v1 QUOTES WEEKS 2-4 ONLY: out FEAR_CUTOFF_DAYS before the print -- the series' cutoff
-#     (event_day_cutoff_et from the ticker date's midnight: 16:00 ET less 7 days, the prior
-#     Friday's print) and the gate both. Kalshi's close is the print + 7 days (DEC18 closes
-#     12/25), so the ticker date, not the close, holds the line.
+#   OUT FEAR_CUTOFF_DAYS BEFORE THE PRINT -- the series' cutoff (event_day_cutoff_et from
+#     the ticker date's midnight: 16:00 ET less the days) and the gate both. 5 days (Jack
+#     2026-12-15: "Yes, move to 5"; v1 shipped 7, the prior Friday's print): never a
+#     trading day of the print's own week -- a Friday print's quoting ends the Sunday before
+#     at 16:00 ET, a Thursday print's the Saturday -- but the Friday and the weekend before
+#     stay in. At 7 the week-2 event fell under the $1.10 entry bar (DEC24 at x1 projected
+#     $0.59-0.81 for NEUT / XFEAR / FEAR over 2.3 days; $1.30-1.76 at 5 days, the bot's own
+#     estimator on the 12/15 14:22Z books). Kalshi's close is the print + 7 days (DEC18
+#     closes 12/25), so the ticker date, not the close, holds the line.
 #   STAND ASIDE (cancel, fail closed): no read; a read older than FEAR_TTL_SECS; a market
 #     the read lacks or could not price; the read's hold (CNN unread 5 min, a stale perp,
 #     the perp 1% from CNN's S&P read, the perp's 0.35%-in-5-min jump hold); fear_fair's
@@ -29384,7 +29447,12 @@ def hit_gate(ticker: str, now_ts: float
 #   PRICES: the drought shape (TEN CENTS): a side follows the book while its touch is
 #     within FEAR_TOL_CENTS of the fair, capped at fair +/- that past it (fair_band_verdict),
 #     and every rung, an exit too, within it (fear_bounds, the quote loop's clamp).
-# 1-99c (the tails too), the bot's normal sizes and caps. Off: IMM_FEAR_FAMILY=0 (the
+#   SIZE x FEAR_SIZE_MULT (Jack 2026-12-15: "quote at 2x", after the 12/15 question of
+#     what size lifts DEC24 over the $1 floor -- x1.4-2 at the 7-day cutoff): the family
+#     override's size_mult, the mention x1.5 wire (applied_mention_mult), so the rungs, the
+#     per-market and per-event caps, the skew knees and the payout-floor projection all scale
+#     together; the hour and side multipliers stack on top. IMM_FEAR_SIZE_MULT=1 reverts.
+# 1-99c (the tails too), the bot's normal caps x the size. Off: IMM_FEAR_FAMILY=0 (the
 # recorder keeps running unless IMM_FEAR_RECORD=0; env = task restart).
 FEAR_FAMILY = os.environ.get("IMM_FEAR_FAMILY", "1") == "1"
 FEAR_RECORD = os.environ.get("IMM_FEAR_RECORD", "1") == "1"
@@ -29392,7 +29460,8 @@ FEAR_SERIES = frozenset(("KXFEAR",))
 FEAR_TTL_SECS = _env_int("IMM_FEAR_TTL_SECS", 120)
 FEAR_REFRESH_SECS = _env_int("IMM_FEAR_REFRESH_SECS", 30)
 FEAR_TOL_CENTS = _env_int("IMM_FEAR_TOL_CENTS", 10)
-FEAR_CUTOFF_DAYS = _env_float("IMM_FEAR_CUTOFF_DAYS", 7.0)   # fear_fair reads the same var
+FEAR_CUTOFF_DAYS = _env_float("IMM_FEAR_CUTOFF_DAYS", 5.0)   # fear_fair.CUTOFF_DAYS: same var, same default
+FEAR_SIZE_MULT = _env_float("IMM_FEAR_SIZE_MULT", 2.0)       # x2 (Jack 2026-12-15: "quote at 2x")
 FEAR_PRICE_MIN = 1
 FEAR_PRICE_MAX = 99
 FEAR_FAIR_FILE = os.environ.get("IMM_FEAR_FAIR_FILE", os.path.join(STATUS_DIR, "fear_fair.json"))
@@ -29403,10 +29472,12 @@ _fear_state: dict = {"snap": None, "mod": None}
 
 def _fear_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
     """The family's override on top of whatever else the series' says: 1-99c, out at the
-    print less FEAR_CUTOFF_DAYS (the ticker date's midnight + 16 h - the days)."""
+    print less FEAR_CUTOFF_DAYS (the ticker date's midnight + 16 h - the days), x
+    FEAR_SIZE_MULT on the global geometry."""
     return replace(prior or SeriesOverride(), price_min_cents=FEAR_PRICE_MIN,
                    price_max_cents=FEAR_PRICE_MAX,
-                   event_day_cutoff_et=(16 - int(round(24.0 * FEAR_CUTOFF_DAYS)), 0))
+                   event_day_cutoff_et=(16 - int(round(24.0 * FEAR_CUTOFF_DAYS)), 0),
+                   size_mult=FEAR_SIZE_MULT)
 
 
 if FEAR_FAMILY:
@@ -29428,8 +29499,9 @@ def fear_admit(series: str, ticker: str) -> bool:
     want = _fear_override(prior)
     if prior != want:
         SERIES_OVERRIDES[series] = want
-        log(f"[IMM] fear family {series}: joins on its name (1-99c, out {FEAR_CUTOFF_DAYS:g} d "
-            f"before the print, every rung within {FEAR_TOL_CENTS}c of fear_fair's fair)")
+        log(f"[IMM] fear family {series}: joins on its name (1-99c, x{FEAR_SIZE_MULT:g}, out "
+            f"{FEAR_CUTOFF_DAYS:g} d before the print, every rung within {FEAR_TOL_CENTS}c of "
+            f"fear_fair's fair)")
     return True
 
 
@@ -56328,6 +56400,16 @@ class IncentiveMarketMaker:
         if in_grace:
             log(f"{self.tag} wake grace: standoffs + universe frozen "
                 f"({self.wake_grace_until - now_ts:.0f}s left)")
+        # THE FREEZE IS ABOUT KALSHI READS, NOT LOCAL FILES (2026-12-15). reload_hot_files
+        # sits at the top of refresh_universe, so freezing the universe froze every file the
+        # bot hot-reloads too -- the wave list, the cheap-side list, both trials' lists, the
+        # gates' and the fairs'. Those are OUR OWN writes, and the ones that matter here cut
+        # risk: a side turned OFF, a size cut, a hand stop. On 12/15 a 78-minute freeze left
+        # KXPRESSTATE-NM-28-R resting 250 asks for 49 min after the cheap pass sized that side
+        # 0. It now runs every cycle, grace or not; refresh_universe's own call then finds
+        # every mtime unmoved and each loader returns at once.
+        if in_grace and not fast_only:
+            reload_hot_files(now_utc, self.client, self.tag)
         # One-time orphaned-own-fill cleanup, BEFORE manual_events reads the
         # own-book — so an orphaned fill can't spend even one cycle masquerading
         # as manual. Deferred out of wake grace (positions must be trusted).
@@ -58292,13 +58374,17 @@ class IncentiveMarketMaker:
                 if _pd_out and self._pd_side.get(t) != _pd_out:
                     self._pd_side[t] = _pd_out
                     log(f"{self.tag} precip-days one side {t}: book {pd_eb}x{pd_ea} vs fair "
-                        f"{pd_in['fair']:.1f}c (tol {PRECIP_DAYS_TOL_CENTS}c): {_pd_out}s off, "
+                        f"{pd_in['fair']:.1f}c (tol {pd_in.get('tol', PRECIP_DAYS_TOL_CENTS)}c"
+                        + (", book mode's band" if pd_in.get("mode") == "book" else "")
+                        + f"): {_pd_out}s off, "
                         + ("asks quote at " + str(pd_caps[1]) + "c+" if _pd_out == "bid"
                            else "bids quote at " + str(pd_caps[0]) + "c or under"))
                 elif not _pd_out and t in self._pd_side:
                     self._pd_side.pop(t, None)
                     log(f"{self.tag} precip-days both sides {t}: book {pd_eb}x{pd_ea} back "
-                        f"inside {PRECIP_DAYS_TOL_CENTS}c of the {pd_in['fair']:.1f}c fair")
+                        + (f"inside {pd_in.get('tol', PRECIP_DAYS_TOL_CENTS)}c of the "
+                           f"{pd_in['fair']:.1f}c fair" if "fair" in pd_in
+                           else "on the book (no fresh fair)"))
 
             # POKEMON GATE (Jack 2026-10-03, see POKE_ENABLE): stand aside
             # (cancel) without a fresh TCGplayer fair, on an unmapped event
@@ -64117,10 +64203,10 @@ class IncentiveMarketMaker:
                 f"Thursday map release until the map is in), out {DROUGHT_CUTOFF_DAYS:g} d "
                 f"before its window; every rung within {DROUGHT_TOL_CENTS}c of the fair")
         if FEAR_FAMILY:
-            log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, normal sizes, on "
+            log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, x{FEAR_SIZE_MULT:g} size, on "
                 f"fear_fair's CNN fair (thread fear-fair every {FEAR_REFRESH_SECS}s, read "
                 f"under {FEAR_TTL_SECS}s old), out {FEAR_CUTOFF_DAYS:g} d before each print "
-                f"(weeks 2-4 only), every rung within {FEAR_TOL_CENTS}c of the fair; stands "
+                f"(never a trading day of its week), every rung within {FEAR_TOL_CENTS}c of the fair; stands "
                 f"aside on the read's holds and fear_fair's windows"
                 + ("; recording CNN reads to " + FEAR_RECORD_DIR if FEAR_RECORD else ""))
         elif FEAR_RECORD:
@@ -64342,8 +64428,11 @@ class IncentiveMarketMaker:
                 f"{'on' if PRECIP_DAYS_LEAD else 'off'}, x{PRECIP_DAYS_SIZE_MULT:g} (city "
                 f"{PRECIP_DAYS_MAX_POSITION:g}, event {PRECIP_DAYS_EVENT_CAP:g}), 1-99c, "
                 f"out 00:00 ET of the window's last day, ttl {PRECIP_DAYS_TTL_MIN}m; BOOK MODE "
-                f"(no fair, the rungs on the book; the weekday window still stands aside) until "
-                f"{PRECIP_DAYS_FAIR_DAYS} days before the window's last day")
+                f"(no fair, the rungs on the book; the weekday window still stands aside"
+                + (f"; a side whose touch is past a fresh fair by more than "
+                   f"{PRECIP_DAYS_BOOK_BAND_CENTS}c comes off (2026-12-15)"
+                   if PRECIP_DAYS_BOOK_BAND_CENTS > 0 else "; no fair band")
+                + f") until {PRECIP_DAYS_FAIR_DAYS} days before the window's last day")
         if HOME_ENABLE and (HOME_SERIES or HOME_AUTO):
             log(f"zillow home gate: {','.join(sorted(HOME_SERIES))}"
                 + (f" + auto {','.join(sorted(home_auto_series())) or '-'} "
@@ -65275,6 +65364,9 @@ class IncentiveMarketMaker:
 
         stopping = {"flag": False}
         prev_top: Optional[float] = None
+        # A SLOW CYCLE IS NOT A RESUME: when the previous cycle ended (its work is
+        # explained time); None until one has run
+        prev_end: Optional[float] = None
 
         def _stop(signame):
             def handler(_sig, _frm):
@@ -65309,10 +65401,15 @@ class IncentiveMarketMaker:
                 _keep_awake()   # re-assert every cycle (wakes can clear it)
                 _power_check()  # log AC <-> battery switches (2026-10-11, POWER)
                 _memory_check()  # log running short of RAM (2026-10-11, MEMORY)
-                if prev_top is not None and top - prev_top > WAKE_GAP_SECS:
+                # A SLOW CYCLE IS NOT A RESUME: the UNEXPLAINED gap arms the grace --
+                # since the previous cycle ENDED, not since it started (resume_gap)
+                _gap = resume_gap(top, prev_top, prev_end)
+                if _gap is not None:
                     self.wake_grace_until = top + WAKE_GRACE_SECS
-                    log(f"{self.tag} resume detected ({top - prev_top:.0f}s gap); "
-                        f"wake grace {WAKE_GRACE_SECS}s")
+                    log(f"{self.tag} resume detected ({_gap:.0f}s gap"
+                        + ("" if WAKE_SLOW_CYCLE_RESUME or prev_top is None else
+                           f", {top - prev_top:.0f}s since the last cycle started")
+                        + f"); wake grace {WAKE_GRACE_SECS}s")
                 prev_top = top
                 try:
                     self._cycle_last_read = 0.0
@@ -65322,8 +65419,10 @@ class IncentiveMarketMaker:
                     # latency.cycle: this full cycle's read phase and length
                     self._cycle_times.append(
                         (top, self._cycle_last_read, time.time()))
+                    prev_end = time.time()
                 except Exception as e:
                     now = time.time()
+                    prev_end = now
                     if now - top > WAKE_GAP_SECS:
                         self.wake_grace_until = now + WAKE_GRACE_SECS
                     self._note_net_error(e)     # (UNIVERSE_NET_GUARD)
@@ -65403,6 +65502,9 @@ class IncentiveMarketMaker:
                         self.run_cycle(fast_only=True)
                     except Exception as e:
                         log(f"{self.tag} ! fast-lane cycle error: {e!r}")
+                    # A SLOW CYCLE IS NOT A RESUME: a fast-lane tick is work too,
+                    # so the sleep window it ran inside stays explained time
+                    prev_end = time.time()
                     self._book_log_flush()
         finally:
             self.shutdown_cancel()

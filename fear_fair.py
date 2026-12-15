@@ -43,8 +43,11 @@ on the five buckets at 5 / 8 / 12 / 17 trading days):
   still to come (1 before 09:30 ET, 0 from 16:00).
 
 STAND ASIDE (each market's "why", or the read's "hold"; the bot's gate fails closed):
-  - the settling week: a print less than CUTOFF_DAYS away (v1 quotes weeks 2-4 only; the
-    settling week joins once the recorder has measured the 4pm gap);
+  - the settling week: a print less than CUTOFF_DAYS away (5 d, Jack 2026-12-15: "Yes, move
+    to 5", was 7: never a trading day of the print's own week -- a Friday print's quoting
+    ends the Sunday before at 16:00 ET, a Thursday print's the Saturday -- while the Friday
+    and the weekend before stay in; the print's week joins once the recorder has measured
+    the 4pm gap);
   - CNN read older than CNN_MAX_AGE_S, a perp read older than PERP_MAX_AGE_S, no perp price
     at CNN's S&P read;
   - the S&P perp PERP_HOLD_PCT or more from where CNN last read the S&P (the score is behind);
@@ -104,7 +107,7 @@ BUCKET_OF_SUFFIX = {"XFEAR": 0, "FEAR": 1, "NEUT": 2, "GREE": 3, "XGREE": 4}
 BANDWIDTH = _envf("IMM_FEAR_BANDWIDTH", 10.0)
 PRINT_SD = _envf("IMM_FEAR_PRINT_SD", 3.0)        # MODELLED: the 4pm reading vs the close
 BETA = _envf("IMM_FEAR_BETA", 2.6)                # index points per 1% S&P
-CUTOFF_DAYS = _envf("IMM_FEAR_CUTOFF_DAYS", 7.0)
+CUTOFF_DAYS = _envf("IMM_FEAR_CUTOFF_DAYS", 5.0)   # incentive_mm.FEAR_CUTOFF_DAYS: same var, same default
 MAX_H = 60.0                                       # trading days; beyond, the h=60 moments
 PERP_HOLD_PCT = _envf("IMM_FEAR_PERP_HOLD_PCT", 1.0)
 JUMP_PCT = _envf("IMM_FEAR_JUMP_PCT", 0.35)

@@ -21662,6 +21662,52 @@ class TestOutageDoesNotBench(unittest.TestCase):
             _clean_persist()
 
 
+class TestSlowCycleIsNotAResume(unittest.TestCase):
+    """A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
+    overnight 12/14-15). Short of RAM 08:20-09:35Z the cycles took 10-13.5 min and every one
+    logged "resume detected" (614-831s gap) with the box never asleep; the grace, re-armed each
+    cycle, froze the universe -- and with it reload_hot_files -- for 78 minutes, so the bot
+    never saw the cheap pass size KXPRESSTATE-NM-28-R's ask 0 at 08:46:49Z and re-placed its
+    250 ask four more times."""
+
+    def test_a_long_cycle_does_not_arm_the_grace(self):
+        # the live 12/15 08:46:58Z cycle: 831 s since the previous TOP, 1 s since its end
+        self.assertIsNone(imm.resume_gap(1000.0 + 831, 1000.0, 1000.0 + 830))
+        # ...and the other five of the six
+        for gap in (626, 757, 728, 704, 614):
+            self.assertIsNone(imm.resume_gap(1000.0 + gap, 1000.0, 1000.0 + gap - 1))
+
+    def test_a_real_resume_still_arms_it(self):
+        # the process did no work across the gap: the whole gap is unexplained
+        self.assertEqual(imm.resume_gap(1000.0 + 3600, 1000.0, 1000.0 + 30), 3570.0)
+        # at the boundary and under it, nothing arms
+        self.assertIsNone(imm.resume_gap(1000.0 + imm.WAKE_GAP_SECS, 1000.0, 1000.0))
+        self.assertEqual(imm.resume_gap(1001.0 + imm.WAKE_GAP_SECS, 1000.0, 1000.0),
+                         imm.WAKE_GAP_SECS + 1.0)
+        # the first cycle of a run has nothing to compare against
+        self.assertIsNone(imm.resume_gap(1000.0, None, None))
+
+    def test_the_knob_restores_the_cycle_top_gap(self):
+        with mock.patch.object(imm, "WAKE_SLOW_CYCLE_RESUME", True):
+            self.assertEqual(imm.resume_gap(1000.0 + 831, 1000.0, 1000.0 + 830), 831.0)
+            self.assertIsNone(imm.resume_gap(1000.0 + 831, None, 1000.0 + 830))
+        # ...and the knob's own default is off (the new rule)
+        env = dict(os.environ)
+        env.pop("IMM_WAKE_SLOW_CYCLE_RESUME", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(os.environ.get("IMM_WAKE_SLOW_CYCLE_RESUME", "0") != "0")
+
+    def test_the_freeze_no_longer_stops_the_hot_file_reload(self):
+        """THE FREEZE IS ABOUT KALSHI READS, NOT LOCAL FILES: reload_hot_files runs on a
+        wake-grace cycle, so a side the cheap pass sizes 0 is seen that cycle."""
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        i = src.index("in_grace = now_ts < self.wake_grace_until")
+        j = src.index("manual_evts = self.manual_events(positions)", i)
+        self.assertIn("if in_grace and not fast_only:", src[i:j])
+        self.assertIn("reload_hot_files(now_utc, self.client, self.tag)", src[i:j])
+
+
 class TestCallWindowFreeze(unittest.TestCase):
     """Jack 2026-08-06: "sit out completely during call windows".
 
@@ -62026,8 +62072,10 @@ class TestPrecipDaysBookMode(unittest.TestCase):
         self.assertIsNone(imm.precip_days_days_left("KXPRECIPDAYSWEEKDAYS-BAD-NYC", time.time()))
 
     def test_book_mode_uses_no_fair(self):
+        # (the 12/01 book mode as built: its 20c fair band of 12/15 off -- TestPrecipDaysBookBand)
         sat = self._et(2026, 12, 5, 12)                       # a Saturday: no weekday window
-        with mock.patch.object(imm, "PRECIP_DAYS_FAIR_DAYS", 14):
+        with mock.patch.object(imm, "PRECIP_DAYS_FAIR_DAYS", 14), \
+                mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):
             # no fair file at all: no reason to stand aside on the book
             self.assertEqual(imm.precip_days_gate(self.T, sat, 50.0, 52.0),
                              ("", {"mode": "book", "days_left": 178}, (99, 1)))
@@ -62057,6 +62105,128 @@ class TestPrecipDaysBookMode(unittest.TestCase):
             why, inp, caps = imm.precip_days_gate(self.T, sat, 50.0, 52.0)
             self.assertEqual((why, caps, inp["side_out"]), ("", (None, 20), "bid"))   # the edge side, 0c
             self.assertEqual(imm.precip_days_fair_c(self.T, sat), 20.0)
+            # the book band's knob never reaches the fair gate's own band
+            with mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):
+                self.assertEqual(imm.precip_days_gate(self.T, sat, 50.0, 52.0), (why, inp, caps))
+
+
+class TestPrecipDaysBookBand(unittest.TestCase):
+    """Jack 2026-12-15: "Build it at 20c" (review R-261211-03). In BOOK MODE a side whose
+    sized touch sits more than PRECIP_DAYS_BOOK_BAND_CENTS (20) past a FRESH precip-days fair
+    comes off -- a bid over fair + 20: bids off; an ask under fair - 20: asks off -- and
+    nothing else in book mode moves: no rung caps, no fair lead, and a missing or stale
+    fair still rests on the book."""
+
+    T = "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-CHI"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "precip_days_fair.json")
+        self._saved = (imm.PRECIP_DAYS_FILE, dict(imm._precip_days_state))
+        imm.PRECIP_DAYS_FILE = self.path
+        imm._precip_days_state.update(mtime=0.0, markets={})
+        self.module_band = imm.PRECIP_DAYS_BOOK_BAND_CENTS
+        for name, val in (("PRECIP_DAYS_FAIR_DAYS", 14), ("PRECIP_DAYS_TTL_MIN", 30),
+                          ("PRECIP_DAYS_BOOK_BAND_CENTS", 20)):
+            p = mock.patch.object(imm, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.now = self._et(2026, 12, 10, 12)            # a Thursday noon: no window on this series
+
+    def tearDown(self):
+        imm.PRECIP_DAYS_FILE = self._saved[0]
+        imm._precip_days_state.clear()
+        imm._precip_days_state.update(self._saved[1])
+
+    @staticmethod
+    def _et(y, mo, d, h, mi=0):
+        return imm.ET.localize(datetime(y, mo, d, h, mi)).timestamp()
+
+    def _write(self, p=0.40, age_min=5.0, nxt="2026-12-11"):
+        fetched = datetime.fromtimestamp(self.now - age_min * 60, timezone.utc).isoformat()
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.T: {
+                "p": p, "event": self.T.rsplit("-", 1)[0], "fetched_at": fetched,
+                "tz": "America/Chicago", "h0": 17, "h1": 22, "days": [4, 5, 6],
+                "window": ["2026-12-01", "2027-06-01"], "next": nxt}}}, f)
+        imm._precip_days_state["mtime"] = 0.0
+        return imm.load_precip_days()
+
+    def test_the_knob(self):
+        self.assertIn("PRECIP_DAYS_BOOK_BAND_CENTS", imm._CONFIG_CODE_KNOBS)
+        if "IMM_PRECIP_DAYS_BOOK_BAND_CENTS" in os.environ:
+            self.skipTest("set in this environment")
+        self.assertEqual(self.module_band, 20)  # (the module's own value, read before setUp's patch)
+
+    def test_in_book_mode(self):
+        self.assertTrue(imm.precip_days_book_mode(self.T, self.now))
+
+    def test_a_bid_past_the_band_takes_the_bids_off(self):
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)
+        self.assertEqual((why, caps), ("", (None, 1)))
+        self.assertEqual((inp["mode"], inp["side_out"], inp["tol"], inp["fair"]),
+                         ("book", "bid", 20, 40.0))
+        # exactly 20c over the fair still quotes both sides (strict, as the fair gate)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 60.0, 63.0)
+        self.assertEqual((why, caps), ("", (99, 1)))
+        self.assertNotIn("side_out", inp)
+
+    def test_an_ask_past_the_band_takes_the_asks_off(self):
+        # the 12/11 Chicago fill: 205 sold at 20c on a 44c fair
+        self._write(p=0.44)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 20.0, 21.0)
+        self.assertEqual((why, caps, inp["side_out"]), ("", (99, None), "ask"))
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 23.0, 24.0)   # 20c under: both
+        self.assertEqual(caps, (99, 1))
+
+    def test_inside_the_band_nothing_changes(self):
+        # a 10c disagreement (the 10c band replay gave up $119-239 of rewards): the book as before
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 50.0, 52.0)
+        self.assertEqual((why, caps), ("", (99, 1)))
+        self.assertEqual(inp["fair"], 40.0)
+
+    def test_a_stale_or_missing_fair_rests_on_the_book(self):
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)   # no fair file
+        self.assertEqual((why, inp, caps), ("", {"mode": "book", "days_left": 173}, (99, 1)))
+        self._write(p=0.40, age_min=31)                                    # 31 min old, ttl 30
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)
+        self.assertEqual((why, caps), ("", (99, 1)))
+        self.assertNotIn("fair", inp)
+        self._write(p=0.40, age_min=29)
+        self.assertEqual(imm.precip_days_gate(self.T, self.now, 61.0, 63.0)[2], (None, 1))
+
+    def test_the_switch(self):
+        self._write(p=0.40)
+        with mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):
+            self.assertEqual(imm.precip_days_gate(self.T, self.now, 61.0, 63.0),
+                             ("", {"mode": "book", "days_left": 173}, (99, 1)))
+
+    def test_no_fair_lead_and_no_caps_in_book_mode(self):
+        self._write(p=0.40)
+        self.assertIsNone(imm.precip_days_fair_c(self.T, self.now))
+        # the side kept rests anywhere on the book: no fair cap on it
+        caps = imm.precip_days_gate(self.T, self.now, 61.0, 63.0)[2]
+        q = [imm.Quote(self.T, "bid", 61, 80), imm.Quote(self.T, "ask", 63, 80),
+             imm.Quote(self.T, "ask", 30, 80)]
+        kept = imm.mort_cap_quotes(q, *caps)
+        self.assertEqual(sorted((x.book_side, x.price_cents) for x in kept),
+                         [("ask", 30), ("ask", 63)])
+
+    def test_the_window_still_stands_aside(self):
+        fri = self._et(2026, 12, 11, 17, 50)             # Friday 16:50 Chicago: 10 min to its 5 PM window
+        self.now = fri
+        self._write(p=0.40, nxt="2026-12-11")
+        why, inp, caps = imm.precip_days_gate(self.T, fri, 61.0, 63.0)
+        self.assertIn("window", why)
+        self.assertIsNone(caps)
+
+    def test_a_crossed_sized_touch_stands_aside(self):
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 70.0, 10.0)
+        self.assertIn("both sides", why)
+        self.assertEqual((inp["reason"], caps), ("band", None))
 
 
 class TestPrecipDaysAutoEnroll(unittest.TestCase):
@@ -65051,8 +65221,9 @@ class TestBreakerKeepSide(unittest.TestCase):
 
 class TestFearFamily(unittest.TestCase):
     """THE FEAR & GREED FAMILY (Jack 2026-12-15: "Build v1", of the KXFEAR study): KXFEAR
-    by name, 1-99c, out 7 days before each 4:00 PM ET print (weeks 2-4 only: Kalshi's
-    close is the print + 7 days, so the ticker date holds the line), every rung within 10c
+    by name, 1-99c, out 5 days before each 4:00 PM ET print (Jack 2026-12-15: "Yes, move
+    to 5"; Kalshi's close is the print + 7 days, so the ticker date holds the line), every
+    rung within 10c
     of fear_fair's fair; the gate fails closed. Fixture: a 2068 week (no clock reaches it)
     on a 29x31 book."""
 
@@ -65102,7 +65273,10 @@ class TestFearFamily(unittest.TestCase):
         self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.safe_join, ov.size_mult), (1, 99, (-152, 0), False, None))
+                          ov.safe_join, ov.size_mult), (1, 99, (-104, 0), False, 2.0))
+        # x2 (Jack 2026-12-15: "quote at 2x") rides the family size wire: rungs, caps, skew
+        # knees and the payout-floor projection scale together
+        self.assertEqual(imm.applied_mention_mult("KXFEAR"), 2.0)
         self.assertEqual(imm.fair_gate_of("KXFEAR"), "fear & greed")
         self.assertEqual(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31)[0], "fear-fair")
         # the open scan still leaves it out: this path, not the scan, admits it
@@ -65115,10 +65289,13 @@ class TestFearFamily(unittest.TestCase):
             self.assertFalse(A(self.T))
             self.assertIsNone(imm.fair_file_gate("KXFEAR", self.T, time.time(), 29, 31))
         for k in ("FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS", "FEAR_REFRESH_SECS",
-                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS"):
+                  "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS", "FEAR_SIZE_MULT"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual((imm.FEAR_TTL_SECS, imm.FEAR_REFRESH_SECS, imm.FEAR_TOL_CENTS,
-                          imm.FEAR_CUTOFF_DAYS), (120, 30, 10, 7.0))
+                          imm.FEAR_CUTOFF_DAYS, imm.FEAR_SIZE_MULT), (120, 30, 10, 5.0, 2.0))
+        # fear_fair's settling-week mark and the bot's cutoff read one var with one default
+        import fear_fair
+        self.assertEqual(fear_fair.CUTOFF_DAYS, imm.FEAR_CUTOFF_DAYS)
         import imm_risk_controls
         self.assertIn("fear_fair", imm_risk_controls.GATE_GUARDS)
         self.assertEqual(imm_risk_controls.GUARD_LABELS["fear_fair"], "Fear & Greed")
@@ -65132,18 +65309,24 @@ class TestFearFamily(unittest.TestCase):
         self.assertIn("mq = mort_cap_quotes(mq, *_fg_lim)", src)
 
     def test_an_override_set_elsewhere_keeps_its_fields(self):
-        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(size_mult=2.0)
+        imm.SERIES_OVERRIDES["KXFEAR"] = imm.SeriesOverride(unwind_full_position=True,
+                                                            size_mult=5.0)
         self.assertTrue(IncentiveMarketMaker._allowed(self.T))
         ov = imm.SERIES_OVERRIDES["KXFEAR"]
+        # the family's own fields (the size too) win; any other field stays
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.event_day_cutoff_et,
-                          ov.size_mult), (1, 99, (-152, 0), 2.0))
+                          ov.size_mult, ov.unwind_full_position), (1, 99, (-104, 0), 2.0, True))
+        with mock.patch.object(imm, "FEAR_SIZE_MULT", 1.0):     # IMM_FEAR_SIZE_MULT=1
+            self.assertEqual(imm._fear_override(None).size_mult, 1.0)
+            imm.SERIES_OVERRIDES["KXFEAR"] = imm._fear_override(None)
+            self.assertEqual(imm.applied_mention_mult("KXFEAR"), 1.0)
 
-    def test_out_seven_days_before_the_print(self):
+    def test_out_five_days_before_the_print(self):
         # Kalshi's expiration is the print + 7 days: it corroborates the ticker date, and the
-        # series' cutoff is the prior Friday's print (16:00 ET), not the close
+        # series' cutoff is 5 days before the print (16:00 ET), not the close
         exp = datetime(2068, 12, 21, 21, tzinfo=timezone.utc)
         cutoff, src = imm.trade_cutoff_source(self.EV, None, exp)
-        want = imm.ET.localize(datetime(2068, 12, 7, 16)).astimezone(timezone.utc)
+        want = imm.ET.localize(datetime(2068, 12, 9, 16)).astimezone(timezone.utc)
         self.assertEqual(cutoff, want)
         self.assertEqual(src, imm.CUTOFF_SRC_TICKER)
         self.assertEqual(imm.apply_series_cutoff_adjustments("KXFEAR", self.EV, cutoff, exp), want)
@@ -65182,7 +65365,9 @@ class TestFearFamily(unittest.TestCase):
         with mock.patch.object(imm._fear_state["mod"], "hold_reason", lambda t: "the open"):
             self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "window")
         # the settling week: by the print, whatever the read says, and by the read's why
-        soon = (datetime.now(imm.ET) + timedelta(days=6)).isoformat()
+        soon = (datetime.now(imm.ET) + timedelta(days=4)).isoformat()
+        self._snap(now, print_et=(datetime.now(imm.ET) + timedelta(days=6)).isoformat())
+        self.assertEqual(g(self.T, now, 29, 31), ("", {}, None))   # 6 days out: still in
         self._snap(now, print_et=soon)
         self.assertEqual(g(self.T, now, 29, 31)[1]["reason"], "cutoff")
         self._snap(now, why="the settling week: out from ...")
