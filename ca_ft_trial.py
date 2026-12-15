@@ -45,6 +45,12 @@ a result, closes within DECIDED_CLOSE_DAYS (7), or left the bot's band in the la
 24 h (its price 24 h ago inside 5-90c, or a move of DECIDED_MOVE_C (5c)+ since:
 news may have landed) is never listed, and leaves the list, held or not (a held
 position rides to settlement: no rung buys more of a decided market).
+...AND THE OTHER CARBON ARC LONGSHOTS (Jack 2026-12-15: "For other carbon arc
+longshots can rest all day"): the longshot trial's scope is the bot's own
+(incentive_mm trial_admits "ls"), which with LS_TRIAL_CA also takes every Carbon Arc
+series outside this trial's FT monthlies (credit card, the point-of-sale and app
+arrays, ad spend), under the same list, guard and $300 stop. They rest all day (no
+Carbon Arc series is a nights member). IMM_LS_TRIAL_CA=off in the bot's env drops them.
 
 USAGE:
   python ca_ft_trial.py                 # dry: print what it would list
@@ -97,13 +103,14 @@ def log(msg: str) -> None:
 
 def in_scope(t: str) -> bool:
     """A Carbon Arc foot traffic MONTHLY market: the category the bot's loader
-    admits (CA_TRIAL_CATS) and a series ending FT (no FTD dailies, no arrays)."""
-    s = cs.series_of(t)
-    return s.endswith("FT") and (imm.ca_category(s) or "") in imm.CA_TRIAL_CATS
+    admits (CA_TRIAL_CATS) and a series ending FT (no FTD dailies, no arrays): the
+    bot's ca_ft_trial_series, which the longshot trial's Carbon Arc scope leaves out."""
+    return imm.ca_ft_trial_series(cs.series_of(t))
 
 
 def ls_in_scope(t: str) -> bool:
-    """THE LONGSHOT TRIAL's market: a series the bot's loader admits (LS_TRIAL_SERIES)."""
+    """THE LONGSHOT TRIAL's market: a series the bot's loader admits (LS_TRIAL_SERIES,
+    and with LS_TRIAL_CA every other Carbon Arc series than the FT monthlies)."""
     return imm.trial_admits("ls", t)
 
 

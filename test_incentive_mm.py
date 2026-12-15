@@ -56473,6 +56473,57 @@ class TestLongshotTrial(unittest.TestCase):
         imm.load_pvd_markets()
         self.assertEqual(imm.PVD_MARKETS, {})
 
+    def test_the_other_carbon_arc_longshots(self):
+        # Jack 2026-12-15: "For other carbon arc longshots can rest all day": the trial also
+        # takes any Carbon Arc series but the foot traffic trial's FT monthlies;
+        # IMM_LS_TRIAL_CA=off leaves it to LS_TRIAL_SERIES
+        self.assertTrue(imm.LS_TRIAL_CA)
+        ca = {"KXDGCC": "credit card", "KXSODAARRAY": "point of sale", "KXAMUSEMENTADS": "advertising",
+              "KXMCDFT": "foot traffic", "KXMCDFTD": "foot traffic"}
+        with mock.patch.object(imm, "carbon_arc_settled", lambda s: s in ca), \
+                mock.patch.object(imm, "ca_category", lambda s: ca.get(s)):
+            for t in ("KXDGCC-05JAN27B-T81", "KXSODAARRAY-10JAN27-T96", "KXAMUSEMENTADS-10JAN27-T161",
+                      "KXMCDFTD-26DEC20-T5", self.T):
+                self.assertTrue(imm.trial_admits("ls", t), t)
+            self.assertFalse(imm.trial_admits("ls", "KXMCDFT-06JAN27-T93"))     # the foot traffic trial's
+            self.assertTrue(imm.trial_admits("ca", "KXMCDFT-06JAN27-T93"))
+            self.assertTrue(imm.ca_ft_trial_series("KXMCDFT"))
+            self.assertFalse(imm.ca_ft_trial_series("KXMCDFTD"))
+            self.assertFalse(imm.trial_admits("ls", "KXWIDE-99DEC31-F"))        # not Carbon Arc
+            with mock.patch.object(imm, "LS_TRIAL_CA", False):
+                self.assertFalse(imm.trial_admits("ls", "KXDGCC-05JAN27B-T81"))
+                self.assertTrue(imm.trial_admits("ls", self.T))
+            # its list loads them as its own; an FT monthly on it is skipped (the other trial's)
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                self._write({"KXDGCC-05JAN27B-T81": {"side": "no", "px": 2, "size": 2000},
+                             "KXMCDFT-06JAN27-T93": {"side": "no", "px": 2, "size": 1000}})
+            e = imm.cheap_entry("KXDGCC-05JAN27B-T81")
+            self.assertEqual((imm.trial_key(e), e["cheap"], e["size"]), ("ls", {"side": "no", "px": 2}, 2000))
+            self.assertIsNone(imm.cheap_entry("KXMCDFT-06JAN27-T93"))
+            self.assertTrue(any("longshot trial: 1 market(s) skipped" in x and "series KXMCDFT)" in x
+                                and "or a Carbon Arc series outside the foot traffic monthlies" in x
+                                for x in lines), lines)
+
+    def test_a_carbon_arc_longshot_rests_its_rung(self):
+        # a credit card market's rung rests through the bot's Carbon Arc path (no nights window)
+        self._write({self.T: {"side": "yes", "px": 2, "size": 1000}})
+        c = TestCheapSideBooks._long_shot(FakeClient())
+        bot = IncentiveMarketMaker(client=c, live=False)
+        lines = []
+        with mock.patch.object(imm, "log", lines.append), \
+                mock.patch.object(imm, "CHEAP_MODE", "on"), \
+                mock.patch.object(imm, "LS_TRIAL_SERIES", frozenset()), \
+                mock.patch.dict(imm._fair_gate_memo), mock.patch.dict(imm._event_room_memo), \
+                mock.patch.dict(imm.SERIES_OVERRIDES), \
+                mock.patch.object(imm, "carbon_arc_settled", lambda s: s == "KXGOOD"), \
+                mock.patch.object(imm, "ca_category", lambda s: "credit card" if s == "KXGOOD" else None):
+            self.assertTrue(imm.trial_admits("ls", self.T))
+            self.assertFalse(imm.series_in_blackout("KXGOOD", datetime.now(timezone.utc)))
+            bot.run_cycle()
+        self.assertEqual(self._orders(bot), [("bid", 2, 1000.0)],
+                         [x for x in lines if "cheap" in x or "trial" in x or "Carbon" in x])
+
     def test_each_trial_its_own_stop(self):
         # 200 YES held at 2c ($4) on the longshot trial's market: ITS $3 stop rests no rung;
         # the foot traffic trial's $3 stop leaves it resting the 800 left of its 1,000

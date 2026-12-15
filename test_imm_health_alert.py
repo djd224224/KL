@@ -242,6 +242,73 @@ class ProbeProcessReadConfirmed(_ProbeFixture):
         self.assertEqual(calls["n"], 1)
 
 
+class ProbeUnreadTaskState(_ProbeFixture):
+    """AN UNREAD TASK STATE IS CONFIRMED TOO (review R-261214-02; Jack
+    2026-12-15: "fix"): 12/14 21:58 ET "DOWN -- task -- pid=165928 task=?
+    heartbeat=7.1m (launcher exited)" three minutes into a deploy restart, with
+    python up and 0 dark minutes. An empty task-state read with a live pid is
+    checked against the bot's own log before it pages."""
+
+    _log = ProbeProcessReadConfirmed._log
+
+    def setUp(self):
+        super().setUp()
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(_status(age_min=7.1))       # past the grace AND STALE_MIN, as on 12/14
+
+    def _ps_as(self, pid, state):
+        return mock.patch.object(ha, "_ps", side_effect=lambda c: pid
+                                 if "Win32_Process" in c else state)
+
+    def test_the_12_14_shape_reads_alive_on_the_bots_own_log(self):
+        self._log((240, "[IMM] old run"), (20, "[IMM] cycle 1 selecting"))
+        with self._ps_as("165928", ""):
+            ok, headline, detail = ha.probe()
+        self.assertTrue(ok, detail)
+        self.assertEqual(headline, "alive")
+        self.assertRegex(detail, r"task state unread; the bot logged (19|20|21)s ago")
+        self.assertIn("pid=165928", detail)
+
+    def test_a_silent_bot_with_an_unread_state_still_pages(self):
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"))
+        with self._ps_as("165928", ""):
+            ok, headline, detail = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "TASK STATE UNREAD")
+        self.assertIn("the bot last logged", detail)
+        self.assertNotIn("launcher exited", detail)
+
+    def test_no_bot_log_with_an_unread_state_still_pages(self):
+        with self._ps_as("165928", ""):
+            ok, headline, detail = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "TASK STATE UNREAD")
+        self.assertIn("no bot log line found", detail)
+
+    def test_the_launchers_own_lines_are_not_the_bot(self):
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"), (3, "launcher: bot exited 1"))
+        with self._ps_as("165928", ""):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "TASK STATE UNREAD")
+
+    def test_a_state_that_reads_ready_is_judged_as_before(self):
+        self._log((5, "[IMM] still logging"))
+        with self._ps_as("165928", "Ready"):
+            ok, headline, detail = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task Ready")
+        self.assertIn("launcher exited", detail)
+
+    def test_the_kill_switch_restores_the_old_reading(self):
+        self._log((5, "[IMM] fine"))
+        with self._ps_as("165928", ""), mock.patch.object(ha, "LOG_ALIVE_SECS", 0.0):
+            ok, headline, detail = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task ")
+        self.assertIn("launcher exited", detail)
+
+
 class ProbeRestartWindow(_ProbeFixture):
     """2026-10-01: restart_imm.ps1 -Task now stops the launcher (task Ready)
     and waits up to a cycle for the bot to hand its book over; the relaunch
