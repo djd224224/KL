@@ -292,6 +292,51 @@ class TestTheLongshotTrial(unittest.TestCase):
         self.assertFalse(os.path.exists(lock))
 
 
+class TestReadBooks(unittest.TestCase):
+    """read_books: Kalshi's batch read, 100 books a call; what it leaves out, or a failed
+    call, read one at a time (12/15: single reads took the run to 20 min)."""
+
+    def test_batches_then_single_reads_for_the_rest(self):
+        calls, singles = [], []
+
+        class C:
+            markets_url = "/markets"
+
+            def get(self, path, params):
+                calls.append((path, list(params["tickers"])))
+                return {"orderbooks": [{"ticker": t, "orderbook_fp": {"yes_dollars": [["0.01", "5"]]}}
+                                       for t in params["tickers"] if t != "B"]}
+
+        def single(t):
+            singles.append(t)
+            return t, {"orderbook_fp": {"single": t}}
+        tick = [f"T{i}" for i in range(150)] + ["B"]
+        out = F.read_books(C(), tick, single)
+        self.assertEqual([(p, len(ts)) for p, ts in calls], [("/markets/orderbooks", 100),
+                                                             ("/markets/orderbooks", 51)])
+        self.assertEqual(singles, ["B"])                      # the one the batch left out
+        self.assertEqual(set(out), set(tick))
+        self.assertEqual(out["T0"], {"orderbook_fp": {"yes_dollars": [["0.01", "5"]]}})
+        self.assertEqual(out["B"], {"orderbook_fp": {"single": "B"}})
+
+        # a failed batch call: its books read one at a time, and it says so
+        class Bad:
+            def get(self, path, params):
+                raise RuntimeError("503")
+        singles.clear()
+        lines = []
+        with mock.patch.object(F, "log", lines.append):
+            out = F.read_books(Bad(), ["X", "Y"], single)
+        self.assertEqual((sorted(singles), sorted(out)), (["X", "Y"], ["X", "Y"]))
+        self.assertTrue(any("batch book read failed" in x and "2 single read(s)" in x for x in lines), lines)
+        # IMM_TRIAL_BATCH_BOOKS=0: single reads only
+        singles.clear()
+        calls.clear()
+        with mock.patch.object(F, "BATCH_BOOKS", False):
+            F.read_books(C(), ["X"], single)
+        self.assertEqual((calls, singles), ([], ["X"]))
+
+
 class TestRun(unittest.TestCase):
     """run(): the whole pass against stubbed reads, writing to a temp dir."""
 

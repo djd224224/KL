@@ -76,6 +76,7 @@ import imm_launcher_env                          # noqa: E402
 imm_launcher_env.apply_launcher_env()            # the bot's config, before incentive_mm loads
 import cheap_scan as cs                          # noqa: E402  (reads, rung scoring)
 import incentive_mm as imm                       # noqa: E402
+import imm_quote_gaps as qg                      # noqa: E402  (the batch book read)
 
 OUT_DIR = os.path.join(HERE, "run-logs", "ca-ft-trial")
 LOCK = os.path.join(OUT_DIR, "lister.lock")
@@ -88,6 +89,7 @@ LS_UNTIL = "2027-01-01T05:00:00Z"   # THE LONGSHOT TRIAL's end, the foot traffic
                                    # 2026-12-14: "Yes, build it"; register_ls_trial.ps1's task)
 DECIDED_CLOSE_DAYS = 7.0            # THE DECIDED GUARD: a market closing this soon is the clock's
 DECIDED_MOVE_C = 5.0                # ...and one that moved this much in 24 h, news's
+BATCH_BOOKS = os.environ.get("IMM_TRIAL_BATCH_BOOKS", "1") != "0"   # read_books: 100 a call
 
 
 def log(msg: str) -> None:
@@ -286,6 +288,33 @@ def write_list(path, doc, now) -> None:
         log(f"! list_history.jsonl not appended ({e!r})")
 
 
+def read_books(client, tickers, single) -> dict:
+    """{ticker: book} for `tickers`: Kalshi's batch read, 100 a call (imm_quote_gaps
+    fetch_books: GET /markets/orderbooks, each book in the single read's shape, live in
+    the 07:20 gaps scan since 11/25); a book a batch call leaves out, or every book of a
+    batch call that fails, falls back to `single(t) -> (t, book)`, 4 at a time.
+    WHY: each single read opened its own TLS connection. With the other Carbon Arc
+    markets in the longshot trial (12/15) a run read ~230 books, and the 08:00 ET run
+    took 20 min on a loaded box (the 15-min task skipped every other run); a profiled
+    dry run spent ~195 s of its 207 s in handshakes. IMM_TRIAL_BATCH_BOOKS=0: single
+    reads only, as before."""
+    out = {}
+    if BATCH_BOOKS:
+        for i in range(0, len(tickers), qg.BATCH_SIZE):
+            chunk = tickers[i:i + qg.BATCH_SIZE]
+            try:
+                got = qg.fetch_books(client, chunk)
+            except Exception as e:  # noqa: BLE001  (the single reads below)
+                log(f"! batch book read failed ({e!r}): {len(chunk)} single read(s) instead")
+                continue
+            out.update({t: b for t, b in got.items() if t in chunk and b})
+    rest = [t for t in tickers if not out.get(t)]
+    if rest:
+        with ThreadPoolExecutor(4) as ex:
+            out.update(dict(ex.map(single, rest)))
+    return out
+
+
 def run(a) -> int:
     now = datetime.now(timezone.utc)
     until = cs.ts(a.until)
@@ -330,8 +359,7 @@ def run(a) -> int:
             return t, ob
         live = [t for t in tick if t in mk and mk[t].get("status") in ("active", "open")
                 and not imm.IncentiveMarketMaker._blocked(t)]
-        with ThreadPoolExecutor(4) as ex:
-            books = dict(ex.map(book, live))
+        books = read_books(client, live, book)
         for t in tick:
             if t in unread or (t in live and not books.get(t)):
                 if t in listed:
