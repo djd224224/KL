@@ -55704,7 +55704,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             lines = []
             try:
                 with mock.patch.object(imm, "log", lines.append),                         mock.patch.object(imm, "PVD_FULL_EARN_MODE", "off"),                         mock.patch.object(imm, "NAME_BID_CAP_MODE", "on"),                         mock.patch.object(imm, "NAME_BID_CAP_USD", cap),                         mock.patch.object(imm, "NATNOM_EVENTS",
-                                          {"KXFOOPRIM": "KXFOONOM-28"} if natnom else {}),                         mock.patch.object(imm, "NATNOM_FLOOR_MODE", "off"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", "on"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0):
+                                          {"KXFOOPRIM": "KXFOONOM-28"} if natnom else {}),                         mock.patch.object(imm, "NATNOM_FLOOR_MODE", "off"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", "on"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0),                         mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.0):
                     bot.run_cycle()
             finally:
                 os.remove(imm.UNWIND_WAVES_ONLY_FILE)
@@ -58395,6 +58395,7 @@ class TestNationalNomineeFloor(unittest.TestCase):
                 mock.patch.object(imm, "NATNOM_FLOOR_MODE", mode), \
                 mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", ceil), \
                 mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
+                mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.0), \
                 mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}), \
                 mock.patch.object(imm, "NATNOM_FLOOR_ADJ_C", adj), \
                 mock.patch.object(imm, "NATNOM_FLOOR_SLACK_FRAC", slack_frac), \
@@ -58700,10 +58701,13 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
     the ceiling off."""
 
     def test_the_defaults(self):
-        if "IMM_NATNOM_BID_CEIL" in os.environ or "IMM_NATNOM_BID_CEIL_C" in os.environ:
+        if any(k in os.environ for k in ("IMM_NATNOM_BID_CEIL", "IMM_NATNOM_BID_CEIL_C",
+                                          "IMM_NATNOM_BID_CEIL_FRAC")):
             self.skipTest("the bid ceiling's knobs are set in this environment")
         self.assertEqual(imm.NATNOM_BID_CEIL_MODE, "on")
-        self.assertEqual(imm.NATNOM_BID_CEIL_C, 6.0)
+        # the lower of x1.4 and +3c since 2026-12-16 (+6c until then)
+        self.assertEqual(imm.NATNOM_BID_CEIL_C, 3.0)
+        self.assertEqual(imm.NATNOM_BID_CEIL_FRAC, 0.40)
 
     def test_national_asks_and_the_ceiling(self):
         names = {"MKEL": "markkelly", "RDES": "rondesantis", "ABES": "andybeshear"}
@@ -58722,10 +58726,10 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
                                 "rondesantis": ("KXPRESNOMR-28-RDS", 16.0)})
         bids = {"andybeshear": ("KXPRESNOMD-28-AB", 3.7), "markkelly": ("KXPRESNOMD-28-MK", 3.4)}
         # Kelly: the national ask 3.5c + 6c
-        self.assertEqual(imm.natnom_bid_ceiling("KXDPRESPRIMARY-28AZ-MKEL", names, asks, bids, buf=6),
+        self.assertEqual(imm.natnom_bid_ceiling("KXDPRESPRIMARY-28AZ-MKEL", names, asks, bids, buf=6, frac=0),
                          (9.5, "KXPRESNOMD-28-MK", 3.5, "ask"))
         # Beshear has no national ask: his national bid + 6c
-        self.assertEqual(imm.natnom_bid_ceiling("KXDPRESPRIMARY-28KY-ABES", names, asks, bids, buf=6),
+        self.assertEqual(imm.natnom_bid_ceiling("KXDPRESPRIMARY-28KY-ABES", names, asks, bids, buf=6, frac=0),
                          (9.7, "KXPRESNOMD-28-AB", 3.7, "bid"))
         # a code without a name, or a name with neither: no ceiling
         self.assertIsNone(imm.natnom_bid_ceiling("KXDPRESPRIMARY-28AZ-ZZZZ", names, asks, bids))
@@ -58785,6 +58789,7 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
         with mock.patch.object(imm, "NATNOM_FLOOR_MODE", "on"), \
                 mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", "on"), \
                 mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
+                mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.0), \
                 mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}):
             bot = IncentiveMarketMaker(client=FakeClient(), live=False)
             now = time.time()
@@ -58827,6 +58832,7 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
             with mock.patch.object(imm, "NATNOM_FLOOR_MODE", "on"), \
                     mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", mode), \
                     mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
+                    mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.0), \
                     mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}):
                 if bot is None:
                     _clean_persist()
@@ -58863,6 +58869,161 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
         self.assertEqual(out, [("ask", 13, 300), ("bid", 12, 2000)])
         self.assertTrue(any(f"national nominee bid ceiling (dry) {t}: short 300 --" in s
                             for s in lines), lines)
+
+
+class TestNationalNomineeBidCeilingLowerOf(unittest.TestCase):
+    """THE LOWER OF x1.4 AND +3c (Jack 2026-12-16: "yes tighter cap. the lower
+    of: 40% higher than the national number or 3c higher"). 16:16Z 12/16 one
+    taker order took the whole bid stack on KXRPRESPRIMARY-28DE-TMAS: ours
+    39,682 at 6.3c while Massie's national market sat at 1.3/1.4c (the +6c
+    ceiling was 7.4c); 11 s later KXRPRESPRIMARY-28NM-TCAR, ours 42,605 at
+    4.6c, Carlson's national 2.7/2.8c."""
+
+    SER = "KXRPRESPRIMARY"
+    NAT = "KXPRESNOMR-28"
+
+    def _patch(self, frac=0.40, buf=3.0, mode="on"):
+        return [mock.patch.object(imm, "NATNOM_BID_CEIL_C", buf),
+                mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", frac),
+                mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", mode),
+                mock.patch.object(imm, "NATNOM_FLOOR_MODE", "on"),
+                mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT})]
+
+    def test_the_lower_of_the_two(self):
+        names = {"TMAS": "thomasmassie", "TCAR": "tuckercarlson", "RDES": "rondesantis",
+                 "JVAN": "jdvance", "XNOA": "noask"}
+        asks = {"thomasmassie": (f"{self.NAT}-TMAS", 1.4), "tuckercarlson": (f"{self.NAT}-TCAR", 2.8),
+                "rondesantis": (f"{self.NAT}-RDS", 16.0), "jdvance": (f"{self.NAT}-JDV", 7.5)}
+        bids = {"noask": (f"{self.NAT}-XNOA", 2.0)}
+        ce = lambda c, **kw: imm.natnom_bid_ceiling(f"{self.SER}-28DE-{c}", names, asks, bids, **kw)
+        # x1.4 binds under 7.5c: Massie 1.4c -> 1.96c (was 7.4c), Carlson 2.8c -> 3.92c
+        self.assertEqual(ce("TMAS", buf=3, frac=0.4), (1.96, f"{self.NAT}-TMAS", 1.4, "ask"))
+        self.assertEqual(ce("TCAR", buf=3, frac=0.4), (3.92, f"{self.NAT}-TCAR", 2.8, "ask"))
+        # at 7.5c the two meet; above it +3c binds: DeSantis 16c -> 19c (x1.4 = 22.4c)
+        self.assertEqual(ce("JVAN", buf=3, frac=0.4)[0], 10.5)
+        self.assertEqual(ce("RDES", buf=3, frac=0.4)[0], 19.0)
+        # no national ask: its bid, the same rule (2c -> 2.8c)
+        self.assertEqual(ce("XNOA", buf=3, frac=0.4), (2.8, f"{self.NAT}-XNOA", 2.0, "bid"))
+        # frac 0 is the +c buffer alone (the 11/19 rule)
+        self.assertEqual(ce("TMAS", buf=6, frac=0)[0], 7.4)
+        # the module's knobs are what it reads by default
+        with mock.patch.object(imm, "NATNOM_BID_CEIL_C", 3.0), \
+                mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.40):
+            self.assertEqual(ce("TMAS")[0], 1.96)
+            self.assertEqual(ce("RDES")[0], 19.0)
+            self.assertEqual(imm.natnom_ceil_rule(), "the lower of x1.4 and +3c")
+            self.assertEqual(imm.natnom_ceil_how(ce("TMAS")),
+                             "the lower of x1.4 (1.96c) and +3c (4.4c) = 1.96c")
+            self.assertEqual(imm.natnom_ceil_how(ce("RDES")),
+                             "the lower of x1.4 (22.4c) and +3c (19c) = 19c")
+        with mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
+                mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.0):
+            self.assertEqual(imm.natnom_ceil_rule(), "+6c")
+            self.assertEqual(imm.natnom_ceil_how(ce("TMAS")), "+6c = 7.4c")
+
+    def test_the_massie_bid_is_repriced(self):
+        # 12/16 in miniature: our 39,682 at 6.3c (a sub-penny book) under a 1.96c
+        # ceiling rests 1.9c; a whole-cent 6c rung rests 1c; asks stand
+        q = imm.Quote
+        t = f"{self.SER}-28DE-TMAS"
+        out, moved = imm.twin_check_quotes(
+            [q(t, "bid", 6, 39682, price_exact=6.3), q(t, "ask", 7, 500)], 1.96, None)
+        self.assertEqual(sorted((x.book_side, x.price_cents, x.price_exact, x.count) for x in out),
+                         [("ask", 7, None, 500), ("bid", 1, 1.9, 39682)])
+        self.assertEqual(moved, {"bid": (6.3, 1.9)})
+        out, _m = imm.twin_check_quotes([q(t, "bid", 6, 1000)], 1.96, None)
+        self.assertEqual([(x.price_cents, x.price_exact) for x in out], [(1, None)])
+        # a national ask of 0.5c -> 0.7c: under 1c, the bid does not rest
+        out, moved = imm.twin_check_quotes([q(t, "bid", 6, 1000), q(t, "ask", 7, 500)], 0.7, None)
+        self.assertEqual([x.book_side for x in out], ["ask"])
+        self.assertEqual(moved, {"bid": (6.0, None)})
+
+    def _bot(self):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        now = time.time()
+        bot._natnom_px_at[self.SER] = now
+        bot._natnom_try_at = now
+        bot._natnom_names[self.SER] = {"TMAS": "thomasmassie"}
+        bot._natnom_px[self.SER] = {"thomasmassie": (f"{self.NAT}-TMAS", 1.3)}
+        bot._natnom_ask[self.SER] = {"thomasmassie": (f"{self.NAT}-TMAS", 1.4)}
+        return bot, now
+
+    def test_in_the_cycles_floor(self):
+        q = imm.Quote
+        t = f"{self.SER}-28DE-TMAS"
+        meta = types.SimpleNamespace(series=self.SER)
+        ps = self._patch()
+        for p in ps:
+            p.start()
+        try:
+            bot, now = self._bot()
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                out = bot._natnom_floor(t, meta, [q(t, "bid", 6, 39682, price_exact=6.3),
+                                                  q(t, "ask", 7, 500)], now, own_pos=0.0)
+            self.assertEqual(sorted((x.book_side, x.price_cents, x.price_exact, x.count)
+                                    for x in out),
+                             [("ask", 7, None, 500), ("bid", 1, 1.9, 39682)])
+            self.assertTrue(any(
+                f"national nominee bid ceiling {t} bid: 6.3c -> 1.9c -- {self.NAT}-TMAS (the "
+                f"same name as the nominee) is ask 1.4c, the lower of x1.4 (1.96c) and +3c "
+                f"(4.4c) = 1.96c" in s for s in lines), lines)
+            # a long position changes nothing: its adding bid is capped the same
+            out = bot._natnom_floor(t, meta, [q(t, "bid", 6, 1000, price_exact=6.3)], now,
+                                    own_pos=39682.0)
+            self.assertEqual([(x.price_cents, x.price_exact) for x in out], [(1, 1.9)])
+            # short 300: the buy-back keeps its price; past flat rests under 1.96c
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                out = bot._natnom_floor(t, meta, [q(t, "bid", 6, 2000, price_exact=6.3)], now,
+                                        own_pos=-300.0)
+            self.assertEqual(sorted((x.price_cents, x.price_exact, x.count) for x in out),
+                             [(1, 1.9, 1700), (6, 6.3, 300)])
+            self.assertTrue(any(
+                f"1,700 past flat re-priced at 1.96c ({self.NAT}-TMAS ask 1.4c the lower of "
+                f"x1.4 and +3c)" in s for s in lines), lines)
+        finally:
+            for p in reversed(ps):
+                p.stop()
+
+    def test_dry_and_off(self):
+        q = imm.Quote
+        t = f"{self.SER}-28DE-TMAS"
+        meta = types.SimpleNamespace(series=self.SER)
+        for mode in ("dry", "off"):
+            ps = self._patch(mode=mode)
+            for p in ps:
+                p.start()
+            try:
+                bot, now = self._bot()
+                lines = []
+                with mock.patch.object(imm, "log", lines.append):
+                    out = bot._natnom_floor(t, meta, [q(t, "bid", 6, 1000, price_exact=6.3)],
+                                            now, own_pos=0.0)
+                self.assertEqual([(x.price_cents, x.price_exact) for x in out], [(6, 6.3)], mode)
+                self.assertEqual(any("bid ceiling (dry)" in s and "6.3c -> 1.9c" in s
+                                     for s in lines), mode == "dry", (mode, lines))
+            finally:
+                for p in reversed(ps):
+                    p.stop()
+
+    def test_a_frac_of_0_is_the_11_19_rule(self):
+        q = imm.Quote
+        t = f"{self.SER}-28DE-TMAS"
+        meta = types.SimpleNamespace(series=self.SER)
+        ps = self._patch(frac=0.0, buf=6.0)
+        for p in ps:
+            p.start()
+        try:
+            bot, now = self._bot()
+            out = bot._natnom_floor(t, meta, [q(t, "bid", 6, 1000, price_exact=6.3)], now,
+                                    own_pos=0.0)
+            # 1.4c + 6c = 7.4c: the 6.3c bid stands, as it did on 12/16
+            self.assertEqual([(x.price_cents, x.price_exact) for x in out], [(6, 6.3)])
+        finally:
+            for p in reversed(ps):
+                p.stop()
 
 
 class TestNameBidCap(unittest.TestCase):

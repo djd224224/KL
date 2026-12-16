@@ -385,6 +385,16 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
   - Jack: "should it also be state-aware not just national?" All 1,166 state tapes: selling across a name's states (\$1k-25k in 1-5 min) or in 2-5 states at once fires 13:11:36-13:13:02, after the NV fill; best on top of national flow +\$1.88/day (3 small 12/08 AOC fills, +\$60), every row slightly negative without 12/08. Multi-state clusters of our bid fills (21, -\$360) were cheap-book pick-offs under \$135 of state selling: the add clamp's job.
 - Built: \$10k of national YES sells within 5 min holds that name's state bids 60 min (Jack 12/16: "Yes, build it"). A tail guard on one event; the threshold anywhere \$5k-25k would have caught AOC.
 
+## 12/16: the bid ceiling's lower of x1.4 and +3c -- one order swept two cheap names (DE-TMAS, NM-TCAR)
+
+- The fills (MEASURED, Kalshi fills and tape): 16:16:11Z one taker order sold 447k YES on KXRPRESPRIMARY-28DE-TMAS, 370k at 6.3c and 76k at 5.3c, every bid there was (another maker's 296,864 among them). Ours: 39,682 @ 6.3c, \$2,500, the market \$ cap. 16:16:22Z the same on KXRPRESPRIMARY-28NM-TCAR: 71.5k at 4.6c, ours 42,605 (\$1,960), 60% of the level.
+- No signal first: Massie's national market (KXPRESNOMR-28-TMAS) 1.3/1.4c and Carlson's (-TCAR) 2.7/2.8c, no trade 15:30-17:10Z, so the national flow stand-down saw nothing. Neither state market had traded in hours; DE-TMAS had sat at 5.3/5.4c, then 6.2/6.3c.
+- The breakers after: the candidate breaker 1 s after each fill (Massie's bids in 46 other states, Carlson's in 47, 60 min), the sweep breaker, and the elections group breaker (965 bids, 20 min). No further fills on either name.
+- The halt: 16:52:49-16:53:20Z more sellers printed DE-TMAS at 0.6c (1,000 contracts) and NM-TCAR at 0.2-1c. The account value fell \$3,312 in about 3.5 min; re-marking our two positions from their last prints (5.2c, 4.6c) to 0.6c and 1c accounts for ~\$3,360 (the mark mechanism is an inference). 16:56:48Z the account-value guard (\$2,000 from the day's anchor, \$2,975 down) cancelled 3,593 orders and held the bot until the 5am CT roll (12/17 11:00Z); the halt survives a restart.
+- At the pick-off watch's mids: -\$1,627 and -\$447. Against the national prices (MODELLED; a state win is not the same bet as the nomination): about -\$2.7k.
+- Why: the ceiling was the national ask +6c, sized on 11/19 for home states. On a 1.4c name it allowed 7.4c, ~5x. Before the sweep ~\$79k of Massie bids (median 5.1c) and ~\$87k of Carlson bids (median 4.5c) rested across ~47 states each.
+- Built (Jack: "yes tighter cap. the lower of: 40% higher than the national number or 3c higher"): the lower of the national price x1.4 and +3c. Footprint on the 16:05-16:16Z book with the national prices at 17:2xZ (the bot's reward model, MODELLED): 208 markets' adding bids over it, \$295k of \$970k of state-primary bids; those markets earn ~\$104/day of the primaries' ~\$726/day. Biggest: Massie 47 states (\$73k), Carlson 39 (\$64k), Kelly 25 (\$45k), then the D primaries' AELS 20, JTAL 15, REMA 15, WMOO 11. 10 markets' ceilings fall under 1c (the bid drops). No replay of past fills was run.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

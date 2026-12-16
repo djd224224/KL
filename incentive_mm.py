@@ -21438,7 +21438,7 @@ _CONFIG_CODE_KNOBS = (
     "NATNOM_FLOOR_MODE", "NATNOM_EVENTS", "NATNOM_FLOOR_ADJ_C", "NATNOM_TTL_SECS",
     "NATNOM_NAMES_TTL_SECS", "NATNOM_FLOOR_SLACK_FRAC",
     # ...and its bid ceiling on state-primary bids (2026-11-19)
-    "NATNOM_BID_CEIL_MODE", "NATNOM_BID_CEIL_C",
+    "NATNOM_BID_CEIL_MODE", "NATNOM_BID_CEIL_C", "NATNOM_BID_CEIL_FRAC",
     # the name bid cap across a per-state series' states (2026-11-16)
     "NAME_BID_CAP_MODE", "NAME_BID_CAP_USD",
     # heightened bait mode, dry (2026-11-13)
@@ -38883,8 +38883,9 @@ NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3
 #     asks only, and the off-usual rule only cut the bid to base size.
 #
 # The rule: OUR YES BID on a state-primary market (NATNOM_EVENTS) rests at
-# most the national nominee market's YES ask + NATNOM_BID_CEIL_C (6c). Its YES
-# bid stands in when it has no ask.
+# most the national nominee market's YES ask + NATNOM_BID_CEIL_C (6c until
+# 2026-12-16; since then the lower of x1.4 and +3c: THE LOWER OF, below). Its
+# YES bid stands in when it has no ask.
 #   * A rung over the ceiling is RE-PRICED at it (twin_check_quotes).
 #   * A market where we are SHORT YES is left out up to the short: those bids
 #     buy the position back (as THE NAME BID CAP). Since 2026-12-05 (WAVE UNWIND
@@ -38906,13 +38907,36 @@ NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3
 #   * IMM_NATNOM_BID_CEIL: "on" (default), "dry" (logged, nothing re-priced),
 #     "off".
 #   * IMM_NATNOM_BID_CEIL_C: the buffer over the national ask, cents
-#     (default 6).
+#     (default 3 since 2026-12-16; 6 until then).
+#   * IMM_NATNOM_BID_CEIL_FRAC: the share over the national ask (default
+#     0.40 since 2026-12-16; 0 = the +c buffer alone).
 # Log lines read "national nominee bid ceiling ..."; the sink is
 # natnom_floor_<date>.jsonl with side "bid".
 NATNOM_BID_CEIL_MODE = os.environ.get("IMM_NATNOM_BID_CEIL", "on").strip().lower()
 if NATNOM_BID_CEIL_MODE not in ("on", "dry", "off"):
     NATNOM_BID_CEIL_MODE = "on"
-NATNOM_BID_CEIL_C = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_C", 6.0))
+NATNOM_BID_CEIL_C = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_C", 3.0))
+# THE LOWER OF x1.4 AND +3c (Jack 2026-12-16: "yes tighter cap. the lower of:
+# 40% higher than the national number or 3c higher"). Why: the flat 6c let a
+# cheap name be bid at several times its national price.
+#   * 16:16:11Z one taker order sold 447k YES on KXRPRESPRIMARY-28DE-TMAS at
+#     6.3c and 5.3c, the whole bid stack. Ours was 39,682 at 6.3c ($2,500, the
+#     market $ cap). 11 s later the same on KXRPRESPRIMARY-28NM-TCAR, 71.5k at
+#     4.6c: ours 42,605 ($1,960). Pick-off watch at mids: -$1,627 and -$447.
+#   * Massie's national market (KXPRESNOMR-28-TMAS) sat at 1.3/1.4c and
+#     Carlson's (-TCAR) at 2.7/2.8c, neither traded all afternoon, so no
+#     national signal came first. Their ceilings were 7.4c and 8.8c. About
+#     $79k of Massie bids (median 5.1c) and $87k of Carlson bids (median 4.5c)
+#     rested across ~47 states each (approximate, from the bot's log).
+#   * The ceiling is now the LOWER of the national price x (1 +
+#     NATNOM_BID_CEIL_FRAC) and the national price + NATNOM_BID_CEIL_C. x1.4
+#     binds under 7.5c, +3c above: Massie 1.4c -> 1.96c, Carlson 2.8c ->
+#     3.92c, a 16c name -> 19c.
+#   * Home states get no extra room now (the 6c buffer was sized for them, on
+#     11/19 all short positions). A short's buy-back is still exempt up to the
+#     short (natnom_short_bids).
+#   * A bid re-priced under 1c drops (pvd_clamp_at), as before.
+NATNOM_BID_CEIL_FRAC = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_FRAC", 0.40))
 
 # THE NATIONAL FLOW STAND-DOWN (Jack 2026-12-16: "Yes, build it", to "Build the
 # national-selling trigger ($10k in 5 minutes, pull that name's bids in every
@@ -39073,24 +39097,53 @@ def natnom_asks_from_event(js) -> Dict[str, Tuple[str, float]]:
 def natnom_bid_ceiling(ticker: str, names: Dict[str, str],
                        asks: Dict[str, Tuple[str, float]],
                        bids: Optional[Dict[str, Tuple[str, float]]] = None,
-                       buf: Optional[float] = None
+                       buf: Optional[float] = None,
+                       frac: Optional[float] = None
                        ) -> Optional[Tuple[float, str, float, str]]:
     """THE NATIONAL NOMINEE BID CEILING for one state-primary market: (the
     ceiling in YES cents, the national ticker, the national price it is built
-    on, "ask" or "bid"). The national YES ask + `buf` (NATNOM_BID_CEIL_C);
-    the national YES bid + `buf` when the name has no ask. None when its name
-    code is unknown (`names`: code -> key, its series') or the name has
-    neither on its national market."""
+    on, "ask" or "bid"). The national price is its YES ask, or its YES bid
+    when the name has no ask. The ceiling is the LOWER of that price + `buf`
+    (NATNOM_BID_CEIL_C) and that price x (1 + `frac`) (NATNOM_BID_CEIL_FRAC;
+    `frac` 0 = the + `buf` alone, the 11/19 rule). None when its name code is
+    unknown (`names`: code -> key, its series') or the name has neither on
+    its national market."""
     code = str(ticker or "").rsplit("-", 1)[-1].upper()
     k = names.get(code)
     if not k:
         return None
     buf = NATNOM_BID_CEIL_C if buf is None else max(0.0, float(buf))
+    frac = NATNOM_BID_CEIL_FRAC if frac is None else max(0.0, float(frac))
     for book, kind in ((asks or {}, "ask"), (bids or {}, "bid")):
         p = book.get(k)
         if p and p[1] is not None and 0.0 < float(p[1]) < 100.0:
-            return float(p[1]) + buf, p[0], float(p[1]), kind
+            ref = float(p[1])
+            ce = ref + buf
+            if frac > 0:
+                ce = min(ce, ref * (1.0 + frac))
+            return round(ce, 4), p[0], ref, kind
     return None
+
+
+def natnom_ceil_rule() -> str:
+    """THE NATIONAL NOMINEE BID CEILING's rule in words, for the log:
+    "+6c" (NATNOM_BID_CEIL_FRAC 0) or "the lower of x1.4 and +3c"."""
+    if NATNOM_BID_CEIL_FRAC > 0:
+        return f"the lower of x{1.0 + NATNOM_BID_CEIL_FRAC:g} and +{NATNOM_BID_CEIL_C:g}c"
+    return f"+{NATNOM_BID_CEIL_C:g}c"
+
+
+def natnom_ceil_how(ce: Tuple[float, str, float, str]) -> str:
+    """How a ceiling (natnom_bid_ceiling's tuple) came from its national
+    price: "+6c = 9.5c", or "the lower of x1.4 (1.96c) and +3c (4.4c) =
+    1.96c"."""
+    ref = float(ce[2])
+    if NATNOM_BID_CEIL_FRAC > 0:
+        mul = round(ref * (1.0 + NATNOM_BID_CEIL_FRAC), 2)
+        add = round(ref + NATNOM_BID_CEIL_C, 2)
+        return (f"the lower of x{1.0 + NATNOM_BID_CEIL_FRAC:g} ({mul:g}c) and "
+                f"+{NATNOM_BID_CEIL_C:g}c ({add:g}c) = {ce[0]:g}c")
+    return f"+{NATNOM_BID_CEIL_C:g}c = {ce[0]:g}c"
 
 
 def natnom_short_bids(quotes: List["Quote"], ceiling: float, short_n: int
@@ -53145,11 +53198,12 @@ class IncentiveMarketMaker:
         to = "out of 1-99c, not resting" if b is None else f"{b:g}c"
         log(f"{self.tag} national nominee bid ceiling{tag} {t} bid: {a:g}c -> {to} -- "
             f"{ce[1]} (the same name as the nominee) is {ce[3]} {ce[2]:g}c, "
-            f"+{NATNOM_BID_CEIL_C:g}c = {ce[0]:g}c")
+            f"{natnom_ceil_how(ce)}")
         self._sink("natnom_floor", {
             "ts": round(time.time(), 3), "mode": NATNOM_BID_CEIL_MODE, "ticker": t,
             "side": "bid", "from": a, "to": b, "ceiling": round(ce[0], 2),
-            "national": ce[1], "national_ref": ce[2], "ref": ce[3]})
+            "national": ce[1], "national_ref": ce[2], "ref": ce[3],
+            "frac": NATNOM_BID_CEIL_FRAC, "buf_c": NATNOM_BID_CEIL_C})
 
     def _natnom_short_note(self, t: str, n: int, ce: Optional[Tuple[float, str, float, str]],
                            short_n: int) -> None:
@@ -53172,7 +53226,7 @@ class IncentiveMarketMaker:
         self._natnom_short_noted[t] = key
         log(f"{self.tag} national nominee bid ceiling{tag} {t}: short {short_n:,} -- the "
             f"buy-back keeps its price; {int(n):,} past flat re-priced at {ce[0]:g}c ({ce[1]} "
-            f"{ce[3]} {ce[2]:g}c +{NATNOM_BID_CEIL_C:g}c)")
+            f"{ce[3]} {ce[2]:g}c {natnom_ceil_rule()})")
         self._sink("natnom_floor", {
             "ts": round(time.time(), 3), "mode": NATNOM_BID_CEIL_MODE, "ticker": t,
             "side": "bid", "short": int(short_n), "past_flat": int(n),
@@ -60525,7 +60579,8 @@ class IncentiveMarketMaker:
             # NATIONAL NOMINEE FLOOR (NATNOM_FLOOR_MODE): a state primary's
             # YES ask rests at least the national nominee market's YES bid;
             # and its BID CEILING (NATNOM_BID_CEIL_MODE): an adding YES bid at
-            # most the national YES ask + NATNOM_BID_CEIL_C
+            # most the lower of the national YES ask x1.4 and +3c
+            # (NATNOM_BID_CEIL_FRAC / NATNOM_BID_CEIL_C, 2026-12-16)
             mq = self._natnom_floor(t, meta, mq, now_ts, own_pos)
             # GOODREADS CHEAP-ASK BLOCK (GOODREADS_CHEAP_ASK_MODE): no KXGOODREADS
             # YES ask at 10c or under (a side tying up 90c+) rests, but the close
@@ -65829,7 +65884,9 @@ class IncentiveMarketMaker:
             + (f" -- a YES bid on " + ", ".join(
                 f"{s} rests at most {e}'s YES ask for the same name"
                 for s, e in sorted(NATNOM_EVENTS.items()))
-               + f" +{NATNOM_BID_CEIL_C:g}c (its YES bid when it has no ask); a market we "
+               + (f", {natnom_ceil_rule()} (2026-12-16; +6c until then)"
+                  if NATNOM_BID_CEIL_FRAC > 0 else f" {natnom_ceil_rule()}")
+               + f" (its YES bid when it has no ask); a market we "
                f"are short YES is left out up to the short, its bids past flat re-priced at "
                f"the ceiling (2026-12-05); a rung over it is re-priced at the ceiling"
                + ("" if NATNOM_BID_CEIL_MODE == "on" else " (dry: logged, nothing re-priced)")
