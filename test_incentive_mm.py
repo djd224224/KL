@@ -49584,6 +49584,24 @@ class TestNationalFlowStandDown(unittest.TestCase):
         bot2._restore_guard_holds(json.loads(json.dumps(payload)))
         self.assertTrue(bot2.cand_held(self.MD, "bid", time.time() + 1))
 
+    def test_a_10_min_line_says_what_the_tape_brought(self):
+        self.bot._natflow_sum_at = self.now - 1
+        self._print(0, "yes", 1000.0, 17.0)
+        self._print(1, "no", 20000.0, 16.0)                  # $3,200
+        self._print(2, "no", 1000.0, 3.0, t=self.NAT_MK)     # $30
+        with mock.patch.object(imm, "log") as lg:
+            self.bot._natflow_summary(self.now + 300)        # not yet
+            self.assertEqual(lg.call_count, 0)
+            self.bot._natflow_summary(self.now + 600)
+        line = lg.call_args[0][0]
+        self.assertIn("national flow stand-down (on), last 10 min: 3 print(s) on 2 of 2 "
+                      "national market(s), 2 YES sale(s) $3,230; biggest 5-min window "
+                      f"$3,200 ({self.NAT}) of the $10,000 line; 0 fire(s)", line)
+        with mock.patch.object(imm, "log") as lg:            # counters start over
+            self.bot._natflow_summary(self.now + 1200)
+        self.assertIn("0 print(s) on 0 of 2", lg.call_args[0][0])
+        self.assertIn("window $0 of", lg.call_args[0][0])
+
     def test_live_defaults(self):
         src = open(imm.__file__, encoding="utf-8").read()
         for want in ('os.environ.get("IMM_NATFLOW", "on")',

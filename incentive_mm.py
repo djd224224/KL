@@ -42060,8 +42060,16 @@ class IncentiveMarketMaker:
         self._natflow_only: Set[str] = set()
         self._natflow_hold: Dict[Tuple[str, str, str], float] = {}
         self._natflow_unmapped: Set[str] = set()
-        self._natflow_st = {"prints": 0, "sells": 0, "fires": 0, "fires_live": 0,
-                            "unmapped": 0, "cancels": 0, "skipped_budget": 0}
+        self._natflow_st = {"prints": 0, "sells": 0, "sell_usd": 0.0, "fires": 0,
+                            "fires_live": 0, "unmapped": 0, "cancels": 0,
+                            "skipped_budget": 0}
+        # its 10-min summary line: when it was last written, the counters
+        # then, and since then the national markets that printed and each
+        # one's biggest window
+        self._natflow_sum_at = time.time()
+        self._natflow_sum_base: Dict[str, float] = {}
+        self._natflow_seen: Set[str] = set()
+        self._natflow_peak: Dict[str, float] = {}
         # dollar limits + skew (2026-10-17, RISK_LIMITS, dry): the cycle's
         # account positions, the pass being worked off between cycles (its
         # event -> tickers map and queue), each event's last worst case and
@@ -45986,12 +45994,15 @@ class IncentiveMarketMaker:
         st = self._natflow_st
         try:
             st["prints"] += 1
+            self._natflow_seen.add(t)
             if taker != "no" or not (0.0 < px < 100.0):
                 return
             st["sells"] += 1
+            st["sell_usd"] += n * px / 100.0
             win = self._natflow_win.setdefault(t, deque())
             before, after = natflow_window_add(win, ts, n * px / 100.0,
                                                NATFLOW_WIN_SECS)
+            self._natflow_peak[t] = max(self._natflow_peak.get(t, 0.0), after)
             if before + 1e-9 < NATFLOW_USD <= after + 1e-9:
                 self._natflow_fire(t, after, len(win), px, ts, now_ts, body)
         except Exception as e:  # noqa: BLE001 -- the tape never stops on it
@@ -45999,6 +46010,33 @@ class IncentiveMarketMaker:
                 self._natflow_err = True
                 log(f"{self.tag} ! national flow stand-down failed on {t} ({e!r}); "
                     f"logged once")
+
+    def _natflow_summary(self, now_ts: float) -> None:
+        """Every 10 min while THE NATIONAL FLOW STAND-DOWN watches national
+        markets, one log line: the prints the tape brought it, the YES sales
+        and their $, the biggest 5-min window against the line, the fires --
+        so a tape that brings it nothing shows. Never raises."""
+        if NATFLOW_MODE == "off" or not self._natflow_set or \
+                now_ts - self._natflow_sum_at < 600.0:
+            return
+        try:
+            mins = (now_ts - self._natflow_sum_at) / 60.0
+            self._natflow_sum_at = now_ts
+            st = dict(self._natflow_st)
+            d = {k: v - self._natflow_sum_base.get(k, 0) for k, v in st.items()}
+            self._natflow_sum_base = st
+            seen, peak = self._natflow_seen, self._natflow_peak
+            self._natflow_seen, self._natflow_peak = set(), {}
+            top = max(peak.items(), key=lambda kv: kv[1]) if peak else None
+            log(f"{self.tag} national flow stand-down ({NATFLOW_MODE}), last "
+                f"{mins:.0f} min: {d['prints']:.0f} print(s) on {len(seen)} of "
+                f"{len(self._natflow_set)} national market(s), {d['sells']:.0f} "
+                f"YES sale(s) ${d['sell_usd']:,.0f}; biggest "
+                f"{NATFLOW_WIN_SECS / 60:g}-min window "
+                + (f"${top[1]:,.0f} ({top[0]})" if top else "$0")
+                + f" of the ${NATFLOW_USD:,.0f} line; {d['fires']:.0f} fire(s)")
+        except Exception:  # noqa: BLE001 -- a summary never costs the tape
+            pass
 
     def _natflow_fire(self, nat_t: str, usd: float, n_prints: int, px: float,
                       ts: float, now_ts: float, body: dict) -> None:
@@ -47259,6 +47297,7 @@ class IncentiveMarketMaker:
             for kind, body in events:
                 if kind == "trade":
                     self._tape_note_trade(body, now_ts)
+            self._natflow_summary(now_ts)
             if self._tape_bursts:
                 for key in [k for k, b in self._tape_bursts.items()
                             if now_ts - b["seen_last"] > TAPE_BURST_GAP_SECS + 2.0]:
