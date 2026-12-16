@@ -359,7 +359,18 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Why: the 11/28 40% line takes 40% of what the closing ORDER ties up -- a bid's price, an ask's 100 - price. A long's ask at 6.5c read as a 93.5c contract (37c), so the flat 5c held.
 - Fix (Jack: "yes build it", of "on the closing side, take 40% of the YES price for longs too"): the close's reach is 40% of min(usual, 100 - usual). Unchanged: a short's 3c bid (1.2c), a long's 97c ask (1.2c), everything 12.5-87.5c (5c). New: a long's 6.5c ask 2.6c (bound 3.9c, 4c on a whole-cent book), a short's 97c bid 1.2c. Adding sides keep the cost line. `IMM_PVD_CLOSE_CHEAP_SIDE=0` = the 11/28 measure.
 - Replay 11/28-12/15 (the 11/28 model: a capped close fills in full at the first later print at its bound, else held at today's mid): 119 cheap long closes (ask under 12.5c) on the whole book; 11 under the clamp with a logged usual price (the rest are family markets the clamp never covers, or wave closes at or over cost); 3 change, all D primaries: CA-PBUT 11/29 1,450 @4.0 (bound 3.0 -> 4.8, filled 12/01) +\$11.60; AL-AOC 12/15 400 @1.0 (bound 2.0, held, mid 1.6) +\$2.40; NY-REMA 1,318 @2.7 (bound 3.9, held, mid 4.2) +\$19.77. Net +\$33.77 MODELLED. The mirror (short closes over 87.5c): one wave close under the clamp in the window, 11/28 before the 40% line.
-- Open: the buy. A bid joined a book 3.5c past its 6 h usual price on a 2.4c contract, at a "base" that carries the market's own multiple. Jack: "isnt the real problem that it was bought initially too high at 5.9? how to solve that root issue" -- a replay of the candidate rules was running when this landed.
+- The buy: THE ADD CLAMP (next entry).
+
+## 12/15: the add clamp -- an adding side stops at its off-usual line (the REMA buy)
+
+- Jack: "isnt the real problem that it was bought initially too high at 5.9? how to solve that root issue". Why it bought: the bid follows the book's reference; OFF-USUAL SIZE cuts only the SIZE past the line (3.36c on a 2.4c usual), and its "base" carries the market's multiple (300 x 13.25 = 3,975 on NY-REMA). The join wait only delayed the join 1,470 s.
+- Replay of the wave adding fills 11/21 13:00Z (the 40% size line live) to 12/15 23:09Z: 163 fills, 138,944 contracts (153 KXDPRESPRIMARY, 9 KXPRESSTATE, 1 KXPRSTATEHOUSE), -\$2,413 at the 12/15 23:13Z marks (live book minus ours; nothing settled). Rewards forgone MODELLED (est_frac x pool x minutes clamped; a clamped side counted as earning nothing). Two fill assumptions: later prints at or through the clamp (optimistic), or the same taker trading with us at the clamp (pessimistic).
+  - A, base a flat 300: 31 fills, +\$218, \$0.27/day of rewards (+\$8.67/day).
+  - B, the PRICE held at the line on every adding side: 87 fills, +\$762..+\$895, \$1.60/day (+\$30-35/day); lines 2-4c x 30-50% all +\$26-37/day.
+  - C, a state bid <= k x the national ask: k=2 +\$692 but \$18/day of rewards; it alone touches 12/08's AOC drop (-\$1,194, half the baseline), a falling knife below the usual price that A and B never see.
+  - D, nothing.
+- Jack: "yes B, but it should eventually move to the market price over a period of time if the market stays there". Walk replay (T = how long the clamp takes to reach the book once it stands past the line): 30 min 66 fills +\$339..+\$486; 1 h 79, +\$438..+\$719; 2 h 86, +\$585..+\$785; 3 h 87, +\$653..+\$816 (\$1.61/day); 6 h and none ~ the same. 56 of B's 87 fills came within 15 min of the book passing the line (the median 2.1 min); NY-REMA's at 51 min (30 min: not blocked; 3 h: held at 4.0c). From 3 h the walk arrives when the 6 h median does (half its samples). Built at 3 h.
+- Small, lumpy sample: B's gains sit on 11/29 (+\$181, the slow Buttigieg buyer that eaabb82's floor cap also targets) and 12/14-15 (+\$487). 42 of B's 87 fills used a usual rebuilt from the cycle log (the bot logs its usual only when the size cut fires).
 
 ## Open questions closed since 11/08
 

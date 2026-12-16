@@ -240,6 +240,7 @@ REPEATABLE = {"--series-tier", "--cost-mult", "--side-cap", "--pin", "--pin-seri
 BOT_PARAM_LINES = [
     ("close clamp", "close clamp (2026-11-08):"),
     ("off-usual size", "off-usual size (2026-11-08):"),
+    ("add clamp", "add clamp (2026-12-15):"),
     ("join wait", "join wait (2026-11-02):"),
     ("lone-ref guard, wave list", "lone-reference guard on the wave list (2026-11-08):"),
     ("lone-ref guard, rest of the bot", "lone-reference guard (2026-10-16):"),

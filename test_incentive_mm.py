@@ -55730,7 +55730,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         """Jack 2026-11-08: "Build both 1" -- a listed side 3c+ nearer the
         taker than its 6-hour median touch rests its base size; at its usual
         price, or "dry", it rests the listed size; each cycle samples the touch"""
-        def run(mode, usual, cold=True):
+        def run(mode, usual, cold=True, add_clamp="off"):
             _clean_persist()
             self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 300,
                                   "bid_size": 30000, "ask_size": 30000}})
@@ -55739,8 +55739,11 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 now = time.time()
                 bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), usual[0], usual[1]]
                                                for i in range(8)]
+            # (THE ADD CLAMP, 2026-12-15, re-prices such a side AT its line instead: off here
+            # unless asked, see test_add_clamp_rests_an_adding_side_at_its_line_in_a_cycle)
             with mock.patch.object(imm, "PVD_OFF_USUAL_MODE", mode), \
                     mock.patch.object(imm, "PVD_OFF_USUAL_COLD", cold), \
+                    mock.patch.object(imm, "PVD_ADD_CLAMP_MODE", add_clamp), \
                     mock.patch.object(imm, "PVD_FULL_EARN_MODE", "off"):
                 bot.run_cycle()
             return bot, sorted((o["book_side"], o["yes_price"], o["remaining_count"])
@@ -55757,6 +55760,115 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual([(s, n) for s, _p, n in off], [("ask", 300.0), ("bid", 300.0)])
         self.assertEqual(run("dry", (bid - 10, ask + 10))[1], plain)
         self.assertEqual(run("on", (bid, ask))[1], plain)
+        # THE ADD CLAMP on: both sides rest AT their line (the usual + 3c / - 3c), their
+        # listed size (no longer past the line, so the size cut has nothing to cut); dry: as built
+        _b, held = run("on", (bid - 10, ask + 10), add_clamp="on")
+        self.assertEqual(held, [("ask", ask + 7, 30000.0), ("bid", bid - 7, 30000.0)])
+        self.assertEqual(run("on", (bid - 10, ask + 10), add_clamp="dry")[1], off)
+
+    def test_add_clamp_rests_an_adding_side_at_its_line(self):
+        """Jack 2026-12-15: "yes B, but it should eventually move to the market price over
+        a period of time if the market stays there" -- KXDPRESPRIMARY-28NY-REMA's bid
+        followed a pumped book to 5.9c on a 2.4c usual and 1,318 filled. An ADDING side
+        past its off-usual line (usual + min(3c, 40% of its cost)) rests AT the line;
+        the side that reduces a position is the close clamp's; while the book stays past
+        the line the bound walks to the book over PVD_ADD_CLAMP_WALK_H"""
+        Q, c = imm.Quote, imm.pvd_add_clamp
+        T = self.T
+
+        def g(qs, ub=2.4, ua=None, **k):
+            out, cl = c(qs, ub, ua, frac=0.4, walk_h=k.pop("walk_h", 0.0), **k)
+            return [(q.book_side, q.price_cents, q.price_exact, q.count, q.is_pad) for q in out], cl
+        # REMA: 5.9c on the 0.1c grid -> 3.3c (2.4 + 0.96 = 3.36, floored away from the taker)
+        out, cl = g([Q(T, "bid", 5, 3975, price_exact=5.9)], fine=True)
+        self.assertEqual(out, [("bid", 3, 3.3, 3975, False)])
+        self.assertEqual(cl["bid"][:4], (5.9, 3.36, 2.4, 0.96))
+        # a whole-cent rung on a 0.1c book may go to a tenth; on a whole-cent book, to 3c
+        self.assertEqual(g([Q(T, "bid", 6, 3975)], fine=True)[0], [("bid", 3, 3.3, 3975, False)])
+        self.assertEqual(g([Q(T, "bid", 6, 3975)])[0], [("bid", 3, None, 3975, False)])
+        # inside the line: as built (3c <= 3.36c); no usual price: as built
+        self.assertEqual(g([Q(T, "bid", 3, 500)]), ([("bid", 3, None, 500, False)], {}))
+        self.assertEqual(g([Q(T, "bid", 6, 500)], ub=None)[1], {})
+        # two rungs past the line land on one price: one rung; deeper rungs and pads stay
+        out, _ = g([Q(T, "bid", 5, 100), Q(T, "bid", 4, 200), Q(T, "bid", 2, 50),
+                    Q(T, "bid", 1, 900, is_pad=True)])
+        self.assertEqual(out, [("bid", 3, None, 300, False), ("bid", 2, None, 50, False),
+                               ("bid", 1, None, 900, True)])
+        # an adding ask: usual 9c, line 3c (40% of its 91c cost is more) -> no lower than 6c
+        out, cl = g([Q(T, "ask", 4, 600)], ub=None, ua=9.0)
+        self.assertEqual(out, [("ask", 6, None, 600, False)])
+        # long: the bid adds (clamped), the ask reduces (the close clamp's); short: the mirror
+        both = [Q(T, "bid", 6, 300), Q(T, "ask", 4, 300)]
+        out, cl = g(both, ua=9.0, pos=500.0)
+        self.assertEqual(sorted(cl), ["bid"])
+        self.assertIn(("ask", 4, None, 300, False), out)
+        out, cl = g(both, ua=9.0, pos=-500.0)
+        self.assertEqual(sorted(cl), ["ask"])
+        self.assertIn(("bid", 6, None, 300, False), out)
+        self.assertEqual(sorted(g(both, ua=9.0)[1]), ["ask", "bid"])      # flat: both add
+
+    def test_add_clamp_walks_to_the_book_if_it_stays_there(self):
+        """...the walk: counted from the first of the 15-min usual-price samples that
+        have all stood past the line up to the newest; a sample back inside starts over"""
+        Q, w = imm.Quote, imm.pvd_add_walk_s
+        now = 1_000_000.0
+        lim = 3.36
+        past4 = [[now - 900 * i, 6.0, 7.0] for i in (4, 3, 2, 1)]
+        self.assertEqual(w(past4, now, "bid", lim), 3600.0)
+        self.assertEqual(w([[now - 4500, 2.4, 7.0]] + past4, now, "bid", lim), 3600.0)
+        self.assertEqual(w(past4 + [[now - 60, 2.4, 7.0]], now, "bid", lim), 0.0)   # back inside
+        self.assertEqual(w(past4[:2] + [[now - 2000, None, 7.0]] + past4[2:], now, "bid", lim),
+                         1800.0)                                         # no bid: starts over
+        self.assertEqual(w([], now, "bid", lim), 0.0)
+        self.assertEqual(w(past4, now, "ask", 9.0), 3600.0)              # asks under 9 - 3
+        self.assertEqual(w(past4, now, "ask", 6.0), 0.0)
+
+        def g(walk_h, hist):
+            out, cl = imm.pvd_add_clamp([Q(self.T, "bid", 5, 3975, price_exact=5.9)], 2.4, None,
+                                        frac=0.4, hist=hist, now=now, walk_h=walk_h, fine=True)
+            return [(q.price_exact, q.count) for q in out], cl
+        # 1 h of a 2 h walk: half way from 3.36 to 5.9 = 4.63 -> 4.6c
+        out, cl = g(2.0, past4)
+        self.assertEqual(out, [(4.6, 3975)])
+        self.assertEqual(cl["bid"][1:], (4.63, 2.4, 0.96, 3600, 0.5))
+        self.assertEqual(g(2.0, [])[0], [(3.3, 3975)])                    # just got there: the line
+        self.assertEqual(g(1.0, past4), ([(5.9, 3975)], {}))              # stayed the whole walk
+        self.assertEqual(g(0.0, past4)[0], [(3.3, 3975)])                 # no walk: the median alone
+        self.assertEqual(imm.PVD_ADD_CLAMP_MODE, "on")
+
+    def test_add_clamp_rests_an_adding_side_at_its_line_in_a_cycle(self):
+        """NY-REMA's shape end to end: flat, a pumped 6x7 book on a 2.4c usual bid. The
+        bid rests at 3c (the 3.36c line on a whole-cent book) at its listed size; after an
+        hour of the book there, half way to 6c (4c) and, being past the line, at its base;
+        dry or off, as built (the size cut's base at 6c)"""
+        def run(mode="on", past=0):
+            _clean_persist()
+            self._write({self.T: {"bid_max": 6, "ask_min": 7, "size": 300, "cushion": 0,
+                                  "price_min": 1, "price_max": 99,
+                                  "bid_size": 3975, "ask_size": 3975}})
+            c = FakeClient()
+            c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.0600",
+                                     yes_ask_dollars="0.0700")
+            c.books[self.T] = {"orderbook_fp": {"yes_dollars": [["0.06", "5000"]],
+                                                "no_dollars": [["0.93", "5000"]]}}
+            bot = IncentiveMarketMaker(client=c, live=False)
+            now = time.time()
+            old = [[now - 900 * (i + past + 1), 2.4, 6.5] for i in range(8)]
+            new = [[now - 900 * (i + 1), 6.0, 7.0] for i in range(past)]
+            bot.state.pvd_usual[self.T] = sorted(old + new)
+            with mock.patch.object(imm, "PVD_ADD_CLAMP_MODE", mode), \
+                    mock.patch.object(imm, "PVD_ADD_CLAMP_WALK_H", 2.0), \
+                    mock.patch.object(imm, "PVD_FULL_EARN_MODE", "off"), \
+                    mock.patch.object(imm, "MARKET_USD_CAP", 0.0), \
+                    mock.patch.object(imm, "log", lambda *a: None):
+                bot.run_cycle()
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values()
+                          if o["ticker"] == self.T and o["book_side"] == "bid")
+        self.assertEqual(run(), [("bid", 3, 3975.0)])
+        self.assertEqual(run(past=4), [("bid", 4, 300.0)])
+        self.assertEqual(run("dry"), [("bid", 6, 300.0)])
+        self.assertEqual(run("off"), [("bid", 6, 300.0)])
 
     def test_wave_breaker_holds_the_side_across_the_series(self):
         """Jack 2026-11-07 (the House sweep 16:18-16:38Z): "yes build it, but hold

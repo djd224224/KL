@@ -15261,6 +15261,37 @@ PVD_OFF_USUAL_MIN_N = int(_env_float("IMM_PVD_OFF_USUAL_MIN_N", 4))
 PVD_OFF_USUAL_SAMPLE_S = _env_float("IMM_PVD_OFF_USUAL_SAMPLE_S", 900.0)
 PVD_OFF_USUAL_LOG_S = 600.0
 PVD_OFF_USUAL_COLD = os.environ.get("IMM_PVD_OFF_USUAL_COLD", "base").strip().lower() != "full"
+# THE ADD CLAMP (Jack 2026-12-15: "yes B, but it should eventually move to the market price
+# over a period of time if the market stays there", after "isnt the real problem that it was
+# bought initially too high at 5.9? how to solve that root issue"). OFF-USUAL SIZE cuts a
+# side's SIZE past its line; its PRICE still followed the book. KXDPRESPRIMARY-28NY-REMA
+# 12/15: the 6 h usual bid 2.4c (the national nomination market 2.3-2.4c all day), someone
+# bid 5-6c from 18:18Z, our bid walked up behind it and joined at 5.9c (join wait), the cut
+# kept its "base" 3,975 (300 x the market's x13.25), a seller hit 1,318 at 19:17Z, the
+# book fell back at 21:00Z and the unwind sold them at 2.7c (-$42.18). Now a listed
+# market's ADDING side (not the side that reduces a position: THE CLOSE CLAMP) rests no
+# nearer the taker than its off-usual line, usual +- min(PVD_OFF_USUAL_C, PVD_OFF_USUAL_FRAC
+# x its cost) -- 3.36c on REMA's 2.4c usual bid -- re-priced AT the line, the way the
+# close clamp re-prices a close. If the book STAYS past the line, the clamp walks to the
+# book's price: linearly over PVD_ADD_CLAMP_WALK_H hours, counted from the first of the
+# usual-price samples (every 15 min, the EXTERNAL touch) that have all stood past the line
+# up to the newest; a sample back inside the line starts it over (pvd_add_walk_s). The 6 h
+# median also catches up by itself once half its samples sit at the new price (~3 h).
+# While the walk is past the line, OFF-USUAL SIZE still holds the side at its base. Not on
+# the FX / metals / S&P / crypto event ladders (their live fair bounds every price), a side
+# far on the safe side of its live fair, or a side with no usual price yet (cold start:
+# base size, as before). Replay 11/21-12/15 on the waves' 163 adding fills (-$2,413 at the
+# 12/15 23:13Z marks; rewards MODELLED, an upper bound): 87 change with the median alone,
+# +$762 (the same takers sell to us at the line) to +$830 (later prints only), $1.61/day of
+# rewards; the walk over 3 h: 87, +$653 to +$816, $1.61/day; 2 h 86, +$585 to +$785; 1 h 79,
+# +$438 to +$719; 30 min 66, +$339 to +$486, and REMA's 5.9c buy goes through (51 min past
+# the line). 56 of the 87 fills came within 15 min of the book passing the line, so a walk
+# under 3 h gives back protection for <= $1.18/day of rewards; from 3 h it arrives when the
+# 6 h median would. IMM_PVD_ADD_CLAMP: on (default), dry (logged, nothing re-priced), off.
+# IMM_PVD_ADD_CLAMP_WALK_H=0: no walk (the median alone).
+PVD_ADD_CLAMP_MODE = os.environ.get("IMM_PVD_ADD_CLAMP", "on").strip().lower()
+PVD_ADD_CLAMP_WALK_H = max(0.0, _env_float("IMM_PVD_ADD_CLAMP_WALK_H", 3.0))
+PVD_ADD_CLAMP_LOG_S = 600.0
 # CRYPTO WAVE COLD START (Jack 2026-11-14: "dont rest base size for the first
 # hour, allow them to go up to 400 each side now", the incentive window ending
 # 11/15 05:00Z): a crypto event strike on the wave list with no usual price yet
@@ -15545,6 +15576,93 @@ def pvd_off_usual_cut(quotes: List["Quote"], usual_bid: Optional[float],
         out = [q for q in out if q.count > 0]
         cuts[side] = (planned, cap, best, None if usual is None else float(usual))
     return out, cuts
+
+
+def pvd_add_walk_s(hist, now: float, side: str, lim: float) -> float:
+    """THE ADD CLAMP's walk: how long (secs) a side's touch has stood past `lim` (its
+    off-usual line's price) -- from the first of the usual-price samples ([unix secs, bid,
+    ask], pvd_usual_sample) that have all been past it up to the newest. 0 when the newest
+    sample is not past it, or has no touch on that side."""
+    i = 1 if side == "bid" else 2
+    start = None
+    for s in reversed(list(hist or [])):
+        try:
+            v = s[i]
+            if v is None:
+                break
+            past = float(v) > lim + 1e-9 if side == "bid" else float(v) < lim - 1e-9
+            if not past:
+                break
+            start = float(s[0])
+        except (TypeError, ValueError, IndexError):
+            break
+    return 0.0 if start is None else max(0.0, float(now) - start)
+
+
+def pvd_add_clamp(quotes: List["Quote"], usual_bid: Optional[float],
+                  usual_ask: Optional[float], pos: float = 0.0, frac: float = 0.0,
+                  off_c: Optional[float] = None, hist=None, now: Optional[float] = None,
+                  walk_h: Optional[float] = None,
+                  fine: bool = False) -> Tuple[List["Quote"], Dict[str, tuple]]:
+    """(quotes, clamps): THE ADD CLAMP. A side that ADDS to the position `pos` (both while
+    flat; the bid while long, the ask while short) whose best rung rests past its off-usual
+    line (pvd_off_usual_line: usual +- min(off_c, frac x its cost)) is re-priced AT that
+    line (pvd_clamp_at; two rungs landing on one price become one), unless the book has
+    stood past the line long enough: the bound walks from the line to the side's own best
+    price over `walk_h` hours of pvd_add_walk_s (0: no walk). A side with no usual price
+    (None) is left alone. `fine`: the market trades on the 0.1c grid, so a whole-cent rung
+    may be re-priced to a tenth. Pads untouched.
+    clamps[side] = (best px, bound, usual, line, secs past the line, walk fraction)."""
+    off_c = PVD_OFF_USUAL_C if off_c is None else float(off_c)
+    walk_h = PVD_ADD_CLAMP_WALK_H if walk_h is None else float(walk_h)
+    reducing = "ask" if pos >= 1 else ("bid" if pos <= -1 else None)
+    out = list(quotes)
+    clamps: Dict[str, tuple] = {}
+
+    def px(q) -> float:
+        return float(q.price_exact if q.price_exact is not None else q.price_cents)
+
+    for side, usual in (("bid", usual_bid), ("ask", usual_ask)):
+        if usual is None or side == reducing:
+            continue
+        rungs = [q for q in out if q.book_side == side and not q.is_pad]
+        if not rungs:
+            continue
+        best = max(px(q) for q in rungs) if side == "bid" else min(px(q) for q in rungs)
+        line = pvd_off_usual_line(side, float(usual), off_c, frac)
+        lim = float(usual) + line if side == "bid" else float(usual) - line
+        if (side == "bid" and best <= lim + 1e-9) or (side == "ask" and best >= lim - 1e-9):
+            continue
+        el = (pvd_add_walk_s(hist, now, side, lim)
+              if walk_h > 0 and now is not None else 0.0)
+        f = min(1.0, el / (walk_h * 3600.0)) if walk_h > 0 else 0.0
+        if f >= 1.0:
+            continue                         # the book stayed there: its price stands
+        bound = lim + (best - lim) * f
+        new: List["Quote"] = []
+        for q in out:
+            if q.book_side == side and not q.is_pad:
+                qq = (replace(q, price_exact=float(q.price_cents))
+                      if fine and q.price_exact is None else q)
+                q2 = pvd_clamp_at(qq, bound)
+                if q2 is None:
+                    continue
+                if q2 is qq:
+                    q2 = q                           # inside the bound: as built
+                merged = False
+                for i, x in enumerate(new):          # two rungs clamped onto one price: one rung
+                    if (x.book_side, x.price_cents, x.price_exact, x.is_pad) == (
+                            q2.book_side, q2.price_cents, q2.price_exact, q2.is_pad):
+                        new[i] = replace(x, count=int(x.count) + int(q2.count))
+                        merged = True
+                        break
+                if merged:
+                    continue
+                q = q2
+            new.append(q)
+        out = new
+        clamps[side] = (best, round(bound, 2), float(usual), round(line, 2), round(el), round(f, 3))
+    return out, clamps
 
 
 def pvd_limits(entry: dict, last: Optional[float],
@@ -41364,6 +41482,9 @@ class IncentiveMarketMaker:
         self._off_usual: Dict[str, Tuple[float, Dict[str, tuple]]] = {}  # OFF-USUAL SIZE: t -> (ts, cuts)
         self._off_usual_logged = 0.0
         self._off_usual_noted: Dict[str, tuple] = {}
+        self._add_clamp: Dict[str, Tuple[float, Dict[str, tuple]]] = {}  # THE ADD CLAMP: t -> (ts, clamps)
+        self._add_clamp_logged = 0.0
+        self._add_clamp_noted: Dict[str, tuple] = {}
         self._off_usual_big: Dict[str, Tuple[float, Dict[str, tuple]]] = {}  # big sides off the list: t -> (ts, cuts)
         self._nfl_unearning: Dict[str, Set[str]] = {}  # sides dropped as unearning
         self._pvd_out: Dict[str, Set[str]] = {}  # post-vote dead-book sides the guard dropped
@@ -54534,6 +54655,39 @@ class IncentiveMarketMaker:
                 + (f" (over {PVD_OFF_USUAL_FRAC:.0%} of its cost)" if _rel else "")
                 + f" -- {planned:,} -> {kept:,} (base size)")
 
+    def _add_clamp_side_note(self, t: str, clamps: Dict[str, tuple]) -> None:
+        """Log a side THE ADD CLAMP holds when it starts, its usual price moves, or its walk
+        passes a quarter."""
+        key = tuple(sorted((s, round(c[2], 1), int(c[5] * 4)) for s, c in clamps.items()))
+        if self._add_clamp_noted.get(t) == key:
+            return
+        self._add_clamp_noted[t] = key
+        tag = "" if PVD_ADD_CLAMP_MODE == "on" else " (dry)"
+        for side, (best, bound, usual, line, el, f) in sorted(clamps.items()):
+            walk = (f"the book past the line {el / 60:.0f} min, walking {f:.0%} of the way "
+                    f"(to the book over {PVD_ADD_CLAMP_WALK_H:g}h)" if PVD_ADD_CLAMP_WALK_H > 0
+                    else "no walk (the median alone)")
+            log(f"{self.tag} add clamp{tag} {t} {side}: would rest {best:g}c, held at "
+                f"{bound:g}c -- its {PVD_OFF_USUAL_HOURS:g}h usual {usual:g}c "
+                f"{'+' if side == 'bid' else '-'} {line:g}c line; {walk}")
+
+    def _add_clamp_note(self, now_ts: float) -> None:
+        """Every PVD_ADD_CLAMP_LOG_S: one line on the adding sides THE ADD CLAMP holds."""
+        if PVD_ADD_CLAMP_MODE not in ("on", "dry") or \
+                now_ts - self._add_clamp_logged < PVD_ADD_CLAMP_LOG_S:
+            return
+        self._add_clamp_logged = now_ts
+        live = {t: v for t, v in self._add_clamp.items() if now_ts - v[0] <= PVD_ADD_CLAMP_LOG_S}
+        for t in [t for t in self._add_clamp if t not in live]:
+            self._add_clamp.pop(t, None)
+            self._add_clamp_noted.pop(t, None)
+        sides = sum(len(c) for _ts, c in live.values())
+        walking = sum(1 for _ts, c in live.values() for v in c.values() if v[5] > 0)
+        log(f"[IMM] add clamp ({PVD_ADD_CLAMP_MODE}, an adding side rests no nearer the taker "
+            f"than its off-usual line, walking to the book over {PVD_ADD_CLAMP_WALK_H:g}h of "
+            f"the book staying there): {sides} side(s) in {len(live)} listed market(s) held, "
+            f"{walking} of them walking")
+
     def _off_usual_note(self, now_ts: float) -> None:
         """Every PVD_OFF_USUAL_LOG_S: one line on the sides OFF-USUAL SIZE cut."""
         if now_ts - self._off_usual_logged < PVD_OFF_USUAL_LOG_S:
@@ -59633,6 +59787,33 @@ class IncentiveMarketMaker:
                     if mq:
                         # FAR FROM A LIVE FAIR (Jack 2026-11-18): such a side keeps its size
                         _far = far_sides(t, mq, now_ts)
+                        # THE ADD CLAMP (Jack 2026-12-15): an adding side past its line
+                        # rests AT it, walking to the book only if the book stays there
+                        if PVD_ADD_CLAMP_MODE in ("on", "dry"):
+                            try:
+                                if not (fx_event_series(meta.series)
+                                        or crypto_event_series(meta.series)):
+                                    _ac_q, _ac = pvd_add_clamp(
+                                        mq, None if "bid" in _far else _ub,
+                                        None if "ask" in _far else _ua, pos=cap_pos,
+                                        frac=pvd_off_usual_frac(t),
+                                        hist=self.state.pvd_usual.get(t), now=now_ts,
+                                        fine=meta.price_step < 0.01)
+                                else:
+                                    _ac_q, _ac = mq, {}
+                                if _ac:
+                                    self._add_clamp[t] = (now_ts, _ac)
+                                    self._add_clamp_side_note(t, _ac)
+                                    if PVD_ADD_CLAMP_MODE == "on":
+                                        mq = _ac_q
+                                else:
+                                    self._add_clamp.pop(t, None)
+                                    self._add_clamp_noted.pop(t, None)
+                            except Exception as e:  # never costs the cycle: prices as built
+                                if not getattr(self, "_add_clamp_err_logged", False):
+                                    self._add_clamp_err_logged = True
+                                    log(f"{self.tag} ! add clamp failed on {t} ({e!r}); "
+                                        f"prices left as built (logged once)")
                         _ou_q, _ou = pvd_off_usual_cut(
                             mq, None if "bid" in _far else _ub, None if "ask" in _far else _ua,
                             int(pvd.get("size") or 0),
@@ -59676,6 +59857,7 @@ class IncentiveMarketMaker:
                         log(f"{self.tag} ! off-usual size failed on {t} ({e!r}); "
                             f"sizes left as built (logged once)")
                 self._off_usual_note(now_ts)
+                self._add_clamp_note(now_ts)
             elif pvd is None and cheap is None and OFF_USUAL_BIG_MODE in ("on", "dry"):
                 # OFF-USUAL SIZE FOR BIG SIDES (OFF_USUAL_BIG_MODE): off the
                 # list, a side planning OFF_USUAL_BIG_MIN+ that rests more than
@@ -65375,6 +65557,18 @@ class IncentiveMarketMaker:
                                              if PVD_OFF_USUAL_COLD else "")
                + ("" if PVD_OFF_USUAL_MODE == "on" else " (dry: logged, nothing cut)")
                if PVD_OFF_USUAL_MODE in ("on", "dry") else ""))
+        log(f"add clamp (2026-12-15): {PVD_ADD_CLAMP_MODE}"
+            + (f" -- a listed market's ADDING side rests no nearer the taker than its off-usual "
+               f"line (its {PVD_OFF_USUAL_HOURS:g}h usual +- the smaller of {PVD_OFF_USUAL_C:g}c and "
+               f"{PVD_OFF_USUAL_FRAC:.0%} of its cost), re-priced at it, "
+               + (f"walking to the book's price over {PVD_ADD_CLAMP_WALK_H:g}h while the book "
+                  f"stays past the line" if PVD_ADD_CLAMP_WALK_H > 0 else
+                  "no walk (the median alone; IMM_PVD_ADD_CLAMP_WALK_H=0)")
+               + "; not the FX / metals / S&P / crypto event ladders or a side with no usual price"
+               + ("" if PVD_ADD_CLAMP_MODE == "on" else " (dry: logged, nothing re-priced)")
+               if PVD_ADD_CLAMP_MODE in ("on", "dry") and PVD_OFF_USUAL_MODE in ("on", "dry")
+               else (" (needs IMM_PVD_OFF_USUAL on or dry: it reads its usual price)"
+                     if PVD_ADD_CLAMP_MODE in ("on", "dry") else "")))
         log(f"far from a live fair (2026-11-18): "
             + (f"a wave side {FAR_FROM_FAIR_C:g}c+ on the safe side of its live FX / crypto "
                f"event fair skips the join wait and the off-usual size cut"
