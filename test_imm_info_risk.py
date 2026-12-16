@@ -443,6 +443,125 @@ class TestClassify(unittest.TestCase):
                                  [mk("Will the House pass the bill before 2027?")]),
                          ("open", "legislature"))
 
+    def test_a_player_plays_or_sits_is_held(self):
+        # Jack 2026-12-16 on KXNCAAFCOMPETE, auto-enrolled that day: "dont quote.
+        # 1 person decides this, adverse selection" -- Kalshi's own terms
+        compete = mk("Thomas Castellanos to compete in the Texas Tech vs Miami (FL) college "
+                     "football game before December 22, 2026?",
+                     "If Thomas Castellanos competes in the Texas Tech vs Miami (FL) college "
+                     "football game originally scheduled for Dec 19, 2026 after issuance and "
+                     "before December 22, 2026, then the market resolves to Yes.",
+                     sub="Thomas Castellanos to play in game", strike="custom",
+                     custom={"Athlete": "Thomas Castellanos"},
+                     early="This market will close and expire after the event occurs.")
+        game = {"title": "Will Thomas Castellanos play in the Texas Tech vs Miami (FL) game?",
+                "sub_title": "Thomas Castellanos"}
+        self.assertEqual(verdict("Sports", "College Football Player to Compete", [compete],
+                                 [game], ticker="KXNCAAFCOMPETE"),
+                         ("hold", "a player plays or sits"))
+        v = ir.classify({"title": "College Football Player to Compete", "category": "Sports"},
+                        [compete], [game], "KXNCAAFCOMPETE")
+        self.assertEqual((v["word"], v["source"]),
+                         ("compete in", "2026-12-16 a player plays or sits (KXNCAAFCOMPETE)"))
+        # the same shape across the sports: a coach's depth chart, a lineup, a
+        # debut, a golfer's entry (an id for a strike: the name stays in the
+        # text), a fighter's next fight, a tour rejoined
+        same = (
+            ("NFL Week QB Starter", mk(
+                "New York G starting QB in Week 7: Jameis Winston",
+                "If Jameis Winston is listed as the starting quarterback for New York G in Week 7 "
+                "either according to the official depth chart published by the team or according "
+                "to official team communications in the 2026-27 Pro Football regular season, then "
+                "the market resolves to Yes.", sub="Jameis Winston", strike="custom",
+                custom={"Week": "Week 7", "football_player": "afa2ffda",
+                        "football_team": "4fa3f3ec"})),
+            ("Pro Basketball Starting Lineup", mk(
+                "Will Terrence Shannon Jr. start the game for the Minnesota Pro Basketball team "
+                "in their first game of the 2026-27 regular season?",
+                "If Terrence Shannon Jr. starts the game for the Minnesota Pro Basketball team in "
+                "their first game of the 2026-27 Pro Basketball regular season, then the market "
+                "resolves to Yes.", strike="custom", custom={"basketball_player": "ddef089e"})),
+            ("Pro Baseball Debut", mk(
+                "Will Leo De Vries play in a game for any team in the MLB before Nov 1, 2028?",
+                "If Leo De Vries plays for any MLB team in a regular season or playoff game "
+                "before Nov 1, 2028, then the market resolves to Yes.", strike="custom",
+                custom={"Date": "Nov 1, 2028", "Player": "Leo De Vries"})),
+            ("Golfers to Participate in the Golf Tournament", mk(
+                "Victor Perez to compete in the Ryder Cup in 2027?",
+                "If Victor Perez competes in the Ryder Cup in 2027, then the market resolves to "
+                "Yes.", strike="custom", custom={"golf_competitor": "6ecd3db0"})),
+            ("Pro Football First Start", mk(
+                "Shedeur Sanders first start: Week 7 to Week 10",
+                "If Shedeur Sanders is listed as the starting quarterback for the first time this "
+                "season according to the official depth chart published by his current team "
+                "between Week 7 and Week 10 in the 2026-27 Pro Football regular season, then the "
+                "market resolves to Yes.", sub="Week 7 to Week 10", strike="custom",
+                custom={"Player": "Shedeur Sanders", "Week": "Week 7 to Week 10"})),
+            ("PGA Returning Players", mk(
+                "Will Tyrrell Hatton rejoin, apply to rejoin, or announce that he will rejoin the "
+                "PGA Tour before Jan 21, 2027?",
+                "If Tyrrell Hatton rejoins, applies to rejoin, or announces that he will rejoin "
+                "the PGA Tour before Jan 21, 2027, then the market resolves to Yes.",
+                strike="custom", custom={"golf_competitor": "ce5a1cd5"})),
+            # no strike key at all: one market, the person in the question
+            ("Tiger Woods PGA", mk("Will Tiger Woods compete in any PGA event in 2026?",
+                                   "If Tiger Woods competes in the any official PGA Tour event in "
+                                   "2026, then the market resolves to Yes.")),
+        )
+        for title, m in same:
+            with self.subTest(series=title):
+                self.assertEqual(verdict("Sports", title, [m]), ("hold", "a player plays or sits"))
+
+    def test_what_a_player_does_in_a_game_and_a_teams_play_stay_open(self):
+        # what a player does once in the game: the field decides it
+        self.assertEqual(verdict("Sports", "Pro Basketball Points",
+                                 [mk("Will LeBron James score 25+ points?",
+                                     "If LeBron James records 25+ points in the Los Angeles L vs "
+                                     "Golden State Pro Basketball game originally scheduled for "
+                                     "Dec 17, 2026, then the market resolves to Yes.",
+                                     sub="LeBron James: 25+", strike="custom",
+                                     custom={"basketball_player": "abc"})]),
+                         ("open", "competition"))
+        # a team plays, or a game runs long: no person's choice ("play in" and
+        # "played in" need a person's strike)
+        for title, m in (
+                ("Bowl games", mk("West Virginia selected to play in a bowl game or the College "
+                                  "Football Playoff",
+                                  "If West Virginia is selected to play in a bowl game or the "
+                                  "College Football Playoff (CFP) in the 2026-27 college football "
+                                  "season, then the market resolves to Yes.")),
+                ("Game goes to overtime", mk("Game goes to overtime",
+                                             "If at least 1 overtime period is played in the "
+                                             "Carolina vs Utah NHL game originally scheduled for "
+                                             "Dec 17, 2026, then the market resolves to Yes.")),
+                ("Will over 2.5 maps be played?", mk(
+                    "Will over 2.5 maps be played?",
+                    "If over 2.5 maps are played in the DraculaN 2026: WBT Academy vs. HOTU CS2 "
+                    "match originally scheduled for Dec 16, 2026 at 2:00 PM EST, then the market "
+                    "resolves to Yes.")),
+                ("Play-In qualifiers", mk("Will Utah qualify for the Pro Basketball Western "
+                                          "Conference Play-In Tournament?",
+                                          "If Utah qualifies for the Pro Basketball Western "
+                                          "Conference Play-In Tournament in the 2026-27 season, "
+                                          "then the market resolves to Yes.", strike="custom",
+                                          custom={"basketball_team": "6f60dfb1"})),
+                # a team's strike: "compete in" is the team's own season
+                ("Teams in the Club World Cup", mk("Will Inter Miami compete in the Club World "
+                                                   "Cup?", "If Inter Miami competes in the Club "
+                                                   "World Cup, then the market resolves to Yes.",
+                                                   strike="custom",
+                                                   custom={"soccer_team": "1d2e"}))):
+            with self.subTest(series=title):
+                self.assertNotEqual(verdict("Sports", title, [m])[1], "a player plays or sits")
+        # the class is the sports': a politician competing in a primary is the
+        # runs-or-quits class's, never this one's
+        self.assertNotEqual(verdict("Elections", "Will X compete in the primary?",
+                                    [mk("Will Jane Doe compete in the 2028 primary?",
+                                        "If Jane Doe competes in the 2028 Democratic primary, then "
+                                        "the market resolves to Yes.", strike="custom",
+                                        custom={"Player": "Jane Doe"})])[1],
+                            "a player plays or sits")
+
     def test_the_verdict_carries_its_word_and_source(self):
         v = ir.classify({"title": "Will X run?", "category": "Elections"}, [RUN], [], "KXRUN")
         self.assertEqual((v["word"], v["source"], v["v"], v["rules"]),

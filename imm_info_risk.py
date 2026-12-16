@@ -268,6 +268,33 @@ _ROLL_CALL_COUNT_RE = re.compile(
     r"(?:of\s+the\s+[\w.]+(?:\s+[\w.]+){0,3}?\s+)?vot(?:e|es|ed|ing)\s+"
     r"(?:yea|nay|aye|in\s+favou?r)\b", re.I)
 _ROLL_CALL_CATS = frozenset({"Elections", "Politics", "World"})
+# A PLAYER PLAYS OR SITS (Jack 2026-12-16 on KXNCAAFCOMPETE, auto-enrolled that
+# day: "dont quote. 1 person decides this, adverse selection"): whether one
+# named athlete takes part -- competes in a game, a match, a tournament or a
+# fight, plays for a team, plays tonight or again, starts or is in the
+# starting lineup, makes a debut or a first start, plays a next game after an
+# injury, rejoins a tour. The player, the coach or the team decides it (an
+# opt-out, an injury, a depth chart) and knows first; that the game is played
+# on a field does not make the field decide who plays in it. Read on the
+# markets' titles and rules (and the events' titles) of a Sports or Esports
+# series. _PLAYER_TAKES_PART_RE's words have a person for their subject; they
+# hold unless a strike names a team. _PLAYER_PLAYS_IN_RE's ("plays in a game",
+# "plays for the team") also fit a team or a game ("selected to play in a bowl
+# game", "maps played in the match"), so they hold only where a strike names a
+# person (_ATHLETE_STRIKE_KEYS). A team's qualifying or schedule, and what a
+# player does once in the game (points, yards, a win, a finish), stay open
+# (audit 2026-12-16: Kalshi's 149,732 open non-parlay markets).
+_PLAYER_TAKES_PART_RE = re.compile(
+    r"\b(?:compet(?:e|es|ed|ing)\s+in\b|"
+    r"(?:take|takes|took)\s+at\s+least\s+one\s+snap|"
+    r"start(?:s|ed)?\s+(?:the\s+game|for)\b|(?:in|on)\s+the\s+starting\s+(?:batting\s+)?lineup|"
+    r"listed\s+as\s+the\s+starting\s+\w+|first\s+start\b|next\s+(?:game|match)\s+played|"
+    r"(?:make|makes|made)\s+(?:his|her|their)\s+(?:[\w-]+\s+){0,2}?debut|"
+    r"fight\s+again\b|rejoin\w*)", re.I)
+_PLAYER_PLAYS_IN_RE = re.compile(
+    r"\bplay(?:s)?\s+(?:in\s+(?:a|an|any|the|his|her|their)\b|for\s+(?:a|an|any|the)\b|"
+    r"tonight\b|today\b|again\b)", re.I)
+_ATHLETE_STRIKE_KEYS = ("athlete", "player", "competitor", "fighter", "golfer", "driver")
 _NUMERIC_STRIKES =frozenset({"greater", "greater_or_equal", "less", "less_or_equal", "between"})
 _WHO_STRIKE_KEYS = ("person", "company", "entity", "candidate", "nominee", "name", "player",
                     "team", "artist", "song", "album")
@@ -415,6 +442,26 @@ def classify(series: dict, markets: List[dict], events: List[dict],
             return out(HOLD, "a roll-call count", f"a count of members' votes on one vote: "
                        f"the members and their whips know it first (\"{w}\")", w,
                        "2026-12-15 roll-call count (KXJEFFRIESDEFECT, KXJEFFRIESVOTES)")
+    # A PLAYER PLAYS OR SITS (Jack 2026-12-16, _PLAYER_TAKES_PART_RE and
+    # _PLAYER_PLAYS_IN_RE): whether one named athlete competes, plays, starts
+    # or returns (KXNCAAFCOMPETE, a QB's first start, a golfer in a major, a
+    # fighter's next fight). The player and the team know first; the game
+    # being on the field, a window or a set kickoff does not make it open.
+    # Checked before the numeric "measure" and the "competition" exemptions,
+    # which would read it as the game's.
+    if cat in ("Sports", "Esports"):
+        keys = [str(ck).lower() for m in markets[:MAX_RULES]
+                for ck in (m.get("custom_strike") or {})]
+        team = any("team" in k for k in keys)
+        person = any(any(a in k for a in _ATHLETE_STRIKE_KEYS) and "team" not in k for k in keys)
+        texts = tx["titles"] + tx["rules"] + tx["events"]
+        w = ((_first(_PLAYER_TAKES_PART_RE, texts) if person or not team else None)
+             or (_first(_PLAYER_PLAYS_IN_RE, texts) if person else None))
+        if w:
+            w = " ".join(w.split())
+            return out(HOLD, "a player plays or sits", f"whether one named athlete takes part: "
+                       f"the player and the team know first (\"{w}\")", w,
+                       "2026-12-16 a player plays or sits (KXNCAAFCOMPETE)")
     # A NUMBER someone publishes: a statistic, a price, a count, a public tally
     if numeric:
         return out(OPEN, "measure", "a number someone publishes (a statistic, a price, a count)")
