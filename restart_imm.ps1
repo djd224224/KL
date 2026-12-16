@@ -94,6 +94,19 @@
 # ends (finally: its exit 1 too). The watchdog leaves the task to the script
 # while that pid lives (Get-RestartHold); the health alert reads a fresh one
 # as a planned restart.
+#
+# A BOT THIS SHELL CANNOT SEE IS NEVER "NO BOT" (2026-12-16). Since 12/15 22:52Z the task runs
+# S4U (the boot trigger) and its chain starts in session 0, where a normal PowerShell lists its
+# processes but reads every command line empty. kl_ship's landing of e9341b8 (12/16 13:52:54Z)
+# ran this script, which found "no incentive_mm process", exited 0 -- and the bot ran the old
+# code. The bot now grants its own user read and stop on its chain at every live start
+# (imm_proc_access.py), which makes it visible here again; and this script no longer takes a
+# miss for an answer. With no bot python in the read, while some python's command line reads
+# empty and the bot's heartbeat (status_incentive_mm.json updated_at) is under
+# $HeartbeatFreshSecs old, it refuses (exit 1) before touching anything, in either mode. With
+# nothing hidden, or a stale heartbeat, "no bot" is believed as before (a relaunch gap, a dead
+# bot: the launcher and the watchdog's job). And a hard kill is checked: a bot python still up
+# after its kill is exit 1, never a quiet exit 0.
 
 param(
     [switch]$Task,
@@ -124,6 +137,8 @@ $LogPath = Join-Path $StatusDir 'restart-imm.log'
 # THE RESTART HOLDS THE TASK: the hold's deadline is the handoff wait plus
 # this, for the chain kill before it and the stop and sweep after it
 $RestartHoldSlackSecs = 300
+# A BOT THIS SHELL CANNOT SEE: a heartbeat this fresh says the bot is running
+$HeartbeatFreshSecs = 180
 New-Item -ItemType Directory -Force $StatusDir | Out-Null
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
@@ -263,6 +278,54 @@ function Get-ImmChain {
     $rank.GetEnumerator() | Sort-Object Value | ForEach-Object {
         [pscustomobject]@{ ProcessId = $_.Key; Name = $byId[$_.Key].Name; Rank = $_.Value }
     }
+}
+
+function Get-HeartbeatAgeSecs {
+    # Seconds since the bot's last cycle stamped status_incentive_mm.json (updated_at, every
+    # cycle); $null when the file or its stamp can't be read. Opened sharing write and delete:
+    # the bot replaces the file every cycle and a reader must never block that.
+    $f = Join-Path $StatusDir 'status_incentive_mm.json'
+    $text = $null
+    for ($try = 1; $try -le 3 -and $null -eq $text; $try++) {
+        try {
+            $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+                                  [IO.FileShare]'ReadWrite, Delete')
+            try { $text = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        } catch {
+            if (-not (Test-Path $f)) { return $null }
+            [Threading.Thread]::Sleep(200)
+        }
+    }
+    # -match (not -notmatch) is what fills $Matches
+    if ($null -eq $text -or -not ($text -match '"updated_at"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"')) {
+        return $null
+    }
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+    $at = [datetime]::ParseExact($Matches[1], "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                                 [Globalization.CultureInfo]::InvariantCulture, $styles)
+    return [int][math]::Round(((Get-Date).ToUniversalTime() - $at).TotalSeconds)
+}
+
+function Get-UnreadablePythons {
+    # python processes whose command line this shell can't read (an S4U chain's, from a
+    # normal PowerShell)
+    @(Read-ProcRows "Name like '%python%'" | Where-Object { -not [string]$_.CommandLine })
+}
+
+function Get-UnseenBotWhy {
+    # A BOT THIS SHELL CANNOT SEE IS NEVER "NO BOT" (above). Called when the process read found
+    # no bot python: the reason to refuse, or $null when nothing is hidden or the heartbeat is
+    # old (the bot really is down, or between its exit and the launcher's relaunch).
+    $age = Get-HeartbeatAgeSecs
+    if ($null -eq $age -or $age -gt $HeartbeatFreshSecs) { return $null }
+    $hidden = @(Get-UnreadablePythons)
+    if ($script:ProcReadFailed -or $hidden.Count -eq 0) { return $null }
+    return ("! no incentive_mm python is visible from this shell, but the bot's heartbeat " +
+            "(status_incentive_mm.json) is $age s old and python pid " +
+            (($hidden | ForEach-Object { $_.ProcessId }) -join ',') + " can't be read here: " +
+            "the bot runs where this shell can't see it (its task runs S4U, in session 0, and " +
+            "its chain has not granted this user access: imm_proc_access). Nothing was " +
+            "restarted. Run this from an elevated PowerShell.")
 }
 
 function Test-InWindow {
@@ -524,55 +587,90 @@ function Start-MirrorRestarts {
     return $started
 }
 
+function Invoke-Restart {
+    # This script's own run, after the mirrors start (-LibraryOnly stops before both; the tests
+    # run it with every process, task and sleep call simulated).
+    $procs = Get-BotProcs
+    if ($script:ProcReadFailed) {
+        Write-RLog "! could not read the processes; nothing done (run it again)"
+        exit 1
+    }
+    if ($procs.Count -eq 0) {
+        # A BOT THIS SHELL CANNOT SEE IS NEVER "NO BOT": refused in either mode, before -Task
+        # touches the task (it would stop it without the handoff and start it beside a chain
+        # it can't see)
+        $why = Get-UnseenBotWhy
+        if ($why) { Write-RLog $why; exit 1 }
+    }
+    if ($procs.Count -eq 0 -and -not $Task) {
+        Write-RLog ("no incentive_mm process found - nothing to kill; the " +
+                    "launcher relaunches a crashed bot itself and the watchdog " +
+                    "revives a dead task (or re-run with -Task to bounce the task)")
+        exit 0
+    }
+
+    if (-not $Now -and $procs.Count -gt 0 -and (Test-HourlyTempLive) -and -not (Test-InWindow)) {
+        $now = Get-Date
+        $target = $now.Date.AddHours($now.Hour).AddMinutes(50)
+        $waitSecs = [int]([math]::Ceiling(($target - $now).TotalSeconds))
+        Write-RLog ("hourly temp in play (imm_state.json) and outside the " +
+                    ":50-:05 window - waiting $waitSecs s until " +
+                    $target.ToString('HH:mm') + " (use -Now to skip)")
+        Start-Sleep -Seconds $waitSecs
+    }
+
+    if ($Task) {
+        Invoke-TaskRestart
+    } else {
+        # Re-fetch: the window wait can be ~40 min and the launcher may have
+        # cycled the python (new pid) in the meantime.
+        $procs = Get-BotProcs
+        if ($script:ProcReadFailed) {
+            Write-RLog "! could not read the processes after the window wait; nothing done (run it again)"
+            exit 1
+        }
+        if ($procs.Count -eq 0) {
+            $why = Get-UnseenBotWhy
+            if ($why) { Write-RLog $why; exit 1 }
+            Write-RLog "bot process gone after the window wait - launcher already cycling it; nothing to kill"
+            exit 0
+        }
+        if (-not $NoHandoff) {
+            # the launcher stays up and relaunches python ~30s after the handoff
+            # exit; the relaunch adopts the book
+            if (Invoke-BotHandoff -Pids @($procs | ForEach-Object { [int]$_.ProcessId })) { exit 0 }
+            # deadline passed: kill the asked bot as before -- never the launcher's relaunch
+            $procs = @(Get-BotProcs | Where-Object { $script:HandoffLeft -contains [int]$_.ProcessId })
+        }
+        $killed = @()
+        foreach ($p in $procs) {
+            Write-RLog "killing incentive_mm python (pid $($p.ProcessId)); launcher relaunches in ~30s with fresh code"
+            Stop-Process -Id $p.ProcessId -Force
+            $killed += [int]$p.ProcessId
+        }
+        if ($killed.Count -gt 0) {
+            # A KILL THAT DID NOT KILL IS NOT A RESTART (2026-12-16): an S4U bot refuses a
+            # stop from a normal shell, and Stop-Process says nothing here. A python that is
+            # slow to go gets 10 s before the kill is called failed.
+            $left = @()
+            for ($look = 1; $look -le 5; $look++) {
+                Start-Sleep -Seconds 2
+                $left = @(Get-BotProcs | Where-Object { $killed -contains [int]$_.ProcessId })
+                if (-not $script:ProcReadFailed -and $left.Count -eq 0) { break }
+            }
+            if ($script:ProcReadFailed -or $left.Count -gt 0) {
+                Write-RLog ("! bot python pid " + ($killed -join ',') + " may still be running after " +
+                            "its kill (" + $(if ($script:ProcReadFailed) { 'the process read failed' }
+                                            else { 'still listed' }) + "); nothing was restarted. " +
+                            "Run this from an elevated PowerShell.")
+                exit 1
+            }
+        }
+    }
+}
+
 if ($LibraryOnly) { return }
 
 [void](Start-MirrorRestarts -Bound $PSBoundParameters)
 
-$procs = Get-BotProcs
-if ($script:ProcReadFailed) {
-    Write-RLog "! could not read the processes; nothing done (run it again)"
-    exit 1
-}
-if ($procs.Count -eq 0 -and -not $Task) {
-    Write-RLog ("no incentive_mm process found - nothing to kill; the " +
-                "launcher relaunches a crashed bot itself and the watchdog " +
-                "revives a dead task (or re-run with -Task to bounce the task)")
-    exit 0
-}
-
-if (-not $Now -and $procs.Count -gt 0 -and (Test-HourlyTempLive) -and -not (Test-InWindow)) {
-    $now = Get-Date
-    $target = $now.Date.AddHours($now.Hour).AddMinutes(50)
-    $waitSecs = [int]([math]::Ceiling(($target - $now).TotalSeconds))
-    Write-RLog ("hourly temp in play (imm_state.json) and outside the " +
-                ":50-:05 window - waiting $waitSecs s until " +
-                $target.ToString('HH:mm') + " (use -Now to skip)")
-    Start-Sleep -Seconds $waitSecs
-}
-
-if ($Task) {
-    Invoke-TaskRestart
-} else {
-    # Re-fetch: the window wait can be ~40 min and the launcher may have
-    # cycled the python (new pid) in the meantime.
-    $procs = Get-BotProcs
-    if ($script:ProcReadFailed) {
-        Write-RLog "! could not read the processes after the window wait; nothing done (run it again)"
-        exit 1
-    }
-    if ($procs.Count -eq 0) {
-        Write-RLog "bot process gone after the window wait - launcher already cycling it; nothing to kill"
-        exit 0
-    }
-    if (-not $NoHandoff) {
-        # the launcher stays up and relaunches python ~30s after the handoff
-        # exit; the relaunch adopts the book
-        if (Invoke-BotHandoff -Pids @($procs | ForEach-Object { [int]$_.ProcessId })) { exit 0 }
-        # deadline passed: kill the asked bot as before -- never the launcher's relaunch
-        $procs = @(Get-BotProcs | Where-Object { $script:HandoffLeft -contains [int]$_.ProcessId })
-    }
-    foreach ($p in $procs) {
-        Write-RLog "killing incentive_mm python (pid $($p.ProcessId)); launcher relaunches in ~30s with fresh code"
-        Stop-Process -Id $p.ProcessId -Force
-    }
-}
+Invoke-Restart

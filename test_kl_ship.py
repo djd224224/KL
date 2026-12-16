@@ -14,6 +14,7 @@ import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
 import kl_ship  # noqa: E402
@@ -263,6 +264,71 @@ class PlanTests(Base):
     def test_imported_module_needs_python_restart(self):
         p = self.plan(self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"}))
         self.assertEqual((p["restart"], p["bot_files"]), ("python", ["imm_lazy.py"]))
+
+    # THE BOT SAYS WHAT IT LOADED (2026-12-16)
+    def _live_file(self, modules, module_watch=True, pid=4242):
+        write(self.repo.live, "run-logs/incentive-mm/bot_modules.json",
+              json.dumps({"pid": pid, "run_id": "r1", "module_watch": module_watch,
+                          "modules": modules}))
+
+    def test_a_module_the_running_bot_watches_restarts_it_itself(self):
+        # e9341b8, 12/16: restart_imm.ps1 could not reach the S4U bot and exited 0
+        self._live_file(["imm_helper.py", "imm_lazy.py"])
+        with mock.patch.object(kl_ship, "_pid_is_python", lambda pid: pid == 4242):
+            sha = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+            p = self.plan(sha)
+            self.assertEqual(kl_ship.change_files(self.repo.live, sha)["restart"], "self")
+        self.assertEqual((p["restart"], p["bot_files"]), ("self", ["imm_lazy.py"]))
+
+    def test_a_module_only_the_bot_knows_it_loaded_is_a_bot_file(self):
+        # nbm_text.py: loaded through rain_wknd_fair, never named by incentive_mm.py
+        self._live_file(["imm_helper.py", "imm_lazy.py", "tool.py"])
+        with mock.patch.object(kl_ship, "_pid_is_python", lambda pid: True):
+            p = self.plan(self.repo.change({"tool.py": "Z = 4\n"}))
+        self.assertEqual((p["restart"], p["bot_files"]), ("self", ["tool.py"]))
+
+    def test_a_module_the_running_bot_has_not_loaded_is_load(self):
+        # incentive_mm.py imports imm_lazy inside f(); this run has not called it: the new code
+        # is what it will load, and no start will come for `watch` to wait on
+        self._live_file(["imm_helper.py"])
+        with mock.patch.object(kl_ship, "_pid_is_python", lambda pid: True):
+            sha = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+            p = self.plan(sha)
+            ch = kl_ship.change_files(self.repo.live, sha)
+            both = self.plan(self.repo.change({"imm_lazy.py": "def g():\n    return 3\n",
+                                               "imm_helper.py": "Y = 3\n"}))
+        self.assertEqual((p["restart"], p["bot_files"]), ("load", ["imm_lazy.py"]))
+        self.assertEqual(ch["restart"], "load")          # a bot change: the window's batch
+        self.assertEqual(both["restart"], "self")        # one it loaded restarts it
+        self.assertIn("load", kl_ship.RESTART_TEXT)
+
+    def test_a_gone_run_is_the_old_way(self):
+        self._live_file(["imm_lazy.py", "tool.py"])
+        with mock.patch.object(kl_ship, "_pid_is_python", lambda pid: False):
+            p = self.plan(self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"}))
+            q = self.plan(self.repo.change({"tool.py": "Z = 4\n"}))
+        self.assertEqual((p["restart"], p["bot_files"]), ("python", ["imm_lazy.py"]))
+        self.assertEqual((q["restart"], q["bot_files"]), ("none", []))
+
+    def test_a_bot_without_its_module_watch_is_the_old_way(self):
+        self._live_file(["imm_lazy.py"], module_watch=False)
+        with mock.patch.object(kl_ship, "_pid_is_python", lambda pid: True):
+            p = self.plan(self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"}))
+        self.assertEqual(p["restart"], "python")
+
+    def test_a_launcher_change_still_bounces_the_task(self):
+        self._live_file(["imm_lazy.py"])
+        with mock.patch.object(kl_ship, "_pid_is_python", lambda pid: True):
+            p = self.plan(self.repo.change({"run_incentive_mm.ps1": "$env:IMM_X = '2'\n",
+                                            "imm_lazy.py": "def g():\n    return 2\n"}))
+        self.assertEqual(p["restart"], "task")
+
+    def test_an_unreadable_record_is_no_record(self):
+        write(self.repo.live, "run-logs/incentive-mm/bot_modules.json", "{not json")
+        self.assertIsNone(kl_ship.live_bot(self.repo.live, pid_alive=lambda pid: True))
+        self._live_file(["imm_lazy.py", "sub/x.py", "incentive_mm.py"])
+        live = kl_ship.live_bot(self.repo.live, pid_alive=lambda pid: True)
+        self.assertEqual(kl_ship.live_modules(live), {"imm_lazy.py"})
 
     def test_launcher_needs_task_restart(self):
         p = self.plan(self.repo.change({"run_incentive_mm.ps1": "$env:IMM_X = '2'\n",
@@ -787,6 +853,16 @@ class WatchTests(Base):
         self.assertEqual(self.watch(clock), kl_ship.EXIT_OK)
         self.assertEqual(kl_ship.read_rows(self.ship)[-1]["new_warning_kinds"],
                          ["brand new problem with # markets"])
+
+    def test_a_load_landing_is_watched_without_waiting_for_a_start(self):
+        kl_ship.write_row({"step": "land", "ok": True, "sha": self.sha, "restart": "load",
+                           "ts": "2026-12-06T23:52:00+00:00"}, self.ship)
+        self.log(["2026-12-06 23:53:00Z [IMM] family verdicts: 175 loaded"])
+        clock = Clock(datetime(2026, 12, 6, 23, 52, 30, tzinfo=timezone.utc))
+        clock.on_sleep = lambda: self.status(clock.t)
+        self.status(clock.t)
+        self.assertEqual(self.watch(clock), kl_ship.EXIT_OK, self.text())
+        self.assertNotIn("waiting for the bot to start", self.text())
 
     def test_stale_status_fails(self):
         self.history(self.sha[:7], self.start)

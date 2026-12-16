@@ -85,6 +85,28 @@ class TestRebootGuards(unittest.TestCase):
         # no abort path may sit after the handoff has been asked for
         self.assertLess(self.s.index("function Abort"), self.s.index("Invoke-BotHandoff"))
 
+    def test_the_handoff_is_given_the_bots_it_found(self):
+        """12/16 00:20Z (19:20 ET): the live run found pid 35788, called Invoke-BotHandoff with
+        no pids, which logged "no bot pid to ask" and returned at once: ABORT in the same
+        second, no reboot."""
+        self.assertIn("Invoke-BotHandoff -Pids @($bots | ForEach-Object { [int]$_.ProcessId })", self.s)
+        self.assertIsNone(re.search(r"Invoke-BotHandoff[ \t]*\r?$", self.s, re.M))
+
+    def test_a_bot_it_cannot_see_is_named_not_called_absent(self):
+        """From a normal shell the S4U bot reads as no bot at all (restart_imm.ps1's
+        Get-UnseenBotWhy, 2026-12-16)."""
+        self.assertLess(self.s.index("Get-UnseenBotWhy"), self.s.index("no incentive_mm.py running"))
+
+    def test_its_stamps_are_utc(self):
+        self.assertNotIn("Get-Date -Format u", self.s)
+        self.assertIn("(Get-Date).ToUniversalTime().ToString('u')", self.s)
+
+    def test_its_log_stays_its_own_after_the_dot_source(self):
+        dot = self.s.index('restart_imm.ps1") -LibraryOnly')
+        self.assertGreater(self.s.index('$LogPath = Join-Path $LogDir "reboot.log"', dot), dot)
+        self.assertLess(self.s.index('$LogPath = Join-Path $LogDir "reboot.log"', dot),
+                        self.s.index("Get-BotProcs", dot))
+
     def test_it_logs_every_run(self):
         self.assertIn("planned-reboot", self.s)
         self.assertIn("reboot.log", self.s)

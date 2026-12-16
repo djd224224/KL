@@ -84,7 +84,9 @@ function Add-LogLine([string]$Path, [string]$Line) {
 }
 
 function Say([string]$m) {
-    $line = "{0} {1}" -f (Get-Date -Format u), $m
+    # UTC, as the Z says: the bare u format stamps LOCAL time with a Z (12/15's 00:20Z abort
+    # logged as "19:20:08Z")
+    $line = "{0} {1}" -f (Get-Date).ToUniversalTime().ToString('u'), $m
     Write-Host $line
     Add-LogLine $LogPath $line
 }
@@ -147,8 +149,16 @@ foreach ($sw in @('HALT', 'UNWIND_ONLY')) {
     }
 }
 . (Join-Path $Repo "restart_imm.ps1") -LibraryOnly      # Invoke-BotHandoff, Stop-SupervisorChain
+# the dot-source re-points $LogPath at restart-imm.log: 12/15's live run logged its handoff and
+# ABORT there and reboot.log stopped at "clock:" (2026-12-16). Every line of a run stays here.
+$LogPath = Join-Path $LogDir "reboot.log"
 $bots = @(Get-BotProcs)
-if ($bots.Count -eq 0) { Abort "no incentive_mm.py running: nothing to hand over (start it first)" }
+if ($bots.Count -eq 0) {
+    # A BOT THIS SHELL CANNOT SEE IS NEVER "NO BOT" (restart_imm.ps1, 2026-12-16)
+    $why = Get-UnseenBotWhy
+    if ($why) { Abort $why }
+    Abort "no incentive_mm.py running: nothing to hand over (start it first)"
+}
 Say "bot pids: $(($bots | ForEach-Object { $_.ProcessId }) -join ', ')"
 
 # ---- the adoption budget -------------------------------------------------------------------
@@ -172,7 +182,10 @@ if ($DryRun) {
 
 # ---- hand the book over, then restart -------------------------------------------------------
 Say "asking the bot to hand its book over (it keeps its ~orders resting)..."
-$ok = Invoke-BotHandoff
+# THE ASKED BOT (2026-12-16): Invoke-BotHandoff waits on the pids it is given; called bare it
+# had none, logged "no bot pid to ask" and returned at once, so the live run of 12/16 00:20Z
+# aborted the reboot ("did not hand over ... within 600 s") a second after finding pid 35788
+$ok = Invoke-BotHandoff -Pids @($bots | ForEach-Object { [int]$_.ProcessId })
 if (-not $ok) { Abort "the bot did not hand over and exit within $HandoffWaitSecs s" }
 Say "the bot handed over and exited"
 $handoff = Join-Path $Repo "run-logs\incentive-mm\restart_handoff.json"
