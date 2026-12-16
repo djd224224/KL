@@ -650,9 +650,14 @@ function Invoke-Restart {
         }
         if ($killed.Count -gt 0) {
             # A KILL THAT DID NOT KILL IS NOT A RESTART (2026-12-16): an S4U bot refuses a
-            # stop from a normal shell, and Stop-Process says nothing here
-            Start-Sleep -Seconds 2
-            $left = @(Get-BotProcs | Where-Object { $killed -contains [int]$_.ProcessId })
+            # stop from a normal shell, and Stop-Process says nothing here. A python that is
+            # slow to go gets 10 s before the kill is called failed.
+            $left = @()
+            for ($look = 1; $look -le 5; $look++) {
+                Start-Sleep -Seconds 2
+                $left = @(Get-BotProcs | Where-Object { $killed -contains [int]$_.ProcessId })
+                if (-not $script:ProcReadFailed -and $left.Count -eq 0) { break }
+            }
             if ($script:ProcReadFailed -or $left.Count -gt 0) {
                 Write-RLog ("! bot python pid " + ($killed -join ',') + " may still be running after " +
                             "its kill (" + $(if ($script:ProcReadFailed) { 'the process read failed' }

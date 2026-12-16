@@ -39,6 +39,8 @@ $global:SpawnOnTick = $null     # a bot the launcher starts at the next sleep, i
 $global:StopSpawns = $null      # a bot that appears when the task is stopped (the watchdog)
 $global:HandsOver = $true       # a bot hands over when asked
 $global:Unkillable = @()        # pids Stop-Process cannot end
+$global:SlowDeath = @{}         # pid -> sleeps after its kill before it leaves the list
+$global:Dying = @{}
 $global:OtherHold = $false      # a second restart writes its own hold when the task stops
 $global:Holds = New-Object System.Collections.ArrayList
 $global:HoldText = ''
@@ -90,6 +92,7 @@ function Stop-Process {
     Note-Hold 'kill'
     [void]$global:Events.Add("kill $Id")
     if ($global:Unkillable -contains $Id) { return }
+    if ($global:SlowDeath.ContainsKey($Id)) { $global:Dying[$Id] = $global:SlowDeath[$Id]; return }
     foreach ($x in @($global:Procs | Where-Object { $_.ProcessId -eq $Id })) { $global:Procs.Remove($x) }
 }
 function Get-ScheduledTask { param($TaskName) [pscustomobject]@{ TaskName = $TaskName } }
@@ -114,6 +117,13 @@ function Start-ScheduledTask {
 }
 function Start-Sleep {
     param([int]$Seconds)
+    foreach ($d in @($global:Dying.Keys)) {
+        $global:Dying[$d]--
+        if ($global:Dying[$d] -le 0) {
+            $global:Dying.Remove($d)
+            foreach ($x in @($global:Procs | Where-Object { $_.ProcessId -eq $d })) { $global:Procs.Remove($x) }
+        }
+    }
     if ($global:SpawnOnTick -and @($global:Procs | Where-Object { $_.Rank -eq 0 }).Count -gt 0) {
         [void]$global:Procs.Add($global:SpawnOnTick)
         [void]$global:Events.Add("spawn $($global:SpawnOnTick.ProcessId)")
@@ -225,6 +235,12 @@ switch ($Scenario) {
         $global:HandsOver = $false
         $HandoffWaitSecs = 1
         $global:Unkillable = @(200)
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'main_slow_kill' {
+        $global:HandsOver = $false
+        $HandoffWaitSecs = 1
+        $global:SlowDeath = @{ 200 = 3 }
         [void]$global:Procs.Add((P 200 'python.exe' 3))
     }
     'main_handoff' {
@@ -451,6 +467,12 @@ class TestTheRestartRun(unittest.TestCase):
         self.assertEqual(rc, 1, p.stdout + p.stderr)
         self.assertIn("killing incentive_mm python (pid 200)", log)
         self.assertIn("! bot python pid 200 may still be running after its kill (still listed)", log)
+
+    def test_a_python_slow_to_die_is_not_a_failed_kill(self):
+        rc, log, p = self.run_main("main_slow_kill")
+        self.assertEqual(rc, 0, p.stdout + p.stderr)
+        self.assertIn("killing incentive_mm python (pid 200)", log)
+        self.assertNotIn("may still be running", log)
 
     def test_a_bot_that_hands_over_is_still_exit_0(self):
         rc, log, p = self.run_main("main_handoff")
