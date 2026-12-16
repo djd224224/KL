@@ -55,6 +55,12 @@ endorse -- is never a not-a-vote row: insiders know first. The add is REFUSED
 (and an existing row of it removed); `election sweep` finds the rows already on
 file (--apply removes them):
   python imm_rows.py election sweep [--apply]
+
+LISTED AFTER THE VOTE (Jack 2026-12-15: "yes fix it", of "add a check that
+rejects any row dated before its market was listed"): an election row whose day
+comes before the day its market was listed is REFUSED. A market Kalshi lists
+after a vote is about a later one (KXISRAELPOSTELECTIONPM-26OCT27, listed 12/14,
+is about the first Knesset election AFTER 10/27/2026; research dated it 12/10).
 """
 
 import argparse
@@ -65,6 +71,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import incentive_mm as imm
 
@@ -147,6 +154,70 @@ def one_person_why(glob: str, title: Optional[str] = None) -> Tuple[str, bool]:
     return (f"one person decides {glob} (\"{w}\" in {title.strip(' |')[:120]!r}): insiders "
             f"know first, so it is never quoted as a not-a-vote market (ONE PERSON "
             f"DECIDES, Jack 2026-12-02) -- write nothing; status judgment", True)
+
+
+# LISTED AFTER THE VOTE (Jack 2026-12-15: "yes fix it", of "add a check that
+# rejects any row dated before its market was listed"). Family-watch research
+# dated KXISRAELPOSTELECTIONPM-26OCT27 to 2026-12-10, the day Eisenkot was sworn
+# in (that settled KXISRAELPM-26OCT27). But the series was listed 12/14 18:56Z,
+# and its terms are about the FIRST Knesset election AFTER 10/27/2026. With its
+# cutoff at 12/09 22:00Z, its 10 markets ($18.46/day pool each) sat dark. Kalshi
+# lists no market for a vote already held, so a row dated before the day its
+# market was listed has read the wrong vote. The day is the event's first
+# market's created_time, in the row's zone, else ET. The add is REFUSED.
+# Election rows only: an award row's reveal sequence carries a day before its
+# market on purpose. If the listing can't be read, the row goes through (fail
+# open), because a row dated in the past can only stand a market down, never
+# let it quote. On 12/16 this was the only such row among the cutoff-held
+# markets. IMM_ROWS_LISTED_CHECK=0 turns it off.
+LISTED_CHECK = os.environ.get("IMM_ROWS_LISTED_CHECK", "1") == "1"
+
+
+def _created(m: dict) -> Optional[datetime]:
+    """A Kalshi market's listing time: created_time, else open_time."""
+    for k in ("created_time", "open_time"):
+        v = imm.parse_iso_utc(str(m.get(k) or "")) if m.get(k) else None
+        if v is not None:
+            return v
+    return None
+
+
+def kalshi_listed(glob: str) -> Optional[datetime]:
+    """When a row's market was listed: the earliest listing time of the
+    markets its glob names (an event's, or for a glob with wildcards its
+    series' open markets whose event the glob matches). None when it names
+    none. Raises when Kalshi cannot be read."""
+    c = imm._fair_reader_client()
+    if any(ch in glob for ch in "*?["):
+        ms = (c.get_markets(series_ticker=imm.series_of(glob), status="open",
+                            limit=1000) or {}).get("markets") or []
+        ms = [m for m in ms
+              if fnmatch.fnmatchcase(str(m.get("event_ticker") or ""), glob)]
+    else:
+        ms = (c.get_markets(event_ticker=glob, limit=1000) or {}).get("markets") or []
+    ts = [t for t in map(_created, ms) if t is not None]
+    return min(ts) if ts else None
+
+
+def listed_why(kind: str, glob: str, day: str, zone: str = "") -> str:
+    """'' when an election row's day is not before the day its market was
+    listed, else why the row is refused (LISTED AFTER THE VOTE). '' too for an
+    award row, with the check off, or when the listing can't be read or found."""
+    if kind != "election" or not LISTED_CHECK:
+        return ""
+    try:
+        listed = kalshi_listed(glob)
+    except Exception:                                # noqa: BLE001 - fail open
+        return ""
+    if listed is None:
+        return ""
+    lday = listed.astimezone(ZoneInfo(zone) if zone else imm.ET).date()
+    if datetime.strptime(day, "%Y-%m-%d").date() >= lday:
+        return ""
+    return (f"{glob}'s market was listed {lday} ({listed:%Y-%m-%d %H:%MZ}), after {day}: "
+            f"Kalshi lists no market for a vote already held, so its terms are about a "
+            f"LATER vote (read `lookup`) -- date that one, or --term-end if it is not "
+            f"called yet (LISTED AFTER THE VOTE, Jack 2026-12-15)")
 
 
 def rows_path(kind: str) -> str:
@@ -234,6 +305,10 @@ def add_row(kind: str, glob: str, day: str, sources: List[str], zone: str = "",
                            f"(re-checked); remove it first to date it otherwise")
         not_vote = True
     why = validate(kind, glob, day, zone, sources, term_end, not_vote)
+    if why:
+        return False, why
+    # LISTED AFTER THE VOTE (2026-12-15): a day before its market was listed
+    why = listed_why(kind, glob, day, zone)
     if why:
         return False, why
     if not_vote:
@@ -335,6 +410,11 @@ def lookup(event: str) -> str:
     if days:
         out.append(f"  Kalshi dates of its {len(live)} open market(s), ET, earliest first: "
                    + ", ".join(map(str, days[:12])) + (" ..." if len(days) > 12 else ""))
+    # LISTED AFTER THE VOTE (2026-12-15): research sees the listing before it dates
+    listed = [t for t in map(_created, ms) if t is not None]
+    if listed:
+        out.append(f"  listed {min(listed):%Y-%m-%d %H:%MZ}: a vote held before that day is "
+                   f"not this market's (an add dated earlier is REFUSED)")
     for m in sorted(ms, key=lambda m: (m not in live, m.get("close_time") or ""))[:3]:
         out.append(f"  {m.get('ticker')} ({m.get('yes_sub_title') or ''}): "
                    f"{(m.get('rules_primary') or '').strip()[:500]} | expected_expiration "

@@ -2,6 +2,7 @@
 (imm_rows.py + incentive_mm's ELECTION_DATES_EXTRA / AWARDS_DATES_EXTRA).
 Jack 2026-10-07: "yes build all 5. $5/day is the right threshold"."""
 
+import io
 import json
 import os
 import shutil
@@ -22,10 +23,17 @@ US = {"category": "Elections", "tags": ["Other US Elections"]}
 
 _token_patch = None
 _title_patch = None
+_listed_patch = None
+# the real reader, for its own tests (setUpModule stubs it out for the rest)
+_REAL_KALSHI_LISTED = imm_rows.kalshi_listed
 
 
 def _no_kalshi_title(glob):
     raise RuntimeError("no Kalshi title reads under test")
+
+
+def _no_kalshi_listed(glob):
+    raise RuntimeError("no Kalshi listing reads under test")
 
 # THE BOT'S LIVE STATE IS NOT A FIXTURE (2026-11-28). Importing incentive_mm
 # loads the trading box's hot-reloaded files from its status dir
@@ -130,6 +138,11 @@ def setUpModule():
     global _title_patch
     _title_patch = mock.patch.object(imm_rows, "kalshi_title", _no_kalshi_title)
     _title_patch.start()
+    # LISTED AFTER THE VOTE (2026-12-15): an election add reads its listing;
+    # unread, the check lets the row through (a test that wants one patches it)
+    global _listed_patch
+    _listed_patch = mock.patch.object(imm_rows, "kalshi_listed", _no_kalshi_listed)
+    _listed_patch.start()
     _start_sandbox()
 
 
@@ -137,6 +150,7 @@ def tearDownModule():
     _stop_sandbox()
     _token_patch.stop()
     _title_patch.stop()
+    _listed_patch.stop()
 
 
 class TestPoliticsNewsOutIsOnPurpose(unittest.TestCase):
@@ -286,6 +300,122 @@ class TestUsGeneralRule(unittest.TestCase):
         for series, market, label in cases:
             ok, why = fw.us_general_vote_ok(series, market)
             self.assertFalse(ok, label)
+
+
+class TestListedAfterTheVote(unittest.TestCase):
+    """LISTED AFTER THE VOTE (Jack 2026-12-15: "yes fix it", of "add a check
+    that rejects any row dated before its market was listed"). Research dated
+    KXISRAELPOSTELECTIONPM-26OCT27 (listed 12/14 18:56Z, about the first
+    Knesset election AFTER 10/27/2026) to 12/10, and its 10 markets sat dark."""
+
+    EV = "KXISRAELPOSTELECTIONPM-26OCT27"
+    LISTED = datetime(2026, 12, 14, 18, 56, 42, tzinfo=timezone.utc)
+    SRC = ["https://example.org/a", "https://example.org/b"]
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rows_")
+        self._saved = imm.STATUS_DIR
+        imm.STATUS_DIR = self.tmp
+        self.addCleanup(lambda: (setattr(imm, "STATUS_DIR", self._saved),
+                                 shutil.rmtree(self.tmp, ignore_errors=True)))
+        imm.ELECTION_DATES_EXTRA[:] = []
+        imm.AWARDS_DATES_EXTRA[:] = []
+        self.addCleanup(lambda: (imm.ELECTION_DATES_EXTRA.__setitem__(slice(None), []),
+                                 imm.AWARDS_DATES_EXTRA.__setitem__(slice(None), [])))
+
+    def _listed(self, when):
+        p = mock.patch.object(imm_rows, "kalshi_listed", lambda g: when)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_israel_row_is_refused_and_nothing_is_written(self):
+        self._listed(self.LISTED)
+        ok, msg = imm_rows.add_row("election", self.EV, "2026-12-10", self.SRC,
+                                   zone="Asia/Jerusalem", by="family-watch-research")
+        self.assertFalse(ok)
+        self.assertIn("LISTED AFTER THE VOTE", msg)
+        self.assertIn("listed 2026-12-14", msg)
+        self.assertEqual(imm_rows.load_rows("election"), [])
+        # ...the CLI says REFUSED with exit 1
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = imm_rows.main(["election", "add", self.EV, "2026-12-10", "--zone",
+                                "Asia/Jerusalem", "--source", "a", "--source", "b"])
+        self.assertEqual(rc, 1)
+        self.assertTrue(out.getvalue().startswith("REFUSED: "), out.getvalue())
+
+    def test_the_listing_day_itself_and_later_days_pass(self):
+        self._listed(self.LISTED)
+        ok, msg = imm_rows.add_row("election", self.EV, "2026-12-14", self.SRC,
+                                   zone="Asia/Jerusalem")
+        self.assertTrue(ok, msg)
+        # the fix: a term-end row for the next Knesset election
+        ok, msg = imm_rows.add_row("election", self.EV, "2030-10-29", self.SRC,
+                                   zone="Asia/Jerusalem", term_end=True, replace=True)
+        self.assertTrue(ok, msg)
+        self.assertEqual(imm_rows.load_rows("election")[0]["date"], "2030-10-29")
+
+    def test_the_day_is_read_in_the_rows_zone(self):
+        # 03:00Z 12/15 is 12/14 in New York, 12/15 in Jerusalem
+        self._listed(datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc))
+        self.assertIn("LISTED AFTER THE VOTE", imm_rows.listed_why(
+            "election", self.EV, "2026-12-14", "Asia/Jerusalem"))
+        self.assertEqual(imm_rows.listed_why("election", self.EV, "2026-12-14", ""), "")
+
+    def test_unread_unfound_award_and_switched_off_let_it_through(self):
+        # unread (the module's stub raises): fail open
+        self.assertEqual(imm_rows.listed_why("election", self.EV, "2026-12-10"), "")
+        # no market found
+        self._listed(None)
+        self.assertEqual(imm_rows.listed_why("election", self.EV, "2026-12-10"), "")
+        # award rows are never read (a reveal sequence starts before its market)
+        calls = []
+        with mock.patch.object(imm_rows, "kalshi_listed",
+                               lambda g: calls.append(g) or self.LISTED):
+            self.assertEqual(imm_rows.listed_why("award", "KXEMMYX-27", "2026-12-01"), "")
+            with mock.patch.object(imm_rows, "LISTED_CHECK", False):
+                self.assertEqual(imm_rows.listed_why("election", self.EV, "2026-12-10"), "")
+            self.assertEqual(calls, [])
+            self.assertIn("LISTED AFTER THE VOTE",
+                          imm_rows.listed_why("election", self.EV, "2026-12-10"))
+
+    def test_the_listing_is_the_earliest_market_of_what_the_glob_names(self):
+        seen = []
+
+        class Client:
+            def get_markets(self, **kw):
+                seen.append(kw)
+                if kw.get("series_ticker"):
+                    return {"markets": [
+                        {"event_ticker": "KXSENX-28NOV07", "created_time": "2026-05-01T00:00:00Z"},
+                        {"event_ticker": "KXSENX-30NOV05", "created_time": "2026-01-01T00:00:00Z"},
+                        {"event_ticker": "KXSENX-28NOV07", "open_time": "2026-04-01T12:00:00Z"}]}
+                return {"markets": [
+                    {"created_time": "2026-12-14T19:20:00Z"},
+                    {"created_time": "2026-12-14T18:56:42.438463Z"}, {}]}
+        with mock.patch.object(imm, "_fair_reader_client", lambda: Client()):
+            self.assertEqual(_REAL_KALSHI_LISTED(self.EV), self.LISTED.replace(microsecond=438463))
+            self.assertEqual(seen[-1].get("event_ticker"), self.EV)
+            # a wildcard glob: its series' open markets of the events it matches
+            self.assertEqual(_REAL_KALSHI_LISTED("KXSENX-28NOV07*"),
+                             datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual((seen[-1].get("series_ticker"), seen[-1].get("status")),
+                             ("KXSENX", "open"))
+
+    def test_lookup_shows_research_the_listing(self):
+        class Client:
+            def get_event(self, ev):
+                return {"event": {"title": "Who will be Prime Minister after the next "
+                                           "Israeli election?",
+                                  "sub_title": "Next Knesset election", "category": "Elections"}}
+
+            def get_markets(self, event_ticker=None):
+                return {"markets": [{"ticker": f"{event_ticker}-GEIS", "status": "active",
+                                     "created_time": "2026-12-14T18:56:42Z"}]}
+        with mock.patch.object(imm, "_fair_reader_client", lambda: Client()), \
+                mock.patch.object(imm, "_kalshi_vote_days", lambda e, m, tz: []):
+            out = imm_rows.lookup(self.EV)
+        self.assertIn("listed 2026-12-14 18:56Z: a vote held before that day is not this "
+                      "market's", out)
 
 
 class TestRows(unittest.TestCase):
