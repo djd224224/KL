@@ -372,6 +372,19 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Jack: "yes B, but it should eventually move to the market price over a period of time if the market stays there". Walk replay (T = how long the clamp takes to reach the book once it stands past the line): 30 min 66 fills +\$339..+\$486; 1 h 79, +\$438..+\$719; 2 h 86, +\$585..+\$785; 3 h 87, +\$653..+\$816 (\$1.61/day); 6 h and none ~ the same. 56 of B's 87 fills came within 15 min of the book passing the line (the median 2.1 min); NY-REMA's at 51 min (30 min: not blocked; 3 h: held at 4.0c). From 3 h the walk arrives when the 6 h median does (half its samples). Built at 3 h.
 - Small, lumpy sample: B's gains sit on 11/29 (+\$181, the slow Buttigieg buyer that eaabb82's floor cap also targets) and 12/14-15 (+\$487). 42 of B's 87 fills used a usual rebuilt from the cycle log (the bot logs its usual only when the size cut fires).
 
+## 12/16: the national flow stand-down -- AOC's crash seen on her national market (12/08)
+
+- Jack 12/15, of the case the add clamp cannot catch: "ideally could've recognized the orderbook moving before the first big AOC fill and taken off our quotes. but even after the 1st quote, should've seen the books move sharply down and stood down her markets".
+- The tape (MEASURED): 13:05:00-13:06:33Z 12/08 takers sold 335,655 YES of KXPRESNOMD-28-AOC at 16c (\$53.7k; prints of 50,000, 50,000 and 219,178), the price only 17 -> 14c; 532,327 sold vs 139 bought 13:00-13:11:36. NV-AOC's sweep at 13:11:36 (ours 5,080 @ 14c) was the first print in any AOC state market from 12:30; one seller then walked MI, IA, NH, VT, KY, CO, FL and VA in 2.5 min.
+- 12/08 AOC's adding fills at the 12/16 book: -\$1,106. NV -\$673 (nothing in today's code stops it); MD -\$322 (the cash-cost candidate hold, b856064, stops it); the rest -\$110, mostly 1-2c fills hours later.
+- Replay 11/15 16:04Z-12/16 03:47Z (30.5 d; the shipped code, cash-cost hold and national bid ceiling included, as the baseline; rewards MODELLED):
+  - National flow, bid side: every line from \$1k to \$25k fires 5-6 min before the sweep; with a 60 min hold, +\$673 (+\$21.9/day), \$2-62 of rewards over the window; \$0 anywhere else. 15-30 min holds let MD back in (-\$322): NV no longer trips the candidate breaker. \$10k: 10 fires, 9 not followed by a further 10% fall.
+  - National flow, ask side (YES buys at 100 - px): fires on ordinary long-shot buying (286 of 289 at \$25k), never saved a dollar.
+  - National last trade -10%: fires at the same time but 384-422 times; -20% / -30% after the sweep.
+  - State books (25-40% in 3-5 states): after the sweep; +\$0.5-3.3/day on top of the add clamp.
+  - Jack: "should it also be state-aware not just national?" All 1,166 state tapes: selling across a name's states (\$1k-25k in 1-5 min) or in 2-5 states at once fires 13:11:36-13:13:02, after the NV fill; best on top of national flow +\$1.88/day (3 small 12/08 AOC fills, +\$60), every row slightly negative without 12/08. Multi-state clusters of our bid fills (21, -\$360) were cheap-book pick-offs under \$135 of state selling: the add clamp's job.
+- Built: \$10k of national YES sells within 5 min holds that name's state bids 60 min (Jack 12/16: "Yes, build it"). A tail guard on one event; the threshold anywhere \$5k-25k would have caught AOC.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

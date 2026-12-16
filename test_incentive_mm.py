@@ -49413,6 +49413,186 @@ class TestCandidateBreaker(unittest.TestCase):
             self.assertIn(want, src)
 
 
+class TestNationalFlowStandDown(unittest.TestCase):
+    """THE NATIONAL FLOW STAND-DOWN (NATFLOW_MODE, Jack 2026-12-16: "Yes,
+    build it"): a national nominee market's taker YES sells of $10k+ within
+    5 min hold that name's YES bids in every state 60 min -- the candidate
+    breaker's hold -- and pull them at once. 12/08: KXPRESNOMD-28-AOC was sold
+    $53.7k at 16c in 90 s, 5-6 min before KXDPRESPRIMARY-28NV-AOC's sweep took
+    our 5,080 @ 14c."""
+    S = "KXDPRESPRIMARY"
+    NAT, NAT_MK = "KXPRESNOMD-28-AOC", "KXPRESNOMD-28-MK"
+    NV, MD = S + "-28NV-AOC", S + "-28MD-AOC"
+    NVK = S + "-28NV-MKEL"                       # another name
+
+    def setUp(self):
+        _clean_persist()
+        self.bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.bot._ws = _FakeFeed()
+        self.tape = _FakeFeed()
+        self.bot._tape = self.tape
+        self.now = time.time()
+        self.recs = []
+        self.bot._sink = lambda name, rec: self.recs.append((name, dict(rec)))
+        self.cancelled = []
+        self.bot.cancel_order = lambda oid, reason="": \
+            self.cancelled.append((oid, reason)) or True
+        for name, v in (("WS_MODE", "shadow"), ("CAND_BREAKER", "on"),
+                        ("NATFLOW_MODE", "on"), ("NATFLOW_USD", 10000.0),
+                        ("NATFLOW_WIN_SECS", 300.0), ("NATFLOW_HOLD_SECS", 3600.0)):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.bot._natnom_names = {self.S: {"AOC": "alexandriaocasiocortez",
+                                           "MKEL": "markkelly"}}
+        self.bot._natnom_px = {self.S: {
+            "alexandriaocasiocortez": (self.NAT, 16.0), "markkelly": (self.NAT_MK, 3.4)}}
+        self.bot._natnom_ask = {self.S: {"alexandriaocasiocortez": (self.NAT, 17.0)}}
+        self.bot._natflow_sync()
+
+        def o(oid, side, px, rem=300.0):
+            return {"order_id": oid, "side": side, "px": px, "rem": rem,
+                    "placed": self.now - 60, "pad": False}
+        self.bot._resting_view = {
+            self.NV: [o("nv-b", "bid", 14.0, 5080.0), o("nv-a", "ask", 16.0)],
+            self.MD: [o("md-b", "bid", 13.0, 5877.0)],
+            self.NVK: [o("nvk-b", "bid", 3.0)]}
+        self.n = 0
+
+    def _print(self, dt, taker, count, px, t=None):
+        self.n += 1
+        self.bot._tape_note_trade({
+            "market_ticker": t or self.NAT, "taker_side": taker,
+            "count_fp": f"{count:.2f}", "yes_price_dollars": f"{px / 100:.4f}",
+            "ts_ms": int((self.now + dt) * 1000), "trade_id": f"nt{self.n}"},
+            self.now + dt)
+
+    def _rows(self):
+        return [r for name, r in self.recs if name == "natflow"]
+
+    def test_the_targets_are_the_names_on_that_national_market(self):
+        f = imm.natflow_targets
+        names = {self.S: {"AOC": "aoc", "MKEL": "mk"},
+                 "KXRPRESPRIMARY": {"RDES": "rdes"}}
+        bids = {self.S: {"aoc": (self.NAT, 16.0), "mk": (self.NAT_MK, 3.4)},
+                "KXRPRESPRIMARY": {"rdes": ("KXPRESNOMR-28-RDS", 20.0)}}
+        self.assertEqual(f(self.NAT, names, bids, {}), [(self.S, "AOC")])
+        self.assertEqual(f("KXPRESNOMR-28-RDS", names, bids, {}),
+                         [("KXRPRESPRIMARY", "RDES")])
+        # a name with an ask only still maps
+        self.assertEqual(f(self.NAT, names, {}, {self.S: {"aoc": (self.NAT, 17.0)}}),
+                         [(self.S, "AOC")])
+        self.assertEqual(f("KXPRESNOMD-28-ZZ", names, bids, {}), [])
+        self.assertEqual(f(self.NAT, {}, bids, {}), [])
+
+    def test_the_window_drops_old_sales(self):
+        w = collections.deque()
+        self.assertEqual(imm.natflow_window_add(w, 100.0, 6000.0, 300.0), (0.0, 6000.0))
+        self.assertEqual(imm.natflow_window_add(w, 350.0, 3000.0, 300.0), (6000.0, 9000.0))
+        self.assertEqual(imm.natflow_window_add(w, 401.0, 2000.0, 300.0), (3000.0, 5000.0))
+        self.assertEqual(len(w), 2)
+
+    def test_the_national_markets_ride_the_tape_alone(self):
+        self.assertEqual(self.bot._natflow_set, {self.NAT, self.NAT_MK})
+        self.assertTrue({self.NAT, self.NAT_MK} <= self.tape.markets)
+        self.assertEqual(self.bot._natflow_only, {self.NAT, self.NAT_MK})
+        before = self.bot._tape_st["trades"]
+        self._print(0, "no", 100.0, 16.0)
+        self.assertEqual(self.bot._tape_st["trades"], before)   # not the tape trigger's
+        self.assertEqual(self.bot._natflow_st["sells"], 1)
+        # a name whose national bid and ask vanish for a read stays watched
+        del self.bot._natnom_px[self.S]["markkelly"]
+        self.bot._natflow_sync()
+        self.assertEqual(self.bot._natflow_set, {self.NAT, self.NAT_MK})
+
+    def test_a_dump_holds_the_name_bids_in_every_state_and_pulls_them(self):
+        self._print(0, "no", 50000.0, 16.0)          # $8,000: under the line
+        self.assertEqual((self._rows(), self.cancelled), ([], []))
+        self._print(13, "no", 50000.0, 16.0)         # $16,000 in the window: fires
+        self.assertEqual(sorted(self.cancelled),
+                         [("md-b", "natflow"), ("nv-b", "natflow")])
+        row, = self._rows()
+        self.assertEqual((row["mode"], row["national"], row["usd"], row["prints"],
+                          row["targets"], row["hold_s"], len(row["pull"])),
+                         ("on", self.NAT, 16000.0, 2, [[self.S, "AOC"]], 3600.0, 2))
+        t1 = self.now + 13
+        for tk in (self.NV, self.MD, self.S + "-28WY-AOC"):
+            self.assertTrue(self.bot.cand_held(tk, "bid", t1 + 3599), tk)
+            self.assertFalse(self.bot.cand_held(tk, "bid", t1 + 3601), tk)
+            self.assertFalse(self.bot.cand_held(tk, "ask", t1 + 1), tk)
+            self.assertTrue(self.bot.natflow_held(tk, "bid", t1 + 1), tk)
+        self.assertFalse(self.bot.cand_held(self.NVK, "bid", t1 + 1))
+        self.assertIn("national flow stand-down", self.bot.hold_reason(self.MD, t1 + 1))
+        st = self.bot._natflow_st
+        self.assertEqual((st["fires"], st["fires_live"], st["cancels"]), (1, 1, 2))
+        # more selling inside the same window is the same dump: no second fire
+        self._print(60, "no", 219178.0, 16.0)
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_yes_buys_never_fire(self):
+        self._print(0, "yes", 500000.0, 17.0)
+        self._print(5, "yes", 500000.0, 17.0)
+        self.assertEqual((self._rows(), self.cancelled), ([], []))
+        self.assertEqual(self.bot._natflow_st["sells"], 0)
+
+    def test_a_new_dump_after_the_window_restarts_the_hour(self):
+        self._print(0, "no", 70000.0, 16.0)                   # $11,200: fires
+        self._print(400, "no", 70000.0, 15.0)                 # the first aged out: fires again
+        self.assertEqual(len(self._rows()), 2)
+        self.assertTrue(self.bot.cand_held(self.MD, "bid", self.now + 400 + 3599))
+        self.assertFalse(self.bot.cand_held(self.MD, "bid", self.now + 400 + 3601))
+
+    def test_a_fill_inside_never_shortens_the_hold(self):
+        self._print(0, "no", 70000.0, 16.0)
+        # an in-flight bid fill on the name: a held_fill, the hour stands
+        self.bot._cand_note_fill(self.NV, "nv-b", "bid", 14.0, 5080.0,
+                                 self.now + 5, self.now + 5, "tr1")
+        self.assertTrue(self.bot.cand_held(self.MD, "bid", self.now + 3590))
+        self.assertEqual([r["ev"] for name, r in self.recs if name == "ws_cand"],
+                         ["held_fill"])
+
+    def test_dry_logs_and_holds_nothing(self):
+        with mock.patch.object(imm, "NATFLOW_MODE", "dry"):
+            self._print(0, "no", 70000.0, 16.0)
+        row, = self._rows()
+        self.assertEqual((row["mode"], len(row["pull"]), self.cancelled), ("dry", 2, []))
+        self.assertFalse(self.bot.cand_held(self.MD, "bid", self.now + 1))
+
+    def test_no_hold_without_the_candidate_breaker_and_none_when_off(self):
+        with mock.patch.object(imm, "CAND_BREAKER", "dry"):
+            self._print(0, "no", 70000.0, 16.0)
+        row, = self._rows()
+        self.assertEqual((row["cand_breaker"], self.cancelled), ("dry", []))
+        self.assertEqual(self.bot._natflow_hold, {})
+        with mock.patch.object(imm, "NATFLOW_MODE", "off"):
+            self._print(400, "no", 70000.0, 16.0)
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_a_national_market_with_no_state_name_holds_nothing(self):
+        self.bot._natnom_px[self.S]["zz"] = ("KXPRESNOMD-28-ZZ", 5.0)
+        self.bot._natflow_sync()
+        self._print(0, "no", 300000.0, 5.0, t="KXPRESNOMD-28-ZZ")
+        row, = self._rows()
+        self.assertEqual((row["targets"], row["pull"], self.cancelled), ([], [], []))
+        self.assertEqual(self.bot._natflow_st["unmapped"], 1)
+
+    def test_the_hold_survives_a_restart(self):
+        self._print(0, "no", 70000.0, 16.0)
+        payload = self.bot._guard_holds_payload()
+        self.assertIn(f"{self.S}\tAOC\tbid", payload["cand_hold"])
+        bot2 = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot2._restore_guard_holds(json.loads(json.dumps(payload)))
+        self.assertTrue(bot2.cand_held(self.MD, "bid", time.time() + 1))
+
+    def test_live_defaults(self):
+        src = open(imm.__file__, encoding="utf-8").read()
+        for want in ('os.environ.get("IMM_NATFLOW", "on")',
+                     '_env_float("IMM_NATFLOW_USD", 10000.0)',
+                     '_env_float("IMM_NATFLOW_WIN_S", 300.0)',
+                     '_env_float("IMM_NATFLOW_HOLD_MIN", 60.0)'):
+            self.assertIn(want, src)
+
+
 class TestPullPriority(unittest.TestCase):
     """A breaker's pull goes most at risk first (FAST PULL): the hit name
     across its series, its series, the name elsewhere, the rest."""
