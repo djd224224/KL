@@ -38914,6 +38914,82 @@ if NATNOM_BID_CEIL_MODE not in ("on", "dry", "off"):
     NATNOM_BID_CEIL_MODE = "on"
 NATNOM_BID_CEIL_C = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_C", 6.0))
 
+# THE NATIONAL FLOW STAND-DOWN (Jack 2026-12-16: "Yes, build it", to "Build the
+# national-selling trigger ($10k in 5 minutes, pull that name's bids in every
+# state for 60 minutes)?"; he had asked 12/15: "ideally could've recognized the
+# orderbook moving before the first big AOC fill and taken off our quotes").
+#   * 12/08 13:05:00-13:06:33Z takers sold 335,655 YES of KXPRESNOMD-28-AOC at
+#     16c ($53.7k: prints of 50,000, 50,000 and 219,178), the price only 17 ->
+#     14c. Nothing watched the national market's trades: the floor and the bid
+#     ceiling read its bid / ask every NATNOM_TTL_SECS. At 13:11:36 one seller
+#     swept KXDPRESPRIMARY-28NV-AOC, ours 5,080 @ 14c ($711, -$673 at the
+#     12/16 book); no AOC state market printed anything before it, so no
+#     state-side rule could have seen it coming.
+#   * The rule: a national nominee market's (NATNOM_EVENTS' national events)
+#     taker YES sells -- count x YES price, the cash our state bids would pay
+#     -- reaching NATFLOW_USD within NATFLOW_WIN_SECS hold that name's YES
+#     bids in every state of its paired state series for NATFLOW_HOLD_SECS and
+#     pull them at once. It fires when the window's sum crosses the line;
+#     each new crossing restarts the hold. The hold is the candidate breaker's
+#     (cand_held, kept across a restart), so it needs IMM_CAND_BREAKER=on, the
+#     national names THE NATIONAL NOMINEE FLOOR reads (natnom_active), and the
+#     trade tape (IMM_TAPE_TRIGGER not off), on which the national markets
+#     ride as tape-only markets: their prints feed this rule alone, never the
+#     tape trigger's bursts.
+#   * Bids only: YES buys (our asks' side, counted at 100 - px) fire on
+#     ordinary long-shot buying (286 of 289 fires at $25k) and never saved a
+#     dollar in the replay.
+#   * Replay 11/15 16:04Z-12/16 03:47Z (30.5 d; shipped code as the baseline,
+#     the cash-cost candidate hold included): every line from $1k to $25k fires
+#     5-6 min before the NV sweep; with a 60 min hold +$673 (MEASURED at the
+#     12/16 book), $6 of rewards given up (MODELLED), 10 bid fires, 9 of them
+#     not followed by a further 10% fall; $0 anywhere outside 12/08 AOC. A
+#     15-30 min hold lets MD's 5,608 @ 7.8c back in (-$322): NV no longer trips
+#     the candidate breaker. State-market triggers (selling across a name's
+#     states, or in 3+ states at once) fire at or after the sweep and add at
+#     most +$1.88/day on top. A tail guard on one event.
+#    IMM_NATFLOW=on (default) / dry (logged + natflow_<date>.jsonl, nothing
+#      held or pulled) / off
+#    IMM_NATFLOW_USD=10000, IMM_NATFLOW_WIN_S=300, IMM_NATFLOW_HOLD_MIN=60
+NATFLOW_MODE = os.environ.get("IMM_NATFLOW", "on").strip().lower()
+if NATFLOW_MODE not in ("on", "dry", "off"):
+    NATFLOW_MODE = "on"
+NATFLOW_USD = max(0.0, _env_float("IMM_NATFLOW_USD", 10000.0))
+NATFLOW_WIN_SECS = max(1.0, _env_float("IMM_NATFLOW_WIN_S", 300.0))
+NATFLOW_HOLD_SECS = max(0.0, _env_float("IMM_NATFLOW_HOLD_MIN", 60.0)) * 60.0
+
+
+def natflow_targets(nat_t: str, names: Dict[str, Dict[str, str]],
+                    bids: Dict[str, Dict[str, Tuple[str, float]]],
+                    asks: Dict[str, Dict[str, Tuple[str, float]]]
+                    ) -> List[Tuple[str, str]]:
+    """THE NATIONAL FLOW STAND-DOWN's names: the (state series, name code)
+    pairs whose name's national nominee market is `nat_t`, from THE NATIONAL
+    NOMINEE FLOOR's reads -- per state series, `names` (code -> name key)
+    and `bids` / `asks` (name key -> (national ticker, price)). Sorted."""
+    out: Set[Tuple[str, str]] = set()
+    for s in set(names or {}) | set(bids or {}) | set(asks or {}):
+        keys = {k for book in ((bids or {}).get(s) or {}, (asks or {}).get(s) or {})
+                for k, v in book.items() if v and str(v[0]) == nat_t}
+        if not keys:
+            continue
+        for code, k in ((names or {}).get(s) or {}).items():
+            if k in keys:
+                out.add((s, str(code)))
+    return sorted(out)
+
+
+def natflow_window_add(win: Deque[Tuple[float, float]], ts: float, usd: float,
+                       win_s: float) -> Tuple[float, float]:
+    """One taker YES sale of `usd` at `ts` into a national market's window
+    (oldest first): drops what is older than `win_s` before `ts`, then adds
+    it. Returns (the window's $ before it, after it)."""
+    while win and win[0][0] < ts - win_s:
+        win.popleft()
+    before = sum(u for _t, u in win)
+    win.append((ts, usd))
+    return before, before + usd
+
 
 def natnom_active() -> bool:
     """Is THE NATIONAL NOMINEE FLOOR or its BID CEILING on (or dry)?"""
@@ -41974,6 +42050,18 @@ class IncentiveMarketMaker:
                          "held_ct": 0.0, "held_fills_group": 0, "cancels": 0,
                          "skipped_budget": 0, "ab_pause": 0, "ab_control": 0,
                          "ab_extend": 0}
+        # THE NATIONAL FLOW STAND-DOWN (2026-12-16, NATFLOW_MODE): national
+        # ticker -> its taker YES sales (ts, $) in the window; the national
+        # tickers on the tape, and those on it for this rule alone; (series,
+        # code, "bid") -> its hold's end (the hold itself is _cand_hold); the
+        # national tickers whose names could not be found, logged once
+        self._natflow_win: Dict[str, Deque[Tuple[float, float]]] = {}
+        self._natflow_set: Set[str] = set()
+        self._natflow_only: Set[str] = set()
+        self._natflow_hold: Dict[Tuple[str, str, str], float] = {}
+        self._natflow_unmapped: Set[str] = set()
+        self._natflow_st = {"prints": 0, "sells": 0, "fires": 0, "fires_live": 0,
+                            "unmapped": 0, "cancels": 0, "skipped_budget": 0}
         # dollar limits + skew (2026-10-17, RISK_LIMITS, dry): the cycle's
         # account positions, the pass being worked off between cycles (its
         # event -> tickers map and queue), each event's last worst case and
@@ -45051,7 +45139,7 @@ class IncentiveMarketMaker:
                 WS_URL, headers, log=lambda s: log(f"{self.tag} tape {s}"),
                 want_fills=False, want_order_groups=False,
                 chunk=WS_SUB_CHUNK, stale_secs=WS_STALE_SECS, channel="trade")
-            tape.set_markets(self._ws_managed_last | self._ws_cand_want)
+            tape.set_markets(self._tape_want())
             tape.start()
             self._tape = tape
             log(f"{self.tag} trade tape started ({TAPE_TRIGGER}) -> {WS_URL}")
@@ -45059,15 +45147,51 @@ class IncentiveMarketMaker:
             self._tape = None
             log(f"{self.tag} ! trade tape failed to start ({e}); no tape trigger")
 
+    def _tape_want(self) -> Set[str]:
+        """The tape's markets: the book feed's, plus the national nominee
+        markets THE NATIONAL FLOW STAND-DOWN watches (tape-only ones are
+        kept in _natflow_only)."""
+        feed = self._ws_managed_last | self._ws_cand_want
+        self._natflow_only = set(self._natflow_set) - feed
+        return feed | self._natflow_set
+
     def _tape_sync(self) -> None:
-        """The tape follows the book feed's market set. Never raises."""
+        """The tape follows the book feed's market set (and the national
+        markets of THE NATIONAL FLOW STAND-DOWN). Never raises."""
         tape = self._tape
         if tape is None:
             return
         try:
-            tape.set_markets(self._ws_managed_last | self._ws_cand_want)
+            tape.set_markets(self._tape_want())
         except Exception as e:
             log(f"{self.tag} ! trade tape market sync failed: {e}")
+
+    def _natflow_sync(self) -> None:
+        """Put the national nominee markets THE NATIONAL FLOW STAND-DOWN
+        watches -- every national ticker THE NATIONAL NOMINEE FLOOR's reads
+        priced -- on the trade tape when that set grows (it never shrinks: a
+        name whose bid and ask both vanish for a read stays watched, so the
+        tape is not re-subscribed every minute). Never raises."""
+        if NATFLOW_MODE == "off":
+            return
+        try:
+            want: Set[str] = set(self._natflow_set)
+            for book in (self._natnom_px, self._natnom_ask):
+                for d in book.values():
+                    want.update(str(v[0]) for v in (d or {}).values() if v and v[0])
+            if want == self._natflow_set:
+                return
+            self._natflow_set = want
+            self._tape_sync()
+            log(f"{self.tag} national flow stand-down: watching {len(want)} national "
+                f"nominee market(s) on the trade tape"
+                + ("" if self._tape is not None else
+                   " -- NO TAPE RUNNING (IMM_TAPE_TRIGGER=off?): nothing seen"))
+        except Exception as e:  # noqa: BLE001
+            if not getattr(self, "_natflow_sync_err", False):
+                self._natflow_sync_err = True
+                log(f"{self.tag} ! national flow stand-down: market sync failed "
+                    f"({e!r}) (logged once)")
 
     def _ws_stop(self) -> None:
         for name in ("_ws", "_tape"):
@@ -45792,30 +45916,7 @@ class IncentiveMarketMaker:
         if live:
             self._cand_hold[key] = until
             st["trips_live"] += 1
-        # that name's side in every state: the cycle's view, plus what was
-        # placed since, which only the ledger holds yet
-        pull: List[Tuple[str, dict]] = []
-        for tk, lst in self._resting_view.items():
-            if cand_key_of(tk) != ck:
-                continue
-            pull.extend((tk, o) for o in lst
-                        if o["side"] == side and o["rem"] > 0
-                        and o["order_id"] != oid)
-        in_view = {o["order_id"] for _tk, o in pull} | {oid}
-        for l_oid, led in list(self.state.ledger.items()):
-            l_t = str(led.get("ticker") or "")
-            l_rem = float(led.get("remaining_count") or 0.0)
-            if l_oid in in_view or l_oid in self._cycle_cancelled or l_rem <= 0 \
-                    or str(led.get("book_side") or "") != side or not l_t \
-                    or cand_key_of(l_t) != ck \
-                    or any(o["order_id"] == l_oid
-                           for o in self._resting_view.get(l_t, ())):
-                continue
-            l_px = led.get("yes_price_exact")
-            pull.append((l_t, {"order_id": l_oid, "side": side,
-                               "px": float(l_px) if l_px is not None
-                               else float(led.get("yes_price") or 0),
-                               "rem": l_rem}))
+        pull = self._cand_pull_list(ck, side, oid)
         others = sorted({self._event_of(tk) for tk, _o in pull} - {ev})
         mode = "on" if live else "dry"
         self._sink("ws_cand", {
@@ -45834,6 +45935,129 @@ class IncentiveMarketMaker:
         if not live:
             return
         self._ws_pull(pull, "cand_breaker", now_ts, st, "cand")
+
+    def _cand_pull_list(self, ck: Tuple[str, str], side: str,
+                        skip_oid: str = "") -> List[Tuple[str, dict]]:
+        """That name's `side` in every state of its series (ck = cand_key_of):
+        the cycle's resting view, plus what was placed since, which only the
+        ledger holds yet; `skip_oid` (the order just filled) left out."""
+        pull: List[Tuple[str, dict]] = []
+        for tk, lst in self._resting_view.items():
+            if cand_key_of(tk) != ck:
+                continue
+            pull.extend((tk, o) for o in lst
+                        if o["side"] == side and o["rem"] > 0
+                        and o["order_id"] != skip_oid)
+        in_view = {o["order_id"] for _tk, o in pull} | {skip_oid}
+        for l_oid, led in list(self.state.ledger.items()):
+            l_t = str(led.get("ticker") or "")
+            l_rem = float(led.get("remaining_count") or 0.0)
+            if l_oid in in_view or l_oid in self._cycle_cancelled or l_rem <= 0 \
+                    or str(led.get("book_side") or "") != side or not l_t \
+                    or cand_key_of(l_t) != ck \
+                    or any(o["order_id"] == l_oid
+                           for o in self._resting_view.get(l_t, ())):
+                continue
+            l_px = led.get("yes_price_exact")
+            pull.append((l_t, {"order_id": l_oid, "side": side,
+                               "px": float(l_px) if l_px is not None
+                               else float(led.get("yes_price") or 0),
+                               "rem": l_rem}))
+        return pull
+
+    def natflow_held(self, ticker: str, side: str, now_ts: float) -> bool:
+        """True while THE NATIONAL FLOW STAND-DOWN holds this side of the
+        ticker's name (the hold itself is the candidate breaker's)."""
+        if not self._natflow_hold:
+            return False
+        ck = cand_key_of(ticker)
+        return ck is not None and \
+            self._natflow_hold.get((ck[0], ck[1], side), 0.0) > now_ts and \
+            self.cand_held(ticker, side, now_ts)
+
+    def _natflow_note_trade(self, t: str, taker: str, px: float, n: float,
+                            ts: float, now_ts: float, body: dict) -> None:
+        """THE NATIONAL FLOW STAND-DOWN (NATFLOW_MODE) on one print of a
+        national nominee market: a taker YES sale ("no" taker) adds count x
+        YES price to the market's window; the window's $ crossing NATFLOW_USD
+        fires (_natflow_fire). YES buys only count. Never raises."""
+        if NATFLOW_MODE == "off":
+            return
+        st = self._natflow_st
+        try:
+            st["prints"] += 1
+            if taker != "no" or not (0.0 < px < 100.0):
+                return
+            st["sells"] += 1
+            win = self._natflow_win.setdefault(t, deque())
+            before, after = natflow_window_add(win, ts, n * px / 100.0,
+                                               NATFLOW_WIN_SECS)
+            if before + 1e-9 < NATFLOW_USD <= after + 1e-9:
+                self._natflow_fire(t, after, len(win), px, ts, now_ts, body)
+        except Exception as e:  # noqa: BLE001 -- the tape never stops on it
+            if not getattr(self, "_natflow_err", False):
+                self._natflow_err = True
+                log(f"{self.tag} ! national flow stand-down failed on {t} ({e!r}); "
+                    f"logged once")
+
+    def _natflow_fire(self, nat_t: str, usd: float, n_prints: int, px: float,
+                      ts: float, now_ts: float, body: dict) -> None:
+        """THE NATIONAL FLOW STAND-DOWN fires on national market `nat_t`:
+        its name's YES bids in every state of each paired state series
+        (natflow_targets) are held NATFLOW_HOLD_SECS -- the candidate
+        breaker's hold, never shortened -- and pulled at once (on), or
+        logged as what it would do (dry). One log line and one
+        natflow_<date>.jsonl row a fire."""
+        st = self._natflow_st
+        st["fires"] += 1
+        targets = natflow_targets(nat_t, self._natnom_names, self._natnom_px,
+                                  self._natnom_ask)
+        live = NATFLOW_MODE == "on" and CAND_BREAKER == "on"
+        mode = "on" if live else "dry"
+        until = now_ts + NATFLOW_HOLD_SECS
+        rec = {"ts": round(now_ts, 3), "mode": NATFLOW_MODE,
+               "cand_breaker": CAND_BREAKER, "national": nat_t,
+               "usd": round(usd, 2), "win_s": NATFLOW_WIN_SECS, "prints": n_prints,
+               "px": px, "trade_ts": round(ts, 3),
+               "trade_id": str(body.get("trade_id") or ""),
+               "targets": [list(k) for k in targets],
+               "hold_s": NATFLOW_HOLD_SECS, "until": round(until, 3)}
+        if not targets:
+            st["unmapped"] += 1
+            rec["pull"] = []
+            self._sink("natflow", rec)
+            if nat_t not in self._natflow_unmapped:
+                self._natflow_unmapped.add(nat_t)
+                log(f"{self.tag} national flow stand-down: {nat_t} YES sold "
+                    f"${usd:,.0f} in {NATFLOW_WIN_SECS / 60:g} min, but no state "
+                    f"market's name matches it -- nothing held (logged once)")
+            return
+        pull: List[Tuple[str, dict]] = []
+        for s, code in targets:
+            key = (s, code, "bid")
+            if live:
+                self._cand_hold[key] = max(self._cand_hold.get(key, 0.0), until)
+                self._cand_win[key] = max(self._cand_win.get(key, 0.0), until)
+                self._natflow_hold[key] = max(self._natflow_hold.get(key, 0.0), until)
+            pull.extend(self._cand_pull_list((s, code), "bid"))
+        for k_old in [k for k, u in self._natflow_hold.items() if u < now_ts - 3600]:
+            del self._natflow_hold[k_old]
+        if live:
+            st["fires_live"] += 1
+        states = sorted({self._event_of(tk) for tk, _o in pull})
+        rec["pull"] = [[tk, o["order_id"], o["px"], o["rem"]] for tk, o in pull]
+        self._sink("natflow", rec)
+        why = "" if live or NATFLOW_MODE != "on" else \
+            " (the candidate breaker is not on, so nothing can hold)"
+        log(f"{self.tag} national flow stand-down ({mode}): {nat_t} YES sold "
+            f"${usd:,.0f} in {NATFLOW_WIN_SECS / 60:g} min ({n_prints} print(s), "
+            f"last @ {px:g}c) -> {'holding' if live else 'would hold'} "
+            + ", ".join(f"{code} BIDs across {s}" for s, code in targets)
+            + f" {NATFLOW_HOLD_SECS / 60:g} min: {len(pull)} order(s) in "
+            f"{len(states)} state(s){why}")
+        if not live or not pull:
+            return
+        self._ws_pull(pull, "natflow", now_ts, st, "natflow")
 
     def _ws_pull(self, pull: List[Tuple[str, dict]], reason: str,
                  now_ts: float, st: dict, by: str) -> None:
@@ -46251,6 +46475,9 @@ class IncentiveMarketMaker:
             if self.group_held(ticker, side, now_ts):
                 return f"the cross-event breaker holds its {side} side"
         for side in ("bid", "ask"):
+            if self.natflow_held(ticker, side, now_ts):
+                return (f"the national flow stand-down holds its {side} side "
+                        f"(its name's national market was sold)")
             if self.cand_held(ticker, side, now_ts):
                 return f"the candidate breaker holds its {side} side"
         if self.fair_held(ticker, now_ts):
@@ -47084,6 +47311,10 @@ class IncentiveMarketMaker:
         if not t or side not in ("yes", "no") or n <= 0:
             st["unparsed"] += 1
             return
+        if t in self._natflow_set:
+            self._natflow_note_trade(t, side, px, n, ts, now_ts, body)
+            if t in self._natflow_only:
+                return                 # a national market: this rule's alone
         st["trades"] += 1
         if body.get("is_block_trade"):
             st["blocks"] += 1          # negotiated off the book: it sweeps nothing
@@ -52761,6 +52992,7 @@ class IncentiveMarketMaker:
             (s, len(self._natnom_names.get(s) or {}), len(self._natnom_px.get(s) or {}),
              len(self._natnom_ask.get(s) or {}))
             for s in NATNOM_EVENTS))
+        self._natflow_sync()
         if summ != self._natnom_summary:
             self._natnom_summary = summ
             log(f"{self.tag} national nominee floor: " + "; ".join(
@@ -65100,6 +65332,21 @@ class IncentiveMarketMaker:
                   if CAND_BREAKER == "dry" else "")
                + ("" if SWEEP_BREAKER != "off" else
                   " (inactive: it reads the sweep breaker's fills, which is off)")))
+        _nf_inert = [w for w, bad in (
+            ("the candidate breaker is not on", CAND_BREAKER != "on"),
+            ("no trade tape (IMM_TAPE_TRIGGER=off)", TAPE_TRIGGER == "off"),
+            ("the national nominee floor and bid ceiling are off", not natnom_active()))
+            if bad]
+        log(f"national flow stand-down (2026-12-16): {NATFLOW_MODE}"
+            + ("" if NATFLOW_MODE == "off" else
+               f" -- a national nominee market's taker YES sells of "
+               f"${NATFLOW_USD:,.0f}+ (count x YES price) within "
+               f"{NATFLOW_WIN_SECS / 60:g} min hold that name's YES bids in every "
+               f"state {NATFLOW_HOLD_SECS / 60:g} min (the candidate breaker's hold) "
+               f"and pull them at once"
+               + (" -- LOGGED only (natflow_<date>.jsonl), nothing held"
+                  if NATFLOW_MODE == "dry" else "")
+               + (f" (INERT: {'; '.join(_nf_inert)})" if _nf_inert else "")))
         log("fast pull (2026-11-15): breaker pulls"
             + (" and the cycle's cancels" if CYCLE_CANCEL_BATCH else "")
             + (f" go out in batches of {PULL_BATCH}, most at risk first, paced "
