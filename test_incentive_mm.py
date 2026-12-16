@@ -7723,10 +7723,15 @@ class TestSeriesAutoEnroll(unittest.TestCase):
         # competition they encode stays exercised.
         self.assertEqual(imm.FINECON_TOP_N, 25)   # 15->20->25, Jack 2026-09-09
         self.assertEqual(imm.FINECON_DAILY_OPENINGS, 10)  # 5 -> 10, same day
+        # the RBNZ strikes stand in for any capped member here: CENTRAL BANKS
+        # UNCAPPED (2026-12-15) takes KXCBD* out of the walk, so this test of
+        # the walk itself runs with that switched off
+        # (TestCentralBanksUncapped covers the rule)
         try:
             imm.FINECON_TOP_N, _n10 = 10, imm.FINECON_TOP_N
-            cut = imm.finecon_group_cut(spr + nz + vz + gas + wen + rain,
-                                        incumbent=set())
+            with mock.patch.object(imm, "FINECON_UNCAPPED_PREFIXES", ()):
+                cut = imm.finecon_group_cut(spr + nz + vz + gas + wen + rain,
+                                            incumbent=set())
         finally:
             imm.FINECON_TOP_N = _n10
         kept = {x.ticker for x in spr + nz + vz + gas + wen} - cut
@@ -22753,6 +22758,91 @@ class TestFineconFamilyRule(unittest.TestCase):
             imm._finecon_extra_state["mtime"] = 0.0
             imm._finecon_extra_state.pop("ca", None)
             imm._FINECON_EXTRA_RAW.clear(); imm._FINECON_EXTRA_RAW.update(raw)
+
+
+class TestCentralBanksUncapped(unittest.TestCase):
+    """CENTRAL BANKS UNCAPPED (Jack 2026-12-15: "on central bank markets, have
+    no cap on markets"). On 12/16 02:01Z, KXCBDHUNGARY-27FEB16's C25 / C25P /
+    H25 held all 3 finecon slots at 2-4c while resting nothing, and HOLD was cut
+    `finecon_top_n`. A KXCBD* series now leaves the group walk entirely."""
+
+    BANKS = ("KXCBDHUNGARY", "KXCBDCHILE")
+
+    def setUp(self):
+        self._fam = set(imm.FINECON_FAMILY)
+        self._fin = set(imm.FINECON_SERIES)
+        self._ovr = dict(imm.SERIES_OVERRIDES)
+        self.addCleanup(self._restore)
+        imm.finecon_expand_family([f"{s}-27FEB16-HOLD" for s in self.BANKS])
+
+    def _restore(self):
+        imm.FINECON_FAMILY.clear(); imm.FINECON_FAMILY.update(self._fam)
+        imm.FINECON_SERIES.clear(); imm.FINECON_SERIES.update(self._fin)
+        imm.SERIES_OVERRIDES.clear(); imm.SERIES_OVERRIDES.update(self._ovr)
+
+    @staticmethod
+    def m(t, est):
+        return imm.MarketMeta(
+            ticker=t, event_ticker=t.rsplit("-", 1)[0],
+            series=t.split("-")[0], dollars_per_day=36.58,
+            program_end=None, target_size=1000, discount_factor=0.5,
+            cutoff=None, close_time=None, est_dollars_per_day=est,
+            est_exposure_dollars=10.0, est_collateral_dollars=0.0)
+
+    def test_default_is_every_central_bank_and_only_them(self):
+        self.assertEqual(imm.FINECON_UNCAPPED_PREFIXES, ("KXCBD",))
+        for s in ("KXCBDHUNGARY", "KXCBDCHILE", "KXCBDECISIONNZ", "KXCBDISRAEL"):
+            self.assertTrue(imm.finecon_uncapped(s), s)
+            self.assertFalse(imm.finecon_capped(s), s)
+            self.assertIn(s, imm.FINECON_SERIES, s)   # still a finecon series
+        for s in ("KXSPRLVL", "KXVENEZCRUDE", "KXJOLTSOPEN"):
+            self.assertFalse(imm.finecon_uncapped(s), s)
+            self.assertTrue(imm.finecon_capped(s), s)
+        self.assertFalse(imm.finecon_capped("KXRAINNYC"))  # not in the group at all
+
+    def test_dead_members_no_longer_lock_out_a_quotable_sibling(self):
+        m = self.m
+        dead = {f"KXCBDHUNGARY-27FEB16-{k}" for k in ("C25", "C25P", "H25")}
+        hung = [m(t, 0.0) for t in sorted(dead)] + [m("KXCBDHUNGARY-27FEB16-HOLD", 0.26)]
+        chile = [m(f"KXCBDCHILE-27JAN26-{k}", e) for k, e in
+                 (("C25", 0.0), ("H25P", 0.0), ("HOLD", 2.67), ("H25", 2.18), ("C25P", 0.5))]
+        # the rest of the group: a full house of capped members
+        full = [m(f"KXSPRLVL-26SEP{9 + (i // 3):02d}-T{i % 3}", 1.0)
+                for i in range(imm.FINECON_TOP_N)]
+        members = {x.ticker for x in full} | dead | {
+            "KXCBDCHILE-27JAN26-C25", "KXCBDCHILE-27JAN26-H25P", "KXCBDCHILE-27JAN26-HOLD"}
+        newcomer = m("KXVENEZCRUDE-26OCT13-T1", 3.0)
+        cut = imm.finecon_group_cut(hung + chile + full + [newcomer], set(),
+                                    members=members)
+        # no central-bank market is cut: not 3 an event, not the group's 25
+        self.assertFalse({x.ticker for x in hung + chile} & cut)
+        # the capped group is untouched by them: full, no openings -> the
+        # newcomer still waits
+        self.assertEqual(cut, {newcomer.ticker})
+        # ...and with openings it gets in, the banks taking none of them
+        cut = imm.finecon_group_cut(hung + chile + full + [newcomer], set(),
+                                    members=members, extra_openings=1)
+        self.assertEqual(cut, set())
+
+    def test_banks_take_none_of_the_groups_slots(self):
+        m = self.m
+        banks = [m(f"KXCBDCHILE-27JAN26-{k}", 9.0) for k in ("HOLD", "H25", "H25P", "C25", "C25P")]
+        spr = [m(f"KXSPRLVL-26SEP09-T28{i}", 1.0 - i * 0.1) for i in range(3)]
+        vz = [m("KXVENEZCRUDE-26OCT13-T1", 0.5)]
+        with mock.patch.object(imm, "FINECON_TOP_N", 3):
+            cut = imm.finecon_group_cut(banks + spr + vz, set())
+        # 3 capped slots go to the 3 SPR strikes; the 5 bank markets ride outside
+        self.assertEqual(cut, {"KXVENEZCRUDE-26OCT13-T1"})
+
+    def test_kill_switch_restores_the_walk(self):
+        m = self.m
+        dead = {f"KXCBDHUNGARY-27FEB16-{k}" for k in ("C25", "C25P", "H25")}
+        hung = [m(t, 0.0) for t in sorted(dead)] + [m("KXCBDHUNGARY-27FEB16-HOLD", 0.26)]
+        with mock.patch.object(imm, "FINECON_UNCAPPED_PREFIXES", ()):
+            self.assertTrue(imm.finecon_capped("KXCBDHUNGARY"))
+            # the 12/16 shape: 3 members hold the event's slots, HOLD is cut
+            self.assertEqual(imm.finecon_group_cut(hung, set(), members=dead),
+                             {"KXCBDHUNGARY-27FEB16-HOLD"})
 
 
 class TestLifetimeSlotRelease(unittest.TestCase):
@@ -39937,6 +40027,47 @@ class TestElectionTermEnd(unittest.TestCase):
         with mock.patch.object(imm, "ELECTION_DATES", imm._parse_election_dates(
                 f"{self.EV}*=2027-05-16@Asia/Tokyo")):
             self.assertEqual(imm.election_cutoff_utc(self.EV), utc(2027, 5, 15, 15, 0))
+
+    def test_a_kalshi_day_before_the_listing_is_not_the_vote(self):
+        # LISTED AFTER THE VOTE (Jack 2026-12-15: "yes fix it"):
+        # KXISRAELPOSTELECTIONPM-26OCT27 was listed 12/14 and is about the first
+        # Knesset election AFTER 10/27/2026; its ticker date is that earlier one
+        ev = "KXISRAELPOSTELECTIONPM-26OCT27"
+        at = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        with open(imm.election_dates_extra_path(), "w", encoding="utf-8") as f:
+            json.dump({"rows": [{"glob": ev, "date": "2030-10-29", "zone": "Asia/Jerusalem",
+                                 "sources": ["a", "b"], "by": "test", "at": at,
+                                 "term_end": True, "checked": at}]}, f)
+        imm._rows_extra_state.pop(imm.election_dates_extra_path(), None)
+        imm.load_election_dates_extra()
+        row = imm.election_term_end_row(ev)
+        self.assertIsNotNone(row)
+        mk = {"created_time": "2026-12-14T18:56:42.438463Z",
+              "open_time": "2026-12-14T20:00:00Z",
+              "occurrence_datetime": "2032-10-29T14:00:00Z"}
+        self.assertEqual(imm._kalshi_vote_days(ev, mk, row[3]),
+                         [datetime(2032, 10, 29).date()])
+        # it quotes to its term end
+        self.assertEqual(imm.election_term_end(ev, mk), (row[1], ""))
+        self.assertEqual(imm.election_cutoff_utc(ev, mk), row[1])
+        # ...open_time stands in for a missing created_time
+        mk2 = dict(mk)
+        mk2.pop("created_time")
+        self.assertEqual(imm.election_term_end(ev, mk2), (row[1], ""))
+        # with no listing time, or the switch off, the ticker day counts again
+        bare = {"occurrence_datetime": "2032-10-29T14:00:00Z"}
+        cut, why = imm.election_term_end(ev, bare)
+        self.assertIsNone(cut)
+        self.assertIn("Kalshi now dates the vote 2026-10-27", why)
+        with mock.patch.object(imm, "ELECTION_LISTED_AFTER", False):
+            self.assertIsNone(imm.election_term_end(ev, mk)[0])
+        # a Kalshi day on or after the listing still stands a term-end row down
+        self.write(1)
+        cut, why = imm.election_term_end(self.EV, {
+            "created_time": "2026-10-01T00:00:00Z",
+            "occurrence_datetime": "2027-05-16T11:00:00Z"})
+        self.assertIsNone(cut)
+        self.assertIn("Kalshi now dates the vote 2027-05-16", why)
 
 
 class TestElectionBatch20261005(unittest.TestCase):

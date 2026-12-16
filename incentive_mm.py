@@ -11535,6 +11535,38 @@ FINECON_SERIES_PREFIXES = tuple(
 # Feed-discovered family members, kept separate from _FINECON_BASE so
 # load_finecon_extra_series' rebuild cannot wipe them.
 FINECON_FAMILY: Set[str] = set()
+# CENTRAL BANKS UNCAPPED (Jack 2026-12-15: "on central bank markets, have no
+# cap on markets"). The finecon group walk held central-bank decisions to 3
+# markets an event (FINECON_EVENT_TOP_N) inside the group's 25 slots plus daily
+# openings (FINECON_TOP_N, finecon_ceiling). Members quote to completion, so a
+# member whose book drifted out of band kept its slot while resting nothing.
+# On 12/16 02:01Z, KXCBDHUNGARY-27FEB16's C25 / C25P / H25 sat at 2-4c under
+# the 5c floor (band_both_out) and held all 3 slots. HOLD (87/90) was cut
+# `finecon_top_n`. On KXCBDCHILE-27JAN26, 2 dead members cut H25 (est
+# $2.18/day). On KXCBDSWEDEN-27FEB03, the cap itself cut C25 + C25P (est
+# $2.38/day). A series under these prefixes now leaves the group walk
+# entirely: no per-event cap, no group cap, and it neither takes nor counts
+# toward the group's slots or openings. Every other screen still holds: the
+# band, the payout floor, the close-anchored cutoff, the safety screens, and
+# the book-wide MAX_MARKETS events and collateral budget. It stays a finecon
+# series for everything else (its override, the hopeless-exit exemption, the
+# dashboards). IMM_FINECON_UNCAPPED_PREFIXES= (empty) puts them back in the walk.
+FINECON_UNCAPPED_PREFIXES = tuple(
+    p for p in os.environ.get("IMM_FINECON_UNCAPPED_PREFIXES", "KXCBD").split(",")
+    if p)
+
+
+def finecon_uncapped(series: str) -> bool:
+    """A finecon series with no market cap (CENTRAL BANKS UNCAPPED)."""
+    return any(str(series).startswith(p) for p in FINECON_UNCAPPED_PREFIXES)
+
+
+def finecon_capped(series: str) -> bool:
+    """A finecon series the group walk caps: in FINECON_SERIES and not
+    finecon_uncapped (CENTRAL BANKS UNCAPPED, 2026-12-15)."""
+    return series in FINECON_SERIES and not finecon_uncapped(series)
+
+
 # QUOTING STOPS BEFORE THE DECISION. These are close-anchored, not ticker-
 # dated: Kalshi publishes the exact announcement instant as
 # occurrence_datetime / expected_expiration_time, with close_time exactly one
@@ -11764,8 +11796,9 @@ def finecon_group_cut(metas: List["MarketMeta"], incumbent: Set[str],
     ranked by ROI, admitted while the group stays within FINECON_TOP_N
     total (members counted first) plus up to `extra_openings` past that,
     with FINECON_EVENT_TOP_N per event enforced throughout, the whole
-    result bounded absolutely by finecon_ceiling()."""
-    return _group_walk_cut([m for m in metas if m.series in FINECON_SERIES],
+    result bounded absolutely by finecon_ceiling(). A finecon_uncapped series
+    (CENTRAL BANKS UNCAPPED, 2026-12-15) is not in the group: never cut here."""
+    return _group_walk_cut([m for m in metas if finecon_capped(m.series)],
                            incumbent, members, FINECON_TOP_N,
                            FINECON_EVENT_TOP_N, extra_openings,
                            refill_to=refill_to if FINECON_REFILL_ON_DEPARTURE
@@ -35189,21 +35222,42 @@ ELECTION_OCC_BACK_HOURS = 6
 _election_disagree_warned: Set[str] = set()
 
 
+# LISTED AFTER THE VOTE (Jack 2026-12-15: "yes fix it"). A Kalshi day before the
+# market was listed is not its vote. KXISRAELPOSTELECTIONPM-26OCT27 was listed
+# 12/14 and is about the first Knesset election AFTER 10/27/2026, but its
+# ticker carries that earlier election. Read as Kalshi's own date, 2026-10-27
+# told research the vote was that election (imm_rows.lookup), and it would
+# stand its 2030-10-29 term-end row down as "Kalshi now dates the vote
+# earlier". A ticker is fixed at listing, so a day before the listing can never
+# signal a newly called vote. The listing is the market's created_time, else
+# its open_time; with neither, every day counts as before.
+# IMM_ELECTION_LISTED_AFTER=0 counts every day again.
+ELECTION_LISTED_AFTER = os.environ.get("IMM_ELECTION_LISTED_AFTER", "1") == "1"
+
+
 def _kalshi_vote_days(event_ticker: str, market: Optional[dict], zone) -> list:
     """Kalshi's own days for an election event's vote -- the ticker date and
-    the occurrence's day in the vote's zone. Only ever compared."""
+    the occurrence's day in the vote's zone, each only if it is not before
+    the market was listed (LISTED AFTER THE VOTE). Only ever compared."""
     kalshi = []
+    listed = None
+    if ELECTION_LISTED_AFTER and isinstance(market, dict):
+        listed = (parse_iso_utc(market.get("created_time") or "")
+                  or parse_iso_utc(market.get("open_time") or ""))
     td = parse_event_date(event_ticker)
     if td is not None:
-        kalshi.append(td.astimezone(ET).date())
+        d = td.astimezone(ET).date()
+        if listed is None or d >= listed.astimezone(ET).date():
+            kalshi.append(d)
     occ = (parse_iso_utc(market.get("occurrence_datetime") or "")
            if isinstance(market, dict) else None)
     if occ is not None:
         # Kalshi's occurrence is usually the poll close: its calendar day in
         # the VOTE's zone, a few hours back so a close just after midnight
         # still counts for the voting day
-        kalshi.append((occ - timedelta(hours=ELECTION_OCC_BACK_HOURS))
-                      .astimezone(zone).date())
+        d = (occ - timedelta(hours=ELECTION_OCC_BACK_HOURS)).astimezone(zone).date()
+        if listed is None or d >= listed.astimezone(zone).date():
+            kalshi.append(d)
     return kalshi
 
 
@@ -51032,8 +51086,10 @@ class IncentiveMarketMaker:
         # Pre-refresh membership for the refill target. `fin_sticky` is built
         # from the post-screen `ranked`, so this refresh's departures are
         # already subtracted from it; `prev_selected` still holds them.
+        # (CENTRAL BANKS UNCAPPED, 2026-12-15: only the group's capped
+        # series count toward its slots, refills and openings)
         fin_prev_count = sum(1 for _t in prev_selected
-                             if series_of(_t) in FINECON_SERIES)
+                             if finecon_capped(series_of(_t)))
         fin_cut = finecon_group_cut(ranked, prev_selected,
                                     members=fin_sticky,
                                     extra_openings=openings_left,
@@ -51042,12 +51098,13 @@ class IncentiveMarketMaker:
             skipped["finecon_top_n"] = len(fin_cut)
             decisions.update({_t: "finecon_top_n" for _t in fin_cut})
             ranked = [m for m in ranked if m.ticker not in fin_cut]
-        kept_group = sum(1 for m in ranked if m.series in FINECON_SERIES)
+        kept_group = sum(1 for m in ranked if finecon_capped(m.series))
         # A REFILL IS NOT AN EXPANSION: charge openings only for growth past
         # the pre-refresh membership, or the seat a departure freed would
         # bill an opening it never used.
         used = finecon_openings_used(
-            kept_group, max(len(fin_sticky),
+            kept_group, max(sum(1 for _t in fin_sticky
+                                if finecon_capped(series_of(_t))),
                             fin_prev_count if FINECON_REFILL_ON_DEPARTURE
                             else 0))
         if used:
