@@ -138,14 +138,34 @@ class Base(unittest.TestCase):
     def rows(self, name="actions.jsonl"):
         return M.read_jsonl(os.path.join(self.tmp, name))
 
+class WatchBase(Base):
+    """The watch-mode behaviour (and the report written against it), pinned to the watch
+    mode and the 12/08 limits these tests were written with: the module itself is armed
+    since 2026-12-16 with the week's limits (TestThePlanAsStated)."""
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(M, "MODE", "watch"),
+                  mock.patch.object(M, "FREE_TRIGGER_MB", 1024),
+                  mock.patch.object(M, "DEMOTE_MB", 2048),
+                  mock.patch.object(M, "STOP_MB", 4096)):
+            p.start()
+            self.addCleanup(p.stop)
+
 
 class TestThePlanAsStated(unittest.TestCase):
     def test_limits_mode_and_scope_are_the_plan_jack_approved(self):
-        # Jack 2026-12-08 "Yes, build it": free RAM under about 1 GB; demote over about
-        # 2 GB; stop past about 4 GB; watch for a week before it is switched on. Switching
-        # it on (MODE "armed", limits set from the week) updates this test with it.
-        self.assertEqual(M.MODE, "watch")
-        self.assertEqual((M.FREE_TRIGGER_MB, M.DEMOTE_MB, M.STOP_MB), (1024, 2048, 4096))
+        # Jack 2026-12-08 "Yes, build it": "When free memory falls under about 1 GB, any
+        # Python job other than the bots that holds over about 2 GB drops to low priority.
+        # ... Past about 4 GB it gets stopped ... Those limits are guesses for now. I'd set
+        # them from a week of measured job sizes before switching it on".
+        # Switched on 2026-12-16 from the week 12-09..12-16 (10,080 runs, 0 failed; MEASURED):
+        # - stop 3072: largest session job that did not squeeze the box = 2.1 GB (free 832 MB,
+        #   the IMM steady), rounded up; the two that did (5.3 GB, free 231 MB, IMM in RAM
+        #   254 MB; 6.6 GB, free 213 MB, IMM 187 MB, vs a 541 MB median) are stopped.
+        # - demote 1536: half of stop, the floor. What-if: 2 demoted + 2 stopped in 7 days.
+        # - trigger 1024 kept: the one act while the box was comfortable was a demotion.
+        self.assertEqual(M.MODE, "armed")
+        self.assertEqual((M.FREE_TRIGGER_MB, M.DEMOTE_MB, M.STOP_MB), (1024, 1536, 3072))
         self.assertEqual(M.ELIGIBLE, ("session",))
         self.assertIn("incentive_mm.py", M.NEVER_TOUCH)
         self.assertIn("memguard.py", M.NEVER_TOUCH)
@@ -260,7 +280,7 @@ class TestRule(Base):
         self.assertEqual([m[0] for m in acts[0]["members"]], [501])
 
 
-class TestWatchMode(Base):
+class TestWatchMode(WatchBase):
     def test_records_what_it_would_do_once_per_job_and_never_acts(self):
         t = box(py(500, 160192, "replay.py", 9200), py(501, 160192, "mid.py", 2500))
         row, act, mail = self.run1(t, free=300)
@@ -631,7 +651,7 @@ class TestPrune(Base):
         self.assertNotIn("samples_2026-10-02.jsonl", os.listdir(self.tmp))
 
 
-class TestReport(Base):
+class TestReport(WatchBase):
     def test_report_and_what_if(self):
         # an evening like 12/08: a 9.2 GB replay while free RAM sat at 76-700 MB
         for i in range(30):

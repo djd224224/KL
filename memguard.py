@@ -25,9 +25,19 @@ THE RULE (one check a minute, Task Scheduler "KL memguard" -> run_memguard_hidde
   - one past STOP_MB is stopped (its Python children first), largest first; free RAM is
     read again before each further stop, and the stops end once it is back over the
     trigger. Every stop is emailed.
-MODE "watch" (the first week, from 2026-12-08) measures and records what the rule WOULD
-do, and never acts. Switching it on = MODE "armed" plus the three limits set from the
-week's measurement (`python memguard.py report --days 7`), as a reviewed change.
+MODE "watch" (the first week, from 2026-12-08) measured and recorded what the rule WOULD
+do, and never acted. SWITCHED ON 2026-12-16 (MODE "armed"), limits set from the week
+12-09 10:01 ET to 12-16 10:00 ET (`python memguard.py report --days 7`; 10,080 runs, 0
+failed; all MEASURED):
+  - STOP_MB 3072: the largest session job that did not coincide with a squeeze was 2.1 GB
+    (12-15 07:45 ET; free RAM 832 MB, the IMM 470 MB in RAM vs its 541 MB median), rounded
+    up to a whole GB. The two that did squeeze the box would be stopped: 5.3 GB (12-11
+    23:21 ET; free 231 MB, the IMM down to 254 MB in RAM) and 6.6 GB (12-14 22:03 ET; free
+    213 MB, the IMM down to 187 MB). A 12/08-size job (9.2 GB) is stopped too.
+  - DEMOTE_MB 1536: half of STOP_MB, the floor. The week's what-if: 2 demoted (2.7 GB at
+    free 49 MB; the 2.1 GB job), 2 stopped (both squeezes) in 7 days.
+  - FREE_TRIGGER_MB 1024 kept: the only act while the box was comfortable was one demotion,
+    and demotion is cheap.
 
 WHAT IT NEVER TOUCHES. Only lineage "session" is eligible: a process whose nearest
 claude.exe ancestor is a Claude Code session of the desktop app (exe under
@@ -101,10 +111,10 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(HERE, "run-logs", "memguard")
 
-MODE = "watch"              # "watch": measure, record what it would do, never act. "armed": act.
+MODE = "armed"              # switched on 2026-12-16 from the week's measurement ("watch" = record, never act)
 FREE_TRIGGER_MB = 1024      # act only while free RAM is under this
-DEMOTE_MB = 2048            # a session job holding more (private, summed) drops to low priority
-STOP_MB = 4096              # ...and past this it is stopped
+DEMOTE_MB = 1536            # a session job holding more (private, summed) drops to low priority
+STOP_MB = 3072              # ...and past this it is stopped
 DETAIL_MB = 100             # Python processes / session jobs this size or more are recorded one by one
 KEEP_DAYS = 30              # sample files kept; MEMGUARD_KEEP_DAYS overrides (0 = keep all)
 FAIL_ALERT_RUNS = 30        # failed runs in a row before one email
