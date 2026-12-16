@@ -41576,6 +41576,14 @@ class TestComplementLead(unittest.TestCase):
         p = mock.patch.object(imm, "COMP_LEAD_SIBLINGS", True)
         p.start()
         self.addCleanup(p.stop)
+        # ...and the pair is one of Jack's: on the hand list, not the
+        # Elections-category file alone (NEW FAMILIES LEAD ONLY BY OPT-IN,
+        # 2026-12-16, TestBookLead)
+        p = mock.patch.object(imm, "ELECTION_SERIES", imm.ELECTION_SERIES | {"KXFOOLEG"})
+        p.start()
+        self.addCleanup(p.stop)
+        imm._new_family_cache.clear()
+        self.addCleanup(imm._new_family_cache.clear)
 
     def test_wisconsin_assembly_books(self):
         # D's bid side: R's 2,863 offered at 30c back a 70c bid, so the cap is
@@ -45342,6 +45350,7 @@ class TestBookLead(unittest.TestCase):
 
     def _reset(self):
         imm._book_lead.update(usual={}, info={}, comp=frozenset(), loaded=True, saved_at=0.0)
+        imm._new_family_cache.clear()
         try:
             os.remove(imm.book_lead_path())
         except FileNotFoundError:
@@ -45381,7 +45390,8 @@ class TestBookLead(unittest.TestCase):
         self.assertIsNotNone(imm.book_lead_anchor(self.T, self.S, now))
         self._note(now, hours=100)
         self.assertIsNotNone(imm.book_lead_anchor(self.T, self.S, now))
-        with mock.patch.object(imm, "awards_extra_series", return_value=True):
+        with mock.patch.object(imm, "awards_extra_series", return_value=True), \
+                mock.patch.object(imm, "LEAD_NEW_FAMILIES", True):   # (a tag member: opt-in)
             self.assertIsNone(imm.book_lead_anchor(self.T, self.S, now))    # awards: a week
         self._note(now)
         self.assertIsNone(imm.book_lead_anchor(self.T, "X", time.time() + 10 ** 9))
@@ -45431,6 +45441,113 @@ class TestBookLead(unittest.TestCase):
             self.assertFalse(leads("KXGRAMMYNOM-69BDPR-PET", "KXGRAMMYNOM", hours=5 * 24))
             self.assertFalse(leads("KXGRAMMYNOMSOTY-69-APE", "KXGRAMMYNOMSOTY", hours=5 * 24))
             self.assertTrue(leads("KXGRAMMYNOM-69BDPR-PET", "KXGRAMMYNOM", hours=8 * 24))
+
+    def test_new_families_lead_only_by_opt_in(self):
+        """Jack 2026-12-16, on KXBAFTANOM's 200-lot book leads the afternoon the
+        awards enroller added it: "Yes take it off. Leads shouldn't auto apply
+        to new families"."""
+        now = time.time()
+        self._note(now)
+        self._seed(now)
+        AW = "awards auto (awards_extra_series.json)"
+        self.assertTrue(imm.NEW_FAMILY_PATHS <= {n for n, _ok in imm.ADMISSION_PATHS})
+
+        def fresh():
+            imm._new_family_cache.clear()
+
+        # no path admits KXGOOD: not a family at all, it leads as before
+        self.assertIsNone(imm.new_family_paths(self.T, now))
+        self.assertAlmostEqual(imm.book_lead_anchor(self.T, self.S, now), 50.0)
+        imm._new_family_logged.discard(self.S)
+        lines = []
+        with mock.patch.object(imm, "awards_extra_series", return_value=True), \
+                mock.patch.object(imm, "log", lines.append):
+            fresh()
+            # the awards enroller's file alone admits it: a NEW FAMILY, no book lead
+            self.assertEqual(imm.new_family_paths(self.T, now), (AW,))
+            self.assertIsNone(imm.book_lead_anchor(self.T, self.S, now))
+            self.assertIsNone(imm.fair_lead_fair_c(self.T, self.S, now))
+            self.assertIsNone(imm.book_lead_anchor(self.T, self.S, now))
+            self.assertEqual(len(lines), 1)                     # logged once a series
+            self.assertIn("book lead: KXGOOD takes none -- a new family (awards auto", lines[0])
+            # cached two minutes
+            with mock.patch.object(imm, "ALLOW_SERIES", {self.S}):
+                self.assertEqual(imm.new_family_paths(self.T, now + 60), (AW,))
+                self.assertIsNone(imm.new_family_paths(self.T, now + 121))   # re-read: Jack's
+            # Jack's own list or a code family admits it too: it leads
+            with mock.patch.object(imm, "ALLOW_SERIES", {self.S}):
+                fresh()
+                self.assertAlmostEqual(imm.book_lead_anchor(self.T, self.S, now), 50.0)
+            with mock.patch.object(imm, "family_series_allowed", return_value=True):
+                fresh()
+                self.assertAlmostEqual(imm.book_lead_anchor(self.T, self.S, now), 50.0)
+            # the opt-in, by series prefix, and the switch
+            with mock.patch.object(imm, "LEAD_NEW_FAMILY_OK", ("KXGO",)):
+                fresh()
+                self.assertAlmostEqual(imm.book_lead_anchor(self.T, self.S, now), 50.0)
+            with mock.patch.object(imm, "LEAD_NEW_FAMILIES", True):
+                fresh()
+                self.assertAlmostEqual(imm.book_lead_anchor(self.T, self.S, now), 50.0)
+            fresh()
+            self.assertIsNone(imm.book_lead_anchor(self.T, self.S, now))
+        # every enroller's file, each alone
+        for name in ("league_auto_entry", "nfl_auto_entry"):
+            with mock.patch.object(imm, name, return_value={"parent": "X"}):
+                fresh()
+                self.assertIsNotNone(imm.new_family_paths(self.T, now), name)
+                self.assertIsNone(imm.book_lead_anchor(self.T, self.S, now), name)
+        for name in ("graduate_auto_series", "politics_auto_series", "quote_trial_series",
+                     "shape_auto_series", "mention_auto_series"):
+            with mock.patch.object(imm, name, return_value=True):
+                fresh()
+                self.assertIsNotNone(imm.new_family_paths(self.T, now), name)
+        with mock.patch.object(imm, "EXTRA_ALLOW_SERIES", {self.S}):
+            fresh()
+            self.assertEqual(imm.new_family_paths(self.T, now),
+                             ("enroller file (extra_allow_series.json)",))
+        # the election family by the Elections-category file alone is new;
+        # by the hand list it is Jack's
+        with mock.patch.object(imm, "ELECTION_ALLOW", True), \
+                mock.patch.object(imm, "ELECTION_EXTRA_SERIES", {self.S}):
+            fresh()
+            self.assertEqual(imm.new_family_paths(self.T, now),
+                             ("election family (Elections-category file)",))
+            with mock.patch.object(imm, "ELECTION_SERIES", frozenset({self.S})):
+                fresh()
+                self.assertIsNone(imm.new_family_paths(self.T, now))
+        # the AS test: a daily pick is new, a hand-named family (Billboard) is Jack's
+        with mock.patch.object(imm, "astest_new_series", return_value=True), \
+                mock.patch.object(imm, "astest_pick_event_ok", return_value=True):
+            fresh()
+            self.assertEqual(imm.new_family_paths(self.T, now), ("AS test",))
+            with mock.patch.object(imm, "astest_member_family", return_value="BB"):
+                fresh()
+                self.assertIsNone(imm.new_family_paths(self.T, now))
+        fresh()
+
+    def test_a_new_family_takes_no_ladder_lead_but_keeps_a_model(self):
+        now = time.time()
+        self._note(now)
+        self._seed(now)
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        lad = [self.T, self.T + "9"]
+        with mock.patch.object(imm, "COMP_LEAD_MODE", "on"), \
+                mock.patch.object(imm, "awards_extra_series", return_value=True):
+            bot._ladders = {t: lad for t in lad}
+            with mock.patch.object(imm, "LEAD_NEW_FAMILIES", True):
+                imm._new_family_cache.clear()
+                self.assertEqual(bot._lead_source(self._meta()), "comp")
+            imm._new_family_cache.clear()
+            self.assertIsNone(bot._lead_source(self._meta()))       # no ladder, no book lead
+            self.assertEqual(bot._comp_lead(self._meta(), self.YES, self.NO), (None, None))
+            bot._ladders = {}
+            self.assertIsNone(bot._lead_source(self._meta()))
+            # a model's fair lead stays: a model names its series by hand
+            with mock.patch.object(imm, "fair_lead_series", return_value=True), \
+                    mock.patch.object(imm, "fair_model_c", return_value=50.0):
+                self.assertEqual(bot._lead_source(self._meta()), "fair")
+        imm._new_family_cache.clear()
+        self.assertEqual(bot._lead_source(self._meta()), "fair")    # not a family: its book
 
     def test_sampling_every_15_minutes_and_the_saved_history(self):
         now = float(int(time.time()))        # (a sample's time is stored rounded)

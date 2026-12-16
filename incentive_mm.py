@@ -17483,6 +17483,92 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
 )
 
 
+# NEW FAMILIES LEAD ONLY BY OPT-IN (Jack 2026-12-16, on KXBAFTANOM's 200-lot
+# book leads the afternoon the awards enroller added it: "Yes take it off.
+# Leads shouldn't auto apply to new families"). A NEW FAMILY is a series that
+# an enroller's file admits and nothing of Jack's does: every admission path
+# (ADMISSION_PATHS) that admits the market is one of NEW_FAMILY_PATHS -- or
+# the election family by the Elections-category file alone -- and no hand
+# list names it (info_risk_hand_listed). Its markets take no SHAPE lead: no
+# BOOK LEAD (_book_lead_static_ok) and no ladder or complement lead
+# (_lead_source). A model's FAIR LEAD stays: a model lists its series by
+# hand, which is the opt-in. A member of one of Jack's code families (the
+# CC / FT suffixes, first snow, far CPI, the Vercel family, ...) leads as
+# before, whatever file also lists it. In the week to 12/16, 17 such series
+# took book or ladder leads: KXBAFTANOM (194 markets at 200 on its first
+# afternoon), KXSAGNOM, KXNHLSEASONPPTS / GOALS, KXVOTEFARMBILLS,
+# KXISRDRAFTBASICLAW, KXSBSETLISTS, KXAIHALT, KXHORMUZPEAK and eight more.
+# Opt one in by series prefix in IMM_LEAD_NEW_FAMILY_OK, or name it in a
+# hand list; IMM_LEAD_NEW_FAMILIES=on lets every new family lead again.
+NEW_FAMILY_PATHS = frozenset({
+    "enroller file (extra_allow_series.json)",
+    "NFL auto (nfl_auto_series.json)",
+    "league auto (league_auto_series.json)",
+    "awards auto (awards_extra_series.json)",
+    "graduate auto (graduate_auto_series.json)",
+    "mention auto (mention_auto_series.json)",
+    "Politics auto (politics_auto_series.json)",
+    "AS test",          # (the daily picks: its hand-named families are hand listed)
+    "QUOTE trial (quote_trials.json)",
+    "shape join (shape_auto_series.json)",
+})
+LEAD_NEW_FAMILIES = os.environ.get("IMM_LEAD_NEW_FAMILIES", "off").strip().lower() == "on"
+LEAD_NEW_FAMILY_OK: Tuple[str, ...] = tuple(
+    p.strip().upper() for p in os.environ.get("IMM_LEAD_NEW_FAMILY_OK", "").split(",")
+    if p.strip())
+NEW_FAMILY_CACHE_S = 120.0
+_new_family_cache: Dict[str, Tuple[float, Optional[Tuple[str, ...]]]] = {}
+_new_family_logged: Set[str] = set()
+
+
+def election_extra_only(series: str) -> bool:
+    """In the election family by the Elections-category file alone (not
+    ELECTION_SERIES, not a name pattern)?"""
+    return (series in ELECTION_EXTRA_SERIES and series not in ELECTION_SERIES
+            and not any(p.fullmatch(series) for p in ELECTION_SERIES_PATTERNS))
+
+
+def new_family_paths(ticker: str, now_ts: Optional[float] = None
+                     ) -> Optional[Tuple[str, ...]]:
+    """The enroller paths that alone admit `ticker` while its series is a NEW
+    FAMILY not opted into leads; None for one of Jack's families, an opt-in,
+    the switch on, or a market no path admits. Cached NEW_FAMILY_CACHE_S."""
+    if LEAD_NEW_FAMILIES:
+        return None
+    series = ticker.split("-")[0]
+    if LEAD_NEW_FAMILY_OK and series.startswith(LEAD_NEW_FAMILY_OK):
+        return None
+    now_ts = time.time() if now_ts is None else now_ts
+    hit = _new_family_cache.get(ticker)
+    if hit is not None and 0.0 <= now_ts - hit[0] < NEW_FAMILY_CACHE_S:
+        return hit[1]
+    out: Optional[Tuple[str, ...]] = None
+    paths = [name for name, ok in ADMISSION_PATHS if ok(series, ticker)]
+    if paths and info_risk_hand_listed(series) is None:
+        auto = [n if n != "election family" else "election family (Elections-category file)"
+                for n in paths if n in NEW_FAMILY_PATHS
+                or (n == "election family" and election_extra_only(series))]
+        if len(auto) == len(paths):
+            out = tuple(auto)
+    _new_family_cache[ticker] = (now_ts, out)
+    return out
+
+
+def new_family_lead_ok(ticker: str, now_ts: Optional[float] = None,
+                       kind: str = "lead") -> bool:
+    """May `ticker` take a shape lead (book, ladder, complement)? Not in a NEW
+    FAMILY (new_family_paths); logged once per series."""
+    paths = new_family_paths(ticker, now_ts)
+    if paths is None:
+        return True
+    series = ticker.split("-")[0]
+    if series not in _new_family_logged:
+        _new_family_logged.add(series)
+        log(f"[IMM] {kind}: {series} takes none -- a new family ({'; '.join(paths)}) "
+            f"leads only once Jack opts it in (IMM_LEAD_NEW_FAMILY_OK)")
+    return False
+
+
 def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
                      tag: str = "[IMM]") -> None:
     """Every file the bot hot-reloads, in its order: the call-time overrides
@@ -40088,7 +40174,7 @@ def book_lead_awards(series: str) -> bool:
 
 def _book_lead_static_ok(ticker: str, series: str, now_ts: float) -> bool:
     """Everything but the touch: the switch, the series, the lists, the 24h
-    volume and the time to the decision."""
+    volume, the time to the decision and the family (no NEW FAMILY)."""
     if BOOK_LEAD_MODE != "on" or FAIR_LEAD_MODE not in ("on", "dry") or LADDER_MODE != "atref":
         return False
     if in_fair_lead_series(series) or series.startswith(LEAD_OFF_SERIES) \
@@ -40106,7 +40192,10 @@ def _book_lead_static_ok(ticker: str, series: str, now_ts: float) -> bool:
     if info is None or info[0] is None or info[0] > BOOK_LEAD_MAX_VOL24:
         return False
     need_h = BOOK_LEAD_AWARDS_MIN_HOURS if book_lead_awards(series) else BOOK_LEAD_MIN_HOURS
-    return info[1] is None or info[1] - now_ts >= need_h * 3600.0
+    if info[1] is not None and info[1] - now_ts < need_h * 3600.0:
+        return False
+    # NEW FAMILIES LEAD ONLY BY OPT-IN (Jack 2026-12-16)
+    return new_family_lead_ok(ticker, now_ts, "book lead")
 
 
 def book_lead_sample(ticker: str, series: str, ext_bid: Optional[float],
@@ -52760,6 +52849,8 @@ class IncentiveMarketMaker:
         if self._comp_linked(meta.ticker) and comp_lead_series(meta.series):
             if meta.ticker in self._comp_groups and not COMP_LEAD_SIBLINGS:
                 return None         # SIBLING LEADS OFF: no complement, no book lead
+            if not new_family_lead_ok(meta.ticker, now_ts, "ladder / complement lead"):
+                return None         # NEW FAMILIES LEAD ONLY BY OPT-IN (2026-12-16)
             return "comp"
         # BOOK LEAD: a wide, quiet book leads off its own usual middle
         if not fair_lead_series(meta.series) and \
@@ -65765,6 +65856,14 @@ class IncentiveMarketMaker:
                f"one of these leads neither off a model fair nor off its ladder's or "
                f"siblings' books; its rungs, locks and lock jobs as before"
                if LEAD_OFF_SERIES else "none -- every series in a lead's scope leads"))
+        log("new-family leads (2026-12-16): "
+            + ("ON -- IMM_LEAD_NEW_FAMILIES=on: a series an enroller's file alone admits "
+               "takes book, ladder and complement leads like any other" if LEAD_NEW_FAMILIES
+               else "opt-in -- a series an enroller's file alone admits ("
+               + "; ".join(sorted(NEW_FAMILY_PATHS)) + "; the Elections-category file) "
+               "takes no book lead and no ladder or complement lead; a model's fair lead "
+               "stays; opted in: " + (", ".join(LEAD_NEW_FAMILY_OK) or "none")
+               + " (IMM_LEAD_NEW_FAMILY_OK); IMM_LEAD_NEW_FAMILIES=on lets them all lead"))
         log("rt floor boost (2026-11-01): "
             + (f"on -- a KXRT market short of the payout bar at its own size rests "
                f"x1.5 to x{RT_FLOOR_BOOST_MAX:g} of it, the smallest step that clears "
