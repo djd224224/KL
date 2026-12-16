@@ -38093,6 +38093,39 @@ class TestAwardsByKalshiTag(unittest.TestCase):
         imm.SERIES_OVERRIDES.pop("KXGOODREADS", None)
         self.assertFalse(imm.awards_auto_rules("KXGOODREADS"))
 
+    def test_sag_and_bafta_quote_up_to_10_an_event(self):
+        # Jack 2026-12-15: "quote up to 10 on each" -- KXSAGNOM, KXBAFTANOM and
+        # KXSAGAWARD, tag members, at 10 an event; every other member keeps 5
+        self.assertEqual(imm.AWARDS_EVENT_TOP_N_SERIES,
+                         {"KXSAGNOM": 10, "KXBAFTANOM": 10, "KXSAGAWARD": 10})
+        self.assertIn("AWARDS_EVENT_TOP_N_SERIES", imm._CONFIG_CODE_KNOBS)
+        three = ("KXSAGNOM", "KXBAFTANOM", "KXSAGAWARD")
+        self._write(list(three) + ["KXGAMEAWARDS", "KXBAFTA"])
+        for s in three + ("KXGAMEAWARDS", "KXBAFTA"):
+            imm.SERIES_OVERRIDES.pop(s, None)
+            imm.ensure_family_override(s)
+            self.assertTrue(imm.awards_auto_rules(s), s)
+        for s in three:
+            self.assertEqual(imm.event_top_n_for(s), 10, s)
+        self.assertEqual(imm.event_top_n_for("KXGAMEAWARDS"), 5)
+        self.assertEqual(imm.event_top_n_for("KXBAFTA"), 5)     # the winners: not asked
+        # scaled like every cap
+        with mock.patch.object(imm, "EVENT_TOP_N_MULT", 2.0):
+            self.assertEqual(imm.event_top_n_for("KXSAGNOM"), 20)
+        # IMM_AWARDS_EVENT_TOP_N_SERIES="": back on the 5
+        with mock.patch.object(imm, "AWARDS_EVENT_TOP_N_SERIES", imm._parse_awards_top_n("")):
+            for s in three:
+                self.assertEqual(imm.event_top_n_for(s), 5, s)
+        # a series off the awards file takes no cap of ours from the map
+        self._write(["KXGAMEAWARDS"])
+        imm.SERIES_OVERRIDES.pop("KXSAGNOM", None)
+        self.assertFalse(imm.awards_auto_rules("KXSAGNOM"))
+        self.assertEqual(imm.event_top_n_for("KXSAGNOM"), 0)
+        self.assertEqual(imm._parse_awards_top_n(" KXA:3 , KXB:0 "), {"KXA": 3, "KXB": 0})
+        for bad in ("KXA", ":3", "KXA:x", "KXA:3:4"):
+            with self.assertRaises(ValueError):
+                imm._parse_awards_top_n(bad)
+
     def test_golden_globes_and_critics_choice_x1(self):
         # Jack 2026-11-29: "increase golden globes and critics choice to 3x
         # and 4x, from it's 2x and 3x" -- they were x1 and x2 -- then the

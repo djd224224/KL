@@ -5111,6 +5111,9 @@ def event_top_n_for(series: str) -> int:
             # KXGOODREADS: every finalist, 0 = uncapped (2026-11-26,
             # GOODREADS_EVENT_TOP_N)
             return _scaled_top_n(GOODREADS_EVENT_TOP_N)
+        if series in AWARDS_EVENT_TOP_N_SERIES:
+            # its own cap (2026-12-15: SAG + BAFTA up to 10 an event)
+            return _scaled_top_n(AWARDS_EVENT_TOP_N_SERIES[series])
         # an awards family member by Kalshi tag (2026-10-12): the award
         # shows' cap (5 per event since 2026-11-06)
         return _scaled_top_n(AWARDS_AUTO_EVENT_TOP_N)
@@ -9536,6 +9539,28 @@ AWARDS_AUTO_PARENT = "KXAWARDSAUTO"
 # 5 since 2026-11-06 (Jack: "open up to 5 event cap"), with the award
 # shows' EVENT_TOP_N entries; 3 from 2026-10-12
 AWARDS_AUTO_EVENT_TOP_N = _env_int("IMM_AWARDS_AUTO_EVENT_TOP_N", 5)
+# SAG + BAFTA UP TO 10 AN EVENT (Jack 2026-12-15: "quote up to 10 on each",
+# on KXSAGNOM, KXBAFTANOM, KXSAGAWARD -- 13, 26 and 11 events of ~20
+# nominees, programs 12/16-12/20 ET): a tag member named here takes its own
+# per-event cap in place of AWARDS_AUTO_EVENT_TOP_N (0 = uncapped; scaled by
+# EVENT_TOP_N_MULT like every cap). 'SERIES:N,...', exact series names.
+# IMM_AWARDS_EVENT_TOP_N_SERIES="" puts all three back on the 5.
+def _parse_awards_top_n(spec: str) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for part in (p.strip() for p in spec.split(",") if p.strip()):
+        try:
+            series, n_s = part.split(":")
+            series = series.strip()
+            if not series:
+                raise ValueError
+            out[series] = int(n_s)
+        except ValueError:
+            raise ValueError(f"bad IMM_AWARDS_EVENT_TOP_N_SERIES part: {part!r}")
+    return out
+
+
+AWARDS_EVENT_TOP_N_SERIES = _parse_awards_top_n(os.environ.get(
+    "IMM_AWARDS_EVENT_TOP_N_SERIES", "KXSAGNOM:10,KXBAFTANOM:10,KXSAGAWARD:10"))
 AWARDS_EXCLUDE = frozenset(
     s.strip() for s in os.environ.get("IMM_AWARDS_EXCLUDE", "").split(",")
     if s.strip())
@@ -20753,6 +20778,7 @@ _CONFIG_CODE_KNOBS = (
     "AWARDS_REVEAL_SIZE_MULT", "AWARDS_REVEAL_DAYS", "AWARDS_KALSHI_DATED_MIN_DAYS",
     # awards by Kalshi tag (2026-10-12)
     "AWARDS_AUTO", "AWARDS_AUTO_EVENT_TOP_N", "AWARDS_EXCLUDE",
+    "AWARDS_EVENT_TOP_N_SERIES",  # SAG + BAFTA up to 10 an event (2026-12-15)
     # graduate families by Kalshi metadata (2026-10-12)
     "GRADUATE_AUTO", "GRADUATE_AUTO_EXCLUDE",
     # single-event mentions by Kalshi category (2026-10-13)
