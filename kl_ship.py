@@ -32,10 +32,26 @@ the file changes and restarts only in ET minute 50-05 while hourly temp is quote
 landing every bot change in the same 5 minutes makes it ONE restart an hour for
 everything landed that hour, from every session. Then:
   incentive_mm.py changed        -> the bot restarts itself at the safe window;
-  only a module it imports       -> restart_imm.ps1 (python relaunch, book handed over);
+  only a module it loaded        -> the same, while the running bot watches its modules
+                                    (bot_modules.json, below); else restart_imm.ps1
+                                    (python relaunch, book handed over);
   the launcher changed           -> restart_imm.ps1 -Task (a code-change exit keeps the
                                     launcher's old env: the 2026-08-01 gotcha).
 --no-restart lands and prints the restart to run instead.
+
+THE BOT SAYS WHAT IT LOADED (2026-12-16). The landing of e9341b8 changed four weather modules;
+restart_imm.ps1 could not see the bot (its task runs S4U, in session 0, since 12/15), logged "no
+incentive_mm process found - nothing to kill" and exited 0, so this tool read the landing OK
+while the bot ran the old code. And bot_modules() knows only the modules incentive_mm.py names:
+46 of the 92 repo modules reachable through them (nbm_text.py among them) landed as "not the
+bot". Now the bot's code-change exit watches every repo module it has loaded, and the live bot
+writes run-logs/incentive-mm/bot_modules.json (its pid, module_watch, the modules). While that
+pid is a live python, its modules count as bot files and a change to one is "self": no script
+has to reach the bot. A module incentive_mm.py imports that the running bot has not loaded yet is
+"load": no restart, since the bot reads the new code the first time it imports it; it still lands
+in the window's batch with its tests, and `watch` checks the log without waiting for a start. A
+missing file, a gone pid or module_watch false (IMM_EXIT_ON_MODULE_CHANGE=0) is the old way:
+incentive_mm.py's own imports, and restart_imm.ps1.
 
 THE WINDOW BATCH (Jack 2026-12-10: "Yes, build C"). A bot change landed with --tests
 "MODULES" (the test modules P7 runs for it) joins the window's queue instead of racing the
@@ -116,6 +132,7 @@ WINDOW_FIRST_MIN, WINDOW_LAST_MIN = 50, 54
 BOT_SOURCE = "incentive_mm.py"
 LAUNCHER_FILES = ("run_incentive_mm.ps1", "run_incentive_mm_hidden.vbs")
 RESTART_SCRIPT = "restart_imm.ps1"
+BOT_MODULES_FILE = "bot_modules.json"   # THE BOT SAYS WHAT IT LOADED (incentive_mm.py writes it)
 REMOTE, BRANCH = "origin", "main"
 
 EXIT_OK, EXIT_REFUSED, EXIT_FAILED, EXIT_TIMEOUT = 0, 2, 3, 4
@@ -319,15 +336,58 @@ def next_window_start(t: datetime) -> datetime:
 
 # ---------------------------------------------------------------- check / land
 
-def restart_of(touched: set, mods: set) -> str:
-    """The restart a change to `touched` needs (`mods`: the repo modules the bot imports)."""
+def restart_of(touched: set, mods: set, self_watch: bool = False,
+               loaded: Optional[set] = None) -> str:
+    """The restart a change to `touched` needs (`mods`: the repo modules the bot imports;
+    `self_watch`: the running bot restarts itself when a module it loaded changes, and
+    `loaded` names those modules)."""
     if touched & set(LAUNCHER_FILES):
         return "task"
     if BOT_SOURCE in touched:
         return "self"
-    if touched & mods:
+    if not touched & mods:
+        return "none"
+    if not self_watch:
         return "python"
-    return "none"
+    return "self" if touched & (loaded or set()) else "load"
+
+
+def _pid_is_python(pid: int) -> bool:
+    """Is `pid` a running python? tasklist lists every session's processes, an S4U bot's
+    in session 0 included (Win32_Process does too; only its command line is hidden)."""
+    if os.name != "nt":
+        return False
+    try:
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    first = (r.stdout or "").strip().split(",")[0].strip('"').lower()
+    return first.startswith("python")
+
+
+def live_bot(repo: str, pid_alive: Optional[Callable[[int], bool]] = None) -> Optional[Dict]:
+    """THE BOT SAYS WHAT IT LOADED: the running bot's bot_modules.json (its pid, module_watch,
+    the repo modules it loaded), or None when there is none, it can't be read, or the run that
+    wrote it is gone (its pid no longer a running python). Read-only."""
+    path = os.path.join(repo, "run-logs", "incentive-mm", BOT_MODULES_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        pid = int(d["pid"])
+        mods = [str(m) for m in d.get("modules") or []]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not (pid_alive or _pid_is_python)(pid):
+        return None
+    return {"pid": pid, "module_watch": d.get("module_watch") is True, "modules": mods,
+            "run_id": d.get("run_id")}
+
+
+def live_modules(live: Optional[Dict]) -> set:
+    """The repo modules the running bot says it loaded (live_bot), as file names."""
+    return {m for m in (live or {}).get("modules", []) if m.endswith(".py") and "/" not in m
+            and "\\" not in m and m != BOT_SOURCE}
 
 
 def change_files(repo: str, sha: str) -> Dict:
@@ -341,7 +401,10 @@ def change_files(repo: str, sha: str) -> Dict:
         if st:
             c.get({"A": "added", "D": "deleted"}.get(st[0], "modified")).append(path)
     touched = set(c["added"] + c["modified"] + c["deleted"])
-    c["restart"] = restart_of(touched, bot_modules(repo, sha) | bot_modules(repo, head))
+    live = live_bot(repo)
+    loaded = live_modules(live)
+    c["restart"] = restart_of(touched, bot_modules(repo, sha) | bot_modules(repo, head) | loaded,
+                              bool(live and live["module_watch"]), loaded)
     return c
 
 
@@ -409,16 +472,21 @@ def plan_landing(repo: str, sha: str, allow_delete: bool = False) -> Dict:
         elif live_hash(repo, f) != blob_of(repo, head, f):
             no(f"{f} has uncommitted changes in the live tree")
     touched = set(p["added"] + p["modified"] + p["deleted"])
-    mods = bot_modules(repo, full) | bot_modules(repo, head)
+    live = live_bot(repo)
+    loaded = live_modules(live)
+    mods = bot_modules(repo, full) | bot_modules(repo, head) | loaded
     p["bot_files"] = sorted(touched & ({BOT_SOURCE} | set(LAUNCHER_FILES) | mods))
-    p["restart"] = restart_of(touched, mods)
+    p["restart"] = restart_of(touched, mods, bool(live and live["module_watch"]), loaded)
     p["wave_skill"] = wave_skill_check(repo, head, full, touched)
     return p
 
 
 RESTART_TEXT = {
     "none": "none needed (the bot's code is unchanged)",
-    "self": "the bot restarts itself at its safe window (incentive_mm.py changed)",
+    "self": ("the bot restarts itself at its safe window (incentive_mm.py changed, or a "
+             "module the running bot loaded: its module watch)"),
+    "load": ("no restart: the running bot has not loaded the changed module(s) yet and reads "
+             "the new code the first time it imports them"),
     "python": f"{RESTART_SCRIPT} (a module the bot imports changed)",
     "task": f"{RESTART_SCRIPT} -Task (the launcher changed)",
 }
@@ -1733,7 +1801,7 @@ def watch(repo: str, sha: str, *, since: Optional[datetime] = None, minutes: flo
     if since is None:
         since = (_parse_ts(land_row.get("ts")) if land_row else None) or (clock() - timedelta(minutes=minutes))
     if expect_restart is None:
-        expect_restart = (land_row or {}).get("restart", "self") != "none"
+        expect_restart = (land_row or {}).get("restart", "self") not in ("none", "load")
     deadline = clock() + timedelta(minutes=minutes)
     rec = None
     if expect_restart:

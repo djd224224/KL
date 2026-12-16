@@ -62,6 +62,15 @@ $global:TaskStopped = $false
 $global:HandoverAfter = 0       # sleeps before the bot hands over once asked
 $global:RelaunchAs = $null      # the launcher's relaunch: a fresh bot python right after a handover
 $global:RelaunchPid = 0
+$global:Unreadable = @()        # python pids whose command line this shell can't read (S4U)
+function Get-UnreadablePythons {
+    @($global:Unreadable | ForEach-Object { [pscustomobject]@{ ProcessId = $_; Name = 'python.exe'; CommandLine = '' } })
+}
+function Set-Heartbeat([int]$Ago) {
+    $at = (Get-Date).ToUniversalTime().AddSeconds(-$Ago).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    Set-Content -Path (Join-Path $Dir 'status_incentive_mm.json') -Encoding Ascii `
+        -Value ('{"bot": "incentive_mm", "mode": "LIVE", "updated_at": "' + $at + '", "selected": {}}')
+}
 function Get-ImmChain {
     if ($global:ChainFails -and $global:TaskStopped) { $script:ProcReadFailed = $true; return @() }
     $script:ProcReadFailed = $false
@@ -192,6 +201,36 @@ switch ($Scenario) {
         [void]$global:Procs.Add((P 200 'python.exe' 3))
         [void]$global:Procs.Add((P 201 'python.exe' 3))
     }
+    'main_unseen' {
+        # 12/16 13:52:54Z: the S4U bot (pid 164884) is up, its heartbeat fresh, and this
+        # shell reads its command line empty -- the read finds no bot
+        $global:Unreadable = @(164884)
+        Set-Heartbeat 12
+    }
+    'main_unseen_task' {
+        $Task = $true
+        $global:Unreadable = @(164884)
+        Set-Heartbeat 12
+    }
+    'main_relaunch_gap' {
+        # the bot just handed over and exited; the launcher relaunches in ~30 s
+        Set-Heartbeat 12
+    }
+    'main_down' {
+        # a python nobody can read, but no heartbeat for 15 minutes: the bot is down
+        $global:Unreadable = @(5150)
+        Set-Heartbeat 900
+    }
+    'main_unkillable' {
+        $global:HandsOver = $false
+        $HandoffWaitSecs = 1
+        $global:Unkillable = @(200)
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'main_handoff' {
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
     'sweep_reads_fail' {
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
         [void]$global:Procs.Add((P 200 'python.exe' 3))
@@ -199,7 +238,9 @@ switch ($Scenario) {
     }
 }
 $ret = $null
-if ($Scenario -like 'direct_*') { $ret = Invoke-BotHandoff -Pids @(200) } else { Invoke-TaskRestart }
+if ($Scenario -like 'direct_*') { $ret = Invoke-BotHandoff -Pids @(200) }
+elseif ($Scenario -like 'main_*') { Invoke-Restart }
+else { Invoke-TaskRestart }
 $log = ''
 if (Test-Path $LogPath) { $log = [System.IO.File]::ReadAllText($LogPath) }
 @{ events = @($global:Events); left = @($global:Procs | ForEach-Object { $_.ProcessId });
@@ -358,6 +399,71 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertTrue(r["hold_after"])
         with open(os.path.join(self.dir, "restart_in_progress.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["pid"], 99999)
+
+
+@unittest.skipUnless(shutil.which("powershell"), "needs Windows PowerShell")
+class TestTheRestartRun(unittest.TestCase):
+    """A BOT THIS SHELL CANNOT SEE IS NEVER "NO BOT" (2026-12-16). kl_ship's landing of e9341b8
+    ran this script while the bot ran S4U in session 0: it found "no incentive_mm process",
+    exited 0, and the bot quoted on the old code. Invoke-Restart, the script's own run, under
+    the same simulation."""
+
+    setUp = TestTaskRestartHandover.setUp
+    run_raw = TestTaskRestartHandover.run_raw
+
+    def run_main(self, scenario):
+        p = self.run_raw(scenario)
+        log_path = os.path.join(self.dir, "restart-imm.log")
+        log = ""
+        if os.path.exists(log_path):
+            with open(log_path, encoding="utf-8-sig") as f:
+                log = f.read()
+        return p.returncode, log, p
+
+    def test_a_bot_this_shell_cannot_see_is_refused_not_called_gone(self):
+        rc, log, p = self.run_main("main_unseen")
+        self.assertEqual(rc, 1, p.stdout + p.stderr)
+        self.assertIn("python pid 164884 can't be read here", log)
+        self.assertIn("Nothing was restarted", log)
+        self.assertNotIn("nothing to kill", log)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_handoff_request.json")))
+
+    def test_task_mode_refuses_before_it_touches_the_task(self):
+        rc, log, p = self.run_main("main_unseen_task")
+        self.assertEqual(rc, 1, p.stdout + p.stderr)
+        self.assertIn("can't be read here", log)
+        # no hold written, no kill, no stop: holds.txt records every one of them
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "holds.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
+
+    def test_with_nothing_hidden_no_bot_is_the_relaunch_gap_as_before(self):
+        rc, log, p = self.run_main("main_relaunch_gap")
+        self.assertEqual(rc, 0, p.stdout + p.stderr)
+        self.assertIn("no incentive_mm process found - nothing to kill", log)
+
+    def test_a_stale_heartbeat_is_a_down_bot_as_before(self):
+        rc, log, p = self.run_main("main_down")
+        self.assertEqual(rc, 0, p.stdout + p.stderr)
+        self.assertIn("nothing to kill", log)
+
+    def test_a_kill_that_did_not_kill_is_a_failure(self):
+        rc, log, p = self.run_main("main_unkillable")
+        self.assertEqual(rc, 1, p.stdout + p.stderr)
+        self.assertIn("killing incentive_mm python (pid 200)", log)
+        self.assertIn("! bot python pid 200 may still be running after its kill (still listed)", log)
+
+    def test_a_bot_that_hands_over_is_still_exit_0(self):
+        rc, log, p = self.run_main("main_handoff")
+        self.assertEqual(rc, 0, p.stdout + p.stderr)
+        self.assertIn("bot exited and handed its book over", log)
+
+    def test_the_mirrors_start_outside_the_run_the_tests_call(self):
+        with open(SCRIPT, encoding="utf-8-sig") as f:
+            s = f.read()
+        body = s[s.index("function Invoke-Restart {"):s.index("if ($LibraryOnly) { return }")]
+        self.assertNotIn("Start-MirrorRestarts", body)
+        tail = s[s.index("if ($LibraryOnly) { return }"):]
+        self.assertLess(tail.index("Start-MirrorRestarts"), tail.index("Invoke-Restart"))
 
 
 if __name__ == "__main__":

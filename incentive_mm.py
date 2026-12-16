@@ -20872,6 +20872,85 @@ try:
 except OSError:
     _SOURCE_MTIME = 0.0
 
+# EVERY MODULE IT LOADED RESTARTS IT TOO (2026-12-16). The code-change exit above watched this
+# file alone, so a landing that changed only a module the bot imports needed restart_imm.ps1 to
+# bounce the bot -- and since the task runs S4U (12/15 22:52Z) that script could not see it:
+# kl_ship's landing of e9341b8 (four weather modules, 12/16 13:52:54Z) logged "no incentive_mm
+# process found - nothing to kill", exited 0 and read OK, and the bot quoted on the old weather
+# code until this file's mtime was bumped by hand at 13:55:49Z. kl_ship also knew only the
+# modules this file imports by name: 46 of the 92 repo modules reachable through them (nbm_text
+# among them) would have landed with no restart at all. Now the exit watches every module this
+# process has loaded from the repo folder (a top-level .py beside this file, in sys.modules),
+# with the same 60 s settle -- counted from the NEWEST changed file, so a multi-file landing is
+# whole before the preflight imports it -- the same hourly-temp window and the same handoff,
+# whatever started the bot and whoever landed the change. A module's mtime is taken when main()
+# starts (everything imported at load) or, for one imported later inside a function, the first
+# time the check sees it. bot_modules.json (write_bot_modules) tells kl_ship which modules those
+# are and that a change to one restarts the bot. IMM_EXIT_ON_MODULE_CHANGE=0 watches this file
+# alone again; kl_ship then goes back to restart_imm.ps1 for a module change.
+EXIT_ON_MODULE_CHANGE = os.environ.get("IMM_EXIT_ON_MODULE_CHANGE", "1") == "1"
+_REPO_DIR = os.path.normcase(os.path.dirname(_SOURCE_PATH))
+_MODULE_MTIMES: Dict[str, float] = {}      # path -> the mtime of the code this run loaded
+_CODE_CHANGED: List[str] = []              # the files the last due exit found changed
+BOT_MODULES_FILE = "bot_modules.json"
+# only the live bot writes it (main() --live); never an importer or a test
+_BOT_MODULES_WRITE = False
+_bot_modules_written: Optional[Tuple[str, ...]] = None
+
+
+def repo_module_paths() -> List[str]:
+    """Every module this process loaded from the repo folder itself (a top-level .py beside
+    this file), this file left out."""
+    out = []
+    for m in list(sys.modules.values()):
+        f = getattr(m, "__file__", None)
+        if not isinstance(f, str) or not f.endswith(".py"):
+            continue
+        p = os.path.abspath(f)
+        if os.path.normcase(os.path.dirname(p)) == _REPO_DIR \
+                and os.path.normcase(p) != os.path.normcase(_SOURCE_PATH):
+            out.append(p)
+    return out
+
+
+def note_repo_modules(mtimes: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """The on-disk mtime of each loaded repo module (`mtimes`: given, for tests); a module
+    seen for the first time is judged against the mtime it has now."""
+    if mtimes is None:
+        mtimes = {}
+        for p in repo_module_paths():
+            try:
+                mtimes[p] = os.path.getmtime(p)
+            except OSError:
+                pass                    # gone from disk: no new code to load
+    for p, mt in mtimes.items():
+        _MODULE_MTIMES.setdefault(p, mt)
+    return mtimes
+
+
+def write_bot_modules() -> None:
+    """bot_modules.json in STATUS_DIR, rewritten when the set of loaded repo modules grows:
+    this run's pid and run id, whether a change to one of them restarts it (module_watch)
+    and their names. kl_ship reads it while that pid is still a live python. Never raises."""
+    global _bot_modules_written
+    if not _BOT_MODULES_WRITE:
+        return
+    names = tuple(sorted({os.path.basename(p) for p in _MODULE_MTIMES}))
+    if names == _bot_modules_written:
+        return
+    path = os.path.join(STATUS_DIR, BOT_MODULES_FILE)
+    try:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "pid": os.getpid(), "run_id": RUN_ID, "instance": INSTANCE,
+                       "module_watch": bool(EXIT_ON_CODE_CHANGE and EXIT_ON_MODULE_CHANGE),
+                       "modules": list(names)}, f, indent=1)
+        os.replace(tmp, path)
+        _bot_modules_written = names
+    except OSError as e:
+        log(f"[IMM] ! {BOT_MODULES_FILE} write failed: {e}")
+
 # ---------------------------------------------------------------------------
 # Configuration identity for analysis.
 #
@@ -21587,12 +21666,14 @@ _HOURLY_TEMP_RE = re.compile(r"^KXTEMP[A-Z]+H-")
 
 def code_change_exit_due(selected, now_utc: datetime,
                          current_mtime: Optional[float] = None,
-                         now_ts: Optional[float] = None) -> bool:
-    """True when the on-disk source differs from the imported one and this
-    instant is safe to restart in. `selected` is the live selection (ticker
-    -> meta; only the tickers are read) — hourly-temp membership is judged
-    on the same ^KXTEMP<CITY>H- shape restart_imm.ps1 keys on. The
-    current_mtime/now_ts params exist for tests."""
+                         now_ts: Optional[float] = None,
+                         module_mtimes: Optional[Dict[str, float]] = None) -> bool:
+    """True when the on-disk source -- this file, or any repo module the process loaded
+    (EVERY MODULE IT LOADED) -- differs from the imported one and this instant is safe to
+    restart in. `selected` is the live selection (ticker -> meta; only the tickers are
+    read) — hourly-temp membership is judged on the same ^KXTEMP<CITY>H- shape
+    restart_imm.ps1 keys on. The current_mtime/now_ts/module_mtimes params exist for
+    tests. When it returns True, _CODE_CHANGED names the changed files."""
     if not EXIT_ON_CODE_CHANGE:
         return False
     if current_mtime is None:
@@ -21600,14 +21681,24 @@ def code_change_exit_due(selected, now_utc: datetime,
             current_mtime = os.path.getmtime(_SOURCE_PATH)
         except OSError:
             return False
-    if current_mtime == _SOURCE_MTIME:
+    changed: Dict[str, float] = {}
+    if current_mtime != _SOURCE_MTIME:
+        changed[os.path.basename(_SOURCE_PATH)] = current_mtime
+    if EXIT_ON_MODULE_CHANGE:
+        for p, mt in note_repo_modules(module_mtimes).items():
+            if mt != _MODULE_MTIMES.get(p, mt):
+                changed[os.path.basename(p)] = mt
+    if not changed:
         return False
-    if (now_ts if now_ts is not None else time.time()) - current_mtime < 60:
+    # the newest changed file settles: a landing writes its files one after another
+    if (now_ts if now_ts is not None else time.time()) - max(changed.values()) < 60:
         return False
     minute = now_utc.astimezone(ET).minute
-    if minute >= 50 or minute <= 5:
-        return True
-    return not any(_HOURLY_TEMP_RE.match(str(t)) for t in (selected or ()))
+    if not (minute >= 50 or minute <= 5) \
+            and any(_HOURLY_TEMP_RE.match(str(t)) for t in (selected or ())):
+        return False
+    _CODE_CHANGED[:] = sorted(changed)
+    return True
 
 ALERT_EMAIL_FROM = os.environ.get("ALERT_EMAIL_FROM", "")
 ALERT_EMAIL_PASSWORD = os.environ.get("ALERT_EMAIL_PASSWORD", "")
@@ -66160,6 +66251,7 @@ class IncentiveMarketMaker:
                 now_utc = datetime.now(timezone.utc)
                 # (the daily roll runs at the top of run_cycle, before the halts)
                 self.write_status(now_utc)
+                write_bot_modules()     # (EVERY MODULE IT LOADED: a lazy import adds one)
                 if BOOK_LEAD_MODE == "on":
                     book_lead_save(now_utc.timestamp())     # BOOK LEAD's usual prices
                 # ...or during the cycle that just ran (RESTART_REQUEST_FILE)
@@ -66168,8 +66260,8 @@ class IncentiveMarketMaker:
                 if (not once and not stopping["flag"]
                         and code_change_exit_due(self.state.selected, now_utc)):
                     log(f"{self.tag} source file changed on disk (synced "
-                        f"deploy); clean exit at the safe window — launcher "
-                        f"relaunches on the new code")
+                        f"deploy: {', '.join(_CODE_CHANGED)}); clean exit at the "
+                        f"safe window — launcher relaunches on the new code")
                     # hand the resting book to the relaunch instead of
                     # cancelling it (RESTART_KEEP_ORDERS); persist first so
                     # the new process sees every order id and floor clock
@@ -66365,6 +66457,8 @@ def fair_family_admitted(series: str) -> bool:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    global _BOT_MODULES_WRITE
+    note_repo_modules()          # EVERY MODULE IT LOADED: the code this run imported
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--live", action="store_true",
@@ -66582,6 +66676,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         if why:
             log(f"[IMM] ! live start REFUSED (instance {INSTANCE}): {why}")
             return 2
+        if __name__ == "__main__":          # the bot itself, never an importer or a test
+            if sys.platform == "win32":
+                # THE BOT'S CHAIN STAYS READABLE AND STOPPABLE BY ITS OWN USER
+                # (imm_proc_access): an S4U task's processes grant the desktop logon
+                # nothing (2026-12-16)
+                import imm_proc_access
+                log(f"[IMM] {imm_proc_access.summary(imm_proc_access.open_chain())}")
+            _BOT_MODULES_WRITE = True
+            write_bot_modules()
     bot.run(once=args.once)
     return 0
 

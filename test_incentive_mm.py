@@ -21373,6 +21373,155 @@ class TestCodeChangeSelfRestart(unittest.TestCase):
             imm.EXIT_ON_CODE_CHANGE = old
 
 
+class TestEveryModuleItLoaded(unittest.TestCase):
+    """2026-12-16: kl_ship's landing of e9341b8 changed four weather modules and no line of
+    incentive_mm.py. restart_imm.ps1 could not see the S4U bot, exited 0, and the bot quoted
+    on the old weather code. The code-change exit now watches every repo module the process
+    loaded, with the same settle, window and handoff as its own file."""
+
+    AGED = imm._SOURCE_MTIME + 7200.0
+    TEMP = {"KXTEMPMIAH-26AUG2415-T80.99": None}
+
+    def setUp(self):
+        saved = dict(imm._MODULE_MTIMES)
+        imm._MODULE_MTIMES.clear()
+
+        def restore():
+            imm._MODULE_MTIMES.clear()
+            imm._MODULE_MTIMES.update(saved)
+        self.addCleanup(restore)
+        here = os.path.dirname(imm._SOURCE_PATH)
+        self.rain = os.path.join(here, "rain_wknd_fair.py")
+        self.nbm = os.path.join(here, "nbm_text.py")
+
+    def _at(self, minute):
+        return imm.ET.localize(datetime(2026, 8, 24, 12, minute)).astimezone(timezone.utc)
+
+    def due(self, mtimes, minute=30, selected=None, now_ts=None):
+        return imm.code_change_exit_due(selected or {}, self._at(minute),
+                                        current_mtime=imm._SOURCE_MTIME,
+                                        now_ts=self.AGED if now_ts is None else now_ts,
+                                        module_mtimes=mtimes)
+
+    def test_the_first_sight_of_a_module_is_its_baseline(self):
+        self.assertFalse(self.due({self.rain: 1000.0}))
+        self.assertFalse(self.due({self.rain: 1000.0}))
+
+    def test_a_changed_module_restarts_the_bot_like_its_own_file(self):
+        self.due({self.rain: 1000.0, self.nbm: 1000.0})
+        self.assertTrue(self.due({self.rain: 2000.0, self.nbm: 1000.0}))
+        self.assertEqual(imm._CODE_CHANGED, ["rain_wknd_fair.py"])
+
+    def test_the_newest_changed_file_settles_first(self):
+        self.due({self.rain: 1000.0, self.nbm: 1000.0})
+        # a landing writes its files one after another: wait for the last one
+        self.assertFalse(self.due({self.rain: 4900.0, self.nbm: 4970.0}, now_ts=5000.0))
+        self.assertTrue(self.due({self.rain: 4900.0, self.nbm: 4970.0}, now_ts=5031.0))
+        self.assertEqual(imm._CODE_CHANGED, ["nbm_text.py", "rain_wknd_fair.py"])
+
+    def test_hourly_temp_holds_a_module_change_to_the_window(self):
+        self.due({self.rain: 1000.0})
+        for m in (7, 30, 49):
+            self.assertFalse(self.due({self.rain: 2000.0}, minute=m, selected=self.TEMP), m)
+        for m in (50, 55, 0, 5):
+            self.assertTrue(self.due({self.rain: 2000.0}, minute=m, selected=self.TEMP), m)
+
+    def test_the_module_switch_watches_its_own_file_alone(self):
+        with mock.patch.object(imm, "EXIT_ON_MODULE_CHANGE", False):
+            self.due({self.rain: 1000.0})
+            self.assertFalse(self.due({self.rain: 2000.0}))
+            self.assertTrue(imm.code_change_exit_due(
+                {}, self._at(30), current_mtime=imm._SOURCE_MTIME + 10.0,
+                now_ts=self.AGED, module_mtimes={self.rain: 2000.0}))
+            self.assertEqual(imm._CODE_CHANGED, ["incentive_mm.py"])
+
+    def test_the_code_change_switch_still_stops_all_of_it(self):
+        with mock.patch.object(imm, "EXIT_ON_CODE_CHANGE", False):
+            self.due({self.rain: 1000.0})
+            self.assertFalse(self.due({self.rain: 2000.0}))
+
+    def test_it_finds_the_repo_modules_this_process_loaded(self):
+        import imm_proc_access  # noqa: F401  -- loaded after the bot, as a lazy import is
+        names = {os.path.basename(p) for p in imm.repo_module_paths()}
+        self.assertIn("imm_account.py", names)          # imported at the bot's load
+        self.assertIn("imm_proc_access.py", names)
+        self.assertNotIn("incentive_mm.py", names)      # its own file has its own watch
+        self.assertNotIn("json.py", names)
+        self.assertFalse(any(n.startswith("test_") for n in names - {"test_incentive_mm.py"}))
+
+    def test_the_real_scan_takes_a_baseline_and_sees_no_change(self):
+        self.assertFalse(imm.code_change_exit_due(
+            {}, self._at(30), current_mtime=imm._SOURCE_MTIME, now_ts=self.AGED))
+        self.assertIn(os.path.join(os.path.dirname(imm._SOURCE_PATH), "imm_account.py"),
+                      imm._MODULE_MTIMES)
+
+    def test_main_takes_the_baseline_before_it_does_anything_else(self):
+        import inspect
+        src = inspect.getsource(imm.main)
+        self.assertLess(src.index("note_repo_modules()"), src.index("argparse.ArgumentParser"))
+
+
+class TestBotModulesFile(unittest.TestCase):
+    """bot_modules.json: the live bot tells kl_ship which repo modules it loaded and that a
+    change to one restarts it (2026-12-16)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm_bot_modules_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, True))
+        for name, val in (("STATUS_DIR", self.dir), ("_BOT_MODULES_WRITE", True),
+                          ("_bot_modules_written", None)):
+            p = mock.patch.object(imm, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        saved = dict(imm._MODULE_MTIMES)
+        imm._MODULE_MTIMES.clear()
+        imm._MODULE_MTIMES.update({r"C:\KL\rain_wknd_fair.py": 1.0, r"C:\KL\nbm_text.py": 2.0})
+
+        def restore():
+            imm._MODULE_MTIMES.clear()
+            imm._MODULE_MTIMES.update(saved)
+        self.addCleanup(restore)
+        self.path = os.path.join(self.dir, imm.BOT_MODULES_FILE)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_it_names_this_run_and_its_modules(self):
+        imm.write_bot_modules()
+        d = self.read()
+        self.assertEqual((d["pid"], d["run_id"], d["module_watch"]), (os.getpid(), imm.RUN_ID, True))
+        self.assertEqual(d["modules"], ["nbm_text.py", "rain_wknd_fair.py"])
+
+    def test_it_is_rewritten_only_when_the_set_grows(self):
+        imm.write_bot_modules()
+        os.remove(self.path)
+        imm.write_bot_modules()
+        self.assertFalse(os.path.exists(self.path))
+        imm._MODULE_MTIMES[r"C:\KL\imm_proc_access.py"] = 3.0
+        imm.write_bot_modules()
+        self.assertEqual(len(self.read()["modules"]), 3)
+
+    def test_the_module_switch_says_no_watch(self):
+        with mock.patch.object(imm, "EXIT_ON_MODULE_CHANGE", False):
+            imm.write_bot_modules()
+        self.assertFalse(self.read()["module_watch"])
+
+    def test_only_the_live_bot_writes_it(self):
+        with mock.patch.object(imm, "_BOT_MODULES_WRITE", False):
+            imm.write_bot_modules()
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_main_arms_it_only_for_a_live_run(self):
+        import inspect
+        src = inspect.getsource(imm.main)
+        live = src.index("if args.live:\n        why = bot.attach_sibling()")
+        script = src.index('if __name__ == "__main__":', live)
+        self.assertGreater(src.index("_BOT_MODULES_WRITE = True"), script)
+        self.assertGreater(src.index("imm_proc_access.open_chain()"), script)
+        self.assertLess(src.index("imm_proc_access.open_chain()"), src.index("bot.run(once=args.once)"))
+
+
 class TestSideMaxClampedToPositionCap(unittest.TestCase):
     """A single side may not rest more than the market's whole net position
     cap. Live breach 2026-08-04 (KXTEMPAUSH-26AUG0409-T79.99, cap 50): long
