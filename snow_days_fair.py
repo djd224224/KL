@@ -63,7 +63,10 @@ From the window's first local day a market is priced as
     day. The NBE text now comes twice a day, 00Z and 12Z, its first period
     ending 24 h out (the 2020-26 archive: 01/07/13/19Z, 23 h out), so from the
     00Z run until local midnight only the 12Z run before it covers tomorrow:
-    fetch_blend reads that run too. Over the periods overlapping the day,
+    fetch_blend reads that run too. (THE BLEND FROM NOAA, 2026-12-16: the runs
+    are NOAA's own 01/07/13/19Z updates, the fit's 13Z among them, each first
+    period 17-23 h out; the update 12 h before the newest still covers
+    tomorrow.) Over the periods overlapping the day,
     each weighted by its overlap w, q = 1 - prod(1 - w x PoP12 x P(snow |
     precip)) and snow = sum(w x S12) (tenths of an inch; -99 = missing,
     read as 0), then per lead L
@@ -141,6 +144,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
 
+import nbm_text
+
 STATUS_DIR = os.environ.get(
     "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
 SNOW_DAYS_FILE = os.path.join(STATUS_DIR, "snow_days_fair.json")
@@ -217,7 +222,7 @@ P_EPS = 0.002                # the logits' clip
 GUARD_P = float(os.environ.get("IMM_SNOW_DAYS_GUARD_P", "0.05"))
 SNOW_TEMP_F = 35.0
 NBS_MAX_AGE_H = 8.0          # the short-range blend runs hourly
-NBE_MAX_AGE_H = 30.0         # the extended: twice a day (00Z, 12Z) since 2026
+NBE_MAX_AGE_H = 30.0         # the extended: the IEM's twice a day (00Z, 12Z); NOAA's four (nbm_text)
 NBE_PRIOR_H = 12             # fetch_blend also reads the extended run this much older
 FORECAST_TTL_SECS = 1800     # a station's blend runs are read again after this
 OBS_MAX_AGE_MIN = 90         # the newest ASOS report at the station
@@ -673,16 +678,46 @@ def _blend_periods(rows: List[dict], pop_key: str, snow_key: str, hours: int
     return runs[0] if runs else (None, [])
 
 
-def fetch_blend(icao: str, http=requests) -> dict:
+def fetch_nbe_noaa(icaos, now: Optional[datetime] = None, cycle: Optional[datetime] = None):
+    """THE BLEND FROM NOAA (nbm_text): (cycle, {station: IEM-shaped rows},
+    how) of `cycle`, else of the newest update cycle NOAA has posted."""
+    return nbm_text.station_rows(icaos, now, cycle=cycle)
+
+
+def fetch_blend(icao: str, http=requests, noaa: Optional[Callable] = None) -> dict:
     """{'nbs': rows, 'nbe': rows} of the station's National Blend text runs:
     the newest of each, and the extended run NBE_PRIOR_H before the newest
     (from the 00Z run until local midnight only that 12Z run covers tomorrow;
     THE FORECAST DAYS). A failed read of that one is left out (a day no run
-    covers ends the forecast days)."""
+    covers ends the forecast days). THE BLEND FROM NOAA (Jack 2026-12-16:
+    "yes build it", nbm_text): the extended runs are NOAA's newest update
+    cycle (01/07/13/19Z: the IEM keeps only the 00Z / 12Z copies of the 19Z
+    / 07Z content, ~5 hours late) and the one NBE_PRIOR_H before it, read
+    from the IEM as before when NOAA fails or does not give the station."""
     out = {}
-    for model in ("NBS", "NBE"):
-        r = _iem_get(IEM_MOS_URL, {"station": icao, "model": model}, http)
-        out[model.lower()] = (r.json() or {}).get("data") or []
+    r = _iem_get(IEM_MOS_URL, {"station": icao, "model": "NBS"}, http)
+    out["nbs"] = (r.json() or {}).get("data") or []
+    if nbm_text.ENABLE:
+        fn = noaa or fetch_nbe_noaa
+        try:
+            cyc, got, _how = fn([icao])
+            if cyc is not None and got.get(icao):
+                nbe = list(got[icao])
+                if FORECAST_DAYS > 0:
+                    prior = cyc - timedelta(hours=NBE_PRIOR_H)
+                    try:
+                        _c, gp, _h = fn([icao], cycle=prior)
+                        nbe += gp.get(icao) or []
+                    except Exception as ex:
+                        _log(f"! blend {icao} NBE {prior:%m-%d %H}Z from NOAA failed "
+                             f"({type(ex).__name__}: {str(ex)[:80]})")
+                out["nbe"] = nbe
+                return out
+        except Exception as ex:
+            _log(f"! blend {icao} NBE from NOAA failed ({type(ex).__name__}: "
+                 f"{str(ex)[:80]}); the IEM's")
+    r = _iem_get(IEM_MOS_URL, {"station": icao, "model": "NBE"}, http)
+    out["nbe"] = (r.json() or {}).get("data") or []
     newest, _ = _blend_periods(out["nbe"], "p12", "s12", 12)
     if newest is not None and FORECAST_DAYS > 0:
         prior = newest - timedelta(hours=NBE_PRIOR_H)
@@ -1049,7 +1084,9 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                "series": joined, "rejected": rejected, "discovered_at": disc_at,
                "specs": specs, "specs_at": specs_at, "hist": hist,
                "season_obs": season_obs, "blend": blends,
-               "model": {"hist_seasons": HIST_SEASONS, "min_seasons": MIN_SEASONS,
+               "model": {"nbe_noaa": nbm_text.ENABLE,
+                         "nbe_noaa_hours": list(nbm_text.UPDATE_HOURS),
+                         "hist_seasons": HIST_SEASONS, "min_seasons": MIN_SEASONS,
                          "fair_seasons": FAIR_SEASONS, "fair_min_seasons": FAIR_MIN_SEASONS,
                          "max_missing_days": MAX_MISSING_DAYS, "in_season": IN_SEASON,
                          "guard_days": GUARD_DAYS, "guard_p": GUARD_P,

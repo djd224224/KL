@@ -124,6 +124,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import pytz
 import requests
 
+import nbm_text
+
 STATUS_DIR = os.environ.get(
     "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
 PRECIP_DAYS_FILE = os.path.join(STATUS_DIR, "precip_days_fair.json")
@@ -650,6 +652,12 @@ def fetch_nbe(icao: str, http=requests) -> Tuple[Optional[datetime], List[Tuple[
         _iem_last[0] = time.monotonic()
     r.raise_for_status()
     return parse_nbe(r.json())
+
+
+def fetch_nbe_noaa(icaos, now: datetime):
+    """THE BLEND FROM NOAA (nbm_text): (cycle, {station: IEM-shaped rows},
+    how) of the newest update cycle NOAA has posted."""
+    return nbm_text.station_rows(icaos, now)
 
 
 def nbe_partial(runtime: datetime, periods: List[Tuple[datetime, float]]) -> Optional[str]:
@@ -1253,7 +1261,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                     get_json: Optional[Callable] = None,
                     markets_in: Optional[Dict[str, List[dict]]] = None,
                     fetch: Callable = fetch_hourly_csv, nbe: Callable = fetch_nbe,
-                    daily: Callable = fetch_daily_acis
+                    daily: Callable = fetch_daily_acis, noaa: Optional[Callable] = None
                     ) -> Tuple[int, int]:
     """Build and atomically write the fair file; returns (markets with a fair,
     open markets without one). Kalshi's weather category is listed every
@@ -1264,7 +1272,11 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     NBE_TTL_SECS; a failed read reuses the file's (an observation older than
     OBS_MAX_AGE_MIN, a run older than NBE_MAX_AGE_HOURS: no fair), and so
     does a run read before IEM has all of it (nbe_partial), read again the
-    next pass."""
+    next pass. THE BLEND FROM NOAA (2026-12-16, nbm_text): each pass first
+    reads the newest update cycle from NOAA (`noaa`, default fetch_nbe_noaa)
+    for every station with a forecast layer, its run taking the file's place
+    when newer; the IEM is read only for a station NOAA did not give, and
+    never replaces a newer run with an older one."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(path)
@@ -1302,6 +1314,42 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
         specs_at = ts
     obs_cache: Dict[str, dict] = dict(old.get("obs") or {})
     nbe_cache: Dict[str, dict] = dict(old.get("nbe") or {})
+    # THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): the NBE's PoPs
+    # change only at the 01/07/13/19Z cycles and the IEM keeps the 00Z / 12Z
+    # copies of the 19Z / 07Z content, ~5 hours late; NOAA's own bulletins
+    # come first, the IEM for a station NOAA did not give
+    noaa_gave: set = set()
+    noaa_old = old.get("nbe_noaa") or {}
+    noaa_st = {"cycle": noaa_old.get("cycle"), "at": noaa_old.get("at"),
+               "how": noaa_old.get("how"), "stations": noaa_old.get("stations"), "error": None}
+    want = sorted({sp["station"] for sp in specs.values() if forecast_off_why(sp) is None})
+    if nbm_text.ENABLE and want:
+        try:
+            cyc, got, how = (noaa or fetch_nbe_noaa)(want, now)
+            if cyc is None:
+                noaa_st["error"] = how
+            else:
+                took = 0
+                for st, rows in got.items():
+                    rt_n, per_n = parse_nbe({"data": rows})
+                    if rt_n is None or nbe_partial(rt_n, per_n):
+                        continue
+                    noaa_gave.add(st)
+                    nc = nbe_cache.get(st) or {}
+                    crt = datetime.fromisoformat(nc["runtime"]) if nc.get("runtime") else None
+                    if crt is None or rt_n > crt:
+                        nbe_cache[st] = {"at": ts, "runtime": rt_n.isoformat(), "src": "noaa",
+                                         "periods": [[f.isoformat(), p] for f, p in per_n]}
+                        took += 1
+                if cyc.isoformat() != noaa_st["cycle"]:
+                    _log(f"NBE from NOAA: the {cyc:%m-%d %H}Z update for {len(noaa_gave)} of "
+                         f"{len(want)} station(s), {took} newer than the file's ({how})")
+                noaa_st.update(cycle=cyc.isoformat(), at=now.isoformat(), how=how,
+                               stations=len(noaa_gave))
+        except Exception as ex:
+            noaa_st["error"] = f"{type(ex).__name__}: {str(ex)[:160]}"
+        if noaa_st["error"] and noaa_st["error"] != noaa_old.get("error"):
+            _log(f"! NBE from NOAA failed ({noaa_st['error']}); the IEM's runs stand in")
     budget = [MAX_HIST_READS]
     hists: Dict[str, Dict[int, Dict[str, Optional[int]]]] = {}
     dailies: Dict[str, Dict[str, Optional[float]]] = {}
@@ -1382,7 +1430,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
         rt, per = None, []
         if forecast_off_why(spec) is None:
             nc = nbe_cache.get(spec["station"]) or {}
-            if ts - float(nc.get("at") or 0) >= NBE_TTL_SECS:
+            if spec["station"] not in noaa_gave and ts - float(nc.get("at") or 0) >= NBE_TTL_SECS:
                 try:
                     rt, per = nbe(spec["station"])
                     why = nbe_partial(rt, per) if rt is not None else None
@@ -1395,6 +1443,10 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                             _log(f"NBE {spec['station']} {rt:%m-%d %H}Z run is partly loaded "
                                  f"({len(per)} periods, {why}): keeping {kept}, reading again next pass")
                         nc = nbe_cache[spec["station"]] = dict(nc, partial=seen)
+                    elif rt is not None and nc.get("runtime") \
+                            and datetime.fromisoformat(nc["runtime"]) > rt:
+                        # the file's run (NOAA's) is newer: kept, read again after the TTL
+                        nc = nbe_cache[spec["station"]] = dict(nc, at=ts)
                     elif rt is not None:
                         nc = nbe_cache[spec["station"]] = {
                             "at": ts, "runtime": rt.isoformat(),
@@ -1416,7 +1468,10 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     payload = {"generated_at": stamp, "markets": out, "missing": missing,
                "series": joined, "rejected": rejected, "discovered_at": disc_at,
                "specs": specs, "specs_at": specs_at, "obs": obs_cache, "nbe": nbe_cache,
-               "model": {"clim_seasons": CLIM_SEASONS, "clim_min": CLIM_MIN_SEASONS,
+               "nbe_noaa": noaa_st,
+               "model": {"nbe_noaa": nbm_text.ENABLE,
+                         "nbe_noaa_hours": list(nbm_text.UPDATE_HOURS),
+                         "clim_seasons": CLIM_SEASONS, "clim_min": CLIM_MIN_SEASONS,
                          "prior_w0": PRIOR_W0, "prior_full_at": PRIOR_FULL_AT,
                          "prior_k_bounds": list(PRIOR_K_BOUNDS),
                          "enso_on": list(ENSO_ON_SEASONS), "enso_shrink": ENSO_SHRINK,

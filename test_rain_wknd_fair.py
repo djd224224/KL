@@ -32,7 +32,7 @@ def setUpModule():
     a test that wants them passes nbs_fn / nbs_hourly_fn itself. Nor for
     Kalshi: a get_json fake that refuses a read would fall back to a public
     one."""
-    for name in ("fetch_nbs", "fetch_nbs_hourly"):
+    for name in ("fetch_nbs", "fetch_nbs_hourly", "fetch_nbe_noaa"):
         p = mock.patch.object(r, name, side_effect=RuntimeError("no network in tests"))
         p.start()
         _NET.append(p)
@@ -1229,6 +1229,106 @@ class TestLongLeads(unittest.TestCase):
                       self.read()["missing"]["KXRAINTHANKSGIVING-26NOV26-NYC"])
 
 
+def grid_periods(run: datetime, ps):
+    """An NBE run's 12-hour periods as NOAA writes them at any cycle: ending
+    at 00Z/12Z, the first 17-24 hours after the run (13Z: 12Z the next day)."""
+    base = run.replace(hour=run.hour // 12 * 12) + timedelta(hours=12)
+    return periods(base, ps)
+
+
+def iem_rows(run: datetime, ps, **extra):
+    """The IEM's (and nbm_text's) mos.json rows of a run (grid_periods), p12
+    in percent."""
+    return [dict({"runtime": f"{run:%Y-%m-%d %H:%M}", "ftime": f"{ft:%Y-%m-%d %H:%M}",
+                  "p12": round(p * 100)}, **extra) for ft, p in grid_periods(run, ps)]
+
+
+class TestBlendFromNoaa(unittest.TestCase):
+    """THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): NOAA's newest
+    update cycle first, its run taking the file's place when newer; the IEM
+    only for what NOAA does not give; never an older run over a newer one."""
+    NOW = datetime(2026, 10, 15, 14, 30, tzinfo=UTC)
+    E_RUN = datetime(2026, 10, 15, 12, tzinfo=UTC)       # the IEM's 12Z (07Z's content)
+    N_RUN = datetime(2026, 10, 15, 13, tzinfo=UTC)       # NOAA's 13Z update
+    T = "KXRAINWKND-26OCT17-NYC"
+
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), "rain_wknd_fair.json")
+        self.events = {"KXRAINWKND-26OCT17": {"sat": "2026-10-17", "markets": {
+            self.T: {"code": "NYC", "span": ["2026-10-17", "2026-10-18"]}}}}
+        self.calls = {"E": 0, "N": []}
+
+    def e(self, sid):
+        self.calls["E"] += 1
+        return self.E_RUN, periods(self.E_RUN, [0.3] * 20)
+
+    def noaa(self, run=None, p=0.7):
+        run = run or self.N_RUN
+
+        def fn(sids, now):
+            self.calls["N"].append(sorted(sids))
+            return run, {s: iem_rows(run, [p] * 20) for s in sids}, "by range"
+        return fn
+
+    def _write(self, now=None, **kw):
+        def down(*a, **k):
+            raise ConnectionError("down")
+        fns = dict(nbe_fn=self.e, noaa_fn=self.noaa(), nbs_fn=down, nbs_hourly_fn=down)
+        fns.update(kw)
+        r.write_fair_file(self.path, now=now or self.NOW, events=self.events, **fns)
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_noaas_update_prices_the_market_and_the_iem_is_not_asked(self):
+        d = self._write()
+        m = d["markets"][self.T]
+        self.assertEqual((m["run"], m["src"]), (self.N_RUN.isoformat(), "E"))
+        self.assertAlmostEqual(m["p"], r.market_fair(grid_periods(self.N_RUN, [0.7] * 20),
+                                                     self.N_RUN, SAT, 5)["p"], places=4)
+        self.assertEqual(self.calls["E"], 0)
+        self.assertEqual(self.calls["N"], [["KNYC"]])
+        self.assertEqual(d["nbe"]["KNYC"]["run"], self.N_RUN.isoformat())
+        self.assertEqual((d["nbe_noaa"]["cycle"], d["nbe_noaa"]["stations"], d["nbe_noaa"]["error"]),
+                         (self.N_RUN.isoformat(), 1, None))
+        self.assertEqual((d["model"]["nbe_noaa"], d["model"]["nbe_noaa_hours"]),
+                         (True, [1, 7, 13, 19]))
+
+    def test_noaa_down_or_unposted_the_iem_stands_in(self):
+        def down(sids, now):
+            raise ConnectionError("S3 down")
+        d = self._write(noaa_fn=down)
+        self.assertEqual(d["markets"][self.T]["run"], self.E_RUN.isoformat())
+        self.assertEqual(self.calls["E"], 1)
+        self.assertIn("S3 down", d["nbe_noaa"]["error"])
+        os.remove(self.path)
+        d = self._write(noaa_fn=lambda sids, now: (None, {}, "no update cycle posted"))
+        self.assertEqual(d["markets"][self.T]["run"], self.E_RUN.isoformat())
+        self.assertEqual(d["nbe_noaa"]["error"], "no update cycle posted")
+        # a station NOAA does not give: the IEM for it
+        os.remove(self.path)
+        d = self._write(noaa_fn=lambda sids, now: (self.N_RUN, {}, "by range"))
+        self.assertEqual(d["markets"][self.T]["run"], self.E_RUN.isoformat())
+
+    def test_an_older_run_never_replaces_a_newer_one(self):
+        self._write()
+        # NOAA answers an older cycle (a lagging copy): the file's 13Z stays
+        d = self._write(now=self.NOW + timedelta(minutes=15),
+                        noaa_fn=self.noaa(self.N_RUN - timedelta(hours=6), p=0.1))
+        self.assertEqual(d["markets"][self.T]["run"], self.N_RUN.isoformat())
+        # the next update replaces it
+        nxt = self.N_RUN + timedelta(hours=6)
+        d = self._write(now=nxt + timedelta(hours=1, minutes=20), noaa_fn=self.noaa(nxt, p=0.2))
+        self.assertEqual(d["markets"][self.T]["run"], nxt.isoformat())
+        self.assertEqual(self.calls["E"], 0)
+
+    def test_off_switch_reads_the_iem_alone(self):
+        with mock.patch.object(r.nbm_text, "ENABLE", False):
+            d = self._write()
+        self.assertEqual(d["markets"][self.T]["run"], self.E_RUN.isoformat())
+        self.assertEqual((self.calls["E"], self.calls["N"]), (1, []))
+        self.assertFalse(d["model"]["nbe_noaa"])
+
+
 def snow_periods(run: datetime, psn, p12=0.4, tmp=30.0):
     """12-hour NBE periods ending at 00Z/12Z after `run`: psn in 0..1."""
     return [(run + timedelta(hours=12 * (i + 1)),
@@ -1324,6 +1424,41 @@ class TestSnowDays(unittest.TestCase):
                 "KXSNOWTHANKSGIVING-26NOV26-SEA": {"code": "SEA", "span": day}}},
             "KXRAINTHANKSGIVING-26NOV26": {"sat": "2026-11-26", "days": 1, "markets": {
                 "KXRAINTHANKSGIVING-26NOV26-NYC": {"code": "NYC", "span": day}}}}
+
+    def test_a_snow_station_takes_noaas_newer_update(self):
+        """THE BLEND FROM NOAA (2026-12-16): a snow station's run is NOAA's
+        update when newer than the IEM's, the IEM's when NOAA fails."""
+        run = datetime(2026, 11, 22, 12, tzinfo=UTC)
+        upd = run + timedelta(hours=1)                  # NOAA's 13Z update
+        now = run + timedelta(hours=4)
+
+        def noaa(sids, now):
+            return upd, {s: iem_rows(upd, [0.5] * 20, psn=80, tmp=30, txn=32)
+                         for s in sids}, "by range"
+        r.write_fair_file(self.path, now=now, events=self.events(),
+                          nbe_fn=lambda sid: (run, periods(run, [0.3] * 20)),
+                          snow_nbe_fn=self.snow_nbe(run, [0.3] * 20), snow_clim_fn=self.clim,
+                          noaa_fn=noaa)
+        d = self.read()
+        self.assertEqual(d["nbe_snow"]["KDTW"]["run"], upd.isoformat())
+        self.assertEqual(d["nbe_snow"]["KDTW"]["periods"][0][1:3], [0.5, 0.8])
+        self.assertEqual(self.snow_calls, [])           # the IEM not asked
+        self.assertEqual(d["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]["run"], upd.isoformat())
+        want = r.snow_market_fair([(ft, {"p12": 0.5, "psn": 0.8, "tmp": 30.0, "txn": 32.0})
+                                   for ft, _p in grid_periods(upd, [0.5] * 20)],
+                                  upd, date(2026, 11, 26), 5, 0.2)
+        self.assertEqual(d["markets"]["KXSNOWTHANKSGIVING-26NOV26-DTW"]["p"], want["p"])
+        # NOAA down on a fresh file: the IEM's run
+        os.remove(self.path)
+
+        def down(sids, now):
+            raise ConnectionError("S3 down")
+        r.write_fair_file(self.path, now=now, events=self.events(),
+                          nbe_fn=lambda sid: (run, periods(run, [0.3] * 20)),
+                          snow_nbe_fn=self.snow_nbe(run, [0.3] * 20), snow_clim_fn=self.clim,
+                          noaa_fn=down)
+        self.assertEqual(self.read()["nbe_snow"]["KDTW"]["run"], run.isoformat())
+        self.assertIn("KDTW", self.snow_calls)
 
     def test_a_snow_market_prices_on_the_snow_model_and_fails_closed(self):
         run = datetime(2026, 11, 22, 12, tzinfo=UTC)

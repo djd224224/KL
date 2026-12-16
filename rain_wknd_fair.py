@@ -39,6 +39,14 @@ older run is not a worse input than its lead says: the lead is measured
 from the run, so a run the IEM is late with is read as the longer forecast
 it is.
 
+THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): the NBE's 12-hour
+PoPs change only at the 01/07/13/19Z cycles, and the IEM keeps only the 00Z
+and 12Z runs -- copies of the 19Z and 07Z content, read ~5 hours after NOAA
+posts it, the 01Z and 13Z updates never seen. Each pass now reads the newest
+update cycle's NBE + NBX bulletins straight from NOAA (nbm_text, by byte
+range), a run newer than the file's taking its place; the IEM stays the
+fallback for a station NOAA does not give. IMM_NBM_TEXT=0: the IEM alone.
+
 ONE-DAY MARKETS (Jack 2026-10-31: "KXRAINELECTION should be quoted", "in
 same way as weekend rain family"): KXRAINELECTION-03NOV26-<CODE> ("If the
 total precipitation at San Diego (KSAN) in San Diego in November 3, 2026 is
@@ -103,6 +111,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import pytz
 import requests
+
+import nbm_text
 
 STATUS_DIR = os.environ.get(
     "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
@@ -725,6 +735,12 @@ def fetch_nbe(station: str) -> Tuple[Optional[datetime], List[Tuple[datetime, fl
     return parse_nbe(_iem_mos(station, "NBE"))
 
 
+def fetch_nbe_noaa(sids, now: datetime):
+    """THE BLEND FROM NOAA (nbm_text): (cycle, {station: IEM-shaped rows},
+    how) of the newest update cycle NOAA has posted."""
+    return nbm_text.station_rows(sids, now)
+
+
 def fetch_nbs(station: str) -> Tuple[Optional[datetime], List[Tuple[datetime, float]]]:
     """The IEM's latest 6-hourly NBS run for `station` (THE COMPOSITE)."""
     return parse_nbe(_iem_mos(station, "NBS"))
@@ -1212,7 +1228,8 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                     skip: Optional[Callable[[str], bool]] = None,
                     clim_fn: Optional[Callable] = None,
                     snow_nbe_fn: Optional[Callable] = None,
-                    snow_clim_fn: Optional[Callable] = None) -> Tuple[int, int]:
+                    snow_clim_fn: Optional[Callable] = None,
+                    noaa_fn: Optional[Callable] = None) -> Tuple[int, int]:
     """Build and atomically write the weekend-rain fair file; returns
     (markets with a fair, open markets without one). Kalshi's open events
     are re-read hourly, and every pass while none is open (the Monday gap
@@ -1230,11 +1247,15 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     LEADS; clim_fn, default fetch_clim). A snow event (SNOW DAYS) is priced
     on SNOW MODEL instead: its stations' NBE snow runs (snow_nbe_fn, default
     fetch_nbe_snow; their own copy in the file) and snow climatology
-    (snow_clim_fn, default fetch_snow_clim)."""
+    (snow_clim_fn, default fetch_snow_clim). THE BLEND FROM NOAA (2026-12-16,
+    nbm_text): every station's NBE (rain and snow) is first read from NOAA's
+    newest update cycle (noaa_fn, default fetch_nbe_noaa), its run taking the
+    file's place when newer; a station it does not give is read from the IEM
+    as before."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(path)
-    nbe_cache = old.get("nbe") or {}
+    nbe_cache = dict(old.get("nbe") or {})
     ev_cache = old.get("open_events") or {}
     events_at = float(old.get("events_at") or 0.0)
     day_series, day_rejected, day_at = dict(old.get("day_series") or {}), \
@@ -1320,6 +1341,45 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                 continue
             (snow_todo if e.get("kind") == "snow" else todo).append((t, ev, sat, sid, lst, days))
     sids = sorted({sid for _t, _e, _s, sid, _l, _d in todo})
+    # 1b. THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): the newest
+    # update cycle's NBE + NBX for every station, rain and snow (nbm_text). A
+    # run newer than the file's takes its place, so due_run below reads it
+    # and asks the IEM only for a station NOAA did not give (or once the
+    # NOAA run is due again and NOAA is down)
+    snow_sids = sorted({x[3] for x in snow_todo})
+    noaa_old = old.get("nbe_noaa") or {}
+    noaa = {"cycle": noaa_old.get("cycle"), "at": noaa_old.get("at"), "how": noaa_old.get("how"),
+            "stations": noaa_old.get("stations"), "error": None}
+    noaa_snow: Dict[str, dict] = {}
+    if nbm_text.ENABLE and (sids or snow_sids):
+        try:
+            cyc, got, how = (noaa_fn or fetch_nbe_noaa)(sorted(set(sids) | set(snow_sids)), now)
+            if cyc is None:
+                noaa["error"] = how
+            else:
+                took = 0
+                for sid, rows in got.items():
+                    rt, per = parse_nbe({"data": rows})
+                    if sid in sids and rt is not None and len(per) >= MIN_PERIODS:
+                        crt, _cp = _cached_nbe(nbe_cache.get(sid) or {})
+                        if crt is None or rt > crt:
+                            nbe_cache[sid] = {"run": rt.isoformat(),
+                                              "periods": [[f.isoformat(), p] for f, p in per]}
+                            took += 1
+                    if sid in snow_sids:
+                        srt, sper = parse_nbe_snow({"data": rows})
+                        if srt is not None and len(sper) >= MIN_PERIODS:
+                            noaa_snow[sid] = {"run": srt.isoformat(), "periods": [
+                                [f.isoformat()] + [v.get(k) for k in SNOW_FIELDS] for f, v in sper]}
+                if cyc.isoformat() != noaa["cycle"]:
+                    _log(f"NBE from NOAA: the {cyc:%m-%d %H}Z update for {len(got)} of "
+                         f"{len(set(sids) | set(snow_sids))} station(s), {took} newer than "
+                         f"the file's ({how})")
+                noaa.update(cycle=cyc.isoformat(), at=stamp, how=how, stations=len(got))
+        except Exception as ex:
+            noaa["error"] = f"{type(ex).__name__}: {str(ex)[:160]}"
+        if noaa["error"] and noaa["error"] != noaa_old.get("error"):
+            _log(f"! NBE from NOAA failed ({noaa['error']}); the IEM's runs stand in")
     # 2. each source once per station: the NBE and the 6-hourly NBS from the
     # IEM when a newer run is due, the newest hourly NBS cycle from NOAA
     nbe: Dict[str, Tuple[Optional[datetime], list]] = {}
@@ -1464,7 +1524,11 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     # and each window's snow climatology (a model input at every lead under
     # CLIM_BLEND; since FORECAST ALONE only the price past the run's reach; kept
     # CLIM_TTL_DAYS, a failure retried after AUTO_RETRY_SECS), then SNOW MODEL
-    snow_cache = old.get("nbe_snow") or {}
+    snow_cache = dict(old.get("nbe_snow") or {})
+    for sid, c in noaa_snow.items():                  # THE BLEND FROM NOAA: the newer run
+        crt, _cp = _cached_snow(snow_cache.get(sid) or {})
+        if crt is None or (_ts(c["run"]) or crt) > crt:
+            snow_cache[sid] = c
     snow_runs: Dict[str, Tuple[Optional[datetime], SnowPeriods]] = {}
     snow_failed: Dict[str, str] = {}
     for sid in sorted({x[3] for x in snow_todo}):
@@ -1558,8 +1622,10 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                                   "periods": [[ft.isoformat()] + [v.get(k) for k in SNOW_FIELDS]
                                               for ft, v in per]}
                             for sid, (rt, per) in sorted(snow_runs.items()) if rt is not None},
-               "snow_clim": snow_clim,
-               "model": {"w": W, "recal": RECAL, "min_coverage": MIN_COVERAGE,
+               "snow_clim": snow_clim, "nbe_noaa": noaa,
+               "model": {"nbe_noaa": nbm_text.ENABLE,
+                         "nbe_noaa_hours": list(nbm_text.UPDATE_HOURS),
+                         "w": W, "recal": RECAL, "min_coverage": MIN_COVERAGE,
                          "snow_recal": SNOW_RECAL, "snow_fit": SNOW_FIT,
                          "snow_recal_alone": SNOW_RECAL_ALONE, "snow_fit_alone": SNOW_FIT_ALONE,
                          "max_lead_h": MAX_LEAD_HOURS, "nbe_max_age_h": NBE_MAX_AGE_HOURS,

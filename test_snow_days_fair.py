@@ -53,7 +53,9 @@ def history(counts_by_year, thr=0.1, missing=()):
 def setUpModule():
     global _NET
     _NET = [mock.patch.object(s.requests, "get", side_effect=RuntimeError("no network")),
-            mock.patch.object(s.requests, "post", side_effect=RuntimeError("no network"))]
+            mock.patch.object(s.requests, "post", side_effect=RuntimeError("no network")),
+            # THE BLEND FROM NOAA (2026-12-16): its reader's own session, not requests.get
+            mock.patch.object(s, "fetch_nbe_noaa", side_effect=RuntimeError("no network"))]
     for p in _NET:
         p.start()
 
@@ -482,6 +484,65 @@ class TestInSeason(unittest.TestCase):
             with mock.patch.object(s, "FORECAST_DAYS", 0):
                 s.fetch_blend("KATL", http=Http())
             self.assertEqual(len(calls), 2)
+
+    def test_fetch_blend_reads_noaas_updates_first(self):
+        """THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): the extended
+        runs are NOAA's newest update and the one NBE_PRIOR_H before it; the
+        IEM gives the NBS, and the NBE only when NOAA fails."""
+        upd = datetime(2026, 12, 11, 13, tzinfo=UTC)
+        calls, asked = [], []
+
+        class Resp:
+            status_code = 200
+
+            def __init__(self, data):
+                self.data = data
+
+            def json(self):
+                return {"data": self.data}
+
+            def raise_for_status(self):
+                pass
+
+        class Http:
+            def get(self, url, params=None, **kw):
+                calls.append(dict(params))
+                if params["model"] == "NBS":
+                    return Resp(blend_rows(upd, 6, 2, "p06", "s06"))
+                return Resp(blend_rows(datetime(2026, 12, 11, 12, tzinfo=UTC), 12, 3, "p12", "s12"))
+
+        def noaa(icaos, now=None, cycle=None):
+            asked.append((list(icaos), cycle))
+            run = cycle or upd
+            return run, {i: blend_rows(run, 12, 3, "p12", "s12") for i in icaos}, "by range"
+        with mock.patch.object(s, "IEM_GAP_SECS", 0), mock.patch.object(s, "_log"):
+            got = s.fetch_blend("KATL", http=Http(), noaa=noaa)
+            self.assertEqual([c["model"] for c in calls], ["NBS"])
+            self.assertEqual(asked, [(["KATL"], None), (["KATL"], upd - timedelta(hours=12))])
+            self.assertEqual(sorted({r["runtime_utc"][:13] for r in got["nbe"]}),
+                             ["2026-12-11T01", "2026-12-11T13"])
+            self.assertEqual(s._blend_periods(got["nbe"], "p12", "s12", 12)[0], upd)
+            # the prior update failing leaves the newest
+            def no_prior(icaos, now=None, cycle=None):
+                if cycle is not None:
+                    raise ConnectionError("S3 down")
+                return noaa(icaos, now, cycle)
+            got = s.fetch_blend("KATL", http=Http(), noaa=no_prior)
+            self.assertEqual({r["runtime_utc"][:13] for r in got["nbe"]}, {"2026-12-11T13"})
+            # NOAA down, not posted, or without the station: the IEM's NBE
+            for bad in (lambda icaos, now=None, cycle=None: (_ for _ in ()).throw(
+                            ConnectionError("S3 down")),
+                        lambda icaos, now=None, cycle=None: (None, {}, "no update cycle posted"),
+                        lambda icaos, now=None, cycle=None: (upd, {}, "by range")):
+                del calls[:]
+                got = s.fetch_blend("KATL", http=Http(), noaa=bad)
+                self.assertEqual([c["model"] for c in calls][:2], ["NBS", "NBE"])
+                self.assertIn("2026-12-11T12", {r["runtime_utc"][:13] for r in got["nbe"]})
+            # off: the IEM alone, NOAA not asked
+            del calls[:], asked[:]
+            with mock.patch.object(s.nbm_text, "ENABLE", False):
+                s.fetch_blend("KATL", http=Http(), noaa=noaa)
+            self.assertEqual((asked, [c["model"] for c in calls][:2]), ([], ["NBS", "NBE"]))
 
     def test_the_day_chances(self):
         # the fit's lead off each run: the 13Z (and 12Z) run on Dec 10 prices

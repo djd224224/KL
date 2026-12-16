@@ -15,6 +15,19 @@ import precip_days_fair as pdf
 _TMP = tempfile.mkdtemp(prefix="precip_days_test_")
 pdf.HIST_DIR = os.path.join(_TMP, "hist")
 pdf.PRECIP_DAYS_FILE = os.path.join(_TMP, "precip_days_fair.json")
+_patches = []
+
+
+def setUpModule():
+    # THE BLEND FROM NOAA (2026-12-16): no test reads NOAA unless it passes its own
+    p = mock.patch.object(pdf, "fetch_nbe_noaa", side_effect=RuntimeError("no network in tests"))
+    p.start()
+    _patches.append(p)
+
+
+def tearDownModule():
+    while _patches:
+        _patches.pop().stop()
 
 RULES = ("If Each Yes contract pays according to a Directional linear payout from $0.00 at 7 "
          "qualifying days to $1.00 at 22 days, capped at $0.00–$1.00 and rounded down once "
@@ -596,6 +609,93 @@ class TestWriteFile(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             row = json.load(f)["markets"][T]
         self.assertEqual((row["counted"], row["next"]), (0, "2026-12-01"))
+
+    def noaa_rows(self, run, p, n=21):
+        """nbm_text's rows of a run: 12-hour periods ending at 00Z/12Z, the
+        first 12-24 hours out."""
+        base = run.replace(hour=run.hour // 12 * 12, minute=0) + timedelta(hours=12)
+        return [{"runtime": f"{run:%Y-%m-%d %H:%M}", "p12": round(p * 100),
+                 "ftime": f"{base + timedelta(hours=12 * k):%Y-%m-%d %H:%M}"}
+                for k in range(1, n + 1)]
+
+    def test_the_blend_from_noaa_first_the_iem_behind_it(self):
+        """THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): NOAA's
+        newest update is the run; the IEM is asked only for a station NOAA did
+        not give, and never replaces a newer run with an older one."""
+        self.now = datetime(2026, 12, 3, 20, 40, tzinfo=timezone.utc)
+        self.last = datetime(2026, 12, 3, 15, 53)
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        iem_run = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)     # the 07Z content, late
+        upd = datetime(2026, 12, 3, 19, tzinfo=timezone.utc)
+        iem_calls, noaa_calls = [], []
+
+        def iem(icao):
+            iem_calls.append(icao)
+            return iem_run, [(iem_run + timedelta(hours=12 * k), 0.2) for k in range(1, 22)]
+
+        def noaa(run, p=0.6):
+            def fn(icaos, now):
+                noaa_calls.append(list(icaos))
+                return run, {s: self.noaa_rows(run, p) for s in icaos}, "by range"
+            return fn
+        kw = dict(markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]}, fetch=self.fetch,
+                  nbe=iem, daily=self.daily)
+
+        def write(minutes, **more):
+            self.now += timedelta(minutes=minutes)
+            res = pdf.write_fair_file(path, now=self.now, **dict(kw, **more))
+            with open(path, encoding="utf-8") as f:
+                return res, json.load(f)
+        (ok, miss), js = write(0, noaa=noaa(upd))
+        self.assertEqual((ok, miss), (1, 0))
+        self.assertEqual(js["markets"][T]["nbe_run"], upd.isoformat())
+        self.assertEqual((js["nbe"]["KDJT"]["runtime"], js["nbe"]["KDJT"]["src"]),
+                         (upd.isoformat(), "noaa"))
+        self.assertEqual((iem_calls, noaa_calls), ([], [["KDJT"]]))
+        self.assertEqual((js["nbe_noaa"]["cycle"], js["nbe_noaa"]["stations"]),
+                         (upd.isoformat(), 1))
+        self.assertEqual(js["model"]["nbe_noaa_hours"], [1, 7, 13, 19])
+        n_noaa = js["markets"][T]["mean_n"]
+        # NOAA down past the IEM's TTL: the IEM is read, its older run not kept
+        def down(icaos, now):
+            raise ConnectionError("S3 down")
+        (ok, miss), js = write(pdf.NBE_TTL_SECS / 60 + 1, noaa=down)
+        self.assertEqual(iem_calls, ["KDJT"])
+        self.assertEqual((ok, js["markets"][T]["nbe_run"]), (1, upd.isoformat()))
+        self.assertEqual(js["nbe"]["KDJT"]["runtime"], upd.isoformat())
+        self.assertIn("S3 down", js["nbe_noaa"]["error"])
+        # ...and the TTL counts from that read: not asked again the next pass
+        write(5, noaa=down)
+        self.assertEqual(iem_calls, ["KDJT"])
+        # a later update replaces it
+        nxt = upd + timedelta(hours=6)
+        (ok, miss), js = write(60, noaa=noaa(nxt, 0.3))
+        self.assertEqual(js["markets"][T]["nbe_run"], nxt.isoformat())
+        self.assertLess(js["markets"][T]["mean_n"], n_noaa)         # a drier run, fewer days
+        # off: the IEM alone (a fresh file)
+        os.remove(path)
+        iem_calls.clear()
+        with mock.patch.object(pdf.nbm_text, "ENABLE", False):
+            (ok, miss), js = write(1, noaa=noaa(nxt))
+        self.assertEqual((iem_calls, js["markets"][T]["nbe_run"]), (["KDJT"], iem_run.isoformat()))
+        self.assertFalse(js["model"]["nbe_noaa"])
+
+    def test_a_partly_loaded_noaa_run_is_not_taken(self):
+        """A run that does not reach NBE_MIN_REACH_H (an NBX not read) is no
+        run: the IEM's stands in."""
+        self.now = datetime(2026, 12, 3, 20, 40, tzinfo=timezone.utc)
+        self.last = datetime(2026, 12, 3, 15, 53)
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        upd = datetime(2026, 12, 3, 19, tzinfo=timezone.utc)
+        iem_run = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+        short = lambda icaos, now: (upd, {s: self.noaa_rows(upd, 0.6, n=14) for s in icaos}, "x")
+        pdf.write_fair_file(path, now=self.now, markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]},
+                            fetch=self.fetch, daily=self.daily, noaa=short,
+                            nbe=lambda icao: (iem_run, [(iem_run + timedelta(hours=12 * k), 0.2)
+                                                        for k in range(1, 22)]))
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+        self.assertEqual(js["markets"][T]["nbe_run"], iem_run.isoformat())
 
     def test_a_partly_loaded_run_is_not_kept(self):
         """2026-11-30 ~13:30Z: IEM served the 12Z run's last 6 periods at KSPG
