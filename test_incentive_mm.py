@@ -62954,6 +62954,189 @@ class TestRestingReadPages(unittest.TestCase):
         self.assertGreaterEqual(imm.RESTING_READ_PAGES * imm.RESTING_READ_LIMIT, 3 * 12000)
 
 
+class TestSingleInstanceGuard(unittest.TestCase):
+    """ONE LIVE BOT PER INSTANCE (2026-12-17): on 12/16-17 two bots traded
+    account A at once for 9 hours (runs d3be0d67 and 3cf29701). A live start
+    takes the instance's lock before it builds the bot; a second is refused
+    (exit 88) with one alert an hour."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="imm-guard-")
+        self.addCleanup(td.cleanup)
+        self.dir = td.name
+        self.held = []
+        self.addCleanup(lambda: [lk.release() for lk in self.held])
+        saved = imm._INSTANCE_LOCK
+        imm._INSTANCE_LOCK = None
+
+        def restore():
+            if imm._INSTANCE_LOCK is not None:
+                imm._INSTANCE_LOCK.release()
+            imm._INSTANCE_LOCK = saved
+        self.addCleanup(restore)
+        p = mock.patch.object(imm, "Alerter")
+        self.alerter = p.start()
+        self.addCleanup(p.stop)
+
+    def _other_holder(self):
+        lk, _ = imm.imm_single_instance.acquire(self.dir, imm.INSTANCE, "d3be0d67",
+                                                wait=0, pid=2492)
+        self.assertIsNotNone(lk)
+        self.held.append(lk)
+        return lk
+
+    def _alerts(self):
+        return [c for c in self.alerter.return_value.alert.call_args_list]
+
+    def test_the_first_start_holds_the_lock_for_the_process(self):
+        self.assertIsNone(imm.single_instance_guard(self.dir, wait=0))
+        self.assertTrue(imm._INSTANCE_LOCK.held)
+        self.assertIsNone(imm.single_instance_guard(self.dir, wait=0))   # held: no-op
+        lk, holder = imm.imm_single_instance.acquire(self.dir, imm.INSTANCE, "x", wait=0)
+        self.assertIsNone(lk)
+        self.assertEqual(holder["run_id"], imm.RUN_ID)
+        self.assertEqual(self._alerts(), [])
+
+    def test_a_second_start_is_refused_with_one_alert_an_hour(self):
+        self._other_holder()
+        why = imm.single_instance_guard(self.dir, wait=0)
+        self.assertIn("pid 2492, run d3be0d67", why)
+        self.assertIsNone(imm._INSTANCE_LOCK)
+        alerts = self._alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].args[0], "SECOND BOT REFUSED")
+        self.assertIsNotNone(imm.single_instance_guard(self.dir, wait=0))
+        self.assertEqual(len(self._alerts()), 1)          # the stamp holds it an hour
+
+    def test_a_freed_lock_lets_the_start_through(self):
+        self._other_holder().release()
+        self.assertIsNone(imm.single_instance_guard(self.dir, wait=0))
+        self.assertTrue(imm._INSTANCE_LOCK.held)
+
+    def test_the_kill_switch_takes_no_lock(self):
+        self._other_holder()
+        with mock.patch.object(imm, "SINGLE_INSTANCE", False):
+            self.assertIsNone(imm.single_instance_guard(self.dir, wait=0))
+        self.assertIsNone(imm._INSTANCE_LOCK)
+
+    def test_a_lock_the_os_refuses_starts_anyway_with_an_alert(self):
+        # a day with no bot costs more than the duplicate this guards against
+        with mock.patch.object(imm.imm_single_instance, "acquire",
+                               side_effect=PermissionError("denied")):
+            self.assertIsNone(imm.single_instance_guard(self.dir, wait=0))
+        alerts = self._alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].args[0], "SINGLE-INSTANCE LOCK")
+        self.assertIn("WITHOUT the guard", alerts[0].args[1])
+
+
+class TestSingleInstanceInMain(unittest.TestCase):
+    BAD = imm.imm_account.Account("", None, "instance key, unset", error="unset")
+
+    def test_a_refused_live_start_exits_88_before_any_client(self):
+        with mock.patch.object(imm, "SINGLE_INSTANCE_IN_MAIN", True), \
+                mock.patch.object(imm, "single_instance_guard", return_value="held") as g, \
+                mock.patch.object(imm, "build_client") as bc:
+            self.assertEqual(imm.main(["--live"]), 88)
+        g.assert_called_once_with()
+        bc.assert_not_called()
+
+    def test_a_granted_live_start_goes_on(self):
+        with mock.patch.object(imm, "SINGLE_INSTANCE_IN_MAIN", True), \
+                mock.patch.object(imm, "single_instance_guard", return_value=None) as g, \
+                mock.patch.object(imm, "IMM_ACCOUNT", self.BAD), \
+                mock.patch.object(imm, "build_client") as bc:
+            self.assertEqual(imm.main(["--live"]), 2)    # on to the account check
+        g.assert_called_once_with()
+        bc.assert_not_called()
+
+    def test_tools_and_tests_never_take_it(self):
+        boom = mock.MagicMock(side_effect=AssertionError("guard called"))
+        for in_main, argv in ((True, ["--live", "--cancel-all"]),
+                              (True, ["--live", "--status"]),
+                              (True, ["--cancel-all"]),
+                              (False, ["--live"])):
+            with self.subTest(in_main=in_main, argv=argv), \
+                    mock.patch.object(imm, "SINGLE_INSTANCE_IN_MAIN", in_main), \
+                    mock.patch.object(imm, "single_instance_guard", boom), \
+                    mock.patch.object(imm, "IMM_ACCOUNT", self.BAD), \
+                    mock.patch.object(imm, "build_client"):
+                self.assertEqual(imm.main(argv), 2)
+        boom.assert_not_called()
+
+    def test_main_takes_it_only_as_the_bot(self):
+        self.assertFalse(imm.SINGLE_INSTANCE_IN_MAIN)    # imported by this test
+
+
+class TestOtherRunAlert(unittest.TestCase):
+    """ANOTHER RUN'S NEW ORDERS (2026-12-17): the lock cannot see a bot on
+    another box or a run of code from before the lock; the resting read can."""
+    T0 = 1797480000.0                                   # 2026-12-17 ~16:00Z
+
+    @staticmethod
+    def _iso(ts):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts)) + ".123456Z"
+
+    def _o(self, run, ts, i=0):
+        return {"order_id": f"{run}{i}", "ticker": f"KXFOO-99DEC31-{i}", "status": "resting",
+                "client_order_id": f"imm-{run}-{i:06x}", "created_time": self._iso(ts)}
+
+    def test_only_another_runs_orders_after_the_cut_count(self):
+        orders = [self._o("mine0000", self.T0 + 50),           # this run
+                  self._o("prev0000", self.T0 - 50),           # the handoff's book
+                  self._o("othr0000", self.T0 + 30, 1),
+                  self._o("othr0000", self.T0 + 90, 2),
+                  {"client_order_id": "imm-othr0000", "created_time": self._iso(self.T0 + 90)},
+                  {"client_order_id": "xyz-othr0000-01", "created_time": self._iso(self.T0 + 90)},
+                  {"client_order_id": "imm-nots0000-01"}]       # no created_time
+        got = imm.other_live_runs(orders, "mine0000", self.T0)
+        self.assertEqual(got, {"othr0000": {"n": 2, "newest": self._iso(self.T0 + 90)[:19]}})
+
+    def _bot(self, orders, live=True):
+        class _C:
+            def get_orders(self, status=None, limit=None, cursor=None, **kw):
+                return {"orders": orders, "cursor": None}
+        bot = IncentiveMarketMaker(client=None, live=False)
+        bot.client = _C()
+        bot.live = live
+        bot.alerter = mock.MagicMock()
+        return bot
+
+    def test_the_resting_read_alerts_once_per_run_then_every_30_minutes(self):
+        orders = [self._o("othr0000", self.T0 + 500, i) for i in range(3)]
+        bot = self._bot(orders)
+        with mock.patch.object(imm, "RUN_STARTED_TS", self.T0), \
+                mock.patch.object(imm, "RUN_ID", "mine0000"):
+            self.assertEqual(len(bot._get_resting_orders_global()), 3)
+            bot._get_resting_orders_global()
+            self.assertEqual(bot.alerter.alert.call_count, 1)
+            c = bot.alerter.alert.call_args
+            self.assertEqual(c.args[0], "ANOTHER IMM BOT")
+            self.assertIn("3 resting order(s) of run othr0000", c.args[1])
+            self.assertEqual(c.kwargs["key"], "othr0000")
+            bot._note_other_runs(orders, now=time.time() + 1801)
+            self.assertEqual(bot.alerter.alert.call_count, 2)
+
+    def test_a_restart_adopting_its_predecessors_book_is_quiet(self):
+        orders = [self._o("prev0000", self.T0 - 5, i) for i in range(3)]
+        bot = self._bot(orders)
+        with mock.patch.object(imm, "RUN_STARTED_TS", self.T0), \
+                mock.patch.object(imm, "RUN_ID", "mine0000"):
+            bot._get_resting_orders_global()
+        bot.alerter.alert.assert_not_called()
+
+    def test_dry_runs_and_the_kill_switch_are_quiet(self):
+        orders = [self._o("othr0000", self.T0 + 500)]
+        for live, on in ((False, True), (True, False)):
+            bot = self._bot(orders, live=live)
+            with self.subTest(live=live, on=on), \
+                    mock.patch.object(imm, "OTHER_RUN_ALERT", on), \
+                    mock.patch.object(imm, "RUN_STARTED_TS", self.T0), \
+                    mock.patch.object(imm, "RUN_ID", "mine0000"):
+                bot._get_resting_orders_global()
+            bot.alerter.alert.assert_not_called()
+
+
 class TestPrecipDaysGate(unittest.TestCase):
     """Jack 2026-11-29: "Build it, be rigorous so we don't underperform like
     monthly rain markets". precip_days_fair's file -> load_precip_days ->

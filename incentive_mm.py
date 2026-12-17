@@ -137,6 +137,7 @@ from cryptography.hazmat.primitives import serialization
 
 import imm_account
 import imm_sibling
+import imm_single_instance
 from KalshiClientsBaseV2ApiKey_FIXED import ExchangeClient, HttpError
 import KalshiClientsBaseV2ApiKey_FIXED as _kalshi_client_mod   # its 429 counter
 
@@ -156,6 +157,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 MODEL_VERSION = "incentive_mm_v1.2"
 RUN_ID = uuid.uuid4().hex[:8]
+RUN_STARTED_TS = time.time()  # when this process started (another run's newer orders: OTHER_RUN_ALERT)
 CLIENT_ORDER_PREFIX = "imm"   # client_order_ids: imm-<run>-<hex>
 
 # ----------------------------------------------------------------------------
@@ -19793,6 +19795,47 @@ MIRROR_SKIP_REFRESHERS = imm_sibling.skipped_refreshers(INSTANCE)
 MIRROR_FRESH_SECS = _env_float("IMM_MIRROR_FRESH_SECS", 180.0)
 # how often this account's resting ids are checked against the sibling's
 MIRROR_CLASH_CHECK_SECS = _env_float("IMM_MIRROR_CLASH_CHECK_SECS", 60.0)
+# ONE LIVE BOT PER INSTANCE (Jack 2026-12-17, "Do this task here" on "IMM
+# single-instance guard: one bot per account"; imm_single_instance.py has the
+# 12/16-17 case: two bots traded account A for 9 hours, unseen). A live start
+# takes STATUS_DIR/imm_live_<instance>.lock for the process's life; a second
+# live start of the instance waits SINGLE_INSTANCE_WAIT_SECS for an exiting
+# holder, then refuses before it builds the bot (exit 88, one alert an hour).
+# Off: IMM_SINGLE_INSTANCE=0.
+SINGLE_INSTANCE = imm_single_instance.enabled()
+SINGLE_INSTANCE_WAIT_SECS = imm_single_instance.wait_secs()
+# ANOTHER RUN'S NEW ORDERS (same day): the lock cannot see a bot on another
+# box, or a run of code from before the lock; the resting read can. An "imm-"
+# order whose run id is not this run's, created more than
+# OTHER_RUN_GRACE_SECS after this process started, was placed by another live
+# bot on this account: alert (ANOTHER IMM BOT), deduped per run id. A planned
+# restart's predecessor placed its book before this run started, so it never
+# trips. Alert only: which bot should stop is a person's call. Off:
+# IMM_OTHER_RUN_ALERT=0.
+OTHER_RUN_ALERT = os.environ.get("IMM_OTHER_RUN_ALERT", "1") != "0"
+OTHER_RUN_GRACE_SECS = _env_float("IMM_OTHER_RUN_GRACE_SECS", 120.0)
+
+
+def other_live_runs(orders: Iterable[dict], run_id: str, since_ts: float,
+                    prefix: str = "imm") -> Dict[str, Dict[str, Any]]:
+    """{run: {"n": orders, "newest": created_time}} for resting `prefix-<run>-`
+    orders of another run created after `since_ts` (epoch s). Kalshi's
+    created_time is ISO UTC ("2026-12-17T14:01:06.45996Z"); the first 19
+    characters compare as text."""
+    cut = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(since_ts))
+    out: Dict[str, Dict[str, Any]] = {}
+    for o in orders:
+        parts = str(o.get("client_order_id") or "").split("-")
+        if len(parts) < 3 or parts[0] != prefix or parts[1] == run_id:
+            continue
+        ct = str(o.get("created_time") or "")[:19]
+        if len(ct) < 19 or ct <= cut:
+            continue
+        e = out.setdefault(parts[1], {"n": 0, "newest": ""})
+        e["n"] += 1
+        if ct > e["newest"]:
+            e["newest"] = ct
+    return out
 # THE MIRROR SITS OUT THE COEXIST EVENTS (2026-12-05). Kalshi's self-trade
 # prevention works inside one account only: on the primary's account a hand
 # order that crosses the bot's quote cancels the quote (STP_TYPE), but the
@@ -21647,6 +21690,9 @@ _CONFIG_CODE_KNOBS = (
     "TOXIC_EVENT_MARKETS", "TOXIC_EVENT_WINDOW_SECS", "TOXIC_EVENT_HALT_SECS",
     "TOXIC_EXEMPT_WORDS",         # mention families exempt (2026-10-09)
     "TOXIC_PICKOFF_USD",          # one costly pick-off halts its side (2026-12-17)
+    # one live bot per instance + another run's new orders (2026-12-17)
+    "SINGLE_INSTANCE", "SINGLE_INSTANCE_WAIT_SECS", "OTHER_RUN_ALERT",
+    "OTHER_RUN_GRACE_SECS",
     # wide-book marks (2026-10-01)
     "MARK_WIDE_SPREAD_CENTS",
     # WebSocket books, shadow (2026-10-03)
@@ -49521,7 +49567,40 @@ class IncentiveMarketMaker:
         self.resting_read_truncated = truncated
         self._foreign_resting = foreign
         self._order_ticker = order_ticker
+        if OTHER_RUN_ALERT and self.live:
+            try:
+                self._note_other_runs(orders)
+            except Exception as e:      # a watch, never the read
+                log(f"{self.tag} ! other-run check failed: {type(e).__name__}: {e}")
         return orders
+
+    OTHER_RUN_ALERT_EVERY_SECS = 1800.0
+
+    def _note_other_runs(self, orders: List[dict], now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        """ANOTHER RUN'S NEW ORDERS (OTHER_RUN_ALERT, 2026-12-17): alert when
+        resting imm- orders of another run were created after this run
+        started -- another live bot on this account. At first sight of a run
+        and every 30 minutes while it lasts."""
+        now = time.time() if now is None else now
+        runs = other_live_runs(orders, RUN_ID, RUN_STARTED_TS + OTHER_RUN_GRACE_SECS,
+                               CLIENT_ORDER_PREFIX)
+        self._other_runs = runs
+        seen = self.__dict__.setdefault("_other_run_alerted", {})
+        for run, e in sorted(runs.items()):
+            if now - seen.get(run, 0.0) < self.OTHER_RUN_ALERT_EVERY_SECS:
+                continue
+            seen[run] = now
+            self.alerter.alert(
+                "ANOTHER IMM BOT",
+                f"{e['n']} resting order(s) of run {run} were placed after this run "
+                f"({RUN_ID}) started, the newest at {e['newest']}Z: another live IMM bot "
+                f"is trading this account. Two bots trim each other's books, double some "
+                f"sides and split the fills between their breakers. Stop one launcher "
+                f"chain (the task's own runs under wscript run_incentive_mm_hidden.vbs); "
+                f"off: IMM_OTHER_RUN_ALERT=0.",
+                key=run, now_ts=now,
+                subject=f"another IMM bot (run {run}) is trading this account")
+        return runs
 
     def _note_shard(self, ticker: str, exchange_index) -> None:
         """Remember the Kalshi exchange shard a market lives on (the
@@ -66723,6 +66802,59 @@ def fair_family_admitted(series: str) -> bool:
     return not IncentiveMarketMaker._blocked(f"{series}-X")
 
 
+_INSTANCE_LOCK: Optional[imm_single_instance.InstanceLock] = None
+# main() takes the lock only in the bot's own process (`python incentive_mm.py
+# --live`), never when a test or a tool imports this module and calls main()
+SINGLE_INSTANCE_IN_MAIN = __name__ == "__main__"
+
+
+def single_instance_guard(status_dir: Optional[str] = None,
+                          wait: Optional[float] = None) -> Optional[str]:
+    """ONE LIVE BOT PER INSTANCE (SINGLE_INSTANCE, 2026-12-17): take this
+    instance's live lock and keep it in _INSTANCE_LOCK for the life of the
+    process. Returns why this start must not trade, or None.
+
+    A lock that cannot be taken for an OS reason (the file unwritable) lets
+    the start go on with an alert: one bot down all day costs more than the
+    duplicate this guards against, and OTHER_RUN_ALERT still watches."""
+    global _INSTANCE_LOCK
+    if not SINGLE_INSTANCE:
+        log("[IMM] single-instance guard OFF (IMM_SINGLE_INSTANCE=0)")
+        return None
+    if _INSTANCE_LOCK is not None and _INSTANCE_LOCK.held:
+        return None
+    d = STATUS_DIR if status_dir is None else status_dir
+    w = SINGLE_INSTANCE_WAIT_SECS if wait is None else wait
+    tag = IncentiveMarketMaker.TAG
+    try:
+        lock, holder = imm_single_instance.acquire(d, INSTANCE, RUN_ID, wait=w)
+    except OSError as e:
+        msg = (f"the single-instance lock in {d} could not be taken "
+               f"({type(e).__name__}: {e}); starting WITHOUT the guard")
+        log(f"[{tag}] ! {msg}")
+        try:
+            Alerter(tag, live=True).alert("SINGLE-INSTANCE LOCK", msg, key="lock-error")
+        except Exception as e2:
+            log(f"[{tag}] ! alert failed: {type(e2).__name__}: {e2}")
+        return None
+    if lock is not None:
+        _INSTANCE_LOCK = lock
+        log(f"[{tag}] single-instance lock held: instance {INSTANCE}, run {RUN_ID} "
+            f"({lock.path})")
+        return None
+    msg = imm_single_instance.refusal(INSTANCE, holder, w,
+                                      imm_single_instance.paths(d, INSTANCE)[0])
+    log(f"[{tag}] ! live start REFUSED: {msg}")
+    if imm_single_instance.alert_due(d, INSTANCE):
+        try:
+            Alerter(tag, live=True).alert(
+                "SECOND BOT REFUSED", msg, key="single-instance",
+                subject=f"a second IMM bot tried to start (instance {INSTANCE}) and was refused")
+        except Exception as e:
+            log(f"[{tag}] ! alert failed: {type(e).__name__}: {e}")
+    return msg
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     global _BOT_MODULES_WRITE
     note_repo_modules()          # EVERY MODULE IT LOADED: the code this run imported
@@ -66748,6 +66880,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"[IMM] ! start REFUSED: --instance {args.instance} but IMM_INSTANCE is "
             f"{INSTANCE!r}")
         return 2
+    # ONE LIVE BOT PER INSTANCE (SINGLE_INSTANCE, 2026-12-17): a trading run
+    # takes the instance's lock before it builds the bot or touches one order
+    # (the bot itself only: a test or tool calling main() never holds it)
+    if SINGLE_INSTANCE_IN_MAIN and args.live and not (
+            args.cancel_all or args.status or args.clear_halt or args.test_alert):
+        if single_instance_guard():
+            return imm_single_instance.REFUSED_EXIT
 
     if args.clear_halt:
         path = IncentiveMarketMaker.PERSIST_PATH
