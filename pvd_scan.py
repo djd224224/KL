@@ -212,6 +212,16 @@ HELD: dict = {}
 OFFS_END = os.environ.get("PVD_SCAN_OFFS_END", "1").strip() != "0"
 OFFS_FILE = os.environ.get("PVD_SCAN_OFFS_FILE", "").strip() or None
 KEEP_OFF = {s.strip() for s in os.environ.get("PVD_SCAN_KEEP_OFF", "").split(",") if s.strip()}
+# A WAVE OF NAMED EVENTS (Jack 2026-12-17: "KX30YRRATEEVENT-13JAN271315, KX2YRRATEEVENT-13JAN270845,
+# why isnt it quoting? quote these with a fair"): the wave's "events" (`pvd_waves.py set NAME events
+# E1,E2`) -> PVD_SCAN_EVENTS: only markets of those Kalshi events are candidates, every period; the
+# series' other events are left to their own call. Empty = every event of the wave's series.
+EVENTS = {s.strip().upper() for s in os.environ.get("PVD_SCAN_EVENTS", "").split(",") if s.strip()}
+
+
+def in_events(t: str) -> bool:
+    """A market of one of the wave's named events (EVENTS), or any market with none named."""
+    return not EVENTS or any(t.startswith(e + "-") for e in EVENTS)
 MAX_MULT = float(os.environ.get("PVD_SCAN_MAX_MULT", "1") or 1) if MULT_FILE else 1.0
 MULT_BASE = int(float(os.environ.get("PVD_SCAN_MULT_BASE", "0") or 0))
 # ...AND PAST IT, UP TO $X A MARKET, FOR A NAMED SERIES (Jack 2026-12-04, on the 150 KXDPRESPRIMARY
@@ -671,7 +681,7 @@ def scan(write: bool) -> int:
     HELD = held_positions(client) if HELD_RELIST else {}
     summary["held_positions"] = len(HELD)
     cands, series_ok = {}, {}
-    n_listed_cur = n_old_wave = n_stopped = 0
+    n_listed_cur = n_old_wave = n_stopped = n_event_out = 0
     news_out = []                   # series out of the Politics family as news-driven
     pattern_out = []                # series the bot blocks by name pattern
     # markets Jack stopped by hand ("stopped": {ticker: {"at", "reason", "entry"}},
@@ -698,6 +708,9 @@ def scan(write: bool) -> int:
                 news_out.append(s)
         if not series_ok[s]:
             continue
+        if not in_events(t):
+            n_event_out += 1
+            continue                        # another event of the series: not this wave's
         e = L.get(t)
         hs = stopped.get(t)
         if SIM_HOURS:
@@ -725,10 +738,13 @@ def scan(write: bool) -> int:
     if news_out:
         log(f"news-driven, the Politics news rule (off every wave): {len(news_out)} series not listed "
             f"({', '.join(sorted(news_out)[:10])}{' ...' if len(news_out) > 10 else ''})")
+    if EVENTS:
+        log(f"named events only ({', '.join(sorted(EVENTS))}): {n_event_out} programs of the series' "
+            f"other events not listed")
     n_ext = sum(1 for t in cands if cands[t].get("extend"))
     n_relit = sum(1 for t in cands if t in L) - n_ext
     summary.update(programs=len(progs), listed_current=n_listed_cur, old_wave_skipped=n_old_wave,
-                   stopped_by_hand=n_stopped,
+                   stopped_by_hand=n_stopped, other_events=n_event_out,
                    candidates=len(cands), extend_candidates=n_ext, relit_candidates=n_relit,
                    new_candidates=len(cands) - n_relit - n_ext)
     log(f"programs {len(progs)} | election family: {n_listed_cur} listed for this period, {n_old_wave} from the "

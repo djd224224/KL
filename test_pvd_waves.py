@@ -1198,6 +1198,43 @@ class ScanEnvTests(unittest.TestCase):
             pw._set(argparse.Namespace(name="w", key="scan_usd_max", value="KXDPRESPRIMARY:1000"))
 
 
+class EventsTests(unittest.TestCase):
+    """Jack 2026-12-17: "KX30YRRATEEVENT-13JAN271315, KX2YRRATEEVENT-13JAN270845, why isnt it
+    quoting? quote these with a fair": a wave of named events lists only those events."""
+
+    def _reg(self, **w):
+        with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+            json.dump({"waves": {"w": dict({"series": ["KX2YRRATEEVENT", "KX30YRRATEEVENT"], "near": [],
+                                            "since": "2026-12-17T00:00:00Z", "scan_size": 300,
+                                            "budget": 1000, "tune": []}, **w)}}, fh)
+
+    def test_set_events_validates_and_clears(self):
+        self._reg()
+        with redirect_stdout(io.StringIO()):
+            pw._set(argparse.Namespace(name="w", key="events",
+                                       value="kx2yrrateevent-13jan270845, KX30YRRATEEVENT-13JAN271315"))
+            self.assertEqual(pw.load()["waves"]["w"]["events"],
+                             ["KX2YRRATEEVENT-13JAN270845", "KX30YRRATEEVENT-13JAN271315"])
+            with self.assertRaises(SystemExit):                  # not one of the wave's series
+                pw._set(argparse.Namespace(name="w", key="events", value="KX10YRRATEEVENT-13JAN271315"))
+            self.assertEqual(len(pw.load()["waves"]["w"]["events"]), 2)
+            pw._set(argparse.Namespace(name="w", key="events", value="none"))
+        self.assertNotIn("events", pw.load()["waves"]["w"])
+
+    def test_the_events_reach_the_scan_both_groups_never_inherited(self):
+        self._reg(events=["KX30YRRATEEVENT-13JAN271315", "KX2YRRATEEVENT-13JAN270845"])
+        w = pw.load()["waves"]["w"]
+        for grp in ("main", "near"):
+            _cmd, env = pw.scan_cmd(w, False, group=grp)
+            self.assertEqual(env.get("PVD_SCAN_EVENTS"), "KX2YRRATEEVENT-13JAN270845,KX30YRRATEEVENT-13JAN271315")
+        os.environ["PVD_SCAN_EVENTS"] = "KXZ-1"
+        try:
+            _cmd, env = pw.scan_cmd(dict(w, events=[]), False)
+            self.assertNotIn("PVD_SCAN_EVENTS", env)
+        finally:
+            del os.environ["PVD_SCAN_EVENTS"]
+
+
 class KeepOffTests(unittest.TestCase):
     """Jack 2026-12-04, "i thought every new wave is fresh" -> "Yes, do both": a 0 in the
     multiples file ends at its market's relight, unless the wave's keep_off names it."""

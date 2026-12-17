@@ -28,6 +28,7 @@ dashboard leave registry series alone. Adding a wave never edits the task.
     python pvd_waves.py set NAME floor_tier 25|off   # ...gives a market short at the cap the last cheap tier to 25c (11/19)
     python pvd_waves.py set NAME floor_rescue 5|off  # ...sizes a market under $1 at the cap up to 5x instead of off (12/04)
     python pvd_waves.py set NAME keep_off T1,SERIES|remove:T1|none   # a 0 kept through relights (every other off ends at its relight, 12/04)
+    python pvd_waves.py set NAME events EVENT1,EVENT2|none   # list only these Kalshi events of its series (12/17)
     python pvd_waves.py whydark [NAME|all] [--json OUT]              # why each side isn't resting (read-only)
 
 PASS LOCK (2026-11-14): `run --write` holds run-logs/pvd-scan/wave_pass_NAME.lock from
@@ -450,8 +451,11 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # (Jack 2026-12-04: "democratic primaries quote up to $1k per market"; pvd_scan.py USD_MAX)
     for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE", "PVD_SCAN_CARRY",
               "PVD_SCAN_USD_MAX", "PVD_SCAN_OFFS_FILE", "PVD_SCAN_KEEP_OFF", "PVD_SCAN_CAP_FILE",
-              "PVD_SCAN_CAP_STEP"):
+              "PVD_SCAN_CAP_STEP", "PVD_SCAN_EVENTS"):
         env.pop(k, None)
+    # A WAVE OF NAMED EVENTS (Jack 2026-12-17; pvd_scan.py EVENTS): only its "events" list
+    if w.get("events"):
+        env["PVD_SCAN_EVENTS"] = ",".join(sorted(w["events"]))
     # ...AND A MARKET ON THE WAVE'S HARD $ FILE AT THE LEVEL ITS TUNE LISTS IT AT (Jack 2026-12-06:
     # "why deny them based on $1k when they step up to 2.5k in actuality", then "yes, build it";
     # pvd_scan.py CAP_FILE): its file $ caps the $ step past scan_max_mult, its stepped level is
@@ -1387,6 +1391,22 @@ def _set(a) -> int:
         v = "" if v.strip().lower() in ("", "off", "none") else v.strip()
         if v and v not in WINDOWS:
             raise SystemExit(f"window: one of {', '.join(WINDOWS)}, or off")
+    elif a.key == "events":
+        # A WAVE OF NAMED EVENTS (Jack 2026-12-17: "KX30YRRATEEVENT-13JAN271315,
+        # KX2YRRATEEVENT-13JAN270845 ... quote these with a fair"): only these Kalshi events'
+        # markets are listed, every period (pvd_scan.py EVENTS); "none" = every event of the series
+        evs = [] if v.strip().lower() in ("", "none", "off") else \
+            sorted({p.strip().upper() for p in v.split(",") if p.strip()})
+        bad = [e for e in evs if e.split("-")[0] not in all_series(w)]
+        if bad:
+            raise SystemExit(f"events: {', '.join(bad)} not of {a.name}'s series ({', '.join(all_series(w))})")
+        if evs:
+            w["events"] = evs
+        else:
+            w.pop("events", None)
+        save(reg)
+        print(f"{a.name}: events {', '.join(evs) or 'none (every event of its series)'}")
+        return 0
     elif a.key == "keep_off":
         # OFFS END AT THE RELIGHT (Jack 2026-12-04, "Yes, do both"): a 0 in the multiples file
         # ends when its market is relit, unless named here -- Jack's "keep them off" for good.
@@ -3013,7 +3033,7 @@ GUARD_WHY = {
     "league_live": "a live game",
     "manual_yield": "a manual standoff",
     "crypto_event_fair": "the bot's crypto fair stands it aside (stale spot, jump hold, stopped, or the book fights the fair)",
-    "fx_event_fair": "the bot's FX fair stands it aside (stale source, jump hold, no kept close, within 12 open-market hours of its measurement, or within 2% of spot in its last 24 open-market hours)",
+    "fx_event_fair": "the bot's FX fair stands it aside (stale source, jump hold -- a yield's release window or 3 bp freeze --, no kept close or yield read, within 12 open-market hours of its measurement, or within 2% of spot in its last 24 open-market hours)",
 }
 
 
