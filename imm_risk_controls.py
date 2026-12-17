@@ -589,8 +589,13 @@ def halt_rows(ev: dict, ctx: dict, tz) -> list:
         # the IMM's own book's loss at Kalshi's last trade. "Now" is a plain
         # balance read, so it says which it is.
         own_allow = caps.get("ACCOUNT_OWN_ALLOWANCE") or 0.0
+        # ACCOUNT_DROP_TRANSFERS (2026-12-17): ...and less the cash taken out
+        # of the account by transfer since the anchor.
+        out_rule = bool(caps.get("ACCOUNT_DROP_TRANSFERS"))
+        before = " and ".join((["cash taken out"] if out_rule else [])
+                              + (["the IMM's own book"] if own_allow > 0 else []))
         n_txt = (f"{'down' if now_drop >= 0 else 'up'} {_money(abs(now_drop))}"
-                 + (" before the IMM's own book" if own_allow > 0 and now_drop > 0 else "")
+                 + (f" before {before}" if before and now_drop > 0 else "")
                  if now_drop is not None else "n/a")
         if trips:
             impact = "; ".join(
@@ -602,6 +607,8 @@ def halt_rows(ev: dict, ctx: dict, tz) -> list:
             base = worst[0] if worst else now_drop
             status = _pct_status(max(base, 0.0) if base is not None else None, lim) or "SLACK"
             impact = ("cash + positions vs the 6am anchor"
+                      + (", less cash taken out by transfer (withdrawals, moves to a "
+                         "subaccount)" if out_rule else "")
                       + (f", less the IMM's own book's loss at Kalshi's last trade "
                          f"(up to {_money(own_allow)})" if own_allow > 0 else "")
                       + (f" (now {_money(value)} vs {_money(anchor)})"

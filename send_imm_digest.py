@@ -456,6 +456,9 @@ def risk_context(client, state, status, resting):
     # (ACCOUNT_DROP_OWN_BOOK, 2026-12-17); 0 = the plain drop
     _own_allow = getattr(imm, "account_own_allowance", None)
     caps["ACCOUNT_OWN_ALLOWANCE"] = _own_allow() if callable(_own_allow) else 0.0
+    # ...and whether cash taken out by transfer is left out of it
+    # (ACCOUNT_DROP_TRANSFERS, 2026-12-17)
+    caps["ACCOUNT_DROP_TRANSFERS"] = bool(getattr(imm, "ACCOUNT_DROP_TRANSFERS", False))
     return {"caps": caps, "now": {
         "pnl_today": _f(st["pnl_today"]) if "pnl_today" in st else None,
         "scan_pnl": _f(st["scan_pnl_today"]) if "scan_pnl_today" in st else None,
