@@ -38,9 +38,16 @@ class TestStations(unittest.TestCase):
                             ("Detroit", "DTW"), ("Milwaukee", "MKE"),
                             ("Minneapolis", "MSP"), ("New York City", "NYC"),
                             ("Philadelphia", "PHL"), ("Pittsburgh", "PIT"),
-                            ("Seattle", "SEA"), ("Trenton", "TTN")):
+                            ("Seattle", "SEA"), ("Trenton", "TTN"),
+                            # Kalshi's own wording for Charlotte carries the state
+                            ("Charlotte, NC", "CLT"), ("Charlotte", "CLT")):
             self.assertEqual(smf.station_code(RULES.format(
                 place=place, month="December", k=8), ev), code, place)
+        # the live KXCLTSNOWM-26DEC-1 rule, word for word (2026-12-17)
+        self.assertEqual(smf.station_code(
+            "If the total snowfall in Charlotte, NC in December 2026 is strictly "
+            "greater than 1 inches, then the market resolves to Yes.",
+            "KXCLTSNOWM-26DEC"), "CLT")
         # a bare "Chicago" is two stations; an unknown city; another month
         for rules in (RULES.format(place="Chicago", month="December", k=8),
                       RULES.format(place="Buffalo", month="December", k=8),
@@ -51,7 +58,7 @@ class TestStations(unittest.TestCase):
 
     def test_station_table(self):
         for code in ("BOS", "ORD", "DCA", "DEN", "DTW", "MKE", "MSP", "NYC", "PHL", "PIT",
-                     "SEA", "TTN"):
+                     "SEA", "TTN", "CLT"):
             spec = smf.SNOW_STATIONS[code]
             self.assertEqual(spec["icao"], "K" + code)
             for k in ("iem", "net", "lat", "lon", "tz"):
@@ -62,6 +69,9 @@ class TestStations(unittest.TestCase):
         # Trenton's airport snowfall starts 1998: the threaded Trenton Area record
         self.assertEqual(smf.SNOW_STATIONS["TTN"]["acis"], "TTNthr")
         self.assertNotIn("acis", smf.SNOW_STATIONS["ORD"])
+        # Charlotte's airport record is whole (1939 on): its own history
+        self.assertNotIn("acis", smf.SNOW_STATIONS["CLT"])
+        self.assertEqual(smf.SNOW_STATIONS["CLT"]["net"], "NC_ASOS")
         self.assertEqual(len(smf.SERIES), 10)
 
     def test_events(self):
