@@ -459,9 +459,17 @@ market's mark from that cycle; 5c or more against the fill is a pick-off.
 - `pickoff`: `ticker`, `event`, `side`, `fill_px`, `fill_ts` (Kalshi's),
   `mark` (cents, at the check) and `exempt` (a mention, election-night or
   no-halts series: written, never halts). `ts` is the check, not the fill.
+  From 2026-12-17 also `count` (contracts filled; 0 for a fill queued before)
+  and `cash_usd` (count x the cents against it / 100).
+- `pickoff_cash` (2026-12-17, R-261216-01): a fill under the 5c bar whose
+  `cash_usd` reached TOXIC_PICKOFF_USD ($250): the same fields as `pickoff`.
+  It counts toward neither the side rule's 2 pick-offs nor the event rule.
 - `side_halt`: the 2nd pick-off on one side inside 24h halts that side for
   30 min: `until`, `pickoffs`, `window_secs`, and `est_per_day` (half the
-  market's estimated reward: what the halt gives up).
+  market's estimated reward: what the halt gives up). From 2026-12-17 ONE
+  pick-off whose cash cost reached TOXIC_PICKOFF_USD halts it at once: that
+  row adds `rule: "cash"`, `cash_usd` and `count` (not in the toxic-pause
+  A/B's families while that A/B runs; `IMM_TOXIC_PICKOFF_USD=0` off).
 - `event_halt`: pick-offs on 2+ markets of one event inside 60 min halt the
   whole event for 30 min: `markets_picked`, `pickoffs`, `window_secs`,
   `markets_halted`, `est_per_day` (the event's selected markets). The monthly
