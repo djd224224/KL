@@ -16777,8 +16777,13 @@ class TestRainMonthlyGate(unittest.TestCase):
         env = dict(re.findall(r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunks[-1]))
         blocked = [b for b in env["IMM_BLOCKLIST"].split(",") if b]
         self.assertEqual([b for b in blocked if b.startswith("KXRAIN")], [], blocked)
-        # KXDIESELW since 80daf48 (Jack 2026-10-06: "Block diesel weeklies")
-        self.assertEqual(set(blocked), {"KXCRYPTOSTRUCTURE", "KXAAAGASW", "KXDIESELW"})
+        # KXDIESELW since 80daf48 (Jack 2026-10-06: "Block diesel weeklies");
+        # KXTRUMPVH, the VoteHub weekly approval read (Jack 2026-12-17: "Stop KXTRUMPVH")
+        self.assertEqual(set(blocked),
+                         {"KXCRYPTOSTRUCTURE", "KXAAAGASW", "KXDIESELW", "KXTRUMPVH"})
+        # the stop is the series alone: its RCP twin and the VoteHub ballot test stay
+        for other in ("KXAPRPOTUS", "KXTRUMPAPPROVE", "KXVHGCB"):
+            self.assertFalse(any(other.startswith(b) for b in blocked), other)
 
     def test_gate_off_takes_the_family_out(self):
         import subprocess
