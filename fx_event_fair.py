@@ -170,7 +170,13 @@ JUMP_HOLD_SECS = 300
 #    slightly wide. x1.25 would price the tails ~35% too wide (2Y T440: ~91c vs ~96.5c).
 #  - RELEASE: the CPI-day excess sd over 47 CPI days since 2023 (BLS release dates): 2Y 6.1 bp,
 #    30Y 3.7 bp (since 6/2024: 3.2 / 2.5); added once, as RELEASE_SD on the FX ladders. The 30Y
-#    event is the 13:15 auction on the same CPI day.
+#    event is the 13:15 auction on the same CPI day. Every event takes its tenor's CPI term, a
+#    13:15 auction or a 10:15 ISM event too (wider there: the safe way).
+#  + THE 5Y AND 10Y (Jack 2026-12-17: "make sure the other treasury markets in this family also
+#    quote"), measured the same way on 2022-2026's par curve (2Y / 30Y reproduced: 6.0 / 3.75 bp,
+#    basis +0.75 / -0.30): release 5Y 6.6 bp, 10Y 4.9 bp; the 60-day sd x sqrt(16) RMS z 0.96 /
+#    0.94 (|z| > 1.96 on 4.5% / 2.7%): unwidened as the others; Pyth's settled vs the same day's
+#    par -0.21 bp (5Y, 31 events, sd 3.2) / -0.36 bp (10Y, 39, sd 3.0): no offset.
 #  - BASIS: CNBC vs Pyth is not measured; Pyth's settled values vs the same day's par close ran
 #    +0.75 bp (2Y, 38 events, sd 3.3 incl. the intraday move to 15:30) and -0.3 bp (30Y, 34, sd
 #    2.3): no level offset. YIELD_BASIS_BP 1 bp, the Treasury gate's BASIS_SD_BP.
@@ -180,8 +186,10 @@ JUMP_HOLD_SECS = 300
 # weekday release window (treasury_fair.RELEASE_WINDOWS_ET: 08:25-08:45, 09:55-10:10 ET) to its
 # end, and while the tenor is frozen (>= 3 bp in 10 min: 10 min). The 12 open-market-hour cutoff,
 # FX NEAR SPOT (2% of the yield: ~10 bp) and the und:<NAME> group apply as to every series here.
-YIELD_SERIES = {"KX2YRRATEEVENT": 2, "KX30YRRATEEVENT": 30}        # series -> treasury_fair tenor
-YIELD_RELEASE_BP = {"KX2YRRATEEVENT": 6.0, "KX30YRRATEEVENT": 3.7}
+YIELD_SERIES = {"KX2YRRATEEVENT": 2, "KX5YRRATEEVENT": 5, "KX10YRRATEEVENT": 10,
+                "KX30YRRATEEVENT": 30}                               # series -> treasury_fair tenor
+YIELD_RELEASE_BP = {"KX2YRRATEEVENT": 6.0, "KX5YRRATEEVENT": 6.6, "KX10YRRATEEVENT": 4.9,
+                    "KX30YRRATEEVENT": 3.7}
 YIELD_VOL_MULT = float(os.environ.get("IMM_YIELD_EVENT_VOL_MULT", "1.0") or 1.0)
 YIELD_SIGMA_FLOOR_BP = 3.0
 YIELD_BASIS_BP = 1.0

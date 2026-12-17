@@ -29898,10 +29898,14 @@ FX_EVENT_FAIR_FILE = os.environ.get(
 # through the 08:25-08:45 / 09:55-10:10 ET windows and the tenor's 3 bp / 10 min freeze; quoted
 # only as wave books (w1217-yields). No Treasury refresher (IMM_TREASURY_GATE_ENABLE off) = no
 # read: they stand aside.
+# + KX5YRRATEEVENT, KX10YRRATEEVENT (Jack 2026-12-17: "make sure the other treasury markets in this
+# family also quote"): the 5Y / 10Y the same way, off the same refresher's US5Y / US10Y (release
+# 6.6 / 4.9 bp, measured as the 2Y / 30Y's); the wave lists every event of the four.
 FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
     "IMM_FX_EVENT_SERIES",
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
-    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX30YRRATEEVENT"
+    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX5YRRATEEVENT,KX10YRRATEEVENT,"
+    "KX30YRRATEEVENT"
 ).split(",") if s_.strip())
 # FX NEAR SPOT (Jack 2026-12-09: "also apply the 2% holdout within 24h for wave skill on markets
 #   with a fair e.g. metals/fx"). The crypto ladders' NEAR SPOT rule (CRYPTO_EVENT_NEAR_PCT /
