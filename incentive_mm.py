@@ -17489,6 +17489,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("drought (drought_fair.json)", lambda s, t: drought_admit(s, t)),
     ("Pyth hit family (hit_fair)", lambda s, t: hit_admit(s, t)),
     ("Fear & Greed (fear_fair)", lambda s, t: fear_admit(s, t)),
+    ("tornado count (tornado_fair.json)", lambda s, t: tornado_admit(s, t)),
     ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
     ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
     ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
@@ -17525,7 +17526,11 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
 # KXISRDRAFTBASICLAW, KXSBSETLISTS, KXAIHALT, KXHORMUZPEAK and eight more.
 # Opt one in by series prefix in IMM_LEAD_NEW_FAMILY_OK, or name it in a
 # hand list; IMM_LEAD_NEW_FAMILIES=on lets every new family lead again.
+# A code family built new is listed here too until Jack opts it in (the
+# tornado count family, 2026-12-17: "Leads shouldn't auto apply to new
+# families" holds for one he asked for the same day it starts quoting).
 NEW_FAMILY_PATHS = frozenset({
+    "tornado count (tornado_fair.json)",
     "enroller file (extra_allow_series.json)",
     "NFL auto (nfl_auto_series.json)",
     "league auto (league_auto_series.json)",
@@ -17651,6 +17656,7 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_cpi_fair()
     load_cpi_far_fair()           # far CPI (2026-12-08)
     load_drought_fair()           # drought (2026-12-10)
+    load_tornado_fair()           # tornado count (2026-12-17)
     load_rain_wknd()
     load_snow_days()              # snow-day counts (2026-11-14)
     load_precip_days()            # weekday-precipitation counts (2026-11-29)
@@ -21329,6 +21335,9 @@ _CONFIG_CODE_KNOBS = (
     "DROUGHT_FAMILY", "DROUGHT_TTL_MIN", "DROUGHT_TOL_CENTS", "DROUGHT_CUTOFF_DAYS",
     "DROUGHT_REFRESH_SECS", "DROUGHT_PRICE_MIN", "DROUGHT_PRICE_MAX",
     "DROUGHT_SIZE_MULT",                                    # x2 (2026-12-10)
+    # the tornado count family (2026-12-17); model knobs in tornado_fair.py
+    "TORNADO_FAMILY", "TORNADO_TTL_MIN", "TORNADO_TOL_CENTS", "TORNADO_REFRESH_SECS",
+    "TORNADO_CUTOFF_FROM_CLOSE_MIN",
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
@@ -27372,6 +27381,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
         return ("drought-fair",) + drought_gate(ticker, now_ts, ext_bid, ext_ask)
     if fear_series(series):
         return ("fear-fair",) + fear_gate(ticker, now_ts, ext_bid, ext_ask)
+    if tornado_series(series):
+        return ("tornado-fair",) + tornado_gate(ticker, now_ts, ext_bid, ext_ask)
     if rain_wknd_series(series):
         if wx_day_fair_off(ticker, now_ts):      # (THE FAIR FROM 14 DAYS: the book)
             return None
@@ -30433,6 +30444,122 @@ def fear_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int
     if e is None:
         return None, None
     f, r = float(e["p"]) * 100.0, max(0, FEAR_TOL_CENTS)
+    b, a = int(math.floor(f + r + 1e-9)), int(math.ceil(f - r - 1e-9))
+    return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
+
+
+# THE TORNADO COUNT FAMILY (Jack 2026-12-17: "quote with fair", on the family-watch alert
+# for KXTORNADO, "Number of Tornadoes", monthly). KXTORNADO-<YYMON>-<K>: SPC's preliminary
+# tornado count for the month is above K, read off SPC's monthly summary page when Kalshi
+# settles. The series joins on its NAME (ADMISSION_PATHS "tornado count"), safe-join, the
+# bot's normal size and price band, while tornado_fair.py prices the MARKET in TORNADO_FILE
+# under TORNADO_TTL_MIN old (tornado_priced). Unpriced, it is not admitted: its quotes are
+# cancelled and a position rides. The writer prices nothing (fail closed) on its holds:
+#   - SPC's page not rebuilt in 30 h, an outlook past its schedule, anything unreadable;
+#   - from 05:15Z until the morning's Day 1, 2, 3 and 4-8 outlooks are all in;
+#   - an ACTIVE DAY: Day 1 tornado probability 5%+, or a tornado report on the running day;
+#   - AFTER A BIG DAY: a day of 10+ reports under 10 days old (its count still filling in).
+# The bot's own thread "tornado-fair" runs tornado_fair.write_files every
+# TORNADO_REFRESH_SECS and loads the file as it lands, so a hold takes the quotes down that
+# pass. PRICES, the drought shape: a side follows the book while its touch is within
+# TORNADO_TOL_CENTS of the fair and is capped at fair +/- that past it (tornado_gate), and
+# every rung, an exit too, stays within it (tornado_bounds, the quote loop's clamp). Out
+# TORNADO_CUTOFF_FROM_CLOSE_MIN before the close (26 h: the monthly rain and snow line;
+# the month's last convective day is watched live by people with radar). A NEW FAMILY: it
+# takes no shape lead until Jack opts it in (NEW_FAMILY_PATHS). The fair is a MODEL
+# (tornado_fair.py: what it is built on and how it scored). Off: IMM_TORNADO_FAMILY=0
+# (env = task restart).
+TORNADO_FAMILY = os.environ.get("IMM_TORNADO_FAMILY", "1") == "1"
+TORNADO_SERIES = frozenset(("KXTORNADO",))
+TORNADO_TTL_MIN = _env_int("IMM_TORNADO_TTL_MIN", 20)
+TORNADO_TOL_CENTS = _env_int("IMM_TORNADO_TOL_CENTS", 10)
+TORNADO_REFRESH_SECS = _env_int("IMM_TORNADO_REFRESH_SECS", 180)
+TORNADO_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_TORNADO_CUTOFF_FROM_CLOSE_MIN", 1560)
+TORNADO_FILE = os.environ.get(
+    "IMM_TORNADO_FILE", os.path.join(STATUS_DIR, "tornado_fair.json"))
+_tornado_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "why": ""}
+
+
+def tornado_series(series: str) -> bool:
+    """KXTORNADO while the family is on."""
+    return TORNADO_FAMILY and (series or "").upper() in TORNADO_SERIES
+
+
+def _tornado_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
+    """The family's override on top of `prior`: safe-join, out
+    TORNADO_CUTOFF_FROM_CLOSE_MIN before the close (the ticker is <YYMON>: no day)."""
+    return replace(prior or SeriesOverride(), safe_join=True,
+                   cutoff_from_close_min=TORNADO_CUTOFF_FROM_CLOSE_MIN)
+
+
+if TORNADO_FAMILY:
+    for _s in TORNADO_SERIES:
+        SERIES_OVERRIDES[_s] = _tornado_override(SERIES_OVERRIDES.get(_s))
+
+
+def load_tornado_fair() -> int:
+    """Hot-reload TORNADO_FILE by mtime (the rain loader), and why the writer left
+    markets unpriced ("why_not": its holds)."""
+    n = _load_weather_fair(TORNADO_FILE, _tornado_state, "tornado")
+    if n >= 0:
+        try:
+            with open(TORNADO_FILE, encoding="utf-8") as f:
+                _tornado_state["why"] = str((json.load(f) or {}).get("why_not") or "")[:200]
+        except (OSError, ValueError):
+            _tornado_state["why"] = ""
+    return n
+
+
+def tornado_priced(ticker: str, now_ts: Optional[float] = None) -> bool:
+    """True if `ticker` is a tornado MARKET with a fair in TORNADO_FILE under
+    TORNADO_TTL_MIN old: the family's admission."""
+    if ticker.count("-") < 2 or not tornado_series(series_of(ticker)):
+        return False
+    if _tornado_state["mtime"] == 0.0:
+        load_tornado_fair()             # a tool importing the bot reads it once
+    e = _tornado_state["markets"].get(ticker)
+    if e is None:
+        return False
+    now = time.time() if now_ts is None else now_ts
+    return now - e["ts"] <= TORNADO_TTL_MIN * 60
+
+
+def tornado_admit(series: str, ticker: str) -> bool:
+    """The "tornado count" admission path: a priced tornado market, its series'
+    override re-asserted if anything replaced it."""
+    if not tornado_priced(ticker):
+        return False
+    prior = SERIES_OVERRIDES.get(series)
+    want = _tornado_override(prior)
+    if prior != want:
+        SERIES_OVERRIDES[series] = want
+        log(f"[IMM] tornado family {series}: joins on its name (safe-join, out "
+            f"{TORNADO_CUTOFF_FROM_CLOSE_MIN} min before the close, every rung within "
+            f"{TORNADO_TOL_CENTS}c of tornado_fair's fair)")
+    return True
+
+
+def tornado_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                 ext_ask: Optional[float]
+                 ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', {}, None) to quote at the touch; ('', inputs, caps) when a side is capped at
+    the fair +/- TORNADO_TOL_CENTS; else (why, guard-skip inputs, None). Fails CLOSED."""
+    if ticker not in _tornado_state["markets"] and _tornado_state.get("why"):
+        why = _tornado_state["why"]
+        return f"no tornado fair: {why}", {"reason": "hold", "why": why}, None
+    return simple_fair_gate(_tornado_state, ticker, now_ts, ext_bid, ext_ask,
+                            tol=TORNADO_TOL_CENTS, ttl_min=TORNADO_TTL_MIN,
+                            label="tornado", cap=True)
+
+
+def tornado_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int]]:
+    """(bid cap, ask floor) for a tornado market: floor(fair + tol) / ceil(fair - tol)
+    in cents, as drought_bounds (None for a side with no room, and for both with no
+    fresh fair: mort_cap_quotes drops that side)."""
+    e = _tornado_state["markets"].get(ticker)
+    if e is None or now_ts - e["ts"] > TORNADO_TTL_MIN * 60:
+        return None, None
+    f, r = e["p"] * 100.0, max(0, TORNADO_TOL_CENTS)
     b, a = int(math.floor(f + r + 1e-9)), int(math.ceil(f - r - 1e-9))
     return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
 
@@ -38038,6 +38165,7 @@ def fair_gate_of(series: str) -> str:
         ("index touch", lambda: index_touch_series(series)),
         ("hit family", lambda: hit_series(series)),
         ("fear & greed", lambda: fear_series(series)),
+        ("tornado count", lambda: tornado_series(series)),
         ("pokemon", lambda: poke_series(series)),
         ("nfl props", lambda: nfl_series(series)),
     )
@@ -61789,6 +61917,20 @@ class IncentiveMarketMaker:
                         log(f"{self.tag} fear reach {t}: {list(_fg_b)} -> {list(_fg_a)} "
                             f"(bid<={_fg_lim[0]} ask>={_fg_lim[1]}, position {own_pos:+.0f})")
                     _fg_notes[t] = _fg_key
+            # TORNADO COUNT, THE SAME REACH (see TORNADO_FAMILY): every KXTORNADO rung, an
+            # exit too, within TORNADO_TOL_CENTS of tornado_fair's fair
+            if tornado_series(meta.series):
+                _tn_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _tn_lim = tornado_bounds(t, now_ts)
+                mq = mort_cap_quotes(mq, *_tn_lim)
+                _tn_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _tn_notes = self.__dict__.setdefault("_tornado_clamp_note", {})
+                _tn_key = (_tn_b, _tn_a) if _tn_a != _tn_b else None
+                if _tn_key != _tn_notes.get(t):
+                    if _tn_key is not None:
+                        log(f"{self.tag} tornado reach {t}: {list(_tn_b)} -> {list(_tn_a)} "
+                            f"(bid<={_tn_lim[0]} ask>={_tn_lim[1]}, position {own_pos:+.0f})")
+                    _tn_notes[t] = _tn_key
             # PRICE GRID SNAP (PRICE_GRID_SNAP): the last step that re-prices a
             # rung (after the nominee floor and the far CPI surface) -- each one
             # off its market's grid goes to the nearest price on it away from
@@ -64487,6 +64629,42 @@ class IncentiveMarketMaker:
                     time.sleep(delay)
             threading.Thread(target=_drought_refresh, daemon=True,
                              name="drought-fair").start()
+        if TORNADO_FAMILY and not once:
+            # TORNADO fair refresher (2026-12-17, see TORNADO_FAMILY):
+            # tornado_fair.write_files on TORNADO_FILE every TORNADO_REFRESH_SECS --
+            # Kalshi's open KXTORNADO markets through this thread's own signed reader,
+            # SPC's monthly page, the running day's report file and SPC's Day 1-8
+            # outlooks (public, no key). The file is loaded as it lands, so a hold
+            # takes the quotes down this pass. A failed pass keeps the last file, which
+            # goes stale at TORNADO_TTL_MIN: the markets then leave.
+            def _tornado_refresh():
+                try:
+                    import tornado_fair
+                except Exception as e:
+                    log(f"{self.tag} ! tornado-fair refresher disabled: {e}")
+                    return
+                reader = fair_reader()
+                get_json = reader if reader is not None else tornado_fair._kalshi_get
+                last = None
+                while True:
+                    delay = max(60, TORNADO_REFRESH_SECS)
+                    try:
+                        n_ev, n_mk, why = tornado_fair.write_files(TORNADO_FILE, get_json)
+                        load_tornado_fair()
+                        now_ = (n_ev, n_mk, why)
+                        if last != now_:
+                            log(f"{self.tag} tornado-fair refresh: {n_ev} events, "
+                                f"{n_mk} markets priced" + (f"; not priced: {why}" if why else ""))
+                        last = now_
+                    except Exception as e:
+                        err = f"err:{type(e).__name__}:{str(e)[:80]}"
+                        if last != err:
+                            log(f"{self.tag} ! tornado-fair refresh failed: "
+                                f"{type(e).__name__}: {str(e)[:120]}")
+                        last = err
+                    time.sleep(delay)
+            threading.Thread(target=_tornado_refresh, daemon=True,
+                             name="tornado-fair").start()
         if RAIN_WKND_ENABLE and not once:
             # weekend rain fair refresher (2026-10-11): the CPI refresher's
             # contract on rain_wknd_fair.py and RAIN_WKND_FILE -- Kalshi's
@@ -66209,6 +66387,15 @@ class IncentiveMarketMaker:
                 f"drought-fair every {DROUGHT_REFRESH_SECS}s, nothing from 30 min before a "
                 f"Thursday map release until the map is in), out {DROUGHT_CUTOFF_DAYS:g} d "
                 f"before its window; every rung within {DROUGHT_TOL_CENTS}c of the fair")
+        if TORNADO_FAMILY:
+            load_tornado_fair()
+            log(f"tornado count (2026-12-17): KXTORNADO by name, safe-join, normal size and "
+                f"band, while {os.path.basename(TORNADO_FILE)} prices the market under "
+                f"{TORNADO_TTL_MIN}m old ({len(_tornado_state['markets'])} priced now; thread "
+                f"tornado-fair every {TORNADO_REFRESH_SECS}s; nothing on the writer's holds: "
+                f"the morning outlooks, an active tornado day, a big day still filling in, a "
+                f"stale page), out {TORNADO_CUTOFF_FROM_CLOSE_MIN} min before the close; every "
+                f"rung within {TORNADO_TOL_CENTS}c of the fair; no shape lead (a new family)")
         if FEAR_FAMILY:
             log(f"fear & greed (2026-12-15): KXFEAR by name, 1-99c, x{FEAR_SIZE_MULT:g} size, on "
                 f"fear_fair's CNN fair (thread fear-fair every {FEAR_REFRESH_SECS}s, read "
