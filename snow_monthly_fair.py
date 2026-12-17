@@ -12,7 +12,7 @@ city only ("in Boston"; "in Chicago (O'Hare)"), so CITY_CODES maps the place
 to the dashboard's station: Boston KBOS, Chicago (O'Hare) KORD, Washington
 DC KDCA, Denver KDEN, Detroit KDTW, Milwaukee KMKE, Minneapolis KMSP, New
 York City KNYC, Philadelphia KPHL, Pittsburgh KPIT (since added: Seattle
-KSEA, Trenton KTTN). An unmapped place, or
+KSEA, Trenton KTTN, Charlotte KCLT). An unmapped place, or
 rules naming another month than the ticker, is no station: stood aside.
 
 The fair is the monthly rain gate's, P(month to date + rest > K), on snow:
@@ -108,7 +108,14 @@ for _code, _net, _name, _lat, _lon, _tz, _acis in (
         # KTTN CLI (CLITTN, NWS Mount Holly; Dec 2025 = 8.1"), and ACIS
         # snowfall from the threaded Trenton Area record TTNthr: the
         # airport's own starts 1998-03 (every 1980s December missing)
-        ("TTN", "NJ_ASOS", "Trenton-Mercer", 40.2768, -74.8159, "US/Eastern", "TTNthr")):
+        ("TTN", "NJ_ASOS", "Trenton-Mercer", 40.2768, -74.8159, "US/Eastern", "TTNthr"),
+        # Charlotte (Jack 2026-12-17: "fix" the KXCLTSNOWM-26DEC model gap):
+        # Charlotte Douglas, the station Kalshi's series page names ("KCLT,
+        # NWS climate report CLICLT"), checked live that day -- IEM currents
+        # NC_ASOS, the KCLT CLI (CLICLT, NWS Greenville-Spartanburg), and the
+        # airport's own ACIS snowfall: 1939 on, no December day missing
+        # 1980-2025 (so no threaded record)
+        ("CLT", "NC_ASOS", "Charlotte Douglas Intl", 35.2225, -80.9543, "US/Eastern", None)):
     SNOW_STATIONS[_code] = {"icao": f"K{_code}", "iem": _code, "net": _net,
                             "name": _name, "lat": _lat, "lon": _lon, "tz": _tz}
     if _acis:
@@ -119,7 +126,10 @@ CITY_CODES = {"Boston": "BOS", "Chicago (O'Hare)": "ORD", "Chicago (Midway)": "M
               "Washington DC": "DCA", "Washington, DC": "DCA", "Denver": "DEN",
               "Detroit": "DTW", "Milwaukee": "MKE", "Minneapolis": "MSP",
               "New York City": "NYC", "Philadelphia": "PHL", "Pittsburgh": "PIT",
-              "Seattle": "SEA", "Trenton": "TTN"}
+              "Seattle": "SEA", "Trenton": "TTN",
+              # Kalshi writes this one with its state ("in Charlotte, NC in
+              # December 2026")
+              "Charlotte, NC": "CLT", "Charlotte": "CLT"}
 
 _RULES_RE = re.compile(r"\btotal snowfall (?:at|in) (.+?) in ([A-Z][a-z]+) (\d{4})\b")
 _MONTH_NAMES = {n: i for i, n in enumerate(calendar.month_name) if n}

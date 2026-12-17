@@ -11695,6 +11695,26 @@ Jack 2026-12-06: "build p5 and 7". P5 as the 12/03 intervention study put it: "E
   - It never changes an existing series' defenses. Only the weekly score's overrides touch them, and only to put an edge defense into logging only.
   - The replay did not test a size cut instead of a stop, or a stop on adverse selection instead of P&L.
 
+### 2026-12-17 17:04Z — Charlotte joins the monthly snow fair (Jack: "fix" the KXCLTSNOWM-26DEC model-coverage gap)
+
+The family watch's model-coverage pass reported KXCLTSNOWM-26DEC FAIL-CLOSED:
+"no station for CLI code None in the writer's station table" -- the rules say
+"total snowfall in Charlotte, NC in December 2026", and that place had no
+station, so all 6 strikes (1-6 in) stood aside (programs from 12/18 04:00Z,
+$191/day). Added CLT to SNOW_STATIONS (Charlotte Douglas, NC_ASOS, US/Eastern)
+and "Charlotte, NC" / "Charlotte" to CITY_CODES. Kalshi's series page names
+the station: "KCLT, NWS climate report CLICLT". Checked live 12/17: IEM
+currents (16:52Z), the KCLT CLI (CLICLT from NWS Greenville-Spartanburg, month
+to date 0.0" through 12/16), and the airport's own ACIS snowfall -- 1939 on,
+no December day missing 1980-2025, so no threaded record. December totals
+1980-2025: over 1" in 4 of 46, over 2" in 3, never over 3" (max 2.9").
+Dry run 12/17 17:04Z (15 days left, NWS grid to day 7): P(December total >
+1/2/3/4/5/6 in) = 4.3 / 3.0 / 0.9 / 0.1 / 0.03 / 0.01%, against a book of
+2x16 / 1x15 / 1x14 / 1x12 / 1x12 / 1x12c. The model is the ten stations'
+(its leave-one-out fit never saw a Southern city: a modelled fair, not a
+measured one here). snow_monthly_fair is imported by the IMM's refresher
+thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
+
 ## 2026-12-17 — The account-value guard counts the drop the bot's own book does not explain (Jack: "ensure botwide false alarm halt on 12/16 on 2 big fills doesnt happen again")
 
 - **What happened 12/16:** 16:16Z the bot bought 39,682 KXRPRESPRIMARY-28DE-TMAS at 6.3c and 42,605 28NM-TCAR at 4.6c ($4,460). 16:52-53Z a few thousand contracts printed there at 0.2-1.1c. Kalshi's positions value prices every position at its last trade, so both lots re-marked in one read: account $135,153 -> $131,841, $2,975 under the anchor. The guard cancelled 3,593 orders at 16:56Z; a restart cleared it at 17:43Z.
