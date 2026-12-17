@@ -21985,10 +21985,12 @@ ACCOUNT_OWN_STALE_SECS = _env_float("IMM_ACCOUNT_OWN_STALE_SECS", 900.0)
 # Only cash going OUT is left out. A deposit, a move back from a subaccount
 # and a failed withdrawal's cash coming back still raise the account value
 # as they always have, so nothing here makes the guard tighter than it was
-# (a deposit still hides that much of a loss: netting the cash that came in
-# too would have put the plain drop at the line on 4 of the 14 roll-days
-# with a deposit or a move back in, 10/04-12/17 -- a model from the bot's
-# own whole-dollar readings -- and is Jack's call). Each
+# (a deposit still hides that much of a loss. Replayed on the 59 roll-days
+# 10/18-12/16 with the own-book rule on top -- a model, 5-minute marks --
+# netting the cash that came in too would have halted on 1 of the 10 days
+# with a deposit or a move back in: 11/07, when $2,092 came in and the
+# account still stood $338 under the anchor with the own book explaining
+# none of it. Whether deposits are netted is Jack's call). Each
 # list fails closed on its own: a failed read keeps that list's last good
 # figure for this anchor, and with none it leaves nothing out. A withdrawal
 # in a status that is none of Kalshi's four counts nothing and is logged; its
