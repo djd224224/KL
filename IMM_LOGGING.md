@@ -898,6 +898,20 @@ each one's worst point in the day rather than its value at 7:00, an hour after
 the roll re-anchors them all. `imm_risk_controls.py` parses it with
 `RISK_ACCT_RE` / `RISK_PNL_RE` / `RISK_SCAN_RE`. Change the wording in both
 places; `test_imm_risk_controls.BotRiskLineContractTests` fails if they drift.
+
+Since 2026-12-17 (`ACCOUNT_DROP_OWN_BOOK`) the account part's `down $X of $L halt`
+is the COUNTED drop, the number the account-value guard halts on: the drop less
+what the bot's own book lost since the anchor at Kalshi's last trade (at most
+`DAILY_LOSS_LIMIT` minus the line). When that excuses $0.50 or more, the plain
+drop follows in a bracket:
+
+    risk: account value $131,841 (anchor $134,815, down $533 of $2,000 halt) [$2,974 drop less $2,441 the IMM's own book lost at Kalshi's last trade] | P&L today ...
+
+The same regexes read it (the bracket sits between the account part and the
+P&L part). State: `acct_own_unreal0` / `acct_own_realized` / `acct_own_told` in
+`imm_state.json`, beside `account_value_day_start`. Alert kind
+`balance_floor_own`: one email per anchor when a drop at the line did NOT halt
+because the own book explains it; `balance_floor` stays the halt.
 The account part is missing when the floor check did not run that cycle or
 read nothing. The open-scan part is missing while the tier holds no book.
 
