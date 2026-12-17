@@ -17477,6 +17477,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("temperature threshold", lambda s, t: bool(temp_threshold_series(s))),
     ("rain daily city", lambda s, t: bool(rain_daily_city_ticker(t))),
     ("rain day", lambda s, t: bool(rain_day_series(s))),
+    ("precipitation amount (precip_amount_fair.json)", lambda s, t: precip_amt_admit(s, t)),
     ("resort snow", lambda s, t: bool(resort_snow_series(s))),
     ("Broadway fair", lambda s, t: bool(bway_fair_series(s))),
     ("Broadway season", lambda s, t: bool(bway_season_series(s))),
@@ -17535,6 +17536,10 @@ NEW_FAMILY_PATHS = frozenset({
     "AS test",          # (the daily picks: its hand-named families are hand listed)
     "QUOTE trial (quote_trials.json)",
     "shape join (shape_auto_series.json)",
+    # a code family built new stays here until Jack opts it in (the precipitation
+    # amount family, 2026-12-17: his "Leads shouldn't auto apply to new families"
+    # holds for one he asked for the day it starts quoting)
+    "precipitation amount (precip_amount_fair.json)",
 })
 LEAD_NEW_FAMILIES = os.environ.get("IMM_LEAD_NEW_FAMILIES", "off").strip().lower() == "on"
 LEAD_NEW_FAMILY_OK: Tuple[str, ...] = tuple(
@@ -17649,6 +17654,7 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_rain_wknd()
     load_snow_days()              # snow-day counts (2026-11-14)
     load_precip_days()            # weekday-precipitation counts (2026-11-29)
+    load_precip_amt_fair()        # one-day precipitation amounts (2026-12-17)
     load_resort_snow()
     load_bway_fair()              # Broadway weekly attendance (2026-10-25)
     load_approve_fair()           # RCP approval (2026-10-26)
@@ -21328,6 +21334,9 @@ _CONFIG_CODE_KNOBS = (
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
     "RESORT_SNOW_ENABLE", "RESORT_SNOW_TOL_CENTS", "RESORT_SNOW_WEAK_TOL_CENTS",
     "RESORT_SNOW_TTL_MIN", "RESORT_SNOW_DRY_MIN", "RESORT_SNOW_CAP",
+    # the precipitation amount family (2026-12-17); model knobs in precip_amount_fair.py
+    "PRECIP_AMT_FAMILY", "PRECIP_AMT_SERIES", "PRECIP_AMT_TTL_MIN", "PRECIP_AMT_TOL_CENTS",
+    "PRECIP_AMT_REFRESH_SECS",
     "RESORT_SNOW_MAX_POSITION", "RESORT_SNOW_CUTOFF_FROM_CLOSE_MIN",
     "RESORT_SNOW_SIZE_MULT",                     # x3 ladder (Jack 2026-10-22: "3x")
     # the Broadway weekly attendance gate (2026-10-25); model knobs in bway_fair.py
@@ -25972,6 +25981,111 @@ def drought_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[
     return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
 
 
+# THE PRECIPITATION AMOUNT FAMILY (Jack 2026-12-17: "quote with fair", on the family-watch
+# alert for KXNYEPRECIPNYC, "Central Park precipitation on NYE"). A one-day market on an
+# AMOUNT: "the total precipitation at Central Park (KNYC) in NYC on December 31, 2026 is
+# strictly greater than 0.25 inches" (The Weather Company's daily total, the rain-day
+# family's source; the rain-day family itself prices "greater than 0 inches" only, and its
+# fit does not carry to an amount). PRECIP_AMT_SERIES (IMM_PRECIP_AMT_SERIES, the writer's
+# own variable) join on their NAME (ADMISSION_PATHS "precipitation amount"), safe-join, the
+# bot's normal size and price band, while precip_amount_fair.py prices the MARKET in
+# PRECIP_AMT_FILE under PRECIP_AMT_TTL_MIN old (precip_amt_priced). Unpriced, it is not
+# admitted: its quotes are cancelled and a position rides. THE FAIR: while the day ends
+# more than 264 hours out (past the National Blend's reach), the station's climatology --
+# the share of days over the threshold in the same two weeks of the 30 years before (ACIS;
+# Central Park Dec 24 - Jan 7: 70 of 450 days over 0.25 in, 15.6%). Inside the forecast's
+# reach the writer prices NOTHING (Jack 2026-12-15: "use forecast when its available ...
+# instead of any blending", and no amount fit exists yet): the market leaves the book 11
+# days out. The bot's own thread "precip-amount-fair" runs precip_amount_fair.write_files
+# every PRECIP_AMT_REFRESH_SECS. PRICES, the drought shape: a side follows the book while
+# its touch is within PRECIP_AMT_TOL_CENTS of the fair and is capped at fair +/- that past
+# it (precip_amt_gate); every rung, an exit too, stays within it (precip_amt_bounds, the
+# quote loop's clamp). The ticker writes its day first (31DEC26): parse_event_date reads it
+# so, and the ticker-date cutoff (00:00 ET that day) is the rain-day family's line. A NEW
+# FAMILY: no shape lead until Jack opts it in (NEW_FAMILY_PATHS). Off:
+# IMM_PRECIP_AMT_FAMILY=0 (env = task restart).
+PRECIP_AMT_FAMILY = os.environ.get("IMM_PRECIP_AMT_FAMILY", "1") == "1"
+PRECIP_AMT_SERIES = frozenset(s.strip().upper() for s in os.environ.get(
+    "IMM_PRECIP_AMT_SERIES", "KXNYEPRECIPNYC").split(",") if s.strip())
+PRECIP_AMT_TTL_MIN = _env_int("IMM_PRECIP_AMT_TTL_MIN", 90)
+PRECIP_AMT_TOL_CENTS = _env_int("IMM_PRECIP_AMT_TOL_CENTS", 10)
+PRECIP_AMT_REFRESH_SECS = _env_int("IMM_PRECIP_AMT_REFRESH_SECS", 1800)
+PRECIP_AMT_FILE = os.environ.get(
+    "IMM_PRECIP_AMT_FILE", os.path.join(STATUS_DIR, "precip_amount_fair.json"))
+_precip_amt_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "why": ""}
+
+
+def precip_amt_series(series: str) -> bool:
+    """A precipitation amount series (PRECIP_AMT_SERIES) while the family is on."""
+    return PRECIP_AMT_FAMILY and (series or "").upper() in PRECIP_AMT_SERIES
+
+
+def load_precip_amt_fair() -> int:
+    """Hot-reload PRECIP_AMT_FILE by mtime (the rain loader), and why the writer left
+    markets unpriced ("why_not")."""
+    n = _load_weather_fair(PRECIP_AMT_FILE, _precip_amt_state, "precipitation amount")
+    if n >= 0:
+        try:
+            with open(PRECIP_AMT_FILE, encoding="utf-8") as f:
+                _precip_amt_state["why"] = str((json.load(f) or {}).get("why_not") or "")[:200]
+        except (OSError, ValueError):
+            _precip_amt_state["why"] = ""
+    return n
+
+
+def precip_amt_priced(ticker: str, now_ts: Optional[float] = None) -> bool:
+    """True if `ticker` is a precipitation amount MARKET with a fair in PRECIP_AMT_FILE
+    under PRECIP_AMT_TTL_MIN old: the family's admission."""
+    if ticker.count("-") < 3 or not precip_amt_series(series_of(ticker)):
+        return False
+    if _precip_amt_state["mtime"] == 0.0:
+        load_precip_amt_fair()          # a tool importing the bot reads it once
+    e = _precip_amt_state["markets"].get(ticker)
+    if e is None:
+        return False
+    now = time.time() if now_ts is None else now_ts
+    return now - e["ts"] <= PRECIP_AMT_TTL_MIN * 60
+
+
+def precip_amt_admit(series: str, ticker: str) -> bool:
+    """The "precipitation amount" admission path: a priced market; its series' override
+    carries safe-join (set on first sight, kept whatever else the override says)."""
+    if not precip_amt_priced(ticker):
+        return False
+    prior = SERIES_OVERRIDES.get(series)
+    want = replace(prior or SeriesOverride(), safe_join=True)
+    if prior != want:
+        SERIES_OVERRIDES[series] = want
+        log(f"[IMM] precipitation amount {series}: joins on its name (safe-join, every rung "
+            f"within {PRECIP_AMT_TOL_CENTS}c of precip_amount_fair's fair)")
+    return True
+
+
+def precip_amt_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                    ext_ask: Optional[float]
+                    ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', {}, None) to quote at the touch; ('', inputs, caps) when a side is capped at
+    the fair +/- PRECIP_AMT_TOL_CENTS; else (why, guard-skip inputs, None). Fails CLOSED."""
+    if ticker not in _precip_amt_state["markets"] and _precip_amt_state.get("why"):
+        why = _precip_amt_state["why"]
+        return f"no precipitation amount fair: {why}", {"reason": "hold", "why": why}, None
+    return simple_fair_gate(_precip_amt_state, ticker, now_ts, ext_bid, ext_ask,
+                            tol=PRECIP_AMT_TOL_CENTS, ttl_min=PRECIP_AMT_TTL_MIN,
+                            label="precipitation amount", cap=True)
+
+
+def precip_amt_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int]]:
+    """(bid cap, ask floor) for a precipitation amount market: floor(fair + tol) /
+    ceil(fair - tol) in cents, as drought_bounds (None for a side with no room, and for
+    both with no fresh fair: mort_cap_quotes drops that side)."""
+    e = _precip_amt_state["markets"].get(ticker)
+    if e is None or now_ts - e["ts"] > PRECIP_AMT_TTL_MIN * 60:
+        return None, None
+    f, r = e["p"] * 100.0, max(0, PRECIP_AMT_TOL_CENTS)
+    b, a = int(math.floor(f + r + 1e-9)), int(math.ceil(f - r - 1e-9))
+    return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
+
+
 # WEEKEND RAIN FAIR GATE (Jack 2026-10-11, the build above; the family is
 # RAINWKND_SIZE_MULT's). rain_wknd_fair.py prices P(>= 0.01 in at the CLI
 # station on the Saturday or the Sunday, local standard time -- the rules)
@@ -27250,6 +27364,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
         return ("cpi-fair",) + cpi_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if cpi_far_series(series):
         return ("cpi-far",) + cpi_far_gate(ticker, now_ts, ext_bid, ext_ask)
+    if precip_amt_series(series):
+        return ("precip-amt",) + precip_amt_gate(ticker, now_ts, ext_bid, ext_ask)
     if drought_series(series):
         return ("drought-fair",) + drought_gate(ticker, now_ts, ext_bid, ext_ask)
     if fear_series(series):
@@ -33822,6 +33938,12 @@ def _event_date_read(event_ticker: str
         # expiration like every other series (TICKER DATE ORDER, below), and
         # one that reads one way (day 01-20) by the year, as before.
         dflt_dmy = crypto_reads_day_first(yy, mon, dd)
+    _pas = globals().get("precip_amt_series")
+    if _pas is not None and _pas(parts[0]):
+        # the precipitation amount family (2026-12-17) writes its day first, twice:
+        # KXNYEPRECIPNYC-31DEC26-31DEC26 is December 31, 2026 (year first: 2031-12-26)
+        yy, dd = dd, yy
+        settled = True
     if _DROUGHT_RE.fullmatch(parts[0]):
         # the drought family (2026-12-10) writes its window DDMONYY-DDMONYY:
         # KXDROUGHTURBAN-01JUN27-31AUG27 opens June 1, 2027. DAY-FIRST BY THE YEAR
@@ -37897,6 +38019,7 @@ def fair_gate_of(series: str) -> str:
         ("ercot peak", lambda: ercot_fair_series(series)),
         ("cpi", lambda: cpi_fair_series(series)),
         ("rain weekend", lambda: rain_wknd_series(series)),
+        ("precipitation amount", lambda: precip_amt_series(series)),
         ("rotten tomatoes", lambda: rt_fair_series(series)),
         ("gasbuddy", lambda: GB_FAIR_ENABLE and gb_fair_series(series)),
         ("datacenter", lambda: DC_GATE_ENABLE and datacenter_series(series)),
@@ -61622,6 +61745,20 @@ class IncentiveMarketMaker:
                         log(f"{self.tag} cpi-far surface {t}: {list(_cf_b)} -> {list(_cf_a)} "
                             f"(bid<={_cf_lim[0]} ask>={_cf_lim[1]}, position {own_pos:+.0f})")
                     _cf_notes[t] = _cf_key
+            # PRECIPITATION AMOUNT, THE SAME REACH (see PRECIP_AMT_FAMILY): every rung,
+            # an exit too, within PRECIP_AMT_TOL_CENTS of precip_amount_fair's fair
+            if precip_amt_series(meta.series):
+                _pa_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _pa_lim = precip_amt_bounds(t, now_ts)
+                mq = mort_cap_quotes(mq, *_pa_lim)
+                _pa_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _pa_notes = self.__dict__.setdefault("_precip_amt_clamp_note", {})
+                _pa_key = (_pa_b, _pa_a) if _pa_a != _pa_b else None
+                if _pa_key != _pa_notes.get(t):
+                    if _pa_key is not None:
+                        log(f"{self.tag} precip-amt reach {t}: {list(_pa_b)} -> {list(_pa_a)} "
+                            f"(bid<={_pa_lim[0]} ask>={_pa_lim[1]}, position {own_pos:+.0f})")
+                    _pa_notes[t] = _pa_key
             # DROUGHT, THE SAME REACH (see DROUGHT_FAMILY): every drought rung, an
             # exit too, within DROUGHT_TOL_CENTS of its fair
             if drought_series(meta.series):
@@ -65334,6 +65471,42 @@ class IncentiveMarketMaker:
                     time.sleep(max(5, HIT_REFRESH_SECS))
             threading.Thread(target=_hit_fair_refresh, daemon=True,
                              name="hit-fair").start()
+        if PRECIP_AMT_FAMILY and not once:
+            # PRECIPITATION AMOUNT fair refresher (2026-12-17, see PRECIP_AMT_FAMILY):
+            # precip_amount_fair.write_files on PRECIP_AMT_FILE every
+            # PRECIP_AMT_REFRESH_SECS -- Kalshi's open markets of PRECIP_AMT_SERIES
+            # through this thread's own signed reader, the station's ACIS record once a
+            # week (kept in the file). The file is loaded as it lands. A failed pass
+            # keeps the last file, which goes stale at PRECIP_AMT_TTL_MIN.
+            def _precip_amt_refresh():
+                try:
+                    import precip_amount_fair
+                except Exception as e:
+                    log(f"{self.tag} ! precip-amount-fair refresher disabled: {e}")
+                    return
+                reader = fair_reader()
+                get_json = reader if reader is not None else precip_amount_fair._kalshi_get
+                last = None
+                while True:
+                    delay = max(60, PRECIP_AMT_REFRESH_SECS)
+                    try:
+                        n_ev, n_mk, why = precip_amount_fair.write_files(PRECIP_AMT_FILE, get_json)
+                        load_precip_amt_fair()
+                        now_ = (n_ev, n_mk, why)
+                        if last != now_:
+                            log(f"{self.tag} precip-amount-fair refresh: {n_ev} events, "
+                                f"{n_mk} markets priced" + (f"; not priced: {why}" if why else ""))
+                        last = now_
+                    except Exception as e:
+                        err = f"err:{type(e).__name__}:{str(e)[:80]}"
+                        if last != err:
+                            log(f"{self.tag} ! precip-amount-fair refresh failed: "
+                                f"{type(e).__name__}: {str(e)[:120]}")
+                        last = err
+                        delay = min(delay, 300)
+                    time.sleep(delay)
+            threading.Thread(target=_precip_amt_refresh, daemon=True,
+                             name="precip-amount-fair").start()
         if (FEAR_FAMILY or FEAR_RECORD) and not once:
             # Fear & Greed fair refresher (2026-12-15, see FEAR_FAMILY): Kalshi's KXFEAR list
             # every 10 min, CNN's history every 6 h, CNN's live read every minute (each
@@ -66015,6 +66188,16 @@ class IncentiveMarketMaker:
                    f"(bid <= floor(fair+{CPI_FAR_REACH_CENTS}), ask >= "
                    f"ceil(fair-{CPI_FAR_REACH_CENTS})), the book inside that"
                    if CPI_FAR_CLAMP else "OFF (IMM_CPI_FAR_CLAMP=0)"))
+        if PRECIP_AMT_FAMILY:
+            load_precip_amt_fair()
+            log(f"precipitation amount (2026-12-17): {', '.join(sorted(PRECIP_AMT_SERIES))} by "
+                f"name, safe-join, normal size and band, while "
+                f"{os.path.basename(PRECIP_AMT_FILE)} prices the market under "
+                f"{PRECIP_AMT_TTL_MIN}m old ({len(_precip_amt_state['markets'])} priced now; "
+                f"thread precip-amount-fair every {PRECIP_AMT_REFRESH_SECS}s): the station's "
+                f"climatology while the day ends more than 264 h out, nothing inside the "
+                f"forecast's reach; every rung within {PRECIP_AMT_TOL_CENTS}c of the fair; no "
+                f"shape lead (a new family)")
         if DROUGHT_FAMILY:
             load_drought_fair()
             log(f"drought (2026-12-10): every KXDROUGHT* series by name, safe-join, "

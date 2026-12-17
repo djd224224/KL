@@ -18386,6 +18386,177 @@ class TestDroughtFamily(unittest.TestCase):
         self.assertEqual(imm.drought_bounds(self.T, now), (None, None))
 
 
+class TestPrecipAmountFamily(unittest.TestCase):
+    """The precipitation amount family (Jack 2026-12-17: "quote with fair", on the
+    family-watch alert for KXNYEPRECIPNYC): the series by NAME, admitted while
+    precip_amount_fair.json prices the MARKET (fresh), safe-join, the bot's normal
+    size and band, a side capped past 10c of the fair, every rung within it, the
+    ticker's day read first, no shape lead."""
+
+    S = "KXNYEPRECIPNYC"
+    E = "KXNYEPRECIPNYC-31DEC26-31DEC26"
+    T = "KXNYEPRECIPNYC-31DEC26-31DEC26-T0P25"
+    U = "KXNYEPRECIPNYC-31DEC26-31DEC26-T0P5"
+    PATH = "precipitation amount (precip_amount_fair.json)"
+    _bump = 1
+
+    def setUp(self):
+        _clean_persist()
+        # the live bot runs allowlist-only (this module's default is off)
+        p = mock.patch.object(imm, "ALLOWLIST_ONLY", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self._ov = imm.SERIES_OVERRIDES.get(self.S)
+        imm.SERIES_OVERRIDES.pop(self.S, None)
+        imm._precip_amt_state.update(mtime=0.0, markets={}, events={}, why="")
+        imm._new_family_cache.clear()
+        self._rm()
+
+    def tearDown(self):
+        self._rm()
+        if self._ov is None:
+            imm.SERIES_OVERRIDES.pop(self.S, None)
+        else:
+            imm.SERIES_OVERRIDES[self.S] = self._ov
+        imm._precip_amt_state.update(mtime=0.0, markets={}, events={}, why="")
+        imm._new_family_cache.clear()
+        _clean_persist()
+
+    @staticmethod
+    def _rm():
+        try:
+            os.remove(imm_test_sandbox.refuse_live(imm.PRECIP_AMT_FILE))
+        except FileNotFoundError:
+            pass
+
+    def _fair(self, tickers, p=0.1556, age_secs=0, why=""):
+        at = datetime.now(timezone.utc) - timedelta(seconds=age_secs)
+        mk = {t: {"event": self.E, "p": p, "fetched_at": at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "station": "KNYC", "day": "2026-12-31", "x": 0.25, "layer": "climatology",
+                  "over": 70, "n": 450} for t in tickers}
+        with open(imm_test_sandbox.refuse_live(imm.PRECIP_AMT_FILE), "w", encoding="utf-8") as f:
+            json.dump({"markets": mk, "why_not": why}, f)
+        os.utime(imm.PRECIP_AMT_FILE, (time.time(), time.time() + TestPrecipAmountFamily._bump))
+        TestPrecipAmountFamily._bump += 1
+        return imm.load_precip_amt_fair()
+
+    def test_wiring(self):
+        self.assertTrue(imm.precip_amt_series(self.S))
+        for s in ("KXNYEPRECIPNYCX", "KXNYEPRECIP", "KXRAINNYC", "KXHIGHNY", ""):
+            self.assertFalse(imm.precip_amt_series(s), s)
+        self.assertEqual(imm.fair_file_gate(self.S, self.T, time.time(), 10, 20)[0], "precip-amt")
+        self.assertEqual(imm.fair_gate_of(self.S), "precipitation amount")
+        self.assertIn(self.PATH, [n for n, _ in imm.ADMISSION_PATHS])
+        for k in ("PRECIP_AMT_FAMILY", "PRECIP_AMT_SERIES", "PRECIP_AMT_TTL_MIN",
+                  "PRECIP_AMT_TOL_CENTS", "PRECIP_AMT_REFRESH_SECS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.PRECIP_AMT_TTL_MIN, imm.PRECIP_AMT_TOL_CENTS,
+                          imm.PRECIP_AMT_REFRESH_SECS), (90, 10, 1800))
+        # the writer and the bot read one series list
+        import precip_amount_fair
+        self.assertEqual(set(precip_amount_fair.SERIES), set(imm.PRECIP_AMT_SERIES))
+        self.assertEqual(os.path.basename(imm.PRECIP_AMT_FILE),
+                         os.path.basename(precip_amount_fair.DEFAULT_OUT))
+        import imm_risk_controls
+        import imm_sibling
+        self.assertIn("precip_amt", imm_risk_controls.GATE_GUARDS)
+        self.assertEqual(imm_risk_controls.GUARD_LABELS["precip_amt"], "precipitation amount")
+        self.assertIn("precip_amount_fair.json", imm_sibling.OWN_FILES)
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="precip-amount-fair"', src)
+        self.assertIn("precip_amount_fair.write_files(PRECIP_AMT_FILE, get_json)", src)
+        self.assertIn("mq = mort_cap_quotes(mq, *_pa_lim)", src)
+        # the rain-day family does not take it (its contract is "greater than 0 inches")
+        self.assertFalse(imm.rain_day_series(self.S))
+        # nothing about size or band: the bot's own
+        self.assertEqual((imm.series_price_min(self.S), imm.series_price_max(self.S)),
+                         (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+
+    def test_the_ticker_writes_its_day_first(self):
+        # year first it read 2031-12-26
+        want = imm.ET.localize(datetime(2026, 12, 31)).astimezone(timezone.utc)
+        self.assertEqual(imm.parse_event_date(self.E), want)
+        self.assertEqual(want, datetime(2026, 12, 31, 5, 0, tzinfo=timezone.utc))
+        self.assertEqual(imm.parse_event_date(self.S + "-01JAN27-01JAN27"),
+                         datetime(2027, 1, 1, 5, 0, tzinfo=timezone.utc))
+        with mock.patch.object(imm, "PRECIP_AMT_FAMILY", False):
+            self.assertNotEqual(imm.parse_event_date(self.E), want)
+
+    def test_priced_is_the_only_way_in(self):
+        A = IncentiveMarketMaker._allowed
+        self.assertFalse(A(self.T))                             # no fair: out
+        self.assertNotIn(self.S, imm.SERIES_OVERRIDES)
+        self.assertEqual(self._fair([self.T]), 1)
+        self.assertTrue(A(self.T))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
+        ov = imm.SERIES_OVERRIDES[self.S]
+        self.assertEqual((ov.safe_join, ov.price_min_cents, ov.price_max_cents, ov.size_mult,
+                          ov.levels, ov.max_position),
+                         (True, None, None, imm.SeriesOverride().size_mult, None, None))
+        for t in (self.U, self.E, self.S + "-X"):               # a strike not priced; the event
+            self.assertFalse(A(t), t)
+        # an override set elsewhere keeps its own fields and gains safe-join
+        imm.SERIES_OVERRIDES[self.S] = imm.SeriesOverride(max_position=7)
+        self.assertTrue(A(self.T))
+        ov = imm.SERIES_OVERRIDES[self.S]
+        self.assertEqual((ov.max_position, ov.safe_join), (7, True))
+
+    def test_unpriced_or_stale_takes_it_out(self):
+        A = IncentiveMarketMaker._allowed
+        now = time.time()
+        self._fair([self.T], age_secs=91 * 60)
+        self.assertFalse(A(self.T))                             # over PRECIP_AMT_TTL_MIN old
+        self.assertEqual(imm.precip_amt_gate(self.T, now, 10, 20)[0],
+                         "precipitation amount fair is stale")
+        self.assertEqual(imm.precip_amt_bounds(self.T, now), (None, None))
+        self._fair([self.T])
+        self.assertTrue(A(self.T))
+        # inside the forecast's reach the writer prices nothing and says why
+        why_not = "inside the forecast's reach (11 days): no amount model yet x1"
+        self.assertEqual(self._fair([], why=why_not), 0)
+        self.assertFalse(A(self.T))
+        why, inp, caps = imm.precip_amt_gate(self.T, now, 10, 20)
+        self.assertEqual((why, inp, caps), ("no precipitation amount fair: " + why_not,
+                                            {"reason": "hold", "why": why_not}, None))
+        self.assertEqual(imm.precip_amt_bounds(self.T, now), (None, None))
+        with mock.patch.object(imm, "PRECIP_AMT_FAMILY", False):
+            self._fair([self.T])
+            self.assertFalse(imm.precip_amt_series(self.S))
+            self.assertFalse(A(self.T))                         # the kill switch
+            self.assertIsNone(imm.fair_file_gate(self.S, self.T, now, 10, 20))
+
+    def test_gate_and_reach(self):
+        now = time.time()
+        self.assertEqual(imm.precip_amt_bounds(self.T, now), (None, None))   # no fair: no side
+        why, inp, caps = imm.precip_amt_gate(self.T, now, 10, 20)
+        self.assertEqual((why, inp["reason"], caps),
+                         ("no precipitation amount fair for this market", "no_read", None))
+        self._fair([self.T], p=0.1556)                                 # Central Park's 70 of 450
+        self.assertEqual(imm.precip_amt_gate(self.T, now, 10, 20), ("", {}, None))   # the 12/17 book
+        self.assertEqual(imm.precip_amt_bounds(self.T, now), (25, 6))
+        why, inp, caps = imm.precip_amt_gate(self.T, now, 30, 40)       # a bid 14c over the fair
+        self.assertEqual((why, caps), ("", (25, 6)))
+        self.assertTrue(inp["bid_bad"])
+        self._fair([self.T], p=0.02)
+        self.assertEqual(imm.precip_amt_bounds(self.T, now), (12, 0))
+        self._fair([self.T], p=0.97)
+        self.assertEqual(imm.precip_amt_bounds(self.T, now), (107, 87))
+
+    def test_a_new_family_takes_no_shape_lead(self):
+        # Jack 2026-12-16: "Leads shouldn't auto apply to new families"
+        self.assertIn(self.PATH, imm.NEW_FAMILY_PATHS)
+        now = time.time()
+        self._fair([self.T])
+        imm._new_family_logged.discard(self.S)
+        with mock.patch.object(imm, "log", lambda *_a, **_k: None):
+            self.assertEqual(imm.new_family_paths(self.T, now), (self.PATH,))
+            self.assertFalse(imm.new_family_lead_ok(self.T, now))
+            imm._new_family_cache.clear()
+            with mock.patch.object(imm, "LEAD_NEW_FAMILY_OK", (self.S,)):
+                self.assertTrue(imm.new_family_lead_ok(self.T, now))    # opted in
+
+
 class TestCpiFar(unittest.TestCase):
     """Far CPI (Jack 2026-12-08: "build a CPI fair value and quote far-out CPI
     markets (3M+) like the KXECONSTATCPI-27AUG11, KXCPI-27NOV waves", then "sorry
