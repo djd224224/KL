@@ -872,6 +872,82 @@ class WatchTests(Base):
         self.assertEqual(self.watch(clock), kl_ship.EXIT_FAILED)
         self.assertIn("stale", self.text())
 
+    # THE FIRST CYCLE (Jack 2026-12-17). The status is written at a cycle's end; the first
+    # cycle after a restart re-prices the book it was handed and took 6-8 min on 12/17,
+    # so both watches that day failed at 4 min on a healthy bot.
+
+    def orders(self, clock, n, run="r2"):
+        day = clock.t.date().isoformat()        # the sink is per UTC day
+        with open(os.path.join(self.sd, f"orders_{day}.jsonl"), "a", encoding="utf-8") as f:
+            for _ in range(n):
+                f.write(json.dumps({"ts": clock.t.isoformat(), "kind": "place", "run_id": run}) + "\n")
+
+    def old_status_and_run(self):
+        self.history(self.sha[:7], self.start)
+        self.old_and_new_run()
+        self.status(datetime(2026, 12, 6, 23, 54, 20, tzinfo=timezone.utc))    # the old run's last
+
+    def test_a_slow_first_cycle_is_waited_for(self):
+        self.old_status_and_run()
+        clock = Clock(self.start + timedelta(seconds=245))
+        self.orders(clock, 50, run="r1")        # the old run's rows: not the new run's
+        self.orders(clock, 7)                   # already there when the wait starts: not counted
+        first = self.start + timedelta(minutes=8, seconds=17)     # 00:03:27Z, the next UTC day
+
+        def cycle():
+            self.orders(clock, 30)
+            if clock.t >= first and (self.read_status() or "") < "2026-12-07T00:03":
+                self.status(first)
+        clock.on_sleep = cycle
+        self.assertEqual(self.watch(clock), kl_ship.EXIT_OK, self.text())
+        self.assertIn("waiting up to 15 min from its start (00:10:10Z)", self.text())
+        self.assertIn("still in its first cycle at", self.text())
+        self.assertIn("first status since the restart at 00:03:27Z, 8.3 min after the start", self.text())
+        self.assertLess(clock.t, first + timedelta(seconds=21))     # no wait past the status
+        row = kl_ship.read_rows(self.ship)[-1]
+        self.assertTrue(row["ok"])
+        self.assertEqual(row["first_status_s"], 497)
+        # 13 looks of 20 s, 30 rows each, across the UTC midnight roll: each row once
+        self.assertEqual(row["first_cycle_orders"], 13 * 30)
+
+    def read_status(self):
+        with open(os.path.join(self.sd, "status_incentive_mm.json"), encoding="utf-8") as f:
+            return json.load(f).get("updated_at")
+
+    def test_a_dead_restart_still_fails_at_the_bound(self):
+        self.old_status_and_run()
+        clock = Clock(self.start + timedelta(seconds=245))
+        self.assertEqual(self.watch(clock), kl_ship.EXIT_FAILED, self.text())
+        bound = self.start + timedelta(minutes=kl_ship.FIRST_STATUS_MIN)
+        self.assertGreaterEqual(clock.t, bound)
+        self.assertLess(clock.t, bound + timedelta(seconds=kl_ship.FIRST_STATUS_POLL_S))
+        self.assertIn("has not written its status since the restart, 15.0 min ago", self.text())
+        self.assertIn("placed no orders while waited for: dead or stuck?", self.text())
+        self.assertNotIn("stale", self.text())          # one problem, said once
+        row = kl_ship.read_rows(self.ship)[-1]
+        self.assertFalse(row["ok"])
+        self.assertIsNone(row["first_status_s"])
+        self.assertEqual(row["first_cycle_orders"], 0)
+
+    def test_a_run_stuck_in_its_first_cycle_fails_at_its_bound(self):
+        self.old_status_and_run()
+        clock = Clock(self.start + timedelta(seconds=245))
+        clock.on_sleep = lambda: self.orders(clock, 4)
+        self.assertEqual(self.watch(clock, first_status_min=10), kl_ship.EXIT_FAILED, self.text())
+        self.assertLess(clock.t, self.start + timedelta(minutes=10, seconds=21))
+        self.assertIn("a first cycle gets 10 min", self.text())
+        self.assertIn("stuck in its first cycle?", self.text())
+        self.assertGreater(kl_ship.read_rows(self.ship)[-1]["first_cycle_orders"], 0)
+
+    def test_a_status_written_since_the_restart_is_not_waited_for(self):
+        self.old_status_and_run()
+        clock = Clock(self.start + timedelta(seconds=245))
+        self.status(self.start + timedelta(seconds=200))
+        self.assertEqual(self.watch(clock), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(clock.slept, 0)
+        self.assertNotIn("first cycle", self.text())
+        self.assertNotIn("first_status_s", kl_ship.read_rows(self.ship)[-1])
+
 
 class FileLockTests(unittest.TestCase):
     def setUp(self):

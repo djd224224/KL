@@ -94,6 +94,12 @@ later commit) since the landing; after it has run a few minutes its log since th
 start must hold no Traceback, cycle error or fail-safe, and its status file must be
 fresh with cycles advancing. Warning kinds the bot had not logged in the 3 hours before
 are listed (not a failure: the bot logs ~1,100 routine "[IMM] !" lines a day).
+The status is written at the end of a cycle, and the first cycle after a restart
+re-prices the whole handed-over book: on 12/17 it took 6-8 min (about 4,200 orders),
+and both watches that day failed at 4 min on a healthy bot. So a run that has not
+written its status yet is waited for, up to FIRST_STATUS_MIN (15) minutes from its
+start (--first-status-min), with the orders it places shown meanwhile; past that it
+fails as before, saying whether the run placed any orders at all.
 
 THE WAVE SKILL. Every wave rule lives in the market-wave skill
 (.claude/skills/market-wave/), the runbook every later wave runs on (Jack 2026-12-05, and
@@ -136,6 +142,14 @@ BOT_MODULES_FILE = "bot_modules.json"   # THE BOT SAYS WHAT IT LOADED (incentive
 REMOTE, BRANCH = "origin", "main"
 
 EXIT_OK, EXIT_REFUSED, EXIT_FAILED, EXIT_TIMEOUT = 0, 2, 3, 4
+
+# THE FIRST CYCLE (Jack 2026-12-17: "Do this task here: kl_ship watch: wait out the IMM's
+# slow first cycle"). The live check waits this long from the new run's start for its
+# first status. Measured: every watch through 12/16 found it inside 4 min; on 12/17 the
+# first cycle took 6-8 min re-pricing ~4,200 handed-over orders (54502bb, f939ff4).
+FIRST_STATUS_MIN = 15.0
+FIRST_STATUS_POLL_S = 20.0
+FIRST_STATUS_SAY_S = 120.0      # a progress line at most this often
 
 LOCK_FILES = ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")
 LOCK_DIRS = ("rebase-merge", "rebase-apply")
@@ -1785,8 +1799,95 @@ def _note(line: str, hard: Dict[str, List[str]], warns: Dict[str, int]) -> None:
         warns[k] = warns.get(k, 0) + 1
 
 
+def _read_status(status_dir: str) -> Tuple[Dict, Optional[datetime]]:
+    """The bot's status file and its updated_at; ({}, None) when it can't be read."""
+    try:
+        with open(os.path.join(status_dir, "status_incentive_mm.json"), encoding="utf-8") as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        return {}, None
+    if not isinstance(status, dict):
+        return {}, None
+    return status, _parse_ts(status.get("updated_at"))
+
+
+class _RunOrders:
+    """Counts one run's rows in the orders sink (orders_<utc day>.jsonl) as they are
+    written: only the bytes added since the last look are read, never the whole file."""
+
+    def __init__(self, status_dir: str, run_id: str):
+        self.dir = status_dir
+        self.key = f'"run_id": "{run_id}"'.encode()
+        self.offsets: Dict[str, int] = {}
+        self.n = 0
+
+    def _path(self, day) -> str:
+        return os.path.join(self.dir, f"orders_{day.isoformat()}.jsonl")
+
+    def start(self, now: datetime) -> None:
+        """From here on: what each file already holds is not counted."""
+        for day in {now.date(), (now - timedelta(minutes=5)).date()}:
+            try:
+                self.offsets[self._path(day)] = os.path.getsize(self._path(day))
+            except OSError:
+                self.offsets[self._path(day)] = 0
+
+    def poll(self, now: datetime) -> int:
+        for day in {now.date(), (now - timedelta(minutes=5)).date()}:
+            p = self._path(day)
+            off = self.offsets.get(p, 0)
+            try:
+                with open(p, "rb") as f:
+                    f.seek(off)
+                    data = f.read()
+            except OSError:
+                continue
+            cut = data.rfind(b"\n") + 1     # a half-written last row waits for the next look
+            self.n += data[:cut].count(self.key)
+            self.offsets[p] = off + cut
+        return self.n
+
+
+def await_first_status(status_dir: str, run_id: str, start: datetime, *,
+                       first_status_min: float = FIRST_STATUS_MIN,
+                       clock: Callable[[], datetime] = now_utc,
+                       sleep: Callable[[float], None] = time.sleep,
+                       out: Out = print) -> Dict:
+    """Wait for the new run's first status write, up to first_status_min from its start.
+    The status is written at a cycle's end, and the first cycle re-prices the whole book
+    handed over. Returns {"seen": updated_at or None, "orders": rows the run wrote while
+    waited for, "waited_s": seconds waited}."""
+    _, upd = _read_status(status_dir)
+    if upd and upd >= start:
+        return {"seen": upd, "orders": None, "waited_s": 0.0}
+    deadline = start + timedelta(minutes=first_status_min)
+    t0 = clock()
+    orders = _RunOrders(status_dir, run_id)
+    orders.start(t0)
+    out(f"the bot has not written its status since the restart: its first cycle re-prices the "
+        f"book it was handed; waiting up to {first_status_min:g} min from its start "
+        f"({deadline:%H:%M:%S}Z), counting the orders run {run_id} places meanwhile")
+    said = t0
+    while clock() < deadline:
+        sleep(max(1.0, min(FIRST_STATUS_POLL_S, (deadline - clock()).total_seconds())))
+        n = orders.poll(clock())
+        _, upd = _read_status(status_dir)
+        if upd and upd >= start:
+            out(f"first status since the restart at {upd:%H:%M:%S}Z, "
+                f"{(upd - start).total_seconds() / 60:.1f} min after the start "
+                f"(run {run_id} placed {n} order(s) while waited for)")
+            return {"seen": upd, "orders": n, "waited_s": (clock() - t0).total_seconds()}
+        if (clock() - said).total_seconds() >= FIRST_STATUS_SAY_S:
+            said = clock()
+            out(f"  still in its first cycle at {(clock() - start).total_seconds() / 60:.1f} min: "
+                f"run {run_id} placed {n} order(s) since {t0:%H:%M:%S}Z")
+    return {"seen": None, "orders": orders.poll(clock()),
+            "waited_s": (clock() - t0).total_seconds()}
+
+
 def watch(repo: str, sha: str, *, since: Optional[datetime] = None, minutes: float = 30.0,
           settle_s: float = 240.0, expect_restart: Optional[bool] = None,
+          first_status_min: float = FIRST_STATUS_MIN,
           status_dir: Optional[str] = None, ship_dir: Optional[str] = None,
           clock: Callable[[], datetime] = now_utc, sleep: Callable[[float], None] = time.sleep,
           out: Out = print) -> int:
@@ -1820,24 +1921,34 @@ def watch(repo: str, sha: str, *, since: Optional[datetime] = None, minutes: flo
     start = rec["ts"] if rec else since
     while clock() < start + timedelta(seconds=settle_s):
         sleep(max(1.0, min(30.0, (start + timedelta(seconds=settle_s) - clock()).total_seconds())))
+    first = None
+    if rec:     # THE FIRST CYCLE: its status comes at the cycle's end
+        first = await_first_status(sd, rec["run_id"], rec["ts"], first_status_min=first_status_min,
+                                   clock=clock, sleep=sleep, out=out)
     hard, warns, before = bot_log_since(sd, start, prelude=rec is not None, until=clock())
     problems = [f"{len(v)} {k} line(s), first: {v[0]}" for k, v in hard.items() if v]
-    status: Dict = {}
-    try:
-        with open(os.path.join(sd, "status_incentive_mm.json"), encoding="utf-8") as f:
-            status = json.load(f)
-    except (OSError, ValueError):
+    status, upd = _read_status(sd)
+    if not status:
         problems.append("the bot's status file can't be read")
-    upd = _parse_ts(status.get("updated_at")) if status else None
-    if status and (not upd or upd < clock() - timedelta(minutes=5)):
-        problems.append(f"the bot's status file is stale (updated {status.get('updated_at')})")
     if status and upd and rec and upd < rec["ts"]:
-        problems.append("the bot has not written its status since the restart")
+        n = (first or {}).get("orders")
+        problems.append(
+            f"the bot has not written its status since the restart, "
+            f"{(clock() - rec['ts']).total_seconds() / 60:.1f} min ago (a first cycle gets "
+            f"{first_status_min:g} min); "
+            + (f"its run placed {n} order(s) while waited for: stuck in its first cycle?"
+               if n else "its run placed no orders while waited for: dead or stuck?"))
+    elif status and (not upd or upd < clock() - timedelta(minutes=5)):
+        problems.append(f"the bot's status file is stale (updated {status.get('updated_at')})")
     new_kinds = sorted(k for k in warns if k not in before)
     row = {"step": "watch", "ok": not problems, "sha": full,
            "run_id": rec["run_id"] if rec else None, "started": start.isoformat(timespec="seconds"),
            "problems": problems, "new_warning_kinds": new_kinds[:20],
            "cycles_today": status.get("cycles_today"), "errors_today": status.get("errors_today")}
+    if first and first.get("waited_s"):     # how long first cycles take, kept for the next bound
+        seen = first.get("seen")
+        row["first_status_s"] = round((seen - rec["ts"]).total_seconds()) if seen else None
+        row["first_cycle_orders"] = first.get("orders")
     write_row(row, ship_dir)
     for m in problems:
         out(f"PROBLEM: {m}")
@@ -1880,6 +1991,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     w.add_argument("--minutes", type=float, default=30.0)
     w.add_argument("--settle", type=float, default=240.0, help="seconds the new run must live first")
     w.add_argument("--no-restart-expected", action="store_true")
+    w.add_argument("--first-status-min", type=float, default=FIRST_STATUS_MIN,
+                   help="minutes from the new run's start its first status may take")
     lg = sub.add_parser("log")
     lg.add_argument("n", nargs="?", type=int, default=10)
     a = ap.parse_args(argv)
@@ -1903,6 +2016,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if a.cmd == "watch":
             return watch(repo, a.sha, minutes=a.minutes, settle_s=a.settle,
                          expect_restart=False if a.no_restart_expected else None,
+                         first_status_min=a.first_status_min,
                          status_dir=status_dir, ship_dir=ship_dir)
         if a.cmd == "log":
             for r in read_rows(ship_dir)[-a.n:]:
