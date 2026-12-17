@@ -1487,5 +1487,137 @@ class BookRecheck(unittest.TestCase):
                           m["KXFOO-26NOV-T3"]["lim_entry"]), (1.0, [300.0, 300.0], {}))
 
 
+    # THE BOT'S LIVE FAIR IN THE RE-CHECK (Jack 2026-12-17: "yes fix it"): an FX event strike is
+    # judged where the bot's own fair gate lets it rest (its status file through its gate), not at
+    # the list's bid_max / ask_min the tune walks to the fair FILE +- its wider margin. On 12/17
+    # KXUSDCADEVENT-27JAN271500-T14400 (book 54x59, the list's limits 50/61, the bot's 55/56) read
+    # $0 on every read and stayed off, with both its sides resting where the bot would rest them.
+    FX = "KXUSDCADEVENT-27JAN271500-T14400"
+    FXBOOK = _ob({54: 30731, 52: 4807, 12: 500}, {41: 52186, 39: 200, 37: 6756})
+
+    def _fx_setup(self):
+        self.fair = os.path.join(TMP, "fx_event_fair_bk.json")
+        if os.path.exists(self.fair):
+            os.remove(self.fair)
+        saved = (pp._bot_fair_path, dict(pp._bot_fair_reads), self.imm._fx_event_state.get("snap"))
+
+        def restore():
+            pp._bot_fair_path, reads, self.imm._fx_event_state["snap"] = saved
+            pp._bot_fair_reads.clear()
+            pp._bot_fair_reads.update(reads)
+        self.addCleanup(restore)
+        pp._bot_fair_path = lambda fn: self.fair if fn == "fx_event_fair.json" else os.path.join(TMP, "none_" + fn)
+        pp._bot_fair_reads.clear()
+        self.imm._fx_event_state["snap"] = None
+        self.books[self.FX] = self.FXBOOK
+        self.progs[self.FX] = {"target": 1000.0, "df": 0.5, "pool": 23.23}
+
+    def _fair(self, **kw):
+        now = time.time()
+        e = {"series": "KXUSDCADEVENT", "p": 0.555, "bid_max": 55, "ask_min": 56, "margin": 0.0,
+             "spot": 1.3801, "strike": 1.44, "spot_ts": now, "close_ts": now + 40 * 86400, "t_days": 40.0}
+        e.update(kw)
+        with open(self.fair, "w", encoding="utf-8") as fh:
+            json.dump({"checked_ts": now, "mode": "weekday", "markets": {self.FX: e}, "series": {}}, fh)
+
+    def _fxm(self, banked=0.02):
+        return self._off(t=self.FX, sizes=(1500, 1500), limits=(50, 61), banked=banked, hrs=54.0)
+
+    def test_an_fx_strike_rests_where_the_bots_live_fair_lets_it(self):
+        self._fx_setup()
+        self._fair()
+        bk = pp.book_judge(self._fxm(), self.FXBOOK, self.progs[self.FX], self.imm)
+        self.assertEqual((bk["limits"], bk["bid"], bk["ask"], bk["fair"]), ([55, 56], [54, 1000.0], [59, 1000.0], "live"))
+        self.assertNotIn("aside", bk)
+        self.assertGreater(bk["proj"], 1.20)
+        # the same book at the list's limits (the read before the fix): both sides past them, $0
+        self.assertEqual(pp.book_prices({54: 30731.0, 52: 4807.0}, {41: 52186.0, 39: 200.0}, 1000.0, 50, 61),
+                         (None, None))
+
+    def test_a_strike_the_bots_fair_stands_aside_rests_nothing(self):
+        self._fx_setup()
+        cases = {"no fx event read yet": None,                                      # no status file
+                 "s old": {"spot_ts": time.time() - 600},
+                 "not quoted: 12 open-market hours": {"err": "12 open-market hours to the measurement", "cut": True},
+                 "jump hold": {"hold_until": time.time() + 300}}
+        for why, kw in cases.items():
+            pp._bot_fair_reads.clear()
+            self.imm._fx_event_state["snap"] = None
+            if kw is None:
+                if os.path.exists(self.fair):
+                    os.remove(self.fair)
+            else:
+                self._fair(**kw)
+            bk = pp.book_judge(self._fxm(banked=0.02), self.FXBOOK, self.progs[self.FX], self.imm)
+            self.assertIn(why, bk["aside"], why)
+            self.assertEqual((bk["limits"], bk["bid"], bk["ask"], bk["proj"], bk["share"]),
+                             ([0, 100], [None, 0.0], [None, 0.0], 0.02, 0.0), why)
+
+    def test_the_read_is_reloaded_and_a_state_it_did_not_load_is_left_alone(self):
+        self._fx_setup()
+        self._fair()
+        nts = time.time()
+        self.assertEqual(pp.book_judge(self._fxm(), self.FXBOOK, self.progs[self.FX], self.imm, nts)["limits"], [55, 56])
+        self._fair(bid_max=53, ask_min=54)
+        self.assertEqual(pp.book_judge(self._fxm(), self.FXBOOK, self.progs[self.FX], self.imm, nts + 5)["limits"],
+                         [55, 56])                                       # within BOT_FAIR_RELOAD_S: the same read
+        self.assertEqual(pp.book_judge(self._fxm(), self.FXBOOK, self.progs[self.FX], self.imm,
+                                       nts + pp.BOT_FAIR_RELOAD_S + 1)["limits"], [53, 54])
+        with open(self.fair, encoding="utf-8") as fh:
+            was = json.load(fh)["markets"][self.FX]
+        own = {"checked_ts": nts, "markets": {self.FX: dict(was,
+                                                           bid_max=60, ask_min=61)}, "series": {}}
+        self.imm._fx_event_state["snap"] = own                           # a read this did not load: used as it is
+        self.assertEqual(pp.book_judge(self._fxm(), self.FXBOOK, self.progs[self.FX], self.imm, nts + 99)["limits"],
+                         [60, 61])
+        self.assertIs(self.imm._fx_event_state["snap"], own)
+
+    def test_other_series_keep_the_lists_limits_and_never_read_the_file(self):
+        self._fx_setup()
+        def boom(fn):
+            raise AssertionError(f"read {fn}")
+        pp._bot_fair_path = boom
+        bk = self._bk(self._off())
+        self.assertEqual(bk["limits"], [42, 43])
+        self.assertNotIn("fair", bk)
+
+    def test_the_crypto_gate_gets_the_books_touch(self):
+        self._fx_setup()
+        seen = []
+
+        def gate(t, now_ts, ext_bid, ext_ask):
+            seen.append((t, ext_bid, ext_ask))
+            return "", {"wave": True}, (None, 47)                        # its one-side rule: the ask alone
+        fake = types.SimpleNamespace(
+            fx_event_series=lambda s: False, _fx_event_state={"snap": None},
+            crypto_event_series=lambda s: s == "KXBTCEVENT", _crypto_event_state={"snap": None},
+            crypto_event_gate=gate, orderbook_levels=self.imm.orderbook_levels,
+            estimate_reward_share=self.imm.estimate_reward_share, PVD_PRICE_MIN=1, PVD_PRICE_MAX=99,
+            pvd_limits=lambda *a: (_ for _ in ()).throw(AssertionError("the list's limits")))
+        t = "KXBTCEVENT-18DEC2617-T90000"
+        bk = pp.book_judge(self._off(t=t, limits=(10, 90)), _ob({40: 5000}, {52: 5000}), self.PROG, fake)
+        self.assertEqual(seen, [(t, 40.0, 48.0)])
+        self.assertEqual((bk["limits"], bk["bid"], bk["ask"], bk["fair"]), ([0, 47], [None, 0.0], [48, 1000.0], "live"))
+
+    def test_the_pass_brings_an_fx_strike_back_on_two_reads(self):
+        self._fx_setup()
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.FX: 0}, fh)
+        self._fair()
+        mult, st, out = self._run([self._fxm()], prev_book=[self.FX])
+        self.assertEqual(mult, {self.FX: 5.0})
+        self.assertIn(f"{self.FX}: book 54x59, limits 55/56 (the bot's live fair), bid 54c x1000 / ask 59c x1000", out)
+        self._fair(err="12 open-market hours to the measurement", cut=True)
+        pp._bot_fair_reads.clear()
+        self.imm._fx_event_state["snap"] = None
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.FX: 0}, fh)
+        if os.path.exists(self.book):
+            os.remove(self.book)
+        mult, st, out = self._run([self._fxm()], prev_book=[self.FX])
+        self.assertEqual(mult, {self.FX: 0})
+        self.assertIn("1 stood aside by the bot's live fair", out)
+
+
 if __name__ == "__main__":
     unittest.main()

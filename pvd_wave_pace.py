@@ -181,10 +181,11 @@ _schedule_cache: dict = {"at": 0.0, "sch": None}
 #   * each side at its REFERENCE -- the first price, from the best end, where the program's
 #     target / 5 external contracts have built up (the bot's atref ladder: it never rests ahead
 #     of that, so no lead and no join of a thin top); a side whose reference is past its limit
-#     (the bot's own pvd_limits: the list's bid_max / ask_min the fair clamp walks, since the
-#     bot's live FX / crypto fair band is in its own process) or outside its price band
-#     (pmin / pmax, else PVD_PRICE_MIN-MAX, 3-97c) is out, as the bot's side guard drops it --
-#     never moved to the limit;
+#     (the bot's own: on an FX / metals / S&P / yield or crypto event strike its LIVE fair
+#     gate, read from its status file -- THE BOT'S LIVE FAIR below; elsewhere pvd_limits, the
+#     list's bid_max / ask_min) or outside its price band (pmin / pmax, else
+#     PVD_PRICE_MIN-MAX, 3-97c) is out, as the bot's side guard drops it -- never moved to the
+#     limit; a strike the bot's live fair stands aside rests nothing;
 #   * only a follow-the-book entry (every floor_auto wave): elsewhere the bot's limits follow
 #     the last trade, which this does not read;
 #   * at the smaller of the program's target and the side's kept size (FULL-EARN SIZE rests a
@@ -200,6 +201,64 @@ _schedule_cache: dict = {"at": 0.0, "sch": None}
 BOOK_CHECK = os.environ.get("PVD_BOOK_CHECK", "1").strip() != "0"
 BOOK_RESTORE_MAX = 2
 BOOK_READS_MAX = 120
+
+# THE BOT'S LIVE FAIR IN THE RE-CHECK (Jack 2026-12-17: "yes fix it", of the six near-money
+# KXUSDCADEVENT-27JAN271500 strikes T14325-T14450, off since 17:18-21:33Z and never back). An FX /
+# metals / S&P / yield event strike (the bot's FX_EVENT_SERIES) or a crypto event strike rests where
+# the bot's own fair gate lets it, live every 15 s in the bot's process -- not at the list's
+# bid_max / ask_min, which the tune walks every 15 min to the fair FILE's fair +- its margin (2c +
+# the vol-error term + 2 sd of the fair's move between refreshes: +-4-10c on a near-money FX strike,
+# where the bot's band is +-0-1c). Judged at the list's limits, a side resting at the book's
+# reference -- exactly where the bot rests it -- read "past its limit", so the strike read $0 on
+# every read: at 22:50Z 12/17 none of the FX wave's 28 off strikes read $1.20+, and 14 did at the
+# bot's live limits (T14400: book 54x59, the list's limits 50/61, the bot's 55/56). Now book_judge
+# loads the bot's status file for the series (the bot rewrites it with every read; at most every
+# BOT_FAIR_RELOAD_S here, so the gate's 180 s freshness holds through ~120 book reads) into the
+# imported bot's gate state and asks that gate: a strike it stands aside (a stale read, a jump or
+# release hold, the pre-event cutoff, near spot, no fair, decided) rests nothing; one it passes
+# takes the gate's caps (the crypto gate sees the book's touch, for its one-side rule). No status
+# file = no read = the gate stands it aside, as the bot without a read rests nothing. A gate state
+# the module holds that this did not load (the bot's own) is used as it is.
+BOT_FAIR_GATES = (("fx_event_fair.json", "_fx_event_state", "fx_event_series"),
+                  ("crypto_event_fair.json", "_crypto_event_state", "crypto_event_series"))
+BOT_FAIR_RELOAD_S = 20.0
+_bot_fair_reads: dict = {}     # (id(bot module), file) -> (read at, the snap put in its state)
+
+
+def _bot_fair_path(fn: str) -> str:
+    """The bot's status file `fn` (its status dir, beside the live list)."""
+    return os.path.join(os.path.dirname(pw.LIST), fn)
+
+
+def bot_fair_gate(imm_mod, t: str, now_ts: float, ext_bid=None, ext_ask=None) -> "tuple | None":
+    """THE BOT'S LIVE FAIR: None when no live fair of the bot prices t's series (the list's
+    limits stand), else (why, (bid_max, ask_min)) from the bot's own gate on its latest status
+    file -- why non-empty when the gate stands t aside, with limits (0, 100) (nothing passes);
+    a side the gate shuts reads 0 / 100 too."""
+    s = t.split("-")[0]
+    for fn, attr, test in BOT_FAIR_GATES:
+        f, st = getattr(imm_mod, test, None), getattr(imm_mod, attr, None)
+        if f is None or not isinstance(st, dict) or not f(s):
+            continue
+        key = (id(imm_mod), fn)
+        cur, last = st.get("snap"), _bot_fair_reads.get(key)
+        ours = last is not None and cur is last[1]
+        if cur is None or (ours and abs(now_ts - last[0]) >= BOT_FAIR_RELOAD_S):
+            try:
+                with open(_bot_fair_path(fn), encoding="utf-8") as fh:
+                    snap = json.load(fh) or None
+            except (OSError, ValueError):
+                snap = None
+            st["snap"] = snap
+            _bot_fair_reads[key] = (now_ts, snap)
+        if attr == "_crypto_event_state":
+            why, _inp, caps = imm_mod.crypto_event_gate(t, now_ts, ext_bid, ext_ask)
+        else:
+            why, _inp, caps = imm_mod.fx_event_gate(t, now_ts)
+        if why or caps is None:
+            return (str(why or "no side"), (0, 100))
+        return ("", (caps[0] if caps[0] is not None else 0, caps[1] if caps[1] is not None else 100))
+    return None
 
 
 def size_mult_path(name: str) -> str:
@@ -387,16 +446,23 @@ def book_prices(y: dict, n: dict, target: float, lim_b, lim_a, lo: float = 1, hi
     return pb, pa
 
 
-def book_judge(m: dict, ob: dict, prog: dict, imm_mod) -> dict:
+def book_judge(m: dict, ob: dict, prog: dict, imm_mod, now_ts: "float | None" = None) -> dict:
     """One off market on its live book (BOOK RE-CHECK): {"proj", "share", "pool", "bid": [price,
-    contracts], "ask": [...], "book": "BIDxASK"} -- `ob` Kalshi's orderbook response, `prog`
-    {"target", "df", "pool"}, `imm_mod` the bot (its orderbook_levels / estimate_reward_share)."""
+    contracts], "ask": [...], "book": "BIDxASK"[, "fair": "live"[, "aside": why]]} -- `ob` Kalshi's
+    orderbook response, `prog` {"target", "df", "pool"}, `imm_mod` the bot (its orderbook_levels /
+    estimate_reward_share; its live fair gates: bot_fair_gate)."""
     y0, n0 = imm_mod.orderbook_levels(ob)
     y = {int(p): float(q) for p, q in y0 if float(q) > 0}
     n = {int(p): float(q) for p, q in n0 if float(q) > 0}
     tgt, df, pool = float(prog["target"]), float(prog["df"]), float(prog["pool"])
     ent = m.get("lim_entry") or {}
-    lim_b, lim_a = imm_mod.pvd_limits(ent, None, m["ticker"])         # the bot's own limits
+    nts = datetime.now(timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    gate = bot_fair_gate(imm_mod, m["ticker"], nts, float(max(y)) if y else None,
+                         float(100 - max(n)) if n else None)
+    if gate is None:
+        lim_b, lim_a = imm_mod.pvd_limits(ent, None, m["ticker"])     # the bot's own limits
+    else:
+        aside, (lim_b, lim_a) = gate                                  # THE BOT'S LIVE FAIR
     lo = float(ent.get("pmin", imm_mod.PVD_PRICE_MIN))                 # ...and its band
     hi = float(ent.get("pmax", imm_mod.PVD_PRICE_MAX))
     pb, pa = book_prices(y, n, tgt, lim_b, lim_a, lo, hi)
@@ -409,9 +475,14 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod) -> dict:
         frac, _q = imm_mod.estimate_reward_share([[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()],
                                                  own, tgt, df, own_in_book=False)
     proj = float(m.get("banked") or 0.0) + pool * frac * float(m.get("hrs") or 0.0) / 24.0
-    return {"proj": round(proj, 3), "share": round(frac, 5), "pool": round(pool, 2),
-            "bid": [pb, nb], "ask": [pa, na], "limits": [lim_b, lim_a],
-            "book": f"{max(y) if y else '-'}x{100 - max(n) if n else '-'}"}
+    out = {"proj": round(proj, 3), "share": round(frac, 5), "pool": round(pool, 2),
+           "bid": [pb, nb], "ask": [pa, na], "limits": [lim_b, lim_a],
+           "book": f"{max(y) if y else '-'}x{100 - max(n) if n else '-'}"}
+    if gate is not None:
+        out["fair"] = "live"
+        if aside:
+            out["aside"] = aside[:160]
+    return out
 
 
 def _read_book(t: str):
@@ -458,8 +529,8 @@ def book_check(res: dict, now: datetime, imm_mod=None, progs=None, books=None) -
     """BOOK RE-CHECK (the constants): every off market of res in its current period, with its
     sizes kept, gets m["book"] (book_judge's) from its live book. Tests pass imm_mod / progs /
     books ({ticker: orderbook response}). Returns {"cands", "read", "failed", "no_program",
-    "skipped"}."""
-    out = {"cands": 0, "read": 0, "failed": 0, "no_program": 0, "skipped": None}
+    "skipped", "aside" (read, and stood aside by the bot's live fair)}."""
+    out = {"cands": 0, "read": 0, "failed": 0, "no_program": 0, "skipped": None, "aside": 0}
     if not BOOK_CHECK:
         out["skipped"] = "off (PVD_BOOK_CHECK=0)"
         return out
@@ -499,11 +570,12 @@ def book_check(res: dict, now: datetime, imm_mod=None, progs=None, books=None) -
             out["failed"] += 1
             continue
         try:
-            m["book"] = book_judge(m, ob, pr, imm_mod)
+            m["book"] = book_judge(m, ob, pr, imm_mod, nts)
         except Exception:  # noqa: BLE001  (an unreadable book judges nothing)
             out["failed"] += 1
             continue
         out["read"] += 1
+        out["aside"] += 1 if m["book"].get("aside") else 0
     return out
 
 
@@ -1222,6 +1294,7 @@ def cmd_resize(a) -> int:
               f"limit; the target a side): {bsum['cands']} off, {bsum['read']} read"
               + (f", {bsum['failed']} failed" if bsum["failed"] else "")
               + (f", {bsum['no_program']} with no program" if bsum["no_program"] else "")
+              + (f", {bsum['aside']} stood aside by the bot's live fair" if bsum.get("aside") else "")
               + (f" -- {bsum['skipped']}" if bsum["skipped"] else "")
               + f"; {len(plan['book_candidates'])} at ${a.aim:.2f}+ ({len(plan['book_restore'])} back on now, "
               f"the rest at the next read if still there)"
@@ -1229,7 +1302,8 @@ def cmd_resize(a) -> int:
                  if plan["book_spent"] else ""))
         for t in plan["book_candidates"]:
             bk = live_[t]["book"]
-            print(f"    {t}: book {bk['book']}, limits {bk['limits'][0]}/{bk['limits'][1]}, bid {bk['bid'][0]}c "
+            print(f"    {t}: book {bk['book']}, limits {bk['limits'][0]}/{bk['limits'][1]}"
+                  + (" (the bot's live fair)" if bk.get("fair") == "live" else "") + f", bid {bk['bid'][0]}c "
                   f"x{bk['bid'][1]:g} / ask {bk['ask'][0]}c x{bk['ask'][1]:g} -> {bk['share']:.2%} of "
                   f"${bk['pool']:g}/day, ${bk['proj']:.2f} by the stop"
                   + (f"; back at x{plan['book_restore'][t]:g}" if t in plan["book_restore"] else ""))
