@@ -6863,6 +6863,407 @@ class TestBalanceFloor(unittest.TestCase):
         self.assertEqual(bot._balance_fail_streak, 0)                   # a good read resets it
 
 
+class TestAccountGuardOwnBook(unittest.TestCase):
+    """ACCOUNT_DROP_OWN_BOOK (Jack 2026-12-17: "ensure botwide false alarm
+    halt on 12/16 on 2 big fills doesnt happen again"). 16:56Z 12/16 the
+    account guard cancelled 3,593 orders on a $2,975 drop that was two of the
+    bot's own lots (39,682 at 6.3c, 42,605 at 4.6c) re-marked by Kalshi's
+    last trade after a few thousand contracts printed at 0.2-1.1c. The guard
+    now counts the drop less the own book's loss since the anchor at Kalshi's
+    last trade, bounded by the loss limit and failing closed."""
+    DE, NM, OLD = "KXRPRESPRIMARY-28DE-TMAS", "KXRPRESPRIMARY-28NM-TCAR", "KXOLD-99DEC31-A"
+    CASH, POS = 9053.0, 126729.0          # the account at 16:14Z 12/16
+
+    def setUp(self):
+        p = mock.patch.object(imm, "DAILY_LOSS_LIMIT", 8000.0)      # the live limit
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _mkt(bot, t, last, **kw):
+        bot.client.markets[t] = dict(
+            {"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
+             "last_price_dollars": f"{last / 100.0:.4f}"}, **kw)
+
+    def _bot(self, lot=1000.0):
+        """A bot carrying `lot` long from 40c into the day, last trade 55c."""
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.pnl.on_fill(self.OLD, "yes", "buy", lot, 40.0)
+        self._mkt(bot, self.OLD, 55.0)
+        return bot
+
+    def _anchor(self, bot):
+        now = datetime.now(timezone.utc)
+        bot.client.get_balance = lambda: _bal(self.CASH, self.POS)
+        self.assertFalse(bot._check_balance_floor(now))
+        bot._acct_own_measure(time.time())          # later in the anchor's cycle
+        return now
+
+    @staticmethod
+    def _judge(bot, now, cash, positions):
+        """One cycle of the guard as run_cycle runs it: the balance check,
+        then -- the cycle's fills booked -- the decision on a drop at the
+        line."""
+        bot._acct_suspect = None
+        bot.client.get_balance = lambda: _bal(cash, positions)
+        if bot._check_balance_floor(now):
+            return True
+        return bot._acct_suspect is not None and bot._account_guard_decide(now)
+
+    def test_the_rule(self):
+        self.assertTrue(imm.ACCOUNT_DROP_OWN_BOOK)
+        for k in ("ACCOUNT_DROP_OWN_BOOK", "ACCOUNT_OWN_BASELINE_SECS",
+                  "ACCOUNT_OWN_STALE_SECS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)              # in every row's config hash
+        self.assertEqual(imm.account_own_allowance(), 6000.0)     # $8,000 loss limit - the $2,000 line
+        ex = imm.account_drop_explained
+        self.assertEqual(ex(2975.0, -4334.0), 2975.0)     # 12/16 on fresh last trades: all of it
+        self.assertEqual(ex(2975.0, -2441.0), 2441.0)     # ...on the stale ones the bot held: $534 counted
+        self.assertEqual(ex(2975.0, 500.0), 0.0)          # a gain never tightens the guard
+        self.assertEqual(ex(2975.0, None), 0.0)           # not measured: nothing excused
+        self.assertEqual(ex(-300.0, -900.0), 0.0)         # the account is up
+        self.assertEqual(ex(9000.0, -9000.0), 6000.0)     # never past the allowance...
+        self.assertEqual(8000.0 - ex(8000.0, -8000.0), imm.ACCOUNT_DROP_HALT)   # ...so a loss-limit drop halts
+        with mock.patch.object(imm, "ACCOUNT_DROP_OWN_BOOK", False):
+            self.assertEqual((imm.account_own_allowance(), ex(2975.0, -4334.0)), (0.0, 0.0))
+        with mock.patch.object(imm, "DAILY_LOSS_LIMIT", 1200.0):      # a loss limit under the line
+            self.assertEqual((imm.account_own_allowance(), ex(2975.0, -4334.0)), (0.0, 0.0))
+
+    def test_what_kalshi_paid_on_a_settled_market(self):
+        sc = imm.market_settle_cents
+        self.assertEqual(sc({"status": "finalized", "result": "yes"}), 100.0)
+        self.assertEqual(sc({"status": "settled", "result": "no"}), 0.0)
+        self.assertEqual(sc({"status": "finalized", "result": "scalar",
+                             "settlement_value_dollars": "0.2160"}), 21.6)
+        for m in ({"status": "active"}, {"status": "determined", "result": "yes"},
+                  {"status": "finalized", "result": "void"},
+                  {"status": "finalized", "result": "scalar"}, {}):
+            self.assertIsNone(sc(m), m)
+
+    def test_two_big_fills_remarked_by_a_few_prints_do_not_halt(self):
+        bot = self._bot()
+        now = self._anchor(bot)
+        self.assertEqual(bot.state.acct_own_unreal0, 150.0)     # 1,000 x (55c - 40c)
+        self.assertEqual(bot._acct_anchor_at, 0.0)
+        # 16:16Z: 39,682 at 6.3c and 42,605 at 4.6c -- $4,460 of cash into positions
+        bot.pnl.on_fill(self.DE, "yes", "buy", 39682.0, 6.3)
+        bot.pnl.on_fill(self.NM, "yes", "buy", 42605.0, 4.6)
+        cost = 39682 * 0.063 + 42605 * 0.046
+        self._mkt(bot, self.DE, 6.3)
+        self._mkt(bot, self.NM, 4.6)
+        self.assertFalse(self._judge(bot, now, self.CASH - cost, self.POS + cost))
+        # 16:52Z: a few thousand contracts print at 0.6c and 1.0c, and Kalshi's
+        # positions value prices both whole lots there
+        self._mkt(bot, self.DE, 0.6)
+        self._mkt(bot, self.NM, 1.0)
+        kalshi = self.POS + 39682 * 0.006 + 42605 * 0.010
+        sent = []
+        bot.alerter.enabled = True
+        bot.alerter.send_message = \
+            lambda body, subject="", html=None: sent.append((subject, body)) or True
+        self.assertFalse(self._judge(bot, now, self.CASH - cost, kalshi))   # down $3,796: no halt
+        self.assertEqual(bot.state.halted_until, 0.0)
+        value, anchor, explained = bot._acct_reading
+        self.assertAlmostEqual(anchor - value, 3795.65, places=1)
+        self.assertAlmostEqual(explained, anchor - value, places=1)       # the own book: all of it
+        self.assertAlmostEqual(bot._acct_own_since(), -3795.65, places=1)
+        # the bot's last trades for both were its own fills until the fresh read
+        self.assertEqual((bot._last_trade[self.DE], bot._last_trade[self.NM]), (0.6, 1.0))
+        # one notice, once per anchor, and no halt alert
+        self.assertEqual(len(sent), 1)
+        self.assertIn("not halted", sent[0][0])
+        self.assertTrue(bot.state.acct_own_told)
+        self.assertFalse(self._judge(bot, now, self.CASH - cost, kalshi))
+        self.assertEqual(len(sent), 1)
+        self.assertFalse(any(c == "balance_floor" for c, _m in bot.alerter.today))
+        # the risk line carries the COUNTED drop where the digest reads it
+        line = imm.risk_line(bot._acct_reading, -2762.0, None)
+        self.assertIn("(anchor $135,782, down $0 of $2,000 halt) [$3,796 drop less $3,796 "
+                      "the IMM's own book lost at Kalshi's last trade]", line)
+        self.assertIn("| P&L today $-2,762.00 of -$8,000 halt", line)
+
+    def test_a_drop_from_anywhere_else_still_halts(self):
+        bot = self._bot()
+        now = self._anchor(bot)
+        calls = {"n": 0}
+        real = bot.client.get_markets
+
+        def counted(**kw):
+            calls["n"] += 1
+            return real(**kw)
+        bot.client.get_markets = counted
+        # the own book flat at Kalshi's last trade, $2,000 of cash gone
+        self.assertTrue(self._judge(bot, now, self.CASH - 2000.0, self.POS))
+        self.assertEqual(calls["n"], 1)                 # the held market re-read before the halt
+        self.assertGreater(bot.state.halted_until, time.time())
+        msgs = [m for c, m in bot.alerter.today if c == "balance_floor"]
+        self.assertTrue(msgs and "ACCOUNT VALUE dropped $2000" in msgs[0])
+
+    def test_only_the_own_books_loss_is_excused(self):
+        bot = self._bot(lot=10000.0)
+        now = self._anchor(bot)                         # unrealized +$1,500 at the anchor
+        sent = []
+        bot.alerter.enabled = True
+        bot.alerter.send_message = \
+            lambda body, subject="", html=None: sent.append((subject, body)) or True
+        # the carried lot re-marks 55c -> 45c: -$1,000 at Kalshi's last trade
+        self._mkt(bot, self.OLD, 45.0)
+        # ...with $1,900 gone elsewhere: down $2,900, $1,900 of it counted
+        self.assertFalse(self._judge(bot, now, self.CASH - 1900.0, self.POS - 1000.0))
+        self.assertAlmostEqual(bot._acct_reading[2], 1000.0)
+        self.assertEqual(bot._last_trade[self.OLD], 45.0)         # the fresh read
+        # ...with $2,100 gone elsewhere: $2,100 counted -- halts, and says so
+        self.assertTrue(self._judge(bot, now, self.CASH - 2100.0, self.POS - 1000.0))
+        subject, body = sent[-1]
+        self.assertTrue(subject.startswith(
+            "IMM HALTED: account value down $3,100 today (limit $2,000)"), subject)
+        first = body.split("\n")[0]
+        self.assertIn("down $3,100 since today's anchor ($2,100 of it past the IMM's own book; "
+                      "limit $2,000)", first)
+        self.assertLessEqual(len(first), imm.SMS_MAX_CHARS)
+        for s in ("IMM's own book at Kalshi's last trade:   -$1,000.00 since the anchor",
+                  "it excuses $1,000.00 of the drop (at most $6,000)",
+                  "counted against the $2,000 limit:       $2,100.00"):
+            self.assertIn(s, body)
+
+    def test_a_gain_in_the_own_book_never_tightens_the_guard(self):
+        bot = self._bot(lot=10000.0)
+        now = self._anchor(bot)
+        self._mkt(bot, self.OLD, 65.0)                  # +$1,000 at Kalshi's last trade
+        # $2,900 gone elsewhere, the account down $1,900: under the line, as before
+        self.assertFalse(self._judge(bot, now, self.CASH - 2900.0, self.POS + 1000.0))
+        self.assertIsNone(bot._acct_suspect)
+
+    def test_a_loss_limit_drop_halts_whatever_explains_it(self):
+        bot = self._bot(lot=100000.0)
+        now = self._anchor(bot)
+        # all of it the own book: 100,000 x (55c -> 47.001c) = -$7,999
+        self._mkt(bot, self.OLD, 47.001)
+        self.assertFalse(self._judge(bot, now, self.CASH, self.POS - 7999.0))
+        self.assertAlmostEqual(bot._acct_reading[2], 6000.0)      # the allowance, no more
+        # ...and at the loss limit it halts in the balance check itself
+        self._mkt(bot, self.OLD, 47.0)
+        bot._acct_suspect = None
+        bot.client.get_balance = lambda: _bal(self.CASH, self.POS - 8000.0)
+        self.assertTrue(bot._check_balance_floor(now))
+        self.assertIsNone(bot._acct_suspect)
+        # ...and that halt never waits on pricing the own book
+        bot.state.halted_until = 0.0
+        with mock.patch.object(bot, "_acct_own_since", side_effect=RuntimeError("boom")):
+            self.assertTrue(bot._check_balance_floor(now))
+        self.assertGreater(bot.state.halted_until, time.time())
+
+    def test_fails_closed_when_the_own_book_is_not_measured(self):
+        # no baseline against the anchor (a state file from before this, a
+        # restart before it was taken): the plain drop, at once
+        bot = self._bot()
+        now = datetime.now(timezone.utc)
+        bot.client.get_balance = lambda: _bal(self.CASH, self.POS)
+        bot._check_balance_floor(now)
+        self.assertIsNone(bot.state.acct_own_unreal0)
+        self.assertGreater(bot._acct_anchor_at, 0.0)              # to be taken this cycle
+        bot.client.get_balance = lambda: _bal(self.CASH, self.POS - 2000.0)
+        self.assertTrue(bot._check_balance_floor(now))
+        # a baseline that cannot be had in time is given up, on the summary's list
+        bot = self._bot()
+        bot.client.get_balance = lambda: _bal(self.CASH, self.POS)
+        bot._check_balance_floor(now)
+        del bot.client.markets[self.OLD]                # its last trade cannot be read
+        bot._acct_own_measure(time.time())
+        self.assertIsNone(bot.state.acct_own_unreal0)
+        self.assertGreater(bot._acct_anchor_at, 0.0)              # still trying
+        bot._acct_anchor_at -= imm.ACCOUNT_OWN_BASELINE_SECS + 1
+        bot._acct_own_measure(time.time())
+        self.assertEqual(bot._acct_anchor_at, 0.0)
+        self.assertIsNone(bot.state.acct_own_unreal0)
+        self.assertTrue(any(c == "balance_floor_own" and "could not be taken" in m
+                            for c, m in bot.alerter.today))
+        # the knob off: the plain drop, own book or not
+        bot = self._bot(lot=20000.0)
+        now = self._anchor(bot)
+        self._mkt(bot, self.OLD, 45.0)                  # -$2,000, all the own book
+        with mock.patch.object(imm, "ACCOUNT_DROP_OWN_BOOK", False):
+            bot.client.get_balance = lambda: _bal(self.CASH, self.POS - 2000.0)
+            self.assertTrue(bot._check_balance_floor(now))
+
+    def test_a_book_that_cannot_be_priced_excuses_nothing(self):
+        bot = self._bot(lot=20000.0)
+        now = self._anchor(bot)
+        self._mkt(bot, self.OLD, 45.0)                  # -$2,000, all the own book
+        # every last trade in hand is older than ACCOUNT_OWN_STALE_SECS and
+        # the fresh read fails
+        bot._last_trade_at[self.OLD] -= imm.ACCOUNT_OWN_STALE_SECS + 1
+
+        def down(**kw):
+            raise RuntimeError("api down")
+        bot.client.get_markets = down
+        self.assertIsNone(bot._acct_own_since())
+        self.assertTrue(self._judge(bot, now, self.CASH, self.POS - 2000.0))
+        # ...and so does anything that goes wrong pricing it
+        bot = self._bot(lot=20000.0)
+        now = self._anchor(bot)
+        self._mkt(bot, self.OLD, 45.0)
+        with mock.patch.object(bot, "_acct_own_since", side_effect=RuntimeError("boom")):
+            self.assertTrue(self._judge(bot, now, self.CASH, self.POS - 2000.0))
+        self.assertGreater(bot.state.halted_until, time.time())
+
+    def test_a_restart_keeps_the_measure(self):
+        bot = self._bot(lot=10000.0)
+        now = self._anchor(bot)                         # unrealized +$1,500 at the anchor
+        bot.pnl.on_fill(self.OLD, "yes", "sell", 4000.0, 50.0)      # +$400 realized since
+        self._mkt(bot, self.OLD, 45.0)
+        bot._last_trade[self.OLD] = 45.0                # the 6,000 left: +$300 unrealized
+        self.assertAlmostEqual(bot._acct_own_since(), 400.0 + 300.0 - 1500.0)
+        bot._save_persist()
+        bot2 = IncentiveMarketMaker(client=bot.client, live=False)
+        self.assertEqual((bot2.state.acct_own_unreal0, bot2.state.acct_own_real0), (1500.0, 400.0))
+        self.assertEqual(bot2.pnl.total_realized(), 0.0)          # realized died with the process
+        # no last trade read yet in this process: the book cannot be priced...
+        self.assertIsNone(bot2._acct_own_since())
+        # ...so a drop at the line gets the fresh read, never a halt on a guess
+        self.assertFalse(self._judge(bot2, now, self.CASH - 1700.0, self.POS - 800.0))
+        self.assertAlmostEqual(bot2._acct_own_since(), -800.0)
+        self.assertAlmostEqual(bot2._acct_reading[2], 800.0)
+        self.assertEqual(bot2.state.halted_until, 0.0)
+
+    def test_a_lot_offset_by_hand_stays_in_the_measure(self):
+        bot = self._bot(lot=10000.0)
+        self._anchor(bot)
+        self._mkt(bot, self.OLD, 45.0)
+        bot._last_trade[self.OLD] = 45.0
+        self.assertAlmostEqual(bot._acct_own_since(), -1000.0)
+        bot._settle_or_drop(self.OLD)                   # account flat, market open: a hand offset
+        self.assertNotIn(self.OLD, bot.pnl.pos)
+        self.assertAlmostEqual(bot._acct_own_since(), -1000.0)
+
+    def test_keeping_a_dropped_lot_never_raises(self):
+        # the callers are dropping a position (a hand offset, the flatten
+        # file): a measure that cannot be kept fails closed, it never raises
+        bot = self._bot(lot=10000.0)
+        self._anchor(bot)
+        del bot._last_trade                             # as on a bare test bot
+        bot._acct_own_keep(self.OLD)                    # no last trade: nothing to keep
+        self.assertEqual(bot.state.acct_own_real0, 0.0)
+        self.assertEqual(bot.state.acct_own_unreal0, 1500.0)
+        bot._last_trade = {self.OLD: 55.0}
+        bot.pnl.avg = None                              # something broken underneath
+        bot._acct_own_keep(self.OLD)
+        self.assertIsNone(bot.state.acct_own_unreal0)   # nothing excused until the next anchor
+
+    def test_a_market_kalshi_settled_before_the_bot_booked_it(self):
+        bot = self._bot(lot=5000.0)
+        now = self._anchor(bot)                         # 5,000 at 55c: $2,750 in Kalshi's value
+        # Kalshi settles it NO: the position leaves the account for $0
+        self._mkt(bot, self.OLD, 55.0, status="finalized", result="no")
+        self.assertFalse(self._judge(bot, now, self.CASH, self.POS - 2750.0))
+        self.assertAlmostEqual(bot._acct_reading[2], 2750.0)
+        # the settle loop can take cycles to book it (5% of December's took
+        # over 2 minutes): what Kalshi paid is kept, so the next cycle reads
+        # the same without a re-read...
+        calls = []
+        real = bot.client.get_markets
+        bot.client.get_markets = lambda **kw: (calls.append(kw), real(**kw))[1]
+        self.assertFalse(self._judge(bot, now, self.CASH, self.POS - 2750.0))
+        self.assertEqual(calls, [])
+        self.assertAlmostEqual(bot._acct_own_since(), -2750.0)
+        # ...and once the bot books it the measure is unchanged
+        bot.pnl.on_fill(self.OLD, "yes", "sell", 5000.0, 0.0)
+        self.assertAlmostEqual(bot._acct_own_since(), -2750.0)
+        self.assertFalse(self._judge(bot, now, self.CASH, self.POS - 2750.0))
+        self.assertEqual(calls, [])
+
+    def test_a_market_settled_before_the_anchor_is_baselined_at_its_payout(self):
+        # Kalshi paid it before the anchor (the anchor's cash holds the $0),
+        # the bot books it after: nothing moved since the anchor
+        bot = self._bot(lot=5000.0)
+        self._mkt(bot, self.OLD, 55.0, status="finalized", result="no")
+        now = self._anchor(bot)
+        self.assertAlmostEqual(bot.state.acct_own_unreal0, -2000.0)   # 5,000 x (0 - 40c)
+        self.assertAlmostEqual(bot._acct_own_since(), 0.0)
+        bot.pnl.on_fill(self.OLD, "yes", "sell", 5000.0, 0.0)
+        self.assertAlmostEqual(bot._acct_own_since(), 0.0)
+        # so a drop from anywhere else is still all counted
+        self.assertTrue(self._judge(bot, now, self.CASH, self.POS - 2000.0))
+
+    def test_the_roll_and_clear_halt_drop_the_baseline(self):
+        bot = self._bot()
+        self._anchor(bot)
+        self.assertEqual(bot.state.acct_own_unreal0, 150.0)
+        bot._save_persist()
+        self.assertEqual(imm.main(["--clear-halt"]), 0)
+        with open(bot.PERSIST_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual((data["account_value_day_start"], data["acct_own_unreal0"],
+                          data["acct_own_realized"], data["acct_own_told"]),
+                         (0.0, None, 0.0, False))
+        bot.build_daily_summary()                       # the 5am-CT roll
+        self.assertEqual((bot.state.account_value_day_start, bot.state.acct_own_unreal0,
+                          bot.state.acct_own_real0), (0.0, None, 0.0))
+
+    def test_run_cycle_judges_after_the_fills_are_booked(self):
+        """A lot filled AND re-marked inside one cycle: the balance read at
+        the top of the cycle already carries it, the own book does not until
+        the fills are booked -- so the guard decides after them."""
+        _clean_persist()
+        T = "KXGOOD-99DEC31-A"
+        bot = IncentiveMarketMaker(client=_FillsClient(), live=True)
+        bot.state.universe_at = time.time()
+        bot.client.get_balance = lambda: _bal(9000.0, 15000.0)
+        bot.run_cycle()                                 # anchors, and baselines an empty book
+        self.assertEqual(bot.state.account_value_day_start, 24000.0)
+        self.assertEqual(bot.state.acct_own_unreal0, 0.0)
+        # 50,000 bought at 6c ($3,000), already priced at a 1c last trade
+        bot.state.our_order_ids["ours-1"] = time.time()
+        bot.client.fills = [TestFillsPipeline._fill(
+            "f1", int(time.time()), ticker=T, count="50000.00", yes="0.06")]
+        bot.client.positions[T] = 50000.0
+        bot.client.markets[T]["last_price_dollars"] = "0.0100"
+        bot.client.get_balance = lambda: _bal(6000.0, 15000.0 + 500.0)      # down $2,500
+        bot.run_cycle()
+        self.assertAlmostEqual(bot.pnl.pos[T], 50000.0)
+        self.assertEqual(bot.state.halted_until, 0.0)
+        self.assertTrue(any(c == "balance_floor_own" and "NOT halted" in m
+                            for c, m in bot.alerter.today))
+        self.assertFalse(any(c == "balance_floor" for c, _m in bot.alerter.today))
+
+    def test_run_cycle_still_halts_on_a_drop_the_fills_do_not_explain(self):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=_FillsClient(), live=True)
+        bot.state.universe_at = time.time()
+        bot.client.get_balance = lambda: _bal(9000.0, 15000.0)
+        bot.run_cycle()
+        bot.client.get_balance = lambda: _bal(6500.0, 15000.0)              # down $2,500, no fill
+        bot.run_cycle()
+        self.assertGreater(bot.state.halted_until, time.time())
+        self.assertTrue(any(c == "balance_floor" for c, _m in bot.alerter.today))
+
+    def test_a_failed_fills_read_never_leaves_the_drop_unjudged(self):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=_FillsClient(), live=True)
+        bot.state.universe_at = time.time()
+        bot.client.get_balance = lambda: _bal(9000.0, 15000.0)
+        bot.run_cycle()
+
+        def down(**kw):
+            raise RuntimeError("fills down")
+        bot.client.get_fills = down
+        bot.client.get_balance = lambda: _bal(6500.0, 15000.0)              # down $2,500
+        bot.run_cycle()                                 # halts; the read's error is not raised
+        self.assertGreater(bot.state.halted_until, time.time())
+        # ...while a drop under the line leaves the failed read a cycle error, as before
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=_FillsClient(), live=True)
+        bot.state.universe_at = time.time()
+        bot.client.get_balance = lambda: _bal(9000.0, 15000.0)
+        bot.run_cycle()
+        bot.client.get_fills = down
+        bot.client.get_balance = lambda: _bal(8000.0, 15000.0)
+        with self.assertRaises(RuntimeError):
+            bot.run_cycle()
+        self.assertEqual(bot.state.halted_until, 0.0)
+
+
 class TestStateSaveReplaceRetry(unittest.TestCase):
     """2026-11-25 (review R-261124-06): os.replace() is refused (WinError 5)
     while a reader holds imm_state.json open; the save retries the swap."""
@@ -16376,8 +16777,13 @@ class TestRainMonthlyGate(unittest.TestCase):
         env = dict(re.findall(r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunks[-1]))
         blocked = [b for b in env["IMM_BLOCKLIST"].split(",") if b]
         self.assertEqual([b for b in blocked if b.startswith("KXRAIN")], [], blocked)
-        # KXDIESELW since 80daf48 (Jack 2026-10-06: "Block diesel weeklies")
-        self.assertEqual(set(blocked), {"KXCRYPTOSTRUCTURE", "KXAAAGASW", "KXDIESELW"})
+        # KXDIESELW since 80daf48 (Jack 2026-10-06: "Block diesel weeklies");
+        # KXTRUMPVH, the VoteHub weekly approval read (Jack 2026-12-17: "Stop KXTRUMPVH")
+        self.assertEqual(set(blocked),
+                         {"KXCRYPTOSTRUCTURE", "KXAAAGASW", "KXDIESELW", "KXTRUMPVH"})
+        # the stop is the series alone: its RCP twin and the VoteHub ballot test stay
+        for other in ("KXAPRPOTUS", "KXTRUMPAPPROVE", "KXVHGCB"):
+            self.assertFalse(any(other.startswith(b) for b in blocked), other)
 
     def test_gate_off_takes_the_family_out(self):
         import subprocess
