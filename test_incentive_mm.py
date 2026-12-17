@@ -5373,7 +5373,12 @@ class TestToxicSideHalt(unittest.TestCase):
             b._toxic_note_fill({"order_id": f"o{i}", "ts": 1000 + i},
                                self.t, side, action, 50.0)
             self.assertEqual(b.state.toxic_pending[-1],
-                             [self.t, want, 50.0, float(1000 + i)])
+                             [self.t, want, 50.0, float(1000 + i), 0.0])
+        # the contracts ride the entry (TOXIC_PICKOFF_USD prices them)
+        b._toxic_note_fill({"order_id": "big", "ts": 2000}, self.t, "yes", "buy",
+                           6.3, 39682)
+        self.assertEqual(b.state.toxic_pending[-1],
+                         [self.t, "bid", 6.3, 2000.0, 39682.0])
         n = len(b.state.toxic_pending)
         b._toxic_note_fill({"order_id": "tk", "ts": 1, "is_taker": True},
                            self.t, "yes", "buy", 50.0)          # rain take
@@ -5445,6 +5450,128 @@ class TestToxicSideHalt(unittest.TestCase):
             self.assertFalse(b.toxic_side_halted(self.t, "bid", self.now))
             b._toxic_note_fill({"order_id": "x", "ts": 1}, self.t, "yes", "buy", 50.0)
             self.assertEqual(b.state.toxic_pending, [])
+
+    # ---- one costly pick-off (Jack 2026-12-17: "do 1", R-261216-01) ----
+
+    def _due_n(self, side, px, n, ago=400.0, t=None):
+        self.bot.state.toxic_pending.append(
+            [t or self.t, side, px, self.now - ago, float(n)])
+
+    @staticmethod
+    def _no_ab():
+        """The test market's family outside the toxic-pause A/B's."""
+        return mock.patch.object(imm, "series_family", lambda s: "Other")
+
+    def test_one_costly_fill_under_the_cents_bar_halts_its_side_at_once(self):
+        """12/16: 39,682 YES at 6.3c and the mark 4.1c against at the check --
+        under the 5c bar and alone, -$1,627 at that mark. ONE such fill now
+        halts that side, writes pickoff_cash + side_halt (rule cash), and
+        counts toward neither the cents rule nor the event rule."""
+        b = self.bot
+        b.state.last_mark[self.t] = 2.2
+        before = len(self._sink_rows())
+        with self._no_ab():
+            self._due_n("bid", 6.3, 39682)
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}),
+                             [f"{self.t}|bid"])
+        self.assertEqual(b.state.toxic_halt_until[f"{self.t}|bid"],
+                         self.now + imm.TOXIC_HALT_SECS)
+        self.assertTrue(b.toxic_side_halted(self.t, "bid", self.now + 60))
+        self.assertFalse(b.toxic_side_halted(self.t, "ask", self.now + 60))
+        self.assertEqual(b.state.toxic_picks.get(f"{self.t}|bid", []), [])
+        self.assertEqual(b.state.toxic_event_picks, {})
+        self.assertEqual(b.state.toxic_pending, [])
+        rows = self._sink_rows()[before:]
+        self.assertEqual([r["kind"] for r in rows], ["pickoff_cash", "side_halt"])
+        self.assertAlmostEqual(rows[0]["cash_usd"], 1626.96, places=1)
+        self.assertEqual((rows[1]["rule"], rows[1]["count"], rows[1]["pickoffs"]),
+                         ("cash", 39682.0, 1))
+
+    def test_a_cheap_or_favourable_fill_is_no_cash_pick_off(self):
+        b = self.bot
+        before = len(self._sink_rows())
+        b.state.last_mark[self.t] = 46.0                  # 4c against
+        with self._no_ab():
+            self._due_n("bid", 50.0, 6000)                # $240: under $250
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}), [])
+        b.state.last_mark[self.t] = 60.0                  # in our favour
+        with self._no_ab():
+            self._due_n("bid", 50.0, 1_000_000)
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}), [])
+        self.assertEqual(b.state.toxic_halt_until, {})
+        self.assertEqual(self._sink_rows()[before:], [])
+
+    def test_a_costly_cents_pick_off_halts_on_the_first_not_the_second(self):
+        b = self.bot
+        b.state.last_mark[self.t] = 44.0                  # 6c under the buy
+        before = len(self._sink_rows())
+        with self._no_ab():
+            self._due_n("bid", 50.0, 5000)                # $300
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}),
+                             [f"{self.t}|bid"])
+        rows = self._sink_rows()[before:]
+        self.assertEqual([r["kind"] for r in rows], ["pickoff", "side_halt"])
+        self.assertEqual((rows[0]["count"], rows[1]["rule"]), (5000.0, "cash"))
+        self.assertEqual(b.state.toxic_picks[f"{self.t}|bid"], [])
+        b.state.last_mark[self.t] = 53.0                  # asks: 3c over the sale
+        with self._no_ab():
+            self._due_n("ask", 50.0, 10000)               # $300
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}),
+                             [f"{self.t}|ask"])
+
+    def test_the_cash_rule_skips_the_pause_ab_families_while_it_runs(self):
+        b = self.bot
+        b.state.last_mark[self.t] = 2.2
+        fam = "Politics & approval"
+        with mock.patch.object(imm, "TOX_PAUSE_FAMILIES", (fam,)), \
+                mock.patch.object(imm, "series_family", lambda s: fam), \
+                mock.patch.object(imm, "TOX_PAUSE", "ab"), \
+                mock.patch.object(imm, "tox_pause_live", lambda: True):
+            self._due_n("bid", 6.3, 39682)
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}), [])
+        self.assertEqual(b.state.toxic_halt_until, {})
+        # the A/B over (off, every unit treated, or its off file): it applies
+        for mode, live in (("off", False), ("on", True), ("ab", False)):
+            b.state.toxic_halt_until = {}
+            with mock.patch.object(imm, "TOX_PAUSE_FAMILIES", (fam,)), \
+                    mock.patch.object(imm, "series_family", lambda s: fam), \
+                    mock.patch.object(imm, "TOX_PAUSE", mode), \
+                    mock.patch.object(imm, "tox_pause_live", lambda: live):
+                self._due_n("bid", 6.3, 39682)
+                self.assertEqual(b._toxic_confirm(self.now, {self.t}),
+                                 [f"{self.t}|bid"], mode)
+
+    def test_cash_rule_kill_switch_old_entries_and_exempt_series(self):
+        b = self.bot
+        b.state.last_mark[self.t] = 2.2
+        with self._no_ab(), mock.patch.object(imm, "TOXIC_PICKOFF_USD", 0.0):
+            self._due_n("bid", 6.3, 39682)
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}), [])
+        with self._no_ab():
+            self._due("bid", 6.3)          # queued before the contracts rode it
+            self.assertEqual(b._toxic_confirm(self.now, {self.t}), [])
+        self.assertEqual(b.state.toxic_halt_until, {})
+        m = "KXTRUMPMENTION-26OCT09-ISRA"  # a mention: written, exempt, no halt
+        b.state.last_mark[m] = 2.2
+        before = len(self._sink_rows())
+        with self._no_ab():
+            self._due_n("bid", 6.3, 39682, t=m)
+            self.assertEqual(b._toxic_confirm(self.now, {m}), [])
+        self.assertEqual([(r["kind"], r["exempt"])
+                          for r in self._sink_rows()[before:]],
+                         [("pickoff_cash", True)])
+        self.assertEqual(b.state.toxic_halt_until, {})
+
+    def test_the_contracts_survive_a_restart(self):
+        b = self.bot
+        now = time.time()
+        b.state.toxic_pending = [[self.t, "bid", 6.3, now - 30, 39682.0],
+                                 ["OLD", "ask", 50.0, now - 30]]
+        b._save_persist()
+        b2 = IncentiveMarketMaker(client=None, live=False)
+        self.assertEqual(sorted(b2.state.toxic_pending),
+                         sorted([[self.t, "bid", 6.3, now - 30, 39682.0],
+                                 ["OLD", "ask", 50.0, now - 30, 0.0]]))
 
     # ---- event-wide (Jack 2026-09-29: "yes add event-wide halting too") ----
 

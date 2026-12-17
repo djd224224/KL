@@ -5567,6 +5567,28 @@ TOXIC_EVENT_HALT_SECS = _env_float("IMM_TOXIC_EVENT_HALT_MIN", 30.0) * 60.0
 # empty = none.
 TOXIC_EXEMPT_WORDS = tuple(w.strip().upper() for w in os.environ.get(
     "IMM_TOXIC_EXEMPT", "MENTION").split(",") if w.strip())
+# ONE COSTLY PICK-OFF HALTS ITS SIDE (Jack 2026-12-17: "do 1", the 12/16
+# review's R-261216-01). The side rule above judges a fill in cents alone and
+# then waits for a second pick-off, so it is blind to size: on 12/16 at
+# 16:16:11Z one taker sold through our whole bid on KXRPRESPRIMARY-28DE-TMAS
+# (39,682 YES at 6.3c, the market $ cap), the mark at the check was 4.1c
+# against it, under the 5c bar and alone, and it cost -$2,460; 11 s later
+# 28NM-TCAR lost -$1,023 the same way. The toxic_halts sink has no row for
+# either. Now a fill whose CASH cost at the same check -- contracts x the
+# cents against it / 100 -- is TOXIC_PICKOFF_USD or more halts that side at
+# once for TOXIC_HALT_SECS, whatever its cents (a 5c+ one no longer waits for
+# its second). A cash-only pick-off writes a "pickoff_cash" row and counts
+# toward neither the cents side rule nor the event rule; the halt's
+# "side_halt" row carries rule "cash", cash_usd and count. Exempt series
+# (mentions, an election night, a list's no_halts, P5) stay exempt. NOT in
+# the toxic-pause A/B's families (TOX_PAUSE_FAMILIES) while that A/B runs as
+# a coin flip (IMM_TOX_PAUSE=ab, no tox_pause_off.txt): a halt there would
+# land inside one arm's windows and not the other's (PREREGISTRATION_TOX_AB.md);
+# those families keep the cents rule alone until it ends. The halving A/B
+# spans every family and is not skipped: the rule applies to both of its arms
+# alike. IMM_TOXIC_PICKOFF_USD=0 turns the cash test off (the cents rule as
+# before).
+TOXIC_PICKOFF_USD = max(0.0, _env_float("IMM_TOXIC_PICKOFF_USD", 250.0))
 
 
 # ----------------------------------------------------------------------------
@@ -21667,6 +21689,7 @@ _CONFIG_CODE_KNOBS = (
     "TOXIC_PICKOFFS", "TOXIC_WINDOW_SECS", "TOXIC_HALT_SECS",
     "TOXIC_EVENT_MARKETS", "TOXIC_EVENT_WINDOW_SECS", "TOXIC_EVENT_HALT_SECS",
     "TOXIC_EXEMPT_WORDS",         # mention families exempt (2026-10-09)
+    "TOXIC_PICKOFF_USD",          # one costly pick-off halts its side (2026-12-17)
     # one live bot per instance + another run's new orders (2026-12-17)
     "SINGLE_INSTANCE", "SINGLE_INSTANCE_WAIT_SECS", "OTHER_RUN_ALERT",
     "OTHER_RUN_GRACE_SECS",
@@ -43066,7 +43089,7 @@ class IncentiveMarketMaker:
                 # member: the series leaves the family (POLITICS: NEWS-DRIVEN OUT)
                 self._politics_news_note_fill(f, tkr, count, px_cents, pos_before, join)
             if toxic and not leg:
-                self._toxic_note_fill(f, tkr, side, action, px_cents)
+                self._toxic_note_fill(f, tkr, side, action, px_cents, count)
                 self._bait_note_fill(f, tkr, join, count, now_ts)
             # a fill that opens a position in a linked event is locked if
             # its hedge clears the edge; a lock leg's fill credits its job
@@ -43411,10 +43434,11 @@ class IncentiveMarketMaker:
         return f"{ticker}|{book_side}"
 
     def _toxic_note_fill(self, f: dict, tkr: str, side: str, action: str,
-                         px_cents: float) -> None:
-        """Queue one of OUR maker fills for its pick-off check. Taker fills
-        (the rain directional take) and 1c/99c pads never count -- the same
-        ledger join _log_fill makes."""
+                         px_cents: float, count: float = 0.0) -> None:
+        """Queue one of OUR maker fills for its pick-off check: [ticker, book
+        side, YES price, fill ts, contracts] (the contracts price its cash
+        cost, TOXIC_PICKOFF_USD). Taker fills (the rain directional take) and
+        1c/99c pads never count -- the same ledger join _log_fill makes."""
         if not TOXIC_HALT or f.get("is_taker"):
             return
         led = self.state.ledger.get(f.get("order_id") or "") or {}
@@ -43427,7 +43451,21 @@ class IncentiveMarketMaker:
                                                 ("no", "sell")) else "ask"
         self.state.toxic_pending.append(
             [tkr, book_side, float(px_cents),
-             float(self._fill_ts(f) or time.time())])
+             float(self._fill_ts(f) or time.time()), float(count or 0.0)])
+
+    @staticmethod
+    def _toxic_cash_ok(ticker: str) -> bool:
+        """The cash test (TOXIC_PICKOFF_USD) may halt this market: on, and not
+        in a toxic-pause A/B family while that A/B runs as a coin flip."""
+        if TOXIC_PICKOFF_USD <= 0:
+            return False
+        try:
+            if TOX_PAUSE == "ab" and series_family(series_of(ticker)) \
+                    in TOX_PAUSE_FAMILIES and tox_pause_live():
+                return False
+        except Exception:                                 # noqa: BLE001
+            return False                                  # unsure: the cents rule alone
+        return True
 
     def _toxic_est(self, tickers) -> float:
         """The bot's own est reward $/day over `tickers` that are selected --
@@ -43462,7 +43500,8 @@ class IncentiveMarketMaker:
     def _toxic_confirm(self, now_ts: float, fresh: Set[str]) -> List[str]:
         """Judge every queued fill whose check is due against the market's
         mark and record the pick-offs. A side halts on its TOXIC_PICKOFFS-th
-        pick-off inside TOXIC_WINDOW_SECS; the whole EVENT halts once
+        pick-off inside TOXIC_WINDOW_SECS, or at once on ONE fill whose cash
+        cost reached TOXIC_PICKOFF_USD (_toxic_cash_ok); the whole EVENT halts once
         pick-offs inside TOXIC_EVENT_WINDOW_SECS span TOXIC_EVENT_MARKETS
         different markets of it. Only a mark refreshed THIS cycle (`fresh`)
         judges a fill; one with no fresh mark waits, and is dropped unjudged
@@ -43486,18 +43525,27 @@ class IncentiveMarketMaker:
                 keep.append(p)
                 continue
             d = 1.0 if side == "bid" else -1.0
-            if d * (float(mark) - px) > -TOXIC_PICKOFF_CENTS:
+            cents_hit = not (d * (float(mark) - px) > -TOXIC_PICKOFF_CENTS)
+            # ONE COSTLY PICK-OFF (TOXIC_PICKOFF_USD): the fill's cash at the
+            # same mark; an entry queued before the contracts rode it has none
+            n_ct = float(p[4]) if len(p) >= 5 and p[4] is not None else 0.0
+            cash = n_ct * max(0.0, -d * (float(mark) - px)) / 100.0
+            cash_hit = (TOXIC_PICKOFF_USD > 0 and cash >= TOXIC_PICKOFF_USD
+                        and self._toxic_cash_ok(t))
+            if not cents_hit and not cash_hit:
                 continue                              # not picked off
             ev = self._event_of(t)
             exempt = toxic_exempt(series_of(t))
             self._sink("toxic_halts", {
-                "kind": "pickoff", "ts": round(now_ts, 1), "ticker": t,
+                "kind": "pickoff" if cents_hit else "pickoff_cash",
+                "ts": round(now_ts, 1), "ticker": t,
                 "event": ev, "side": side, "fill_px": px,
                 "fill_ts": round(fts, 1), "mark": round(float(mark), 2),
-                "exempt": exempt})
+                "exempt": exempt, "count": round(n_ct, 2),
+                "cash_usd": round(cash, 2)})
             if exempt:
                 continue                  # mention families: recorded, never halt
-            if say:
+            if say and cents_hit:
                 # the monthly TRUMPSAY series: ONE pick-off takes the event
                 if self.state.toxic_event_halt_until.get(ev, 0.0) <= now_ts:
                     self._twk_say_halt(
@@ -43507,30 +43555,53 @@ class IncentiveMarketMaker:
                     halted.append(ev)
                 continue
             # ---- the side rule ----
+            # the cents rule's TOXIC_PICKOFFS-th pick-off, or ONE whose cash
+            # cost reached TOXIC_PICKOFF_USD; a cash-only pick-off never
+            # counts toward the cents rule's picks
             key = self._toxic_key(t, side)
-            picks = [x for x in self.state.toxic_picks.get(key, [])
-                     if now_ts - x <= TOXIC_WINDOW_SECS] + [now_ts]
-            if (len(picks) >= TOXIC_PICKOFFS
-                    and self.state.toxic_halt_until.get(key, 0.0) <= now_ts):
+            picks = None
+            fire = cash_hit
+            if cents_hit:
+                picks = [x for x in self.state.toxic_picks.get(key, [])
+                         if now_ts - x <= TOXIC_WINDOW_SECS] + [now_ts]
+                fire = fire or len(picks) >= TOXIC_PICKOFFS
+            if fire and self.state.toxic_halt_until.get(key, 0.0) <= now_ts:
                 self.state.toxic_halt_until[key] = now_ts + TOXIC_HALT_SECS
                 halted.append(key)
-                msg = (f"{t} {side.upper()} picked off {len(picks)}x in "
-                       f"{TOXIC_WINDOW_SECS / 3600:g}h (latest: filled "
-                       f"{px:.0f}c, mark {float(mark):.1f}c "
-                       f"{(now_ts - fts) / 60:.0f}min later) -- halting that "
-                       f"side {TOXIC_HALT_SECS / 60:g}min")
+                if cash_hit:
+                    msg = (f"{t} {side.upper()} picked off for ${cash:,.0f} in "
+                           f"one fill ({n_ct:,.0f} filled at {px:g}c, mark "
+                           f"{float(mark):.1f}c {(now_ts - fts) / 60:.0f}min "
+                           f"later) -- halting that side "
+                           f"{TOXIC_HALT_SECS / 60:g}min (one pick-off of "
+                           f"${TOXIC_PICKOFF_USD:,.0f}+, IMM_TOXIC_PICKOFF_USD)")
+                else:
+                    msg = (f"{t} {side.upper()} picked off {len(picks)}x in "
+                           f"{TOXIC_WINDOW_SECS / 3600:g}h (latest: filled "
+                           f"{px:.0f}c, mark {float(mark):.1f}c "
+                           f"{(now_ts - fts) / 60:.0f}min later) -- halting that "
+                           f"side {TOXIC_HALT_SECS / 60:g}min")
                 log(f"{self.tag} TOXIC {msg}")
                 self.alerter.alert("toxic_halt", msg, key=key, urgent=False,
                                    now_ts=now_ts)
-                self._sink("toxic_halts", {
+                row = {
                     "kind": "side_halt", "ts": round(now_ts, 1),
                     "until": round(now_ts + TOXIC_HALT_SECS, 1), "ticker": t,
-                    "event": ev, "side": side, "pickoffs": len(picks),
+                    "event": ev, "side": side,
+                    "pickoffs": len(picks) if picks is not None else 1,
                     "window_secs": TOXIC_WINDOW_SECS,
                     # one side of the market: about half its est reward
-                    "est_per_day": round(0.5 * self._toxic_est([t]), 4)})
-                picks = []
-            self.state.toxic_picks[key] = picks
+                    "est_per_day": round(0.5 * self._toxic_est([t]), 4)}
+                if cash_hit:
+                    row.update({"rule": "cash", "cash_usd": round(cash, 2),
+                                "count": round(n_ct, 2)})
+                self._sink("toxic_halts", row)
+                if picks is not None:
+                    picks = []
+            if picks is not None:
+                self.state.toxic_picks[key] = picks
+            if not cents_hit:
+                continue                  # a cash-only pick-off: no event count
             # ---- the event rule ----
             if TOXIC_EVENT_MARKETS > 0:
                 ep = [q for q in self.state.toxic_event_picks.get(ev, [])
@@ -43924,7 +43995,8 @@ class IncentiveMarketMaker:
             # toxic-flow side halt: a restart must not forget a halted side
             # or the pick-offs that are one short of halting it
             self.state.toxic_pending = [
-                [str(p[0]), str(p[1]), float(p[2]), float(p[3])]
+                [str(p[0]), str(p[1]), float(p[2]), float(p[3]),
+                 float(p[4]) if len(p) >= 5 and p[4] is not None else 0.0]
                 for p in (data.get("toxic_pending") or []) if len(p) >= 4]
             self.state.toxic_picks = {
                 str(k): [float(x) for x in v]
