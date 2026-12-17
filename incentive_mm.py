@@ -21695,6 +21695,8 @@ _CONFIG_CODE_KNOBS = (
     "OTHER_RUN_GRACE_SECS",
     # the account guard counts the drop past the own book's loss (2026-12-17)
     "ACCOUNT_DROP_OWN_BOOK", "ACCOUNT_OWN_BASELINE_SECS", "ACCOUNT_OWN_STALE_SECS",
+    # ...and leaves out cash taken out by transfer (2026-12-17)
+    "ACCOUNT_DROP_TRANSFERS", "ACCOUNT_OUT_REFRESH_SECS",
     # wide-book marks (2026-10-01)
     "MARK_WIDE_SPREAD_CENTS",
     # WebSocket books, shadow (2026-10-03)
@@ -21897,7 +21899,8 @@ COVERAGE_ALERT_CYCLES = _env_int("IMM_COVERAGE_ALERT_CYCLES", 5)
 # Account hard floor: the bot's risk math sees only its OWN book, but the
 # account is shared (crypto fleet, cloud bots, manual). If the ACCOUNT VALUE
 # drops this much below the daily anchor -- whatever the source -- halt and
-# page. Deposits/withdrawals move it too; the alert says so. 0 = off.
+# page. A deposit raises it; cash taken out no longer lowers what is counted
+# (ACCOUNT_DROP_TRANSFERS below). 0 = off.
 # ACCOUNT VALUE, not cash (Jack 2026-10-03: "make the balance guard use
 # account value. drop of $2k in a day should halt."): cash plus Kalshi's own
 # valuation of every position (balance_dollars + portfolio_value), the
@@ -21907,7 +21910,8 @@ COVERAGE_ALERT_CYCLES = _env_int("IMM_COVERAGE_ALERT_CYCLES", 5)
 # trading P&L over the span was only about -$700 -- cancelled all 3,590
 # orders and idled the most boosted 4.3 hours of the week. Buying inventory
 # moves value from cash into positions and leaves this sum alone; losses,
-# other bots, manual trading and withdrawals still move it. A new knob name
+# other bots and manual trading still move it (withdrawals did too, until
+# ACCOUNT_DROP_TRANSFERS, 2026-12-17). A new knob name
 # (was IMM_BALANCE_DROP_HALT, cash, 5000 in the launcher) because the
 # measure changed; the anchor (account_value_day_start) re-arms on the first
 # check and at every 5am-CT roll.
@@ -21928,8 +21932,8 @@ ACCOUNT_DROP_HALT = _env_float("IMM_ACCOUNT_DROP_HALT", 2000.0)
 # nothing. So the drop this guard COUNTS is the account's drop less the loss
 # of the bot's own book since the anchor, valued the way Kalshi values it
 # (realized + positions at the last trade): what is left is what the guard
-# is for -- another bot, a hand trade, a withdrawal, a position the bot does
-# not know. Three bounds keep it no looser than that:
+# is for -- another bot, a hand trade, a position the bot does not know.
+# Three bounds keep it no looser than that:
 #   - the own book never excuses more than DAILY_LOSS_LIMIT minus this line,
 #     so a drop of DAILY_LOSS_LIMIT halts here whatever explains it (and a
 #     loss limit at or under this line excuses nothing: the plain drop);
@@ -21958,6 +21962,101 @@ ACCOUNT_OWN_BASELINE_SECS = _env_float("IMM_ACCOUNT_OWN_BASELINE_SECS", 600.0)
 # the oldest a held market's last-trade read may be for the own book to count
 # without that re-read (the 5-minute mark series keeps them inside ~6 minutes)
 ACCOUNT_OWN_STALE_SECS = _env_float("IMM_ACCOUNT_OWN_STALE_SECS", 900.0)
+# CASH TAKEN OUT OF THE ACCOUNT IS NOT A LOSS (Jack 2026-12-17: "withdrawals
+# should not trigger halts, only PnL impact from trading"). A withdrawal --
+# or cash moved from the main account to a numbered subaccount, which the
+# balance read leaves out the same way -- lowers the account value dollar for
+# dollar with no trade behind it, and one of $2,000 would idle the whole bot
+# to the roll. The drop this guard counts leaves out every dollar taken out by
+# transfer since the anchor: the withdrawals Kalshi lists as created since
+# then whose cash is out (status pending or applied; one that failed or was
+# returned has its cash back), plus the moves from the main account to a
+# subaccount. Measured, not assumed:
+#   - a withdrawal's cash leaves when it is REQUESTED, while its record still
+#     reads "pending": on the second account an ACH withdrawal of $2,412.75
+#     created 12:29:58Z 12/17 still read pending at 17:05Z with the cash at
+#     $0.00 and no fill, settlement or resting order since 11:00Z (one case,
+#     and its turn to "applied" not yet seen; the nine older ones there read
+#     applied with finalized_ts == created_ts). The main account has never
+#     had one, so the first there is this rule's first live run;
+#   - a move to a subaccount reads as a drop at once: $1,000 moved from the
+#     main account to subaccount 2 at 12:42:02Z 10/16 took the bot's account
+#     reading from $56,683 to $55,687 one cycle later.
+# Only cash going OUT is left out. A deposit, a move back from a subaccount
+# and a failed withdrawal's cash coming back still raise the account value
+# as they always have, so nothing here makes the guard tighter than it was
+# (a deposit still hides that much of a loss: netting the cash that came in
+# too would have put the plain drop at the line on 4 of the 14 roll-days
+# with a deposit or a move back in, 10/04-12/17 -- a model from the bot's
+# own whole-dollar readings -- and is Jack's call). Each
+# list fails closed on its own: a failed read keeps that list's last good
+# figure for this anchor, and with none it leaves nothing out. A withdrawal
+# in a status that is none of Kalshi's four counts nothing and is logged; its
+# fee (zero on every one seen) is never counted. The lists are read when a
+# drop reaches the line -- the balance first, then the lists -- and every
+# ACCOUNT_OUT_REFRESH_SECS for the "risk:" line. An anchor from before this
+# code carries no time stamp and leaves nothing out until the next one. The
+# own-book rule above then applies to what is left.
+# IMM_ACCOUNT_DROP_TRANSFERS=0 = a transfer out counts as a drop again.
+ACCOUNT_DROP_TRANSFERS = os.environ.get("IMM_ACCOUNT_DROP_TRANSFERS", "1") != "0"
+ACCOUNT_OUT_REFRESH_SECS = _env_float("IMM_ACCOUNT_OUT_REFRESH_SECS", 300.0)
+# a withdrawal's statuses (Kalshi's four): cash out of the account / cash back
+ACCOUNT_OUT_STATUSES = frozenset(("pending", "applied"))
+ACCOUNT_OUT_BACK_STATUSES = frozenset(("failed", "returned"))
+ACCOUNT_OUT_PAGES = 20             # x 500 rows; a longer list counts as a failed read
+
+
+def _transfer_row(row: dict) -> Tuple[float, float]:
+    """(created, dollars) of one row of Kalshi's withdrawal or subaccount-
+    transfer list; raises on a row without them."""
+    ts = float(row["created_ts"])
+    if ts > 1e11:                      # milliseconds, should Kalshi ever send them
+        ts /= 1000.0
+    return ts, float(row["amount_cents"]) / 100.0
+
+
+def account_withdrawn_since(rows: Iterable[dict], since_ts: float) -> Tuple[float, List[str]]:
+    """(dollars, notes): what Kalshi's withdrawal list says left the account
+    after `since_ts` (ACCOUNT_DROP_TRANSFERS). A withdrawal counts from the
+    moment it is listed -- its cash leaves at the request, while it still
+    reads pending -- unless it failed or was returned. A row that cannot be
+    read, or one in a status that is none of Kalshi's four, counts nothing
+    and is named in the notes: what cannot be read is never left out of the
+    drop."""
+    out, notes = 0.0, []
+    for w in rows or ():
+        try:
+            ts, amt = _transfer_row(w)
+            st = str(w.get("status") or "").lower()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            notes.append("a withdrawal row that cannot be read")
+            continue
+        if ts <= since_ts or amt <= 0:
+            continue
+        if st in ACCOUNT_OUT_STATUSES:
+            out += amt
+        elif st not in ACCOUNT_OUT_BACK_STATUSES:
+            notes.append(f"a ${amt:,.2f} withdrawal in status {st or '(none)'!r}")
+    return round(out, 2), notes
+
+
+def account_moved_out_since(rows: Iterable[dict], since_ts: float) -> Tuple[float, List[str]]:
+    """(dollars, notes): cash moved from the main account (subaccount 0) to
+    a numbered subaccount after `since_ts` (ACCOUNT_DROP_TRANSFERS). The
+    balance read covers the main account alone, so such a move reads as a
+    drop; a move back, or one between two numbered subaccounts, is not cash
+    out."""
+    out, notes = 0.0, []
+    for m in rows or ():
+        try:
+            ts, amt = _transfer_row(m)
+            src, dst = int(m.get("from_subaccount") or 0), int(m.get("to_subaccount") or 0)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            notes.append("a subaccount move that cannot be read")
+            continue
+        if ts > since_ts and amt > 0 and src == 0 and dst != 0:
+            out += amt
+    return round(out, 2), notes
 
 
 def account_value_dollars(balance: dict) -> Optional[float]:
@@ -22060,19 +22159,30 @@ def replace_with_retry(src: str, dst: str, tries: Optional[int] = None,
 def balance_halt_email(drop: float, anchor: float, value: float, cash: float,
                        n_cancelled: int, halted_until: float, imm_pnl_today: float,
                        live: bool, own_since: Optional[float] = None,
-                       explained: float = 0.0) -> Tuple[str, str]:
+                       explained: float = 0.0,
+                       out: Optional[float] = None) -> Tuple[str, str]:
     """(subject, plain-text body) of the account-value halt email (Jack
     2026-10-03: "i also need a clear email alert if halts due to balance
     guard"). Its own subject line, never the generic "balance_floor alert"
     of 10/3 01:40 ET; the first body line stands alone (an SMS gateway gets
     the first 300 characters and no subject). `own_since` / `explained`
     (ACCOUNT_DROP_OWN_BOOK): the own book's P&L since the anchor at Kalshi's
-    last trade and the part of the drop it excused, shown when measured."""
+    last trade and the part of the drop it excused, shown when measured.
+    `out` (ACCOUNT_DROP_TRANSFERS): the dollars taken out of the account by
+    transfer since the anchor, which the guard leaves out of the drop; None
+    = not measured, and then a withdrawal is still a possible cause."""
     until = datetime.fromtimestamp(halted_until, timezone.utc).astimezone(ET)
     until_s = until.strftime("%a %b %d, %I:%M %p ET").replace(" 0", " ")
     positions = value - cash
     imm_loss = max(0.0, -imm_pnl_today)
-    elsewhere = max(0.0, drop - imm_loss)
+    taken = max(0.0, float(out or 0.0))
+    elsewhere = max(0.0, drop - taken - imm_loss)
+    past = " and ".join(
+        ([f"the ${taken:,.0f} taken out by transfer"] if taken >= 0.005 else [])
+        + (["the IMM's own book"] if explained > 0 else []))
+    out_lines = [] if out is None else [
+        f"  taken out by transfer since the anchor:  ${taken:,.2f}  (withdrawals and moves to a",
+        "    subaccount: not a loss, left out of the count)"]
     sign = "+" if imm_pnl_today >= 0 else "-"
     own_lines = []
     if own_since is not None:
@@ -22082,12 +22192,12 @@ def balance_halt_email(drop: float, anchor: float, value: float, cash: float,
             f"the anchor; it excuses ${explained:,.2f} of the drop (at most "
             f"${account_own_allowance():,.0f})",
             f"  counted against the ${ACCOUNT_DROP_HALT:,.0f} limit:       "
-            f"${drop - explained:,.2f}"]
+            f"${drop - taken - explained:,.2f}"]
     subject = (f"IMM HALTED: account value down ${drop:,.0f} today "
                f"(limit ${ACCOUNT_DROP_HALT:,.0f}) - orders cancelled until {until_s}")
     body = "\n".join([
         f"IMM HALTED by the account-value guard: down ${drop:,.0f} since today's anchor "
-        + (f"(${drop - explained:,.0f} of it past the IMM's own book; " if explained > 0 else "(")
+        + (f"(${drop - taken - explained:,.0f} of it past {past}; " if past else "(")
         + f"limit ${ACCOUNT_DROP_HALT:,.0f}). {n_cancelled:,} IMM orders cancelled; "
         f"no quoting until {until_s}.",
         "",
@@ -22098,9 +22208,12 @@ def balance_halt_email(drop: float, anchor: float, value: float, cash: float,
         "",
         "WHERE IT CAME FROM",
         f"  IMM's own P&L today (realized + marked): {sign}${abs(imm_pnl_today):,.2f}",
+        *out_lines,
         f"  not explained by the IMM's P&L:           ${elsewhere:,.2f}"
-        + ("  <- another bot, manual trading, a withdrawal, or Kalshi re-pricing "
-           "positions" if elsewhere >= 0.25 * drop else ""),
+        + (("  <- another bot, manual trading, a withdrawal, or Kalshi re-pricing "
+            "positions" if out is None else
+            "  <- another bot, manual trading, or Kalshi re-pricing positions")
+           if elsewhere >= 0.25 * max(drop - taken, 0.0) else ""),
         *own_lines,
         "",
         "WHAT THE BOT DID",
@@ -22134,22 +22247,28 @@ def risk_line(account: Optional[Tuple[float, ...]], pnl_today: float,
     how close each risk control came to breaching). `account` is (value,
     anchor) from the last account-value check, None when the check did not
     run or read nothing; a third item is the part of the drop the bot's own
-    book explains (ACCOUNT_DROP_OWN_BOOK), and then "down $X of $L halt" is
-    the COUNTED drop -- the number the halt is judged on and the one the
-    digest keeps -- with the plain drop in the bracket after it.
+    book explains (ACCOUNT_DROP_OWN_BOOK) and a fourth the dollars taken out
+    of the account by transfer since the anchor (ACCOUNT_DROP_TRANSFERS), and
+    then "down $X of $L halt" is the COUNTED drop -- the number the halt is
+    judged on and the one the digest keeps -- with the plain drop in the
+    bracket after it.
     send_imm_digest / imm_risk_controls parse this line for the day's worst
     reading, so change the wording there too."""
     parts = []
     if account is not None and account[1] > 0:
         value, anchor = account[0], account[1]
         explained = float(account[2]) if len(account) > 2 else 0.0
+        out = float(account[3]) if len(account) > 3 else 0.0
         drop = anchor - value
-        counted = drop - explained
+        counted = drop - out - explained
+        less = " and ".join(
+            ([f"${out:,.0f} taken out of the account by transfer"] if out >= 0.5 else [])
+            + ([f"${explained:,.0f} the IMM's own book lost at Kalshi's last trade"]
+               if explained >= 0.5 else []))
         parts.append(f"account value ${value:,.0f} (anchor ${anchor:,.0f}, "
                      f"{'down' if counted >= 0 else 'up'} ${abs(counted):,.0f} of "
                      f"${ACCOUNT_DROP_HALT:,.0f} halt)"
-                     + (f" [${drop:,.0f} drop less ${explained:,.0f} the IMM's own "
-                        f"book lost at Kalshi's last trade]" if explained >= 0.5 else ""))
+                     + (f" [${drop:,.0f} drop less {less}]" if less else ""))
     parts.append(f"P&L today ${pnl_today:+,.2f} of -${DAILY_LOSS_LIMIT:,.0f} halt")
     if net is not None and NET_LOSS_LIMIT > 0:
         # never "P&L today $" here: imm_risk_controls' RISK_PNL_RE reads that
@@ -41760,6 +41879,16 @@ class BotState:
     acct_own_unreal0: Optional[float] = None
     acct_own_real0: float = 0.0
     acct_own_told: bool = False
+    # ACCOUNT_DROP_TRANSFERS: acct_anchor_ts = when that anchor was taken (0
+    # = none, or one from before this code: nothing is left out); acct_out_wd
+    # / acct_out_mv = the dollars withdrawn / moved to a subaccount since, at
+    # each list's last good read (kept so a failed read, or a restart, still
+    # knows them); acct_out_told = the amount the last "not halted" notice
+    # named.
+    acct_anchor_ts: float = 0.0
+    acct_out_wd: float = 0.0
+    acct_out_mv: float = 0.0
+    acct_out_told: float = 0.0
     ladder_asks_on_at: float = 0.0       # ladder / escalator asks back on (epoch; 0 = not yet)
     watchdog_streak: int = 0             # consecutive selected-but-not-resting cycles
     consecutive_errors: int = 0
@@ -42198,6 +42327,10 @@ class IncentiveMarketMaker:
         self._acct_suspect: Optional[Tuple[float, float]] = None
         self._acct_paid: Dict[str, float] = {}
         self._acct_lasts_ready = False     # every held market read once this process
+        # ACCOUNT_DROP_TRANSFERS: when this process last tried the transfer
+        # lists, and the odd rows already logged
+        self._acct_out_at = 0.0
+        self._acct_out_noted: Set[str] = set()
         # ---- analytics sink state (see _sink) ----
         self._sink_muted: Set[str] = set()    # sinks that failed and went quiet
         # open-scan discovery rotation (2026-09-13), deliberately not
@@ -44192,6 +44325,17 @@ class IncentiveMarketMaker:
                     and self.state.account_value_day_start > 0 else None)
                 self.state.acct_own_real0 = float(data.get("acct_own_realized") or 0.0)
                 self.state.acct_own_told = bool(data.get("acct_own_told"))
+                # ...and when that anchor was taken, with the cash taken out
+                # by transfer since (ACCOUNT_DROP_TRANSFERS). A state file
+                # from before it carries no time: nothing is left out until
+                # the next anchor.
+                self.state.acct_anchor_ts = (
+                    float(data.get("acct_anchor_ts") or 0.0)
+                    if self.state.account_value_day_start > 0 else 0.0)
+                _armed = self.state.acct_anchor_ts > 0
+                self.state.acct_out_wd = float(data.get("acct_out_wd") or 0.0) if _armed else 0.0
+                self.state.acct_out_mv = float(data.get("acct_out_mv") or 0.0) if _armed else 0.0
+                self.state.acct_out_told = float(data.get("acct_out_told") or 0.0) if _armed else 0.0
                 # open-scan tier P&L carry (same roll-day rule as pnl_carry)
                 self.state.scan_pnl_carry = float(data.get("scan_pnl_carry") or 0.0)
                 # YouTube #2 pilot P&L carry (2026-10-05), same rule
@@ -44481,6 +44625,12 @@ class IncentiveMarketMaker:
                            "acct_own_realized": round(
                                self.state.acct_own_real0 + self.pnl.total_realized(), 2),
                            "acct_own_told": self.state.acct_own_told,
+                           # ACCOUNT_DROP_TRANSFERS: when the anchor was taken
+                           # and the cash taken out by transfer since
+                           "acct_anchor_ts": round(self.state.acct_anchor_ts, 3),
+                           "acct_out_wd": round(self.state.acct_out_wd, 2),
+                           "acct_out_mv": round(self.state.acct_out_mv, 2),
+                           "acct_out_told": round(self.state.acct_out_told, 2),
                            "ladder_asks_on_at": self.state.ladder_asks_on_at,
                            # peak-entry memory, pruned to TTL so it stays bounded
                            "est_peak": {t: [round(v[0], 4), round(v[1], 1)]
@@ -57393,15 +57543,29 @@ class IncentiveMarketMaker:
             self.state.acct_own_real0 = 0.0
             self.state.acct_own_told = False
             self._acct_anchor_at = time.time()
+            # ...and cash taken out by transfer counts from here
+            # (ACCOUNT_DROP_TRANSFERS): nothing to read yet
+            self.state.acct_anchor_ts = self._acct_anchor_at
+            self.state.acct_out_wd = self.state.acct_out_mv = 0.0
+            self.state.acct_out_told = 0.0
+            self._acct_out_at = self._acct_anchor_at
             return False
         anchor = self.state.account_value_day_start
         drop = anchor - value
-        # for the cycle's "risk:" line (risk_line), which adds what the own
-        # book explains as it stands at the end of the cycle
+        # for the cycle's "risk:" line (risk_line), which adds the cash taken
+        # out and what the own book explains as they stand at the end of the
+        # cycle
         self._acct_reading = (value, anchor)
         if drop < ACCOUNT_DROP_HALT:
             return False
-        if self._acct_own_armed() and drop - account_own_allowance() < ACCOUNT_DROP_HALT:
+        # cash taken out of the account by transfer since the anchor is not a
+        # drop (ACCOUNT_DROP_TRANSFERS): the lists read now, after the balance
+        out = self._acct_out_since()
+        net = drop - out
+        if net < ACCOUNT_DROP_HALT:
+            self._acct_out_tell(drop, out, value, anchor)
+            return False
+        if self._acct_own_armed() and net - account_own_allowance() < ACCOUNT_DROP_HALT:
             # a drop the own book could explain: judged once this cycle's
             # fills are in that book (_account_guard_decide, from run_cycle)
             self._acct_suspect = (value, cash)
@@ -57411,6 +57575,111 @@ class IncentiveMarketMaker:
         except Exception:                      # noqa: BLE001 - the halt never waits on it
             own = None
         return self._account_guard_halt(now_utc, value, cash, own)
+
+    def _acct_out_armed(self) -> bool:
+        """ACCOUNT_DROP_TRANSFERS can say what was taken out of the account
+        since the current anchor: the knob on and the anchor's time known."""
+        return (ACCOUNT_DROP_TRANSFERS and ACCOUNT_DROP_HALT > 0
+                and self.state.account_value_day_start > 0
+                and self.state.acct_anchor_ts > 0)
+
+    def _acct_out_last(self) -> float:
+        """Dollars taken out of the account by transfer since the anchor, as
+        of each list's last good read (0.0 when ACCOUNT_DROP_TRANSFERS is not
+        armed)."""
+        if not self._acct_out_armed():
+            return 0.0
+        return round(self.state.acct_out_wd + self.state.acct_out_mv, 2)
+
+    def _acct_pages(self, path: str, key: str) -> List[dict]:
+        """Every row of one of Kalshi's transfer lists (newest first, 500 a
+        page). Raises on a failed read, a response without the list, or a
+        list past ACCOUNT_OUT_PAGES."""
+        rows: List[dict] = []
+        cursor = None
+        for _ in range(ACCOUNT_OUT_PAGES):
+            params: Dict[str, Any] = {"limit": 500}
+            if cursor:
+                params["cursor"] = cursor
+            js = self.client.get(path, params=params) or {}
+            page = js.get(key)
+            if not isinstance(page, list):
+                raise ValueError(f"no {key!r} list in the response")
+            rows += page
+            cursor = js.get("cursor")
+            if not cursor or not page:
+                return rows
+        raise RuntimeError(f"more than {ACCOUNT_OUT_PAGES} pages")
+
+    def _acct_out_since(self) -> float:
+        """Dollars taken out of the account by transfer since the anchor
+        (ACCOUNT_DROP_TRANSFERS), read fresh: the withdrawals Kalshi lists
+        since then (account_withdrawn_since) plus the moves to a subaccount
+        (account_moved_out_since). 0.0 when the rule is off or the anchor
+        carries no time. Each list fails closed on its own -- a failed read
+        keeps that list's last good figure for this anchor, nothing with
+        none. Never raises."""
+        if not self._acct_out_armed():
+            if (ACCOUNT_DROP_TRANSFERS and self.state.account_value_day_start > 0
+                    and "no anchor time" not in self._acct_out_noted):
+                self._acct_out_noted.add("no anchor time")
+                log(f"{self.tag} account guard: this anchor was taken before the bot kept "
+                    f"its time, so cash taken out since counts as a drop until the next one")
+            return 0.0
+        since = self.state.acct_anchor_ts
+        self._acct_out_at = time.time()
+        was = self._acct_out_last()
+        for attr, path, key, fn in (
+                ("acct_out_wd", "/portfolio/withdrawals", "withdrawals",
+                 account_withdrawn_since),
+                ("acct_out_mv", "/portfolio/subaccounts/transfers", "transfers",
+                 account_moved_out_since)):
+            try:
+                amt, notes = fn(self._acct_pages(path, key), since)
+            except Exception as e:                   # noqa: BLE001 - fail closed
+                log(f"{self.tag} ! account guard: {path} could not be read ({e!r}); "
+                    f"${getattr(self.state, attr):,.2f} from its last good read stands")
+                continue
+            setattr(self.state, attr, amt)
+            for note in notes:
+                if note not in self._acct_out_noted:
+                    self._acct_out_noted.add(note)
+                    log(f"{self.tag} ! account guard: {note} is not counted as cash "
+                        f"taken out")
+        out = self._acct_out_last()
+        if abs(out - was) >= 0.005:
+            log(f"{self.tag} account guard: ${out:,.2f} taken out of the account by "
+                f"transfer since the anchor (withdrawals ${self.state.acct_out_wd:,.2f}, "
+                f"moves to a subaccount ${self.state.acct_out_mv:,.2f}; was ${was:,.2f}): "
+                f"left out of the drop")
+        return out
+
+    def _acct_out_refresh(self, now_ts: float) -> None:
+        """The cash taken out since the anchor, re-read every
+        ACCOUNT_OUT_REFRESH_SECS for the "risk:" line (a drop at the line
+        reads it fresh, _check_balance_floor)."""
+        if self._acct_out_armed() and now_ts - self._acct_out_at >= ACCOUNT_OUT_REFRESH_SECS:
+            self._acct_out_since()
+
+    def _acct_out_tell(self, drop: float, out: float, value: float, anchor: float) -> None:
+        """One notice per anchor and amount: a drop at the line that did not
+        halt because the cash was taken out by transfer. It is also the word
+        that cash left the account, should that not have been Jack."""
+        if out < self.state.acct_out_told + 0.5:
+            return
+        self.state.acct_out_told = out
+        self.alerter.alert(
+            "balance_floor_out", f"account value is down ${drop:,.0f} since the daily "
+            f"anchor (${anchor:,.0f} -> ${value:,.0f}), at the ${ACCOUNT_DROP_HALT:,.0f} "
+            f"line, and NOT halted: ${out:,.0f} was taken out of the account by transfer "
+            f"since the anchor (withdrawals ${self.state.acct_out_wd:,.0f}, moves to a "
+            f"subaccount ${self.state.acct_out_mv:,.0f}), leaving ${drop - out:,.0f} "
+            f"counted. Cash taken out is not a trading loss; if you did not take it out, "
+            f"look at the account now. IMM_ACCOUNT_DROP_TRANSFERS=0 = a transfer out "
+            f"counts as a drop again.",
+            key=f"balance_floor_out:{out:.0f}",
+            subject=f"account value down ${drop:,.0f}, ${out:,.0f} of it taken out by "
+                    f"transfer: not halted")
 
     def _acct_own_armed(self) -> bool:
         """ACCOUNT_DROP_OWN_BOOK has a baseline against the current anchor
@@ -57558,10 +57827,14 @@ class IncentiveMarketMaker:
         self._acct_suspect = None
         anchor = self.state.account_value_day_start
         drop = anchor - value
+        # less the cash taken out by transfer (ACCOUNT_DROP_TRANSFERS), as
+        # read this cycle after the balance (_check_balance_floor)
+        out = self._acct_out_last()
+        net = drop - out
         now_ts = time.time()
         try:
             own = self._acct_own_since()
-            if own is None or drop - account_drop_explained(drop, own) >= ACCOUNT_DROP_HALT:
+            if own is None or net - account_drop_explained(net, own) >= ACCOUNT_DROP_HALT:
                 own = self._acct_own_since(self._acct_fresh_prices(now_ts))
                 try:
                     b = self.client.get_balance()
@@ -57569,6 +57842,8 @@ class IncentiveMarketMaker:
                     if v2 is not None and v2 > 0:
                         value, cash = v2, float(b.get("balance_dollars") or 0.0)
                         drop = anchor - value
+                        out = self._acct_out_since()    # ...and the lists after it
+                        net = drop - out
                 except Exception as e:
                     log(f"{self.tag} ! account guard: second balance read failed ({e}); "
                         f"judged on the first")
@@ -57584,19 +57859,26 @@ class IncentiveMarketMaker:
                 f"last trade ({len(bad)}/{len(held)} held market(s) with no read inside "
                 f"{ACCOUNT_OWN_STALE_SECS:.0f}s" + (f", e.g. {bad[0]}" if bad else "")
                 + "); the whole drop counts")
-        explained = account_drop_explained(drop, own)
-        self._acct_reading = (value, anchor, explained)
-        if drop - explained >= ACCOUNT_DROP_HALT:
+        explained = account_drop_explained(net, own)
+        self._acct_reading = (value, anchor, explained, out)
+        if net - explained >= ACCOUNT_DROP_HALT:
             return self._account_guard_halt(now_utc, value, cash, own)
-        if drop >= ACCOUNT_DROP_HALT and not self.state.acct_own_told:
+        if drop >= ACCOUNT_DROP_HALT and explained < 0.005:
+            # the second read: the cash taken out explains it on its own
+            self._acct_out_tell(drop, out, value, anchor)
+        elif drop >= ACCOUNT_DROP_HALT and not self.state.acct_own_told:
             # once per anchor: a drop past the line that did not halt
             self.state.acct_own_told = True
+            self.state.acct_out_told = max(self.state.acct_out_told, out)
             self.alerter.alert(
                 "balance_floor_own", f"account value is down ${drop:,.0f} since the daily "
                 f"anchor (${anchor:,.0f} -> ${value:,.0f}), at the ${ACCOUNT_DROP_HALT:,.0f} "
-                f"line, and NOT halted: the IMM's own book explains ${explained:,.0f} of it "
+                f"line, and NOT halted: "
+                + (f"${out:,.0f} was taken out of the account by transfer and "
+                   if out >= 0.5 else "")
+                + f"the IMM's own book explains ${explained:,.0f} of it "
                 f"(its P&L since the anchor at Kalshi's last trade ${own:+,.0f}), leaving "
-                f"${drop - explained:,.0f} counted. The own book's loss stays under the "
+                f"${net - explained:,.0f} counted. The own book's loss stays under the "
                 f"${DAILY_LOSS_LIMIT:,.0f} P&L halt (P&L today ${self.state.pnl_today_last:+,.0f}) "
                 f"and its breakers; this guard halts at ${ACCOUNT_DROP_HALT:,.0f} of anything "
                 f"else, or a ${DAILY_LOSS_LIMIT:,.0f} drop whatever explains it. "
@@ -57612,8 +57894,14 @@ class IncentiveMarketMaker:
         roll, log, and send the dedicated email. Always True."""
         anchor = self.state.account_value_day_start
         drop = anchor - value
-        explained = account_drop_explained(drop, own)
-        self._acct_reading = (value, anchor, explained)
+        # the cash taken out by transfer is left out (ACCOUNT_DROP_TRANSFERS)
+        armed = self._acct_out_armed()
+        out = self._acct_out_last()
+        explained = account_drop_explained(drop - out, own)
+        self._acct_reading = (value, anchor, explained, out)
+        past = " and ".join(
+            ([f"the ${out:.0f} taken out by transfer"] if out >= 0.005 else [])
+            + ([f"the ${explained:.0f} the IMM's own book explains"] if explained > 0 else []))
         # until the roll that re-anchors account_value_day_start (_next_roll_utc)
         self.state.halted_until = _next_roll_utc(now_utc).timestamp()
         n = self.cancel_all_bot_orders()
@@ -57623,16 +57911,18 @@ class IncentiveMarketMaker:
             "balance_floor", f"ACCOUNT VALUE dropped ${drop:.0f} since the "
             f"daily anchor (${anchor:.0f} -> ${value:.0f}: "
             f"cash ${cash:.0f} + positions ${value - cash:.0f}) "
-            + (f"-- ${drop - explained:.0f} past the ${explained:.0f} the IMM's own book "
-               f"explains " if explained > 0 else "")
+            + (f"-- ${drop - out - explained:.0f} past {past} " if past else "")
             + f">= ${ACCOUNT_DROP_HALT:.0f}; cancelled {n} IMM orders and halted "
             f"until the {SUMMARY_HOUR_CT}am CT roll. NOTE: the account is shared — the cause may be "
-            f"another bot, manual trading, or a withdrawal. --clear-halt to "
-            f"resume deliberately.", key="balance_floor", urgent=False)
+            + ("another bot or manual trading (cash taken out by transfer since the "
+               "anchor is left out). " if armed else
+               "another bot, manual trading, or a withdrawal. ")
+            + "--clear-halt to resume deliberately.", key="balance_floor", urgent=False)
         if self.alerter.enabled:
             subject, body = balance_halt_email(
                 drop, anchor, value, cash, n, self.state.halted_until,
-                self.state.pnl_today_last, self.live, own_since=own, explained=explained)
+                self.state.pnl_today_last, self.live, own_since=own, explained=explained,
+                out=out if armed else None)
             if self.alerter.send_message(body, subject=subject):
                 log(f"{self.tag} balance-guard halt email sent: {subject}")
         return True
@@ -57765,7 +58055,8 @@ class IncentiveMarketMaker:
             return
         # Account-value hard floor: shared-account backstop against ANY
         # bot's malfunction (or this one's blind spots). Anchored at the
-        # daily roll; deposits/withdrawals also move it — the alert says so.
+        # daily roll; a deposit raises it, and cash taken out by transfer is
+        # left out of the drop (ACCOUNT_DROP_TRANSFERS).
         self._acct_reading = None       # this cycle's reading only (risk_line)
         self._acct_suspect = None       # ...and its drop at the line, if any
         if ACCOUNT_DROP_HALT > 0 and self.live and self._check_balance_floor(now_utc):
@@ -61691,6 +61982,12 @@ class IncentiveMarketMaker:
             self._acct_own_measure(now_ts)
         except Exception as e:                       # noqa: BLE001 - never a cycle error
             log(f"{self.tag} ! account guard: own-book baseline failed ({e!r})")
+        # ACCOUNT_DROP_TRANSFERS: the cash taken out since the anchor, for
+        # the "risk:" line
+        try:
+            self._acct_out_refresh(now_ts)
+        except Exception as e:                       # noqa: BLE001 - never a cycle error
+            log(f"{self.tag} ! account guard: transfer refresh failed ({e!r})")
         unrealized = self.pnl.unrealized(self._pnl_marks())     # (MARK_EXTERNAL)
         unmarked = [t for t, p in self.pnl.pos.items()
                     if abs(p) > 1e-9 and t not in self.state.last_mark]
@@ -62009,11 +62306,15 @@ class IncentiveMarketMaker:
             f"{'[fast] ' if fast_only else ''}{'' if self.live else '[DRY RUN]'}")
         if not fast_only:
             acct = self._acct_reading
-            if acct is not None and len(acct) == 2 and self._acct_own_armed():
-                # what the own book explains as it stands now, fills booked
-                # and last trades read (a drop judged this cycle carries its own)
+            if acct is not None and len(acct) == 2:
+                # the cash taken out by transfer at its last read, and what
+                # the own book explains of the rest as it stands now, fills
+                # booked and last trades read (a drop judged this cycle
+                # carries its own)
+                _out = self._acct_out_last()
                 acct = (acct[0], acct[1], account_drop_explained(
-                    acct[1] - acct[0], self._acct_own_since()))
+                    acct[1] - acct[0] - _out, self._acct_own_since())
+                    if self._acct_own_armed() else 0.0, _out)
             log(f"{self.tag} " + risk_line(
                 acct, pnl_today,
                 self.state.scan_pnl_today_last if self.state.scan_book else None,
@@ -63034,6 +63335,9 @@ class IncentiveMarketMaker:
         s.acct_own_real0 = 0.0
         s.acct_own_told = False
         self._acct_anchor_at = 0.0
+        # ...and the cash taken out since it (ACCOUNT_DROP_TRANSFERS)
+        s.acct_anchor_ts = 0.0
+        s.acct_out_wd = s.acct_out_mv = s.acct_out_told = 0.0
         # open-scan tier loss budget: same roll (baseline re-anchors on the
         # next cycle's measurement, carry cleared), and the loss-budget book
         # sheds markets that are flat AND no longer members — only here, so
@@ -67316,6 +67620,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         data["acct_own_unreal0"] = None
         data["acct_own_realized"] = 0.0
         data["acct_own_told"] = False
+        # ...and its time, with the cash taken out since (ACCOUNT_DROP_TRANSFERS)
+        data["acct_anchor_ts"] = 0.0
+        data["acct_out_wd"] = data["acct_out_mv"] = data["acct_out_told"] = 0.0
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(data, f)
         os.replace(path + ".tmp", path)
