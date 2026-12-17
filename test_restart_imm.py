@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -57,9 +58,16 @@ function Note-Hold([string]$Where) {
     [System.IO.File]::AppendAllText((Join-Path $Dir 'holds.txt'), "$Where $holder`r`n")
 }
 function P($id, $name, $rank) { [pscustomobject]@{ ProcessId = $id; Name = $name; Rank = $rank } }
+function Ev([string]$What) {
+    # one thing the run did, kept on disk too: an exit ends the harness before it prints
+    [void]$global:Events.Add($What)
+    [System.IO.File]::AppendAllText((Join-Path $Dir 'events.txt'), "$What`r`n")
+}
 $global:FailReads = 0           # process reads that fail (WMI busy) before they work again
 $global:EmptyReads = 0          # clean reads that miss a bot that is still up
 $global:ChainFails = $false     # every chain read after the task stops fails
+$global:ChainFailsAlways = $false   # every chain read fails, from the first
+$global:StopEndsWrapper = $false    # the task's stop ends its own wscript wrapper (as it does live)
 $global:TaskStopped = $false
 $global:HandoverAfter = 0       # sleeps before the bot hands over once asked
 $global:RelaunchAs = $null      # the launcher's relaunch: a fresh bot python right after a handover
@@ -74,24 +82,32 @@ function Set-Heartbeat([int]$Ago) {
         -Value ('{"bot": "incentive_mm", "mode": "LIVE", "updated_at": "' + $at + '", "selected": {}}')
 }
 function Get-ImmChain {
-    if ($global:ChainFails -and $global:TaskStopped) { $script:ProcReadFailed = $true; return @() }
+    if ($global:ChainFailsAlways -or ($global:ChainFails -and $global:TaskStopped)) {
+        $script:ProcReadFailed = $true; return @()
+    }
     $script:ProcReadFailed = $false
     @($global:Procs | Sort-Object Rank)
 }
 function Get-BotProcs {
     if ($global:FailReads -gt 0) {
         $global:FailReads--; $script:ProcReadFailed = $true
-        [void]$global:Events.Add("read-failed"); return @()
+        Ev "read-failed"; return @()
     }
     $script:ProcReadFailed = $false
-    if ($global:EmptyReads -gt 0) { $global:EmptyReads--; [void]$global:Events.Add("read-empty"); return @() }
+    if ($global:EmptyReads -gt 0) { $global:EmptyReads--; Ev "read-empty"; return @() }
     @($global:Procs | Where-Object { $_.Rank -eq 3 })
 }
 function Stop-Process {
+    # the real cmdlet's shape: a kill it is refused is an error (silent under the script's
+    # SilentlyContinue, raised under -ErrorAction Stop) and the process stays
+    [CmdletBinding()]
     param([int]$Id, [switch]$Force)
     Note-Hold 'kill'
-    [void]$global:Events.Add("kill $Id")
-    if ($global:Unkillable -contains $Id) { return }
+    Ev "kill $Id"
+    if ($global:Unkillable -contains $Id) {
+        Write-Error "Cannot stop process `"sim ($Id)`" because of the following error: Access is denied"
+        return
+    }
     if ($global:SlowDeath.ContainsKey($Id)) { $global:Dying[$Id] = $global:SlowDeath[$Id]; return }
     foreach ($x in @($global:Procs | Where-Object { $_.ProcessId -eq $Id })) { $global:Procs.Remove($x) }
 }
@@ -99,21 +115,24 @@ function Get-ScheduledTask { param($TaskName) [pscustomobject]@{ TaskName = $Tas
 function Stop-ScheduledTask {
     param($TaskName)
     Note-Hold 'stop-task'
-    [void]$global:Events.Add("stop-task")
+    Ev "stop-task"
     $global:TaskStopped = $true
     if ($global:OtherHold) {
         [System.IO.File]::WriteAllText($HoldPath, '{"pid": 99999, "since": 1, "until": 2, "by": "restart_imm.ps1"}')
     }
-    if ($global:StopSpawns) {
-        [void]$global:Procs.Add($global:StopSpawns)
-        [void]$global:Events.Add("spawn $($global:StopSpawns.ProcessId)")
-        $global:StopSpawns = $null
+    if ($global:StopEndsWrapper) {
+        foreach ($x in @($global:Procs | Where-Object { $_.Rank -eq 2 })) { $global:Procs.Remove($x) }
     }
+    foreach ($sp in @($global:StopSpawns | Where-Object { $_ })) {
+        [void]$global:Procs.Add($sp)
+        Ev "spawn $($sp.ProcessId)"
+    }
+    $global:StopSpawns = $null
 }
 function Start-ScheduledTask {
     param($TaskName)
     Note-Hold 'start-task'
-    [void]$global:Events.Add("start-task")
+    Ev "start-task"
 }
 function Start-Sleep {
     param([int]$Seconds)
@@ -126,7 +145,7 @@ function Start-Sleep {
     }
     if ($global:SpawnOnTick -and @($global:Procs | Where-Object { $_.Rank -eq 0 }).Count -gt 0) {
         [void]$global:Procs.Add($global:SpawnOnTick)
-        [void]$global:Events.Add("spawn $($global:SpawnOnTick.ProcessId)")
+        Ev "spawn $($global:SpawnOnTick.ProcessId)"
         $global:SpawnOnTick = $null
     }
     $req = Join-Path $StatusDir 'restart_handoff_request.json'
@@ -136,14 +155,14 @@ function Start-Sleep {
         $n = 0
         foreach ($b in @($global:Procs | Where-Object { $_.Rank -eq 3 -and $_.ProcessId -ne $global:RelaunchPid })) {
             $global:Procs.Remove($b)
-            [void]$global:Events.Add("handover $($b.ProcessId)")
+            Ev "handover $($b.ProcessId)"
             Set-Content -Path (Join-Path $StatusDir 'restart_handoff.json') -Value '{}'
             $n++
         }
         if ($n -gt 0 -and $global:RelaunchAs) {
             [void]$global:Procs.Add($global:RelaunchAs)
             $global:RelaunchPid = $global:RelaunchAs.ProcessId
-            [void]$global:Events.Add("relaunch $($global:RelaunchPid)")
+            Ev "relaunch $($global:RelaunchPid)"
             $global:RelaunchAs = $null
         }
     }
@@ -180,9 +199,70 @@ switch ($Scenario) {
         [void]$global:Procs.Add((P 200 'python.exe' 3))
     }
     'stuck_launcher' {
-        # a launcher no kill ends: the sweep refuses to start the task (exit 1)
+        # a launcher no kill ends, and no bot up: refused before the task is touched
         $global:Unkillable = @(100)
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+    }
+    'launcher_survives' {
+        # 2026-12-17 17:50:26Z, kl_ship's -Task from a normal shell: Stop-Process is refused
+        # on every process of the S4U chain; the launcher would relaunch a bot that exits
+        $global:Unkillable = @(100, 110, 300)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 110 'cmd.exe' 1))
+        [void]$global:Procs.Add((P 300 'wscript.exe' 2))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+        $global:RelaunchAs = (P 201 'python.exe' 3)
+    }
+    'launcher_alone_survives' {
+        # only the launcher refuses its kill: the shim and the wrapper would have died
+        $global:Unkillable = @(100)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 110 'cmd.exe' 1))
+        [void]$global:Procs.Add((P 300 'wscript.exe' 2))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'launcher_survives_no_handoff' {
+        $NoHandoff = $true
+        $global:Unkillable = @(100)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 110 'cmd.exe' 1))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'launcher_reads_fail' {
+        # the launcher is never seen: nothing says it is stopped
+        $global:ChainFailsAlways = $true
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'launcher_slow_to_die' {
+        $global:SlowDeath = @{ 100 = 1 }
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 110 'cmd.exe' 1))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'wrapper_outlives_its_kill' {
+        # the launcher dies, the wrapper refuses its kill: nothing can relaunch python, so
+        # the restart goes on and the task's own stop ends the wrapper
+        $global:Unkillable = @(300)
+        $global:StopEndsWrapper = $true
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 300 'wscript.exe' 2))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'sweep_finds_stuck_launcher' {
+        # a second chain turns up when the task stops, and its launcher refuses its kill
+        $global:Unkillable = @(500)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+        $global:StopSpawns = @((P 500 'powershell.exe' 0), (P 400 'python.exe' 3))
+    }
+    'stuck_bot_after_stop' {
+        # the bot neither hands over nor dies: the sweep refuses to start the task (exit 1)
+        $global:HandsOver = $false
+        $HandoffWaitSecs = 1
+        $global:Unkillable = @(200)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
     }
     'second_restart' {
         $global:OtherHold = $true
@@ -394,7 +474,7 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertAlmostEqual(h["until"] - h["since"], 600 + 300, places=2)
 
     def test_the_hold_goes_when_the_sweep_refuses_to_start_the_task(self):
-        p = self.run_raw("stuck_launcher")
+        p = self.run_raw("stuck_bot_after_stop")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         with open(os.path.join(self.dir, "holds.txt"), encoding="utf-8") as f:
             holds = [ln.split() for ln in f.read().splitlines() if ln.strip()]
@@ -415,6 +495,149 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertTrue(r["hold_after"])
         with open(os.path.join(self.dir, "restart_in_progress.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["pid"], 99999)
+
+    # A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT (2026-12-17). 17:50:26Z: kl_ship's
+    # -Task ran from a normal shell, Stop-Process was refused on the whole S4U chain, and the
+    # script stopped the task and asked three relaunched bots in a row to hand over under
+    # launcher 185208, which put each one back on the OLD env.
+
+    def read(self, name):
+        path = os.path.join(self.dir, name)
+        if not os.path.exists(path):
+            return ""
+        with open(path, encoding="utf-8-sig") as f:
+            return f.read()
+
+    def run_refused(self, scenario):
+        """(exit code, what it did, its log, its hold steps) of a run that ends in an exit."""
+        p = self.run_raw(scenario)
+        events = [ln.strip() for ln in self.read("events.txt").splitlines() if ln.strip()]
+        holds = [ln.split()[0] for ln in self.read("holds.txt").splitlines() if ln.strip()]
+        return p.returncode, events, self.read("restart-imm.log"), holds, p
+
+    def assert_nothing_but_the_launcher_was_touched(self, events, log, holds):
+        self.assertEqual(events, ["kill 100"] * 3)                 # $LauncherKillTries, no more
+        self.assertEqual(holds, ["kill"] * 3)                      # no stop-task, no start-task
+        self.assertNotIn("stopping 'KL test task (simulated)'", log)
+        self.assertNotIn("handoff: asked", log)
+        self.assertNotIn("hard bounce", log)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_handoff_request.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
+
+    def test_a_launcher_this_shell_cannot_stop_ends_the_restart_before_it_touches_the_bot(self):
+        rc, events, log, holds, p = self.run_refused("launcher_survives")
+        self.assertEqual(rc, 5, p.stdout + p.stderr)
+        self.assert_nothing_but_the_launcher_was_touched(events, log, holds)
+        said = [ln for ln in log.splitlines() if "! " in ln]
+        self.assertEqual(len(said), 1, log)                        # one clear line
+        line = said[0]
+        self.assertIn("NOT RESTARTED: this shell cannot stop the launcher powershell.exe (pid 100)", line)
+        self.assertIn("Access is denied", line)                    # Stop-Process's own words
+        self.assertIn("'KL test task (simulated)' was not stopped, no bot was asked to hand over", line)
+        self.assertIn("the launcher change is not live", line)
+        self.assertRegex(line, r'Run this from an ELEVATED PowerShell: powershell -NoProfile '
+                               r'-ExecutionPolicy Bypass -File "[^"]*restart_imm\.ps1" -Task$')
+        self.assertIn(line.split("Z ", 1)[1], p.stdout)            # kl_ship prints the script's tail
+
+    def test_the_shim_and_the_wrapper_are_not_killed_while_the_launcher_is_up(self):
+        rc, events, log, holds, p = self.run_refused("launcher_alone_survives")
+        self.assertEqual(rc, 5, p.stdout + p.stderr)
+        self.assert_nothing_but_the_launcher_was_touched(events, log, holds)
+
+    def test_no_handoff_refuses_the_same_way_and_kills_no_bot(self):
+        rc, events, log, holds, p = self.run_refused("launcher_survives_no_handoff")
+        self.assertEqual(rc, 5, p.stdout + p.stderr)
+        self.assert_nothing_but_the_launcher_was_touched(events, log, holds)
+
+    def test_the_hold_goes_when_the_launcher_refusal_ends_the_run(self):
+        rc, events, log, holds, p = self.run_refused("stuck_launcher")
+        self.assertEqual(rc, 5, p.stdout + p.stderr)
+        self.assert_nothing_but_the_launcher_was_touched(events, log, holds)
+        with open(os.path.join(self.dir, "holds.txt"), encoding="utf-8") as f:
+            holders = {ln.split()[1] for ln in f.read().splitlines() if ln.strip()}
+        self.assertEqual(len(holders), 1, holders)                 # held by this run while it tried
+        self.assertTrue(holders.pop().isdigit())
+
+    def test_a_launcher_no_read_can_confirm_stopped_is_refused_too(self):
+        rc, events, log, holds, p = self.run_refused("launcher_reads_fail")
+        self.assertEqual(rc, 1, p.stdout + p.stderr)
+        self.assertEqual(events, [])
+        self.assertEqual(holds, [])
+        self.assertIn("NOT RESTARTED: the process reads failed, so the launcher is not known to be stopped", log)
+        self.assertIn("its kill was sent 0 time(s)", log)
+        self.assertNotIn("stopping 'KL test task (simulated)'", log)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
+
+    def test_a_launcher_slow_to_die_is_not_a_refusal(self):
+        r = self.run_case("launcher_slow_to_die")
+        ev = r["events"]
+        self.assertEqual(ev.count("kill 100"), 1)
+        self.assertLess(ev.index("kill 100"), ev.index("kill 110"))   # the launcher first
+        self.assertLess(ev.index("handover 200"), ev.index("stop-task"))
+        self.assertEqual(ev[-1], "start-task")
+        self.assertNotIn("NOT RESTARTED", r["log"])
+
+    def test_a_wrapper_that_outlives_its_kill_does_not_stop_the_restart(self):
+        r = self.run_case("wrapper_outlives_its_kill")
+        ev = r["events"]
+        self.assertLess(ev.index("kill 100"), ev.index("kill 300"))
+        self.assertLess(ev.index("kill 300"), ev.index("handover 200"))
+        self.assertLess(ev.index("handover 200"), ev.index("stop-task"))
+        self.assertEqual(ev[-1], "start-task")
+        self.assertEqual(r["left"], [])
+        self.assertIn("the launcher is stopped but its cmd shim or wrapper is still listed; going on", r["log"])
+        self.assertNotIn("NOT RESTARTED", r["log"])
+
+    def test_the_sweep_asks_no_bot_under_a_launcher_it_cannot_stop(self):
+        rc, events, log, holds, p = self.run_refused("sweep_finds_stuck_launcher")
+        self.assertEqual(rc, 5, p.stdout + p.stderr)
+        self.assertLess(events.index("handover 200"), events.index("stop-task"))
+        self.assertIn("spawn 500", events)
+        self.assertIn("spawn 400", events)
+        self.assertEqual(events.count("kill 500"), 1)
+        self.assertNotIn("handover 400", events)                   # 12/17: three bots in a row
+        self.assertNotIn("kill 400", events)
+        self.assertNotIn("start-task", events)
+        self.assertEqual(log.count("handoff: asked the bot"), 1)   # pid 200, before the stop
+        self.assertIn("NOT RESTARTED: this shell cannot stop the launcher powershell.exe (pid 500)", log)
+        self.assertIn("is stopped and is NOT started (it would duplicate the bot)", log)
+        self.assertIn("ELEVATED PowerShell", log)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
+
+
+@unittest.skipUnless(shutil.which("powershell") and os.name == "nt", "needs Windows PowerShell")
+class TestTheKillOnARealProcess(unittest.TestCase):
+    """WHY THE KILL FAILED (MEASURED 2026-12-17). From a normal shell the S4U chain opens for
+    TERMINATE, QUERY_LIMITED_INFORMATION and SYNCHRONIZE and for nothing else, and Windows
+    PowerShell 5.1's Stop-Process is refused there ("Access is denied") though a bare terminate
+    is allowed. A throwaway process this test starts is given that access for its own user, and
+    the script's own kill is run on it: the refusal must come back as an error, never as
+    silence, and the process must still be there."""
+
+    def setUp(self):
+        import imm_proc_access as pa
+        self.pa = pa
+        self.child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(self.child.wait)
+        self.addCleanup(self.child.kill)           # Popen's own handle keeps every right
+        time.sleep(0.3)
+        buf, sid = pa.user_sid()
+        # the live chain's shape for this shell: terminate 0x1, query-limited 0x1000, synchronize
+        self.assertIsNone(pa._set_dacl_entry(self.child.pid, sid, 0x1 | 0x1000 | 0x100000,
+                                             pa.SET_ACCESS, keep_old=False))
+
+    def test_stop_process_is_refused_where_only_terminate_is_allowed_and_says_so(self):
+        cmd = (f". '{SCRIPT}' -LibraryOnly; $e = Stop-ChainProcess {self.child.pid}; "
+               "'ERR=' + $e")
+        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                           capture_output=True, text=True, timeout=120)
+        out = [ln for ln in p.stdout.splitlines() if ln.startswith("ERR=")]
+        self.assertTrue(out, p.stdout + p.stderr)
+        time.sleep(1.0)
+        self.assertIsNone(self.child.poll(), "Stop-Process ended a process it may only terminate: "
+                          "the 12/17 refusal no longer reproduces here -- " + out[-1])
+        self.assertIn("Access is denied", out[-1])
+        self.assertNotIn("\n", out[-1])
 
 
 @unittest.skipUnless(shutil.which("powershell"), "needs Windows PowerShell")

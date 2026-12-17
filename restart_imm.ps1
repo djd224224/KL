@@ -113,6 +113,32 @@
 # Every process read now fills an empty chain command line from a query-limited read
 # (imm_proc_cmdline.ps1, the read psutil makes), so the bot is visible here again; what still
 # reads empty after that is refused as above. Off: IMM_CMDLINE_FALLBACK=0.
+#
+# A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT (2026-12-17). kl_ship's window batch 10a02f5
+# changed the launcher's env and ran -Task from a normal shell at 17:50:26Z. Stop-Process ended
+# nothing: launcher 185208 was "killed" in all four passes, its cmd shim and the wrapper too. The
+# script logged "launcher chain survived its sweep; no handoff -- hard bounce", stopped the task,
+# and its sweep then asked each bot python it found to hand over -- under the launcher it could
+# not stop, which relaunched each one on the OLD env. Three bots were asked (17:53:19Z, 17:56:40Z,
+# 18:01:55Z) and each handed its book over and stopped (17:55:52Z, 18:01:06Z, 18:06:56Z by the
+# bot's log; every order kept each time); the launcher change never went live and the task was
+# left Ready over an orphan chain. The run itself ended at 18:02:08Z without a last line: the
+# session whose kl_ship had started it stopped that command, and the script died with it (its
+# handoff request stayed behind, which is what the third bot obeyed).
+# WHY THE KILL FAILED (MEASURED 12/17, on the live chain's handles and on throwaway processes
+# given the same access): a normal shell may open the S4U chain to TERMINATE it but not to QUERY
+# it -- though the bot's access entry grants both, which is the pattern of the integrity rule (a
+# chain above the shell's level; inferred, its token can't be read from here) -- and Windows
+# PowerShell 5.1's Stop-Process is refused there: "Access is denied", silent under this script's
+# SilentlyContinue, while [Diagnostics.Process]::Kill() and pwsh 7's Stop-Process end the same
+# process. An elevated shell's Stop-Process works (Jack's run of 21:59:32Z: started 22:03:43Z).
+# So: (1) THE LAUNCHER DIES FIRST, AND ALONE. Nothing else is touched until a process read shows
+# it gone. Still listed after $LauncherKillTries kills, the script logs one line -- Stop-Process's
+# own error and the elevated command -- and exits $ExitNeedsElevation: no shim or wrapper killed,
+# the task not stopped, no bot asked. Reads that fail that long refuse the same way (exit 1).
+# -NoHandoff takes the same first step. (2) The sweep after the task's stop never asks a bot to
+# hand over while a launcher it has just killed is still listed. kl_ship reads the exit code and
+# says the launcher change is not live, with the command.
 
 param(
     [switch]$Task,
@@ -146,6 +172,10 @@ $LogPath = Join-Path $StatusDir 'restart-imm.log'
 $RestartHoldSlackSecs = 300
 # A BOT THIS SHELL CANNOT SEE: a heartbeat this fresh says the bot is running
 $HeartbeatFreshSecs = 180
+# A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT: kills the launcher gets before the script
+# refuses, and the exit code of that refusal (kl_ship.py RESTART_NEEDS_ELEVATION is the same number)
+$LauncherKillTries = 3
+$ExitNeedsElevation = 5
 New-Item -ItemType Directory -Force $StatusDir | Out-Null
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
@@ -432,22 +462,96 @@ function Invoke-BotHandoff {
     return $true
 }
 
+$script:LauncherLeft = @()        # launchers Stop-SupervisorChain could not stop; $null = not known
+$script:LauncherKillError = ''    # what Stop-Process said about the last one it could not stop
+$script:LauncherKills = 0         # kill passes the launcher got
+
+function Stop-ChainProcess([int]$Id) {
+    # Stop-Process on one chain process; '' when it raised nothing, else its error on one line.
+    # Under this script's SilentlyContinue a refused kill says nothing (12/17: "Access is
+    # denied" on every process of the chain, unseen). No decision is taken on the text: a
+    # process is gone when a process read no longer lists it.
+    try { Stop-Process -Id $Id -Force -ErrorAction Stop; return '' }
+    catch { return ("$($_.Exception.Message)" -replace '\s+', ' ').Trim() }
+}
+
 function Stop-SupervisorChain {
-    # Kill the launcher chain -- launcher, cmd shim, wrapper: every rank
-    # under the bot python -- in up to four passes; $true once none is left
-    # (on a read that worked: a failed one is another pass).
-    for ($pass = 1; $pass -le 4; $pass++) {
+    # Kill the launcher chain -- launcher, cmd shim, wrapper: every rank under the bot python;
+    # $true once a read that worked lists none of it.
+    # THE LAUNCHER DIES FIRST, AND ALONE (A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT,
+    # above): the shim and the wrapper are not touched until a read shows no launcher. One still
+    # listed after $LauncherKillTries kills ends it: $false, $script:LauncherLeft names it and
+    # nothing else was killed. $script:LauncherLeft is $null when four reads in a row failed (the
+    # launcher is not known to be gone) and empty when the launcher is gone, whatever is returned.
+    $script:LauncherLeft = @()
+    $script:LauncherKillError = ''
+    $script:LauncherKills = 0
+    $failed = 0
+    $sup = @()
+    while ($true) {
         $sup = @(Get-ImmChain | Where-Object { $_.Rank -lt 3 })
-        if ($script:ProcReadFailed) { Start-Sleep -Seconds 2; continue }
-        if ($sup.Count -eq 0) { return $true }
-        foreach ($p in $sup) {
+        if ($script:ProcReadFailed) {
+            $failed++
+            if ($failed -ge 4) { $script:LauncherLeft = $null; return $false }
+            Start-Sleep -Seconds 2
+            continue
+        }
+        $failed = 0
+        $launchers = @($sup | Where-Object { $_.Rank -eq 0 })
+        if ($launchers.Count -eq 0) { break }
+        if ($script:LauncherKills -ge $LauncherKillTries) {
+            $script:LauncherLeft = @($launchers)
+            return $false
+        }
+        $script:LauncherKills++
+        foreach ($p in $launchers) {
             Write-RLog "  killing $($p.Name) (pid $($p.ProcessId))"
-            Stop-Process -Id $p.ProcessId -Force
+            $err = Stop-ChainProcess ([int]$p.ProcessId)
+            if ($err) { $script:LauncherKillError = $err }
         }
         Start-Sleep -Seconds 2
     }
-    $sup = @(Get-ImmChain | Where-Object { $_.Rank -lt 3 })
-    return ((-not $script:ProcReadFailed) -and $sup.Count -eq 0)
+    # no launcher is left to relaunch python: the shim and the wrapper, in up to four passes
+    for ($pass = 1; $pass -le 4; $pass++) {
+        if (-not $script:ProcReadFailed) {
+            if ($sup.Count -eq 0) { return $true }
+            foreach ($p in $sup) {
+                Write-RLog "  killing $($p.Name) (pid $($p.ProcessId))"
+                [void](Stop-ChainProcess ([int]$p.ProcessId))
+            }
+        }
+        Start-Sleep -Seconds 2
+        $sup = @(Get-ImmChain | Where-Object { $_.Rank -lt 3 })
+    }
+    if ($script:ProcReadFailed) { $script:LauncherLeft = $null; return $false }
+    $script:LauncherLeft = @($sup | Where-Object { $_.Rank -eq 0 })
+    return ($sup.Count -eq 0)
+}
+
+function Get-ElevatedCommand {
+    # the command to run from an elevated PowerShell: this script, -Task, for this bot
+    $cmd = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$SelfPath`" -Task"
+    if ($Instance -ne 'a') { $cmd += " -Instance $Instance" }
+    return $cmd
+}
+
+function Get-LauncherRefusal {
+    # the one line of A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT, for the launchers in
+    # $Left; $TaskStopped says which side of the task's stop it was found on
+    param($Left, [bool]$TaskStopped)
+    $who = (@($Left) | ForEach-Object { "$($_.Name) (pid $($_.ProcessId))" }) -join ', '
+    $said = 'Stop-Process raised no error'
+    if ($script:LauncherKillError) { $said = "Stop-Process said: $($script:LauncherKillError)" }
+    $touched = ("nothing else was touched: '$TaskName' was not stopped, no bot was asked to " +
+                "hand over, nothing of the chain but the launcher was sent a kill")
+    if ($TaskStopped) {
+        $touched = ("'$TaskName' is stopped and is NOT started (it would duplicate the bot); " +
+                    "no bot was asked to hand over under that launcher")
+    }
+    return ("! NOT RESTARTED: this shell cannot stop the launcher $who -- still listed after its " +
+            "kill ($said). So $touched. A bot that exits under that launcher is relaunched on its " +
+            "OLD env: the launcher change is not live. Run this from an ELEVATED PowerShell: " +
+            (Get-ElevatedCommand))
 }
 
 function Set-RestartHold {
@@ -495,27 +599,48 @@ function Invoke-TaskRestart {
 function Invoke-TaskBounce {
     # the bounce itself, under Invoke-TaskRestart's hold
     $asked = @()          # bot pids already asked to hand over (asked once)
-    if (-not $NoHandoff) {
-        # Launcher chain first and python left alone: the launcher would
-        # relaunch python on the OLD env the moment it exits. Killing the
-        # wrapper ends the task's own process, so the task falls back to Ready
-        # -- and the watchdog still refuses to start it while python lives.
-        # With no bot up the chain dies all the same: a launcher in its 30s
-        # relaunch sleep would start a bot that takes the handoff file.
-        $pending = Test-Path (Join-Path $StatusDir 'restart_handoff.json')
+    # Launcher chain first and python left alone: the launcher would
+    # relaunch python on the OLD env the moment it exits. Killing the
+    # wrapper ends the task's own process, so the task falls back to Ready
+    # -- and the watchdog still refuses to start it while python lives.
+    # With no bot up the chain dies all the same: a launcher in its 30s
+    # relaunch sleep would start a bot that takes the handoff file.
+    $pending = Test-Path (Join-Path $StatusDir 'restart_handoff.json')
+    if ($NoHandoff) {
+        Write-RLog ("task restart: -NoHandoff -- stopping the launcher chain of '$TaskName' " +
+                    "(no handover: the sweep kills the bot)")
+    } else {
         Write-RLog ("task restart: handing over -- stopping the launcher chain " +
                     "of '$TaskName'; the bot trades on until it hands over")
-        if (-not (Stop-SupervisorChain)) {
-            Write-RLog "! launcher chain survived its sweep; no handoff -- hard bounce"
-        } else {
-            $bots = @(Get-BotProcs | ForEach-Object { [int]$_.ProcessId })
-            if ($bots.Count -gt 0) {
-                $asked += $bots
-                [void](Invoke-BotHandoff -Pids $bots)
-            } elseif ($pending) {
-                Write-RLog ("task restart: no bot up and a handoff waiting " +
-                            "(restart_handoff.json) -- it stays for the fresh task's bot")
-            }
+    }
+    # A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT: the launcher goes first, in either
+    # mode, and while it is up -- or not known to be gone -- the task is not stopped and no bot
+    # is asked or killed
+    $chainGone = Stop-SupervisorChain
+    if ($null -eq $script:LauncherLeft) {
+        Write-RLog ("! NOT RESTARTED: the process reads failed, so the launcher is not known to " +
+                    "be stopped (its kill was sent $($script:LauncherKills) time(s)). Nothing else " +
+                    "was touched: '$TaskName' was not stopped and no bot was asked to hand over. " +
+                    "Run it again.")
+        exit 1
+    }
+    if (@($script:LauncherLeft).Count -gt 0) {
+        Write-RLog (Get-LauncherRefusal -Left $script:LauncherLeft -TaskStopped $false)
+        exit $ExitNeedsElevation
+    }
+    if (-not $chainGone) {
+        Write-RLog ("! the launcher is stopped but its cmd shim or wrapper is still listed; " +
+                    "going on (nothing is left to relaunch python: the task's stop and the " +
+                    "sweep take the rest)")
+    }
+    if (-not $NoHandoff) {
+        $bots = @(Get-BotProcs | ForEach-Object { [int]$_.ProcessId })
+        if ($bots.Count -gt 0) {
+            $asked += $bots
+            [void](Invoke-BotHandoff -Pids $bots)
+        } elseif ($pending) {
+            Write-RLog ("task restart: no bot up and a handoff waiting " +
+                        "(restart_handoff.json) -- it stays for the fresh task's bot")
         }
     }
     Write-RLog "task restart: stopping '$TaskName'"
@@ -532,9 +657,24 @@ function Invoke-TaskBounce {
         $chain = @(Get-ImmChain)
         if ($script:ProcReadFailed) { Start-Sleep -Seconds 2; continue }
         if ($chain.Count -eq 0) { break }
+        $swept = @()      # launchers this pass sent a kill
         foreach ($p in @($chain | Where-Object { $_.Rank -lt 3 })) {
             Write-RLog "  killing surviving $($p.Name) (pid $($p.ProcessId))"
-            Stop-Process -Id $p.ProcessId -Force
+            $err = Stop-ChainProcess ([int]$p.ProcessId)
+            if ($p.Rank -eq 0) {
+                $swept += [int]$p.ProcessId
+                if ($err) { $script:LauncherKillError = $err }
+            }
+        }
+        if ($swept.Count -gt 0) {
+            # A RESTART THAT CANNOT FINISH NEVER BOUNCES THE BOT: a launcher was found after
+            # the task's stop. No bot is asked to hand over (or killed) while one of them is
+            # still listed -- it would relaunch each bot that exits on its OLD env, and this
+            # loop asked the next one (12/17: three in a row). A read that fails is another pass.
+            Start-Sleep -Seconds 2
+            $still = @(Get-ImmChain | Where-Object { $_.Rank -eq 0 -and $swept -contains [int]$_.ProcessId })
+            if ($script:ProcReadFailed) { continue }
+            if ($still.Count -gt 0) { break }
         }
         $new = @($chain | Where-Object { $_.Rank -eq 3 -and $asked -notcontains [int]$_.ProcessId })
         if ($new.Count -gt 0 -and -not $NoHandoff) {
@@ -553,6 +693,11 @@ function Invoke-TaskBounce {
         Write-RLog ("! could not read the processes after the sweep; NOT starting '$TaskName' -- " +
                     "a bot may still be up and the fresh task would duplicate it")
         exit 1
+    }
+    $launchersLeft = @($left | Where-Object { $_.Rank -eq 0 })
+    if ($launchersLeft.Count -gt 0) {
+        Write-RLog (Get-LauncherRefusal -Left $launchersLeft -TaskStopped $true)
+        exit $ExitNeedsElevation
     }
     if ($left.Count -gt 0) {
         Write-RLog ("! bot chain still alive after the sweep (pid " +

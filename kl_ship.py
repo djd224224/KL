@@ -39,6 +39,15 @@ everything landed that hour, from every session. Then:
                                     launcher's old env: the 2026-08-01 gotcha).
 --no-restart lands and prints the restart to run instead.
 
+THE LAUNCHER IT COULD NOT STOP (2026-12-17). The window batch 10a02f5 changed the launcher's env
+and this tool ran restart_imm.ps1 -Task from a normal shell: the script could not stop the task's
+launcher (Windows PowerShell's Stop-Process is refused on the S4U chain), stopped the task anyway
+and had three relaunched bots in a row hand their books over, each one back on the old env. The
+script now ends before it touches the task or a bot, with exit 5 (RESTART_NEEDS_ELEVATION), and
+this tool reads that as what it is: the landing is on main, the launcher change is NOT live, and
+the PROBLEM line carries the command to run from an elevated PowerShell (exit 3). Any other
+non-zero exit is reported as before ("restart_imm.ps1 exited N").
+
 THE BOT SAYS WHAT IT LOADED (2026-12-16). The landing of e9341b8 changed four weather modules;
 restart_imm.ps1 could not see the bot (its task runs S4U, in session 0, since 12/15), logged "no
 incentive_mm process found - nothing to kill" and exited 0, so this tool read the landing OK
@@ -138,6 +147,9 @@ WINDOW_FIRST_MIN, WINDOW_LAST_MIN = 50, 54
 BOT_SOURCE = "incentive_mm.py"
 LAUNCHER_FILES = ("run_incentive_mm.ps1", "run_incentive_mm_hidden.vbs")
 RESTART_SCRIPT = "restart_imm.ps1"
+# THE LAUNCHER IT COULD NOT STOP (2026-12-17): restart_imm.ps1's $ExitNeedsElevation -- its -Task
+# run could not stop the task's launcher from this shell and touched nothing
+RESTART_NEEDS_ELEVATION = 5
 BOT_MODULES_FILE = "bot_modules.json"   # THE BOT SAYS WHAT IT LOADED (incentive_mm.py writes it)
 REMOTE, BRANCH = "origin", "main"
 
@@ -540,6 +552,23 @@ def run_restart_script(repo: str, task: bool, out: Out) -> int:
     return r.returncode
 
 
+def elevated_restart_command(repo: str, task: bool = True) -> str:
+    """The restart to run by hand from an elevated PowerShell."""
+    return (f'powershell -NoProfile -ExecutionPolicy Bypass -File "{os.path.join(repo, RESTART_SCRIPT)}"'
+            + (" -Task" if task else ""))
+
+
+def restart_problem(repo: str, task: bool, rc: int) -> str:
+    """What a restart that did not exit 0 means for the landing, in plain words."""
+    if task and rc == RESTART_NEEDS_ELEVATION:
+        return ("the launcher change is NOT LIVE: the landing is on main, but "
+                f"{RESTART_SCRIPT} -Task could not stop the task's launcher from this shell, so it "
+                "touched nothing -- the task was not stopped and no bot was asked to hand over; "
+                "the bot runs on under the launcher's OLD env. Run this from an ELEVATED "
+                f"PowerShell: {elevated_restart_command(repo)}")
+    return f"{RESTART_SCRIPT} exited {rc}"
+
+
 def print_plan(p: Dict, out: Out) -> None:
     out(f"{(p['sha'] or '?')[:7]} onto live main {(p['base'] or '?')[:7]}: "
         f"{len(p['added'])} added, {len(p['modified'])} modified, {len(p['deleted'])} deleted")
@@ -661,7 +690,7 @@ def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, 
         if restart:
             restart_rc = (restart_runner or run_restart_script)(repo, p["restart"] == "task", out)
             if restart_rc != 0:
-                bad.append(f"{RESTART_SCRIPT} exited {restart_rc}")
+                bad.append(restart_problem(repo, p["restart"] == "task", restart_rc))
         else:
             out(f"--no-restart: run {RESTART_TEXT[p['restart']]} yourself")
     row = {"step": "land", "ok": not bad, "sha": p["sha"], "base": p["base"],
@@ -678,7 +707,9 @@ def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, 
         out(f"PROBLEM: {m}")
     out(f"landed {p['sha'][:7]} on live main (was {p['base'][:7]})"
         + ("" if not bad else " -- WITH PROBLEMS, read them above"))
-    if p["restart"] != "none":
+    if p["restart"] == "task" and restart_rc == RESTART_NEEDS_ELEVATION:
+        out(f"next: the elevated restart above, then python kl_ship.py watch {p['sha'][:7]}")
+    elif p["restart"] != "none":
         out(f"next: python kl_ship.py watch {p['sha'][:7]}")
     ws = wave_skill_line(p["wave_skill"])
     if ws:

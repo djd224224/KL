@@ -480,6 +480,49 @@ class LandTests(Base):
         self.assertEqual(self.repo.head(), sha)       # landed, but reported
         self.assertIn("exited 1", self.rows()[-1]["problems"][0])
 
+    # THE LAUNCHER IT COULD NOT STOP (2026-12-17): batch 10a02f5's -Task restart ran from a
+    # normal shell and could not stop the task's launcher; the script now ends with exit 5
+    # before it touches the task or a bot, and the landing says what that means.
+
+    def test_a_launcher_the_restart_could_not_stop_is_said_plainly_with_the_command(self):
+        self.runner_rc = kl_ship.RESTART_NEEDS_ELEVATION
+        sha = self.repo.change({"run_incentive_mm.ps1": "$env:IMM_X = '2'\n"})
+        self.assertEqual(self.land(sha), kl_ship.EXIT_FAILED)
+        self.assertEqual(self.repo.head(), sha)       # the landing is on main
+        self.assertEqual(self.restarts, [True])
+        row = self.rows()[-1]
+        self.assertFalse(row["ok"])
+        self.assertEqual((row["restart"], row["restart_rc"]), ("task", 5))
+        problem = row["problems"][0]
+        self.assertIn("the launcher change is NOT LIVE", problem)
+        self.assertIn("the landing is on main", problem)
+        self.assertIn("could not stop the task's launcher from this shell", problem)
+        self.assertIn("the task was not stopped and no bot was asked to hand over", problem)
+        command = ('powershell -NoProfile -ExecutionPolicy Bypass -File "'
+                   + os.path.join(self.repo.live, "restart_imm.ps1") + '" -Task')
+        self.assertTrue(problem.endswith("Run this from an ELEVATED PowerShell: " + command), problem)
+        self.assertNotIn("exited 5", problem)
+        text = self.text()
+        self.assertIn("PROBLEM: the launcher change is NOT LIVE", text)
+        self.assertIn(command, text)
+        self.assertIn(f"next: the elevated restart above, then python kl_ship.py watch {sha[:7]}", text)
+        self.assertNotIn(f"next: python kl_ship.py watch {sha[:7]}", text)
+
+    def test_exit_5_from_the_python_restart_is_an_ordinary_failure(self):
+        self.runner_rc = kl_ship.RESTART_NEEDS_ELEVATION
+        sha = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.assertEqual(self.land(sha), kl_ship.EXIT_FAILED)
+        self.assertEqual(self.restarts, [False])
+        self.assertEqual(self.rows()[-1]["problems"], ["restart_imm.ps1 exited 5"])
+        self.assertIn(f"next: python kl_ship.py watch {sha[:7]}", self.text())
+
+    def test_the_exit_code_is_the_one_the_restart_script_uses(self):
+        here = os.path.dirname(os.path.abspath(kl_ship.__file__))
+        with open(os.path.join(here, kl_ship.RESTART_SCRIPT), encoding="utf-8-sig") as f:
+            script = f.read()
+        self.assertIn(f"$ExitNeedsElevation = {kl_ship.RESTART_NEEDS_ELEVATION}\n", script.replace("\r\n", "\n"))
+        self.assertEqual(script.count("exit $ExitNeedsElevation"), 2)   # before the stop, and the sweep
+
     def test_refused_landing_changes_nothing(self):
         sha = self.repo.change({"tool.py": "Z = 4\n"})
         before = self.repo.commit_on_live("notes.md", "other\n")
@@ -1084,6 +1127,23 @@ class BatchTests(Base):
         self.assertFalse(os.path.exists(os.path.join(self.repo.live, ".claude", "worktrees",
                                                      f"kl-ship-batch-{os.getpid()}")))
         self.assertNotIn("kl-ship-batch", sh(self.repo.live, "worktree", "list"))
+
+    def test_a_batch_whose_task_restart_could_not_stop_the_launcher_says_so(self):
+        # 2026-12-17 17:50Z, batch 10a02f5: a launcher change in the window's batch
+        self.runner_rc = kl_ship.RESTART_NEEDS_ELEVATION
+        b = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+        a = self.repo.change({"run_incentive_mm.ps1": "$env:IMM_X = '2'\n"})
+        self.other_waiter(b, tests=("test_b",))
+        self.assertEqual(self.land(a, tests="test_a test_b"), kl_ship.EXIT_FAILED, self.text())
+        head = self.repo.head()
+        self.assertTrue(self.contains(a) and self.contains(b))     # the batch is on main
+        self.assertEqual(self.restarts, [True])
+        batch_row = [r for r in self.rows() if r.get("sha") == head][-1]
+        self.assertEqual((batch_row["restart"], batch_row["restart_rc"]), ("task", 5))
+        self.assertIn("the launcher change is NOT LIVE", batch_row["problems"][0])
+        self.assertIn("ELEVATED PowerShell: powershell -NoProfile -ExecutionPolicy Bypass -File",
+                      batch_row["problems"][0])
+        self.assertIn("PROBLEM: the launcher change is NOT LIVE", self.text())
 
     def test_main_moved_by_a_tool_change_is_merged_not_refused(self):
         a = self.repo.change({"imm_helper.py": "Y = 3\n"})
