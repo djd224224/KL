@@ -47,6 +47,9 @@ $Instance = $Instance.ToLower()
 if (-not $TaskName) { $TaskName = 'KL incentive_mm' + $(if ($Instance -eq 'a') { '' } else { " $Instance" }) }
 $StatusDir = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm' + $(if ($Instance -eq 'a') { '' } else { "-$Instance" })
 $LogPath  = Join-Path $StatusDir 'watchdog-imm.log'
+# THE COMMAND LINE WMI CAN'T READ (Jack 2026-12-17: "Build it"): the S4U bot's chain reads with
+# empty command lines through WMI, which made an orphaned chain look like no bot at all here
+. (Join-Path $PSScriptRoot 'imm_proc_cmdline.ps1')
 # a hold older than this is never honoured, whatever deadline it carries
 $RestartHoldMaxSecs = 3600
 
@@ -163,9 +166,13 @@ function Invoke-WatchdogPass {
     # (run_incentive_mm_hidden.vbs), so Ready can also mean only the wrapper
     # died while its launcher lives on -- and a launcher inside its 30s relaunch
     # sleep has no python yet, but will start one next to the task started here.
-    $alive = @(Get-CimInstance Win32_Process -Filter ("Name like '%python%' or " +
-                   "Name = 'powershell.exe' or Name = 'pwsh.exe' or Name = 'wscript.exe'") |
-               Where-Object { (Get-ImmInstanceOf $_.Name $_.CommandLine) -eq $Instance })
+    $rows = @(Get-CimInstance Win32_Process -Filter ("Name like '%python%' or " +
+                  "Name = 'powershell.exe' or Name = 'pwsh.exe' or Name = 'wscript.exe'"))
+    # THE COMMAND LINE WMI CAN'T READ (above): an S4U chain's, from a query-limited read
+    if (Get-Command Add-QueryLimitedCommandLines -ErrorAction SilentlyContinue) {
+        $rows = @(Add-QueryLimitedCommandLines $rows)
+    }
+    $alive = @($rows | Where-Object { (Get-ImmInstanceOf $_.Name $_.CommandLine) -eq $Instance })
 
     if ($alive.Count -gt 0) {
         # -f binds tighter than +, so formatting a CONCATENATED literal silently

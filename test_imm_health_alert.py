@@ -951,6 +951,23 @@ class TestMirrorInstance(unittest.TestCase):
             self.assertEqual(sorted(int(x) for x in p.stdout.split()),
                              sorted(r[0] for r in rows if r[4] == inst), inst)
 
+    def test_the_pid_query_finds_a_bot_wmi_reads_empty(self):
+        """THE COMMAND LINE WMI CAN'T READ (2026-12-17): a python whose access list is the live
+        S4U bot's (12/16: query-limited, synchronize, terminate) lists through WMI with an empty
+        command line. The real query, run as the probe runs it, still finds its pid; with the
+        fallback off it finds nothing, as every probe did from 12/15 22:52Z. Instance "q", so
+        no live bot's python can answer it."""
+        if sys.platform != "win32" or not __import__("shutil").which("powershell"):
+            self.skipTest("needs Windows PowerShell")
+        import test_imm_proc_cmdline as pc
+        child = pc.spawn(os.path.join(os.path.dirname(os.path.abspath(ha.__file__)), "incentive_mm.py"), "--instance", "q")
+        self.addCleanup(pc.end, child)
+        self.assertIsNone(pc.hide_like_the_s4u_bot(child.pid))
+        self.assertEqual(ha._ps(ha.pid_query("q")), str(child.pid))
+        with mock.patch.dict(os.environ, {"IMM_CMDLINE_FALLBACK": "0"}):
+            self.assertEqual(ha._ps(ha.pid_query("q")), "")
+        self.assertTrue(os.path.exists(ha.PROC_CMDLINE_PS1))
+
     def test_a_transfer_for_the_mirror_moves_the_mirrors_cash(self):
         a = ha.transfer_command(0, 3, 1000)
         with mock.patch.object(ha, "INSTANCE", "b"):

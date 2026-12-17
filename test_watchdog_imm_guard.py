@@ -56,6 +56,10 @@ function Get-ScheduledTask {
     return [pscustomobject]@{ TaskName = $TaskName; State = $global:TaskState }
 }
 function Start-ScheduledTask { param([string]$TaskName) $global:Started += $TaskName }
+# THE COMMAND LINE WMI CAN'T READ: what the query-limited read returns, by pid (never a real
+# process's)
+$global:Hidden = @{}
+function Get-QueryLimitedCommandLine([int]$ProcessId) { $global:Hidden[$ProcessId] }
 function Get-CimInstance {
     param([string]$ClassName, [string]$Filter)
     if ($Filter -match '^ProcessId=(\d+)$') {
@@ -157,6 +161,26 @@ class TestWatchdogPass(unittest.TestCase):
         self.assertEqual((r["rc"], r["started"], r["log"]), (0, [], ""))
 
     # -- unchanged without a hold ----------------------------------------
+
+    def test_a_chain_wmi_reads_empty_is_still_an_orphan(self):
+        """THE COMMAND LINE WMI CAN'T READ (2026-12-17): the S4U bot's chain lists with empty
+        command lines; the query-limited read names it, so the watchdog never starts a second
+        bot beside it."""
+        hidden = ('$global:Procs += (Row 2492 "python.exe" "" 3600)\n'
+                  '$global:Procs += (Row 183876 "powershell.exe" "" 3600)\n'
+                  '$global:Hidden[2492] = "python.exe C:\\Users\\jackd\\Documents\\KL\\incentive_mm.py --live"\n'
+                  '$global:Hidden[183876] = "powershell -File C:\\Users\\jackd\\Documents\\KL\\run_incentive_mm.ps1"\n')
+        r = self.run_case(hidden)
+        self.assertEqual((r["rc"], r["started"]), (0, []), r)
+        self.assertIn("ORPHAN: task 'KL incentive_mm' Ready but 2 incentive_mm chain process(es) "
+                      "alive (pid 2492,183876); NOT starting", r["log"])
+        # the mirror's watchdog still tells A's chain from its own
+        r = self.run_case(hidden + "$global:TaskState = 'Ready'\n", inst="b")
+        self.assertEqual(r["started"], ["KL incentive_mm b"], r)
+        # unreadable both ways: nothing names it, as before (the task is Running while its
+        # chain is that new)
+        r = self.run_case('$global:Procs += (Row 2492 "python.exe" "" 3600)\n')
+        self.assertStarted(r)
 
     def test_without_a_hold_the_guard_is_unchanged(self):
         r = self.run_case(BOT)
