@@ -29926,10 +29926,20 @@ FX_EVENT_FAIR_FILE = os.environ.get(
 # strikes, the same gate off fx_event_fair's S&P fair (Hyperliquid's trade.xyz SP500 perp moving
 # an anchor wave_fair.py keeps at the latest regular-hours ^GSPC bar); quoted only as wave books
 # (w1119-inx)
+# + KX2YRRATEEVENT, KX30YRRATEEVENT (Jack 2026-12-17: "KX30YRRATEEVENT-13JAN271315,
+# KX2YRRATEEVENT-13JAN270845, why isnt it quoting? quote these with a fair. put on similar size to
+# other market-waves"): the Treasury yield "after economic events" strikes ("2-year yield above
+# 4.80% at 8:45am ET?", Pyth's yield), the same gate off fx_event_fair's yield fair -- the live
+# CNBC 2Y / 30Y yields this bot's Treasury refresher reads (_treasury_state's YieldWatch), a
+# normal in bp off the 60-day par sd x sqrt(business days) + the release + 1 bp of basis, held
+# through the 08:25-08:45 / 09:55-10:10 ET windows and the tenor's 3 bp / 10 min freeze; quoted
+# only as wave books (w1217-yields). No Treasury refresher (IMM_TREASURY_GATE_ENABLE off) = no
+# read: they stand aside.
 FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
     "IMM_FX_EVENT_SERIES",
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
-    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT").split(",") if s_.strip())
+    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX30YRRATEEVENT"
+).split(",") if s_.strip())
 # FX NEAR SPOT (Jack 2026-12-09: "also apply the 2% holdout within 24h for wave skill on markets
 #   with a fair e.g. metals/fx"). The crypto ladders' NEAR SPOT rule (CRYPTO_EVENT_NEAR_PCT /
 #   CRYPTO_EVENT_NEAR_HOURS) on the FX event fair's strikes: a strike of any FX_EVENT_SERIES
@@ -30057,7 +30067,9 @@ def fx_event_gate(ticker: str, now_ts: float
     s_hold = ((snap.get("series") or {}).get(e.get("series")) or {}).get("hold_until")
     hold = max(hold, float(s_hold or 0.0))
     if hold > now_ts:
-        return (f"{e.get('series')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
+        # a yield series names its hold (a release window, the tenor's freeze); the FX ones jump
+        h_why = ((snap.get("series") or {}).get(e.get("series")) or {}).get("hold_why") or "jump hold"
+        return (f"{e.get('series')} {h_why} ({(hold - now_ts) / 60:.0f}m left)",
                 {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
     bmax, amin = int(e["bid_max"]), int(e["ask_min"])
     inputs = {"fair": round(float(e["p"]) * 100.0, 2), "margin": e.get("margin"), "spot": e.get("spot"),
@@ -30974,7 +30986,7 @@ def fair_underlying_holds(now_ts: float) -> Dict[str, str]:
         h = float(v.get("hold_until") or 0.0)
         ts = v.get("mid_ts")
         if h > now_ts:
-            out[f"fx {s}"] = f"{s} jump hold ({(h - now_ts) / 60:.0f}m left)"
+            out[f"fx {s}"] = f"{s} {v.get('hold_why') or 'jump hold'} ({(h - now_ts) / 60:.0f}m left)"
         elif ts and now_ts - float(ts) > FX_EVENT_TTL_SECS:
             out[f"fx {s}"] = f"{s} source price is {now_ts - float(ts):.0f}s old"
     # a listed combo EVENT: in a leg hold, or priced off a leg read older than its TTL
@@ -65576,7 +65588,11 @@ class IncentiveMarketMaker:
                 except Exception as e:
                     log(f"{self.tag} ! fx event refresher disabled: {e}")
                     return
-                watch = fx_event_fair.FxEventWatch(fair_reader(), lambda: sorted(FX_EVENT_SERIES))
+                # the yield series price off the Treasury refresher's live YieldWatch (None until it
+                # starts, or with it off: those strikes stand aside)
+                watch = fx_event_fair.FxEventWatch(
+                    fair_reader(), lambda: sorted(FX_EVENT_SERIES),
+                    yields=lambda: fx_event_fair.yields_from_watch(_treasury_state.get("watch")))
                 last = None
                 status_at = 0.0
                 while True:

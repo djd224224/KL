@@ -435,5 +435,215 @@ class Mids(unittest.TestCase):
         self.assertEqual(set(mids), {"KXGOLDEVENT", "KXUSDMXNEVENT"})
 
 
+
+class YieldEvents(unittest.TestCase):
+    """THE YIELD EVENTS (Jack 2026-12-17: "KX30YRRATEEVENT-13JAN271315, KX2YRRATEEVENT-13JAN270845,
+    why isnt it quoting? quote these with a fair. put on similar size to other market-waves"): a
+    normal in bp off the bot's live CNBC yields -- sd^2 = the raw 60-day par sd^2 x business days
+    + the release^2 + 1 bp of basis^2 -- held through the release windows and the tenor's freeze,
+    standing aside on a stale quote or no read. Thu 2026-12-17 11:00 ET unless named."""
+
+    NOW = U(2026, 12, 17, 16)                       # 11:00 ET, a weekday in the NY session
+    T2 = U(2027, 1, 13, 13, 44)                     # the 2Y's close_time: 08:44 ET (Kalshi's)
+    T30 = U(2027, 1, 13, 18, 14)                    # the 30Y's: 13:14 ET
+
+    def setUp(self):
+        self.mk = [market("KX2YRRATEEVENT-13JAN270845-T440", 4.40, self.T2),
+                   market("KX2YRRATEEVENT-13JAN270845-T480", 4.80, self.T2),
+                   market("KX30YRRATEEVENT-13JAN271315-T555", 5.55, self.T30),
+                   dict(market("KX2YRRATEEVENT-13JAN270845-B440", 4.40, self.T2), strike_type="between")]
+        self.yr = self.read(self.NOW.timestamp())
+
+    @staticmethod
+    def read(ts, q_age=30.0, sig=None, freeze=None):
+        return {"read_at": ts, "quotes": {2: {"y": 4.817, "ts": ts - q_age}, 30: {"y": 5.373, "ts": ts - q_age}},
+                "freeze_until": dict(freeze or {}), "sigma_bp": dict(sig if sig is not None else {2: 6.2823, 30: 5.0785})}
+
+    def gj(self, path, params):
+        s_ = params["series_ticker"]
+        return {"markets": [m for m in self.mk if m["ticker"].startswith(s_ + "-")]}
+
+    def watch(self, series=("KX2YRRATEEVENT", "KX30YRRATEEVENT"), yields="read"):
+        def no_fx():
+            raise AssertionError("a yield-only watch reads no 24/7 source")
+        y = (lambda: self.yr) if yields == "read" else yields
+        return fx.FxEventWatch(self.gj, lambda: list(series), closes_path=os.path.join(HERE, "no_such_closes.json"),
+                               fetch=no_fx, yields=y)
+
+    def test_business_days_skip_weekends_and_sifma_closes(self):
+        # Thu 17:00 ET -> Wed 1/13 08:44 ET: 7 h + Fri + 4 + (12/25 out) 4 + (1/1 out) 5 + 2 + 8 h 44 m
+        self.assertAlmostEqual(fx.business_days(U(2026, 12, 17, 22), self.T2), 16 + 7 / 24 + (8 + 44 / 60) / 24, places=9)
+        self.assertAlmostEqual(fx.business_days(U(2026, 12, 19, 12), U(2026, 12, 21, 5)), 0.0)     # Sat -> Mon 00:00 ET
+        self.assertEqual(fx.business_days(self.T2, self.NOW), 0.0)
+
+    def test_the_strike_fair_is_a_normal_in_bp_off_the_raw_sd(self):
+        td = fx.business_days(self.NOW, self.T2)
+        self.assertAlmostEqual(td, 16 + 13 / 24 + (8 + 44 / 60) / 24, places=9)
+        sd = math.sqrt(6.2823 ** 2 * td + 6.0 ** 2 + 1.0)            # unwidened: x1.0, not the gate's x1.25
+        p = 0.5 * (1 + math.erf((4.817 - 4.40) * 100 / sd / math.sqrt(2)))
+        got = fx.yield_strike_fair("KX2YRRATEEVENT", 4.817, 4.40, 6.2823, td)
+        self.assertAlmostEqual(got[0], p, places=12)
+        self.assertAlmostEqual(got[4], sd, places=12)
+        self.assertEqual(got[1:4], (fx.EDGE_C, int(math.floor(100 * p)), int(math.ceil(100 * p))))   # 0c of edge
+        self.assertAlmostEqual(100 * p, 94.3, delta=0.3)                # T440 on 12/17's 4.817%
+        with mock.patch.object(fx, "EDGE_C", None):                     # the 11/14 margin: 2c + more
+            self.assertGreater(fx.yield_strike_fair("KX2YRRATEEVENT", 4.817, 4.40, 6.2823, td)[1], 2.0)
+        self.assertEqual(fx.YIELD_VOL_MULT, 1.0)
+
+    def test_the_watch_prices_a_yield_off_the_injected_read(self):
+        snap = self.watch().refresh(self.NOW.timestamp())
+        s2 = snap["series"]["KX2YRRATEEVENT"]
+        self.assertEqual((s2["spot"], s2["mid_ts"], s2["err"], s2["hold_until"], s2["tenor"], s2["sig_d_bp"]),
+                         (4.817, self.NOW.timestamp(), None, None, "US2Y", 6.2823))
+        e = snap["markets"]["KX2YRRATEEVENT-13JAN270845-T440"]
+        td = fx.business_days(self.NOW, self.T2)
+        p, _m, b, a, sd = fx.yield_strike_fair("KX2YRRATEEVENT", 4.817, 4.40, 6.2823, td)
+        self.assertEqual((e["p"], e["bid_max"], e["ask_min"], e["spot"], e["spot_ts"], e["strike"]),
+                         (round(p, 5), b, a, 4.817, self.NOW.timestamp(), 4.40))
+        self.assertEqual(e["risk"], {"p": round(p, 6), "sd": round(sd, 4), "sig_d": 6.2823})    # bp: und:2YRRATE
+        self.assertEqual(e["close_ts"], self.T2.timestamp())
+        e30 = snap["markets"]["KX30YRRATEEVENT-13JAN271315-T555"]
+        sd30 = math.sqrt(5.0785 ** 2 * fx.business_days(self.NOW, self.T30) + 3.7 ** 2 + 1.0)
+        self.assertAlmostEqual(e30["p"], 0.5 * (1 + math.erf((5.373 - 5.55) * 100 / sd30 / math.sqrt(2))), places=5)
+        self.assertIn("not an 'above' strike", snap["markets"]["KX2YRRATEEVENT-13JAN270845-B440"]["err"])
+        # a floored sigma: never under YIELD_SIGMA_FLOOR_BP
+        self.yr = self.read(self.NOW.timestamp(), sig={2: 1.0, 30: 5.0785})
+        self.assertEqual(self.watch().refresh(self.NOW.timestamp())["series"]["KX2YRRATEEVENT"]["sig_d_bp"],
+                         fx.YIELD_SIGMA_FLOOR_BP)
+
+    def test_it_stands_aside_without_a_good_read(self):
+        now = self.NOW.timestamp()
+        cases = ((None, "no Treasury yield read"),
+                 (self.read(now, sig={}), "no par-yield sigma read for US2Y yet"),
+                 (dict(self.read(now), quotes={}), "no CNBC quote for US2Y"),
+                 (self.read(now, q_age=11 * 60), "US2Y last traded 11m ago"))      # the session's 10 min
+        for yr, why in cases:
+            self.yr = yr
+            snap = self.watch().refresh(now)
+            self.assertIn(why, snap["series"]["KX2YRRATEEVENT"]["err"])
+            e = snap["markets"]["KX2YRRATEEVENT-13JAN270845-T440"]
+            self.assertNotIn("p", e)
+            self.assertIn(why, e["err"])
+        # off the session the quote may be 90 min old; a read that raises stands them aside too
+        eve = U(2026, 12, 17, 23).timestamp()                     # 18:00 ET
+        self.yr = self.read(eve, q_age=60 * 60)
+        self.assertIsNone(self.watch().refresh(eve)["series"]["KX2YRRATEEVENT"]["err"])
+
+        def boom():
+            raise OSError("gone")
+        snap = self.watch(yields=boom).refresh(now)
+        self.assertIn("no Treasury yield read", snap["series"]["KX2YRRATEEVENT"]["err"])
+        self.assertTrue(any("yields: OSError" in x for x in snap["errors"]))
+        # the read's own time ages it out at the bot's gate (FX_EVENT_TTL_SECS): spot_ts = read_at
+        self.yr = self.read(now - 200)
+        self.assertEqual(self.watch().refresh(now)["markets"]["KX2YRRATEEVENT-13JAN270845-T440"]["spot_ts"], now - 200)
+
+    def test_release_windows_and_the_freeze_hold_the_series(self):
+        t = U(2026, 12, 23, 13, 30).timestamp()               # Wed 08:30 ET: the 08:25-08:45 window
+        self.yr = self.read(t)
+        s2 = self.watch().refresh(t)["series"]["KX2YRRATEEVENT"]
+        self.assertEqual((s2["hold_until"], s2["hold_why"]), (U(2026, 12, 23, 13, 45).timestamp(),
+                                                              "release window (to 08:45 ET)"))
+        snap = self.watch().refresh(t)
+        self.assertEqual(snap["markets"]["KX2YRRATEEVENT-13JAN270845-T440"]["hold_until"],
+                         U(2026, 12, 23, 13, 45).timestamp())
+        # the tenor's freeze (>= 3 bp in 10 min), alone or past the window's end
+        self.yr = self.read(self.NOW.timestamp(), freeze={2: self.NOW.timestamp() + 300})
+        snap = self.watch().refresh(self.NOW.timestamp())
+        self.assertEqual(snap["series"]["KX2YRRATEEVENT"]["hold_until"], self.NOW.timestamp() + 300)
+        self.assertIn("US2Y moving", snap["series"]["KX2YRRATEEVENT"]["hold_why"])
+        self.assertIsNone(snap["series"]["KX30YRRATEEVENT"]["hold_until"])      # each tenor its own
+        self.yr = self.read(t, freeze={2: t + 3600})
+        self.assertEqual(self.watch().refresh(t)["series"]["KX2YRRATEEVENT"]["hold_until"], t + 3600)
+        # 10:10 ET is past the 09:55-10:10 window; a Saturday has none
+        self.assertIsNone(fx.release_window_end(U(2026, 12, 23, 15, 10)))
+        self.assertEqual(fx.release_window_end(U(2026, 12, 23, 15, 0)), U(2026, 12, 23, 15, 10))
+        self.assertIsNone(fx.release_window_end(U(2026, 12, 19, 13, 30)))
+
+    def test_the_cutoff_counts_open_market_hours_and_keeps_the_risk_view(self):
+        t = U(2027, 1, 13, 2).timestamp()                      # 21:00 ET the night before: 11.7 h left
+        self.yr = self.read(t)
+        e = self.watch().refresh(t)["markets"]["KX2YRRATEEVENT-13JAN270845-T440"]
+        self.assertTrue(e.get("cut"))
+        self.assertNotIn("p", e)
+        self.assertEqual(set(e["risk"]), {"p", "sd", "sig_d"})
+        t = U(2027, 1, 12, 13).timestamp()                     # 08:00 ET the day before: 24.7 h
+        self.yr = self.read(t)
+        self.assertIn("p", self.watch().refresh(t)["markets"]["KX2YRRATEEVENT-13JAN270845-T440"])
+
+    def test_a_mixed_watch_prices_each_off_its_own_read(self):
+        w = self.watch(series=("KX2YRRATEEVENT", "KXGOLDEVENT"))
+        w._fetch = lambda: ({"KXGOLDEVENT": 3888.0}, {})
+        snap = w.refresh(self.NOW.timestamp())
+        self.assertIsNone(snap["series"]["KX2YRRATEEVENT"]["err"])
+        self.assertIn("no close kept", snap["series"]["KXGOLDEVENT"]["err"])      # the FX path unchanged
+
+    def test_the_read_from_the_bot_and_from_its_status_file(self):
+        import treasury_fair as tf
+        yw = tf.YieldWatch()
+        read = 1797540000.0
+        yw.set_sigma({2: 0.062823, 30: 0.050785, (10, 2): 0.03}, "2026-12-17")
+        yw.update({2: {"y": 4.817, "ts": read - 30, "status": "REG_MKT", "realtime": True},
+                   30: {"y": 5.373, "ts": read - 30, "status": "REG_MKT", "realtime": True}}, read)
+        yw.freeze_until[2] = time.time() + 300
+        got = fx.yields_from_watch(yw)
+        self.assertEqual((got["read_at"], got["quotes"][2], got["quotes"][30]["y"]),
+                         (read, {"y": 4.817, "ts": read - 30}, 5.373))
+        self.assertAlmostEqual(got["sigma_bp"][2], 6.2823, places=9)            # raw: not x1.25
+        self.assertEqual(set(got["sigma_bp"]), {2, 30})                            # tenors only, as read
+        self.assertIsNone(fx.yields_from_watch(None))
+        st = yw.status()
+        self.assertEqual(st["sigma_raw_bp"], {"US2Y": 6.2823, "US30Y": 5.0785, "US10Y-US2Y": 3.0})
+        self.assertEqual(st["sigma_bp"]["US2Y"], 7.85)                             # the gate's, unchanged
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "treasury_yield_state.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+            back = fx.yields_from_status(p)
+            self.assertEqual((back["read_at"], back["quotes"][2], back["sigma_bp"]),
+                             (read, {"y": 4.817, "ts": read - 30}, {2: 6.2823, 30: 5.0785}))
+            self.assertAlmostEqual(back["freeze_until"][2], yw.freeze_until[2], delta=1.0)
+            self.assertIsNone(fx.yields_from_status(os.path.join(d, "missing.json")))
+            st.pop("sigma_raw_bp")                     # a bot from before 12/17: no sigma, no fair
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+            self.assertEqual(fx.yields_from_status(p)["sigma_bp"], {})
+
+    def test_the_waves_fair_file(self):
+        now = self.NOW.timestamp()
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "wave_fair_w1217-yields.json")
+            gj = self.gj
+            ser = ["KX2YRRATEEVENT", "KX30YRRATEEVENT"]
+            with mock.patch("sys.stdout"):
+                self.assertEqual(fx.main_fair_file(out, ser, gj, lambda: self.yr, now), 0)
+            with open(out, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            snap = self.watch().refresh(now)
+            e = snap["markets"]["KX2YRRATEEVENT-13JAN270845-T440"]
+            self.assertEqual(doc["fair"]["KX2YRRATEEVENT-13JAN270845-T440"], round(100 * e["p"], 2))
+            self.assertEqual(sorted(doc["fair"]), sorted(t for t, v in snap["markets"].items() if "p" in v))
+            self.assertEqual((doc["margin"], doc["floor"], doc["valid_until"]),
+                             ({s_: 2.0 for s_ in ser}, 0, "2026-12-17T16:20:00Z"))
+            zz = (4.817 - 4.40) * 100 / e["risk"]["sd"]
+            self.assertAlmostEqual(doc["margin_extra"]["KX2YRRATEEVENT-13JAN270845-T440"],
+                                   round(2.0 * 100 * math.exp(-zz * zz / 2) / math.sqrt(2 * math.pi)
+                                         * 6.2823 * math.sqrt(18 / 1440) / e["risk"]["sd"], 2))
+            # a held series gets no fair (nothing rests); a read too old fails its series
+            self.yr = self.read(now, freeze={2: now + 300})
+            with mock.patch("sys.stdout"):
+                self.assertEqual(fx.main_fair_file(out, ser, gj, lambda: self.yr, now), 0)
+            with open(out, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertIn("KX2YRRATEEVENT", doc["held"])
+            self.assertEqual({t.split("-")[0] for t in doc["fair"]}, {"KX30YRRATEEVENT"})
+            self.yr = self.read(now - 200)
+            with mock.patch("sys.stdout"):
+                self.assertEqual(fx.main_fair_file(out, ser, gj, lambda: self.yr, now), 1)   # nothing written
+                self.assertEqual(fx.main_fair_file(out, ["KXGOLDEVENT"], gj, lambda: self.yr, now), 2)
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["held"], doc["held"])                       # the last file stands
+
+
 if __name__ == "__main__":
     unittest.main()
