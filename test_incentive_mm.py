@@ -18386,6 +18386,162 @@ class TestDroughtFamily(unittest.TestCase):
         self.assertEqual(imm.drought_bounds(self.T, now), (None, None))
 
 
+class TestTornadoFamily(unittest.TestCase):
+    """The tornado count family (Jack 2026-12-17: "quote with fair", on the
+    family-watch alert for KXTORNADO): the series by NAME, admitted while
+    tornado_fair.json prices the MARKET (fresh; the writer's holds price nothing),
+    safe-join, the bot's normal size and band, out 26 h before the close, a side
+    capped past 10c of the fair, every rung within it, no shape lead."""
+
+    T = "KXTORNADO-26DEC-100"
+    U = "KXTORNADO-26DEC-125"
+    PATH = "tornado count (tornado_fair.json)"
+    _bump = 1
+
+    def setUp(self):
+        _clean_persist()
+        # the live bot runs allowlist-only (this module's default is off)
+        p = mock.patch.object(imm, "ALLOWLIST_ONLY", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self._ov = imm.SERIES_OVERRIDES.get("KXTORNADO")
+        imm._tornado_state.update(mtime=0.0, markets={}, events={}, why="")
+        imm._new_family_cache.clear()
+        try:
+            os.remove(imm_test_sandbox.refuse_live(imm.TORNADO_FILE))
+        except FileNotFoundError:
+            pass
+
+    def tearDown(self):
+        try:
+            os.remove(imm_test_sandbox.refuse_live(imm.TORNADO_FILE))
+        except FileNotFoundError:
+            pass
+        if self._ov is None:
+            imm.SERIES_OVERRIDES.pop("KXTORNADO", None)
+        else:
+            imm.SERIES_OVERRIDES["KXTORNADO"] = self._ov
+        imm._tornado_state.update(mtime=0.0, markets={}, events={}, why="")
+        imm._new_family_cache.clear()
+        _clean_persist()
+
+    def _fair(self, tickers, p=0.45, age_secs=0, why=""):
+        at = datetime.now(timezone.utc) - timedelta(seconds=age_secs)
+        mk = {t: {"event": imm.event_ticker_of(t), "p": p, "fetched_at": at.isoformat(),
+                  "k": float(t.rsplit("-", 1)[1]), "count_now": 78} for t in tickers}
+        with open(imm_test_sandbox.refuse_live(imm.TORNADO_FILE), "w", encoding="utf-8") as f:
+            json.dump({"markets": mk, "why_not": why}, f)
+        os.utime(imm.TORNADO_FILE, (time.time(), time.time() + TestTornadoFamily._bump))
+        TestTornadoFamily._bump += 1
+        return imm.load_tornado_fair()
+
+    def test_wiring(self):
+        self.assertTrue(imm.tornado_series("KXTORNADO"))
+        for s in ("KXTORNADOX", "KXTORNADO-26DEC", "KXHIGHNY", "XKXTORNADO", ""):
+            self.assertFalse(imm.tornado_series(s), s)
+        self.assertEqual(imm.fair_file_gate("KXTORNADO", self.T, time.time(), 72, 75)[0],
+                         "tornado-fair")
+        self.assertEqual(imm.fair_gate_of("KXTORNADO"), "tornado count")
+        self.assertIn(self.PATH, [n for n, _ in imm.ADMISSION_PATHS])
+        for k in ("TORNADO_FAMILY", "TORNADO_TTL_MIN", "TORNADO_TOL_CENTS", "TORNADO_REFRESH_SECS",
+                  "TORNADO_CUTOFF_FROM_CLOSE_MIN"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.TORNADO_TTL_MIN, imm.TORNADO_TOL_CENTS, imm.TORNADO_REFRESH_SECS,
+                          imm.TORNADO_CUTOFF_FROM_CLOSE_MIN), (20, 10, 180, 1560))
+        # the monthly rain and snow line: 26 h before the close
+        self.assertEqual(imm.TORNADO_CUTOFF_FROM_CLOSE_MIN, imm.RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN)
+        import imm_risk_controls
+        import imm_sibling
+        self.assertIn("tornado_fair", imm_risk_controls.GATE_GUARDS)
+        self.assertEqual(imm_risk_controls.GUARD_LABELS["tornado_fair"], "tornado count")
+        for name in ("tornado_fair.json", "tornado_record"):
+            self.assertIn(name, imm_sibling.OWN_FILES)
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="tornado-fair"', src)
+        self.assertIn("tornado_fair.write_files(TORNADO_FILE, get_json)", src)
+        self.assertIn("mq = mort_cap_quotes(mq, *_tn_lim)", src)
+        # the override at import: safe-join and the cutoff, nothing about size or band
+        ov = imm.SERIES_OVERRIDES["KXTORNADO"]
+        self.assertEqual((ov.safe_join, ov.cutoff_from_close_min, ov.price_min_cents,
+                          ov.price_max_cents, ov.size_mult, ov.levels, ov.max_position),
+                         (True, 1560, None, None, imm.SeriesOverride().size_mult, None, None))
+        self.assertEqual((imm.series_price_min("KXTORNADO"), imm.series_price_max("KXTORNADO")),
+                         (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+
+    def test_out_26_hours_before_the_close(self):
+        # the ticker is <YYMON>: no day to read, so the close holds the line
+        self.assertIsNone(imm.parse_event_date("KXTORNADO-26DEC"))
+        close = datetime(2027, 1, 1, 4, 59, tzinfo=timezone.utc)
+        cut = imm.apply_series_cutoff_adjustments("KXTORNADO", "KXTORNADO-26DEC", close, close_time=close)
+        self.assertEqual(cut, datetime(2026, 12, 31, 2, 59, tzinfo=timezone.utc))   # 9:59 PM ET 12/30
+
+    def test_priced_is_the_only_way_in(self):
+        A = IncentiveMarketMaker._allowed
+        self.assertFalse(A(self.T))                             # no fair: out
+        self.assertEqual(self._fair([self.T]), 1)
+        self.assertTrue(A(self.T))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), [self.PATH])
+        for t in (self.U, "KXTORNADO-X", "KXTORNADO-26DEC"):    # a strike not priced; the probe
+            self.assertFalse(A(t), t)
+        # an override set elsewhere keeps its own fields and gains the family's
+        imm.SERIES_OVERRIDES["KXTORNADO"] = imm.SeriesOverride(max_position=7)
+        self.assertTrue(A(self.T))
+        ov = imm.SERIES_OVERRIDES["KXTORNADO"]
+        self.assertEqual((ov.max_position, ov.safe_join, ov.cutoff_from_close_min), (7, True, 1560))
+
+    def test_a_hold_or_a_stale_file_takes_it_out(self):
+        A = IncentiveMarketMaker._allowed
+        now = time.time()
+        self._fair([self.T], age_secs=21 * 60)
+        self.assertFalse(A(self.T))                             # over TORNADO_TTL_MIN old
+        self.assertEqual(imm.tornado_gate(self.T, now, 72, 75)[0], "tornado fair is stale")
+        self.assertEqual(imm.tornado_bounds(self.T, now), (None, None))
+        self._fair([self.T])
+        self.assertTrue(A(self.T))
+        # the writer's hold: the file lands with no markets and says why
+        hold = "KXTORNADO-26DEC: active day 12/17: 2 tornado report(s) so far x11"
+        self.assertEqual(self._fair([], why=hold), 0)
+        self.assertFalse(A(self.T))
+        why, inp, caps = imm.tornado_gate(self.T, now, 72, 75)
+        self.assertEqual((why, inp, caps), ("no tornado fair: " + hold, {"reason": "hold", "why": hold}, None))
+        self.assertEqual(imm.tornado_bounds(self.T, now), (None, None))
+        with mock.patch.object(imm, "TORNADO_FAMILY", False):
+            self._fair([self.T])
+            self.assertFalse(imm.tornado_series("KXTORNADO"))
+            self.assertFalse(A(self.T))                         # the kill switch
+            self.assertIsNone(imm.fair_file_gate("KXTORNADO", self.T, now, 72, 75))
+
+    def test_gate_and_reach(self):
+        now = time.time()
+        self.assertEqual(imm.tornado_bounds(self.T, now), (None, None))   # no fair: no side
+        why, inp, caps = imm.tornado_gate(self.T, now, 72, 75)
+        self.assertEqual((why, inp["reason"], caps), ("no tornado fair for this market", "no_read", None))
+        self._fair([self.T], p=0.45)
+        why, inp, caps = imm.tornado_gate(self.T, now, 72, 75)    # a 72x75 book on a 45c fair
+        self.assertEqual((why, caps), ("", (55, 35)))              # the bid capped at fair + 10
+        self.assertTrue(inp["bid_bad"])
+        self.assertEqual(imm.tornado_gate(self.T, now, 40, 50), ("", {}, None))   # the book: join it
+        self.assertEqual(imm.tornado_bounds(self.T, now), (55, 35))
+        self._fair([self.T], p=0.02)
+        self.assertEqual(imm.tornado_bounds(self.T, now), (12, 0))
+        self._fair([self.T], p=1.0)
+        self.assertEqual(imm.tornado_bounds(self.T, now), (110, 90))
+
+    def test_a_new_family_takes_no_shape_lead(self):
+        # Jack 2026-12-16: "Leads shouldn't auto apply to new families"
+        self.assertIn(self.PATH, imm.NEW_FAMILY_PATHS)
+        now = time.time()
+        self._fair([self.T])
+        imm._new_family_logged.discard("KXTORNADO")
+        with mock.patch.object(imm, "log", lambda *_a, **_k: None):
+            self.assertEqual(imm.new_family_paths(self.T, now), (self.PATH,))
+            self.assertFalse(imm.new_family_lead_ok(self.T, now))
+            imm._new_family_cache.clear()
+            with mock.patch.object(imm, "LEAD_NEW_FAMILY_OK", ("KXTORNADO",)):
+                self.assertTrue(imm.new_family_lead_ok(self.T, now))    # opted in
+
+
 class TestPrecipAmountFamily(unittest.TestCase):
     """The precipitation amount family (Jack 2026-12-17: "quote with fair", on the
     family-watch alert for KXNYEPRECIPNYC): the series by NAME, admitted while
