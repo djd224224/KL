@@ -183,6 +183,9 @@ OWN_FILES: Tuple[str, ...] = (
     # the tornado count fair (thread "tornado-fair", 2026-12-17) and its record of SPC's
     # page as each day's rebuild showed it: public pages, no key
     "tornado_fair.json", "tornado_record",
+    # the settlement dashboard's station list (twc_stations.py, 2026-12-17: the snow and
+    # precipitation writers map a new city from it): a public page, read once a day
+    "twc_stations.json",
     # the modules the running bot has loaded, with its pid (write_bot_modules,
     # 2026-12-16: kl_ship reads the PRIMARY's to decide a landing's restart)
     "bot_modules.json",

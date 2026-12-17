@@ -52,6 +52,18 @@ STATUS_DIR = os.environ.get("IMM_STATUS_DIR", os.path.join(HERE, "run-logs", "in
 DEFAULT_OUT = os.path.join(STATUS_DIR, "precip_amount_fair.json")
 SERIES = tuple(s.strip().upper() for s in os.environ.get(
     "IMM_PRECIP_AMT_SERIES", "KXNYEPRECIPNYC").split(",") if s.strip())
+# SIBLING SERIES (Jack 2026-12-17: "make sibling precip, snow, and tornado series
+# autoquote too"): any series named like this one (KX<DAY>PRECIP<CITY>; the bot's
+# feed passes them as `extra_series`) is read too, and a market in it is priced on
+# the same terms -- its rules, strike fields and ticker must all say "total
+# precipitation at <station> on <day> is strictly greater than X inches". The
+# station is the rules' own ICAO id: a hand row of rain_wknd_fair's, else
+# (AUTO_STATIONS) a station of the settlement source's own list (twc_stations),
+# read from ACIS under that id. IMM_PRECIP_AMT_SERIES_RE="" names no sibling;
+# IMM_PRECIP_AMT_AUTO_STATIONS=0 keeps to the hand rows.
+_SERIES_RE_SPEC = os.environ.get("IMM_PRECIP_AMT_SERIES_RE", r"KX[A-Z0-9]+PRECIP[A-Z0-9]+")
+SERIES_RE = re.compile(_SERIES_RE_SPEC) if _SERIES_RE_SPEC else None
+AUTO_STATIONS = os.environ.get("IMM_PRECIP_AMT_AUTO_STATIONS", "1") == "1"
 ACIS_URL = "https://data.rcc-acis.org/StnData"
 USER_AGENT = "KL-IMM-precip-fair/1.0"
 HTTP_TIMEOUT = 60
@@ -73,11 +85,30 @@ def _log(msg: str) -> None:
     print(f"[precip-amount-fair] {msg}", flush=True)
 
 
+def is_series(series: str) -> bool:
+    """One of SERIES, or a sibling by name (SERIES_RE)."""
+    s_ = (series or "").upper()
+    return s_ in SERIES or bool(SERIES_RE and SERIES_RE.fullmatch(s_))
+
+
 def _stations() -> Dict[str, Tuple[str, int]]:
-    """rain_wknd_fair's hand rows: the rules' code -> (station, hours behind UTC in
-    local standard time)."""
+    """The rules' code -> (station, hours behind UTC in local standard time):
+    rain_wknd_fair's hand rows, and under them (AUTO_STATIONS) the stations of the
+    settlement source's own list, each under its own ICAO id."""
     import rain_wknd_fair
-    return rain_wknd_fair.STATIONS
+    out: Dict[str, Tuple[str, int]] = {}
+    if AUTO_STATIONS:
+        try:
+            import twc_stations
+            for r in twc_stations.stations():
+                lst = twc_stations.lst_hours(r["tz"])
+                if lst is not None:
+                    icao = r["icao"]
+                    out[icao[1:] if icao.startswith("K") else icao] = (icao, lst)
+        except Exception as e:                       # the hand rows still stand
+            _log(f"! station list: {type(e).__name__}: {str(e)[:100]}")
+    out.update(rain_wknd_fair.STATIONS)
+    return out
 
 
 def _station_code(rules: str) -> Optional[str]:
@@ -103,7 +134,7 @@ def parse_market(m: dict, stations: Optional[Dict[str, Tuple[str, int]]] = None)
     parts = t.split("-")
     rules = str(m.get("rules_primary") or "")
     mr = _RULE_RE.search(rules)
-    if len(parts) != 4 or parts[0] not in SERIES or not mr:
+    if len(parts) != 4 or not is_series(parts[0]) or not mr:
         return None
     if str(m.get("strike_type") or "") != "greater":
         return None
@@ -130,9 +161,11 @@ def parse_market(m: dict, stations: Optional[Dict[str, Tuple[str, int]]] = None)
             "day": day, "x": x, "end": start + timedelta(hours=24)}
 
 
-def list_markets(get_json: Callable) -> List[dict]:
+def list_markets(get_json: Callable, extra_series: Tuple[str, ...] = ()) -> List[dict]:
     out: List[dict] = []
-    for s in SERIES:
+    more = tuple(x for x in dict.fromkeys(str(e).upper() for e in extra_series or ())
+                 if x not in SERIES and is_series(x))
+    for s in tuple(SERIES) + more:
         cursor = None
         for _ in range(20):
             p = {"series_ticker": s, "status": "open", "limit": 1000}
@@ -145,6 +178,20 @@ def list_markets(get_json: Callable) -> List[dict]:
             if not cursor or not items:
                 break
     return out
+
+
+def foreign_series(markets: List[dict]) -> List[str]:
+    """Sibling-named series with open markets none of which reads as this contract
+    (the rules sentence): another contract that happens to share the name. The bot
+    lets go of these (its other families may know them); a sibling whose markets DO
+    read as this contract stays the family's, priced or not."""
+    seen: Dict[str, bool] = {}
+    for m in markets:
+        s_ = str(m.get("ticker") or "").split("-")[0].upper()
+        if s_ and s_ not in SERIES:
+            seen[s_] = seen.get(s_, False) or bool(
+                _RULE_RE.search(str(m.get("rules_primary") or "")))
+    return sorted(s_ for s_, ok in seen.items() if not ok)
 
 
 def parse_pcpn(v) -> Optional[float]:
@@ -243,12 +290,12 @@ def build(markets: List[dict], now: datetime, old_clim: Optional[dict] = None,
 
 
 def write_files(out_path: str, get_json: Callable, now: Optional[datetime] = None,
-                fetch: Callable = fetch_daily, stations: Optional[Dict[str, Tuple[str, int]]] = None
-                ) -> Tuple[int, int, str]:
+                fetch: Callable = fetch_daily, stations: Optional[Dict[str, Tuple[str, int]]] = None,
+                extra_series: Tuple[str, ...] = ()) -> Tuple[int, int, str]:
     """Build and write OUT; (events priced, markets priced, why some or none were
     not). A failed Kalshi read raises: no new file."""
     now = now or datetime.now(timezone.utc)
-    markets = list_markets(get_json)
+    markets = list_markets(get_json, extra_series)
     old: dict = {}
     try:
         with open(out_path, encoding="utf-8") as f:
@@ -258,8 +305,11 @@ def write_files(out_path: str, get_json: Callable, now: Optional[datetime] = Non
     priced, clim, why = build(markets, now, old, fetch, stations)
     payload = {"generated_at": now.isoformat(),
                "model": {"forecast_reach_h": FORECAST_REACH_H, "clim_years": CLIM_YEARS,
-                         "clim_half_days": CLIM_HALF_DAYS, "series": list(SERIES)},
-               "listed": len(markets), "why_not": why, "clim": clim, "markets": priced}
+                         "clim_half_days": CLIM_HALF_DAYS,
+                         "series": sorted({str(m.get("ticker") or "").split("-")[0]
+                                           for m in markets} | set(SERIES))},
+               "listed": len(markets), "why_not": why, "clim": clim, "markets": priced,
+               "foreign_series": foreign_series(markets)}
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

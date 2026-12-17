@@ -18386,6 +18386,129 @@ class TestDroughtFamily(unittest.TestCase):
         self.assertEqual(imm.drought_bounds(self.T, now), (None, None))
 
 
+class TestWeatherSiblings(unittest.TestCase):
+    """Jack 2026-12-17: "make sibling precip, snow, and tornado series autoquote too" --
+    a series NAMED like the tornado count or the precipitation amount family is the
+    family's on the same terms (admitted only while the writer prices the MARKET), the
+    writers learn of it from the programs feed, and a series that only shares the name
+    (the writer's "foreign_series") is let go. (Snow siblings were the family's by name
+    already: their new part is snow_monthly_fair's own, test_snow_monthly_fair.)"""
+
+    TS, TT = "KXTORNADOM", "KXTORNADOM-26DEC-100"
+    PS, PT = "KXXMASPRECIPCHI", "KXXMASPRECIPCHI-25DEC27-25DEC27-T0P5"
+    _bump = 1000
+
+    def setUp(self):
+        _clean_persist()
+        p = mock.patch.object(imm, "ALLOWLIST_ONLY", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(self._reset)
+        self._reset()
+
+    def _reset(self):
+        for st in (imm._tornado_state, imm._precip_amt_state):
+            st.update(mtime=0.0, markets={}, events={}, why="")
+            st.pop("foreign", None)
+        for path in (imm.TORNADO_FILE, imm.PRECIP_AMT_FILE):
+            try:
+                os.remove(imm_test_sandbox.refuse_live(path))
+            except FileNotFoundError:
+                pass
+        for s_ in (self.TS, self.PS, "KXTORNADOCASH"):
+            imm.SERIES_OVERRIDES.pop(s_, None)
+        imm._new_family_cache.clear()
+        _clean_persist()
+
+    def _write(self, path, loader, tickers, foreign=()):
+        at = datetime.now(timezone.utc).isoformat()
+        mk = {t: {"event": imm.event_ticker_of(t), "p": 0.45, "fetched_at": at} for t in tickers}
+        with open(imm_test_sandbox.refuse_live(path), "w", encoding="utf-8") as f:
+            json.dump({"markets": mk, "why_not": "", "foreign_series": list(foreign)}, f)
+        os.utime(path, (time.time(), time.time() + TestWeatherSiblings._bump))
+        TestWeatherSiblings._bump += 1
+        return loader()
+
+    def test_the_names(self):
+        for s_ in ("KXTORNADO", "KXTORNADOM", "KXUSTORNADO", "KXTORNADOCASH"):
+            self.assertTrue(imm.tornado_series(s_), s_)
+        for s_ in ("KXNYEPRECIPNYC", "KXXMASPRECIPCHI", "KXNYEPRECIPNYCX"):
+            self.assertTrue(imm.precip_amt_series(s_), s_)
+        # other families' contracts keep their own families
+        for s_ in ("KXPRECIPDAYSWEEKDAYS", "KXPRECIPNIGHTSWEEKENDS", "KXRAINNYE", "KXRAINNYCM",
+                   "KXSKPRECPERIOD", "KXCHISNOWM", "KXTORNADO"):
+            self.assertFalse(imm.precip_amt_series(s_), s_)
+        for s_ in ("KXHURCTOT", "KXCHISNOWM", "KXNYEPRECIPNYC", "KXFIRSTHURRICANE"):
+            self.assertFalse(imm.tornado_series(s_), s_)
+        for k in ("PRECIP_AMT_SERIES_RE_SPEC", "TORNADO_SERIES_RE_SPEC"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        # the switches: no sibling by name, the family's own series untouched
+        with mock.patch.object(imm, "TORNADO_SERIES_RE", None), \
+                mock.patch.object(imm, "PRECIP_AMT_SERIES_RE", None):
+            self.assertFalse(imm.tornado_series("KXTORNADOM"))
+            self.assertFalse(imm.precip_amt_series("KXXMASPRECIPCHI"))
+            self.assertTrue(imm.tornado_series("KXTORNADO"))
+            self.assertTrue(imm.precip_amt_series("KXNYEPRECIPNYC"))
+        with mock.patch.object(imm, "TORNADO_FAMILY", False), \
+                mock.patch.object(imm, "PRECIP_AMT_FAMILY", False):
+            self.assertFalse(imm.tornado_series("KXTORNADOM"))
+            self.assertFalse(imm.precip_amt_series("KXXMASPRECIPCHI"))
+
+    def test_a_sibling_is_in_only_while_its_market_is_priced(self):
+        A = IncentiveMarketMaker._allowed
+        for t in (self.TT, self.PT):
+            self.assertFalse(A(t), t)                       # no fair: out
+        # unpriced, it is still the family's: its gate holds it, nothing else quotes it blind
+        self.assertEqual(imm.fair_file_gate(self.TS, self.TT, time.time(), 40, 50)[0], "tornado-fair")
+        self.assertEqual(imm.fair_file_gate(self.PS, self.PT, time.time(), 10, 20)[0], "precip-amt")
+        self.assertEqual(self._write(imm.TORNADO_FILE, imm.load_tornado_fair, [self.TT]), 1)
+        self.assertEqual(self._write(imm.PRECIP_AMT_FILE, imm.load_precip_amt_fair, [self.PT]), 1)
+        self.assertTrue(A(self.TT))
+        self.assertTrue(A(self.PT))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.TT),
+                         ["tornado count (tornado_fair.json)"])
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.PT),
+                         ["precipitation amount (precip_amount_fair.json)"])
+        self.assertFalse(A("KXTORNADOM-26DEC-125"))         # a strike the writer did not price
+        # the family's terms ride the sibling: safe-join, and the tornado cutoff
+        ov = imm.SERIES_OVERRIDES[self.TS]
+        self.assertEqual((ov.safe_join, ov.cutoff_from_close_min), (True, 1560))
+        self.assertTrue(imm.SERIES_OVERRIDES[self.PS].safe_join)
+        # ...and a new family's rule: no shape lead until Jack opts it in
+        self.assertEqual((imm.fair_gate_of(self.TS), imm.fair_gate_of(self.PS)),
+                         ("tornado count", "precipitation amount"))
+
+    def test_a_series_that_only_shares_the_name_is_let_go(self):
+        self.assertTrue(imm.tornado_series("KXTORNADOCASH"))            # until the writer has read it
+        self._write(imm.TORNADO_FILE, imm.load_tornado_fair, [self.TT],
+                    foreign=["KXTORNADOCASH", "KXTORNADO"])
+        self.assertFalse(imm.tornado_series("KXTORNADOCASH"))
+        self.assertIsNone(imm.fair_file_gate("KXTORNADOCASH", "KXTORNADOCASH-27-Y", time.time(), 40, 50))
+        self.assertTrue(imm.tornado_series("KXTORNADOM"))
+        self.assertTrue(imm.tornado_series("KXTORNADO"))                # its own series: never
+        self._write(imm.PRECIP_AMT_FILE, imm.load_precip_amt_fair, [self.PT],
+                    foreign=["KXMONTHPRECIPNYC"])
+        self.assertFalse(imm.precip_amt_series("KXMONTHPRECIPNYC"))
+        self.assertTrue(imm.precip_amt_series(self.PS))
+        # a later file that no longer lists it takes it back
+        self._write(imm.TORNADO_FILE, imm.load_tornado_fair, [self.TT])
+        self.assertTrue(imm.tornado_series("KXTORNADOCASH"))
+
+    def test_the_writers_are_told_the_feed_s_siblings(self):
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        for want in ("self._precip_amt_feed: Set[str] = set()", "self._tornado_feed: Set[str] = set()",
+                     "self._precip_amt_feed = _pa", "self._tornado_feed = _tn",
+                     "extra_series=tuple(sorted(self._precip_amt_feed))",
+                     "extra_series=tuple(sorted(self._tornado_feed))"):
+            self.assertIn(want, src)
+        import precip_amount_fair
+        import tornado_fair
+        # one pattern each side of the file: the writer reads what the bot would admit
+        self.assertEqual(precip_amount_fair._SERIES_RE_SPEC, imm.PRECIP_AMT_SERIES_RE_SPEC)
+        self.assertEqual(tornado_fair._SERIES_RE_SPEC, imm.TORNADO_SERIES_RE_SPEC)
+
+
 class TestTornadoFamily(unittest.TestCase):
     """The tornado count family (Jack 2026-12-17: "quote with fair", on the
     family-watch alert for KXTORNADO): the series by NAME, admitted while
@@ -18437,7 +18560,7 @@ class TestTornadoFamily(unittest.TestCase):
 
     def test_wiring(self):
         self.assertTrue(imm.tornado_series("KXTORNADO"))
-        for s in ("KXTORNADOX", "KXTORNADO-26DEC", "KXHIGHNY", "XKXTORNADO", ""):
+        for s in ("KXTORNADO-26DEC", "KXHIGHNY", "XKXTORNADO", "TORNADO", ""):
             self.assertFalse(imm.tornado_series(s), s)
         self.assertEqual(imm.fair_file_gate("KXTORNADO", self.T, time.time(), 72, 75)[0],
                          "tornado-fair")
@@ -18459,7 +18582,8 @@ class TestTornadoFamily(unittest.TestCase):
         import inspect
         src = inspect.getsource(IncentiveMarketMaker)
         self.assertIn('name="tornado-fair"', src)
-        self.assertIn("tornado_fair.write_files(TORNADO_FILE, get_json)", src)
+        self.assertIn("tornado_fair.write_files(", src)
+        self.assertIn("extra_series=tuple(sorted(self._tornado_feed))", src)
         self.assertIn("mq = mort_cap_quotes(mq, *_tn_lim)", src)
         # the override at import: safe-join and the cutoff, nothing about size or band
         ov = imm.SERIES_OVERRIDES["KXTORNADO"]
@@ -18598,7 +18722,7 @@ class TestPrecipAmountFamily(unittest.TestCase):
 
     def test_wiring(self):
         self.assertTrue(imm.precip_amt_series(self.S))
-        for s in ("KXNYEPRECIPNYCX", "KXNYEPRECIP", "KXRAINNYC", "KXHIGHNY", ""):
+        for s in ("KXNYEPRECIP", "KXRAINNYC", "KXHIGHNY", "NYEPRECIPNYC", ""):
             self.assertFalse(imm.precip_amt_series(s), s)
         self.assertEqual(imm.fair_file_gate(self.S, self.T, time.time(), 10, 20)[0], "precip-amt")
         self.assertEqual(imm.fair_gate_of(self.S), "precipitation amount")
@@ -18621,7 +18745,8 @@ class TestPrecipAmountFamily(unittest.TestCase):
         import inspect
         src = inspect.getsource(IncentiveMarketMaker)
         self.assertIn('name="precip-amount-fair"', src)
-        self.assertIn("precip_amount_fair.write_files(PRECIP_AMT_FILE, get_json)", src)
+        self.assertIn("precip_amount_fair.write_files(", src)
+        self.assertIn("extra_series=tuple(sorted(self._precip_amt_feed))", src)
         self.assertIn("mq = mort_cap_quotes(mq, *_pa_lim)", src)
         # the rain-day family does not take it (its contract is "greater than 0 inches")
         self.assertFalse(imm.rain_day_series(self.S))

@@ -130,7 +130,17 @@ MAX_LEAD = 8
 
 _MON = {m.upper(): i for i, m in enumerate(calendar.month_abbr) if m}
 _MONTHS = {m: i for i, m in enumerate(calendar.month_name) if m}
-_TICK_RE = re.compile(r"(KXTORNADO)-(\d{2})([A-Z]{3})-(\d+(?:\.\d+)?)")
+# SIBLING SERIES (Jack 2026-12-17: "make sibling precip, snow, and tornado series
+# autoquote too"): any series with TORNADO in its name (the bot's feed passes them
+# as `extra_series`) is read too. A market in one is priced only when it is THIS
+# contract under another name: the same rules sentence, the same ticker shape, and
+# -- for a sibling -- rules that name SPC's page (SOURCE_WORDS). A state's count, a
+# year's count or an EF-scale count is another contract: it does not parse, is not
+# priced, and the bot stays out. IMM_TORNADO_SERIES_RE="" names no sibling.
+_SERIES_RE_SPEC = os.environ.get("IMM_TORNADO_SERIES_RE", r"KX[A-Z0-9]*TORNADO[A-Z0-9]*")
+SERIES_RE = re.compile(_SERIES_RE_SPEC) if _SERIES_RE_SPEC else None
+SOURCE_WORDS = ("storm reports legend", "preliminary report summary")
+_TICK_RE = re.compile(r"(KX[A-Z0-9]+)-(\d{2})([A-Z]{3})-(\d+(?:\.\d+)?)")
 _RULE_RE = re.compile(r"preliminary number of tornadoes in (?P<mon>[A-Z][a-z]+) (?P<y>\d{4}) "
                       r"is above (?P<k>[\d,]+(?:\.\d+)?)")
 
@@ -148,6 +158,12 @@ def parse_market(m: dict) -> Optional[dict]:
     mr = _RULE_RE.search(str(m.get("rules_primary") or ""))
     if not mt or not mr or str(m.get("strike_type") or "") != "greater":
         return None
+    if not is_series(mt.group(1)):
+        return None
+    if mt.group(1) not in SERIES:                # a sibling: its rules must name SPC's page
+        src = str(m.get("rules_secondary") or "").lower()
+        if not all(w in src for w in SOURCE_WORDS):
+            return None
     year, month = 2000 + int(mt.group(2)), _MON.get(mt.group(3))
     try:
         k_rule = float(mr.group("k").replace(",", ""))
@@ -164,9 +180,17 @@ def parse_market(m: dict) -> Optional[dict]:
             "k": k_rule, "close": close}
 
 
-def list_markets(get_json: Callable) -> List[dict]:
+def is_series(series: str) -> bool:
+    """KXTORNADO, or a sibling by name (SERIES_RE)."""
+    s_ = (series or "").upper()
+    return s_ in SERIES or bool(SERIES_RE and SERIES_RE.fullmatch(s_))
+
+
+def list_markets(get_json: Callable, extra_series: Tuple[str, ...] = ()) -> List[dict]:
     out: List[dict] = []
-    for s in SERIES:
+    more = tuple(x for x in dict.fromkeys(str(e).upper() for e in extra_series or ())
+                 if x not in SERIES and is_series(x))
+    for s in tuple(SERIES) + more:
         cursor = None
         for _ in range(20):
             p = {"series_ticker": s, "status": "open", "limit": 1000}
@@ -179,6 +203,20 @@ def list_markets(get_json: Callable) -> List[dict]:
             if not cursor or not items:
                 break
     return out
+
+
+def foreign_series(markets: List[dict]) -> List[str]:
+    """Sibling-named series with open markets none of which reads as this contract
+    (the rules sentence): another contract that happens to share the name. The bot
+    lets go of these (its other families may know them); a sibling whose markets DO
+    read as this contract stays the family's, priced or not."""
+    seen: Dict[str, bool] = {}
+    for m in markets:
+        s_ = str(m.get("ticker") or "").split("-")[0].upper()
+        if s_ and s_ not in SERIES:
+            seen[s_] = seen.get(s_, False) or bool(
+                _RULE_RE.search(str(m.get("rules_primary") or "")))
+    return sorted(s_ for s_, ok in seen.items() if not ok)
 
 
 def month_days(year: int, month: int) -> List[date]:
@@ -738,18 +776,20 @@ def build(markets: List[dict], now: datetime, fetch: Callable = http_get,
 
 def write_files(out_path: str, get_json: Callable, now: Optional[datetime] = None,
                 fetch: Callable = http_get, hist: Optional[History] = None,
-                record_dir: Optional[str] = None) -> Tuple[int, int, str]:
+                record_dir: Optional[str] = None,
+                extra_series: Tuple[str, ...] = ()) -> Tuple[int, int, str]:
     """Build and write OUT; (events priced, markets priced, why some or none were not).
     A failed Kalshi read raises: no new file."""
     now = now or datetime.now(timezone.utc)
-    markets = list_markets(get_json)
+    markets = list_markets(get_json, extra_series)
     if record_dir is None:
         record_dir = os.path.join(os.path.dirname(out_path) or ".", "tornado_record")
     priced, events, why = build(markets, now, fetch, hist, record_dir)
     payload = {"generated_at": now.isoformat(),
                "model": {"sims": N_SIMS, "settle_lags": list(SETTLE_LAGS), "big_day": BIG_DAY,
                          "big_hold_days": BIG_HOLD_DAYS, "cutoff_h": CUTOFF_H},
-               "listed": len(markets), "why_not": why, "events": events, "markets": priced}
+               "listed": len(markets), "why_not": why, "events": events, "markets": priced,
+               "foreign_series": foreign_series(markets)}
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
