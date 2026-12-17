@@ -2451,7 +2451,8 @@ ASKS_SAME_ROWS = 40             # the standing table shows this many shapes; the
 REC_COLOR = {"OPT IN": GOOD, "WAIT": AMBER, "KEEP OFF": MUTED}
 ASKS_NOTE = (
     "The recommendation is a screen, not a forecast. OPT IN = quoted "
-    f"{imm_lead_asks.MIN_AGE_DAYS}+ days, earns ${imm_lead_asks.MIN_REW_DAY:,.0f}+ a day quoting, and no "
+    f"{imm_lead_asks.MIN_AGE_DAYS}+ days without a lead, earns ${imm_lead_asks.MIN_REW_DAY:,.0f}+ a day on "
+    "them, and no "
     f"lead record down ${imm_lead_asks.LOSS_BAR_USD:,.0f}+ with a fill -- its own, its shape's, or the same "
     "contract's off another source; such a loss or an info-risk hold keeps it off. On the leads "
     "ledger (10/28-12/16, measured 12/17) the 12 new-family series that passed before their first "
@@ -2517,9 +2518,10 @@ def _ask_quote(m) -> str:
     q = m.get("q")
     if not q:
         return "no quoting day on file"
+    earns = ("no day without a lead yet" if q["rew_day"] is None else
+             f"${q['rew_day']:,.2f} a day" + (f" on its {q['clean']} without a lead" if q["led_n"] else ""))
     return (f"{q['span']}{'+' if q['censored'] else ''} day{'' if q['span'] == 1 and not q['censored'] else 's'}"
-            f" quoted, ${q['rew_day']:,.2f} a day, pool ${q['pool_day']:,.0f} a day on "
-            f"{q['mkts']:,.1f} markets")
+            f" quoted, {earns}, pool ${q['pool_day']:,.0f} a day on {q['mkts']:,.1f} markets")
 
 
 def _ask_own(m) -> str:

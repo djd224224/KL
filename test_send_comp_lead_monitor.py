@@ -1232,7 +1232,8 @@ class TestLeadAsks(unittest.TestCase):
     for the first time leads the email and the subject."""
 
     LED = {"groups": {"series": {"KXPTS": dict(net=90.0, rew=104.0, fills_usd=-14.0, n=14, days=30,
-                                               last="2026-10-28", sources={"book"})}}}
+                                               last="2026-10-28", sources={"book"},
+                                               daily={"2026-10-20": 3.0})}}}
 
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="imm_lead_asks_email_test_")
@@ -1260,14 +1261,27 @@ class TestLeadAsks(unittest.TestCase):
             for s, rew in rows:
                 f.write(f"{s},0,{rew},100.0,1.0,48.0,1.0\n")
 
-    def ctx(self, d=29, series=("KXPTS", "KXNOM", "KXTHIN")):
+    def ctx(self, d=29, series=("KXPTS", "KXNOM", "KXTHIN"), led=None):
         ctx = TestHtml._ctx(TestHtml())
         ctx["day"] = f"2026-10-{d}"
         kinds = {"KXNOM": ("ladder / complement lead", "awards auto (awards_extra_series.json)")}
         ctx["ask_lines"] = [ask_line(f"06:00:0{i}", s, *kinds.get(s, ()), d=d)
                             for i, s in enumerate(series)]
-        ctx["asks"] = cm.lead_asks(dict(ctx, record=self.LED))
+        ctx["asks"] = cm.lead_asks(dict(ctx, record=led or self.LED))
         return ctx
+
+    def test_a_day_it_led_is_not_a_quoting_day(self):
+        # KXPTS led on two of its three quoted days: one day reads, not yet three
+        g = dict(self.LED["groups"]["series"]["KXPTS"], daily={"2026-10-28": 9.0, "2026-10-29": 9.0})
+        ctx = self.ctx(series=("KXPTS",), led={"groups": {"series": {"KXPTS": g}}})
+        self.assertIn("    WAIT: KXPTS (book lead; league auto): 1 day of quoting without a lead (it "
+                      "led on 2 of its last 3): 2 more before a read", cm.render_text(ctx))
+        self.assertIn("$5.00 a day on its 1 without a lead", cm.render_html(ctx))
+        self.assertNotIn("opt in", cm.subject_for(ctx))
+        g["daily"]["2026-10-27"] = 9.0                       # ...and on all three: nothing to read
+        ctx = self.ctx(series=("KXPTS",), led={"groups": {"series": {"KXPTS": g}}})
+        self.assertIn("0 days of quoting without a lead (it led on 3 of its last 3)", cm.render_text(ctx))
+        self.assertIn("3+ days quoted, no day without a lead yet, pool $100", cm.render_html(ctx))
 
     def test_the_lines_ride_the_one_pass_over_the_day_log(self):
         with open(os.path.join(self.d, "incentive-mm-2026-10-29.log"), "w", encoding="utf-8") as f:

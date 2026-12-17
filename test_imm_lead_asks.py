@@ -44,14 +44,25 @@ def hourly(d, day, rows):
             f.write(f"{s},0,{rew},{pool},1.0,{mh},1.0\n")
 
 
-def led(net, n, rew=0.0, sources=("book",), days=3, last="2026-12-10"):
-    """A ledger series total, as send_comp_lead_monitor.record() keeps it."""
+def led(net, n, rew=0.0, sources=("book",), days=3, last="2026-12-10", led_days=()):
+    """A ledger series total, as send_comp_lead_monitor.record() keeps it
+    (and its led_days, as lead_records() reads them off "daily")."""
     return dict(net=net, rew=rew, fills_usd=net - rew, n=n, days=days, last=last,
-                sources=set(sources))
+                sources=set(sources), daily={d: 1.0 for d in led_days}, led_days=sorted(led_days))
 
 
-Q_OK = dict(first="2026-12-01", last="2026-12-16", quoted=14, censored=True, span=14,
-            rew_day=5.5, pool_day=280.0, mkts=20.0)
+def dec(a, b):
+    return [f"2026-12-{d:02d}" for d in range(a, b + 1)]
+
+
+def raw(rew=5.5, days=None, **kw):
+    """A series' quoting() facts: 14 quoted days to 12/16 at `rew` a day."""
+    days = dec(3, 16) if days is None else days
+    return dict(dict(first=days[0], last=days[-1], quoted=len(days), censored=len(days) >= 14,
+                     span=len(days), daily=[[d, rew] for d in days], pool_day=280.0, mkts=20.0), **kw)
+
+
+Q_OK = la.clean_days(raw(), None)       # 14 clean days at $5.50
 
 
 class TestAsks(unittest.TestCase):
@@ -100,12 +111,15 @@ class TestAsks(unittest.TestCase):
         a = q["series"]["KXA"]
         self.assertEqual((a["first"], a["span"], a["quoted"], a["censored"]),
                          ("2026-12-14", 3, 3, True))                  # 12/12 is before the window
-        self.assertAlmostEqual(a["rew_day"], (1.0 + 2.0 + 6.0) / 3)
+        self.assertEqual(a["daily"], [["2026-12-14", 1.0], ["2026-12-15", 2.0], ["2026-12-16", 6.0]])
         self.assertAlmostEqual(a["pool_day"], 40.0)
         self.assertAlmostEqual(a["mkts"], 4.0)
+        c = la.clean_days(a, None)
+        self.assertEqual((c["clean"], c["led_n"]), (3, 0))
+        self.assertAlmostEqual(c["rew_day"], (1.0 + 2.0 + 6.0) / 3)
         n = q["series"]["KXNEW"]
-        self.assertEqual((n["span"], n["censored"]), (1, False))
-        self.assertAlmostEqual(n["rew_day"], 0.5)
+        self.assertEqual((n["span"], n["censored"], n["daily"]), (1, False, [["2026-12-16", 0.5]]))
+        self.assertIsNone(la.clean_days(None, None))
         self.assertNotIn("KXIDLE", q["series"])                       # nothing ever rested
         self.assertNotIn("KXLATER", q["series"])
 
@@ -135,7 +149,7 @@ class TestRecommend(unittest.TestCase):
         self.assertIn("the same contract off another source lost", why)
         # then too new to read
         self.assertEqual(self.rec(q=None), (la.WAIT, "no quoting day on file for it yet"))
-        young = dict(Q_OK, span=1, censored=False, first="2026-12-16")
+        young = dict(Q_OK, clean=1, first="2026-12-16")
         r, why = self.rec(q=young)
         self.assertEqual(r, la.WAIT)
         self.assertEqual(why, "quoted 1 day (since 12-16): 2 more before a read")
@@ -160,11 +174,11 @@ class TestRecommend(unittest.TestCase):
         self.assertIn("its own leads made +$19 (rewards $17 while leading, 6 fills +$2)", why)
 
     def test_the_bars(self):
-        # the days bar: day MIN_AGE_DAYS reads, and a series older than the window always does
-        at = dict(Q_OK, span=la.MIN_AGE_DAYS, censored=False)
+        # the days bar: MIN_AGE_DAYS quoted days read, one fewer does not, however old it is
+        at = dict(Q_OK, clean=la.MIN_AGE_DAYS)
         self.assertEqual(self.rec(q=at)[0], la.OPT_IN)
-        self.assertEqual(self.rec(q=dict(at, span=la.MIN_AGE_DAYS - 1))[0], la.WAIT)
-        self.assertEqual(self.rec(q=dict(Q_OK, span=2, censored=True))[0], la.OPT_IN)
+        self.assertEqual(self.rec(q=dict(at, clean=la.MIN_AGE_DAYS - 1))[0], la.WAIT)
+        self.assertEqual(self.rec(q=dict(Q_OK, clean=2, censored=True))[0], la.WAIT)
         # the reward bar
         self.assertEqual(self.rec(q=dict(Q_OK, rew_day=la.MIN_REW_DAY))[0], la.OPT_IN)
         self.assertEqual(self.rec(q=dict(Q_OK, rew_day=la.MIN_REW_DAY - 0.01))[0], la.KEEP_OFF)
@@ -173,8 +187,34 @@ class TestRecommend(unittest.TestCase):
         self.assertEqual(self.rec(own=led(-la.LOSS_BAR_USD + 0.01, 1))[0], la.OPT_IN)
         self.assertEqual(self.rec(own=led(-50.0, 0))[0], la.OPT_IN)
         # a losing record outranks being new: WAIT would hide the reason
-        young = dict(Q_OK, span=1, censored=False)
+        young = dict(Q_OK, clean=1)
         self.assertEqual(self.rec(q=young, own=led(-85.0, 9))[0], la.KEEP_OFF)
+
+    def test_a_day_it_led_is_not_a_quoting_day(self):
+        # 12/16: KXNHLSEASONPPTS read "$21 a day quoting" with a lead on each of its 14 days
+        own = la.lead_records({"KXA": led(90.0, 14, rew=104.0, led_days=dec(3, 16))}, {})[0]["KXA"]
+        self.assertEqual(own["led_days"], dec(3, 16))
+        q = la.clean_days(raw(21.0), own)
+        self.assertEqual((q["clean"], q["led_n"], q["rew_day"]), (0, 14, None))
+        self.assertEqual(self.rec(q=q, own=own), (
+            la.WAIT, "0 days of quoting without a lead (it led on 14 of its last 14): 3 more "
+                     "before a read"))
+        # led on some: the reward is its other days', the last REW_DAYS of them
+        some = dict(own, led_days=["2026-12-10", "2026-12-15", "2026-12-16"])
+        r = raw(2.0)
+        r["daily"] = [[d, 30.0 if d in some["led_days"] else x] for d, x in r["daily"]]
+        q = la.clean_days(r, some)
+        self.assertEqual((q["clean"], q["led_n"]), (11, 3))
+        self.assertAlmostEqual(q["rew_day"], 2.0)
+        rec, why = self.rec(q=q, own=some)
+        self.assertEqual(rec, la.OPT_IN)
+        self.assertIn("quoted 14+ days, earns $2.00 a day on the days it did not lead, no losing "
+                      "lead on file", why)
+        thin = la.clean_days(dict(r, daily=[[d, 30.0 if d in some["led_days"] else 0.5]
+                                            for d, _x in r["daily"]]), some)
+        self.assertEqual(self.rec(q=thin, own=some), (
+            la.KEEP_OFF, "earns $0.50 a day quoting on the days it did not lead: little for a "
+                         "lead to add"))
 
 
 class TestBuild(unittest.TestCase):
@@ -190,8 +230,8 @@ class TestBuild(unittest.TestCase):
         "KXVOTES": {"verdict": "hold", "kind": "a roll-call count", "shape": shape("POLSTAT", "Clerk")},
         "KXNOSHAPE": {"verdict": "open"}}
     QUOTE = {"asof": "2026-12-16", "from": "2026-12-03", "series": {
-        "KXNHLPTS": Q_OK, "KXNHLGOALS": dict(Q_OK, rew_day=10.0), "KXSAGNOM": Q_OK,
-        "KXNOSHAPE": dict(Q_OK, span=1, censored=False, first="2026-12-16"), "KXVOTES": Q_OK}}
+        "KXNHLPTS": raw(), "KXNHLGOALS": raw(10.0), "KXSAGNOM": raw(),
+        "KXNOSHAPE": raw(days=dec(16, 16)), "KXVOTES": raw()}}
     LEDGER = {"KXNHLPTS": led(90.0, 14, rew=104.0), "KXBAFTANOM": led(-85.0, 9, rew=31.0),
               "KXRAINX": led(-500.0, 20, sources=("model",))}
 
@@ -240,8 +280,7 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(b["opt_in_new"], [])                 # it read OPT IN yesterday too
         self.assertEqual(b["units"][0]["first"], "2026-12-16")
         # two days on the lone series has its three days: WAIT -> OPT IN, a change worth a line
-        q = dict(self.QUOTE, series=dict(self.QUOTE["series"], KXNOSHAPE=dict(
-            Q_OK, span=3, censored=False, first="2026-12-16")))
+        q = dict(self.QUOTE, series=dict(self.QUOTE["series"], KXNOSHAPE=raw(days=dec(16, 18))))
         c = self.build(self.asks("KXNHLPTS", "KXNOSHAPE"), b["state"], day="2026-12-18", quote=q)
         self.assertEqual([u["key"] for u in c["changed"]], ["series:KXNOSHAPE"])
         m = c["changed"][0]["members"][0]

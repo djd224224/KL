@@ -23,11 +23,15 @@ THE RECOMMENDATION is a screen, in this order, a series at a time:
   KEEP OFF  an info-risk hold names it (never offered a lead);
   KEEP OFF  its own leads, its shape's, or the same contract off another
             source lost LOSS_BAR_USD or more with a fill, on the leads ledger;
-  WAIT      it has quoted under MIN_AGE_DAYS days (or no hourly day is on
-            file for it yet);
+  WAIT      it has under MIN_AGE_DAYS quoted days on which it did not lead
+            (or no hourly day is on file for it yet);
   KEEP OFF  it earns under MIN_REW_DAY a day quoting (the mean of its last
-            REW_DAYS quoted days): a lead has little to add there;
+            REW_DAYS such days): a lead has little to add there;
   OPT IN    otherwise.
+Days it led are left out of both (the ledger's lead days): its reward on a
+lead day is the lead's too, and the bar asks what it earns WITHOUT one. On
+12/16 KXNHLSEASONPPTS read $21 a day "quoting" with a lead on every one of
+its 14 days.
 
 What the screen rests on (measured 2026-12-17 on the leads ledger,
 10/28-12/16; rewards while leading are MODELLED and a ceiling, fills MEASURED
@@ -148,9 +152,10 @@ def quoting(status_dir: str, last_day: date, days: int = QUOTE_DAYS) -> dict:
     `days` ET days to `last_day`: {"asof": the newest day on file, "from": the
     oldest, "series": {S: {"first", "last", "span" (days from its first quoted
     day to asof, inclusive), "censored" (first == from: it may be older),
-    "quoted" (days with something resting), "rew_day" ($ a day, the mean of
-    its last REW_DAYS quoted days), "pool_day" and "mkts" (its last quoted
-    day's pool $ and markets resting)}}}. A day with no file is skipped."""
+    "quoted" (days with something resting), "daily" ([[day, $ of rewards]]
+    of its quoted days), "pool_day" and "mkts" (its last quoted day's pool $
+    and markets resting)}}}. A day with no file is skipped. clean_days()
+    adds the days it did not lead and its reward on them."""
     per: Dict[str, Dict[str, List[float]]] = {}
     have = []
     for i in range(days - 1, -1, -1):
@@ -179,13 +184,26 @@ def quoting(status_dir: str, last_day: date, days: int = QUOTE_DAYS) -> dict:
         q = sorted(d for d, a in dd.items() if a[2] > 0)
         if not s or not q:
             continue
-        tail = q[-REW_DAYS:]
         out["series"][s] = dict(
             first=q[0], last=q[-1], quoted=len(q), censored=q[0] == have[0],
             span=(asof - date.fromisoformat(q[0])).days + 1,
-            rew_day=sum(dd[d][0] for d in tail) / len(tail),
+            daily=[[d, dd[d][0]] for d in q],
             pool_day=dd[q[-1]][1], mkts=dd[q[-1]][2] / 24.0)
     return out
+
+
+def clean_days(q: Optional[dict], own: Optional[dict]) -> Optional[dict]:
+    """`q` (a series' quoting() facts) with "clean" (its quoted days on which
+    it did not lead), "led_n" (its quoted days on which it did, by the
+    ledger's lead days in `own`) and "rew_day" ($ a day, the mean of its last
+    REW_DAYS clean days; None with none)."""
+    if not q:
+        return None
+    led = set((own or {}).get("led_days") or ())
+    clean = [(d, r) for d, r in q.get("daily") or () if d not in led]
+    tail = clean[-REW_DAYS:]
+    return dict(q, clean=len(clean), led_n=len(q.get("daily") or ()) - len(clean),
+                rew_day=(sum(r for _d, r in tail) / len(tail)) if tail else None)
 
 
 def _tot(members: Dict[str, dict]) -> Optional[dict]:
@@ -201,15 +219,17 @@ def _tot(members: Dict[str, dict]) -> Optional[dict]:
 def lead_records(series_groups: Optional[dict], shapes: Dict[str, dict]) -> Tuple[dict, dict, dict]:
     """(by series, by shape key, by kin key) off the leads ledger's series
     totals (send_comp_lead_monitor.record()["groups"]["series"]): {net, rew,
-    fills_usd, n, days, last}; the shape and kin maps hold each member's. A
-    series that led off a model fair alone is another mechanism: left out."""
+    fills_usd, n, days, last, led_days (the days it led or a lead filled)};
+    the shape and kin maps hold each member's. A series that led off a model
+    fair alone is another mechanism: left out."""
     by_series, by_shape, by_kin = {}, {}, {}
     for s, g in (series_groups or {}).items():
         if set(g.get("sources") or ()) == {"model"}:
             continue
         r = dict(net=float(g.get("net") or 0.0), rew=float(g.get("rew") or 0.0),
                  fills_usd=float(g.get("fills_usd") or 0.0), n=int(g.get("n") or 0),
-                 days=int(g.get("days") or 0), last=g.get("last"))
+                 days=int(g.get("days") or 0), last=g.get("last"),
+                 led_days=sorted(g.get("daily") or ()))
         by_series[s] = r
         sk = imm_shape_join.shape_key((shapes.get(s) or {}).get("shape"))
         if sk is not None:
@@ -248,8 +268,9 @@ def _own_tail(own: Optional[dict]) -> str:
 def recommend(series: str, row: dict, q: Optional[dict], own: Optional[dict],
               shape_others: Optional[dict], kin_others: Optional[dict]) -> Tuple[str, str]:
     """(OPT IN / WAIT / KEEP OFF, why in a line) -- the module docstring's
-    screen. `shape_others` / `kin_others`: the lead record of the other
-    series of its shape / of the same contract off another source (_tot)."""
+    screen. `q`: its clean_days() facts. `shape_others` / `kin_others`: the
+    lead record of the other series of its shape / of the same contract off
+    another source (_tot)."""
     if (row or {}).get("verdict") == "hold":
         return KEEP_OFF, (f"an info-risk hold ({row.get('kind') or 'held'}): never offered a lead")
     if _lost(own):
@@ -262,14 +283,18 @@ def recommend(series: str, row: dict, q: Optional[dict], own: Optional[dict],
                           f"{kin_others['worst']} {_money(kin_others['worst_net'])}")
     if not q:
         return WAIT, "no quoting day on file for it yet"
-    if q["span"] < MIN_AGE_DAYS and not q["censored"]:
-        left = MIN_AGE_DAYS - q["span"]
-        return WAIT, (f"quoted {q['span']} day{'s' if q['span'] != 1 else ''} (since "
-                      f"{q['first'][5:]}): {left} more before a read")
+    off = " on the days it did not lead" if q["led_n"] else ""
+    if q["clean"] < MIN_AGE_DAYS:
+        left = MIN_AGE_DAYS - q["clean"]
+        n = f"{q['clean']} day{'s' if q['clean'] != 1 else ''}"
+        if q["led_n"]:
+            return WAIT, (f"{n} of quoting without a lead (it led on {q['led_n']} of its last "
+                          f"{q['quoted']}): {left} more before a read")
+        return WAIT, f"quoted {n} (since {q['first'][5:]}): {left} more before a read"
     if q["rew_day"] < MIN_REW_DAY:
-        return KEEP_OFF, f"earns ${q['rew_day']:,.2f} a day quoting: little for a lead to add"
+        return KEEP_OFF, f"earns ${q['rew_day']:,.2f} a day quoting{off}: little for a lead to add"
     days = f"{q['span']}{'+' if q['censored'] else ''} days"
-    return OPT_IN, (f"quoted {days}, earns ${q['rew_day']:,.2f} a day, no losing lead on file"
+    return OPT_IN, (f"quoted {days}, earns ${q['rew_day']:,.2f} a day{off}, no losing lead on file"
                     f"{_own_tail(own)}")
 
 
@@ -328,9 +353,10 @@ def build(asks: Dict[str, dict], shapes: Dict[str, dict], quote: dict,
         others = {k: v for k, v in shape_all.items() if k != s}
         kin = {k: v for k, v in (by_kin.get(kin_key(sk), {}) if sk is not None else {}).items()
                if k != s and k not in shape_all}
-        rec, why = recommend(s, row, qs.get(s), by_series.get(s), _tot(others), _tot(kin))
+        q = clean_days(qs.get(s), by_series.get(s))
+        rec, why = recommend(s, row, q, by_series.get(s), _tot(others), _tot(kin))
         u["members"].append(dict(series=s, kinds=live[s]["kinds"], paths=live[s]["paths"],
-                                 q=qs.get(s), own=by_series.get(s), rec=rec, why=why,
+                                 q=q, own=by_series.get(s), rec=rec, why=why,
                                  seen=live[s]["seen"], title=row.get("title") or ""))
         u["shape_rec"] = _tot(shape_all)
     new_state = {"v": 1, "day": day_iso, "units": {}}
