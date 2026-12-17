@@ -180,6 +180,9 @@ OWN_FILES: Tuple[str, ...] = (
     # the Fear & Greed fair (thread "fear-fair", 2026-12-15) and its CNN recorder's
     # directory: CNN's public JSON and the public perp, no key
     "fear_fair.json", "fear_record",
+    # the tornado count fair (thread "tornado-fair", 2026-12-17) and its record of SPC's
+    # page as each day's rebuild showed it: public pages, no key
+    "tornado_fair.json", "tornado_record",
     # the modules the running bot has loaded, with its pid (write_bot_modules,
     # 2026-12-16: kl_ship reads the PRIMARY's to decide a landing's restart)
     "bot_modules.json",
