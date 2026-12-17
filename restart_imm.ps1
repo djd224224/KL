@@ -107,6 +107,12 @@
 # nothing hidden, or a stale heartbeat, "no bot" is believed as before (a relaunch gap, a dead
 # bot: the launcher and the watchdog's job). And a hard kill is checked: a bot python still up
 # after its kill is exit 1, never a quiet exit 0.
+# THE COMMAND LINE WMI CAN'T READ (Jack 2026-12-17: "Build it"). Measured after the grant went
+# live (12/16 20:51Z): this shell may now stop the bot, but WMI still reads its command line
+# empty -- the bot runs above this shell's integrity level, which no permission entry lifts.
+# Every process read now fills an empty chain command line from a query-limited read
+# (imm_proc_cmdline.ps1, the read psutil makes), so the bot is visible here again; what still
+# reads empty after that is refused as above. Off: IMM_CMDLINE_FALLBACK=0.
 
 param(
     [switch]$Task,
@@ -129,6 +135,7 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 $Repo = 'C:\Users\jackd\Documents\KL'
+. (Join-Path $PSScriptRoot 'imm_proc_cmdline.ps1')    # THE COMMAND LINE WMI CAN'T READ
 $Instance = $Instance.ToLower()
 $SelfPath = $PSCommandPath
 $StatusDir = Join-Path $Repo ('run-logs\incentive-mm' + $(if ($Instance -eq 'a') { '' } else { "-$Instance" }))
@@ -224,6 +231,10 @@ function Read-ProcRows([string]$Filter) {
         try {
             $rows = @(Get-CimInstance Win32_Process -Filter $Filter -ErrorAction Stop)
             $script:ProcReadFailed = $false
+            # THE COMMAND LINE WMI CAN'T READ: an S4U chain's, filled from a query-limited read
+            if (Get-Command Add-QueryLimitedCommandLines -ErrorAction SilentlyContinue) {
+                $rows = @(Add-QueryLimitedCommandLines $rows)
+            }
             return $rows
         } catch {
             $err = "$($_.Exception.Message)".Trim()
@@ -322,10 +333,11 @@ function Get-UnseenBotWhy {
     if ($script:ProcReadFailed -or $hidden.Count -eq 0) { return $null }
     return ("! no incentive_mm python is visible from this shell, but the bot's heartbeat " +
             "(status_incentive_mm.json) is $age s old and python pid " +
-            (($hidden | ForEach-Object { $_.ProcessId }) -join ',') + " can't be read here: " +
-            "the bot runs where this shell can't see it (its task runs S4U, in session 0, and " +
-            "its chain has not granted this user access: imm_proc_access). Nothing was " +
-            "restarted. Run this from an elevated PowerShell.")
+            (($hidden | ForEach-Object { $_.ProcessId }) -join ',') + " has a command line this " +
+            "shell can't read, through WMI or the query-limited read (imm_proc_cmdline.ps1): its " +
+            "task runs S4U above this shell's integrity, and the chain has not granted this user " +
+            "access (a chain that has just started, or IMM_CHAIN_ACCESS=0 / " +
+            "IMM_CMDLINE_FALLBACK=0). Nothing was restarted. Run this from an elevated PowerShell.")
 }
 
 function Test-InWindow {

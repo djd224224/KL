@@ -11694,3 +11694,77 @@ Jack 2026-12-06: "build p5 and 7". P5 as the 12/03 intervention study put it: "E
 - **What it does not do:**
   - It never changes an existing series' defenses. Only the weekly score's overrides touch them, and only to put an edge defense into logging only.
   - The replay did not test a size cut instead of a stop, or a stop on adverse selection instead of P&L.
+
+### 2026-12-17 17:04Z — Charlotte joins the monthly snow fair (Jack: "fix" the KXCLTSNOWM-26DEC model-coverage gap)
+
+The family watch's model-coverage pass reported KXCLTSNOWM-26DEC FAIL-CLOSED:
+"no station for CLI code None in the writer's station table" -- the rules say
+"total snowfall in Charlotte, NC in December 2026", and that place had no
+station, so all 6 strikes (1-6 in) stood aside (programs from 12/18 04:00Z,
+$191/day). Added CLT to SNOW_STATIONS (Charlotte Douglas, NC_ASOS, US/Eastern)
+and "Charlotte, NC" / "Charlotte" to CITY_CODES. Kalshi's series page names
+the station: "KCLT, NWS climate report CLICLT". Checked live 12/17: IEM
+currents (16:52Z), the KCLT CLI (CLICLT from NWS Greenville-Spartanburg, month
+to date 0.0" through 12/16), and the airport's own ACIS snowfall -- 1939 on,
+no December day missing 1980-2025, so no threaded record. December totals
+1980-2025: over 1" in 4 of 46, over 2" in 3, never over 3" (max 2.9").
+Dry run 12/17 17:04Z (15 days left, NWS grid to day 7): P(December total >
+1/2/3/4/5/6 in) = 4.3 / 3.0 / 0.9 / 0.1 / 0.03 / 0.01%, against a book of
+2x16 / 1x15 / 1x14 / 1x12 / 1x12 / 1x12c. The model is the ten stations'
+(its leave-one-out fit never saw a Southern city: a modelled fair, not a
+measured one here). snow_monthly_fair is imported by the IMM's refresher
+thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
+
+## 2026-12-17 — KXNYEPRECIPNYC quotes against a fair: the precipitation amount family (Jack: "quote with fair")
+
+- **The market:** KXNYEPRECIPNYC-31DEC26-31DEC26-T0P25, one market: "the total precipitation at Central Park (KNYC) in NYC on December 31, 2026 is strictly greater than 0.25 inches" (The Weather Company's daily total, the rain-day family's source; a trace or a missing value is zero; exactly 0.25 is No). Program 12/17 21:01Z to 12/20 05:00Z; the family watch put it at ~$1.08/day (its estimate, not re-measured). Book 12/17: 10x20. The rain-day family (rain_wknd_fair) prices "greater than 0 inches" only and its fit does not carry to an amount, so this had no fair and no place on the list.
+- **The fair (`precip_amount_fair.py` -> `precip_amount_fair.json`, the bot's thread "precip-amount-fair" every 30 min):**
+  - While the day ends more than 264 hours out (past the National Blend's reach, the rain-day family's line): the station's climatology, the share of days over the threshold among the same day +/- 7 days in the 30 years before (ACIS, a missing day dropped). Central Park, Dec 24 - Jan 7 of 1996-2025: **70 of 450 days over 0.25 in = 15.6%**. A measurement of the past, not a forecast.
+  - Checked on other windows: 14.6% (+/- 14 days), 14.9% (50 years), 14.8% (100 years); December 31 alone 1996-2025: 4 of 30. The same record gives 173 of 450 days with 0.01 in or more (38.4%), the rain-day writer's own number for this day.
+  - Inside the forecast's reach: **nothing is priced** (Jack 12/15: "use forecast when its available (11 days), instead of any blending", and no amount fit on the Blend exists yet). For 12/31 that is from 12/21 05:00Z, after this program's end, so the whole listed program runs on the climatology. A renewed program inside 11 days stays unquoted until an amount fit is built.
+  - A market is priced only when its rules, strike fields and ticker all name the same station, day and threshold, the station is one of rain_wknd_fair's hand rows, and the threshold is above zero.
+- **The bot (`PRECIP_AMT_*`):** the series by name (`IMM_PRECIP_AMT_SERIES`, one list for the writer and the bot), admitted only while the file prices the market under 90 minutes old; safe-join; the bot's normal size and 5-90c band; a side follows the book within 10c of the fair and is capped at fair +/- 10c past it (bid <= 25c, ask >= 6c on 15.6); every rung, an exit too, stays within it. The ticker writes its day first (31DEC26; year first it read 2031-12-26). No shape lead (`NEW_FAMILY_PATHS`) until Jack opts it in.
+- **Fails closed:** no file, a file over 90 minutes old, an ACIS read that fails with no kept climatology (kept 7 days in the file), under 150 days of record, rules that do not parse: not admitted, quotes cancelled, a position rides.
+- **Off:** `IMM_PRECIP_AMT_FAMILY=0` (task-level restart).
+- **Tests:** test_precip_amount_fair (12); test_incentive_mm `TestPrecipAmountFamily` (6).
+
+## 2026-12-17 — The account-value guard counts the drop the bot's own book does not explain (Jack: "ensure botwide false alarm halt on 12/16 on 2 big fills doesnt happen again")
+
+- **What happened 12/16:** 16:16Z the bot bought 39,682 KXRPRESPRIMARY-28DE-TMAS at 6.3c and 42,605 28NM-TCAR at 4.6c ($4,460). 16:52-53Z a few thousand contracts printed there at 0.2-1.1c. Kalshi's positions value prices every position at its last trade, so both lots re-marked in one read: account $135,153 -> $131,841, $2,975 under the anchor. The guard cancelled 3,593 orders at 16:56Z; a restart cleared it at 17:43Z.
+- **The rule now (`IMM_ACCOUNT_DROP_OWN_BOOK`, on):** counted drop = the account's drop since the anchor, less the loss of the bot's own book since that anchor valued at Kalshi's last trade (realized + positions at last trade). The guard halts at a counted drop of `IMM_ACCOUNT_DROP_HALT` ($2,000).
+- **Bounds:**
+  - The own book excuses at most `IMM_DAILY_LOSS_LIMIT` minus the line ($6,000 live), so a drop of the loss limit halts whatever explains it. A loss limit at or under the line excuses nothing.
+  - A gain in the own book never tightens the guard.
+  - Fail closed: no baseline against the anchor (the roll-day this lands in; a baseline not taken inside `IMM_ACCOUNT_OWN_BASELINE_SECS`, 600), or last trades that cannot price the book (none read yet after a restart, or older than `IMM_ACCOUNT_OWN_STALE_SECS`, 900, with the re-read failing) = the whole drop counts.
+- **How it runs:** the balance check at the top of the cycle only flags a drop at the line; it is judged after that cycle's fills are booked (`_account_guard_decide`). Before a halt on what the own book leaves unexplained, every held market is read again (last trade, or the payout of a market Kalshi has settled and the bot has not booked) with the balance. What Kalshi paid on a settled market is kept (`_acct_paid`) until the bot books it (985 December settlements: booked a median 26 s after Kalshi's stamp, 5% over 2 minutes), and the anchor's baseline is taken on the same full read.
+- **State:** `acct_own_unreal0` (the own book's unrealized at last trade when the anchor was taken), `acct_own_realized` (its realized since), `acct_own_told`; all under the anchor's roll-day key, reset by the roll and `--clear-halt`. The measure survives a restart whole.
+- **What you see:** the risk line's "down $X of $2,000 halt" is the counted drop, with "[$D drop less $E the IMM's own book lost at Kalshi's last trade]" after it when anything is excused; the 7am digest's account row reads the same number. A drop past the line that is not halted sends one email per anchor ("... the IMM's own book explains $E: not halted"). The halt email adds the own book's line.
+- **Replay (a model: 5-minute marks, fills and settlements sinks against the bot's own account reads; 58 roll-days 10/19-12/16 with 100+ snapshots):** plain drop over $1,000 on 6 days (worst $1,757 on 11/28) besides the 12/16 trip; counted drop over $1,000 on 1 ($1,322 on 12/08: about $1,400 left the account in four minutes on 12/07, 19:02-19:06Z, with the own book flat; source not identified) and under $500 on the other 57. At the 12/16 trip the counted drop is $533 on the last trades the bot held and nothing on fresh ones.
+- **Off:** `IMM_ACCOUNT_DROP_OWN_BOOK=0` (the plain drop; task-level restart).
+- **Tests:** test_incentive_mm `TestAccountGuardOwnBook` (18); test_imm_risk_controls `test_the_account_row_reads_the_counted_drop`.
+
+## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
+
+- **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.
+- **The rule now (`IMM_ACCOUNT_DROP_TRANSFERS`, on):** counted drop = the account's drop since the anchor, less the cash taken out by transfer since that anchor, less what the own book explains of the rest (the section above; its $6,000 allowance and its bounds apply to what is left).
+- **What counts as taken out:**
+  - A withdrawal Kalshi lists as created after the anchor, in status `pending` or `applied`. `failed` and `returned` have their cash back and count nothing. Any other status counts nothing and is logged once.
+  - A move from the main account (subaccount 0) to a numbered subaccount, created after the anchor.
+  - Nothing else. A deposit, a move back in and a failed withdrawal's cash coming back raise the account value as before; they are not netted against cash taken out. A withdrawal's fee (zero on every one seen) is not counted.
+- **Measured:**
+  - A withdrawal's cash leaves at the request, while the record still reads `pending`: the second account's ACH withdrawal of $2,412.75 created 12:29:58Z 12/17 read `pending` at 17:05Z with cash at $0.00 and no fill, settlement or resting order since 11:00Z. One case. Its turn to `applied` was not seen; the nine older withdrawals there read `applied` with `finalized_ts` equal to `created_ts`.
+  - The main account has never had a withdrawal (0 listed 12/17), so the first one there is this rule's first live run.
+  - A move to a subaccount reads as a drop at once: $1,000 from the main account to subaccount 2 at 12:42:02Z 10/16 took the bot's account reading from $56,683 to $55,687 one cycle later.
+- **How it runs:** nothing is read while the plain drop is under the line. At the line the bot reads `/portfolio/withdrawals` and `/portfolio/subaccounts/transfers` (after the balance, every cycle while it stays there), and again after the second balance read before a halt. Every `IMM_ACCOUNT_OUT_REFRESH_SECS` (300) it reads them for the risk line.
+- **Fails closed, list by list:** a failed read keeps that list's last good figure for this anchor (persisted, so a restart keeps it); with no good read it leaves nothing out. A response without the list, or a list past 20 pages of 500, is a failed read. An anchor from before this code has no time stamp and leaves nothing out until the next anchor (the roll-day this lands in).
+- **State:** `acct_anchor_ts` (when the anchor was taken), `acct_out_wd`, `acct_out_mv` (dollars withdrawn / moved out since, at the last good read), `acct_out_told`; reset by the roll and `--clear-halt`.
+- **What you see:** the risk line's bracket reads "[$D drop less $O taken out of the account by transfer ...]"; the digest's account row says "less cash taken out by transfer". A drop at the line that did not halt because of it sends one email per anchor and amount ("account value down $D, $O of it taken out by transfer: not halted") — also the notice that cash left the account. The halt email and alert name the amount left out and no longer list a withdrawal as a cause.
+- **Not done — deposits (Jack's call):** a deposit still raises the account value, so it hides that much of a loss from this guard for the rest of the roll-day.
+  - Replay (a model: 5-minute marks, fills and settlements sinks against the bot's own account reads, each inflow placed where the reading stepped; 59 roll-days 10/18-12/16 with 100+ snapshots, 10 of them with a deposit or a move back in), with the cash that came in netted too and the own-book rule on top: the guard would have halted on 1 day.
+  - That day is the 11/07 roll-day: $2,092 came in ($1,000 deposited, $1,092 moved back from subaccounts) and the account still stood $338 under the anchor at 07:46Z 11/08, a $2,426 drop the own book explained none of (40 snapshots at the line).
+  - 12/12: the netted plain drop reached $2,520 and the own book explained all of it. 11/28: $1,929, of which $856 counted. The other 7 days stayed under $130.
+  - Days before 10/18 are not in the sinks. A first pass on the bot's every-cycle readings without the own-book rule read 4 of 14 days; two of the four were deposits made minutes apart placed on one step, an artifact.
+- **Other places a withdrawal reads as a loss:** the risk daemon's account-drop warning nets withdrawals only once `applied` (`pending` is left out there), and does not net subaccount moves. Warnings only; not changed here.
+- **Not covered:** cash moved to the perps (margin) account. No list of those moves is read here, and the main account holds no perps (`perps_equity` $0.00 in the 12/17 morning snapshot). Such a move would still read as a drop.
+- **Off:** `IMM_ACCOUNT_DROP_TRANSFERS=0` (a transfer out counts as a drop again; task-level restart).
+- **Tests:** test_incentive_mm `TestAccountGuardTransfers` (17); test_imm_risk_controls `test_the_account_row_leaves_out_cash_taken_out_by_transfer`.

@@ -101,6 +101,61 @@ class LogScanTests(unittest.TestCase):
         self.assertEqual(ev["lines"], 0)
         self.assertFalse(ev["alerts"])
 
+    def test_the_account_row_reads_the_counted_drop(self):
+        # ACCOUNT_DROP_OWN_BOOK (2026-12-17): "down $X" is the drop less what
+        # the IMM's own book lost at Kalshi's last trade; the plain drop sits
+        # in the bracket after it. 12/16's $2,975 was all the own book.
+        lines = [
+            _line("2026-10-03 07:00:00", "risk: account value $131,841 (anchor $134,815, down "
+                  "$0 of $2,000 halt) [$2,975 drop less $2,975 the IMM's own book lost at "
+                  "Kalshi's last trade] | P&L today $-2,762.00 of -$8,000 halt"),
+            _line("2026-10-03 08:00:00", "risk: account value $131,741 (anchor $134,815, down "
+                  "$400 of $2,000 halt) [$3,075 drop less $2,675 the IMM's own book lost at "
+                  "Kalshi's last trade] | P&L today $-2,700.00 of -$8,000 halt"),
+        ]
+        ev = _ev(lines)
+        self.assertEqual(ev["acct_worst"][0], 400.0)
+        self.assertEqual(rc.RISK_PNL_RE.search(lines[0]).group(1), "-2,762.00")   # still read past the bracket
+        ctx = _ctx(acct_value=131741.0, acct_anchor=134815.0)
+        ctx["caps"]["ACCOUNT_OWN_ALLOWANCE"] = 6000.0
+        g = _by(rc.build_rows(ev, ctx))["Account-value guard (balance guard)"]
+        self.assertEqual(g["status"], "SLACK")                          # 20% of the line
+        self.assertEqual(g["now"], "down $3,074 before the IMM's own book")
+        self.assertIn("less the IMM's own book's loss at Kalshi's last trade (up to $6,000)",
+                      g["impact"])
+        # without the allowance (the knob off, a loss limit under the line): as before
+        g = _by(rc.build_rows(ev, _ctx(acct_value=131741.0, acct_anchor=134815.0)))[
+            "Account-value guard (balance guard)"]
+        self.assertEqual(g["now"], "down $3,074")
+        self.assertNotIn("own book", g["impact"])
+        self.assertNotIn("taken out", g["impact"])
+
+    def test_the_account_row_leaves_out_cash_taken_out_by_transfer(self):
+        # ACCOUNT_DROP_TRANSFERS (2026-12-17, Jack: "withdrawals should not
+        # trigger halts, only PnL impact from trading"): a $5,000 withdrawal
+        # is not a drop; "down $X" stays the counted number
+        lines = [
+            _line("2026-10-03 07:00:00", "risk: account value $129,815 (anchor $134,815, down "
+                  "$0 of $2,000 halt) [$5,000 drop less $5,000 taken out of the account by "
+                  "transfer] | P&L today $+12.50 of -$8,000 halt"),
+            _line("2026-10-03 08:00:00", "risk: account value $128,515 (anchor $134,815, down "
+                  "$300 of $2,000 halt) [$6,300 drop less $5,000 taken out of the account by "
+                  "transfer and $1,000 the IMM's own book lost at Kalshi's last trade] | "
+                  "P&L today $-1,000.00 of -$8,000 halt"),
+        ]
+        ev = _ev(lines)
+        self.assertEqual(ev["acct_worst"][0], 300.0)
+        self.assertEqual(rc.RISK_PNL_RE.search(lines[1]).group(1), "-1,000.00")
+        ctx = _ctx(acct_value=128515.0, acct_anchor=134815.0)
+        ctx["caps"]["ACCOUNT_OWN_ALLOWANCE"] = 6000.0
+        ctx["caps"]["ACCOUNT_DROP_TRANSFERS"] = True
+        g = _by(rc.build_rows(ev, ctx))["Account-value guard (balance guard)"]
+        self.assertEqual(g["status"], "SLACK")                          # 15% of the line
+        self.assertEqual(g["now"], "down $6,300 before cash taken out and the IMM's own book")
+        self.assertIn("less cash taken out by transfer (withdrawals, moves to a subaccount), "
+                      "less the IMM's own book's loss at Kalshi's last trade (up to $6,000)",
+                      g["impact"])
+
     def test_risk_lines_give_the_worst_account_drop_and_scan_pnl(self):
         lines = [
             _line("2026-10-03 07:00:00", "risk: account value $25,000 (anchor $26,000, down "
@@ -529,6 +584,30 @@ class BotRiskLineContractTests(unittest.TestCase):
     def test_no_reading_leaves_the_account_part_out(self):
         line = self.imm.risk_line(None, -5.0, None)
         self.assertTrue(line.startswith("risk: P&L today $-5.00"))
+
+    def test_a_drop_the_own_book_explains_reads_as_the_counted_drop(self):
+        # ACCOUNT_DROP_OWN_BOOK (2026-12-17): a third item = what the own book
+        # explains; the digest keeps the counted drop, the bracket the plain one
+        line = self.imm.risk_line((131841.0, 134815.0, 2441.0), -2762.0, None)
+        self.assertIn("down $533 of", line)
+        self.assertIn("[$2,974 drop less $2,441 the IMM's own book lost", line)
+        ev = _ev([_line("2026-10-03 08:00:00", line)])
+        self.assertEqual(ev["acct_worst"][0], 533.0)
+        self.assertEqual(float(rc.RISK_PNL_RE.search(line).group(1).replace(",", "")), -2762.0)
+        # nothing explained = the line as it always read
+        self.assertEqual(self.imm.risk_line((131841.0, 134815.0, 0.0), -2762.0, None),
+                         self.imm.risk_line((131841.0, 134815.0), -2762.0, None))
+        self.assertEqual(self.imm.risk_line((131841.0, 134815.0, 0.0, 0.0), -2762.0, None),
+                         self.imm.risk_line((131841.0, 134815.0), -2762.0, None))
+        # ACCOUNT_DROP_TRANSFERS (2026-12-17): a fourth item = the cash taken
+        # out by transfer since the anchor, left out of the counted drop too
+        line = self.imm.risk_line((128515.0, 134815.0, 1000.0, 5000.0), -1000.0, None)
+        self.assertIn("down $300 of", line)
+        self.assertIn("[$6,300 drop less $5,000 taken out of the account by transfer and "
+                      "$1,000 the IMM's own book lost at Kalshi's last trade]", line)
+        ev = _ev([_line("2026-10-03 08:00:00", line)])
+        self.assertEqual(ev["acct_worst"][0], 300.0)
+        self.assertEqual(float(rc.RISK_PNL_RE.search(line).group(1).replace(",", "")), -1000.0)
 
 
 class P5DigestRowTests(unittest.TestCase):

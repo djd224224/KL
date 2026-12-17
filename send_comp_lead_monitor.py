@@ -58,6 +58,15 @@ pulled, etc"):
               of it, and is down for life; the IMM_LEAD_OFF_SERIES value that
               does it) and WATCH, every family, the events that lost most,
               and the lead sources (complement / book / model fair)
+  NEW FAMILY SHAPES ASKING TO LEAD  (Jack 2026-12-17: "give me a leads email
+              alert when a new family shape wants to lead, with a
+              recommendation") the series the opt-in rule stopped since the
+              report day began (imm_lead_asks: the bot's "takes none -- a new
+              family" lines), by shape, each with OPT IN / WAIT / KEEP OFF and
+              why, and the IMM_LEAD_NEW_FAMILY_OK value that opts the OPT INs
+              in. A shape asking for the first time is NEW: the section then
+              leads the email and the subject says "| N new shapes ask to lead
+              (K opt in)"; shapes shown before sit below the record
   THE DAY     the sections below, for the report's day
   NET         one sum: the reward the led markets accrued during their lead
               hours (the bot's own hourly estimate over the lead spans,
@@ -120,8 +129,9 @@ marks_<date>.jsonl's tail and book_depth/book_depth_<UTC date>_<run>.jsonl.gz
 (a day's is ~0.5 GB, scanned as bytes in ~1-2 min); for THE RECORD its
 lead_ledger, the settlements since 10/28, the newest position snapshot and the
 dashboard's markets_meta.json (imm_quoted_windows.now_values). Day files are
-read plain or .gz (imm_logfiles). No Kalshi reads, no orders; the one file it
-writes is its ledger day (not with --dry). Imports
+read plain or .gz (imm_logfiles). No Kalshi reads, no orders; the files it
+writes are its ledger day (not with --dry) and, once the scheduled email is
+out, the shapes it showed asking (lead_asks.json). Imports
 imm_quote_gaps first, like the other morning emails, so the launcher env and
 the alert credentials apply.
 
@@ -152,6 +162,7 @@ from datetime import date, datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_quote_gaps as _gaps  # noqa: F401,E402  (import side effects)
 import imm_logfiles  # noqa: E402  (plain or .gz day files: retention compresses at 35 days)
+import imm_lead_asks  # noqa: E402  (new family shapes asking to lead, 2026-12-17)
 import incentive_mm as imm  # noqa: E402
 from incentive_mm import log  # noqa: E402
 
@@ -1124,10 +1135,20 @@ def usd0(x: float) -> str:
     return "$0" if n == 0 else ("-$" if x < 0 else "+$") + f"{n:,}"
 
 
+def _tap_asks(lines, sink: list):
+    """The day-log lines as they are, the opt-in rule's ask lines kept in
+    `sink` on the way (one pass over the logs, not two)."""
+    for line in lines:
+        if imm_lead_asks.ASK_MARK in line:
+            sink.append(line)
+        yield line
+
+
 def build_report(day, now=None) -> dict:
     now = now or datetime.now(timezone.utc)
     a_ts, b_ts = day_window(day)
-    parsed = parse_leads(day_log_lines(a_ts), a_ts, b_ts)
+    ask_lines: list = []            # the opt-in rule's lines, off the same pass (lead_asks)
+    parsed = parse_leads(_tap_asks(day_log_lines(a_ts), ask_lines), a_ts, b_ts)
     leads = parsed["leads"]
     # the fills from a day before the window too: they retire the orders they
     # filled out, so the replay knows what rested ahead of a lead's order
@@ -1162,7 +1183,8 @@ def build_report(day, now=None) -> dict:
     value_fills(fills, {t: v[0] for t, v in vals.items()})
     ctx = dict(day=day.isoformat(), leads=leads, groups=parsed["groups"], fills=fills,
                hedges=hedges, est=est, now=now.isoformat(),
-               rewards=lead_rewards(leads, hourly), covered_until=covered, window_end=b_ts)
+               rewards=lead_rewards(leads, hourly), covered_until=covered, window_end=b_ts,
+               ask_lines=ask_lines)
     try:
         ctx["ahead"] = orders_ahead(leads, a_ts, b_ts)
     except Exception as e:                  # the rest of the email still goes out
@@ -1261,7 +1283,8 @@ def subject_for(ctx) -> str:
             more = len(rec["pulls"]) - 3
             life += (" | pull " + ", ".join(p["name"] for p in rec["pulls"][:3])
                      + (f" +{more}" if more > 0 else ""))
-    return (f"IMM leads {day:%m/%d}: net {usd0(T['net'])} ({', '.join(parts)}){life} | "
+    return (f"IMM leads {day:%m/%d}: net {usd0(T['net'])} ({', '.join(parts)}){life}"
+            f"{asks_subject(ctx.get('asks'))} | "
             f"{ctx['level']}" + (f": {short}" if short else ""))
 
 
@@ -1424,9 +1447,17 @@ def render_text(ctx) -> str:
            f"our model (\"fair\": {_fair_names(fair)}) or off the other "
            "markets in its event (\"complement\"). Being first in line earns most of that "
            "side's reward; the risk is getting filled.", ""]
+    asks = ctx.get("asks")
+    asks_first = bool(asks and (asks["new"] or asks["changed"]))    # an alert leads the email
+    if asks_first:
+        out += asks_text(asks)
     out += record_text(ctx.get("record"), ctx["day"])
     if ctx.get("record_error"):
         out += [f"THE RECORD: not built this morning ({ctx['record_error']}).", ""]
+    if not asks_first:
+        out += asks_text(asks)
+    if ctx.get("asks_error"):
+        out += [f"NEW FAMILIES ASKING TO LEAD: not read this morning ({ctx['asks_error']}).", ""]
     if ctx.get("record"):
         out += [f"THE DAY: {day:%a %m/%d}"]
     # THE MONEY, as one sum
@@ -2410,6 +2441,198 @@ def record_html(rec, day_iso: str, png) -> list:
     return h
 
 
+# ---- NEW FAMILY SHAPES ASKING TO LEAD (Jack 2026-12-17: "give me a leads
+# email alert when a new family shape wants to lead, with a recommendation").
+# imm_lead_asks holds the reading and the screen; this is the email's part.
+# A shape is NEW the first morning it asks: it then leads the email and the
+# subject counts it; a shape shown before goes below the record, in one table.
+
+ASKS_SAME_ROWS = 40             # the standing table shows this many shapes; the rest as one row
+REC_COLOR = {"OPT IN": GOOD, "WAIT": AMBER, "KEEP OFF": MUTED}
+ASKS_NOTE = (
+    "The recommendation is a screen, not a forecast. OPT IN = quoted "
+    f"{imm_lead_asks.MIN_AGE_DAYS}+ days without a lead, earns ${imm_lead_asks.MIN_REW_DAY:,.0f}+ a day on "
+    "them, and no "
+    f"lead record down ${imm_lead_asks.LOSS_BAR_USD:,.0f}+ with a fill -- its own, its shape's, or the same "
+    "contract's off another source; such a loss or an info-risk hold keeps it off. On the leads "
+    "ledger (10/28-12/16, measured 12/17) the 12 new-family series that passed before their first "
+    "lead never lost (+$119, $108 of it two NHL season-stat series); the 51 that did not lost "
+    "$426, all 9 losers among them: 8 lost $32-$166 in fills against $31 or less of rewards, and "
+    "5 led on their first quoted day. It does not show that a lead adds money: outside NHL the "
+    "passing leads had 1 fill, and rewards while leading are a ceiling. An ask = a market of the "
+    "series cleared the other lead checks and stopped at the opt-in rule (Jack 12/16); whether "
+    "its book would have led is not sampled.")
+
+
+def lead_asks(ctx) -> dict:
+    """The section's facts (imm_lead_asks.build): the opt-in rule's ask lines
+    since the report day began, each asker's shape, quoting and lead record,
+    its recommendation, and what is new against the shapes shown before.
+    Needs ctx["record"] for the lead records ("no_record" says it was None)."""
+    day = date.fromisoformat(ctx["day"])
+    rec = ctx.get("record")
+    a = imm_lead_asks.build(
+        imm_lead_asks.parse_asks(ctx.get("ask_lines") or (), day_window(day)[0]),
+        imm_lead_asks.load_shapes(imm.STATUS_DIR), imm_lead_asks.quoting(imm.STATUS_DIR, day),
+        rec["groups"]["series"] if rec else None, imm_lead_asks.load_state(imm.STATUS_DIR),
+        ctx["day"], tuple(imm.LEAD_NEW_FAMILY_OK))
+    a["no_record"] = rec is None
+    return a
+
+
+def asks_subject(a) -> str:
+    """" | 3 new shapes ask to lead (1 opt in)"; with none new, " | lead asks:
+    1 now opt in" when a shape shown before reaches OPT IN; else nothing."""
+    if not a:
+        return ""
+    n, k = len(a["new"]), len(a["opt_in_new"])
+    if n:
+        return (f" | {n} new shape{'s ask' if n != 1 else ' asks'} to lead"
+                + (f" ({k} opt in)" if k else ""))
+    return f" | lead asks: {k} now opt in" if k else ""
+
+
+def asks_switch(a) -> str:
+    """The IMM_LEAD_NEW_FAMILY_OK value with every OPT IN series added (a
+    prefix already there covers its series)."""
+    have = list(imm.LEAD_NEW_FAMILY_OK)
+    for s in a["opt_in"]:
+        if not s.startswith(tuple(have)):
+            have.append(s)
+    return ",".join(have)
+
+
+def _ask_rec(m) -> str:
+    return f"{m['was']} -> {m['rec']}" if m.get("was") and m["was"] != m["rec"] else m["rec"]
+
+
+def _ask_kinds(m) -> str:
+    return ", ".join(m["kinds"]) or "lead"
+
+
+def _ask_paths(m) -> str:
+    return ", ".join(imm_lead_asks.path_short(p) for p in m["paths"]) or "enroller"
+
+
+def _ask_quote(m) -> str:
+    q = m.get("q")
+    if not q:
+        return "no quoting day on file"
+    earns = ("no day without a lead yet" if q["rew_day"] is None else
+             f"${q['rew_day']:,.2f} a day" + (f" on its {q['clean']} without a lead" if q["led_n"] else ""))
+    return (f"{q['span']}{'+' if q['censored'] else ''} day{'' if q['span'] == 1 and not q['censored'] else 's'}"
+            f" quoted, {earns}, pool ${q['pool_day']:,.0f} a day on {q['mkts']:,.1f} markets")
+
+
+def _ask_own(m) -> str:
+    o = m.get("own")
+    if not o:
+        return "never led"
+    return (f"{usd0(o['net'])}: rewards {usd0(o['rew'])}, {o['n']} fill{'s' if o['n'] != 1 else ''} "
+            f"{usd0(o['fills_usd'])}; {o['days']} days, last {_md(o['last'])}")
+
+
+def _ask_shape_rec(u) -> str:
+    sr = u.get("shape_rec")
+    if not sr:
+        return "no lead of this shape on the ledger"
+    return (f"this shape's leads so far {usd0(sr['net'])} (rewards {usd0(sr['rew'])}, {sr['n']} fill"
+            f"{'s' if sr['n'] != 1 else ''} {usd0(sr['fills_usd'])}; {len(sr['series'])} series)")
+
+
+def _ask_counts(units) -> str:
+    """"OPT IN 1 (KXA), KEEP OFF 30, WAIT 25" over the units' series."""
+    by = defaultdict(list)
+    for u in units:
+        for m in u["members"]:
+            by[m["rec"]].append(m["series"])
+    bits = []
+    for r in ("OPT IN", "KEEP OFF", "WAIT"):
+        if by[r]:
+            bits.append(f"{r} {len(by[r])}" + (f" ({', '.join(sorted(by[r]))})" if r == "OPT IN" else ""))
+    return ", ".join(bits)
+
+
+def _ask_head(a) -> str:
+    nn, nc, nu = len(a["new"]), len(a["changed"]), len(a["units"])
+    return ((f"{nn} new" if nn else "none new") + (f", {nc} changed" if nc else "")
+            + f"; {nu} shape{'s' if nu != 1 else ''} ({a['n_series']} series) ask in all, and none "
+              f"leads until opted in")
+
+
+def asks_text(a) -> list:
+    """NEW FAMILY SHAPES ASKING TO LEAD for the plain-text part."""
+    if not a or not a["units"]:
+        return []
+    out = [f"NEW FAMILY SHAPES ASKING TO LEAD: {_ask_head(a)}"]
+    if a.get("first_run"):
+        out.append("  (this section's first morning: every shape asking reads NEW)")
+    for u in a["new"] + a["changed"]:
+        out.append(f"  {'NEW' if u['status'] == 'new' else 'CHANGED'}: {u['label']} -- {_ask_shape_rec(u)}")
+        for m in u["members"]:
+            out.append(f"    {_ask_rec(m)}: {m['series']} ({_ask_kinds(m)}; {_ask_paths(m)}): {m['why']}")
+    if a["same"]:
+        out.append(f"  STILL ASKING (shown before): {len(a['same'])} shape"
+                   f"{'s' if len(a['same']) != 1 else ''}: {_ask_counts(a['same'])}")
+    if a["opt_in"]:
+        out.append(f"  To opt in: IMM_LEAD_NEW_FAMILY_OK={asks_switch(a)} in run_incentive_mm.ps1, then "
+                   f"restart_imm.ps1 -Task (a prefix covers every series that starts with it).")
+    out.append("  " + ASKS_NOTE)
+    if a.get("no_record"):
+        out.append("  (the leads record was not built this morning: no lead record stands behind "
+                   "these reasons)")
+    return out + [""]
+
+
+def asks_html(a) -> list:
+    """NEW FAMILY SHAPES ASKING TO LEAD for the HTML part: the new and changed
+    shapes a series a row, then the shapes shown before in one table."""
+    if not a or not a["units"]:
+        return []
+    alert = bool(a["new"] or a["changed"])
+    h = [f'<h3 style="{S_H3}">New family shapes asking to lead</h3>',
+         f'<p style="{S_P}">' + (f'<b style="color:{AMBER}">' if alert else "<b>")
+         + _esc(_ask_head(a)[0].upper() + _ask_head(a)[1:]) + ".</b>"
+         + (" This section's first morning: every shape asking reads new." if a.get("first_run") else "")
+         + "</p>"]
+    rows = []
+    for u in a["new"] + a["changed"]:
+        tag = "NEW" if u["status"] == "new" else "CHANGED"
+        rows.append(f'<span style="color:{AMBER}">{tag}</span> {_esc(u["label"])}'
+                    f'<span style="font-weight:400;color:{MUTED}"> -- {_esc(_ask_shape_rec(u))}</span>')
+        for m in u["members"]:
+            rows.append([f"<b>{_esc(m['series'])}</b>" + _small(_esc(m.get("title") or "")),
+                         _esc(_ask_kinds(m)) + _small(_esc(_ask_paths(m))),
+                         _esc(_ask_quote(m)), _esc(_ask_own(m)),
+                         f'<b style="color:{REC_COLOR.get(m["rec"], INK)}">{_esc(_ask_rec(m))}</b>'
+                         + _small(_esc(m["why"]))])
+    if rows:
+        h.append(_tbl(["series", "asked for", "quoting", "its leads so far", "recommendation"], rows))
+    if a["same"]:
+        h.append(f'<p style="{S_P};margin-bottom:2px"><b>Still asking</b> (shown before): '
+                 f'{_esc(_ask_counts(a["same"]))}.</p>')
+        srows = []
+        for u in a["same"][:ASKS_SAME_ROWS]:
+            by = defaultdict(list)
+            for m in u["members"]:
+                by[m["rec"]].append(m["series"])
+            srows.append([_esc(u["label"]) + _small(f"asking since {_esc(_md(u['first']))}"),
+                          "<br>".join(f'<b style="color:{REC_COLOR.get(r, INK)}">{r}</b> '
+                                      + _esc(", ".join(by[r])) for r in ("OPT IN", "KEEP OFF", "WAIT")
+                                      if by[r])])
+        if len(a["same"]) > ASKS_SAME_ROWS:
+            srows.append([f"{len(a['same']) - ASKS_SAME_ROWS} more shapes", ""])
+        h.append(_tbl(["shape", "series, by recommendation"], srows))
+    if a["opt_in"]:
+        h.append(f'<p style="{S_P}">To opt in: <code>IMM_LEAD_NEW_FAMILY_OK={_esc(asks_switch(a))}</code> '
+                 f'in run_incentive_mm.ps1, then restart_imm.ps1 -Task. A prefix covers every series '
+                 f'that starts with it.</p>')
+    h.append(f'<p style="{S_NOTE}">{_esc(ASKS_NOTE)}'
+             + (" The leads record was not built this morning: no lead record stands behind these "
+                "reasons." if a.get("no_record") else "") + "</p>")
+    return h
+
+
 def render_html(ctx) -> str:
     """The email's HTML page: the same numbers as render_text, laid out like
     the cheap-side email -- the money as a table, what needs a look, then
@@ -2433,10 +2656,19 @@ def render_html(ctx) -> str:
          f'first in line earns most of that side\'s reward; the risk is getting filled. Status: '
          f'<b style="color:{LEVEL_COLOR.get(level, INK)}">{_esc(level)}</b>.</p>']
 
+    asks = ctx.get("asks")
+    asks_first = bool(asks and (asks["new"] or asks["changed"]))    # an alert leads the email
+    if asks_first:
+        h += asks_html(asks)
     h += record_html(ctx.get("record"), ctx["day"], ctx.get("chart"))
     if ctx.get("record_error"):
         h.append(f'<p style="{S_P}"><b style="color:{AMBER}">The record was not built this '
                  f'morning</b>: {_esc(ctx["record_error"])}.</p>')
+    if not asks_first:
+        h += asks_html(asks)
+    if ctx.get("asks_error"):
+        h.append(f'<p style="{S_P}"><b style="color:{AMBER}">New families asking to lead were '
+                 f'not read this morning</b>: {_esc(ctx["asks_error"])}.</p>')
     if ctx.get("record"):
         h.append(f'<h3 style="{S_H3}">The day: {day:%a %b} {day.day}</h3>')
 
@@ -2700,6 +2932,13 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001
         log(f"! leads chart not drawn ({e!r})".encode("ascii", "replace").decode("ascii"))
         ctx["chart"] = None
+    # NEW FAMILY SHAPES ASKING TO LEAD, each with a recommendation
+    try:
+        ctx["asks"] = lead_asks(ctx)
+    except Exception as e:  # noqa: BLE001  (the rest of the email still goes out, saying so)
+        log(f"! new-family lead asks not read ({e!r})".encode("ascii", "replace").decode("ascii"))
+        ctx["asks"] = None
+        ctx["asks_error"] = str(e)
     text, subject = render_text(ctx), subject_for(ctx)
     try:
         page = render_html(ctx)
@@ -2744,6 +2983,11 @@ def main(argv=None) -> int:
                 f.write(now_utc.isoformat())
         except OSError as e:
             log(f"! sent-marker not written ({e!r}); a re-run today would send again")
+        if ctx.get("asks"):             # the shapes this email showed are no longer NEW
+            try:
+                imm_lead_asks.save_state(imm.STATUS_DIR, ctx["asks"]["state"])
+            except OSError as e:
+                log(f"! lead asks state not written ({e!r}); tomorrow shows the same shapes as new")
         cutoff = today_et - timedelta(days=7)
         for old in glob.glob(os.path.join(imm.STATUS_DIR, "imm_comp_lead_monitor_sent_*.marker")):
             name = os.path.basename(old)[len("imm_comp_lead_monitor_sent_"):-len(".marker")]

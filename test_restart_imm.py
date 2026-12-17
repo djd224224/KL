@@ -439,7 +439,7 @@ class TestTheRestartRun(unittest.TestCase):
     def test_a_bot_this_shell_cannot_see_is_refused_not_called_gone(self):
         rc, log, p = self.run_main("main_unseen")
         self.assertEqual(rc, 1, p.stdout + p.stderr)
-        self.assertIn("python pid 164884 can't be read here", log)
+        self.assertIn("python pid 164884 has a command line this shell can't read", log)
         self.assertIn("Nothing was restarted", log)
         self.assertNotIn("nothing to kill", log)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_handoff_request.json")))
@@ -447,7 +447,7 @@ class TestTheRestartRun(unittest.TestCase):
     def test_task_mode_refuses_before_it_touches_the_task(self):
         rc, log, p = self.run_main("main_unseen_task")
         self.assertEqual(rc, 1, p.stdout + p.stderr)
-        self.assertIn("can't be read here", log)
+        self.assertIn("has a command line this shell can't read", log)
         # no hold written, no kill, no stop: holds.txt records every one of them
         self.assertFalse(os.path.exists(os.path.join(self.dir, "holds.txt")))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
@@ -478,6 +478,19 @@ class TestTheRestartRun(unittest.TestCase):
         rc, log, p = self.run_main("main_handoff")
         self.assertEqual(rc, 0, p.stdout + p.stderr)
         self.assertIn("bot exited and handed its book over", log)
+
+    def test_every_process_read_fills_what_wmi_cant_read(self):
+        """THE COMMAND LINE WMI CAN'T READ (2026-12-17): the S4U bot's command line reads empty
+        through WMI; Read-ProcRows fills it from the query-limited read (imm_proc_cmdline.ps1,
+        exercised on a real process by test_imm_proc_cmdline)."""
+        with open(SCRIPT, encoding="utf-8-sig") as f:
+            s = f.read()
+        self.assertIn(". (Join-Path $PSScriptRoot 'imm_proc_cmdline.ps1')", s)
+        body = s[s.index("function Read-ProcRows"):s.index("function Get-BotProcs")]
+        self.assertIn("$rows = @(Add-QueryLimitedCommandLines $rows)", body)
+        self.assertLess(s.index("imm_proc_cmdline.ps1')"), s.index("function Read-ProcRows"))
+        # every bot read goes through it: no other Win32_Process read of command lines
+        self.assertEqual(s.count("Get-CimInstance Win32_Process -Filter $Filter"), 1)
 
     def test_the_mirrors_start_outside_the_run_the_tests_call(self):
         with open(SCRIPT, encoding="utf-8-sig") as f:

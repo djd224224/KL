@@ -254,12 +254,25 @@ def start_grace(state: str, hb_ts, now_ts=None):
 
 
 def _ps(cmd: str) -> str:
+    # -ExecutionPolicy Bypass (2026-12-17): Windows PowerShell 5.1 runs Restricted on this box
+    # (PowerShell 7 is RemoteSigned), and pid_query dot-sources imm_proc_cmdline.ps1 -- refused
+    # without it, as every KL task's own powershell already passes
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-Command", cmd],
                            capture_output=True, text=True, timeout=45)
         return r.stdout.strip()
     except Exception:
         return ""
+
+
+# THE COMMAND LINE WMI CAN'T READ (Jack 2026-12-17: "Build it"). The bot's task runs S4U above
+# this probe's integrity level, so WMI reads its python's command line empty: from 12/15 22:55Z
+# to 12/17 16:15Z, 496 of this probe's 497 passes found no pid, and 488 called the live bot
+# "restarting" on its heartbeat alone. The query now fills an empty command line from a
+# query-limited read (imm_proc_cmdline.ps1, the read psutil makes).
+# Off: IMM_CMDLINE_FALLBACK=0.
+PROC_CMDLINE_PS1 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imm_proc_cmdline.ps1")
 
 
 def pid_query(instance: str) -> str:
@@ -271,8 +284,11 @@ def pid_query(instance: str) -> str:
         which = "$_.CommandLine -notmatch '\\s--instance[\\s=]+[b-z]\\b'"
     else:
         which = f"$_.CommandLine -match '\\s--instance[\\s=]+{instance}\\b'"
-    return ("(Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
-            "Where-Object { $_.CommandLine -like '*incentive_mm.py*' -and " + which + " } | "
+    return (f". '{PROC_CMDLINE_PS1}'; "
+            "$r = @(Get-CimInstance Win32_Process -Filter \"Name like '%python%'\"); "
+            "if (Get-Command Add-QueryLimitedCommandLines -ErrorAction SilentlyContinue) { "
+            "$r = @(Add-QueryLimitedCommandLines $r) }; "
+            "($r | Where-Object { $_.CommandLine -like '*incentive_mm.py*' -and " + which + " } | "
             "Select-Object -First 1).ProcessId")
 
 

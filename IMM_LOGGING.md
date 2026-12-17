@@ -898,6 +898,39 @@ each one's worst point in the day rather than its value at 7:00, an hour after
 the roll re-anchors them all. `imm_risk_controls.py` parses it with
 `RISK_ACCT_RE` / `RISK_PNL_RE` / `RISK_SCAN_RE`. Change the wording in both
 places; `test_imm_risk_controls.BotRiskLineContractTests` fails if they drift.
+
+Since 2026-12-17 (`ACCOUNT_DROP_OWN_BOOK`) the account part's `down $X of $L halt`
+is the COUNTED drop, the number the account-value guard halts on: the drop less
+what the bot's own book lost since the anchor at Kalshi's last trade (at most
+`DAILY_LOSS_LIMIT` minus the line). When that excuses $0.50 or more, the plain
+drop follows in a bracket:
+
+    risk: account value $131,841 (anchor $134,815, down $533 of $2,000 halt) [$2,974 drop less $2,441 the IMM's own book lost at Kalshi's last trade] | P&L today ...
+
+The same regexes read it (the bracket sits between the account part and the
+P&L part). State: `acct_own_unreal0` / `acct_own_realized` / `acct_own_told` in
+`imm_state.json`, beside `account_value_day_start`. Alert kind
+`balance_floor_own`: one email per anchor when a drop at the line did NOT halt
+because the own book explains it; `balance_floor` stays the halt.
+
+Also since 2026-12-17 (`ACCOUNT_DROP_TRANSFERS`) the counted drop leaves out the
+cash taken out of the account by transfer since the anchor: withdrawals from
+the moment Kalshi lists them (pending or applied; not failed or returned) and
+moves from the main account to a numbered subaccount. The bracket names it,
+alone or ahead of the own book's part:
+
+    risk: account value $128,515 (anchor $134,815, down $300 of $2,000 halt) [$6,300 drop less $5,000 taken out of the account by transfer and $1,000 the IMM's own book lost at Kalshi's last trade] | P&L today ...
+
+The figure is each list's last good read: fresh whenever the plain drop is at
+the line, every `IMM_ACCOUNT_OUT_REFRESH_SECS` (300) otherwise, so a withdrawal
+under the line can read as a drop for up to five minutes. A change logs
+`account guard: $X taken out of the account by transfer since the anchor
+(withdrawals $W, moves to a subaccount $M; was $P): left out of the drop`; a
+failed read logs `! account guard: <path> could not be read (...); $X from its
+last good read stands`. State: `acct_anchor_ts` / `acct_out_wd` / `acct_out_mv`
+/ `acct_out_told` in `imm_state.json`. Alert kind `balance_floor_out`: one
+email per anchor and amount when a drop at the line did NOT halt because the
+cash was taken out.
 The account part is missing when the floor check did not run that cycle or
 read nothing. The open-scan part is missing while the tier holds no book.
 

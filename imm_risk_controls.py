@@ -115,6 +115,8 @@ GATE_GUARDS = ("treasury_yield", "rain_monthly", "rain_period", "snow_monthly", 
                "cpi_fair", "cpi_far", "rt_fair", "rain_wknd",
                # the 2026-12-10 drought family, on the same path
                "drought_fair",
+               # the 2026-12-17 precipitation amount family (incentive_mm.precip_amt_gate)
+               "precip_amt",
                # the 2026-12-14 Pyth hit family (incentive_mm.hit_gate)
                "hit_fair",
                # the 2026-12-15 Fear & Greed family (incentive_mm.fear_gate, fair_file_gate)
@@ -167,7 +169,7 @@ GUARD_LABELS = {
     "gb_fair": "AAA gas (GasBuddy)", "ca_fair": "Carbon Arc", "dc_count": "data centers",
     "poke_fair": "Pokemon", "cpi_fair": "CPI", "cpi_far": "far CPI wave", "drought_fair": "drought", "hit_fair": "Pyth hit family", "fear_fair": "Fear & Greed", "rt_fair": "Rotten Tomatoes",
     "rain_wknd": "weekend rain", "resort_snow": "resort snow", "bway_fair": "Broadway",
-    "approve_fair": "RCP approval", "tmention_fair": "Trump mention rates",
+    "precip_amt": "precipitation amount", "approve_fair": "RCP approval", "tmention_fair": "Trump mention rates",
     "ercot_fair": "ERCOT peak", "lowt_fair": "low temps", "hight_fair": "high temps",
     "ytw_fair": "YouTube weekly", "yt1_fair": "YouTube #1", "nfl_fair": "NFL props",
     "rt_settled_off": "RT settled strikes",
@@ -584,7 +586,18 @@ def halt_rows(ev: dict, ctx: dict, tz) -> list:
             w_val = f"down {_money(worst[0])}"
             w_txt = (f"{w_val} ({worst[0] / lim:.0%}) {_when(worst[1], tz)}"
                      + _day_note(worst[1], ev["until"], tz))
+        # ACCOUNT_DROP_OWN_BOOK (2026-12-17): the risk line's "down $X" -- the
+        # worst reading here -- is the COUNTED drop, the account's drop less
+        # the IMM's own book's loss at Kalshi's last trade. "Now" is a plain
+        # balance read, so it says which it is.
+        own_allow = caps.get("ACCOUNT_OWN_ALLOWANCE") or 0.0
+        # ACCOUNT_DROP_TRANSFERS (2026-12-17): ...and less the cash taken out
+        # of the account by transfer since the anchor.
+        out_rule = bool(caps.get("ACCOUNT_DROP_TRANSFERS"))
+        before = " and ".join((["cash taken out"] if out_rule else [])
+                              + (["the IMM's own book"] if own_allow > 0 else []))
         n_txt = (f"{'down' if now_drop >= 0 else 'up'} {_money(abs(now_drop))}"
+                 + (f" before {before}" if before and now_drop > 0 else "")
                  if now_drop is not None else "n/a")
         if trips:
             impact = "; ".join(
@@ -596,6 +609,10 @@ def halt_rows(ev: dict, ctx: dict, tz) -> list:
             base = worst[0] if worst else now_drop
             status = _pct_status(max(base, 0.0) if base is not None else None, lim) or "SLACK"
             impact = ("cash + positions vs the 6am anchor"
+                      + (", less cash taken out by transfer (withdrawals, moves to a "
+                         "subaccount)" if out_rule else "")
+                      + (f", less the IMM's own book's loss at Kalshi's last trade "
+                         f"(up to {_money(own_allow)})" if own_allow > 0 else "")
                       + (f" (now {_money(value)} vs {_money(anchor)})"
                          if now_drop is not None else ""))
         rows.append(_row("HALT", name, status, f"{_money(lim)} drop/day", w_txt, n_txt,
