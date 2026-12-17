@@ -11715,6 +11715,19 @@ Dry run 12/17 17:04Z (15 days left, NWS grid to day 7): P(December total >
 measured one here). snow_monthly_fair is imported by the IMM's refresher
 thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
+## 2026-12-17 — KXNYEPRECIPNYC quotes against a fair: the precipitation amount family (Jack: "quote with fair")
+
+- **The market:** KXNYEPRECIPNYC-31DEC26-31DEC26-T0P25, one market: "the total precipitation at Central Park (KNYC) in NYC on December 31, 2026 is strictly greater than 0.25 inches" (The Weather Company's daily total, the rain-day family's source; a trace or a missing value is zero; exactly 0.25 is No). Program 12/17 21:01Z to 12/20 05:00Z; the family watch put it at ~$1.08/day (its estimate, not re-measured). Book 12/17: 10x20. The rain-day family (rain_wknd_fair) prices "greater than 0 inches" only and its fit does not carry to an amount, so this had no fair and no place on the list.
+- **The fair (`precip_amount_fair.py` -> `precip_amount_fair.json`, the bot's thread "precip-amount-fair" every 30 min):**
+  - While the day ends more than 264 hours out (past the National Blend's reach, the rain-day family's line): the station's climatology, the share of days over the threshold among the same day +/- 7 days in the 30 years before (ACIS, a missing day dropped). Central Park, Dec 24 - Jan 7 of 1996-2025: **70 of 450 days over 0.25 in = 15.6%**. A measurement of the past, not a forecast.
+  - Checked on other windows: 14.6% (+/- 14 days), 14.9% (50 years), 14.8% (100 years); December 31 alone 1996-2025: 4 of 30. The same record gives 173 of 450 days with 0.01 in or more (38.4%), the rain-day writer's own number for this day.
+  - Inside the forecast's reach: **nothing is priced** (Jack 12/15: "use forecast when its available (11 days), instead of any blending", and no amount fit on the Blend exists yet). For 12/31 that is from 12/21 05:00Z, after this program's end, so the whole listed program runs on the climatology. A renewed program inside 11 days stays unquoted until an amount fit is built.
+  - A market is priced only when its rules, strike fields and ticker all name the same station, day and threshold, the station is one of rain_wknd_fair's hand rows, and the threshold is above zero.
+- **The bot (`PRECIP_AMT_*`):** the series by name (`IMM_PRECIP_AMT_SERIES`, one list for the writer and the bot), admitted only while the file prices the market under 90 minutes old; safe-join; the bot's normal size and 5-90c band; a side follows the book within 10c of the fair and is capped at fair +/- 10c past it (bid <= 25c, ask >= 6c on 15.6); every rung, an exit too, stays within it. The ticker writes its day first (31DEC26; year first it read 2031-12-26). No shape lead (`NEW_FAMILY_PATHS`) until Jack opts it in.
+- **Fails closed:** no file, a file over 90 minutes old, an ACIS read that fails with no kept climatology (kept 7 days in the file), under 150 days of record, rules that do not parse: not admitted, quotes cancelled, a position rides.
+- **Off:** `IMM_PRECIP_AMT_FAMILY=0` (task-level restart).
+- **Tests:** test_precip_amount_fair (12); test_incentive_mm `TestPrecipAmountFamily` (6).
+
 ## 2026-12-17 — The account-value guard counts the drop the bot's own book does not explain (Jack: "ensure botwide false alarm halt on 12/16 on 2 big fills doesnt happen again")
 
 - **What happened 12/16:** 16:16Z the bot bought 39,682 KXRPRESPRIMARY-28DE-TMAS at 6.3c and 42,605 28NM-TCAR at 4.6c ($4,460). 16:52-53Z a few thousand contracts printed there at 0.2-1.1c. Kalshi's positions value prices every position at its last trade, so both lots re-marked in one read: account $135,153 -> $131,841, $2,975 under the anchor. The guard cancelled 3,593 orders at 16:56Z; a restart cleared it at 17:43Z.

@@ -115,6 +115,8 @@ GATE_GUARDS = ("treasury_yield", "rain_monthly", "rain_period", "snow_monthly", 
                "cpi_fair", "cpi_far", "rt_fair", "rain_wknd",
                # the 2026-12-10 drought family, on the same path
                "drought_fair",
+               # the 2026-12-17 precipitation amount family (incentive_mm.precip_amt_gate)
+               "precip_amt",
                # the 2026-12-14 Pyth hit family (incentive_mm.hit_gate)
                "hit_fair",
                # the 2026-12-15 Fear & Greed family (incentive_mm.fear_gate, fair_file_gate)
@@ -167,7 +169,7 @@ GUARD_LABELS = {
     "gb_fair": "AAA gas (GasBuddy)", "ca_fair": "Carbon Arc", "dc_count": "data centers",
     "poke_fair": "Pokemon", "cpi_fair": "CPI", "cpi_far": "far CPI wave", "drought_fair": "drought", "hit_fair": "Pyth hit family", "fear_fair": "Fear & Greed", "rt_fair": "Rotten Tomatoes",
     "rain_wknd": "weekend rain", "resort_snow": "resort snow", "bway_fair": "Broadway",
-    "approve_fair": "RCP approval", "tmention_fair": "Trump mention rates",
+    "precip_amt": "precipitation amount", "approve_fair": "RCP approval", "tmention_fair": "Trump mention rates",
     "ercot_fair": "ERCOT peak", "lowt_fair": "low temps", "hight_fair": "high temps",
     "ytw_fair": "YouTube weekly", "yt1_fair": "YouTube #1", "nfl_fair": "NFL props",
     "rt_settled_off": "RT settled strikes",
