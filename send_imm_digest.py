@@ -452,6 +452,10 @@ def risk_context(client, state, status, resting):
         "TOXIC_HALT", "TOXIC_PICKOFFS", "BREAKERS_ENABLED", "EVENT_FILL_HALT_CONTRACTS",
         "SCAN_FILL_HALT_CONTRACTS", "SCAN_MID_JUMP_CENTS", "SCAN_DRIFT_CENTS")}
     caps["TOXIC_HALT_MIN"] = (getattr(imm, "TOXIC_HALT_SECS", 1800.0) or 0) / 60.0
+    # the most of an account drop the IMM's own book may explain
+    # (ACCOUNT_DROP_OWN_BOOK, 2026-12-17); 0 = the plain drop
+    _own_allow = getattr(imm, "account_own_allowance", None)
+    caps["ACCOUNT_OWN_ALLOWANCE"] = _own_allow() if callable(_own_allow) else 0.0
     return {"caps": caps, "now": {
         "pnl_today": _f(st["pnl_today"]) if "pnl_today" in st else None,
         "scan_pnl": _f(st["scan_pnl_today"]) if "scan_pnl_today" in st else None,

@@ -584,7 +584,13 @@ def halt_rows(ev: dict, ctx: dict, tz) -> list:
             w_val = f"down {_money(worst[0])}"
             w_txt = (f"{w_val} ({worst[0] / lim:.0%}) {_when(worst[1], tz)}"
                      + _day_note(worst[1], ev["until"], tz))
+        # ACCOUNT_DROP_OWN_BOOK (2026-12-17): the risk line's "down $X" -- the
+        # worst reading here -- is the COUNTED drop, the account's drop less
+        # the IMM's own book's loss at Kalshi's last trade. "Now" is a plain
+        # balance read, so it says which it is.
+        own_allow = caps.get("ACCOUNT_OWN_ALLOWANCE") or 0.0
         n_txt = (f"{'down' if now_drop >= 0 else 'up'} {_money(abs(now_drop))}"
+                 + (" before the IMM's own book" if own_allow > 0 and now_drop > 0 else "")
                  if now_drop is not None else "n/a")
         if trips:
             impact = "; ".join(
@@ -596,6 +602,8 @@ def halt_rows(ev: dict, ctx: dict, tz) -> list:
             base = worst[0] if worst else now_drop
             status = _pct_status(max(base, 0.0) if base is not None else None, lim) or "SLACK"
             impact = ("cash + positions vs the 6am anchor"
+                      + (f", less the IMM's own book's loss at Kalshi's last trade "
+                         f"(up to {_money(own_allow)})" if own_allow > 0 else "")
                       + (f" (now {_money(value)} vs {_money(anchor)})"
                          if now_drop is not None else ""))
         rows.append(_row("HALT", name, status, f"{_money(lim)} drop/day", w_txt, n_txt,
