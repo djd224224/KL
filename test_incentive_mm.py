@@ -63590,15 +63590,60 @@ class TestFxEventFair(unittest.TestCase):
         self.assertTrue(imm.fx_event_series("KXGOLDEVENT"))
         self.assertTrue(imm.fx_event_series("KXUSDMXNEVENT"))
         self.assertFalse(imm.fx_event_series("KXBTCEVENT"))         # crypto's own gate
-        self.assertFalse(imm.fx_event_series("KX10YRRATEEVENT"))    # yields: no fair
+        self.assertFalse(imm.fx_event_series("KX10YRRATEEVENT"))    # 10Y / 5Y yields: no fair yet
         self.assertTrue(imm.fx_event_series("KXINXEVENT"))          # the S&P 500 (11/19)
+        # the 2Y / 30Y yields (Jack 2026-12-17: "quote these with a fair")
+        self.assertTrue(imm.fx_event_series("KX2YRRATEEVENT"))
+        self.assertTrue(imm.fx_event_series("KX30YRRATEEVENT"))
         self.assertEqual(imm.fair_gate_of("KXGOLDEVENT"), "fx event")
+        self.assertEqual(imm.fair_gate_of("KX2YRRATEEVENT"), "fx event")     # not the Treasury gate's
+        self.assertFalse(imm.treasury_gated_series("KX2YRRATEEVENT"))
         with mock.patch.object(imm, "FX_EVENT_FAIR", False):
             self.assertFalse(imm.fx_event_series("KXGOLDEVENT"))
-        self.assertEqual(len(imm.FX_EVENT_SERIES), 10)
+        self.assertEqual(len(imm.FX_EVENT_SERIES), 12)
         # the bot's gate covers what the fair prices
         import fx_event_fair
-        self.assertEqual(set(imm.FX_EVENT_SERIES), set(fx_event_fair.SERIES))
+        self.assertEqual(set(imm.FX_EVENT_SERIES), set(fx_event_fair.SERIES) | set(fx_event_fair.YIELD_SERIES))
+
+    def test_a_yield_strike(self):
+        """The yield events (Jack 2026-12-17): the gate names a yield's hold (a release window, the
+        tenor's freeze) where the FX ones read "jump hold"; the fair hold pull the same; its
+        strikes are one underlying's group (und:2YRRATE) moved off the bp risk view."""
+        t = "KX2YRRATEEVENT-13JAN270845-T440"
+        now = time.time()
+        r = {"p": 0.943, "sd": 26.34, "sig_d": 6.28}
+        imm._fx_event_state["snap"] = {
+            "checked_ts": now, "mode": "weekday",
+            "series": {"KX2YRRATEEVENT": {"spot": 4.817, "mid": 4.817, "mid_ts": now - 5,
+                                          "hold_until": now + 600,
+                                          "hold_why": "release window (to 08:45 ET)", "err": None}},
+            "markets": {t: {"series": "KX2YRRATEEVENT", "strike": 4.40, "p": 0.943, "margin": 0.0,
+                            "bid_max": 94, "ask_min": 95, "spot": 4.817, "spot_ts": now - 5,
+                            "t_days": 16.6, "hold_until": now + 600, "close_ts": now + 26 * 86400,
+                            "risk": r}}}
+        self.addCleanup(imm._fx_event_state.update, snap=None)
+        why, inp, caps = imm.fx_event_gate(t, now)
+        self.assertIn("KX2YRRATEEVENT release window (to 08:45 ET) (10m left)", why)
+        self.assertEqual((inp["reason"], caps), ("jump_hold", None))
+        with mock.patch.object(imm, "FX_EVENT_FAIR", True):
+            self.assertEqual(imm.fair_underlying_holds(now)["fx KX2YRRATEEVENT"],
+                             "KX2YRRATEEVENT release window (to 08:45 ET) (10m left)")
+        self.assertEqual(imm.fair_underlying_of(t), "fx KX2YRRATEEVENT")
+        # held no longer: quotes inside its limits
+        for k in ("series", "markets"):
+            for v in imm._fx_event_state["snap"][k].values():
+                v["hold_until"] = None
+        why, inp, caps = imm.fx_event_gate(t, now)
+        self.assertEqual((why, caps, inp["fair"]), ("", (94, 95), 94.3))
+        self.assertEqual(imm.fx_event_wave_limits(t, now), (94, 95))
+        # one underlying: und:2YRRATE / und:30YRRATE, moved off the bp view (units cancel)
+        self.assertEqual(imm.corr_groups(t), (("und:2YRRATE", 1),))
+        self.assertEqual(imm.corr_groups("KX30YRRATEEVENT-13JAN271315-T555"), (("und:30YRRATE", 1),))
+        self.assertEqual(imm.corr_und_view(t), (0.943, 26.34, 6.28))
+        nd = __import__("statistics").NormalDist()
+        x = nd.inv_cdf(0.943)
+        self.assertAlmostEqual(imm.corr_und_move_c(t, -1, 2.0),
+                               100 * (0.943 - nd.cdf(x - 2.0 * 6.28 / 26.34)), places=6)
 
     def test_gate_reasons_fail_closed(self):
         t, _d = self._t()
