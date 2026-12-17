@@ -859,6 +859,22 @@ while ($true) {
         ((Get-Date) - (Get-Item $handoff).LastWriteTime).TotalSeconds -lt 120) {
         $wait = 2
     }
+    # ONE LIVE BOT PER INSTANCE (Jack 2026-12-17: "Do this task here", on the
+    # single-instance guard; imm_single_instance.py). Code 88: the bot found
+    # another live bot holding this instance's lock and placed nothing. Retry
+    # in 60s, not 30; after 3 refusals in a row this launcher exits -- it is a
+    # second chain, and the bot holding the lock has a launcher of its own.
+    # Takes effect when the launcher itself starts (restart_imm.ps1 -Task).
+    if ($code -eq 88) {
+        $script:Refused = 1 + [int]$script:Refused
+        if ($script:Refused -ge 3) {
+            Add-LogLine $log "$(Get-Date -Format u) launcher: bot refused $($script:Refused) times in a row (another live IMM bot holds this instance's lock); this launcher exits"
+            exit 88
+        }
+        $wait = 60
+    } else {
+        $script:Refused = 0
+    }
     Add-LogLine $log "$(Get-Date -Format u) launcher: bot exited (code $code); restarting in ${wait}s"
     Start-Sleep -Seconds $wait
 }
