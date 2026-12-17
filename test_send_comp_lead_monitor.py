@@ -1220,5 +1220,179 @@ class TestRecord(unittest.TestCase):
         self.assertIn("| pull KXBAD | OK",
                       " ".join(str(email.message_from_string(msg)["Subject"]).split()))
 
+def ask_line(t, series, kind="book lead", paths="league auto (league_auto_series.json)", d=29):
+    return (f"2026-10-{d} {t}Z [IMM] {kind}: {series} takes none -- a new family ({paths}) leads "
+            f"only once Jack opts it in (IMM_LEAD_NEW_FAMILY_OK)\n")
+
+
+class TestLeadAsks(unittest.TestCase):
+    """NEW FAMILY SHAPES ASKING TO LEAD (Jack 2026-12-17: "give me a leads
+    email alert when a new family shape wants to lead, with a recommendation"):
+    the opt-in rule's log lines, by shape, each with a call; a shape asking
+    for the first time leads the email and the subject."""
+
+    LED = {"groups": {"series": {"KXPTS": dict(net=90.0, rew=104.0, fills_usd=-14.0, n=14, days=30,
+                                               last="2026-10-28", sources={"book"})}}}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="imm_lead_asks_email_test_")
+        for target, attr, value in ((imm, "STATUS_DIR", self.d),
+                                    (imm, "LEAD_NEW_FAMILY_OK", ("KXOLD",))):
+            p = mock.patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        sh = lambda contract, src: {"category": "Sports", "contract": contract, "sources": [src],  # noqa: E731
+                                    "frequency": "one_off", "strikes": ["greater"]}
+        with open(os.path.join(self.d, "info_risk_verdicts.json"), "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "series": {
+                "KXPTS": {"verdict": "open", "title": "Season <Points>", "shape": sh("STAT", "NHL")},
+                "KXNOM": {"verdict": "open", "title": "Nominees", "shape": sh("NOM", "SAG")}}}, f)
+        for day, rows in (("2026-10-27", [("KXPTS", 5.0), ("KXTHIN", 0.2)]),
+                          ("2026-10-28", [("KXPTS", 5.0), ("KXTHIN", 0.2)]),
+                          ("2026-10-29", [("KXPTS", 5.0), ("KXTHIN", 0.2), ("KXNOM", 2.0)])):
+            self.hourly(day, rows)
+
+    def hourly(self, day, rows):
+        p = os.path.join(self.d, cm.imm_lead_asks.HOURLY_SUBDIR)
+        os.makedirs(p, exist_ok=True)
+        with open(os.path.join(p, day + ".csv"), "w", encoding="utf-8", newline="") as f:
+            f.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\n")
+            for s, rew in rows:
+                f.write(f"{s},0,{rew},100.0,1.0,48.0,1.0\n")
+
+    def ctx(self, d=29, series=("KXPTS", "KXNOM", "KXTHIN")):
+        ctx = TestHtml._ctx(TestHtml())
+        ctx["day"] = f"2026-10-{d}"
+        kinds = {"KXNOM": ("ladder / complement lead", "awards auto (awards_extra_series.json)")}
+        ctx["ask_lines"] = [ask_line(f"06:00:0{i}", s, *kinds.get(s, ()), d=d)
+                            for i, s in enumerate(series)]
+        ctx["asks"] = cm.lead_asks(dict(ctx, record=self.LED))
+        return ctx
+
+    def test_the_lines_ride_the_one_pass_over_the_day_log(self):
+        with open(os.path.join(self.d, "incentive-mm-2026-10-29.log"), "w", encoding="utf-8") as f:
+            f.write(lead("06:00:00") + ask_line("06:00:01", "KXPTS") + lead("06:30:00", px=58))
+        ctx = cm.build_report(date(2026, 10, 29), now=datetime(2026, 10, 30, 11, 55, tzinfo=timezone.utc))
+        self.assertEqual(ctx["ask_lines"], [ask_line("06:00:01", "KXPTS")])
+        self.assertEqual(ctx["leads"][("KXK-30-JDON", "ask")]["px"], 58)     # the leads as before
+        sink = []
+        self.assertEqual(list(cm._tap_asks(["a\n", ask_line("06:00:01", "KXB"), "b\n"], sink)),
+                         ["a\n", ask_line("06:00:01", "KXB"), "b\n"])
+        self.assertEqual(sink, [ask_line("06:00:01", "KXB")])
+
+    def test_a_new_shape_leads_the_email_and_the_subject(self):
+        ctx = self.ctx()
+        subject, text, page = cm.subject_for(ctx), cm.render_text(ctx), cm.render_html(ctx)
+        self.assertTrue(subject.endswith(" | 3 new shapes ask to lead (1 opt in) | OK"), subject)
+        for s in ("NEW FAMILY SHAPES ASKING TO LEAD: 3 new; 3 shapes (3 series) ask in all, and "
+                  "none leads until opted in",
+                  "(this section's first morning: every shape asking reads NEW)",
+                  "  NEW: Sports / STAT, NHL, one_off, strikes greater -- this shape's leads so far "
+                  "+$90 (rewards +$104, 14 fills -$14; 1 series)",
+                  "    OPT IN: KXPTS (book lead; league auto): quoted 3+ days, earns $5.00 a day, no "
+                  "losing lead on file; its own leads +$90: 14 fills -$14 against $104 of rewards "
+                  "while leading (a ceiling: ahead only if the lead itself earned 14%+ of it)",
+                  "    WAIT: KXNOM (ladder / complement lead; awards auto): quoted 1 day (since 10-29): "
+                  "2 more before a read",
+                  "  NEW: KXTHIN (no shape read yet) -- no lead of this shape on the ledger",
+                  "    KEEP OFF: KXTHIN (book lead; league auto): earns $0.20 a day quoting: little "
+                  "for a lead to add",
+                  "  To opt in: IMM_LEAD_NEW_FAMILY_OK=KXOLD,KXPTS in run_incentive_mm.ps1, then "
+                  "restart_imm.ps1 -Task",
+                  "The recommendation is a screen, not a forecast."):
+            self.assertIn(s, text)
+        self.assertLess(text.index("NEW FAMILY SHAPES ASKING TO LEAD"), text.index("NET +$44.50"))
+        for s in ("New family shapes asking to lead</h3>", f'<b style="color:{cm.GOOD}">OPT IN</b>',
+                  f'<b style="color:{cm.AMBER}">WAIT</b>', "Season &lt;Points&gt;",
+                  "<code>IMM_LEAD_NEW_FAMILY_OK=KXOLD,KXPTS</code>",
+                  "+$90: rewards +$104, 14 fills -$14; 30 days, last Oct 28",
+                  "3+ days quoted, $5.00 a day, pool $100 a day on 2.0 markets",
+                  "1 day quoted, $2.00 a day", "never led"):
+            self.assertIn(s, page)
+        self.assertNotIn("Season <Points>", page)
+        self.assertLess(page.index("New family shapes asking to lead"), page.index("What needs a look"))
+        self.assertTrue(text.isascii() and page.isascii())
+
+    def test_shown_once_it_sits_below_and_a_changed_call_comes_back(self):
+        cm.imm_lead_asks.save_state(self.d, self.ctx()["asks"]["state"])
+        ctx = self.ctx()                                   # the same morning again: nothing new
+        subject, text, page = cm.subject_for(ctx), cm.render_text(ctx), cm.render_html(ctx)
+        self.assertNotIn("ask to lead", subject)
+        self.assertNotIn("lead asks", subject)
+        self.assertIn("NEW FAMILY SHAPES ASKING TO LEAD: none new; 3 shapes (3 series) ask in all", text)
+        self.assertIn("  STILL ASKING (shown before): 3 shapes: OPT IN 1 (KXPTS), KEEP OFF 1, WAIT 1", text)
+        self.assertNotIn("  NEW:", text)
+        self.assertIn("IMM_LEAD_NEW_FAMILY_OK=KXOLD,KXPTS", text)      # the standing reminder
+        self.assertIn("<b>Still asking</b> (shown before)", page)
+        self.assertIn("asking since Oct 29", page)
+        # two days on, KXNOM has its three quoted days: WAIT -> OPT IN, back in the subject
+        for day in ("2026-10-30", "2026-10-31"):
+            self.hourly(day, [("KXPTS", 5.0), ("KXTHIN", 0.2), ("KXNOM", 2.0)])
+        ctx = self.ctx(d=31)
+        subject, text = cm.subject_for(ctx), cm.render_text(ctx)
+        self.assertTrue(subject.endswith(" | lead asks: 1 now opt in | OK"), subject)
+        self.assertIn("NEW FAMILY SHAPES ASKING TO LEAD: none new, 1 changed; 3 shapes", text)
+        self.assertIn("  CHANGED: Sports / NOM, SAG, one_off, strikes greater", text)
+        self.assertIn("    WAIT -> OPT IN: KXNOM (ladder / complement lead; awards auto): quoted 3 days, "
+                      "earns $2.00 a day", text)
+        self.assertIn("IMM_LEAD_NEW_FAMILY_OK=KXOLD,KXNOM,KXPTS", text)
+        self.assertIn("WAIT -&gt; OPT IN", cm.render_html(ctx))
+        # one new shape reads in the singular
+        ctx = self.ctx(d=31, series=("KXPTS", "KXNOM", "KXTHIN", "KXFRESH"))
+        self.assertIn(" | 1 new shape asks to lead (1 opt in) | OK", cm.subject_for(ctx))
+
+    def test_nothing_asking_nothing_said(self):
+        ctx = self.ctx(series=())
+        self.assertEqual(ctx["asks"]["units"], [])
+        self.assertEqual(cm.asks_text(ctx["asks"]), [])
+        self.assertEqual(cm.asks_html(ctx["asks"]), [])
+        self.assertNotIn("ASKING TO LEAD", cm.render_text(ctx))
+        self.assertTrue(cm.subject_for(ctx).endswith("hedges +$3) | OK"))
+        ctx["asks"] = None                                 # ...and a report built without it
+        self.assertNotIn("asking to lead", cm.render_html(ctx))
+        self.assertTrue(cm.subject_for(ctx).endswith("hedges +$3) | OK"))
+        # an opted-in prefix asks no more
+        with mock.patch.object(imm, "LEAD_NEW_FAMILY_OK", ("KXPTS", "KXNOM", "KXTHIN")):
+            self.assertEqual(self.ctx()["asks"]["units"], [])
+
+    def test_main_remembers_the_shapes_only_once_the_scheduled_email_is_out(self):
+        base = self.ctx()
+        del base["asks"]
+        sent = {}
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.update(body=body, subject=subject, html=html)
+                return True
+
+        state = os.path.join(self.d, cm.imm_lead_asks.STATE_FILE)
+        with mock.patch.object(cm, "build_report", side_effect=lambda *a, **k: dict(base)), \
+                mock.patch.object(cm, "low_priority"), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            self.assertEqual(cm.main(["--dry"]), 0)
+            self.assertFalse(os.path.exists(state))
+            self.assertEqual(cm.main(["--test"]), 0)
+            self.assertFalse(os.path.exists(state))
+            self.assertIn(" | 3 new shapes ask to lead (1 opt in) | OK", sent["subject"])
+            self.assertIn("NEW FAMILY SHAPES ASKING TO LEAD: 3 new", sent["body"])
+            self.assertIn("New family shapes asking to lead</h3>", sent["html"])
+            self.assertEqual(cm.main([]), 0)                # the scheduled run
+            self.assertTrue(os.path.exists(state))
+            again = cm.lead_asks(dict(base, record=None))
+            self.assertEqual((len(again["new"]), len(again["same"])), (0, 3))
+            # a reading that fails leaves the rest of the email to go, saying so
+            sent.clear()
+            with mock.patch.object(cm, "lead_asks", side_effect=ValueError("bad file")):
+                self.assertEqual(cm.main(["--test"]), 0)
+            self.assertIn("NEW FAMILIES ASKING TO LEAD: not read this morning (bad file).", sent["body"])
+            self.assertIn("were not read this morning</b>: bad file.", sent["html"])
+            self.assertTrue(sent["subject"].endswith("| OK"))
+
+
 if __name__ == "__main__":
     unittest.main()
