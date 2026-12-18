@@ -324,7 +324,8 @@ def _weather_events(family: str, path: str, member: Callable[[str], bool],
             g["settle_secs"] = NEVER_READ_SETTLE_SECS
             out.append(g)
         elif st.get("error") == "no station":
-            why = (unmapped.get(str(st.get("code"))) or {}).get("why")
+            # (snow_monthly_fair's own reason rides the event, 2026-12-17)
+            why = (unmapped.get(str(st.get("code"))) or {}).get("why") or st.get("why")
             out.append(_gap(family, ev, ts, "closed",
                             f"no station for CLI code {st.get('code')!r} in the "
                             f"writer's station table"
@@ -350,6 +351,8 @@ def check_snow_monthly(progs: Dict[str, dict], now_ts: float) -> List[dict]:
     return _weather_events(
         "Monthly snow (snow_monthly_fair)", imm.SNOW_MONTHLY_FILE,
         lambda t: imm.snow_monthly_series(_series(t)), progs, now_ts,
+        "the writer maps a new city from the settlement dashboard's station list "
+        "when every check passes (retried every 6h); when one cannot, "
         "add the city to snow_monthly_fair CITY_CODES + SNOW_STATIONS and "
         "restart (restart_imm.ps1)")
 

@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date, datetime, timedelta, timezone
 
 import precip_amount_fair as pa
@@ -186,6 +187,91 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(rain_wknd_fair.STATIONS["NYC"], ("KNYC", 5))
         self.assertEqual(pa.parse_market(market())["sid"], "KNYC")
         self.assertEqual(pa.SERIES, ("KXNYEPRECIPNYC",))
+
+
+class TestSiblings(unittest.TestCase):
+    """Jack 2026-12-17: "make sibling precip, snow, and tornado series autoquote too"."""
+
+    XT = "KXXMASPRECIPCHI-25DEC27-25DEC27-T0P5"
+    XRULES = ("If the total precipitation at Chicago O'Hare (KORD) in Chicago on December 25, 2027 "
+              "is strictly greater than 0.5 inches, then the market resolves to Yes.")
+
+    def sib(self, **over):
+        m = {"ticker": self.XT, "event_ticker": "KXXMASPRECIPCHI-25DEC27-25DEC27",
+             "rules_primary": self.XRULES, "strike_type": "greater", "floor_strike": 0.5,
+             "close_time": "2027-12-26T05:59:00Z"}
+        m.update(over)
+        return m
+
+    def test_a_series_named_like_this_one_is_the_family_s(self):
+        for s_ in ("KXNYEPRECIPNYC", "KXXMASPRECIPCHI", "KXJULY4PRECIPDC"):
+            self.assertTrue(pa.is_series(s_), s_)
+        # other contracts' names: the precipitation-day counts, the rain lines, a period total
+        for s_ in ("KXPRECIPDAYSWEEKDAYS", "KXPRECIPNIGHTSWEEKENDS", "KXRAINNYE", "KXRAINNYCM",
+                   "KXSKPRECPERIOD", "KXNYEPRECIP", "PRECIPNYC", ""):
+            self.assertFalse(pa.is_series(s_), s_)
+        with mock.patch.object(pa, "SERIES_RE", None):                    # the switch
+            self.assertFalse(pa.is_series("KXXMASPRECIPCHI"))
+            self.assertTrue(pa.is_series("KXNYEPRECIPNYC"))
+
+    def test_a_sibling_market_is_priced_on_the_same_terms(self):
+        st = {"NYC": ("KNYC", 5), "ORD": ("KORD", 6)}
+        got = pa.parse_market(self.sib(), st)
+        self.assertEqual((got["sid"], got["lst"], got["day"], got["x"]),
+                         ("KORD", 6, date(2027, 12, 25), 0.5))
+        for bad in (self.sib(floor_strike=0.25),                          # the strike field
+                    self.sib(ticker="KXXMASPRECIPCHI-24DEC27-24DEC27-T0P5"),      # the day
+                    self.sib(ticker="KXRAINXMASCHI-25DEC27-25DEC27-T0P5"),        # another family's name
+                    self.sib(rules_primary=self.XRULES.replace("(KORD)", "(KBUF)"))):  # no such station
+            self.assertIsNone(pa.parse_market(bad, st))
+
+    def test_the_writer_reads_the_feed_s_siblings_and_only_them(self):
+        asked = []
+
+        def get_json(path, params):
+            asked.append(params["series_ticker"])
+            return {"markets": [self.sib()] if params["series_ticker"] == "KXXMASPRECIPCHI" else []}
+        out = pa.list_markets(get_json, ("kxxmasprecipchi", "KXRAINNYE", "KXNYEPRECIPNYC",
+                                         "KXXMASPRECIPCHI"))
+        self.assertEqual(asked, ["KXNYEPRECIPNYC", "KXXMASPRECIPCHI"])
+        self.assertEqual([m["ticker"] for m in out], [self.XT])
+
+    def test_a_station_of_the_dashboard_s_list_needs_no_hand_row(self):
+        import twc_stations
+        rows = [{"icao": "KORD", "name": "Chicago (O'Hare)", "tz": "America/Chicago"},
+                {"icao": "KNYC", "name": "New York City", "tz": "America/New_York"},
+                {"icao": "KBUF", "name": "Buffalo", "tz": "America/New_York"},
+                {"icao": "PHNL", "name": "Honolulu", "tz": "Pacific/Honolulu"},
+                {"icao": "KDJT", "name": "West Palm Beach", "tz": "America/New_York"}]
+        with mock.patch.object(twc_stations, "stations", return_value=rows):
+            st = pa._stations()
+            self.assertEqual((st["BUF"], st["PHNL"]), (("KBUF", 5), ("PHNL", 10)))
+            self.assertEqual(st["DJT"], ("KPBI", 5))                      # a hand row wins
+            got = pa.parse_market(self.sib(rules_primary=self.XRULES.replace("(KORD)", "(KBUF)")))
+            self.assertEqual(got["sid"], "KBUF")
+            with mock.patch.object(pa, "AUTO_STATIONS", False):
+                self.assertNotIn("BUF", pa._stations())
+        with mock.patch.object(twc_stations, "stations", side_effect=RuntimeError("down")):
+            self.assertIn("NYC", pa._stations())                          # the hand rows stand
+            self.assertNotIn("BUF", pa._stations())
+
+    def test_a_series_that_only_shares_the_name_is_reported_foreign(self):
+        other = {"ticker": "KXMONTHPRECIPNYC-27JAN-T3", "rules_primary":
+                 "If the total precipitation in New York City in January 2027 is above 3 inches..."}
+        self.assertEqual(pa.foreign_series([market(), self.sib(), other]), ["KXMONTHPRECIPNYC"])
+        # one market that reads as this contract keeps the series the family's, priced or not
+        self.assertEqual(pa.foreign_series([other, dict(self.sib(), ticker="KXMONTHPRECIPNYC-X")]), [])
+        tmp = tempfile.mkdtemp(prefix="pa_sib_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        out = os.path.join(tmp, "p.json")
+        pa.write_files(out, lambda p_, q: {"markets": [other] if q["series_ticker"] != "KXNYEPRECIPNYC"
+                                           else [market()]},
+                       now=NOW, fetch=lambda sid, day: record(day), stations=STATIONS,
+                       extra_series=("KXMONTHPRECIPNYC",))
+        with open(out, encoding="utf-8") as f:
+            js = json.load(f)
+        self.assertEqual(js["foreign_series"], ["KXMONTHPRECIPNYC"])
+        self.assertEqual(list(js["markets"]), [T])
 
 
 if __name__ == "__main__":

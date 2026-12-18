@@ -21344,7 +21344,8 @@ _CONFIG_CODE_KNOBS = (
     "RESORT_SNOW_ENABLE", "RESORT_SNOW_TOL_CENTS", "RESORT_SNOW_WEAK_TOL_CENTS",
     "RESORT_SNOW_TTL_MIN", "RESORT_SNOW_DRY_MIN", "RESORT_SNOW_CAP",
     # the precipitation amount family (2026-12-17); model knobs in precip_amount_fair.py
-    "PRECIP_AMT_FAMILY", "PRECIP_AMT_SERIES", "PRECIP_AMT_TTL_MIN", "PRECIP_AMT_TOL_CENTS",
+    "PRECIP_AMT_FAMILY", "PRECIP_AMT_SERIES", "PRECIP_AMT_SERIES_RE_SPEC",
+    "TORNADO_SERIES_RE_SPEC", "PRECIP_AMT_TTL_MIN", "PRECIP_AMT_TOL_CENTS",
     "PRECIP_AMT_REFRESH_SECS",
     "RESORT_SNOW_MAX_POSITION", "RESORT_SNOW_CUTOFF_FROM_CLOSE_MIN",
     "RESORT_SNOW_SIZE_MULT",                     # x3 ladder (Jack 2026-10-22: "3x")
@@ -26026,9 +26027,30 @@ PRECIP_AMT_FILE = os.environ.get(
 _precip_amt_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "why": ""}
 
 
+# SIBLING SERIES (Jack 2026-12-17: "make sibling precip, snow, and tornado series
+# autoquote too"): a series named like the family's own -- KX<DAY>PRECIP<CITY>,
+# PRECIP_AMT_SERIES_RE; KXPRECIPDAYS... and the KXRAIN... lines are other contracts
+# and do not match -- is the family's too. Nothing else changes: it is admitted only
+# while precip_amount_fair prices the MARKET (its rules, strike fields and ticker all
+# reading as this contract, its station on the settlement source's own list), and the
+# writer learns of it from the programs feed (refresh_universe's _precip_amt_feed). A
+# series that only shares the name -- its open markets do not read as this contract at
+# all (the writer's "foreign_series") -- is let go to whatever other family knows it.
+# IMM_PRECIP_AMT_SERIES_RE="" names no sibling.
+PRECIP_AMT_SERIES_RE_SPEC = os.environ.get("IMM_PRECIP_AMT_SERIES_RE",
+                                           r"KX[A-Z0-9]+PRECIP[A-Z0-9]+")
+PRECIP_AMT_SERIES_RE = (re.compile(PRECIP_AMT_SERIES_RE_SPEC)
+                        if PRECIP_AMT_SERIES_RE_SPEC else None)
+
+
 def precip_amt_series(series: str) -> bool:
-    """A precipitation amount series (PRECIP_AMT_SERIES) while the family is on."""
-    return PRECIP_AMT_FAMILY and (series or "").upper() in PRECIP_AMT_SERIES
+    """A precipitation amount series while the family is on: PRECIP_AMT_SERIES, or a
+    sibling by name (PRECIP_AMT_SERIES_RE)."""
+    s_ = (series or "").upper()
+    return PRECIP_AMT_FAMILY and (
+        s_ in PRECIP_AMT_SERIES
+        or (bool(PRECIP_AMT_SERIES_RE and PRECIP_AMT_SERIES_RE.fullmatch(s_))
+            and s_ not in _precip_amt_state.get("foreign", ())))
 
 
 def load_precip_amt_fair() -> int:
@@ -26038,7 +26060,11 @@ def load_precip_amt_fair() -> int:
     if n >= 0:
         try:
             with open(PRECIP_AMT_FILE, encoding="utf-8") as f:
-                _precip_amt_state["why"] = str((json.load(f) or {}).get("why_not") or "")[:200]
+                _js = json.load(f) or {}
+            _precip_amt_state["why"] = str(_js.get("why_not") or "")[:200]
+            # sibling-named series the writer read and found to be another contract
+            _precip_amt_state["foreign"] = frozenset(
+                str(x).upper() for x in (_js.get("foreign_series") or []))
         except (OSError, ValueError):
             _precip_amt_state["why"] = ""
     return n
@@ -30492,9 +30518,28 @@ TORNADO_FILE = os.environ.get(
 _tornado_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "why": ""}
 
 
+# SIBLING SERIES (Jack 2026-12-17: "make sibling precip, snow, and tornado series
+# autoquote too"): a series with TORNADO in its name (TORNADO_SERIES_RE) is the family's
+# too, on the same terms -- admitted only while tornado_fair prices the MARKET, which it
+# does only for this contract under another name (the same rules sentence and ticker
+# shape, rules that name SPC's page). A state's, a year's or an EF-scale count is another
+# contract: unpriced, so never admitted. The writer learns of a sibling from the programs
+# feed (refresh_universe's _tornado_feed). A series that only shares the name -- its open
+# markets do not read as this contract at all (the writer's "foreign_series") -- is let go,
+# so the name never takes a series from another family. IMM_TORNADO_SERIES_RE="" names no
+# sibling.
+TORNADO_SERIES_RE_SPEC = os.environ.get("IMM_TORNADO_SERIES_RE",
+                                        r"KX[A-Z0-9]*TORNADO[A-Z0-9]*")
+TORNADO_SERIES_RE = re.compile(TORNADO_SERIES_RE_SPEC) if TORNADO_SERIES_RE_SPEC else None
+
+
 def tornado_series(series: str) -> bool:
-    """KXTORNADO while the family is on."""
-    return TORNADO_FAMILY and (series or "").upper() in TORNADO_SERIES
+    """KXTORNADO, or a sibling by name (TORNADO_SERIES_RE), while the family is on."""
+    s_ = (series or "").upper()
+    return TORNADO_FAMILY and (
+        s_ in TORNADO_SERIES
+        or (bool(TORNADO_SERIES_RE and TORNADO_SERIES_RE.fullmatch(s_))
+            and s_ not in _tornado_state.get("foreign", ())))
 
 
 def _tornado_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
@@ -30516,7 +30561,11 @@ def load_tornado_fair() -> int:
     if n >= 0:
         try:
             with open(TORNADO_FILE, encoding="utf-8") as f:
-                _tornado_state["why"] = str((json.load(f) or {}).get("why_not") or "")[:200]
+                _js = json.load(f) or {}
+            _tornado_state["why"] = str(_js.get("why_not") or "")[:200]
+            # sibling-named series the writer read and found to be another contract
+            _tornado_state["foreign"] = frozenset(
+                str(x).upper() for x in (_js.get("foreign_series") or []))
         except (OSError, ValueError):
             _tornado_state["why"] = ""
     return n
@@ -42329,6 +42378,10 @@ class IncentiveMarketMaker:
         self._rain_monthly_extra: Set[str] = set()
         # ...and the snow monthlies seen there (snow_monthly_fair.SERIES)
         self._snow_series: Set[str] = set()
+        # ...and the precipitation amount and tornado count series seen there
+        # (2026-12-17: siblings by name; their writers read them as extra_series)
+        self._precip_amt_feed: Set[str] = set()
+        self._tornado_feed: Set[str] = set()
         self._resort_series: Set[str] = set()
         self._gb_fair_stood: Set[str] = set()     # GasBuddy state-gas stand-asides
         self._dc_stood: Set[str] = set()          # data center count stand-asides
@@ -51393,6 +51446,23 @@ class IncentiveMarketMaker:
                 log(f"{self.tag} snow-monthly series in the feed: "
                     f"{','.join(sorted(_sn))}")
             self._snow_series = _sn
+            # ...and the precipitation amount and tornado count siblings
+            # (2026-12-17), the same way: each writer prices what parses as its
+            # own contract and nothing else
+            _pa = {series_of(t) for t in _wfeed if PRECIP_AMT_FAMILY and (
+                series_of(t) in PRECIP_AMT_SERIES or bool(
+                    PRECIP_AMT_SERIES_RE and PRECIP_AMT_SERIES_RE.fullmatch(series_of(t))))}
+            if _pa - self._precip_amt_feed - PRECIP_AMT_SERIES:
+                log(f"{self.tag} precipitation amount siblings in the feed: "
+                    f"{','.join(sorted(_pa - PRECIP_AMT_SERIES))}")
+            self._precip_amt_feed = _pa
+            _tn = {series_of(t) for t in _wfeed if TORNADO_FAMILY and (
+                series_of(t) in TORNADO_SERIES or bool(
+                    TORNADO_SERIES_RE and TORNADO_SERIES_RE.fullmatch(series_of(t))))}
+            if _tn - self._tornado_feed - TORNADO_SERIES:
+                log(f"{self.tag} tornado count siblings in the feed: "
+                    f"{','.join(sorted(_tn - TORNADO_SERIES))}")
+            self._tornado_feed = _tn
             # ...and every resort-named series (2026-10-22): the resort
             # writer maps a new one, and its "mapped" list enrolls it
             _rs = {series_of(t) for t in _wfeed if resort_snow_candidate(series_of(t))}
@@ -64661,7 +64731,9 @@ class IncentiveMarketMaker:
                 while True:
                     delay = max(60, TORNADO_REFRESH_SECS)
                     try:
-                        n_ev, n_mk, why = tornado_fair.write_files(TORNADO_FILE, get_json)
+                        n_ev, n_mk, why = tornado_fair.write_files(
+                            TORNADO_FILE, get_json,
+                            extra_series=tuple(sorted(self._tornado_feed)))
                         load_tornado_fair()
                         now_ = (n_ev, n_mk, why)
                         if last != now_:
@@ -65686,7 +65758,9 @@ class IncentiveMarketMaker:
                 while True:
                     delay = max(60, PRECIP_AMT_REFRESH_SECS)
                     try:
-                        n_ev, n_mk, why = precip_amount_fair.write_files(PRECIP_AMT_FILE, get_json)
+                        n_ev, n_mk, why = precip_amount_fair.write_files(
+                            PRECIP_AMT_FILE, get_json,
+                            extra_series=tuple(sorted(self._precip_amt_feed)))
                         load_precip_amt_fair()
                         now_ = (n_ev, n_mk, why)
                         if last != now_:
@@ -66386,7 +66460,8 @@ class IncentiveMarketMaker:
                    if CPI_FAR_CLAMP else "OFF (IMM_CPI_FAR_CLAMP=0)"))
         if PRECIP_AMT_FAMILY:
             load_precip_amt_fair()
-            log(f"precipitation amount (2026-12-17): {', '.join(sorted(PRECIP_AMT_SERIES))} by "
+            log(f"precipitation amount (2026-12-17): {', '.join(sorted(PRECIP_AMT_SERIES))} "
+                f"and siblings named {PRECIP_AMT_SERIES_RE_SPEC or '(none)'} by "
                 f"name, safe-join, normal size and band, while "
                 f"{os.path.basename(PRECIP_AMT_FILE)} prices the market under "
                 f"{PRECIP_AMT_TTL_MIN}m old ({len(_precip_amt_state['markets'])} priced now; "
@@ -66405,7 +66480,8 @@ class IncentiveMarketMaker:
                 f"before its window; every rung within {DROUGHT_TOL_CENTS}c of the fair")
         if TORNADO_FAMILY:
             load_tornado_fair()
-            log(f"tornado count (2026-12-17): KXTORNADO by name, safe-join, normal size and "
+            log(f"tornado count (2026-12-17): KXTORNADO and siblings named "
+                f"{TORNADO_SERIES_RE_SPEC or '(none)'} by name, safe-join, normal size and "
                 f"band, while {os.path.basename(TORNADO_FILE)} prices the market under "
                 f"{TORNADO_TTL_MIN}m old ({len(_tornado_state['markets'])} priced now; thread "
                 f"tornado-fair every {TORNADO_REFRESH_SECS}s; nothing on the writer's holds: "

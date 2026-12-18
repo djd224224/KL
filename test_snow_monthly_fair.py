@@ -294,5 +294,206 @@ class TestWriter(unittest.TestCase):
             self.assertEqual(len(calls), 5)                       # the hour
 
 
+# ---- AUTO STATIONS (Jack 2026-12-17: "make sibling precip, snow, and tornado series
+# autoquote too"): made-up dashboard rows, IEM records and climate reports
+TWC = [{"icao": "KSLC", "name": "Salt Lake City", "tz": "America/Denver"},
+       {"icao": "KORD", "name": "Chicago (O'Hare)", "tz": "America/Chicago"},
+       {"icao": "KMDW", "name": "Chicago (Midway)", "tz": "America/Chicago"},
+       {"icao": "KCLT", "name": "Charlotte", "tz": "America/New_York"},
+       {"icao": "KSGF", "name": "Springfield", "tz": "America/Chicago"},
+       {"icao": "PHNL", "name": "Honolulu", "tz": "Pacific/Honolulu"}]
+IEM = {"SLC": [{"id": "SLC", "state": "UT", "network": "WFO", "online": True,
+                "latitude": 40.77, "longitude": -111.95, "name": "Salt Lake City"},
+               {"id": "SLC", "state": "UT", "network": "UT_ASOS", "online": True,
+                "latitude": 40.78, "longitude": -111.97, "name": "SALT LAKE CITY INTL"}],
+       "SGF": [{"id": "SGF", "state": "MO", "network": "MO_ASOS", "online": True,
+                "latitude": 37.24, "longitude": -93.39, "name": "SPRINGFIELD"}]}
+
+
+def _reports(*rows):
+    """Climate report rows (valid, snow, snow_month), oldest first."""
+    return [{"valid": v, "snow": s_, "snow_month": m} for v, s_, m in rows]
+
+
+GOOD_CLI = _reports(("2026-12-08", 0.4, 5.4), ("2026-12-09", "T", 5.4), ("2026-12-10", "M", "M"))
+
+
+class TestAutoStations(unittest.TestCase):
+    def setUp(self):
+        for d in (smf.AUTO_SPECS, smf.AUTO_UNRESOLVED, smf._AUTO_PLACE):
+            d.clear()
+            self.addCleanup(d.clear)
+        p = mock.patch.object(smf, "AUTO_STATIONS", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.cli = GOOD_CLI
+        self._real = smf.resolve_station          # (one test swaps the module's)
+
+    def resolve(self, place, secondary="", now=DEC, iem=None):
+        return self._real(place, secondary, now, rows=TWC,
+                                   iem_fn=lambda c: (IEM if iem is None else iem).get(c, []),
+                                   cli_fn=lambda icao, y: self.cli)
+
+    def test_a_city_on_the_dashboard_list_with_every_check_passing(self):
+        spec, why = self.resolve("Salt Lake City")
+        self.assertEqual(why, "")
+        self.assertEqual({k: spec[k] for k in ("code", "icao", "iem", "net", "lat", "lon", "tz", "auto")},
+                         {"code": "SLC", "icao": "KSLC", "iem": "SLC", "net": "UT_ASOS",
+                          "lat": 40.78, "lon": -111.97, "tz": "America/Denver", "auto": True})
+        # the market's own station sentence, when it has one, must name the same station
+        self.assertIsNotNone(self.resolve(
+            "Salt Lake City", "The weather station for this market is Salt Lake City "
+            "International Airport, Utah (KSLC; NWS climate report CLISLC).")[0])
+        spec, why = self.resolve("Salt Lake City", "... (KOGD; NWS climate report CLIOGD).")
+        self.assertIsNone(spec)
+        self.assertIn("KOGD", why)
+
+    def test_a_hand_row_wins(self):
+        spec, why = self.resolve("Charlotte, NC")                 # no IEM row needed
+        self.assertEqual((spec["code"], spec["name"], spec.get("auto")),
+                         ("CLT", "Charlotte Douglas Intl", None))
+        spec, why = self.resolve("Charlotte, SC")                 # ...but its state is checked
+        self.assertIsNone(spec)
+        self.assertIn("is in NC", why)
+
+    def test_a_station_the_list_no_longer_names_is_resolved_again(self):
+        import twc_stations
+        calls = []
+
+        def res(place, secondary, now):
+            calls.append(place)
+            return self.resolve(place)
+        self.assertEqual(smf.auto_code("Salt Lake City", "", DEC, res), "SLC")
+        with mock.patch.object(twc_stations, "stations", return_value=TWC):
+            self.assertEqual(smf.auto_code("Salt Lake City", "", DEC, res), "SLC")
+        with mock.patch.object(twc_stations, "stations", return_value=[]):      # unreadable
+            self.assertEqual(smf.auto_code("Salt Lake City", "", DEC, res), "SLC")
+        self.assertEqual(calls, ["Salt Lake City"])
+        moved = [dict(r, icao="KOGD") if r["icao"] == "KSLC" else r for r in TWC]
+        with mock.patch.object(twc_stations, "stations", return_value=moved):
+            self.assertIsNone(smf.auto_code(
+                "Salt Lake City", "", DEC,
+                lambda p_, s_, n: self._real(p_, s_, n, rows=moved, iem_fn=lambda c: [],
+                                             cli_fn=lambda i, y: GOOD_CLI)))
+        self.assertNotIn("SLC", smf.AUTO_SPECS)
+        self.assertIn("Salt Lake City", smf.AUTO_UNRESOLVED)
+
+    def test_what_stands_aside(self):
+        for place, word in (("Chicago", "no one station"),         # O'Hare and Midway
+                            ("Buffalo", "no one station"),         # not on the list
+                            ("Honolulu", "outside the lower 48"),
+                            ("Springfield, IL", "is in MO")):      # the list's is Missouri's
+            spec, why = self.resolve(place)
+            self.assertIsNone(spec, place)
+            self.assertIn(word, why)
+        self.assertIsNone(smf.resolve_station("Salt Lake City", "", DEC, rows=[])[0])   # no list
+        # the IEM does not have it as one online ASOS station
+        off = {"SLC": [dict(IEM["SLC"][1], online=False)]}
+        self.assertIn("no one online ASOS", self.resolve("Salt Lake City", iem=off)[1])
+        self.assertIn("no one online ASOS", self.resolve("Salt Lake City", iem={})[1])
+
+        def boom(code):
+            raise RuntimeError("down")
+        self.assertIn("could not be read", smf.resolve_station(
+            "Salt Lake City", "", DEC, rows=TWC, iem_fn=boom, cli_fn=lambda i, y: GOOD_CLI)[1])
+
+    def test_the_climate_report_must_carry_snowfall(self):
+        # an afternoon's preliminary report has none: an earlier one of the window is enough
+        self.assertIsNotNone(self.resolve("Salt Lake City")[0])
+        self.cli = _reports(("2026-12-08", "M", "M"), ("2026-12-09", "M", "M"))
+        self.assertIn("carry no snowfall", self.resolve("Salt Lake City")[1])
+        self.cli = _reports(("2026-11-20", 0.4, 5.4))             # weeks old
+        self.assertIn("no climate report in the last", self.resolve("Salt Lake City")[1])
+        self.cli = []
+        self.assertIn("no climate report in the last", self.resolve("Salt Lake City")[1])
+
+    def test_resolved_once_and_retried_only_after_a_while(self):
+        calls = []
+
+        def res(place, secondary, now):
+            calls.append(place)
+            return (None, "nope") if place == "Buffalo" else self.resolve(place)
+        self.assertEqual(smf.auto_code("Salt Lake City", "", DEC, res), "SLC")
+        self.assertEqual(smf.auto_code("Salt Lake City", "", DEC, res), "SLC")
+        self.assertEqual(smf.AUTO_SPECS["SLC"]["place"], "Salt Lake City")
+        self.assertIsNone(smf.auto_code("Buffalo", "", DEC, res))
+        self.assertIsNone(smf.auto_code("Buffalo", "", DEC + timedelta(hours=1), res))
+        self.assertEqual(calls, ["Salt Lake City", "Buffalo"])
+        self.assertEqual(smf.AUTO_UNRESOLVED["Buffalo"]["why"], "nope")
+        smf.auto_code("Buffalo", "", DEC + timedelta(seconds=smf.AUTO_RETRY_SECS + 60), res)
+        self.assertEqual(calls.count("Buffalo"), 2)
+        # a resolver that blows up is a place that stands aside, never an error
+        self.assertIsNone(smf.auto_code("Denver West", "", DEC, lambda *a: 1 / 0))
+        with mock.patch.object(smf, "AUTO_STATIONS", False):
+            self.assertIsNone(smf.auto_code("Salt Lake City", "", DEC, res))
+            self.assertIsNone(smf.station_spec("SLC"))            # off: hand rows only
+        self.assertEqual(smf.station_spec("SLC")["icao"], "KSLC")
+        self.assertEqual(smf.station_spec("ORD")["icao"], "KORD")
+
+    def test_a_new_city_series_is_priced_and_survives_a_restart(self):
+        tmp = tempfile.mkdtemp(prefix="smf_auto_")
+        path = os.path.join(tmp, "snow.json")
+
+        def reader(_path, params):
+            s_ = params["series_ticker"]
+            return {"markets": [market("KXSLCSNOWM-26DEC", 8, place="Salt Lake City")]
+                    if s_ == "KXSLCSNOWM" else
+                    [market("KXBUFSNOWM-26DEC", 8, place="Buffalo")] if s_ == "KXBUFSNOWM" else []}
+        seen = []
+
+        def fair(ev, info, now):
+            seen.append((ev, info["code"], smf.station_spec(info["code"])["icao"]))
+            return {"p": {t: 0.3 for t in info["strikes"]}, "boundary": [], "mtd": 0.0,
+                    "cli_mtd": None, "cli_date": None, "cli_issued": None, "stale_cli": False,
+                    "stale_why": None, "notes": [], "horizon_days": 0, "n_segments": 46,
+                    "in_period": True}
+        kw = dict(fair_fn=fair, obs_fn=lambda s, n: {"wet": False, "obs_time": None,
+                                                     "phour": 0, "wx": ""})
+        with mock.patch.object(smf, "SERIES", ()), \
+                mock.patch.object(smf, "resolve_station",
+                                  side_effect=lambda p, s, n: self.resolve(p)):
+            self.assertEqual(smf.write_fair_file(path, now=DEC, get_json=reader,
+                                                 extra_series=("KXSLCSNOWM", "KXBUFSNOWM"), **kw),
+                             (1, 1))
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        self.assertEqual(seen, [("KXSLCSNOWM-26DEC", "SLC", "KSLC")])
+        self.assertEqual(d["markets"]["KXSLCSNOWM-26DEC-8"]["p"], 0.3)
+        self.assertEqual(d["event_state"]["KXBUFSNOWM-26DEC"]["error"], "no station")
+        self.assertEqual(d["auto_stations"]["SLC"]["icao"], "KSLC")
+        self.assertIn("Buffalo", d["auto_unresolved"])
+        # a new process: the resolved station comes back from the file, with no lookup
+        for dd in (smf.AUTO_SPECS, smf.AUTO_UNRESOLVED, smf._AUTO_PLACE):
+            dd.clear()
+        with mock.patch.object(smf, "SERIES", ()), \
+                mock.patch.object(smf, "resolve_station", side_effect=AssertionError("no lookup")):
+            self.assertEqual(smf.write_fair_file(path, now=DEC + timedelta(minutes=5),
+                                                 get_json=reader,
+                                                 extra_series=("KXSLCSNOWM", "KXBUFSNOWM"), **kw),
+                             (1, 1))
+        self.assertEqual(seen[-1], ("KXSLCSNOWM-26DEC", "SLC", "KSLC"))
+
+    def test_an_auto_station_needs_a_long_snowfall_record(self):
+        smf.AUTO_SPECS["SLC"] = dict(self.resolve("Salt Lake City")[0])
+        info = {"series": "KXSLCSNOWM", "code": "SLC", "strikes": {"KXSLCSNOWM-26DEC-2": 2.0}}
+
+        def sim(n):
+            return lambda *a, **k: {"totals": [0.0, 1.0, 3.0, 5.0], "horizon_days": 0,
+                                    "n_segments": n}
+        with mock.patch.object(rmf, "period_history", return_value={}), \
+                mock.patch.object(rmf, "simulate_period", side_effect=sim(smf.AUTO_MIN_SEGMENTS)):
+            self.assertEqual(smf.event_fair("KXSLCSNOWM-26DEC", info, NOW)["p"],
+                             {"KXSLCSNOWM-26DEC-2": 0.5})
+        with mock.patch.object(rmf, "period_history", return_value={}), \
+                mock.patch.object(rmf, "simulate_period",
+                                  side_effect=sim(smf.AUTO_MIN_SEGMENTS - 1)):
+            with self.assertRaises(ValueError):
+                smf.event_fair("KXSLCSNOWM-26DEC", info, NOW)
+            # a hand row's short record is the hand row's business (Denver: 34)
+            self.assertIsNotNone(smf.event_fair(
+                "KXCHISNOWM-26DEC", {"series": "KXCHISNOWM", "code": "ORD",
+                                     "strikes": {"KXCHISNOWM-26DEC-2": 2.0}}, NOW))
+
+
 if __name__ == "__main__":
     unittest.main()
