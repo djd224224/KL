@@ -2766,6 +2766,21 @@ def active_holds(state: dict, nts: float) -> dict:
     return out
 
 
+def fair_holds(nts: float) -> dict:
+    """{series: ("fair_hold", until, why)} for every FX / metals / S&P / yield ladder the bot's fair
+    holds out now (a jump hold, a release window, the weekend yield hold -- every order off at once)
+    or held within DARK_HOLD_GRACE_MIN: on purpose, so never WAVE-WIDE (Jack 2026-12-18: "Build both
+    fixes": the weekend hold takes every yield strike off for up to two days)."""
+    try:
+        with open(os.path.join(INC, "fx_event_fair.json"), encoding="utf-8") as fh:
+            ser = (json.load(fh) or {}).get("series") or {}
+        return {s: ("fair_hold", float(v["hold_until"]), str(v.get("hold_why") or "jump hold"))
+                for s, v in ser.items()
+                if v.get("hold_until") and float(v["hold_until"]) >= nts - DARK_HOLD_GRACE_MIN * 60}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
 _BOT_KEYS: dict = {}
 
 
@@ -2789,12 +2804,13 @@ def bot_hold_keys():
 
 
 def hold_for(t: str, holds: dict, group_of=None, cand_of=None):
-    """The hold covering market `t` (its ticker, its event, or "ticker|side"; with
+    """The hold covering market `t` (its ticker, its event, "ticker|side", or its series: a
+    fair_holds one; with
     `group_of` / `cand_of`, a group breaker's hold on its group's side or a candidate
     breaker's on its name's side), else None. A group or candidate hold comes back as
     (name, until, what it holds: "US general elections bids")."""
     ev = t.rsplit("-", 1)[0]
-    for k in (t, ev, f"{t}|bid", f"{t}|ask"):
+    for k in (t, ev, f"{t}|bid", f"{t}|ask", t.split("-")[0]):
         if k in holds:
             return holds[k]
     if group_of is not None:
@@ -2831,6 +2847,8 @@ def hold_why(hold) -> str:
     if hold[0] == "cand_hold":
         return (f"the candidate breaker's hold on {hold[2]}" + (f" to {at}" if at else "")
                 + " (re-quotes when it ends)")
+    if hold[0] == "fair_hold":
+        return f"the bot's fair holds the series out: {hold[2]} (to {at}; re-quotes when it ends)"
     return f"the bot's {hold[0]} hold on its event (a breaker / halt; re-quotes when it ends)"
 
 
@@ -3055,7 +3073,7 @@ GUARD_WHY = {
     "league_live": "a live game",
     "manual_yield": "a manual standoff",
     "crypto_event_fair": "the bot's crypto fair stands it aside (stale spot, jump hold, stopped, or the book fights the fair)",
-    "fx_event_fair": "the bot's FX fair stands it aside (stale source, jump hold -- a yield's release window or 3 bp freeze --, no kept close or yield read, within 12 open-market hours of its measurement, or within 2% of spot in its last 24 open-market hours)",
+    "fx_event_fair": "the bot's FX fair stands it aside (stale source, jump hold -- a yield's release window, 3 bp freeze or weekend S&P move --, no kept close, yield read or VIX, within 12 open-market hours of its measurement, or within 2% of spot in its last 24 open-market hours)",
 }
 
 
@@ -3178,7 +3196,7 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
         if own_pos is None:
             own_pos = _st.get("own_pos") or {}
         if holds is None:
-            holds = active_holds(_st, nts)
+            holds = {**fair_holds(nts), **active_holds(_st, nts)}
     legacy = legacy_series()
     aged = {}
     for t, e in live.items():

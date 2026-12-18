@@ -197,6 +197,57 @@ YIELD_MARGIN = 2.0               # the --fair-file base margin, as MARGIN; EDGE_
 YIELD_STATUS_FILE = os.environ.get(
     "IMM_TREASURY_STATUS_FILE", os.path.join(HERE, "run-logs", "incentive-mm", "treasury_yield_state.json"))
 
+# THE S&P'S VOL FROM THE LIVE VIX (Jack 2026-12-18: "Build both fixes", to "have the S&P fair read
+# the live VIX"). KXINXEVENT priced on a vol typed in on 11/19 (1.25% a day = VIX 24.6 then) while
+# the VIX went to 19.5-20.4: its tails were too fat. Now the vol is K x VIX / sqrt(365) (the model
+# counts 7/5 x the open weekdays: 365 units a year), the VIX read every 10 min from Yahoo (~15 min
+# delayed, extended hours too), else Cboe's daily close; no read under VIX_MAX_AGE_D old = the
+# series stands aside (never a stale typed-in number again).
+# K = 0.75, the S&P monthly high / low family's K (index_touch_fair.IMPLIED_K), CHECKED here on the
+# ladder's own question, "where is the index h sessions on": S&P opens 1-30 sessions after a close,
+# 2000-2026 (60,918 moves, 9 strikes each, this model's time units): Brier 0.0833 at 0.75, 0.0875 at
+# the raw VIX (1.0), 0.0999 at the fixed 1.25%; the moves' RMS z at 0.75 is 0.98 at 5-15 sessions
+# and 1.06 at 20-30 (0.96 / 0.99 since 2023), so it is neither wide nor thin where the strikes sit;
+# 1-3 sessions out it is still wide (0.73).
+# The und:INX group's 2-sigma shock keeps the LARGER of this and the 1.25% (risk_view), so the
+# $5,000 cap never gets looser; the jump hold keeps the 11/13 table (0.44% in 5 min).
+# IMM_INX_VOL=fixed restores the 1.25% (env = restart).
+SPX_SERIES = "KXINXEVENT"
+SPX_VOL_SRC = os.environ.get("IMM_INX_VOL", "vix").strip().lower()
+SPX_VIX_K = 0.75
+VIX_YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX?interval=5m&range=1d"
+VIX_CBOE_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+VIX_REFRESH_SECS, VIX_RETRY_SECS = 600, 60
+VIX_MAX_AGE_D = 4.0              # Friday's 16:15 ET print to a holiday Tuesday's open = 3.7 days
+VIX_RANGE = (5.0, 150.0)
+
+# THE WEEKEND YIELD HOLD (Jack 2026-12-18: "Build both fixes", to "pull the Treasury quotes whenever
+# the S&P's 24/7 price jumps on a weekend, and keep them off until Sunday's reopen"). While Treasuries
+# are shut (Fri 17:00 - Sun 18:00 ET and the SIFMA full closes: treasury_fair.quote_ttl_min None) the
+# yield strikes rest on the last CNBC quote, and no 24/7 yield exists to re-price them. The S&P perp
+# trades all weekend. While they are shut it HOLDS all four series -- the gate and the fair hold
+# pull take every order -- from the moment it
+#   * trips its own jump hold (JUMP_SD: 0.44% in 5 min), or
+#   * is SHUT_MOVE_PCT (0.6%) or more from where it was when the yields last traded,
+# until Treasuries reopen (then the stale-quote rule keeps them out until a tenor trades again).
+# With no S&P price under SHUT_PX_TTL_SECS old, or none kept from the close, they stand aside too.
+# MEASURED on 28 weekends (perp hourly bars 5/29-12/13 2026 vs the 2Y / 10Y note futures' Sunday
+# reopen; bp by approximate duration): 7 reopened 3+ bp away. The 0.6% rule fired on 10 weekends and
+# caught 5 of the 7; 0.44% caught the same 5 and fired on 15, 0.8% caught 2; a fast move alone
+# (0.44% inside ONE HOUR, wider than the 5-min jump) caught 3 of 7 on 9 weekends -- hence both.
+# The hold is kept in the status file ("yield_shut"), so a restart does not lift it. "aside" there =
+# [first, last] second of the latest stretch it (or a quote too old, after a reopen) kept the yields
+# out: pvd_wave_pace's floor check leaves those cycles out, as it does Kalshi's closures (12/10: a
+# 2-hour closure read as downtime turned 59 FX strikes off).
+# IMM_YIELD_SHUT_GUARD=0 = off; IMM_YIELD_SHUT_MOVE_PCT sets the 0.6 (env = restart).
+YIELD_SHUT_GUARD = os.environ.get("IMM_YIELD_SHUT_GUARD", "1").strip() != "0"
+SHUT_MOVE_PCT = float(os.environ.get("IMM_YIELD_SHUT_MOVE_PCT", "0.6") or 0.6)
+SHUT_PX_TTL_SECS = 180           # the gate's TTL on the perp itself
+SHUT_BLIND_SECS = 60             # a blind stand-aside renews this far ahead at every read
+SHUT_REF_FRESH_SECS = 300        # a yield quote this recent = Treasuries are trading now
+SHUT_REF_GAP_SECS = 3600         # the kept S&P price must sit this near the last yield quote
+SHUT_JOIN_SECS = 600             # stretches out closer than this are one (a restart inside a hold)
+
 
 def _get(url: str, body: dict = None, timeout: float = 10.0):
     data = json.dumps(body).encode() if body is not None else None
@@ -260,6 +311,46 @@ def fetch_mids(get: Callable = None) -> Tuple[Dict[str, float], Dict[str, str]]:
         except Exception as e:  # noqa: BLE001
             err[s] = f"bitso: {type(e).__name__}: {str(e)[:80]}"
     return out, err
+
+
+def _get_text(url: str, timeout: float = 5.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def fetch_vix(now_ts: float, get_text: Callable = None) -> dict:
+    """{"v": the VIX, "ts", "src"}: Yahoo's ^VIX (the last print, ~15 min delayed), else Cboe's
+    last daily close (16:15 ET). A print out of VIX_RANGE, from the future or over VIX_MAX_AGE_D
+    old is refused; ValueError with both reasons when neither serves."""
+    get_text = get_text or _get_text
+
+    def ok(v, ts):
+        if not (VIX_RANGE[0] <= v <= VIX_RANGE[1]):
+            raise ValueError(f"implausible VIX {v}")
+        if not (-600 <= now_ts - ts <= VIX_MAX_AGE_D * 86400):
+            raise ValueError(f"VIX print {(now_ts - ts) / 86400:.1f} days old")
+        return v
+    why = []
+    try:
+        m = json.loads(get_text(VIX_YAHOO_URL))["chart"]["result"][0]["meta"]
+        ts = float(m["regularMarketTime"])
+        return {"v": ok(float(m["regularMarketPrice"]), ts), "ts": ts, "src": "yahoo"}
+    except Exception as e:  # noqa: BLE001
+        why.append(f"yahoo: {type(e).__name__}: {str(e)[:60]}")
+    try:
+        row = [r for r in get_text(VIX_CBOE_URL).strip().splitlines() if r[:1].isdigit()][-1].split(",")
+        d = datetime.strptime(row[0], "%m/%d/%Y")
+        ts = datetime(d.year, d.month, d.day, 16, 15, tzinfo=ET).timestamp()
+        return {"v": ok(float(row[-1]), ts), "ts": ts, "src": "cboe close"}
+    except Exception as e:  # noqa: BLE001
+        why.append(f"cboe: {type(e).__name__}: {str(e)[:60]}")
+    raise ValueError("; ".join(why))
+
+
+def spx_vol_d(vix: float) -> float:
+    """The S&P ladder's vol a model day off a VIX level: SPX_VIX_K x VIX / sqrt(365)."""
+    return SPX_VIX_K * float(vix) / 100.0 / math.sqrt(365.0)
 
 
 def fx_shut_window(now: datetime) -> Tuple[datetime, datetime, bool]:
@@ -334,10 +425,11 @@ def trading_days(t: datetime, t0: datetime, weekday_from: Optional[datetime] = N
     return max(d * 7 / 5, 0.02) + gap
 
 
-def sigma(series: str, t_days: float) -> float:
-    """The log sd of a strike's move to its measurement: the diffusion over `t_days` (VOL_D)
-    and the release's jump once (RELEASE_SD, 0 where unmeasured)."""
-    return math.sqrt(VOL_D[series] ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
+def sigma(series: str, t_days: float, vol_d: Optional[float] = None) -> float:
+    """The log sd of a strike's move to its measurement: the diffusion over `t_days` (VOL_D, or
+    vol_d when given: the S&P's live one) and the release's jump once (RELEASE_SD, 0 where
+    unmeasured)."""
+    return math.sqrt((vol_d or VOL_D[series]) ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
 
 
 def _phi(z: float) -> float:
@@ -348,10 +440,10 @@ def _N(z: float) -> float:
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
-def strike_fair(series: str, spot: float, strike: float, t_days: float, weekday: bool
-                ) -> Tuple[float, float, int, int]:
-    """(p 0-1, margin c, bid_max, ask_min) for one "above strike" market."""
-    sig = sigma(series, t_days)
+def strike_fair(series: str, spot: float, strike: float, t_days: float, weekday: bool,
+                vol_d: Optional[float] = None) -> Tuple[float, float, int, int]:
+    """(p 0-1, margin c, bid_max, ask_min) for one "above strike" market; vol_d: sigma's."""
+    sig = sigma(series, t_days, vol_d)
     z = math.log(spot / strike) / sig
     p = _N(z)
     if EDGE_C is not None:
@@ -359,7 +451,7 @@ def strike_fair(series: str, spot: float, strike: float, t_days: float, weekday:
     else:
         m = MARGIN[series] + 100 * VOL_ERR * _phi(z) * abs(z)
         if weekday:
-            sig_rq = VOL_D[series] * math.sqrt(REQUOTE_MIN / 1440 * 7 / 5)
+            sig_rq = (vol_d or VOL_D[series]) * math.sqrt(REQUOTE_MIN / 1440 * 7 / 5)
             m += 100 * _phi(z) * REQUOTE_SD * sig_rq / sig
     floor = WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR
     bid_max = max(floor, int(math.floor(100 * p - m + 1e-9)))
@@ -367,15 +459,16 @@ def strike_fair(series: str, spot: float, strike: float, t_days: float, weekday:
     return p, m, bid_max, ask_min
 
 
-def risk_view(series: str, spot: float, strike: float, t_days: float) -> dict:
+def risk_view(series: str, spot: float, strike: float, t_days: float, vol_d: Optional[float] = None) -> dict:
     """{"p", "sd", "sig_d"}: the model's YES probability, the log sd to the measurement and
     one day's vol -- what the bot's per-underlying group (incentive_mm CORRELATED EXPOSURE
     GROUPS, und:<NAME>; Jack 2026-12-12: "build A at $3k") prices a held strike's move with.
     Cut strikes carry it too: a position held into the last 12 h still rides the price. The
-    gate never reads it (a cut strike keeps its err and stands aside)."""
-    sd = sigma(series, t_days)
+    gate never reads it (a cut strike keeps its err and stands aside). A live vol_d (the S&P's)
+    sets sd; sig_d keeps the larger of it and VOL_D, so the shock never shrinks under the table."""
+    sd = sigma(series, t_days, vol_d)
     return {"p": round(_N(math.log(spot / strike) / sd), 6), "sd": round(sd, 6),
-            "sig_d": VOL_D[series]}
+            "sig_d": max(VOL_D[series], vol_d or 0.0)}
 
 
 def _tf():
@@ -442,6 +535,20 @@ def release_window_end(now: datetime) -> Optional[datetime]:
         if lo <= m < hi:
             return datetime(et.year, et.month, et.day, hi // 60, hi % 60, tzinfo=ET).astimezone(timezone.utc)
     return None
+
+
+def yield_shut_end(now: datetime) -> Optional[datetime]:
+    """When Treasuries trade again (UTC) if they are shut at `now` (treasury_fair.quote_ttl_min
+    None: Fri 17:00 - Sun 18:00 ET, SIFMA full closes), else None."""
+    tf = _tf()
+    if tf.quote_ttl_min(now) is not None:
+        return None
+    x = now.replace(minute=0, second=0, microsecond=0)
+    for _ in range(24 * 10):
+        x += timedelta(hours=1)
+        if tf.quote_ttl_min(x) is not None:
+            return x
+    return x
 
 
 def yields_from_watch(watch) -> Optional[dict]:
@@ -534,13 +641,15 @@ class FxEventWatch:
     snap = {"checked_ts", "mode", "close_at", "series": {series: {mid, mid_ts, ref, close,
     spot, hold_until, err} (a yield series also hold_why, kind, tenor, quote_ts, sig_d_bp)},
     "markets": {ticker: {series, strike, close_ts, t_days, p, margin, bid_max, ask_min, spot_ts,
-    hold_until, risk} or {series, err[, cut, risk]}}, "errors", "model"}"""
+    hold_until, risk} or {series, err[, cut, risk]}}, "errors", "model", "yield_shut"}; the S&P's
+    series entry also vol_d, vol_src (THE S&P'S VOL FROM THE LIVE VIX)."""
 
     def __init__(self, get_json: Optional[Callable[[str, dict], dict]],
                  series: Callable[[], Iterable[str]] = lambda: SERIES,
                  closes_path: str = CLOSES_FILE,
                  fetch: Optional[Callable[[], Tuple[Dict[str, float], Dict[str, str]]]] = None,
-                 yields: Optional[Callable[[], Optional[dict]]] = None):
+                 yields: Optional[Callable[[], Optional[dict]]] = None,
+                 vix: Optional[Callable[[float], dict]] = None, state_path: Optional[str] = None):
         self.get_json = get_json
         self.series_fn = series
         self.closes_path = closes_path
@@ -554,6 +663,95 @@ class FxEventWatch:
         self.hist: Dict[str, Deque[Tuple[float, float]]] = {}
         self.hold_until: Dict[str, float] = {}
         self.snap: Optional[dict] = None
+        self._fetch_vix = vix or fetch_vix
+        self.vix: Optional[dict] = None           # {"v", "ts", "src"}
+        self.vix_next, self.vix_err = 0.0, "not read yet"
+        # THE WEEKEND YIELD HOLD's {"ref", "ref_ts"[, "hold_until", "why"]}, kept over a restart
+        self.shut: dict = self._load_shut(state_path)
+
+    @staticmethod
+    def _load_shut(path: Optional[str]) -> dict:
+        """The last run's "yield_shut" from the status file; {} when there is none to read."""
+        if not path:
+            return {}
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = (json.load(fh) or {}).get("yield_shut") or {}
+            out = {k: float(d[k]) for k in ("ref", "ref_ts", "hold_until") if d.get(k) is not None}
+            if out.get("hold_until") and d.get("why"):
+                out["why"] = str(d["why"])
+            if d.get("aside"):
+                a, b = d["aside"]
+                out["aside"] = [float(a), float(b)]
+            return out
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def _spx_vol(self, now_ts: float) -> Tuple[Optional[float], str]:
+        """(the S&P ladder's vol a model day, its source), or (None, why not): THE S&P'S VOL FROM
+        THE LIVE VIX. A failed read keeps the last one to VIX_MAX_AGE_D."""
+        if SPX_VOL_SRC == "fixed":
+            return VOL_D[SPX_SERIES], f"fixed {100 * VOL_D[SPX_SERIES]:g}%"
+        if now_ts >= self.vix_next:
+            try:
+                self.vix, self.vix_err = self._fetch_vix(now_ts), ""
+                self.vix_next = now_ts + VIX_REFRESH_SECS
+            except Exception as e:  # noqa: BLE001
+                self.vix_err = str(e)[:160] or type(e).__name__
+                self.vix_next = now_ts + VIX_RETRY_SECS
+        v = self.vix
+        if not v or now_ts - float(v["ts"]) > VIX_MAX_AGE_D * 86400:
+            return None, f"no live VIX ({self.vix_err or 'the last print is too old'})"
+        return spx_vol_d(v["v"]), f"VIX {v['v']:.2f} ({v['src']}) x{SPX_VIX_K:g}"
+
+    def _mark_aside(self, now_ts: float) -> None:
+        a, b = self.shut.get("aside") or (now_ts, now_ts)
+        self.shut["aside"] = [a if now_ts - b <= SHUT_JOIN_SECS else now_ts, now_ts]
+
+    def _yield_shut(self, ser: Dict[str, dict], yr: Optional[dict], ref_kept, now_ts: float) -> None:
+        """THE WEEKEND YIELD HOLD: hold every yield series in `ser` from an S&P move while Treasuries
+        are shut until they reopen. While they trade: keep the S&P price of the last moment a yield
+        quote was fresh, and lift the hold. ref_kept: the S&P source's price at the index's last
+        session bar (wave_fair.py's anchor), for a start with no price of its own kept."""
+        g, now = self.shut, datetime.fromtimestamp(now_ts, timezone.utc)
+        md = self.mid.get(SPX_SERIES) or {}
+        px = float(md["mid"]) if md.get("mid") and now_ts - float(md["ts"]) <= SHUT_PX_TTL_SECS else None
+        q_ts = max((float(q["ts"]) for q in ((yr or {}).get("quotes") or {}).values()), default=0.0)
+        end = yield_shut_end(now)
+        if end is None or now_ts - q_ts <= SHUT_REF_FRESH_SECS:
+            if px and now_ts - q_ts <= SHUT_REF_FRESH_SECS:
+                g["ref"], g["ref_ts"] = px, now_ts
+            if end is None:
+                g.pop("hold_until", None)
+                g.pop("why", None)
+                if now_ts - q_ts > 60 * _tf().quote_ttl_min(now):
+                    self._mark_aside(now_ts)         # no tenor has traded since: still out
+                return
+        hold, why = float(g.get("hold_until") or 0.0), g.get("why")
+        if hold <= now_ts:
+            own = g.get("ref") and abs(float(g.get("ref_ts") or 0.0) - q_ts) <= SHUT_REF_GAP_SECS
+            ref = float(g["ref"]) if own else float(ref_kept or 0.0)
+            ref_ts = float(g["ref_ts"]) if own else 0.0
+            j = float(self.hold_until.get(SPX_SERIES) or 0.0)
+            till = f"Treasuries shut to {end.astimezone(ET):%a %H:%M} ET"
+            if px is None or ref <= 0:
+                # blind: aside until the next read, nothing latched
+                hold = now_ts + SHUT_BLIND_SECS
+                why = ("no live S&P price" if px is None else "no S&P price kept from the close") + f", {till}"
+            elif j > now_ts and j - JUMP_HOLD_SECS - JUMP_WINDOW_SECS >= ref_ts:
+                # its whole 5-min window came after the yields last traded
+                hold, why = end.timestamp(), (f"S&P jump hold, {100 * (px / ref - 1):+.2f}% since the yields "
+                                              f"last traded; {till}")
+            elif abs(px / ref - 1.0) * 100.0 >= SHUT_MOVE_PCT:
+                hold, why = end.timestamp(), f"S&P {100 * (px / ref - 1):+.2f}% since the yields last traded; {till}"
+            else:
+                return
+            if hold == end.timestamp():
+                g["hold_until"], g["why"] = hold, why
+        self._mark_aside(now_ts)
+        for s, v in ser.items():
+            if s in YIELD_SERIES and float(v.get("hold_until") or 0.0) < hold:
+                v["hold_until"], v["hold_why"] = hold, why
 
     def _series(self) -> List[str]:
         return sorted({s for s in self.series_fn() if s in PROXY or s in YIELD_SERIES})
@@ -647,6 +845,14 @@ class FxEventWatch:
             ser[s] = {"mid": (md or {}).get("mid"), "mid_ts": (md or {}).get("ts"), "ref": r, "close": c,
                       "spot": (float(c) * md["mid"] / float(r)) if not e else None,
                       "hold_until": self.hold_until.get(s), "err": e}
+            if s == SPX_SERIES:
+                vd, vsrc = self._spx_vol(now_ts)
+                ser[s].update(vol_d=round(vd, 6) if vd else None, vol_src=vsrc)
+                if vd is None:
+                    errors.append(f"{s}: {vsrc}")
+                    ser[s].update(err=e or vsrc, spot=None)
+        if YIELD_SHUT_GUARD and any(s in PROXY for s in mine) and any(s in YIELD_SERIES for s in mine):
+            self._yield_shut(ser, yr, refs.get(SPX_SERIES), now_ts)
         mk: Dict[str, dict] = {}
         for m in self.markets:
             t = str(m.get("ticker") or "")
@@ -690,9 +896,11 @@ class FxEventWatch:
                       "jump_sd": JUMP_SD, "jump_window_s": JUMP_WINDOW_SECS, "jump_hold_s": JUMP_HOLD_SECS,
                       "cutoff_h": CUTOFF_H, "cutoff_open_hours": OPEN_HOURS_CUTOFF,
                       "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR,
-                      "yield": {"release_bp": YIELD_RELEASE_BP, "vol_mult": YIELD_VOL_MULT,
+                      "spx_vol": {"src": SPX_VOL_SRC, "vix_k": SPX_VIX_K, "vix": self.vix},
+                      "yield": {"shut_guard": YIELD_SHUT_GUARD, "shut_move_pct": SHUT_MOVE_PCT, "release_bp": YIELD_RELEASE_BP, "vol_mult": YIELD_VOL_MULT,
                                 "sigma_floor_bp": YIELD_SIGMA_FLOOR_BP, "basis_bp": YIELD_BASIS_BP,
                                 "floor": WEEKDAY_FLOOR}},
+            "yield_shut": dict(self.shut),
         }
         return self.snap
 
@@ -708,8 +916,9 @@ class FxEventWatch:
             p, mg, bmax, amin, sd = yield_strike_fair(s, float(se["spot"]), k, sig, td)
             return td, p, mg, bmax, amin, {"p": round(p, 6), "sd": round(sd, 4), "sig_d": round(sig, 4)}
         td = trading_days(T, t0, weekday_from=now if weekday else None)
-        p, mg, bmax, amin = strike_fair(s, se["spot"], k, td, weekday)
-        return td, p, mg, bmax, amin, risk_view(s, se["spot"], k, td)
+        vd = se.get("vol_d")                     # the S&P's live one; None elsewhere = VOL_D
+        p, mg, bmax, amin = strike_fair(s, se["spot"], k, td, weekday, vd)
+        return td, p, mg, bmax, amin, risk_view(s, se["spot"], k, td, vd)
 
 
 def write_status(path: str, snap: dict) -> None:

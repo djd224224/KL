@@ -160,6 +160,11 @@ TIER_REACH_MAX = 25.0      # no market's reach past 25c a contract (Jack's cap)
 # 12/10 the FX sides the bot wanted rested 94% of the rows at 10:05-10:10Z and 99-100% from
 # 10:10Z. The schedule is read at most once per SCHEDULE_TTL_S; with no read ever, the
 # weekly Thursday gap (FALLBACK_HOURS).
+# THE WEEKEND YIELD HOLD IS NOT A STRIKE'S DOWNTIME either (Jack 2026-12-18: "Build both fixes").
+# From Friday's close to Sunday 18:00 ET an S&P move takes every yield strike off at once
+# (fx_event_fair THE WEEKEND YIELD HOLD): read as the strikes' own uptime, its first hours would size
+# them up, then turn them off, for the days left. The bot's status file says when the rule kept them
+# out ("yield_shut"."aside"); those cycles, and CLOSURE_SETTLE_MIN after, are not read.
 CLOSURE_SETTLE_MIN = SETTLE_MIN
 SCHEDULE_TTL_S = 3600.0
 ET = ZoneInfo("America/New_York")
@@ -427,6 +432,19 @@ def drop_closed_rows(rows: dict, spans) -> dict:
         x = _ts(r.get("ts"))
         return x is None or not any(a <= x < b + settle for a, b in spans)
     return {t: [r for r in rr if open_(r)] for t, rr in rows.items()}
+
+
+def fair_aside_spans() -> dict:
+    """{yield series: [(start, end) epoch seconds]} of the latest stretch the weekend yield hold kept
+    them out, from the bot's fx_event_fair.json; {} with none on file."""
+    try:
+        with open(_bot_fair_path("fx_event_fair.json"), encoding="utf-8") as fh:
+            a, b = ((json.load(fh) or {}).get("yield_shut") or {})["aside"]
+        a, b = float(a), float(b)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+    import fx_event_fair
+    return {s: [(a, b)] for s in fx_event_fair.YIELD_SERIES}
 
 
 def _ref_px(levels: dict, need: float):
@@ -865,6 +883,9 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
         closures = closure_spans(exchange_schedule(nts), since - CLOSURE_SETTLE_MIN * 60, nts)
     closures = [(a_, b_) for a_, b_ in closures if b_ + CLOSURE_SETTLE_MIN * 60 > since and a_ < nts]
     rows = drop_closed_rows(rows, closures)
+    if any("RRATEEVENT-" in t for t in rows):
+        asides = fair_aside_spans()
+        rows = {t: drop_closed_rows({t: rr}, asides.get(t.split("-")[0]))[t] for t, rr in rows.items()}
     # BANKING UP (the module docstring): the x1 size the main group's tune rests a market at
     # until it banks (--bank-size x --size-mult; the market's multiple on top), 0 = no bank step
     tune = w.get("tune") or []

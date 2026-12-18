@@ -783,6 +783,28 @@ class DarkcheckTests(unittest.TestCase):
         self.assertEqual(got["KXCCC-28-C"][0], pw.HOLD_KIND)
         self.assertTrue(got["KXCCC-28-C"][1].startswith("the bot's sweep_esc hold on its event"))
 
+    def test_the_fairs_hold_on_a_whole_ladder_explains_its_dark_markets(self):
+        """Jack 2026-12-18: "Build both fixes": the weekend yield hold takes every yield strike off at
+        once, up to two days -- on purpose, so it never counts toward a WAVE-WIDE text."""
+        nts, p = self.now.timestamp(), os.path.join(INC, "fx_event_fair.json")
+        self.addCleanup(lambda: os.path.exists(p) and os.remove(p))
+        os.remove(os.path.join(INC, "UNWIND_ONLY_WAVES"))
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"series": {"KXCCC": {"hold_until": nts + 7200, "hold_why": "S&P -0.71% since ..."},
+                                  "KXAAA": {"hold_until": nts - 3600, "hold_why": "jump hold"},
+                                  "KXBBB": {"hold_until": None}}}, fh)
+        self.assertEqual(sorted(pw.fair_holds(nts)), ["KXCCC"])                  # an hour-old one is gone
+        res = self.scan(selection={"KXCCC-28-C": "selected", "KXAAA-28-A": "selected"}, holds=None,
+                        guards={"KXCCC-28-C": "fx_event_fair"})                  # holds read from the files
+        got = {r["ticker"]: (r["kind"], r["reason"]) for r in res["dark_rows"]}
+        self.assertEqual(got["KXCCC-28-C"][0], pw.HOLD_KIND)
+        self.assertIn("holds the series out: S&P -0.71% since", got["KXCCC-28-C"][1])
+        self.assertEqual(got["KXAAA-28-A"][0], "unexplained")
+        for body in ("", "[]", '{"series": {"KXCCC": {"hold_until": "x"}}}'):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            self.assertEqual(pw.fair_holds(nts), {}, body)
+
     def test_group_and_candidate_breaker_holds_explain_dark_markets(self):
         """Jack 2026-12-08: "Yes, build it". 18:45Z the group breaker held every bid of
         "US general elections" 20 min; 669 bid-only wave markets went dark, read as

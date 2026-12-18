@@ -11744,6 +11744,18 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `IMM_TORNADO_FAMILY=0` (task-level restart).
 - **Tests:** test_tornado_fair (33); test_incentive_mm `TestTornadoFamily` (6).
 
+## 2026-12-18 — The S&P strikes price off the live VIX, and a weekend S&P move takes the Treasury yield strikes off (Jack: "Build both fixes")
+
+- **S&P (`KXINXEVENT`) vol:** was 1.25% a model day, typed in on 11/19 at VIX 24.6. Now 0.75 x VIX / sqrt(365), the VIX read every 10 minutes (Yahoo, ~15 minutes delayed; else Cboe's daily close). With no VIX under 4 days old the S&P strikes stand aside.
+  - 0.75, not the raw VIX: S&P opens 1-30 sessions ahead, 2000-2026, 60,918 moves, scored with the ladder's own formula: Brier 0.0833 (0.75), 0.0875 (1.0), 0.0999 (fixed 1.25%). It is also the monthly S&P high / low family's number.
+  - The `und:INX` $5,000 group's 2-sigma shock takes the larger of the live vol and 1.25%. The jump hold's 0.44% in 5 minutes is unchanged.
+  - `wave_fair.py` (the wave's fair file) uses the same read. Off: `IMM_INX_VOL=fixed`.
+- **Weekend yield hold:** while Treasuries are shut (Fri 17:00 - Sun 18:00 ET, SIFMA full closes) the yield strikes rest on the last CNBC quote. Now the S&P perp's jump hold, or the perp 0.6% or more from its price when the yields last traded, holds all four yield series to the reopen. No S&P price for 3 minutes = aside until it is back.
+  - The 0.6% rule is an addition to the jump rule: on 28 weekends (5/31-12/13) 7 reopened 3+ bp away; it fires on 10 and catches 5, a fast move alone catches 3.
+  - The hold is in `fx_event_fair.json` (`yield_shut`) and survives a restart. The floor check (`pvd_wave_pace.fair_aside_spans`) does not read those cycles as downtime; the dark check (`pvd_waves.fair_holds`) does not count a ladder its fair holds out toward WAVE-WIDE.
+  - Off: `IMM_YIELD_SHUT_GUARD=0`. The line: `IMM_YIELD_SHUT_MOVE_PCT`.
+- **Tests:** test_fx_event_fair `SpxLiveVix` (6), `WeekendYieldHold` (11); test_wave_fair; test_pvd_wave_pace; test_pvd_waves.
+
 ## 2026-12-17 — Sibling snow, precipitation and tornado series quote on their own (Jack: "make sibling precip, snow, and tornado series autoquote too")
 
 - **Before:** a new month of a known series quoted by itself; a new CITY's monthly snow stood aside until its station row was typed (Seattle 10/06, Trenton 10/19, Charlotte 12/17), and the precipitation amount and tornado count families knew one series each by name.

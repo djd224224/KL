@@ -477,7 +477,7 @@ class ExchangeClosures(unittest.TestCase):
     T = "KXFOO-26DEC-T1"
 
     def _measure(self, now, rows, closures=None):
-        _save_reg({"wt": _wave()})
+        _save_reg({"wt": _wave(series=["KXFOO", "KX2YRRATEEVENT"])})
         L = {self.T: {"stop": "2026-12-13T05:00:00Z", "size": 1500}}
         a = argparse.Namespace(aim=1.20, max_mult=5.0, real=0.65, window_min=60, keep_within=0.05, no_off=False)
         res = pp.measure("wt", a, now=now, dash={"now": now.isoformat(), "rows": []}, rows={self.T: rows},
@@ -545,6 +545,35 @@ class ExchangeClosures(unittest.TestCase):
             pp.print_pace(dict(res, dash_at=None, bot_started=None, since_restart_min=600.0, rows_since=None,
                                dash_age_min=1.0, listed=1))
         self.assertIn("exchange closed 08:00-10:00Z in this window", out.getvalue())
+
+    def test_the_weekend_yield_hold_is_not_a_strikes_downtime(self):
+        """Jack 2026-12-18: "Build both fixes". The weekend hold takes every yield strike off at once:
+        read as uptime it is the 12/10 closure again (off on the second read)."""
+        saved, p = pp._bot_fair_path, os.path.join(TMP, "fx_event_fair_shut.json")
+        self.addCleanup(setattr, pp, "_bot_fair_path", saved)
+        pp._bot_fair_path = lambda fn: p if fn == "fx_event_fair.json" else os.path.join(TMP, "none_" + fn)
+        self.addCleanup(setattr, self, "T", self.T)
+        now = datetime(2026, 12, 10, 17, 0, tzinfo=timezone.utc)                # the file says when, not the clock
+        at = now - timedelta(minutes=36)
+        rows = _fx_rows(now - timedelta(minutes=58), now, closed_from=at)
+
+        def hold(body):
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(body, fh)
+        hold({"yield_shut": {"aside": [at.timestamp(), now.timestamp()]}})
+        self.T = "KX2YRRATEEVENT-13JAN270845-T480"
+        _res, m, plan = self._measure(now, rows, closures=[])
+        self.assertEqual((m["status"], m["uptime"], plan["off"]), ("judged", 1.0, []))
+        # a window all inside the hold judges nothing: kept as it is
+        _res, m, plan = self._measure(now, [r for r in rows if r["b"] == 0], closures=[])
+        self.assertEqual((m["status"], plan["off"], plan.get("up") or []), ("no rows", [], []))
+        # another series' downtime is its own, and so is a yield's with no hold on file
+        self.T = "KXFOO-26DEC-T1"
+        self.assertEqual(self._measure(now, rows, closures=[])[2]["off"], [self.T])
+        self.T = "KX2YRRATEEVENT-13JAN270845-T480"
+        for body in ({}, {"yield_shut": {}}, {"yield_shut": {"aside": 5}}, []):
+            hold(body)
+            self.assertEqual(self._measure(now, rows, closures=[])[2]["off"], [self.T], body)
 
     def test_the_settle_after_it_reopens_and_reads_inside_it(self):
         t = lambda h, mi=0: datetime(2026, 12, 10, h, mi, tzinfo=timezone.utc)   # noqa: E731

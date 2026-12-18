@@ -321,7 +321,9 @@ class SessionAnchorTests(unittest.TestCase):
 
     def test_a_weekday_fair_for_an_at_least_strike(self):
         saved = (wf.FETCH, wf.CLOSE_FETCH, wf.CLOSES_FILE, wf.ANCHOR_FETCH)
+        live_vols = wf.live_vols
         try:
+            wf.live_vols = lambda now: live_vols(now, fetch=lambda ts: {"v": 20.0, "ts": ts, "src": "yahoo"})
             wf.CLOSES_FILE, wf.ANCHOR_FETCH, wf.CLOSE_FETCH = self.path, self.fetch(), {}
             mids = dict(wf.CLOSE_1113, KXINXEVENT=7326.35 * 1.002)
             wf.FETCH = {k: (lambda sym, starts=None, need_ref=True:
@@ -336,10 +338,23 @@ class SessionAnchorTests(unittest.TestCase):
             with open(out) as fh:
                 doc = json.load(fh)
             self.assertAlmostEqual(doc["spot"]["KXINXEVENT"], 7322.28 * 1.002, places=3)
-            sig = 0.0125 * math.sqrt(wf.trading_days(U(2026, 11, 24, 15, 15), wf.T0, weekday_from=now))
+            vd = 0.75 * 0.20 / math.sqrt(365)            # the live VIX's, as the bot (Jack 2026-12-18)
+            sig = vd * math.sqrt(wf.trading_days(U(2026, 11, 24, 15, 15), wf.T0, weekday_from=now))
             self.assertAlmostEqual(doc["fair"]["KXINXEVENT-24NOV261015-T735000"],
                                    100 * wf.N(math.log(7322.28 * 1.002 / 7350) / sig), delta=0.01)
+            self.assertAlmostEqual(doc["vol_d"]["KXINXEVENT"], vd)
+            self.assertEqual(doc["vol_d"]["KXGOLDEVENT"], wf.VOL_D["KXGOLDEVENT"])
+
+            def down(_ts):
+                raise ValueError("yahoo: OSError; cboe: OSError")
+            wf.live_vols = lambda now: live_vols(now, fetch=down)        # no VIX: no S&P fair this run
+            wf.main(out, True, now=now, list_markets=lambda s: rows if s == "KXINXEVENT" else [])
+            with open(out) as fh:
+                doc = json.load(fh)
+            self.assertEqual(doc["fair"], {})
+            self.assertIn("no live VIX", doc["failed"]["KXINXEVENT"])
         finally:
+            wf.live_vols = live_vols
             wf.FETCH, wf.CLOSE_FETCH, wf.CLOSES_FILE, wf.ANCHOR_FETCH = saved
 
 

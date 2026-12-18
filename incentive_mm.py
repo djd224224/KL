@@ -29938,6 +29938,10 @@ FX_EVENT_FAIR_FILE = os.environ.get(
 # + KX5YRRATEEVENT, KX10YRRATEEVENT (Jack 2026-12-17: "make sure the other treasury markets in this
 # family also quote"): the 5Y / 10Y the same way, off the same refresher's US5Y / US10Y (release
 # 6.6 / 4.9 bp, measured as the 2Y / 30Y's); the wave lists every event of the four.
+# 2026-12-18 (Jack: "Build both fixes"): the S&P strikes price on 0.75 x the live VIX in place of
+# 11/19's typed-in 1.25% a day (fx_event_fair THE S&P'S VOL FROM THE LIVE VIX; IMM_INX_VOL=fixed); and
+# while Treasuries are shut an S&P perp jump, or 0.6% from its price at their last trade, holds the
+# four yield series until they reopen (THE WEEKEND YIELD HOLD; IMM_YIELD_SHUT_GUARD=0).
 FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
     "IMM_FX_EVENT_SERIES",
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
@@ -65596,7 +65600,8 @@ class IncentiveMarketMaker:
                 # starts, or with it off: those strikes stand aside)
                 watch = fx_event_fair.FxEventWatch(
                     fair_reader(), lambda: sorted(FX_EVENT_SERIES),
-                    yields=lambda: fx_event_fair.yields_from_watch(_treasury_state.get("watch")))
+                    yields=lambda: fx_event_fair.yields_from_watch(_treasury_state.get("watch")),
+                    state_path=FX_EVENT_FAIR_FILE)      # the weekend yield hold rides a restart
                 last = None
                 status_at = 0.0
                 while True:
@@ -65620,8 +65625,11 @@ class IncentiveMarketMaker:
                                                    f"{v.get('spot') or 0:,.5g}" for s_, v in sorted(ser.items())
                                                    if v.get("spot"))
                                 + (f"; JUMP HOLD {', '.join(holds)}" if holds else "")
+                                + (f"; YIELDS OFF: {snap['yield_shut']['why']}"
+                                   if (snap.get("yield_shut") or {}).get("why") else "")
                                 + (f"; NO FAIR {', '.join(bad)}: {ser[bad[0]].get('err')}" if bad else "")
                                 + (f"; {'; '.join(snap['errors'])[:200]}" if snap.get("errors") else ""))
+                            status_at = 0.0          # a hold that starts is on file at once
                         last = key
                         if time.time() - status_at >= 60:
                             status_at = time.time()

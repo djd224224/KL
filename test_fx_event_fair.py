@@ -217,7 +217,8 @@ class Watch(unittest.TestCase):
             s = params["series_ticker"]
             return {"markets": [m for m in self.mk if m["ticker"].startswith(s + "-")]}
         return fx.FxEventWatch(get_json, closes_path=self.closes,
-                               fetch=lambda: (dict(self.mids), dict(self.fail)))
+                               fetch=lambda: (dict(self.mids), dict(self.fail)),
+                               vix=lambda ts: {"v": 20.0, "ts": ts - 900, "src": "yahoo"})
 
     def test_a_weekend_read(self):
         snap = self.watch().refresh(U(2026, 11, 14, 12).timestamp())
@@ -316,7 +317,9 @@ class Watch(unittest.TestCase):
         s = snap["series"]["KXINXEVENT"]
         self.assertAlmostEqual(s["spot"], 7322.28 * 1.002)
         e = snap["markets"]["KXINXEVENT-24NOV261015-T735000"]
-        sig = 0.0125 * math.sqrt(fx.trading_days(U(2026, 11, 24, 15, 15), U(2026, 11, 13, 22), weekday_from=now))
+        vd = 0.75 * 0.20 / math.sqrt(365)                           # the live VIX (20), not a typed-in vol
+        self.assertEqual((s["vol_d"], s["vol_src"]), (round(vd, 6), "VIX 20.00 (yahoo) x0.75"))
+        sig = round(vd, 6) * math.sqrt(fx.trading_days(U(2026, 11, 24, 15, 15), U(2026, 11, 13, 22), weekday_from=now))
         p = 0.5 * (1 + math.erf(math.log(7322.28 * 1.002 / 7350.0) / sig / math.sqrt(2)))
         self.assertAlmostEqual(e["p"], p, places=4)
         self.assertIn("not an 'above' strike", snap["markets"]["KXINXEVENT-24NOV261015-B735000"]["err"])
@@ -673,6 +676,286 @@ class YieldEvents(unittest.TestCase):
                 self.assertEqual(fx.main_fair_file(out, ["KXGOLDEVENT"], gj, lambda: self.yr, now), 2)
             with open(out, encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh)["held"], doc["held"])                       # the last file stands
+
+
+YAHOO = json.dumps({"chart": {"result": [{"meta": {"regularMarketPrice": 19.51, "regularMarketTime": 1797606211}}]}})
+CBOE = "DATE,OPEN,HIGH,LOW,CLOSE\n12/16/2026,21.0,21.5,20.9,21.10\n12/17/2026,21.0,21.2,20.1,20.38\n"
+
+
+class SpxLiveVix(unittest.TestCase):
+    """THE S&P'S VOL FROM THE LIVE VIX (Jack 2026-12-18: "Build both fixes"): the KXINXEVENT fair
+    prices on 0.75 x the VIX, read live, in place of the 1.25% a day typed in on 11/19 (VIX 24.6)."""
+
+    NOW = U(2026, 12, 18, 15, 10).timestamp()           # Fri 10:10 ET
+    T_ = "KXINXEVENT-07JAN271015-T760000"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.closes = os.path.join(self.tmp.name, "closes.json")
+        with open(self.closes, "w") as fh:
+            json.dump({"2026-12-11T22:00Z": {"close": {"KXINXEVENT": 7212.36}, "venue_ref": {"KXINXEVENT": 7207.4}}}, fh)
+        self.vix, self.reads = 20.0, 0
+
+    def text(self, yahoo=YAHOO, cboe=CBOE):
+        def get(url):
+            r = yahoo if "yahoo" in url else cboe
+            if isinstance(r, Exception):
+                raise r
+            return r
+        return get
+
+    def read(self, ts):
+        self.reads += 1
+        if isinstance(self.vix, Exception):
+            raise self.vix
+        return {"v": self.vix, "ts": ts - 900, "src": "yahoo"}
+
+    def watch(self):
+        mk = [dict(market(self.T_, 7600.0, U(2027, 1, 7, 15, 15)), strike_type="greater_or_equal")]
+        return fx.FxEventWatch(lambda p, q: {"markets": mk}, lambda: ["KXINXEVENT"], closes_path=self.closes,
+                               fetch=lambda: ({"KXINXEVENT": 7207.4}, {}), vix=self.read)
+
+    def test_the_vix_is_yahoos_last_print(self):
+        self.assertEqual(fx.fetch_vix(self.NOW, self.text()), {"v": 19.51, "ts": 1797606211.0, "src": "yahoo"})
+
+    def test_cboes_close_stands_in_and_junk_is_refused(self):
+        old = json.dumps({"chart": {"result": [{"meta": {"regularMarketPrice": 19.5,
+                                                         "regularMarketTime": self.NOW - 4.1 * 86400}}]}})
+        junk = json.dumps({"chart": {"result": [{"meta": {"regularMarketPrice": 0.0, "regularMarketTime": self.NOW}}]}})
+        for y in (OSError("down"), old, junk, "{}"):
+            got = fx.fetch_vix(self.NOW, self.text(yahoo=y))
+            self.assertEqual((got["v"], got["src"], got["ts"]), (20.38, "cboe close", U(2026, 12, 17, 21, 15).timestamp()))
+        with self.assertRaises(ValueError):
+            fx.fetch_vix(self.NOW, self.text(yahoo=old, cboe=OSError("down")))
+        with self.assertRaises(ValueError):
+            fx.fetch_vix(self.NOW + 5 * 86400, self.text(cboe=CBOE))
+
+    def test_the_tails_thin_out_as_the_vix_falls(self):
+        self.assertAlmostEqual(fx.spx_vol_d(20.0), 0.0078512, places=6)
+        p = {}
+        for v in (15.0, 20.0, 40.0):
+            self.vix = v
+            p[v] = self.watch().refresh(self.NOW)["markets"][self.T_]["p"]
+        self.assertLess(p[15.0], p[20.0])
+        self.assertLess(p[20.0], p[40.0])
+        with mock.patch.object(fx, "SPX_VOL_SRC", "fixed"):
+            w = self.watch()
+            n = self.reads
+            snap = w.refresh(self.NOW)
+        self.assertEqual(self.reads, n)                              # the off switch reads nothing
+        self.assertEqual(snap["series"]["KXINXEVENT"]["vol_d"], 0.0125)
+        self.assertGreater(snap["markets"][self.T_]["p"], p[20.0] + 0.05)   # what the fixed vol overpaid
+
+    def test_no_vix_stands_the_ladder_aside(self):
+        self.vix = OSError("both down")
+        snap = self.watch().refresh(self.NOW)
+        s = snap["series"]["KXINXEVENT"]
+        self.assertIsNone(s["spot"])
+        self.assertIn("no live VIX", s["err"])
+        self.assertEqual(snap["markets"][self.T_], {"series": "KXINXEVENT", "err": s["err"]})
+        self.assertTrue(any("no live VIX" in x for x in snap["errors"]))
+
+    def test_a_failed_read_keeps_the_last_vix_four_days(self):
+        w = self.watch()
+        w.refresh(self.NOW)
+        w.refresh(self.NOW + 300)
+        self.assertEqual(self.reads, 1)                              # every 10 min
+        self.vix = OSError("down")
+        self.assertIsNone(w.refresh(self.NOW + 700)["series"]["KXINXEVENT"]["err"])
+        w.refresh(self.NOW + 730)
+        self.assertEqual(self.reads, 2)                              # a failed one waits a minute
+        w.refresh(self.NOW + 770)
+        self.assertEqual(self.reads, 3)
+        vd, why = w._spx_vol(self.NOW + 4.1 * 86400)
+        self.assertIsNone(vd)
+        self.assertIn("no live VIX", why)
+
+    def test_the_groups_shock_never_shrinks_under_the_table(self):
+        r = self.watch().refresh(self.NOW)["markets"][self.T_]["risk"]
+        td = fx.trading_days(U(2027, 1, 7, 15, 15), U(2026, 12, 11, 22), weekday_from=U(2026, 12, 18, 15, 10))
+        self.assertAlmostEqual(r["sd"], fx.spx_vol_d(20.0) * math.sqrt(td), places=5)
+        self.assertEqual(r["sig_d"], 0.0125)
+        self.vix = 60.0
+        r = self.watch().refresh(self.NOW)["markets"][self.T_]["risk"]
+        self.assertAlmostEqual(r["sig_d"], fx.spx_vol_d(60.0), places=5)     # a wild VIX widens it
+
+
+class WeekendYieldHold(unittest.TestCase):
+    """THE WEEKEND YIELD HOLD (Jack 2026-12-18: "Build both fixes"): Treasuries shut Fri 17:00 ET and
+    the strikes rest on that quote; an S&P perp jump, or 0.6% from its price then, takes all the
+    yield series off until Sun 18:00 ET."""
+
+    FRI = U(2026, 12, 18, 21, 58).timestamp()                        # 16:58 ET, trading
+    SAT = U(2026, 12, 19, 17).timestamp()                            # Sat noon ET
+    REOPEN = U(2026, 12, 20, 23).timestamp()                         # Sun 18:00 ET
+    SER = ("KX2YRRATEEVENT", "KX10YRRATEEVENT", "KXINXEVENT")
+    T_ = "KX2YRRATEEVENT-13JAN270845-T480"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.closes = os.path.join(self.tmp.name, "closes.json")
+        self.state = os.path.join(self.tmp.name, "fx_event_fair.json")
+        self.keep(7200.0)
+        self.px, self.q_ts = 7200.0, self.FRI
+
+    def keep(self, ref):
+        with open(self.closes, "w") as fh:
+            json.dump({k: {"close": {"KXINXEVENT": 7205.0}, "venue_ref": {"KXINXEVENT": ref}}
+                       for k in ("2026-12-11T22:00Z", "2026-12-18T22:00Z", "2026-12-25T22:00Z")}, fh)
+
+    def watch(self, series=SER, state=None):
+        mk = [market(self.T_, 4.80, U(2027, 1, 13, 13, 44))]
+
+        def yields():
+            return {"read_at": self.now, "quotes": {t: {"y": 4.8, "ts": self.q_ts} for t in (2, 10)},
+                    "freeze_until": {}, "sigma_bp": {2: 6.3, 10: 6.0}}
+
+        def fetch():
+            if self.px is None:
+                return {}, {"KXINXEVENT": "hl: OSError"}
+            return {"KXINXEVENT": self.px}, {}
+        w = fx.FxEventWatch(lambda p, q: {"markets": [m for m in mk if m["ticker"].startswith(q["series_ticker"] + "-")]},
+                            lambda: list(series), closes_path=self.closes, fetch=fetch, yields=yields,
+                            vix=lambda ts: {"v": 20.0, "ts": ts, "src": "yahoo"}, state_path=state)
+        return w
+
+    def step(self, w, ts, px="same", q_ts=None):
+        self.now = ts
+        if px != "same":
+            self.px = px
+        if q_ts is not None:
+            self.q_ts = q_ts
+        return w.refresh(ts)
+
+    def held(self, snap, ts):
+        """{yield series: why} held at ts (the S&P series is never the rule's)."""
+        return {s: v.get("hold_why") for s, v in snap["series"].items()
+                if "RRATE" in s and float(v.get("hold_until") or 0) > ts}
+
+    def test_the_shut_window(self):
+        for at, want in ((U(2026, 12, 18, 21, 59), None), (U(2026, 12, 18, 22), U(2026, 12, 20, 23)),
+                         (U(2026, 12, 20, 22, 59), U(2026, 12, 20, 23)), (U(2026, 12, 20, 23), None),
+                         # Christmas 2026 is a Friday: shut from its midnight to Sunday 18:00 ET
+                         (U(2026, 12, 25, 5), U(2026, 12, 27, 23)), (U(2026, 12, 23, 12), None)):
+            self.assertEqual(fx.yield_shut_end(at), want, at)
+
+    def test_a_quiet_weekend_keeps_quoting(self):
+        w = self.watch()
+        self.step(w, self.FRI)
+        for h in range(1, 48):                                       # 0.5% away, 0.2% an hour
+            snap = self.step(w, self.FRI + 3600 * h, 7200.0 * (1 + 0.001 * (h % 6)))
+            self.assertEqual(self.held(snap, self.FRI + 3600 * h), {}, h)
+            self.assertIn("p", snap["markets"][self.T_])
+
+    def test_point_six_percent_takes_them_off_to_the_reopen(self):
+        w = self.watch()
+        self.step(w, self.FRI)
+        self.assertEqual(self.held(self.step(w, self.SAT, 7200.0 * 0.9941), self.SAT), {})     # -0.59%
+        snap = self.step(w, self.SAT + 600, 7200.0 * 0.9939)                                   # -0.61%
+        got = self.held(snap, self.SAT + 600)
+        self.assertEqual(set(got), {"KX2YRRATEEVENT", "KX10YRRATEEVENT"})
+        self.assertEqual(got["KX2YRRATEEVENT"],
+                         "S&P -0.61% since the yields last traded; Treasuries shut to Sun 18:00 ET")
+        self.assertEqual(snap["series"]["KX2YRRATEEVENT"]["hold_until"], self.REOPEN)
+        self.assertIsNone(snap["series"]["KXINXEVENT"]["hold_until"])                          # the S&P quotes on
+        back = self.step(w, self.SAT + 7200, 7200.0)                                           # it comes all the way back
+        self.assertEqual(len(self.held(back, self.SAT + 7200)), 2)                             # ...they stay off
+        end = self.step(w, self.REOPEN + 5)
+        self.assertEqual(self.held(end, self.REOPEN + 5), {})
+        self.assertIn("last traded", end["series"]["KX2YRRATEEVENT"]["err"])                   # Friday's quote: aside
+        live = self.step(w, self.REOPEN + 600, q_ts=self.REOPEN + 590)
+        self.assertIsNone(live["series"]["KX2YRRATEEVENT"]["err"])
+        # ...and the stretch they were out (its stamp, the refreshes run here, the stale quote after
+        # the reopen) is on file for the floor check: nothing is out now, so it stops growing
+        self.assertEqual(live["yield_shut"], {"ref": 7200.0, "ref_ts": self.REOPEN + 600,
+                                              "aside": [self.REOPEN + 5, self.REOPEN + 5]})
+
+    def test_the_stretch_out_is_one_span_over_a_restart(self):
+        w = self.watch()
+        self.assertNotIn("aside", self.step(w, self.FRI)["yield_shut"])
+        for i in range(5):
+            snap = self.step(w, self.SAT + 300 * i, 7150.0)
+        fx.write_status(self.state, snap)
+        snap = self.step(self.watch(state=self.state), self.SAT + 1500, 7200.0)
+        self.assertEqual(snap["yield_shut"]["aside"], [self.SAT, self.SAT + 1500])
+        self.assertEqual(snap["yield_shut"]["hold_until"], self.REOPEN)
+
+    def test_a_jump_takes_them_off_even_under_point_six(self):
+        w = self.watch()
+        self.step(w, self.FRI)
+        self.step(w, self.SAT, 7215.0)
+        snap = self.step(w, self.SAT + 60, 7215.0 * (1 - 0.0046))                              # -0.46% in a minute
+        self.assertIn("S&P jump hold, -0.25% since", self.held(snap, self.SAT + 60)["KX10YRRATEEVENT"])
+        self.assertEqual(len(self.held(self.step(w, self.SAT + 3600, 7215.0), self.SAT + 3600)), 2)
+
+    def test_a_jump_the_yields_traded_through_is_not_the_weekends(self):
+        w = self.watch()
+        self.step(w, self.FRI, 7240.0)
+        self.step(w, self.FRI + 60, 7200.0, q_ts=self.FRI + 55)                                # -0.55% at 16:59 ET
+        for s in (130, 180, 240):                                                              # 17:00:10 on: still in its window
+            snap = self.step(w, self.FRI + s)
+            self.assertGreater(snap["series"]["KXINXEVENT"]["hold_until"], self.FRI + s)
+            self.assertEqual(self.held(snap, self.FRI + s), {}, s)
+
+    def test_a_restart_keeps_the_hold_and_the_price(self):
+        w = self.watch()
+        self.step(w, self.FRI)
+        fx.write_status(self.state, self.step(w, self.SAT, 7150.0))                            # -0.69%: off
+        w2 = self.watch(state=self.state)
+        snap = self.step(w2, self.SAT + 90, 7201.0)
+        self.assertEqual(len(self.held(snap, self.SAT + 90)), 2)
+        # a restart before any move measures from the price kept, not the first one it reads
+        w = self.watch()
+        self.step(w, self.FRI)
+        fx.write_status(self.state, self.step(w, self.SAT, 7220.0))
+        self.keep(7160.0)
+        self.assertEqual(self.held(self.step(self.watch(state=self.state), self.SAT + 90, 7230.0), self.SAT + 90), {})
+        self.assertEqual(len(self.held(self.step(self.watch(state=self.state), self.SAT + 90, 7150.0), self.SAT + 90)), 2)
+
+    def test_a_cold_start_on_a_weekend_uses_the_kept_anchor(self):
+        self.q_ts = self.FRI
+        self.assertEqual(self.held(self.step(self.watch(), self.SAT, 7230.0), self.SAT), {})
+        self.assertEqual(len(self.held(self.step(self.watch(), self.SAT, 7150.0), self.SAT)), 2)
+        self.keep(None)                                              # no anchor either: blind, so aside
+        w = self.watch()
+        snap = self.step(w, self.SAT, 7200.0)
+        self.assertIn("no S&P price kept", self.held(snap, self.SAT)["KX2YRRATEEVENT"])
+        self.assertNotIn("hold_until", snap["yield_shut"])           # not latched
+        # a state file from another week is no reference
+        with open(self.state, "w") as fh:
+            json.dump({"yield_shut": {"ref": 7000.0, "ref_ts": self.FRI - 7 * 86400}}, fh)
+        self.keep(7200.0)
+        self.assertEqual(self.held(self.step(self.watch(state=self.state), self.SAT, 7200.0), self.SAT), {})
+
+    def test_no_sp_price_stands_them_aside_until_it_is_back(self):
+        w = self.watch()
+        self.step(w, self.FRI)
+        self.step(w, self.SAT, 7200.0)
+        self.assertEqual(self.held(self.step(w, self.SAT + 170, None), self.SAT + 170), {})     # a 170 s old read stands
+        snap = self.step(w, self.SAT + 200)
+        self.assertIn("no live S&P price", self.held(snap, self.SAT + 200)["KX2YRRATEEVENT"])
+        self.assertEqual(snap["series"]["KX2YRRATEEVENT"]["hold_until"], self.SAT + 260)
+        self.assertEqual(self.held(self.step(w, self.SAT + 270, 7200.0), self.SAT + 270), {})
+
+    def test_weekdays_the_switch_and_the_waves_own_watch(self):
+        w = self.watch()
+        self.step(w, U(2026, 12, 17, 16).timestamp(), 7200.0, q_ts=U(2026, 12, 17, 16).timestamp())
+        t = U(2026, 12, 17, 17).timestamp()
+        self.assertEqual(self.held(self.step(w, t, 7100.0, q_ts=t - 5), t), {})                 # Thu, trading: the freeze's job
+        with mock.patch.object(fx, "YIELD_SHUT_GUARD", False):
+            w = self.watch()
+            self.step(w, self.FRI, 7200.0, q_ts=self.FRI)
+            self.assertEqual(self.held(self.step(w, self.SAT, 7000.0), self.SAT), {})
+        w = self.watch(series=("KX2YRRATEEVENT",))                                             # --fair-file: no S&P read
+        self.assertEqual(self.held(self.step(w, self.SAT, 7000.0, q_ts=self.FRI), self.SAT), {})
+
+    def test_a_torn_state_file_is_no_state(self):
+        for body in ("", "[]", '{"yield_shut": 5}', '{"yield_shut": {"ref": "x"}}'):
+            with open(self.state, "w") as fh:
+                fh.write(body)
+            self.assertEqual(self.watch(state=self.state).shut, {}, body)
 
 
 if __name__ == "__main__":

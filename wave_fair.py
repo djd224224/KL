@@ -132,8 +132,8 @@ PROXY = {"KXGOLDEVENT": ("hl", "xyz:GOLD"), "KXSILVEREVENT": ("hl", "xyz:SILVER"
 # to +0.06% between the 11/13-11/18 closes (-0.048, -0.083, -0.149, +0.056%): a week-old Friday
 # anchor would carry it, ~3c at the money two days out. The anchor is kept under the week's key
 # in CLOSES_FILE (the bot's fx_event_fair reads it there), checked within CLOSE_CHECK_PCT of the
-# perp; a failed read keeps the last anchor kept for the week; none = no fair. vol_d 1.25% = VIX
-# 24.6 on 11/18 over sqrt(390) of this model's time units a year (20-day realized 22.3%).
+# perp; a failed read keeps the last anchor kept for the week; none = no fair. Its vol is the live
+# VIX's since 2026-12-18 (live_vols); VOL_D's 1.25% = VIX 24.6 on 11/18, what IMM_INX_VOL=fixed uses.
 SESSION_ANCHOR = {"KXINXEVENT": "%5EGSPC"}          # Yahoo chart symbol (^GSPC, URL-encoded)
 SESSION_FIRST_BAR, SESSION_LAST_BAR = (9, 30), (15, 55)    # ET start of the first / last 5-min bar
 # "above K" strikes: FX / metals "greater"; the S&P's "greater_or_equal" (the same on a continuum)
@@ -649,10 +649,25 @@ def next_reopen(a: datetime) -> datetime:
     return r if r > a else _next_after(a)[1]
 
 
-def sigma(series: str, t_days: float) -> float:
-    """The log sd of a strike's move to its measurement: the diffusion over `t_days` (VOL_D)
-    and the release's jump once (RELEASE_SD, 0 where unmeasured)."""
-    return math.sqrt(VOL_D[series] ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
+def sigma(series: str, t_days: float, vol_d: float = None) -> float:
+    """The log sd of a strike's move to its measurement: the diffusion over `t_days` (VOL_D, or
+    vol_d when given: the S&P's live one) and the release's jump once (RELEASE_SD, 0 where
+    unmeasured)."""
+    return math.sqrt((vol_d or VOL_D[series]) ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
+
+
+def live_vols(now: datetime, fetch=None) -> tuple:
+    """({series: its vol a model day, live}, {series: why not}): the S&P's off the live VIX,
+    fx_event_fair's own read and formula (THE S&P'S VOL FROM THE LIVE VIX, Jack 2026-12-18:
+    "Build both fixes"); IMM_INX_VOL=fixed = the table's."""
+    import fx_event_fair as fxe
+    s = fxe.SPX_SERIES
+    if fxe.SPX_VOL_SRC == "fixed":
+        return {}, {}
+    try:
+        return {s: fxe.spx_vol_d((fetch or fxe.fetch_vix)(now.timestamp())["v"])}, {}
+    except Exception as e:  # noqa: BLE001
+        return {}, {s: f"no live VIX ({str(e)[:120]})"}
 
 
 def open_hours(a: datetime, b: datetime) -> float:
@@ -755,10 +770,14 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
             live[s] = dict(live[s], ref=float(r), ratio=live[s]["now"] / float(r))
     for s, why in cfail.items():
         failed.setdefault(s, why)
+    vols, vfail = live_vols(now)
+    for s, why in vfail.items():
+        failed.setdefault(s, why)        # no live vol: no fair for it this run, as the bot's
+    vol_d = dict(VOL_D, **vols)
     spot = {s: close[s] * (live[s]["ratio"] if live_on else 1.0) for s in close
             if s not in failed and (s in live or not live_on)}
     fair, extra, skipped, cut = {}, {}, 0, 0
-    sig_r = {s: v * math.sqrt(REFRESH_MIN / 1440 * 7 / 5) for s, v in VOL_D.items()}
+    sig_r = {s: v * math.sqrt(REFRESH_MIN / 1440 * 7 / 5) for s, v in vol_d.items()}
     for s in CLOSE:
         if s not in spot:
             continue                     # no close or no live price: no fair
@@ -771,7 +790,7 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
             if cut_now(now, T, weekday):
                 cut += 1                 # too close to its measurement: no fair, nothing rests
                 continue
-            sig = sigma(s, trading_days(T, t0, weekday_from=now if weekday else None))
+            sig = sigma(s, trading_days(T, t0, weekday_from=now if weekday else None), vol_d[s])
             zz = math.log(spot[s] / K) / sig
             fair[m["ticker"]] = round(100 * N(zz), 2)
             if weekday:
@@ -785,7 +804,7 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
     doc = {"at": z(now), "mode": "weekday" if weekday else "weekend",
            "close_at": t0.strftime("%Y-%m-%dT%H:%MZ"), "reopen": z(reopen),
            "close": close, "close_src": csrc, "spot": {k: round(v, 6) for k, v in spot.items()}, "live": live,
-           "failed": failed, "vol_d": VOL_D, "release_sd": RELEASE_SD, "weekend_gap_days": WEEKEND_GAP_DAYS, "margin": MARGIN,
+           "failed": failed, "vol_d": vol_d, "release_sd": RELEASE_SD, "weekend_gap_days": WEEKEND_GAP_DAYS, "margin": MARGIN,
            "margin_extra": extra, "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR,
            "cutoff_h": WEEKDAY_CUTOFF_H if weekday or OPEN_HOURS_CUTOFF else None,
            "cutoff_open_hours": OPEN_HOURS_CUTOFF,
