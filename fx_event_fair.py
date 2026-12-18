@@ -40,7 +40,11 @@ JUMP_WINDOW_SECS (5 min) holds the series JUMP_HOLD_SECS (5 min), as crypto's 1%
 STALE: the gate (incentive_mm.fx_event_gate) stands a series aside once its source's last
 good read is FX_EVENT_TTL_SECS (180 s) old.
 
+THE YIELD EVENTS (2026-12-17): KX2YRRATEEVENT / KX30YRRATEEVENT ("2-year Treasury yield above
+4.80% at 8:45am ET?") off the bot's live CNBC yields, not a 24/7 proxy: YIELD_SERIES below.
+
 Dry read (no orders):  python fx_event_fair.py [KXGOLDEVENT,KXUSDJPYEVENT]
+The yield wave's fair file:  python fx_event_fair.py --fair-file OUT.json --series KX2YRRATEEVENT,...
 """
 
 import json
@@ -151,6 +155,47 @@ JUMP_SD = 0.35                   # a move > this x the daily sigma inside the wi
 MAX_SPREAD = 0.0012
 JUMP_WINDOW_SECS = 300
 JUMP_HOLD_SECS = 300
+
+# THE YIELD EVENTS (Jack 2026-12-17: "KX30YRRATEEVENT-13JAN271315, KX2YRRATEEVENT-13JAN270845,
+# why isnt it quoting? quote these with a fair. put on similar size to other market-waves"):
+# "Will the 2-year Treasury yield be above 4.80% at Jan 13, 2027 8:45am ET?" -- YES iff Pyth's
+# security yield (the close of the one-minute candle before the time, 5 dp) is strictly above K.
+# Priced off the live 2Y / 30Y CNBC (Tradeweb) yields the bot's Treasury refresher already reads
+# every 10 s (treasury_fair.YieldWatch), injected as `yields` -- no 24/7 proxy, no Friday close:
+#   p = N((y - K) x 100 / sd),  sd (bp)^2 = sig_d^2 x business days to the time + RELEASE^2 + BASIS^2
+# MEASURED 2026-12-17 on Treasury's daily par curve 2023-2026 (990 days; scratchpad, read-only):
+#  - sig_d = the trailing 60-day sd of the daily par changes, UNWIDENED (YIELD_VOL_MULT 1.0, not
+#    the Treasury gate's x1.25): x sqrt(16 business days) it scored RMS z 0.95 (2Y) / 0.90-0.91
+#    (30Y) on the realized 16-day changes, |z| > 1.96 on 4.6-5.9% / 2.5-3.5% of them -- already
+#    slightly wide. x1.25 would price the tails ~35% too wide (2Y T440: ~91c vs ~96.5c).
+#  - RELEASE: the CPI-day excess sd over 47 CPI days since 2023 (BLS release dates): 2Y 6.1 bp,
+#    30Y 3.7 bp (since 6/2024: 3.2 / 2.5); added once, as RELEASE_SD on the FX ladders. The 30Y
+#    event is the 13:15 auction on the same CPI day. Every event takes its tenor's CPI term, a
+#    13:15 auction or a 10:15 ISM event too (wider there: the safe way).
+#  + THE 5Y AND 10Y (Jack 2026-12-17: "make sure the other treasury markets in this family also
+#    quote"), measured the same way on 2022-2026's par curve (2Y / 30Y reproduced: 6.0 / 3.75 bp,
+#    basis +0.75 / -0.30): release 5Y 6.6 bp, 10Y 4.9 bp; the 60-day sd x sqrt(16) RMS z 0.96 /
+#    0.94 (|z| > 1.96 on 4.5% / 2.7%): unwidened as the others; Pyth's settled vs the same day's
+#    par -0.21 bp (5Y, 31 events, sd 3.2) / -0.36 bp (10Y, 39, sd 3.0): no offset.
+#  - BASIS: CNBC vs Pyth is not measured; Pyth's settled values vs the same day's par close ran
+#    +0.75 bp (2Y, 38 events, sd 3.3 incl. the intraday move to 15:30) and -0.3 bp (30Y, 34, sd
+#    2.3): no level offset. YIELD_BASIS_BP 1 bp, the Treasury gate's BASIS_SD_BP.
+# STAND ASIDE (the strike's err; fails closed): no yield read or no CNBC quote for the tenor, the
+# tenor's quote older than treasury_fair.quote_ttl_min (10 min in the NY session), no par-yield
+# sigma read yet. HOLD (the series' hold_until, the gate's and the fair hold pull's): inside a
+# weekday release window (treasury_fair.RELEASE_WINDOWS_ET: 08:25-08:45, 09:55-10:10 ET) to its
+# end, and while the tenor is frozen (>= 3 bp in 10 min: 10 min). The 12 open-market-hour cutoff,
+# FX NEAR SPOT (2% of the yield: ~10 bp) and the und:<NAME> group apply as to every series here.
+YIELD_SERIES = {"KX2YRRATEEVENT": 2, "KX5YRRATEEVENT": 5, "KX10YRRATEEVENT": 10,
+                "KX30YRRATEEVENT": 30}                               # series -> treasury_fair tenor
+YIELD_RELEASE_BP = {"KX2YRRATEEVENT": 6.0, "KX5YRRATEEVENT": 6.6, "KX10YRRATEEVENT": 4.9,
+                    "KX30YRRATEEVENT": 3.7}
+YIELD_VOL_MULT = float(os.environ.get("IMM_YIELD_EVENT_VOL_MULT", "1.0") or 1.0)
+YIELD_SIGMA_FLOOR_BP = 3.0
+YIELD_BASIS_BP = 1.0
+YIELD_MARGIN = 2.0               # the --fair-file base margin, as MARGIN; EDGE_C rules the bot
+YIELD_STATUS_FILE = os.environ.get(
+    "IMM_TREASURY_STATUS_FILE", os.path.join(HERE, "run-logs", "incentive-mm", "treasury_yield_state.json"))
 
 
 def _get(url: str, body: dict = None, timeout: float = 10.0):
@@ -333,6 +378,145 @@ def risk_view(series: str, spot: float, strike: float, t_days: float) -> dict:
             "sig_d": VOL_D[series]}
 
 
+def _tf():
+    import treasury_fair                 # the yield events only: the FX path never needs it
+    return treasury_fair
+
+
+def business_days(now: datetime, t: datetime) -> float:
+    """Business days from now to t (treasury_fair.business_day: weekdays less the SIFMA full
+    closes), each ET day counted by its share of 24 h when it is one -- the unit the par-curve
+    sigma is measured in (one change a business day)."""
+    tf = _tf()
+    d, x = 0.0, now
+    while x < t:
+        loc = x.astimezone(ET)
+        nd = loc.date() + timedelta(days=1)
+        step = min(t, datetime(nd.year, nd.month, nd.day, tzinfo=ET).astimezone(timezone.utc))
+        if tf.business_day(loc.date()):
+            d += (step - x).total_seconds() / 86400.0
+        x = step
+    return d
+
+
+def yield_sigma_bp(series: str, sig_d_bp: float, t_bd: float) -> float:
+    """The sd (bp) of a yield strike's move to its time: the diffusion over t_bd business days,
+    the release once and the CNBC-vs-Pyth basis (YIELD_RELEASE_BP, YIELD_BASIS_BP)."""
+    return math.sqrt(sig_d_bp ** 2 * max(t_bd, 1.0 / 48.0) + YIELD_RELEASE_BP.get(series, 0.0) ** 2
+                     + YIELD_BASIS_BP ** 2)
+
+
+def yield_strike_fair(series: str, y: float, strike: float, sig_d_bp: float, t_bd: float
+                      ) -> Tuple[float, float, int, int, float]:
+    """(p 0-1, margin c, bid_max, ask_min, sd bp) for one "above K%" yield strike: the yield
+    (y, in %) normal with sd yield_sigma_bp; the margin EDGE_C (0c live), else the 11/14 one in
+    bp terms (the 2c base + the 25% vol-error term + the requote term); floor 0: no fair, nothing
+    rests."""
+    sd = yield_sigma_bp(series, sig_d_bp, t_bd)
+    z = (y - strike) * 100.0 / sd
+    p = _N(z)
+    if EDGE_C is not None:
+        m = EDGE_C
+    else:
+        m = (YIELD_MARGIN + 100 * VOL_ERR * _phi(z) * abs(z)
+             + 100 * _phi(z) * REQUOTE_SD * sig_d_bp * math.sqrt(REQUOTE_MIN / 1440) / sd)
+    bid_max = max(WEEKDAY_FLOOR, int(math.floor(100 * p - m + 1e-9)))
+    ask_min = min(100 - WEEKDAY_FLOOR, int(math.ceil(100 * p + m - 1e-9)))
+    return p, m, bid_max, ask_min, sd
+
+
+def release_window_end(now: datetime) -> Optional[datetime]:
+    """The end (UTC) of the weekday release window now is inside (treasury_fair.RELEASE_WINDOWS_ET,
+    as its _in_windows reads them), else None."""
+    tf = _tf()
+    et = now.astimezone(ET)
+    if et.weekday() >= 5:
+        return None
+    m = et.hour * 60 + et.minute
+    for part in (tf.RELEASE_WINDOWS_ET or "").split(","):
+        try:
+            a, b = part.strip().split("-")
+            lo, hi = int(a[:2]) * 60 + int(a[3:5]), int(b[:2]) * 60 + int(b[3:5])
+        except ValueError:
+            continue
+        if lo <= m < hi:
+            return datetime(et.year, et.month, et.day, hi // 60, hi % 60, tzinfo=ET).astimezone(timezone.utc)
+    return None
+
+
+def yields_from_watch(watch) -> Optional[dict]:
+    """The bot's live yield read (treasury_fair.YieldWatch, its refresher's) as the yield events
+    price it: {"read_at", "quotes": {tenor: {"y", "ts"}}, "freeze_until": {tenor: ts},
+    "sigma_bp": {tenor: the raw daily par sd, bp}} -- only a sigma actually read, never the
+    defaults; None with no watch."""
+    if watch is None:
+        return None
+    with watch.lock:
+        return {"read_at": float(watch.read_at or 0.0),
+                "quotes": {t: {"y": float(q["y"]), "ts": float(q["ts"])} for t, q in watch.quotes.items()},
+                "freeze_until": {t: float(u or 0.0) for t, u in watch.freeze_until.items()},
+                "sigma_bp": {t: 100.0 * float(v) for t, v in watch.sigma.items() if isinstance(t, int)}}
+
+
+def yields_from_status(path: str = YIELD_STATUS_FILE) -> Optional[dict]:
+    """The same read from the bot's treasury_yield_state.json (YieldWatch.status(), written once
+    a minute: quotes by symbol, "sigma_raw_bp" since 2026-12-17, the freezes still ahead); None
+    when unreadable."""
+    tf = _tf()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh) or {}
+    except (OSError, ValueError):
+        return None
+    sym = {v: k for k, v in tf.TENOR_SYMBOLS.items()}
+
+    def ts(s):
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    try:
+        return {"read_at": ts(d["read_at"]) if d.get("read_at") else 0.0,
+                "quotes": {sym[s]: {"y": float(q["y"]), "ts": ts(q["ts"])}
+                           for s, q in (d.get("quotes") or {}).items() if s in sym},
+                "freeze_until": {sym[s]: ts(u) for s, u in (d.get("frozen") or {}).items() if s in sym},
+                "sigma_bp": {sym[s]: float(v) for s, v in (d.get("sigma_raw_bp") or {}).items() if s in sym}}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def yield_series_entry(s: str, yr: Optional[dict], now_ts: float) -> dict:
+    """The snapshot's series entry for a yield series off the yield read yr (yields_from_watch's
+    shape): its err stands every strike aside, its hold_until (hold_why) holds the series."""
+    tf = _tf()
+    now = datetime.fromtimestamp(now_ts, timezone.utc)
+    tenor = YIELD_SERIES[s]
+    name = tf.TENOR_SYMBOLS.get(tenor, f"{tenor}Y")
+    q = ((yr or {}).get("quotes") or {}).get(tenor)
+    sig = ((yr or {}).get("sigma_bp") or {}).get(tenor)
+    e = None
+    if yr is None:
+        e = "no Treasury yield read (the bot's CNBC refresher)"
+    elif not q:
+        e = f"no CNBC quote for {name}"
+    elif not sig:
+        e = f"no par-yield sigma read for {name} yet"
+    else:
+        ttl = tf.quote_ttl_min(now)
+        if ttl is not None and now_ts - float(q["ts"]) > ttl * 60:
+            e = f"{name} last traded {(now_ts - float(q['ts'])) / 60:.0f}m ago"
+    hold, why = 0.0, None
+    fz = float(((yr or {}).get("freeze_until") or {}).get(tenor) or 0.0)
+    if fz > now_ts:
+        hold, why = fz, f"{name} moving (>= {tf.MOVE_BP:g} bp in {tf.MOVE_WINDOW_MIN:g} min)"
+    rw = release_window_end(now)
+    if rw is not None and rw.timestamp() > hold:
+        hold, why = rw.timestamp(), f"release window (to {rw.astimezone(ET):%H:%M} ET)"
+    read_at = float((yr or {}).get("read_at") or 0.0)
+    return {"mid": q["y"] if q else None, "mid_ts": read_at or None, "ref": None, "close": None,
+            "spot": float(q["y"]) if (q and not e) else None, "hold_until": hold or None,
+            "hold_why": why, "err": e, "kind": "yield", "tenor": name,
+            "quote_ts": float(q["ts"]) if q else None,
+            "sig_d_bp": round(max(YIELD_SIGMA_FLOOR_BP, float(sig) * YIELD_VOL_MULT), 4) if sig else None}
+
+
 def _close_dt(market: dict) -> Optional[datetime]:
     s = market.get("close_time") or market.get("expected_expiration_time")
     if not s:
@@ -348,17 +532,20 @@ class FxEventWatch:
     file changes, the sources' mids every refresh(); `snap` is what the gate reads.
 
     snap = {"checked_ts", "mode", "close_at", "series": {series: {mid, mid_ts, ref, close,
-    spot, hold_until, err}}, "markets": {ticker: {series, strike, close_ts, t_days, p, margin,
-    bid_max, ask_min, spot_ts, hold_until} or {series, err[, cut]}}, "errors", "model"}"""
+    spot, hold_until, err} (a yield series also hold_why, kind, tenor, quote_ts, sig_d_bp)},
+    "markets": {ticker: {series, strike, close_ts, t_days, p, margin, bid_max, ask_min, spot_ts,
+    hold_until, risk} or {series, err[, cut, risk]}}, "errors", "model"}"""
 
     def __init__(self, get_json: Optional[Callable[[str, dict], dict]],
                  series: Callable[[], Iterable[str]] = lambda: SERIES,
                  closes_path: str = CLOSES_FILE,
-                 fetch: Optional[Callable[[], Tuple[Dict[str, float], Dict[str, str]]]] = None):
+                 fetch: Optional[Callable[[], Tuple[Dict[str, float], Dict[str, str]]]] = None,
+                 yields: Optional[Callable[[], Optional[dict]]] = None):
         self.get_json = get_json
         self.series_fn = series
         self.closes_path = closes_path
         self._fetch = fetch or fetch_mids
+        self._yields = yields                     # the yield events' read (yields_from_watch's shape)
         self.meta_at = 0.0
         self.markets: List[dict] = []
         self.kept: dict = {}
@@ -369,7 +556,7 @@ class FxEventWatch:
         self.snap: Optional[dict] = None
 
     def _series(self) -> List[str]:
-        return sorted({s for s in self.series_fn() if s in PROXY})
+        return sorted({s for s in self.series_fn() if s in PROXY or s in YIELD_SERIES})
 
     def _list_markets(self) -> List[dict]:
         out: List[dict] = []
@@ -425,10 +612,18 @@ class FxEventWatch:
         weekday = not shut
         wk = self.kept.get(t0.strftime("%Y-%m-%dT%H:%MZ")) or {}
         close, refs = wk.get("close") or {}, wk.get("venue_ref") or {}
+        mine = self._series()
         try:
-            mids, m_err = self._fetch()
+            # a yield-only watch (the wave's --fair-file run) reads no 24/7 source
+            mids, m_err = self._fetch() if any(s in PROXY for s in mine) else ({}, {})
         except Exception as e:  # noqa: BLE001
             mids, m_err = {}, {s: f"{type(e).__name__}: {str(e)[:80]}" for s in PROXY}
+        yr = None
+        if any(s in YIELD_SERIES for s in mine):
+            try:
+                yr = self._yields() if self._yields else None
+            except Exception as e:  # noqa: BLE001 -- no read: every yield strike stands aside
+                errors.append(f"yields: {type(e).__name__}: {str(e)[:80]}")
         for s, px in mids.items():
             if px > 0:
                 self.mid[s] = {"mid": px, "ts": now_ts}
@@ -436,7 +631,10 @@ class FxEventWatch:
         for s, why in m_err.items():
             errors.append(f"{s}: {why}")
         ser: Dict[str, dict] = {}
-        for s in self._series():
+        for s in mine:
+            if s in YIELD_SERIES:
+                ser[s] = yield_series_entry(s, yr, now_ts)
+                continue
             md = self.mid.get(s)
             c, r = close.get(s), refs.get(s)
             e = None
@@ -470,22 +668,19 @@ class FxEventWatch:
                 mk[t] = {"series": s, "err": f"within {CUTOFF_H:g} h of its measurement"
                          + (" (open-market hours)" if OPEN_HOURS_CUTOFF else ""), "cut": True}
                 try:
-                    mk[t]["risk"] = risk_view(s, ser[s]["spot"], float(k),
-                                              trading_days(T, t0, weekday_from=now if weekday else None))
+                    mk[t]["risk"] = self._price(s, ser[s], float(k), T, now, t0, weekday)[-1]
                 except Exception:  # noqa: BLE001 -- the risk view is extra; the cut stands
                     pass
                 continue
             try:
-                td = trading_days(T, t0, weekday_from=now if weekday else None)
-                p, mg, bmax, amin = strike_fair(s, ser[s]["spot"], float(k), td, weekday)
+                td, p, mg, bmax, amin, risk = self._price(s, ser[s], float(k), T, now, t0, weekday)
             except Exception as e:  # noqa: BLE001
                 mk[t] = {"series": s, "err": f"price: {type(e).__name__}: {str(e)[:80]}"}
                 continue
             mk[t] = {"series": s, "strike": float(k), "close_ts": T.timestamp(), "t_days": round(td, 4),
                      "p": round(p, 5), "margin": round(mg, 2), "bid_max": bmax, "ask_min": amin,
                      "spot": ser[s]["spot"], "spot_ts": ser[s]["mid_ts"],
-                     "hold_until": self.hold_until.get(s),
-                     "risk": risk_view(s, ser[s]["spot"], float(k), td)}
+                     "hold_until": ser[s].get("hold_until"), "risk": risk}
         self.snap = {
             "checked_ts": now_ts, "mode": "weekday" if weekday else "weekend",
             "close_at": t0.strftime("%Y-%m-%dT%H:%MZ"), "reopen": reopen.strftime("%Y-%m-%dT%H:%MZ"),
@@ -494,9 +689,27 @@ class FxEventWatch:
                       "max_spread": MAX_SPREAD, "vol_d": VOL_D, "release_sd": RELEASE_SD,
                       "jump_sd": JUMP_SD, "jump_window_s": JUMP_WINDOW_SECS, "jump_hold_s": JUMP_HOLD_SECS,
                       "cutoff_h": CUTOFF_H, "cutoff_open_hours": OPEN_HOURS_CUTOFF,
-                      "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR},
+                      "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR,
+                      "yield": {"release_bp": YIELD_RELEASE_BP, "vol_mult": YIELD_VOL_MULT,
+                                "sigma_floor_bp": YIELD_SIGMA_FLOOR_BP, "basis_bp": YIELD_BASIS_BP,
+                                "floor": WEEKDAY_FLOOR}},
         }
         return self.snap
+
+    @staticmethod
+    def _price(s: str, se: dict, k: float, T: datetime, now: datetime, t0: datetime, weekday: bool
+               ) -> Tuple[float, float, float, int, int, dict]:
+        """(t_days, p, margin, bid_max, ask_min, risk view) for one strike of series s (se: its
+        series entry): the FX / metals / S&P model off the kept close, or a yield's off the live
+        yield (business days from now; risk in bp: {"p", "sd", "sig_d"})."""
+        if s in YIELD_SERIES:
+            td = business_days(now, T)
+            sig = float(se["sig_d_bp"])
+            p, mg, bmax, amin, sd = yield_strike_fair(s, float(se["spot"]), k, sig, td)
+            return td, p, mg, bmax, amin, {"p": round(p, 6), "sd": round(sd, 4), "sig_d": round(sig, 4)}
+        td = trading_days(T, t0, weekday_from=now if weekday else None)
+        p, mg, bmax, amin = strike_fair(s, se["spot"], k, td, weekday)
+        return td, p, mg, bmax, amin, risk_view(s, se["spot"], k, td)
 
 
 def write_status(path: str, snap: dict) -> None:
@@ -506,12 +719,98 @@ def write_status(path: str, snap: dict) -> None:
     replace_retry(tmp, path)
 
 
+FAIR_FILE_VALID_MIN = 20         # wave_fair's weekday life: one missed 15-min pass stands it aside
+FAIR_FILE_REFRESH_MIN = 18.0     # how old the file gets: the 15-min pass + its run
+FAIR_FILE_STALE_SD = 2.0         # margin_extra = this many sd of the fair's move over that
+FAIR_FILE_READ_TTL_SECS = 180    # the bot's FX_EVENT_TTL_SECS: an older yield read writes nothing
+
+
+def yield_fair_doc(snap: dict, series: Iterable[str], now_ts: float) -> dict:
+    """The wave's --fair-file (pvd_wave_tune's format, wave_fair.py's weekday shape) for the yield
+    series off one snapshot: {"fair": {ticker: c}, "margin": {series: c}, "margin_extra":
+    {ticker: c}, "floor": 0, "valid_until", ...}. A strike with no fair, a series in its hold or
+    on a read over FAIR_FILE_READ_TTL_SECS old gets none: nothing rests (floor 0). margin_extra =
+    FAIR_FILE_STALE_SD sd of the fair's move over FAIR_FILE_REFRESH_MIN (the bot's own live limits
+    replace these while its read is fresh)."""
+    now = datetime.fromtimestamp(now_ts, timezone.utc)
+    z = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")      # noqa: E731
+    want = set(series)
+    fair, extra, failed, held = {}, {}, {}, {}
+    for s, v in (snap.get("series") or {}).items():
+        if s not in want:
+            continue
+        if v.get("err"):
+            failed[s] = v["err"]
+        elif not v.get("mid_ts") or now_ts - float(v["mid_ts"]) > FAIR_FILE_READ_TTL_SECS:
+            failed[s] = "yield read too old"
+        elif float(v.get("hold_until") or 0.0) > now_ts:
+            held[s] = v.get("hold_why") or "hold"
+    for t, e in (snap.get("markets") or {}).items():
+        s = e.get("series")
+        if s not in want or s in failed or s in held or e.get("p") is None:
+            continue
+        r = e.get("risk") or {}
+        try:
+            sd, sig = float(r["sd"]), float(r["sig_d"])
+            zz = (float(e["spot"]) - float(e["strike"])) * 100.0 / sd
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+        fair[t] = round(100 * float(e["p"]), 2)
+        extra[t] = round(FAIR_FILE_STALE_SD * 100 * _phi(zz) * sig
+                         * math.sqrt(FAIR_FILE_REFRESH_MIN / 1440) / sd, 2)
+    ser = snap.get("series") or {}
+    return {"at": z(now), "mode": "yield", "spot": {s: ser[s].get("spot") for s in want if s in ser},
+            "sig_d_bp": {s: ser[s].get("sig_d_bp") for s in want if s in ser},
+            "release_bp": {s: YIELD_RELEASE_BP.get(s) for s in want}, "basis_bp": YIELD_BASIS_BP,
+            "failed": failed, "held": held, "margin": {s: YIELD_MARGIN for s in want},
+            "margin_extra": extra, "floor": WEEKDAY_FLOOR,
+            "cutoff_h": CUTOFF_H, "cutoff_open_hours": OPEN_HOURS_CUTOFF,
+            "valid_until": z(now + timedelta(minutes=FAIR_FILE_VALID_MIN)), "fair": fair}
+
+
+def main_fair_file(out_path: str, series: List[str], get_json: Callable, yields: Callable,
+                   now_ts: Optional[float] = None) -> int:
+    """`--fair-file OUT --series ...` (the yield wave's fair_cmd): one refresh off the bot's yield
+    read, the file written atomically. Nothing written (exit 1) when every series failed -- the
+    old file runs out at its valid_until, as wave_fair.py's."""
+    bad = [s for s in series if s not in YIELD_SERIES]
+    if bad or not series:
+        print(f"! --fair-file prices the yield series only ({', '.join(sorted(YIELD_SERIES))}); "
+              f"not {', '.join(bad) or 'none named'}: nothing written")
+        return 2
+    now_ts = time.time() if now_ts is None else now_ts
+    w = FxEventWatch(get_json, lambda: series, yields=yields)
+    snap = w.refresh(now_ts)
+    doc = yield_fair_doc(snap, series, now_ts)
+    if not doc["fair"] and len(doc["failed"]) == len(series):
+        print(f"! no yield fair ({doc['failed']}): {out_path} left as it is (it runs out at its valid_until)")
+        return 1
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=0, sort_keys=True)
+    replace_retry(tmp, out_path)
+    ex = sorted(doc["margin_extra"].values())
+    print(f"yield: wrote {len(doc['fair'])} fairs valid to {doc['valid_until']}; "
+          + ", ".join(f"{s.replace('KX', '').replace('EVENT', '')} {doc['spot'].get(s)}% "
+                      f"sd {doc['sig_d_bp'].get(s)}bp/d" for s in series)
+          + (f"; staleness margin median {ex[len(ex) // 2]:.1f}c max {ex[-1]:.1f}c" if ex else "")
+          + (f"; HELD (nothing rests): {doc['held']}" if doc["held"] else "")
+          + (f"; NO FAIR: {doc['failed']}" if doc["failed"] else "") + f" -> {out_path}")
+    return 0
+
+
 if __name__ == "__main__":                               # a dry read, no orders
     import sys
     sys.path.insert(0, HERE)
     from kalshi_reads import kalshi_get
-    ser_ = (sys.argv[1].split(",") if len(sys.argv) > 1 else list(SERIES))
-    w = FxEventWatch(lambda p, q: kalshi_get(p, q), lambda: ser_)
+    argv = sys.argv[1:]
+    if "--fair-file" in argv:
+        out_ = os.path.abspath(argv[argv.index("--fair-file") + 1])
+        ser_ = argv[argv.index("--series") + 1].split(",") if "--series" in argv else []
+        sys.exit(main_fair_file(out_, [x.strip().upper() for x in ser_ if x.strip()],
+                                lambda p, q: kalshi_get(p, q), yields_from_status))
+    ser_ = (argv[0].split(",") if argv else list(SERIES))
+    w = FxEventWatch(lambda p, q: kalshi_get(p, q), lambda: ser_, yields=yields_from_status)
     snap = w.refresh()
     print(snap["mode"], "close", snap["close_at"], "errors", snap["errors"])
     for s, v in snap["series"].items():

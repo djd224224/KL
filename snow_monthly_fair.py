@@ -132,6 +132,38 @@ CITY_CODES = {"Boston": "BOS", "Chicago (O'Hare)": "ORD", "Chicago (Midway)": "M
               "Charlotte, NC": "CLT", "Charlotte": "CLT"}
 
 _RULES_RE = re.compile(r"\btotal snowfall (?:at|in) (.+?) in ([A-Z][a-z]+) (\d{4})\b")
+
+# AUTO STATIONS (Jack 2026-12-17: "make sibling precip, snow, and tornado series
+# autoquote too"). A KX<CITY>SNOWM whose place is not in CITY_CODES used to stand
+# aside until someone typed its row (Seattle 10/06, Trenton 10/19, Charlotte 12/17).
+# Now the settlement source's own station list (twc_stations: The Weather Company's
+# dashboard names each station as the rules do) maps it, and it is priced only when
+# EVERY check a hand row got passes; anything short of that stands aside as before:
+#   1. the dashboard lists exactly ONE station under the rules' place (a bare
+#      "Chicago" or "Houston" is two: none);
+#   2. the market's own station sentence, when it has one ("(KTTN; NWS climate
+#      report CLITTN)"), names the same station;
+#   3. the IEM has it as an online <ST>_ASOS station (the observations and the
+#      coordinates the forecast is read at), in the state the rules gave if any;
+#   4. an NWS climate report of the last AUTO_CLI_MAX_AGE_DAYS carries a snowfall
+#      figure for its day and the month (some airports report none);
+#   5. ACIS has AUTO_MIN_SEGMENTS complete past months of its snowfall (the model
+#      drops a month missing over 2% of its days), checked at every pricing.
+# A resolved station is kept only while the list still names it for the place (the
+# list is re-read once a day): a change there drops it and resolves the place again.
+# A hand row always wins, and a threaded record ("acis") is still a hand row's.
+# What was resolved, and why a place was not, are in the fair file ("auto_stations",
+# "auto_unresolved"). IMM_SNOW_AUTO_STATIONS=0 turns it off.
+AUTO_STATIONS = os.environ.get("IMM_SNOW_AUTO_STATIONS", "1") == "1"
+AUTO_MIN_SEGMENTS = int(_env_float("IMM_SNOW_AUTO_MIN_SEGMENTS", 30))
+AUTO_CLI_MAX_AGE_DAYS = _env_float("IMM_SNOW_AUTO_CLI_MAX_AGE_DAYS", 5.0)
+AUTO_RETRY_SECS = _env_float("IMM_SNOW_AUTO_RETRY_SECS", 6 * 3600.0)
+AUTO_SPECS: Dict[str, dict] = {}                    # code -> a resolved station
+AUTO_UNRESOLVED: Dict[str, dict] = {}               # place -> {"why", "at"}
+_AUTO_PLACE: Dict[str, str] = {}                    # place -> its resolved code
+_EVENT_WHY: Dict[str, str] = {}                     # event -> why its place did not resolve
+_NAMED_RE = re.compile(r"\(([A-Z][A-Z0-9]{3});\s*NWS climate report")
+_K_RE = re.compile(r"K[A-Z]{3}")
 _MONTH_NAMES = {n: i for i, n in enumerate(calendar.month_name) if n}
 # present-weather tokens of falling snow, sleet or ice (sleet counts as
 # snowfall in the CLI) and the ASOS's unknown precipitation
@@ -145,17 +177,163 @@ def _log(msg: str) -> None:
           f"[snow-monthly-fair] {msg}", flush=True)
 
 
-def station_code(rules: str, event: str) -> Optional[str]:
-    """The station the rules' place names, when the rules' month and year
-    are the ticker's (KXCHISNOWM-26DEC -> "in Chicago (O'Hare) in December
-    2026" -> ORD). None otherwise."""
+def rules_place(rules: str, event: str) -> Optional[str]:
+    """The rules' place, when the rules' month and year are the ticker's."""
     m = _RULES_RE.search(rules or "")
     ym = rm.parse_event_month(event)
     if not m or ym is None:
         return None
     if (int(m.group(3)), _MONTH_NAMES.get(m.group(2))) != ym:
         return None
-    return CITY_CODES.get(m.group(1).strip())
+    return m.group(1).strip()
+
+
+def station_code(rules: str, event: str) -> Optional[str]:
+    """The station the rules' place names, when the rules' month and year
+    are the ticker's (KXCHISNOWM-26DEC -> "in Chicago (O'Hare) in December
+    2026" -> ORD). None otherwise."""
+    place = rules_place(rules, event)
+    return CITY_CODES.get(place) if place else None
+
+
+def station_spec(code: Optional[str]) -> Optional[dict]:
+    """A hand row, else (AUTO_STATIONS) a station the dashboard's list resolved."""
+    return SNOW_STATIONS.get(code or "") or (
+        AUTO_SPECS.get(code or "") if AUTO_STATIONS else None)
+
+
+def _iem_station(code: str) -> list:
+    return (rm.http_json(f"https://mesonet.agron.iastate.edu/api/1/station/{code}.json",
+                         tries=2) or {}).get("data") or []
+
+
+def _cli_rows(icao: str, year: int) -> list:
+    return (rm.http_json(f"https://mesonet.agron.iastate.edu/json/cli.py"
+                         f"?station={icao}&year={year}", tries=2) or {}).get("results") or []
+
+
+def resolve_station(place: str, secondary: str, now: datetime,
+                    rows: Optional[List[dict]] = None,
+                    iem_fn: Callable = _iem_station,
+                    cli_fn: Callable = _cli_rows) -> Tuple[Optional[dict], str]:
+    """(station spec, "") for a place the dashboard's list names and every check
+    passes, else (None, why). Reads the list, the IEM's station record and its
+    latest climate reports; no state is kept here."""
+    import twc_stations
+    rows = twc_stations.stations() if rows is None else rows
+    if not rows:
+        return None, "the dashboard's station list could not be read"
+    row, st = twc_stations.by_place(place, rows)
+    if row is None:
+        return None, f"the dashboard lists no one station named '{place}'"
+    icao = row["icao"]
+    if not _K_RE.fullmatch(icao):
+        return None, f"{icao} is outside the lower 48"
+    named = _NAMED_RE.search(secondary or "")
+    if named and named.group(1) != icao:
+        return None, f"the rules name {named.group(1)}, the dashboard's '{place}' is {icao}"
+    code = icao[1:]
+    if code in SNOW_STATIONS:
+        hand_st = str(SNOW_STATIONS[code].get("net") or "").split("_")[0]
+        if st and st != hand_st:
+            return None, f"'{place}' is in {st}, the dashboard's {icao} is in {hand_st}"
+        return dict(SNOW_STATIONS[code], code=code), ""
+    try:
+        meta = [r for r in iem_fn(code)
+                if str(r.get("network") or "") == f"{r.get('state')}_ASOS"]
+    except Exception as e:
+        return None, f"the IEM's record of {code} could not be read ({type(e).__name__})"
+    if len(meta) != 1 or not meta[0].get("online"):
+        return None, f"the IEM has no one online ASOS station {code}"
+    m = meta[0]
+    if st and st != m.get("state"):
+        return None, f"'{place}' is in {st}, the dashboard's {icao} is in {m.get('state')}"
+    try:
+        lat, lon = float(m["latitude"]), float(m["longitude"])
+        pytz.timezone(row["tz"])
+    except Exception:
+        return None, f"{code}: no coordinates or time zone"
+    try:
+        reports = list(cli_fn(icao, now.year))
+        if now.month == 1 and now.day <= AUTO_CLI_MAX_AGE_DAYS + 1:
+            reports = list(cli_fn(icao, now.year - 1)) + reports
+    except Exception as e:
+        return None, f"{icao}'s climate reports could not be read ({type(e).__name__})"
+    recent = snowy = 0
+    for r in reports:
+        try:
+            d = datetime.strptime(str(r.get("valid"))[:10], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if not 0 <= (now.date() - d).days <= AUTO_CLI_MAX_AGE_DAYS:
+            continue
+        recent += 1
+        # (an afternoon's preliminary report carries no snowfall: any one of the
+        # window's reports with the day's and the month's figure is enough)
+        if rm.parse_precip(r.get("snow")) is not None \
+                and rm.parse_precip(r.get("snow_month")) is not None:
+            snowy += 1
+    if not recent:
+        return None, f"{icao} has no climate report in the last {AUTO_CLI_MAX_AGE_DAYS:g} days"
+    if not snowy:
+        return None, f"{icao}'s climate reports carry no snowfall"
+    return {"code": code, "icao": icao, "iem": code, "net": f"{m['state']}_ASOS",
+            "name": f"{row['name']} ({str(m.get('name') or code).title()})",
+            "lat": lat, "lon": lon, "tz": row["tz"], "auto": True,
+            "resolved_at": now.isoformat()}, ""
+
+
+def _still_listed(place: str, icao: str) -> bool:
+    """False when the dashboard's list, readable, no longer names `icao` as the one
+    station of `place` (an unreadable list changes nothing)."""
+    try:
+        import twc_stations
+        rows = twc_stations.stations()
+        if not rows:
+            return True
+        row, _st = twc_stations.by_place(place, rows)
+        return row is not None and row["icao"] == icao
+    except Exception:
+        return True
+
+
+def auto_code(place: str, secondary: str, now: Optional[datetime] = None,
+              resolve: Optional[Callable] = None) -> Optional[str]:
+    """The code of the station AUTO_STATIONS resolved for a rules place: once for a
+    place that resolves (kept while the dashboard's list still names that station
+    for it), again every AUTO_RETRY_SECS for one that does not."""
+    if not AUTO_STATIONS or not place:
+        return None
+    now = now or datetime.now(timezone.utc)
+    if place in _AUTO_PLACE:
+        code = _AUTO_PLACE[place]
+        spec = AUTO_SPECS.get(code)
+        if spec is None or _still_listed(place, str(spec.get("icao") or "")):
+            return code
+        _log(f"auto station: the dashboard no longer lists {spec.get('icao')} as "
+             f"'{place}': resolving it again")
+        _AUTO_PLACE.pop(place, None)
+        AUTO_SPECS.pop(code, None)
+    tried = AUTO_UNRESOLVED.get(place)
+    if tried and now.timestamp() - float(tried.get("at") or 0) < AUTO_RETRY_SECS:
+        return None
+    try:
+        spec, why = (resolve or resolve_station)(place, secondary, now)
+    except Exception as e:                       # never the writer's problem
+        spec, why = None, f"{type(e).__name__}: {str(e)[:80]}"
+    if spec is None:
+        if not tried or tried.get("why") != why:
+            _log(f"auto station: '{place}' stands aside: {why}")
+        AUTO_UNRESOLVED[place] = {"why": why, "at": now.timestamp()}
+        return None
+    code = spec.pop("code")
+    AUTO_UNRESOLVED.pop(place, None)
+    _AUTO_PLACE[place] = code
+    if code not in SNOW_STATIONS and code not in AUTO_SPECS:
+        AUTO_SPECS[code] = dict(spec, place=place)
+        _log(f"auto station: '{place}' is {spec['icao']} ({spec['name']}, {spec['net']}), "
+             f"from the dashboard's station list")
+    return code
 
 
 def fetch_events(get_json: Optional[Callable] = None,
@@ -175,7 +353,16 @@ def fetch_events(get_json: Optional[Callable] = None,
                 continue
             if not ev or not t or str(m.get("strike_type") or "greater") != "greater":
                 continue
-            code = station_code(f"{m.get('rules_primary') or ''}", ev)
+            rules = f"{m.get('rules_primary') or ''}"
+            code = station_code(rules, ev)
+            if code is None:                 # a city beyond the hand table
+                place = rules_place(rules, ev) or ""
+                code = auto_code(place, f"{m.get('rules_secondary') or ''}")
+                why = (AUTO_UNRESOLVED.get(place) or {}).get("why")
+                if code is None and why:
+                    _EVENT_WHY[ev] = why
+                else:
+                    _EVENT_WHY.pop(ev, None)
             e = out.setdefault(ev, {"series": s, "code": code, "strikes": {}})
             if e["code"] != code:
                 e["code"] = None
@@ -280,7 +467,7 @@ def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES
     """Per-market P(month total > K) for one event and its to-date state;
     None when the station or the month is unknown or the month is over."""
     code = info.get("code")
-    spec = SNOW_STATIONS.get(code or "")
+    spec = station_spec(code)
     ym = rm.parse_event_month(event)
     if spec is None or ym is None or not info.get("strikes"):
         return None
@@ -302,6 +489,9 @@ def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES
     sim = rmf.simulate_period(key, start, end, now, n_samples=n_samples,
                               rng=rng or random.Random(), hist=hist,
                               element="snowfallAmount", kernel_sigma=KERNEL_SIGMA)
+    if spec.get("auto") and sim["n_segments"] < AUTO_MIN_SEGMENTS:
+        raise ValueError(f"auto station {code}: {sim['n_segments']} complete past months "
+                         f"of snowfall on record, under {AUTO_MIN_SEGMENTS}")
     strikes = info["strikes"]
     mtd = float(td["mtd"])
     p = rm.price_rungs(mtd, sim["totals"], sorted(set(strikes.values())))
@@ -330,6 +520,12 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = rmf._read_json(path)
+    if AUTO_STATIONS:                        # stations resolved before a restart
+        for _c, _sp in (old.get("auto_stations") or {}).items():
+            if isinstance(_sp, dict) and _c not in SNOW_STATIONS:
+                AUTO_SPECS.setdefault(_c, _sp)
+                if _sp.get("place"):
+                    _AUTO_PLACE.setdefault(str(_sp["place"]), _c)
     ev_cache = old.get("events") or {}
     events_at = old.get("events_at")
     want = tuple(dict.fromkeys(tuple(SERIES) + tuple(extra_series or ())))
@@ -355,7 +551,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     state: Dict[str, dict] = {}
     missing: List[str] = []
     for ev, info in sorted(events.items()):
-        spec = SNOW_STATIONS.get(info.get("code") or "")
+        spec = station_spec(info.get("code"))
         st = {"code": info.get("code"), "fetched_at": now.isoformat(),
               "last_wet_at": (old_ev.get(ev) or {}).get("last_wet_at")}
         ym = rm.parse_event_month(ev)
@@ -375,10 +571,13 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                 if spec is not None else None
         except Exception as e:
             _log(f"! {ev}: {type(e).__name__}: {str(e)[:120]}")
+            st["why"] = str(e)[:160]
             f = None
         if f is None:
             missing.append(ev)
             st["error"] = "no station" if spec is None else "no fair"
+            if spec is None and _EVENT_WHY.get(ev):
+                st["why"] = _EVENT_WHY[ev]       # (the coverage alert reads it)
             state[ev] = st
             continue
         st.update({k: f.get(k) for k in ("mtd", "cli_mtd", "cli_date", "cli_issued",
@@ -394,6 +593,8 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
         json.dump({"generated_at": now.isoformat(), "markets": markets,
                    "event_state": state, "missing": missing, "events": events,
                    "events_at": events_at, "events_series": list(want),
+                   "auto_stations": AUTO_SPECS if AUTO_STATIONS else {},
+                   "auto_unresolved": AUTO_UNRESOLVED if AUTO_STATIONS else {},
                    "model": {"samples": N_SAMPLES, "obs_max_age_min": OBS_MAX_AGE_MIN,
                              "boundary_in": BOUNDARY_IN, "kernel_sigma": KERNEL_SIGMA,
                              "forecast_weight": rm.FORECAST_WEIGHT,

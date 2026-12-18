@@ -581,6 +581,9 @@ class YieldWatch:
                         "status": q["status"]} for t, q in self.quotes.items()},
                     "sigma_bp": {label(i): round(self.sigma_of(i) * 100, 2)
                                  for i in SIGMA_DEFAULT_BP},
+                    # the par changes' own sd, unwidened and only as read (no defaults): the
+                    # yield events' fair (fx_event_fair.yields_from_status, 2026-12-17)
+                    "sigma_raw_bp": {label(i): round(v * 100, 4) for i, v in self.sigma.items()},
                     "sigma_day": self.sigma_day,
                     "frozen": {TENOR_SYMBOLS[t]: datetime.fromtimestamp(u, timezone.utc).isoformat(
                         timespec="seconds") for t, u in self.freeze_until.items()

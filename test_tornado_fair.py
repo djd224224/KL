@@ -565,5 +565,68 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(events["KXTORNADO-27JAN"]["count_now"], 0)
 
 
+class TestSiblings(unittest.TestCase):
+    """Jack 2026-12-17: "make sibling precip, snow, and tornado series autoquote too"."""
+
+    SRC = ('The number of tornadoes will be determined by the "Storm Reports Legend" shown in the '
+           'bottom left corner of the "Preliminary Report Summary."')
+
+    def sib(self, k=100, series="KXTORNADOM", **over):
+        m = market(k, ticker=f"{series}-26DEC-{k}", event_ticker=f"{series}-26DEC",
+                   rules_secondary=self.SRC)
+        m.update(over)
+        return m
+
+    def test_a_series_with_tornado_in_its_name(self):
+        for s_ in ("KXTORNADO", "KXTORNADOM", "KXUSTORNADO", "KXTORNADOES2"):
+            self.assertTrue(tf.is_series(s_), s_)
+        for s_ in ("TORNADO", "KXHURRICANE", "KXTORNADO-26DEC", ""):
+            self.assertFalse(tf.is_series(s_), s_)
+        old = tf.SERIES_RE
+        tf.SERIES_RE = None                                            # the switch
+        try:
+            self.assertFalse(tf.is_series("KXTORNADOM"))
+            self.assertTrue(tf.is_series("KXTORNADO"))
+        finally:
+            tf.SERIES_RE = old
+
+    def test_the_same_contract_under_another_name_is_priced(self):
+        got = tf.parse_market(self.sib(125))
+        self.assertEqual((got["event"], got["year"], got["month"], got["k"]),
+                         ("KXTORNADOM-26DEC", 2026, 12, 125.0))
+        # KXTORNADO itself is read as before, with or without the source sentence
+        self.assertIsNotNone(tf.parse_market(market(125)))
+
+    def test_another_contract_is_not(self):
+        texas = RULE.format(k=100).replace("tornadoes in December", "tornadoes in Texas in December")
+        year = "If the preliminary number of tornadoes in 2027 is above 1000, then the market resolves to Yes."
+        for bad in (self.sib(rules_secondary=""),                      # rules that do not name SPC's page
+                    self.sib(rules_secondary="Determined by the NCEI Storm Events Database."),
+                    self.sib(rules_primary=texas),                     # a state's count
+                    self.sib(rules_primary=year),                      # a year's count
+                    self.sib(ticker="KXTORNADOM-27-100"),              # no month in the ticker
+                    self.sib(series="KXTWISTERS")):                    # not the family's name
+            self.assertIsNone(tf.parse_market(bad))
+
+    def test_the_writer_reads_the_feed_s_siblings_and_only_them(self):
+        asked = []
+
+        def get_json(path, params):
+            asked.append(params["series_ticker"])
+            return {"markets": [self.sib()] if params["series_ticker"] == "KXTORNADOM" else []}
+        out = tf.list_markets(get_json, ("kxtornadom", "KXHURRICANE", "KXTORNADO", "KXTORNADOM"))
+        self.assertEqual(asked, ["KXTORNADO", "KXTORNADOM"])
+        self.assertEqual(len(out), 1)
+
+    def test_a_series_that_only_shares_the_name_is_reported_foreign(self):
+        cash = {"ticker": "KXTORNADOCASH-27-Y", "rules_primary": "If Tornado Cash is delisted ..."}
+        texas = self.sib(series="KXTORNADOTX", rules_primary="If the preliminary number of "
+                         "tornadoes in Texas in December 2026 is above 10, then ...")
+        self.assertEqual(tf.foreign_series([market(), self.sib(), cash, texas]),
+                         ["KXTORNADOCASH", "KXTORNADOTX"])
+        # the same sentence without SPC's page stays the family's -- held, not let go
+        self.assertEqual(tf.foreign_series([self.sib(rules_secondary="")]), [])
+
+
 if __name__ == "__main__":
     unittest.main()
