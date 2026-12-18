@@ -789,6 +789,95 @@ class FillsDedupeTests(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class RealizedDedupeTests(unittest.TestCase):
+    """Two bots ran on 2026-12-17 and both booked the same settlements (37 rows,
+    $1,768.04): the dashboard counts each booking once (Jack 2026-12-18: "Yes")."""
+
+    A = {"ts": "2026-12-17T13:46:56+00:00", "ticker": "KXHOBHOME-30NOV26-GT1217500",
+         "event_ticker": "KXHOBHOME-30NOV26", "realized_delta_dollars": 188.1,
+         "realized_total_dollars": 188.1, "pos_after": 0.0, "run_id": "3cf29701"}
+
+    def _load(self, rows, env=None, dropped=None):
+        d = tempfile.mkdtemp()
+        old = dash.STATUS_DIR
+        try:
+            dash.STATUS_DIR = d
+            by = {}
+            for r in rows:
+                by.setdefault(r["ts"][:10], []).append(r)
+            for day, rs in by.items():
+                with open(os.path.join(d, f"realized_{day}.jsonl"), "w", encoding="utf-8") as f:
+                    for r in rs:
+                        f.write(json.dumps(r) + "\n")
+            with mock.patch.dict(os.environ, env or {}), mock.patch.object(dash, "log", lambda *a, **k: None):
+                if env is None:
+                    os.environ.pop("IMM_DASH_REALIZED_DEDUPE", None)
+                return dash.load_realized("2026-09-01", dropped=dropped)
+        finally:
+            dash.STATUS_DIR = old
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_second_bots_booking_of_the_same_settlement_is_left_out(self):
+        b = dict(self.A, ts="2026-12-17T13:47:34+00:00", run_id="d3be0d67")
+        dropped = []
+        out = self._load([self.A, b], dropped=dropped)
+        self.assertEqual([(t, d) for _ts, t, _ev, d in out], [("KXHOBHOME-30NOV26-GT1217500", 188.1)])
+        self.assertEqual([(t, d, run) for _ts, t, d, run in dropped],
+                         [("KXHOBHOME-30NOV26-GT1217500", 188.1, "d3be0d67")])
+
+    def test_a_third_run_inside_the_window_is_left_out_too(self):
+        b = dict(self.A, ts="2026-12-17T13:47:34+00:00", run_id="d3be0d67")
+        c = dict(self.A, ts="2026-12-17T14:10:00+00:00", run_id="ee87c2ea")
+        self.assertEqual(len(self._load([self.A, b, c])), 1)
+
+    def test_one_run_booking_twice_is_two_bookings(self):
+        # the same run, the same delta: its running total moves on, and even a row
+        # identical in every field is the run's own second booking
+        b = dict(self.A, ts="2026-12-17T13:50:00+00:00")
+        self.assertEqual(len(self._load([self.A, b])), 2)
+
+    def test_another_run_with_a_different_total_position_or_delta_is_kept(self):
+        base = dict(self.A, ts="2026-12-17T13:47:34+00:00", run_id="d3be0d67")
+        for change in ({"realized_total_dollars": 376.2}, {"pos_after": -50.0},
+                       {"realized_delta_dollars": 188.0}, {"ticker": "KXHOBHOME-30NOV26-GT1290000"}):
+            with self.subTest(change=change):
+                self.assertEqual(len(self._load([self.A, dict(base, **change)])), 2)
+
+    def test_the_same_row_past_the_window_is_kept(self):
+        # 33 h later (KXDPRESPRIMARY-28MI-JTAL, 12/17 -> 12/18): not this rule's to judge
+        late = dict(self.A, ts="2026-12-17T14:17:00+00:00", run_id="d3be0d67")
+        self.assertEqual(len(self._load([self.A, late])), 2)
+        edge = dict(self.A, ts="2026-12-17T14:16:56+00:00", run_id="d3be0d67")    # exactly 30 min
+        self.assertEqual(len(self._load([self.A, edge])), 1)
+
+    def test_rows_without_a_run_or_the_state_fields_are_never_judged(self):
+        for drop in ("run_id", "pos_after", "realized_total_dollars"):
+            with self.subTest(drop=drop):
+                a = {k: v for k, v in self.A.items() if k != drop}
+                b = dict(a, ts="2026-12-17T13:47:34+00:00")
+                if drop != "run_id":
+                    b["run_id"] = "d3be0d67"
+                self.assertEqual(len(self._load([a, b])), 2)
+
+    def test_a_zero_delta_is_never_a_repeat(self):
+        a = dict(self.A, realized_delta_dollars=0.0, realized_total_dollars=0.0)
+        b = dict(a, ts="2026-12-17T13:47:34+00:00", run_id="d3be0d67")
+        self.assertEqual(len(self._load([a, b])), 2)
+
+    def test_the_switch_keeps_every_row(self):
+        b = dict(self.A, ts="2026-12-17T13:47:34+00:00", run_id="d3be0d67")
+        self.assertEqual(len(self._load([self.A, b], env={"IMM_DASH_REALIZED_DEDUPE": "0"})), 2)
+
+    def test_the_day_counts_the_settlement_once(self):
+        # the rows as the page reads them: sorted, four fields, the kept one the earlier
+        b = dict(self.A, ts="2026-12-17T13:44:00+00:00", run_id="d3be0d67")
+        out = self._load([self.A, b])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(out[0]), 4)
+        self.assertAlmostEqual(out[0][0], _ts("2026-12-17T13:44:00Z"))
+        self.assertAlmostEqual(sum(r[3] for r in out), 188.1)
+
+
 class PageSwapTests(unittest.TestCase):
     """Jack 2026-11-28 (the Tailscale route): the page's tmp -> os.replace swap
     is retried while a reader holds imm_dashboard.html, instead of losing the
