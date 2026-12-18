@@ -11798,28 +11798,28 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not fixed here:** the other 29 startup divergences of 12/18 (not traced); the reconcile's one-hour lookback itself. The overlap that caused these is closed by the one-bot lock (f939ff4).
 - **Tests:** test_imm_own_book_rebook (12).
 
-## 2026-12-18 — Low-risk mode (Jack: "Build a low-risk mode on IMM, that lowers my overall risk for when I'm away from internet for multiple days")
+## 2026-12-18 — Low-risk mode (Jack: "Build a low-risk mode on IMM, that lowers my overall risk for when I'm away from internet for multiple days"; reworked the same day: "keep the daily reset", "Don't half size. I want lower tolerance risk limits, but dont want to decrease overall quoting")
 
 - **Turn it on / off / see it:** `python imm_low_risk.py on`, `off`, `status`. The switch is the file `run-logs/incentive-mm/low_risk_mode.json` (there = on), read every cycle, no restart. It landed OFF. It stays on until it is turned off. A switch file that cannot be read counts as on at the defaults. `on` again while it is on changes the numbers and keeps the session.
-- **While it is on (rules in `imm_low_risk.py`):**
-  1. Orders that add to a position rest half their size (`--size`). Closing orders and 1c / 99c pads keep theirs.
-  2. An event adds at most $150 from the moment the mode was turned on (`--event-usd`): what its fills cost less what its closes took back. One side of one market never rests more than what is left. At the limit only the closing side quotes.
-  3. Nothing is added on a series the bot had never quoted, traded or held before it was turned on (`--new-series` lets it). The list is taken at the first cycle with a selection, from the selection, the book, the lifetime fills and the P5 registry.
-  4. The rain directional take stands down. Comp hedge legs stay: they lock a fill.
-  5. The stop: trading P&L plus estimated rewards since it was turned on at or under -$4,000 (`--net-stop`) for 30 minutes and 3 full cycles cancels everything and holds past the daily roll, a restart and `--clear-halt`, until the mode is turned off. Nothing is judged while Kalshi is closed (the Thursday mark dip) or before the marks are primed after a start. At most $1,500 a day of estimated rewards count.
-- **The daily halts stand as they were** ($8,000 loss, $2,000 account drop, until the 5am CT roll).
-- **Where it sits:** `_low_risk_cut` right after the market $ cap, so it is in every full and fast cycle; `_low_risk_refresh` before the halt check; `_low_risk_judge` after the net halt. An error in the cut quotes nothing that cycle.
-- **State:** `low_risk` in imm_state.json (the session: since, known series, dollars added by event, the P&L zero, rewards counted, the stop). The status file's `low_risk` block, one `low-risk mode:` line a full cycle, the daily summary, the 7am digest's health line, `hold_reason` / imm_why, and a `low_risk_<date>.jsonl` row at on / off / stop. The mirror copies the switch and keeps its own session.
-- **Replay (the bot's fills at 3-hour marks, 10/20-12/17, through the shipped `note_fill` and `judge_stop`; trading -$48,772 against the digest's -$48,785 over 54 days):**
-  | window | as it ran: mean / 5th pct / worst | low-risk: mean / 5th pct / worst |
+- **While it is on (rules in `imm_low_risk.py`), orders rest at full size and:**
+  1. The stop: P&L today plus estimated rewards today at or under -$2,000 (`--net-stop`) for 30 minutes and 3 full cycles cancels everything until the 5am CT roll. Rewards count on the net halt's basis (the lower of raw and paid), at most $1,500 a day. Nothing is judged while Kalshi is closed (the Thursday mark dip) or before the marks are primed after a start. $2,000 is the net line Jack set on 11/08 and turned off the same day, when wide-book marks tripped it with no fills; the 30 minutes are for that.
+  2. An event that has added $150 since the roll (`--event-usd`: what its fills cost less what its closes took back) rests only its closing side until the next roll. No order is made smaller for it, so one fill can carry an event past the line.
+  3. The rain directional take stands down. Comp hedge legs stay: they lock a fill.
+  4. `--no-new-series` adds nothing on a series new since it was turned on. Off by default.
+- **The daily halts stand behind it as they were** ($8,000 loss, $2,000 account drop, until the 5am CT roll).
+- **What the first build did and why it went (f2d13bc, live 13:52-the rework, never turned on):** half size, $150 an event for the whole absence with every side cut to what was left, nothing on new series, a -$4,000 net stop that only `off` cleared. The $150 was this session's pick out of $500 / 250 / 150 / 100 in the replay, not a number of Jack's. At full size that cut alone would have taken the dollars resting on the adding side from $1.108M to $0.271M (the bot's 4,108 real orders, 12/18). Series with no reward credit yet earned 35% of the credits of the next 7 days (41 windows, credits 10/20-12/06; high, since a credit comes days after the first quote).
+- **Where it sits:** `_low_risk_refresh` (the switch, the day) before the halt check; `_low_risk_judge` after the net halt; `_low_risk_cut` right after the market $ cap, in every full and fast cycle. An error in the event limits quotes without them and emails; the stop stands.
+- **State:** `low_risk` in imm_state.json (since, day, known series, dollars added by event today, today's net, the stop). The status file's `low_risk` block, one `low-risk mode:` line a full cycle, the daily summary, the 7am digest's health line, `hold_reason` / imm_why, and a `low_risk_<date>.jsonl` row at on / off / stop. The mirror copies the switch and keeps its own session.
+- **Replay (the bot's fills at 30-minute marks, 10/21-12/17, through the shipped `note_fill`, `roll` and `judge_stop`; against the bot's own logged P&L today over 1,464 half hours: correlation 0.96, median gap $35). Trading, mean / 5th pct / worst:**
+  | window | as it ran | low-risk |
   |---|---|---|
-  | 3 days (56) | -2,541 / -6,177 / -6,622 | -1,186 / -2,415 / -4,469 |
-  | 7 days (52) | -6,040 / -10,058 / -10,317 | -2,887 / -4,418 / -6,516 |
-  | 10 days (49) | -8,583 / -12,771 / -14,051 | -4,036 / -5,525 / -8,140 |
-  The windows overlap (about 8 separate weeks). Rule 3 is not counted. With it the 7-day mean is -2,134 and the worst -5,733, but the replay knows only series with a past fill, so it drops more than the bot will.
-- **Compared and not picked:** size alone x0.5 (7-day worst -7,189), x0.25 (-5,589, modelled rewards $5.1k a week against $7.4k at x0.5); event budget alone $150 (-7,882); closes only (-3,912, no rewards); stops of $500-$3,000 net or $2,000-$4,000 trading: they trip in the dip and give up the rewards after it, so the worst net result fell from about +$150 to about -$4,600. $4,000 net is past every window at these settings.
-- **Rewards (MODELLED, the 12/17 04:40Z book):** about 58% of normal at the size tests' 0.55 elasticity, 39% if share falls in line with size. The bot's own resting orders read from Kalshi about 17:48Z 12/18 (4,169 on 2,948 markets) through `cut_quotes`: dollars resting that add to a position $1.087M -> $0.232M; all 1,211 markets quoted on both sides stay on both sides.
-- **Not covered:** the book already held ($124k marked 12/18; its own 7-day swings ran to -$3,600 in the replay), the other bots on the account, and the box losing power or internet (resting orders expire by themselves within the order TTL, 30-60 minutes; positions ride).
+  | 3 days (57) | -2,546 / -5,798 / -8,557 | -2,294 / -4,820 / -8,393 |
+  | 7 days (53) | -6,068 / -10,384 / -13,599 | -5,539 / -9,471 / -12,980 |
+  | 10 days (50) | -8,612 / -13,511 / -16,041 | -7,876 / -11,700 / -15,259 |
+  The windows overlap (about 8 separate weeks). The stop tripped on 2 of 58 days (11/08, 12/16) and the mode gave up about 2% of MODELLED rewards (7 days: $10,807 -> $10,570; net mean $4,739 -> $5,031).
+- **It trims the loss, it does not halve it.** Most of a bad day is the held book re-marked, which no stop on new orders touches: on 11/08 the net was already -$5,192 to -$5,856 when 30 minutes had passed.
+- **Compared (7-day trading mean / worst, modelled rewards; as it ran -6,068 / -13,599, $10,807):** the stop alone on trading P&L $1,000 -5,248 / -12,847, $9,579 (off 12% of the time), $2,000 -5,890 / -13,406, $10,462 (4%), $2,500 -5,882 / -13,428, $10,588 (3%); on net $1,000 -5,890 / -13,460, $10,513 (4%), $2,000 to $3,000 the same two days. The event limit alone $50 a day -5,127 / -12,984, $10,349; $100 -5,405 / -13,046, $10,542; $150 -5,569 / -13,118, $10,633; $250 -5,867 / -13,354, $10,713. A per-event daily LOSS limit of $25-$400 did less. The two together improved trading and modelled net in both halves of the period.
+- **Not covered:** the book already held ($124k marked 12/18), the other bots on the account, and the box losing power or internet (resting orders expire by themselves within the order TTL, 30-60 minutes; positions ride).
 - **Tests:** test_imm_low_risk (34).
 
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")

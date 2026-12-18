@@ -362,11 +362,11 @@ def health_line(status: dict, ss: dict, dash_note: str = "") -> str:
     low = status.get("low_risk") if isinstance(status.get("low_risk"), dict) else {}
     if low.get("tripped_at"):
         problems.append(f"LOW-RISK STOP since {low['tripped_at']}: nothing quoted until "
-                        f"`python imm_low_risk.py off`")
+                        f"the 5am CT roll")
     elif _f(status.get("halted_until")) > time.time():
         problems.append("DAILY-LOSS HALT active")
     if low.get("on") and not low.get("tripped_at"):
-        problems.append(f"LOW-RISK MODE on since {low.get('since')} (net ${_f(low.get('net')):+,.0f})")
+        problems.append(f"LOW-RISK MODE on since {low.get('since')} (net today ${_f(low.get('net')):+,.0f})")
     if not problems:
         return ""
     line = f"Bot: {'alive' if alive else 'DOWN'}, mode {status.get('mode', '?')}, " \

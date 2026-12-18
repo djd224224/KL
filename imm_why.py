@@ -426,7 +426,8 @@ def explain(t: str, ctx: dict) -> dict:
     if float(st.get("halted_until") or 0) > now_ts:
         if (st.get("low_risk") or {}).get("tripped_at"):
             return bind("halted", f"low-risk mode's stop holds the whole bot since "
-                        f"{st['low_risk']['tripped_at']}", "your call: python imm_low_risk.py off")
+                        f"{st['low_risk']['tripped_at']}", "none: it lifts at 5am CT by itself "
+                        "(python imm_low_risk.py off lifts it now)")
         hu = datetime.fromtimestamp(float(st["halted_until"]), timezone.utc)
         return bind("halted", f"the whole bot is halted to {hu:%Y-%m-%d %H:%M}Z",
                     "none: it resumes by itself (see the halt alert)")

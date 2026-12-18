@@ -19892,11 +19892,10 @@ def mirror_skips_refresher(name: str) -> bool:
 # LOW-RISK MODE (Jack 2026-12-18: "Build a low-risk mode on IMM, that lowers my overall
 # risk for when I'm away from internet for multiple days"): on while this file exists,
 # written by `python imm_low_risk.py on` / removed by `off`, hot-loaded every cycle, no
-# restart. imm_low_risk has the rules and the replay behind them: half size on orders
-# that add, $150 an event from the moment it was turned on, nothing added on a new
-# series, no takes, and one stop at -$4,000 net that the daily roll does not clear.
+# restart. imm_low_risk has the rules: full size ("Don't half size", the same day), a stop
+# at -$2,000 net today and $150 added an event a day, both until the 5am CT roll ("keep
+# the daily reset"), and no takes.
 LOW_RISK_FILE = os.path.join(STATUS_DIR, "low_risk_mode.json")
-LOW_RISK_HALT_SECS = 7200.0      # the stop holds halted_until this far ahead, every cycle
 # FAMILY CEILINGS (hand-written) and SIZE STEPS (imm_size_steps.py), P4 2026-12-04
 SIZE_CEILINGS_FILE = os.environ.get("IMM_SIZE_CEILINGS_FILE",
                                     os.path.join(STATUS_DIR, "size_ceilings.json"))
@@ -42517,7 +42516,6 @@ class IncentiveMarketMaker:
         self._unwind_only = False      # UNWIND ONLY: UNWIND_ONLY_FILE seen this cycle
         # LOW-RISK MODE: its settings while it is on, None when off
         self._low_risk: Optional[imm_low_risk.Settings] = None
-        self._low_risk_swept = False   # a tripped stop cancelled this process's orders
         self._low_risk_known: Optional[Set[str]] = None
         self._unwind_waves = False     # ...EXCEPT THE WAVES: UNWIND_WAVES_FILE too
         self._unwind_waves_only = False  # THE WAVES ALONE AT BREAKEVEN: UNWIND_WAVES_ONLY_FILE
@@ -47533,9 +47531,9 @@ class IncentiveMarketMaker:
         2026-12-03: the sweep-held KXRT-DUNE event read "placement failing")."""
         if self.toxic_market_halted(ticker, now_ts):
             return "the toxic-flow halt"
-        if self._low_risk is not None and self.state.low_risk and self._low_risk_left(ticker) < 1.0:
-            return ("low-risk mode: its event has added its limit, or its series is new since "
-                    "the mode was turned on (only closing orders)")
+        if self._low_risk is not None and self.state.low_risk and self._low_risk_closes(ticker):
+            return ("low-risk mode: its event has added its limit for today (only closing "
+                    "orders until the 5am CT roll), or its series is new and the mode bars those")
         ev = self._event_of(ticker)
         if self.sweep_held(ev, now_ts):
             key = sweep_hold_key(ev)
@@ -49614,30 +49612,26 @@ class IncentiveMarketMaker:
 
     # ---- LOW-RISK MODE (imm_low_risk, LOW_RISK_FILE) ----
 
-    def _low_risk_refresh(self, now_ts: float) -> bool:
-        """Read the switch, start or end the session, and hold a tripped stop. True
-        while the stop holds: the cycle quotes nothing. Never raises."""
+    def _low_risk_refresh(self, now_ts: float) -> None:
+        """Read the switch, start or end the session, and start its day at the 5am CT
+        roll. Never raises."""
         try:
             st = imm_low_risk.read_switch(LOW_RISK_FILE)
             s = self.state.low_risk
+            day = _halt_day_key(datetime.fromtimestamp(now_ts, timezone.utc))
             if st is None:
                 if s:
-                    net, _rew = imm_low_risk.net_since(s, now_ts)
-                    held = s["halt"]
-                    if held and abs(self.state.halted_until - held) < 1.0:
-                        self.state.halted_until = 0.0      # its own hold, not a daily halt's
+                    if s["halt"] and abs(self.state.halted_until - s["halt"]) < 1.0:
+                        self.state.halted_until = 0.0      # its own stop, not a daily halt's
                     self.state.low_risk = {}
-                    self._low_risk_swept = False
-                    self._low_risk_say("off", f"LOW-RISK MODE OFF: normal quoting from this cycle. "
-                                       f"While it was on (since {s['since']}) net ${net:+,.0f}, "
-                                       f"trading ${s['pnl']:+,.0f}", s)
+                    self._low_risk_say("off", f"LOW-RISK MODE OFF (on since {s['since']}): normal "
+                                       f"limits from this cycle", s)
                     self._save_persist()
                 self._low_risk = None
-                return False
+                return
             if s.get("since") != st.since:
-                s = self.state.low_risk = imm_low_risk.new_session(st, now_ts, None)
+                s = self.state.low_risk = imm_low_risk.new_session(st, now_ts, None, day)
                 self._low_risk = st
-                self._low_risk_swept = False
                 self._low_risk_say("on", f"LOW-RISK MODE ON since {st.since}: "
                                    f"{imm_low_risk.describe(st)}. It stays on until "
                                    f"`python imm_low_risk.py off`", s)
@@ -49645,30 +49639,19 @@ class IncentiveMarketMaker:
             elif st != self._low_risk:
                 log(f"{self.tag} LOW-RISK MODE on since {st.since}: {imm_low_risk.describe(st)}")
             self._low_risk = st
+            imm_low_risk.roll(s, day)
             if s["known"] is None and self.state.selected:
                 # (not at a start, before the first selection: every series would read new)
                 s["known"] = sorted(self._low_risk_series())
             self._low_risk_known = None if s["known"] is None else set(s["known"])
-            if not s["tripped"]:
-                return False
-            hold = now_ts + LOW_RISK_HALT_SECS
-            if hold > self.state.halted_until:
-                self.state.halted_until = s["halt"] = hold
-            if not self._low_risk_swept:
-                self.cancel_all_bot_orders()
-                self._low_risk_swept = True
-            log(f"{self.tag} LOW-RISK STOP since {imm_low_risk._iso(s['tripped'])} (net "
-                f"${s['trip_net']:+,.0f}): idle until `python imm_low_risk.py off`")
-            return True
         except Exception as e:                       # noqa: BLE001 - the mode stays as it was
             log(f"{self.tag} ! LOW-RISK MODE refresh failed ({e!r}); "
                 f"{'on' if self._low_risk is not None else 'off'} as last read")
-            return bool(self.state.low_risk.get("tripped"))
 
     def _low_risk_say(self, kind: str, msg: str, s: dict) -> None:
         """The mode's alert (log + email) and its sink row: a day's results are read
         against the hours it was on."""
-        self.alerter.alert("low_risk", msg, key=f"low_risk:{kind}:{s.get('since')}")
+        self.alerter.alert("low_risk", msg, key=f"low_risk:{kind}:{s.get('since')}:{s.get('day')}")
         self._sink("low_risk", {"ts": datetime.now(timezone.utc).isoformat(), "kind": kind,
                                 "since": s.get("since"), "pnl": s.get("pnl"),
                                 "rewards": s.get("rew"), "events": len(s.get("added") or {})})
@@ -49679,59 +49662,53 @@ class IncentiveMarketMaker:
                                       | set(self.pnl.realized) | set(self.pnl.filled))}
         return out | set((_p5d.load_registry(STATUS_DIR) or {}).get("series") or {})
 
-    def _low_risk_left(self, ticker: str) -> float:
-        """The dollars LOW-RISK MODE still lets `ticker`'s event add."""
+    def _low_risk_closes(self, ticker: str) -> bool:
+        """LOW-RISK MODE lets `ticker` rest only what closes its position."""
         st = self._low_risk
-        if (not st.new_series and self._low_risk_known is not None
-                and series_of(ticker) not in self._low_risk_known):
-            return 0.0
-        return st.event_usd - self.state.low_risk["added"].get(self._event_of(ticker), 0.0)
+        return ((not st.new_series and self._low_risk_known is not None
+                 and series_of(ticker) not in self._low_risk_known)
+                or imm_low_risk.at_limit(self.state.low_risk, self._event_of(ticker), st.event_usd))
 
     def _low_risk_cut(self, quotes: list) -> list:
-        """`quotes` at LOW-RISK MODE's size and budgets. On an error nothing is
-        quoted this cycle: the mode is there for when nobody is watching."""
+        """`quotes` less what adds on an event at LOW-RISK MODE's limit. On an error they
+        go out as they are, said by email: the day's stop still stands."""
         if self._low_risk is None or not quotes:
             return quotes
         try:
-            return imm_low_risk.cut_quotes(quotes, self._low_risk.size, self._low_risk_left,
+            return imm_low_risk.cut_quotes(quotes, self._low_risk_closes,
                                            lambda t: self.pnl.pos.get(t, 0.0))[0]
         except Exception as e:                       # noqa: BLE001
-            self.alerter.alert("low_risk", f"LOW-RISK MODE could not size the orders ({e!r}): "
-                               f"nothing quoted this cycle", key="low_risk:error")
-            return []
+            self.alerter.alert("low_risk", f"LOW-RISK MODE's event limits could not be applied ({e!r}): "
+                               f"quoting without them, the daily stop stands", key="low_risk:error")
+            return quotes
 
-    def _low_risk_judge(self, unrealized: float, now_ts: float) -> bool:
-        """One full cycle's look at LOW-RISK MODE's stop; True when it trips now (every
-        order cancelled). Never raises."""
+    def _low_risk_judge(self, pnl_today: float, rew_today: float, now_utc: datetime) -> bool:
+        """One full cycle's look at LOW-RISK MODE's stop; True when it trips now: every
+        order cancelled and nothing quoted until the roll, as the daily halts do. Never
+        raises."""
         if self._low_risk is None or not self.state.low_risk:
             return False
         try:
-            s, st = self.state.low_risk, self._low_risk
-            # the lifetime counter, so a restart or the daily roll changes nothing
-            total = (self.state.realized_lifetime + self.pnl.total_realized()
-                     - self.state.realized_seen + unrealized)
+            s, st, now_ts = self.state.low_risk, self._low_risk, now_utc.timestamp()
             if (MARK_EXTERNAL and not self._halt_marks_primed) or now_ts < self.wake_grace_until:
-                total = None
+                pnl_today = None
             closed = (self._xp_closure(now_ts)[0] is not None
                       or (bool(self._xp) and -1 in (self._xp_status or set())))
-            est = min(self.state.reward_est_today, self.state.reward_paid_today)
-            if not imm_low_risk.judge_stop(s, total, est, now_ts, st.net_stop, closed):
-                log(f"{self.tag} {imm_low_risk.line(st, s, now_ts)}")
+            if not imm_low_risk.judge_stop(s, pnl_today, rew_today, now_ts, st.net_stop, closed):
+                log(f"{self.tag} {imm_low_risk.line(st, s)}")
                 return False
-            self.state.halted_until = max(self.state.halted_until, now_ts + LOW_RISK_HALT_SECS)
-            s["halt"] = self.state.halted_until
+            self.state.halted_until = s["halt"] = _next_roll_utc(now_utc).timestamp()
             n = self.cancel_all_bot_orders()
-            self._low_risk_swept = True
             self._low_risk_say(
-                "stop", f"LOW-RISK STOP: net ${s['trip_net']:+,.0f} since {st.since} (trading "
-                f"${s['pnl']:+,.0f} plus estimated rewards), past -${st.net_stop:,.0f} for "
-                f"{imm_low_risk.STOP_MINUTES:g} minutes; cancelled {n} orders. Nothing is quoted, "
-                f"past the daily roll too, until `python imm_low_risk.py off`; positions ride", s)
+                "stop", f"LOW-RISK STOP: net today ${s['trip_net']:+,.0f} (trading ${s['pnl']:+,.0f} "
+                f"plus est rewards ${s['rew']:,.0f}), past -${st.net_stop:,.0f} for "
+                f"{imm_low_risk.STOP_MINUTES:g} minutes; cancelled {n} orders, halted until the "
+                f"{SUMMARY_HOUR_CT}am CT roll; positions ride", s)
             self._save_persist()
             return True
         except Exception as e:                       # noqa: BLE001
             log(f"{self.tag} ! LOW-RISK MODE stop check failed ({e!r}); the daily halts stand")
-            return False
+            return bool(self.state.low_risk.get("tripped"))     # tripped, then failed: no orders
 
     def _cash_refused(self, q, e, now_ts: float) -> bool:
         """SHARD CASH PAUSE: a create Kalshi refused for cash starts its
@@ -58668,9 +58645,7 @@ class IncentiveMarketMaker:
                    + " -- each unwinds at the best external price with "
                    f"{UNWIND_NO_LEAD_MIN:.0f}+ lots, past cost and any fair floor"
                    if self._unwind_at_market else "none"))
-        # LOW-RISK MODE: its switch, and its stop while that holds
-        if self._low_risk_refresh(now_ts):
-            return
+        self._low_risk_refresh(now_ts)               # LOW-RISK MODE's switch and its day
         if self.state.halted_until > now_ts:
             log(f"{self.tag} daily-loss halt active until "
                 f"{datetime.fromtimestamp(self.state.halted_until, timezone.utc)}; idle")
@@ -62685,8 +62660,8 @@ class IncentiveMarketMaker:
             if not fast_only:
                 self._write_cycle_log(cycle_rows)
             return
-        # LOW-RISK MODE's stop: the loss since it was turned on, not today's
-        if not fast_only and self._low_risk_judge(unrealized, now_ts):
+        # LOW-RISK MODE's stop: the same halt, closer, on a loss that lasts
+        if not fast_only and self._low_risk_judge(pnl_today, net_rew, now_utc):
             self._write_cycle_log(cycle_rows)
             return
 
@@ -62917,7 +62892,7 @@ class IncentiveMarketMaker:
         # MARKET_USD_CAP dollars, both sides together (closes free)
         if MARKET_USD_CAP > 0:
             desired = self._market_usd_cap(desired, now_ts)
-        # LOW-RISK MODE: half size and the event budgets, on every order the cycle builds
+        # LOW-RISK MODE: an event at its limit for the day rests only what closes
         desired = self._low_risk_cut(desired)
         # BOOK-MOVE HALVING A/B (Jack 2026-12-15, see TOX_HALVE): after every
         # rule that sizes a quote but the hard cap, so a HALVE-arm side rests
@@ -63731,7 +63706,7 @@ class IncentiveMarketMaker:
             "errors_today": s.errors_today,
             "alerts_today": cats,
             "halted_until": s.halted_until,
-            "low_risk": imm_low_risk.status_block(self._low_risk, s.low_risk, now_utc.timestamp()),
+            "low_risk": imm_low_risk.status_block(self._low_risk, s.low_risk),
             # WebSocket books (2026-10-03): feed health, shadow compare and
             # the stale-quote counts
             "latency": self._latency_status(),
@@ -63973,7 +63948,7 @@ class IncentiveMarketMaker:
                 f"inventory: {pos_str} | cycles {s.cycles_today}, placed {s.placed_today}, "
                 f"cxl {s.cancelled_today}, errs {s.errors_today} | alerts: {alert_str}")
         if self._low_risk is not None and s.low_risk:
-            body += " | " + imm_low_risk.line(self._low_risk, s.low_risk, time.time())
+            body += " | " + imm_low_risk.line(self._low_risk, s.low_risk)
         s.cycles_today = s.placed_today = s.cancelled_today = s.errors_today = 0
         s.fills_today = 0.0
         # Record the COMPLETED day before zeroing — this is what the digest
