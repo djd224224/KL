@@ -60,6 +60,9 @@ PARITY_TICKERS = [
     "KXETHEVENT-18NOV261430-T200000", "KXHYPEEVENT-04FEB270915-T6700", "KXEURUSDEVENT-03DEC260930-T11075",
     "KXUSDMXNEVENT-27JAN271500-T201500", "KXINXEVENT-30DEC261415-T780000", "KXBTCEVENT-04FEB270915",
     "KXBTCEVENT-04FEB270915-B4750000", "KXBTCD-26DEC1117-T47000",
+    # the Treasury yield ladders (in the bot's FX_EVENT_SERIES since 12/17)
+    "KX2YRRATEEVENT-14JAN270845-T440", "KX5YRRATEEVENT-28DEC261315-T435",
+    "KX10YRRATEEVENT-12JAN271315-T485", "KX30YRRATEEVENT-13JAN271315-T525",
     "KXFRENCHPRES-27-FBAY", "", "X", "KXFOO-BAR",
     # the home group (2026-12-12): hand-named Zillow cities, GT and LT; no index; no strike
     "KXSEAHOME-31DEC26-GT870000", "KXLAHOME-30JUN27-LT1000000", "KXEXUSHOME-27JAN12-T400000",
@@ -214,6 +217,18 @@ class ParserParityTests(unittest.TestCase):
             self.assertEqual(D.corr_groups(t), self.imm.corr_groups(t), t)
             n += bool(D.corr_groups(t))
         self.assertGreaterEqual(n, 25)        # every branch is exercised, not only the empty one
+
+    def test_ladder_series_lists_match_the_bots(self):
+        """The und:<NAME> groups' series, whole: the daemon's FX_EVENT_SERIES is the bot's default
+        and its crypto *EVENT pattern takes every coin the bot's does. The sample tickers above
+        missed the bot's 12/17 yield ladders (KX2YRRATEEVENT...): the copy ran without them."""
+        self.assertEqual(set(D.FX_EVENT_SERIES), set(self.imm.FX_EVENT_SERIES))
+        for a in self.imm._CRYPTO_ASSETS:
+            self.assertTrue(D._CRYPTO_EVENT_RE.match(f"KX{a}EVENT"), a)
+        for s in sorted(D.FX_EVENT_SERIES):
+            t = f"{s}-14JAN270845-T440"
+            self.assertEqual(D.corr_groups(t), self.imm.corr_groups(t), t)
+            self.assertEqual(D.corr_groups(t), ((f"und:{s[2:-5]}", 1),), t)
 
     def test_kinds_and_caps_match_the_bots(self):
         self.assertEqual(D.CORR_KINDS, self.imm.CORR_KINDS)
