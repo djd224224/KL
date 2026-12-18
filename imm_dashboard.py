@@ -2239,17 +2239,59 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
 # Loaders for the small sinks
 # ----------------------------------------------------------------------------
 
-def load_realized(first_day: str):
-    """[(ts, ticker, event, delta $)]"""
-    out = []
+# One booking the realized log holds twice (Jack 2026-12-18: "Yes", to "Should I fix
+# the dashboard so it drops a second bot's duplicate settlement bookings and rebuild
+# 12/17?"). On 2026-12-17 two bots ran on the account (runs d3be0d67 and 3cf29701) and
+# each booked the same settlements at 13:44-13:47Z: 37 rows, $1,768.04, on 35 markets.
+# The day read trading +$2,573 where +$805 happened, and the excess, having no carry
+# behind it, showed as "New fills" +$1,267. A row repeats an earlier one when another
+# RUN wrote the same market, the same delta, the same position after and the same
+# running total within REALIZED_DUP_SECS: the same total after the same delta means
+# both started from the same state and booked the same event. One run never repeats a
+# row (its total moves on). Over 2026-09-06..12-18 (17,883 rows) this drops those 37
+# rows and nothing else; the pairs were 5 to 14 minutes apart. Off:
+# IMM_DASH_REALIZED_DEDUPE=0.
+REALIZED_DUP_SECS = 1800.0
+
+
+def realized_dedupe_on() -> bool:
+    return os.environ.get("IMM_DASH_REALIZED_DEDUPE", "1").strip() != "0"
+
+
+def load_realized(first_day: str, dropped=None):
+    """[(ts, ticker, event, delta $)], without a booking a second run repeated (above).
+    `dropped`: a list that receives each row left out, as (ts, ticker, delta $, run)."""
+    recs = []
     for _d, p in day_files("realized", "jsonl", first_day):
         for r in iter_jsonl(p):
             ts = iso_ts(r.get("ts"))
             t = r.get("ticker")
             if ts and t:
-                out.append((ts, t, r.get("event_ticker") or event_of(t),
-                            _f(r.get("realized_delta_dollars"))))
-    out.sort()
+                key = None
+                run = r.get("run_id")
+                d = _f(r.get("realized_delta_dollars"))
+                if (run and abs(d) > 1e-9 and r.get("pos_after") is not None
+                        and r.get("realized_total_dollars") is not None):
+                    key = (t, round(d, 6), round(_f(r.get("pos_after")), 6),
+                           round(_f(r.get("realized_total_dollars")), 6))
+                recs.append((ts, t, r.get("event_ticker") or event_of(t), d, key, run))
+    recs.sort(key=lambda x: x[:4])
+    dedupe = realized_dedupe_on()
+    out, first, n, usd = [], {}, 0, 0.0
+    for ts, t, ev, d, key, run in recs:
+        if dedupe and key is not None:
+            prev = first.get(key)
+            if prev is not None and prev[1] != run and ts - prev[0] <= REALIZED_DUP_SECS:
+                n += 1
+                usd += d
+                if dropped is not None:
+                    dropped.append((ts, t, d, run))
+                continue
+            first[key] = (ts, run)
+        out.append((ts, t, ev, d))
+    if n:
+        log(f"realized: {n} row(s), ${usd:,.2f}, booked a second time by another run "
+            f"within {REALIZED_DUP_SECS / 60:.0f} min -- left out (IMM_DASH_REALIZED_DEDUPE=0 keeps them)")
     return out
 
 
