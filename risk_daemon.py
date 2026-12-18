@@ -256,10 +256,15 @@ CORR_KINDS: Dict[str, Tuple[float, float]] = {
     "und": (2.0, 5000.0)}
 CORR_GROUP_CAPS: Dict[str, float] = {}
 CORR_UND_FALLBACK_C = 20.0
-# the bot's FX_EVENT_SERIES default and its crypto *EVENT pattern (_CRYPTO_ASSETS)
+# the bot's FX_EVENT_SERIES default and its crypto *EVENT pattern (_CRYPTO_ASSETS); the four
+# Treasury yield ladders (2Y / 5Y / 10Y / 30Y) since 2026-12-18: the bot put them in its list on
+# 12/17 (w1217-yields) and this copy missed them, so a held yield strike had no und:<NAME> group
+# here while the bot's corr_groups.json was stale. test_risk_daemon now compares the two lists
+# whole, not only on its sample tickers.
 FX_EVENT_SERIES = frozenset((
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
-    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT").split(","))
+    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX5YRRATEEVENT,KX10YRRATEEVENT,"
+    "KX30YRRATEEVENT").split(","))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(SOL|ETH|BTC|XRP|ZEC|HYPE|DOGE|BNB)EVENT$")
 _CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
 _CORR_PARTY_CONTROL = frozenset({"CONTROLH", "CONTROLS", "KXPRESPARTY"})
