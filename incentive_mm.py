@@ -20717,6 +20717,36 @@ EVENT_LIVE_CLEAR_FILE = os.path.join(STATUS_DIR, "event_live_clear.txt")
 # (MANUAL_COEXIST_EVENTS, an election night session): elsewhere the account's
 # leftover position reads as manual and the market stands off, as it should.
 OWN_BOOK_FLATTEN_FILE = os.path.join(STATUS_DIR, "own_book_flatten.txt")
+# ONE-SHOT OWN-BOOK REBOOK (Jack 2026-12-18: "Trace and fix", of
+# KXDPRESPRIMARY-28MI-JTAL own +525.4 vs account +166.0 and -28NM-AOC own
+# +300.0 vs account +186.3, which kept the whole Michigan and New Mexico
+# Democratic-primary events in the manual standoff). A fill is booked only
+# when its ORDER is in our_order_ids (fetch_new_fills), and the fills cursor
+# moves past every fill it reads. On 12/17 two bots ran at once: run 3cf29701
+# sold 359.46 and 113.71 YES off its own asks at 06:33Z and 07:06Z and booked
+# them in its own memory; the bot that survived had never placed those
+# orders, skipped the fills and moved its cursor on. The startup reconcile
+# looks back one hour from that cursor, so no later start found them: the
+# book kept exposure the account no longer had, and it read as Jack's.
+# Drop "TICKER FILL_ID [FILL_ID ...]" lines into this file (# comments ok):
+# the next full cycle, with a trusted account read, books each named fill
+# into the own book (position, average, realized P&L) and nothing else -- no
+# fills-sink row (the run that took the fill wrote it), no pick-off, pause or
+# hedge notes -- then renames the file to .done. A market's fills are booked
+# only when EVERY one of these holds, else nothing on that market changes
+# and the log says why:
+#   * Kalshi lists each named fill on that market;
+#   * none is already booked (seen_fill_ids);
+#   * each is on one of OUR orders (our_order_ids, or the order's
+#     client_order_id carries our prefix: the startup reconcile's gate);
+#   * booked in time order, they bring the own position to within
+#     OWN_BOOK_REBOOK_TOL contracts of what the account holds NOW.
+# The last is what makes a wrong line harmless: a fill that was booked long
+# ago and pruned from seen_fill_ids, a hand trade's fill, or a missing fill
+# all leave the book off the account, and nothing is booked. Naming a fill is
+# Jack's word.
+OWN_BOOK_REBOOK_FILE = os.path.join(STATUS_DIR, "own_book_rebook.txt")
+OWN_BOOK_REBOOK_TOL = 0.5
 
 # THE SNIPER'S BOOK IS NOT MANUAL (Jack 2026-10-04: "Build the sniper taker
 # bot separately"). nfl_snipe_bot.py, run on this account (its subaccount 0
@@ -58311,6 +58341,101 @@ class IncentiveMarketMaker:
             log(f"{self.tag} ! could not retire {OWN_BOOK_FLATTEN_FILE} ({e})")
         self._save_persist()
 
+    def _apply_own_book_rebook(self, positions: Dict[str, float]) -> None:
+        """Consume OWN_BOOK_REBOOK_FILE (see its definition). Never raises."""
+        try:
+            with open(OWN_BOOK_REBOOK_FILE, encoding="utf-8") as f:
+                rows = [ln.split("#", 1)[0].split() for ln in f]
+        except OSError as e:
+            log(f"{self.tag} ! {OWN_BOOK_REBOOK_FILE} unreadable ({e})")
+            return
+        want: Dict[str, List[str]] = {}
+        for row in rows:
+            if len(row) >= 2:
+                want.setdefault(row[0], []).extend(x for x in row[1:] if x not in want.get(row[0], []))
+            elif row:
+                log(f"{self.tag} ! own-book rebook: {row[0]} names no fill id; skipped")
+        booked = False
+        for t, fids in want.items():
+            try:
+                booked = self._rebook_own_fills(t, fids, positions) or booked
+            except Exception as e:                   # noqa: BLE001 - a failed read books nothing
+                log(f"{self.tag} ! own-book rebook: {t} failed ({e!r}); nothing booked")
+        try:
+            os.replace(OWN_BOOK_REBOOK_FILE, OWN_BOOK_REBOOK_FILE + ".done")
+        except OSError as e:
+            log(f"{self.tag} ! could not retire {OWN_BOOK_REBOOK_FILE} ({e})")
+        if booked:
+            self._save_persist()
+
+    def _rebook_own_fills(self, t: str, fids: List[str], positions: Dict[str, float]) -> bool:
+        """Book the named fills on `t` into the own book when every gate of
+        OWN_BOOK_REBOOK_FILE holds; True when booked. Raises on a failed read
+        (before anything is changed)."""
+        fills: Dict[str, dict] = {}
+        cursor = None
+        for _page in range(20):
+            resp = self.client.get_fills(ticker=t, limit=200, cursor=cursor)
+            batch = resp.get("fills") or []
+            for f in batch:
+                fid = f.get("fill_id") or f.get("trade_id") or ""
+                if fid and f.get("ticker", t) == t:
+                    fills[fid] = f
+            cursor = resp.get("cursor")
+            if not cursor or not batch:
+                break
+
+        def refuse(why: str) -> bool:
+            log(f"{self.tag} ! own-book rebook: {t} NOT booked: {why}")
+            return False
+        missing = [x for x in fids if x not in fills]
+        if missing:
+            return refuse(f"Kalshi lists no fill {', '.join(missing)} on it")
+        seen = [x for x in fids if x in self.state.seen_fill_ids]
+        if seen:
+            return refuse(f"already booked: {', '.join(seen)}")
+        picked = sorted((fills[x] for x in fids), key=self._fill_ts)
+        for f in picked:
+            oid = str(f.get("order_id") or "")
+            ours = bool(oid) and (
+                oid in self.state.our_order_ids
+                or str(((self.client.get_order(oid) or {}).get("order") or {})
+                       .get("client_order_id") or "").startswith(CLIENT_ORDER_PREFIX + "-"))
+            if not ours:
+                return refuse(f"fill {f.get('fill_id') or f.get('trade_id')} is not on one of our orders")
+
+        def parsed(f: dict):
+            side, action = f.get("side"), f.get("action")
+            count = float(f.get("count_fp") or f.get("count") or 0)
+            px = f.get("yes_price_dollars")
+            px_cents = float(px) * 100 if px is not None else float(f.get("yes_price") or 0)
+            if side not in ("yes", "no") or action not in ("buy", "sell") or count <= 0:
+                raise ValueError(f"unparseable fill {f.get('fill_id') or f.get('trade_id')}")
+            return side, action, count, px_cents
+        own, avg = self.pnl.pos.get(t, 0.0), self.pnl.avg.get(t, 0.0)
+        acct = float(positions.get(t, 0.0))
+        trial = PnlTracker()                         # the same averaging rule, on a copy
+        trial.pos[t], trial.avg[t] = own, avg
+        for f in picked:
+            trial.on_fill(t, *parsed(f))
+        after = trial.pos.get(t, 0.0)
+        if abs(after - acct) >= OWN_BOOK_REBOOK_TOL:
+            return refuse(f"own {own:+.2f} with the named fill(s) would be {after:+.2f}, "
+                          f"the account holds {acct:+.2f}")
+        real0 = self.pnl.realized.get(t, 0.0)
+        for f in picked:
+            fts = self._fill_ts(f)
+            self.pnl.on_fill(t, *parsed(f))
+            self.state.seen_fill_ids[f.get("fill_id") or f.get("trade_id")] = fts
+        # the fill tripwires compare the own book with last cycle's: this
+        # move is an old fill, not a sweep
+        self.state.prev_pos[t] = self.pnl.pos.get(t, 0.0)
+        log(f"{self.tag} own-book rebook: {t} own {own:+.2f} @ {avg:.2f}c -> "
+            f"{self.pnl.pos.get(t, 0.0):+.2f} @ {self.pnl.avg.get(t, 0.0):.2f}c (account {acct:+.2f}); "
+            f"{len(picked)} fill(s) of ours another run booked ({', '.join(fids)}), "
+            f"realized {self.pnl.realized.get(t, 0.0) - real0:+.2f}")
+        return True
+
     def run_cycle(self, fast_only: bool = False) -> None:
         # fast_only = a FAST-LANE mini-cycle (see FAST_LANE_SECS): same managed
         # set, same resting read, but only fast-lane series are (re)quoted and
@@ -58473,6 +58598,11 @@ class IncentiveMarketMaker:
         # every mtime unmoved and each loader returns at once.
         if in_grace and not fast_only:
             reload_hot_files(now_utc, self.client, self.tag)
+        # ONE-SHOT OWN-BOOK REBOOK: on a trusted account read, before
+        # manual_events reads the own book
+        if (not in_grace and self.live and not fast_only
+                and os.path.exists(OWN_BOOK_REBOOK_FILE)):
+            self._apply_own_book_rebook(positions)
         # One-time orphaned-own-fill cleanup, BEFORE manual_events reads the
         # own-book — so an orphaned fill can't spend even one cycle masquerading
         # as manual. Deferred out of wake grace (positions must be trusted).
