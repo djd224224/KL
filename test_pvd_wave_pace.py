@@ -1215,7 +1215,8 @@ class BookRecheck(unittest.TestCase):
     floor turned off is judged again on its live book each read, at the price the bot rests at
     (its reference -- never ahead of 200 contracts; a side past its limit or band is out, as the
     bot's side guard drops it), and comes back at its multiple on two reads at the aim. Scored
-    with the bot's own pvd_limits and estimate_reward_share."""
+    with the bot's own pvd_limits and estimate_reward_share, at the size it comes back at (its kept
+    size, cut to the bot's market $ cap; Jack 2026-12-18: "Yes")."""
     T = "KXFOO-16DEC-T1"
     S, P = "2026-12-13T05:00:00Z", "2026-12-09T22:00:50Z"
     PROG = {"target": 1000.0, "df": 0.5, "pool": 18.23}
@@ -1269,7 +1270,7 @@ class BookRecheck(unittest.TestCase):
          pp.subprocess.run, pp._live_programs, pp._read_book, pp.exchange_schedule, pp.BOOK_CHECK,
          sys.modules["incentive_mm"]) = self.saved
 
-    def _off(self, t=None, x=5.0, sizes=(1500, 7500), limits=(42, 43), banked=0.02, hrs=64.0, stop=None,
+    def _off(self, t=None, x=5.0, sizes=(1000, 1000), limits=(42, 43), banked=0.02, hrs=64.0, stop=None,
              follow=True):
         t = t or self.T
         le = {"bid_max": limits[0], "ask_min": limits[1]}
@@ -1319,21 +1320,37 @@ class BookRecheck(unittest.TestCase):
                       ob=_ob({2: 5000.0}, {55: 5000.0}))                     # the entry's own band
         self.assertEqual(bk["bid"], [2, 1000.0])
 
-    def test_the_target_a_side_or_less_and_the_bots_own_walk(self):
-        bk = self._bk(self._off(sizes=(300, 7500)))
-        self.assertEqual((bk["bid"], bk["ask"], bk["book"]), ([40, 300.0], [45, 1000.0], "40x45"))
+    def test_the_come_back_size_cut_to_the_market_cap_and_the_bots_own_walk(self):
+        # THE COME-BACK SIZE (Jack 2026-12-18: "Yes"): each side at its kept size, not the target
+        bk = self._bk(self._off(sizes=(1500, 1500)))              # adds $600 + $825: under the cap
+        self.assertEqual((bk["bid"], bk["ask"], bk["book"]), ([40, 1500.0], [45, 1500.0], "40x45"))
         f, _q = self.imm.estimate_reward_share([[40, 500.0], [39, 5000.0]], [[55, 300.0], [54, 5000.0]],
-                                               [("bid", 40, 300.0), ("ask", 45, 1000.0)], 1000.0, 0.5,
+                                               [("bid", 40, 1500.0), ("ask", 45, 1500.0)], 1000.0, 0.5,
                                                own_in_book=False)
         self.assertGreater(f, 0.05)
         self.assertAlmostEqual(bk["share"], round(f, 5))
         self.assertAlmostEqual(bk["proj"], round(0.02 + 18.23 * f * 64 / 24, 3))
+        self.assertGreater(bk["share"], self._bk(self._off(sizes=(1000, 1000)))["share"])   # more size, more share
+        small = self._bk(self._off(sizes=(300, 300)))             # a side kept under the target: its own size
+        self.assertEqual((small["bid"], small["ask"]), ([40, 300.0], [45, 300.0]))
+        # over the bot's market $ cap ($2,500 of adding cost, both sides): both cut by one fraction
+        self.assertEqual(self.imm.MARKET_USD_CAP, 2500.0)
+        big = self._bk(self._off(sizes=(300, 7500)))              # $120 + $4,125 = $4,245
+        k = 2500.0 / 4245.0
+        self.assertEqual((big["bid"], big["ask"]), ([40, float(int(300 * k))], [45, float(int(7500 * k))]))
+        self.assertLessEqual(big["bid"][1] * 0.40 + big["ask"][1] * 0.55, 2500.0)
+        saved = self.imm.MARKET_USD_CAP
+        self.imm.MARKET_USD_CAP = 0.0                             # the cap off (IMM_MARKET_USD_CAP=0): uncut
+        try:
+            self.assertEqual(self._bk(self._off(sizes=(300, 7500)))["ask"], [45, 7500.0])
+        finally:
+            self.imm.MARKET_USD_CAP = saved
         out = self._bk(self._off(limits=(30, 50)))            # the fair keeps both references out
         self.assertEqual((out["bid"], out["ask"], out["share"], out["proj"]), ([None, 0.0], [None, 0.0], 0.0, 0.02))
-        one = self._bk(self._off(limits=(42, 50)))            # one side out: the bot's walk on the other
+        one = self._bk(self._off(sizes=(1500, 1500), limits=(42, 50)))   # one side out: the walk on the other
         f1, _q = self.imm.estimate_reward_share([[40, 500.0], [39, 5000.0]], [[55, 300.0], [54, 5000.0]],
-                                                [("bid", 40, 1000.0)], 1000.0, 0.5, own_in_book=False)
-        self.assertEqual((one["bid"][0], one["ask"][0], one["share"]), (40, None, round(f1, 5)))
+                                                [("bid", 40, 1500.0)], 1000.0, 0.5, own_in_book=False)
+        self.assertEqual((one["bid"], one["ask"][0], one["share"]), ([40, 1500.0], None, round(f1, 5)))
 
     def test_back_at_its_multiple_on_the_second_read_at_the_aim(self):
         t2 = "KXFOO-16DEC-T2"
@@ -1527,7 +1544,7 @@ class BookRecheck(unittest.TestCase):
         self._fx_setup()
         self._fair()
         bk = pp.book_judge(self._fxm(), self.FXBOOK, self.progs[self.FX], self.imm)
-        self.assertEqual((bk["limits"], bk["bid"], bk["ask"], bk["fair"]), ([55, 56], [54, 1000.0], [59, 1000.0], "live"))
+        self.assertEqual((bk["limits"], bk["bid"], bk["ask"], bk["fair"]), ([55, 56], [54, 1500.0], [59, 1500.0], "live"))
         self.assertNotIn("aside", bk)
         self.assertGreater(bk["proj"], 1.20)
         # the same book at the list's limits (the read before the fix): both sides past them, $0
@@ -1606,7 +1623,7 @@ class BookRecheck(unittest.TestCase):
         self._fair()
         mult, st, out = self._run([self._fxm()], prev_book=[self.FX])
         self.assertEqual(mult, {self.FX: 5.0})
-        self.assertIn(f"{self.FX}: book 54x59, limits 55/56 (the bot's live fair), bid 54c x1000 / ask 59c x1000", out)
+        self.assertIn(f"{self.FX}: book 54x59, limits 55/56 (the bot's live fair), bid 54c x1500 / ask 59c x1500", out)
         self._fair(err="12 open-market hours to the measurement", cut=True)
         pp._bot_fair_reads.clear()
         self.imm._fx_event_state["snap"] = None
@@ -1617,6 +1634,13 @@ class BookRecheck(unittest.TestCase):
         mult, st, out = self._run([self._fxm()], prev_book=[self.FX])
         self.assertEqual(mult, {self.FX: 0})
         self.assertIn("1 stood aside by the bot's live fair", out)
+        # a side out of the book reads "out", not "Nonec x0"
+        self._fair(bid_max=50, ask_min=56)
+        pp._bot_fair_reads.clear()
+        self.imm._fx_event_state["snap"] = None
+        os.remove(self.book) if os.path.exists(self.book) else None
+        mult, st, out = self._run([self._fxm(banked=1.30)], prev_book=[])
+        self.assertIn(f"{self.FX}: book 54x59, limits 50/56 (the bot's live fair), bid out / ask 59c x1500", out)
 
 
 if __name__ == "__main__":

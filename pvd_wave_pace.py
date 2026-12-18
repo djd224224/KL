@@ -188,8 +188,16 @@ _schedule_cache: dict = {"at": 0.0, "sch": None}
 #     limit; a strike the bot's live fair stands aside rests nothing;
 #   * only a follow-the-book entry (every floor_auto wave): elsewhere the bot's limits follow
 #     the last trade, which this does not read;
-#   * at the smaller of the program's target and the side's kept size (FULL-EARN SIZE rests a
-#     wave side no lower than the target, so this is the least it would rest);
+#   * at the size it comes back at -- the side's kept size, what the tune restores (its x
+#     multiple: the size the floor check judged it off at) -- cut, both sides together, to the
+#     bot's MARKET $ CAP (MARKET_USD_CAP of adding cost) as the bot cuts its own orders. THE
+#     COME-BACK SIZE (Jack 2026-12-18: "Yes", to judging USD/CAD 27JAN's offs at their 1,500
+#     instead of 1,000): until then it took the smaller of the program's target and the kept
+#     size, the least the bot would rest, so a strike off at x5 was judged at x1-x3.3 and its
+#     comeback needed far more share than it would earn back on (00:25Z 12/18: T14325-T14450
+#     $0.83-0.97 at 1,000 a side, $1.24-1.72 at 1,500, MODELLED). A soft wave $ cap
+#     (--cap-usd) cuts only a market pacing at the bank line or more, so it is left out;
+#     FULL-EARN SIZE may rest less, keeping 95%+ of this share;
 #   * scored by the bot's own estimate_reward_share (Kalshi's walk) against the program's pool:
 #     projected = banked + pool x share x hours left / 24.
 # At or over the aim ($1.20, the floor's) on two reads TWO_READ_GAP_MIN apart, it comes back at
@@ -467,8 +475,12 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod, now_ts: "float | None" = 
     hi = float(ent.get("pmax", imm_mod.PVD_PRICE_MAX))
     pb, pa = book_prices(y, n, tgt, lim_b, lim_a, lo, hi)
     sb, sa = (float(x or 0) for x in (m.get("pre_sizes") or [0, 0])[:2])
-    nb = min(tgt, sb) if pb is not None and sb > 0 else 0.0
-    na = min(tgt, sa) if pa is not None and sa > 0 else 0.0
+    nb = sb if pb is not None and sb > 0 else 0.0                      # THE COME-BACK SIZE
+    na = sa if pa is not None and sa > 0 else 0.0
+    cap = float(getattr(imm_mod, "MARKET_USD_CAP", 0.0) or 0.0)       # ...the bot's market $ cap
+    add = (nb * (pb or 0.0) + na * (100.0 - pa if pa is not None else 0.0)) / 100.0     # adding $ (YES / NO cost)
+    if cap > 0 and add > cap:
+        nb, na = (float(int(x * cap / add)) for x in (nb, na))
     own = ([("bid", pb, nb)] if nb > 0 else []) + ([("ask", pa, na)] if na > 0 else [])
     frac = 0.0
     if own:
@@ -1291,7 +1303,7 @@ def cmd_resize(a) -> int:
     if bsum["cands"] or plan["book_spent"] or bsum["skipped"]:
         live_ = {m["ticker"]: m for m in res["markets"]}
         print(f"  book re-check (off markets on their live book: each side at its reference, out past its "
-              f"limit; the target a side): {bsum['cands']} off, {bsum['read']} read"
+              f"limit; its come-back size a side): {bsum['cands']} off, {bsum['read']} read"
               + (f", {bsum['failed']} failed" if bsum["failed"] else "")
               + (f", {bsum['no_program']} with no program" if bsum["no_program"] else "")
               + (f", {bsum['aside']} stood aside by the bot's live fair" if bsum.get("aside") else "")
@@ -1303,8 +1315,11 @@ def cmd_resize(a) -> int:
         for t in plan["book_candidates"]:
             bk = live_[t]["book"]
             print(f"    {t}: book {bk['book']}, limits {bk['limits'][0]}/{bk['limits'][1]}"
-                  + (" (the bot's live fair)" if bk.get("fair") == "live" else "") + f", bid {bk['bid'][0]}c "
-                  f"x{bk['bid'][1]:g} / ask {bk['ask'][0]}c x{bk['ask'][1]:g} -> {bk['share']:.2%} of "
+                  + (" (the bot's live fair)" if bk.get("fair") == "live" else "")
+                  + "".join(f"{', bid ' if k_ == 'bid' else ' / ask '}"
+                            + (f"{bk[k_][0]}c x{bk[k_][1]:g}" if bk[k_][0] is not None else "out")
+                            for k_ in ("bid", "ask"))
+                  + f" -> {bk['share']:.2%} of "
                   f"${bk['pool']:g}/day, ${bk['proj']:.2f} by the stop"
                   + (f"; back at x{plan['book_restore'][t]:g}" if t in plan["book_restore"] else ""))
     by = collections.Counter(round(x, 2) for x in plan["up"].values())
