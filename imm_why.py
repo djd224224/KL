@@ -424,6 +424,9 @@ def explain(t: str, ctx: dict) -> dict:
                     "restart it: restart_imm.ps1 keeps the book")
     _step(steps, "bot", f"running ({st.get('mode')}), status {age:.0f} min old")
     if float(st.get("halted_until") or 0) > now_ts:
+        if (st.get("low_risk") or {}).get("tripped_at"):
+            return bind("halted", f"low-risk mode's stop holds the whole bot since "
+                        f"{st['low_risk']['tripped_at']}", "your call: python imm_low_risk.py off")
         hu = datetime.fromtimestamp(float(st["halted_until"]), timezone.utc)
         return bind("halted", f"the whole bot is halted to {hu:%Y-%m-%d %H:%M}Z",
                     "none: it resumes by itself (see the halt alert)")

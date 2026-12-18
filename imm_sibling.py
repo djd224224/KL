@@ -91,6 +91,7 @@ INPUT_FILES: Tuple[str, ...] = (
     # Jack's hand stops and switches (by hand, phone_actions, the reviews)
     "market_stop.json",
     "UNWIND_ONLY", "UNWIND_ONLY_EXCEPT_WAVES", "UNWIND_ONLY_WAVES",
+    "low_risk_mode.json",           # LOW-RISK MODE's switch (imm_low_risk.py on / off)
     "UNWIND_AT_MARKET.json",
     "crypto_event_stop.json",
     "size_test_stop.txt",
