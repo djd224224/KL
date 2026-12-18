@@ -490,6 +490,36 @@ class YieldEvents(unittest.TestCase):
             self.assertGreater(fx.yield_strike_fair("KX2YRRATEEVENT", 4.817, 4.40, 6.2823, td)[1], 2.0)
         self.assertEqual(fx.YIELD_VOL_MULT, 1.0)
 
+    def test_the_5y_and_10y_price_off_their_own_tenor(self):
+        """Jack 2026-12-17: "make sure the other treasury markets in this family also quote": the 5Y
+        and 10Y on US5Y / US10Y, their own release terms (6.6 / 4.9 bp, measured as the 2Y / 30Y's)."""
+        self.assertEqual((fx.YIELD_SERIES["KX5YRRATEEVENT"], fx.YIELD_SERIES["KX10YRRATEEVENT"]), (5, 10))
+        self.assertEqual((fx.YIELD_RELEASE_BP["KX5YRRATEEVENT"], fx.YIELD_RELEASE_BP["KX10YRRATEEVENT"]), (6.6, 4.9))
+        self.assertEqual(set(fx.YIELD_RELEASE_BP), set(fx.YIELD_SERIES))
+        t5, t10 = U(2027, 1, 13, 13, 44), U(2027, 1, 14, 13, 44)
+        self.mk += [market("KX5YRRATEEVENT-13JAN270845-T420", 4.20, t5),
+                    market("KX10YRRATEEVENT-14JAN270845-T470", 4.70, t10)]
+        rd = self.read(self.NOW.timestamp())
+        rd["quotes"].update({5: {"y": 4.301, "ts": self.NOW.timestamp() - 30},
+                             10: {"y": 4.652, "ts": self.NOW.timestamp() - 30}})
+        rd["sigma_bp"].update({5: 6.9, 10: 6.4})
+        self.yr = rd
+        snap = self.watch(series=("KX5YRRATEEVENT", "KX10YRRATEEVENT")).refresh(self.NOW.timestamp())
+        for t, y, k, sig, rel, close in (("KX5YRRATEEVENT-13JAN270845-T420", 4.301, 4.20, 6.9, 6.6, t5),
+                                         ("KX10YRRATEEVENT-14JAN270845-T470", 4.652, 4.70, 6.4, 4.9, t10)):
+            td = fx.business_days(self.NOW, close)
+            sd = math.sqrt(sig ** 2 * td + rel ** 2 + 1.0)
+            e = snap["markets"][t]
+            self.assertIsNone(e.get("err"), t)
+            self.assertAlmostEqual(e["p"], 0.5 * (1 + math.erf((y - k) * 100 / sd / math.sqrt(2))), places=5)          # the read keeps 5 dp
+        self.assertEqual((snap["series"]["KX5YRRATEEVENT"]["tenor"], snap["series"]["KX10YRRATEEVENT"]["tenor"]), ("US5Y", "US10Y"))
+        # the read without a 5Y quote: its strikes stand aside, the 10Y's still price
+        del rd["quotes"][5]
+        snap = self.watch(series=("KX5YRRATEEVENT", "KX10YRRATEEVENT")).refresh(self.NOW.timestamp())
+        self.assertIn("no CNBC quote for US5Y", snap["series"]["KX5YRRATEEVENT"]["err"])
+        self.assertIn("err", snap["markets"]["KX5YRRATEEVENT-13JAN270845-T420"])
+        self.assertIsNone(snap["markets"]["KX10YRRATEEVENT-14JAN270845-T470"].get("err"))
+
     def test_the_watch_prices_a_yield_off_the_injected_read(self):
         snap = self.watch().refresh(self.NOW.timestamp())
         s2 = snap["series"]["KX2YRRATEEVENT"]

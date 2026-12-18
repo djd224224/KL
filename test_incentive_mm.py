@@ -63715,17 +63715,22 @@ class TestFxEventFair(unittest.TestCase):
         self.assertTrue(imm.fx_event_series("KXGOLDEVENT"))
         self.assertTrue(imm.fx_event_series("KXUSDMXNEVENT"))
         self.assertFalse(imm.fx_event_series("KXBTCEVENT"))         # crypto's own gate
-        self.assertFalse(imm.fx_event_series("KX10YRRATEEVENT"))    # 10Y / 5Y yields: no fair yet
         self.assertTrue(imm.fx_event_series("KXINXEVENT"))          # the S&P 500 (11/19)
         # the 2Y / 30Y yields (Jack 2026-12-17: "quote these with a fair")
         self.assertTrue(imm.fx_event_series("KX2YRRATEEVENT"))
         self.assertTrue(imm.fx_event_series("KX30YRRATEEVENT"))
+        # ...and the 5Y / 10Y (Jack 2026-12-17: "make sure the other treasury markets in this family also quote")
+        self.assertTrue(imm.fx_event_series("KX5YRRATEEVENT"))
+        self.assertTrue(imm.fx_event_series("KX10YRRATEEVENT"))
+        self.assertFalse(imm.fx_event_series("KX7YRRATEEVENT"))     # no such ladder: no fair
+        self.assertEqual(imm.fair_gate_of("KX10YRRATEEVENT"), "fx event")
+        self.assertFalse(imm.treasury_gated_series("KX10YRRATEEVENT"))
         self.assertEqual(imm.fair_gate_of("KXGOLDEVENT"), "fx event")
         self.assertEqual(imm.fair_gate_of("KX2YRRATEEVENT"), "fx event")     # not the Treasury gate's
         self.assertFalse(imm.treasury_gated_series("KX2YRRATEEVENT"))
         with mock.patch.object(imm, "FX_EVENT_FAIR", False):
             self.assertFalse(imm.fx_event_series("KXGOLDEVENT"))
-        self.assertEqual(len(imm.FX_EVENT_SERIES), 12)
+        self.assertEqual(len(imm.FX_EVENT_SERIES), 14)
         # the bot's gate covers what the fair prices
         import fx_event_fair
         self.assertEqual(set(imm.FX_EVENT_SERIES), set(fx_event_fair.SERIES) | set(fx_event_fair.YIELD_SERIES))
