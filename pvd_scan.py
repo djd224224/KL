@@ -520,6 +520,50 @@ import incentive_mm as imm                      # noqa: E402  (reads only: membe
 import kalshi_reads                              # noqa: E402
 import send_imm_new_programs as snp             # noqa: E402
 
+# THE BOT'S MARKET $ CAP, IN THE SCAN (Jack 2026-12-18: "Yes", to "build the scan fix, so it judges
+# and counts each market at no more than the bot's $2,500 cap"). The bot cuts every market's orders
+# to MARKET_USD_CAP of adding cost, both sides together (incentive_mm.market_usd_cap, live since
+# 12/10). The scan knew nothing of it: it judged a market for the bar, and charged the wave's budget,
+# at the size its relight carry or size-up reached. At the 12/18 05:00Z relight of the 2028
+# Democratic primaries a multiple earned on a 1-2c book (tier x15) met a 5-6c book (tier x60): ten
+# markets were judged at 153k-346k contracts, $9k-$21k each, and held over the $2M budget, while
+# the wave's live entries, charged $1,999,178, could add $1,409,394 at most. Now:
+#   * a market whose judged sides would add more than the cap (a bid at its reference price, an ask
+#     at 100 - its reference, as the budget counts them) is judged for the bar and counted at the
+#     cap: both sides cut by one fraction, rounded down, as the bot cuts a flat market. One that
+#     clears the bar only above the cap is left out, "under bar": the bot never rests that size.
+#     Its multiple and the sizes it writes stay as they were (the tune multiplies, the bot cuts);
+#   * "what clears" (LEFT OUT) is searched at the cut sizes, so it never names a size the bot
+#     cannot rest;
+#   * a live entry counts toward the budgets at no more than the cap (entry_coll), whenever written.
+# The cap is the bot's own default / IMM_MARKET_USD_CAP as this process reads it (the launcher does
+# not set it). PVD_SCAN_MARKET_CAP=N overrides it here; PVD_SCAN_MARKET_CAP=0 = off.
+def _market_cap() -> float:
+    bot = float(getattr(imm, "MARKET_USD_CAP", 0.0) or 0.0)
+    raw = os.environ.get("PVD_SCAN_MARKET_CAP", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else max(0.0, bot)
+    except ValueError:
+        return max(0.0, bot)
+
+
+MARKET_CAP = _market_cap()
+
+
+def market_cut(sb: int, sa: int, cost_b, cost_a, cap: "float | None" = None):
+    """(THE BOT'S MARKET $ CAP) ((bid, ask) as the bot rests them, the $ they would add uncut) when
+    the two sides would add more than the cap; None when they fit or the cap is off. cost_b /
+    cost_a: cents a contract (a bid's price, an ask's 100 - price), None for a side not quoted (left
+    as it is, not counted). Both quoted sides are cut by one fraction and rounded down, as
+    incentive_mm.market_usd_cap cuts a flat market's rungs."""
+    cap = MARKET_CAP if cap is None else float(cap)
+    add = ((sb * cost_b if cost_b is not None else 0.0) + (sa * cost_a if cost_a is not None else 0.0)) / 100.0
+    if cap <= 0 or add <= cap + 1e-9:
+        return None
+    f = cap / add
+    return ((int(math.floor(sb * f + 1e-9)) if cost_b is not None else sb,
+             int(math.floor(sa * f + 1e-9)) if cost_a is not None else sa), add)
+
 _loc = threading.local()
 
 
@@ -798,6 +842,11 @@ def scan(write: bool) -> int:
                                  f"{x['cut'][0]}/{x['cut'][1]} (${x['coll']:,.0f} at risk, ${x['proj']:.2f} projected), "
                                  f"not the {x['cut_from'][0]}/{x['cut_from'][1]} (${x['cut_from'][2]:,.0f}) above it: "
                                  f"the tune cuts it there")
+            if x.get("mcap"):
+                e["scan_market_cap"] = (f"scan {stamp}: judged and counted at the bot's market $ cap "
+                                        f"${MARKET_CAP:,.0f} -> {x['mcap'][0]}/{x['mcap'][1]} (${x['coll']:,.0f} at risk, "
+                                        f"${x['proj']:.2f} projected), not the {x['mcap_from'][0]}/{x['mcap_from'][1]} "
+                                        f"(${x['mcap_from'][2]:,.0f}) above it: the bot cuts it there")
             if x.get("lvl") is not None:
                 keep_level(e, x, stamp)
             elif x.get("carried"):
@@ -983,13 +1032,15 @@ def entry_coll(e: dict) -> float:
     except (TypeError, ValueError):
         return 0.0
     uc = e.get("usd_cap")
-    if not (HARD_CUT and isinstance(uc, dict) and uc.get("hard")):
-        return c
-    try:
-        lv = max(float(uc["cap"]), float(uc.get("lvl") or 0))
-    except (KeyError, TypeError, ValueError):
-        return c
-    return min(c, lv) if lv > 0 else c
+    if HARD_CUT and isinstance(uc, dict) and uc.get("hard"):
+        try:
+            lv = max(float(uc["cap"]), float(uc.get("lvl") or 0))
+            if lv > 0:
+                c = min(c, lv)
+        except (KeyError, TypeError, ValueError):
+            pass
+    # (THE BOT'S MARKET $ CAP) ...and never more than the bot adds on one market
+    return min(c, MARKET_CAP) if MARKET_CAP > 0 else c
 
 
 def own_live_collateral(L: dict, now, past) -> float:
@@ -1215,6 +1266,7 @@ def score_and_pick(client, cands, L, now, summary):
     clears_s, clears_skip = 0.0, 0              # ...the time "what clears" took, and the ones past it
     n_held, held_nobook, n_lvl_under = 0, [], 0
     n_cut_under = 0                             # (HARD $ FILE, AT THE CUT) under the bar only once cut
+    n_mcap_under = 0                            # (THE BOT'S MARKET $ CAP) under the bar only once cut to it
     n_sub = 0                                   # (WAVE SUB-CENT REFERENCE) sides judged at one
     mults, carry_tab = {}, {}
     if CARRY and MULT_FILE:
@@ -1420,10 +1472,20 @@ def score_and_pick(client, cands, L, now, summary):
                 sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 else sa0
                 r, cut_, cut_from = rate(sb_, sa_), (sb_, sa_), (sb0, sa0, round(u0, 2))
                 tried = (sb_, sa_)
+        # (THE BOT'S MARKET $ CAP) last, whatever sized it: judged and counted at no more than the bot
+        # adds on one market, each side at the price the budget counts it at
+        cost_b, cost_a = (qb if ok_b else None), ((100 - qa) if ok_a else None)
+        mcap_, mcap_from, r_unmc = None, None, r
+        mc = market_cut(*(cut_ or sized or tiered or capped(fb, fa)), cost_b, cost_a)
+        if mc:
+            mcap_, mcap_from = mc[0], (*(cut_ or sized or tiered or capped(fb, fa)), round(mc[1], 2))
+            r = rate(*mcap_)
+            tried = mcap_
         held_ = None
         if r * hrs / 24 < BAR:
             n_lvl_under += lvl_ is not None
             n_cut_under += cut_ is not None and r_uncut * hrs / 24 >= BAR
+            n_mcap_under += mcap_ is not None and r_unmc * hrs / 24 >= BAR
             if not (HELD_RELIST and t in HELD):
                 # OFF ON PURPOSE: every side it could quote capped at 0 by the wave's own side caps
                 # (no size changes that); else under the bar
@@ -1447,13 +1509,19 @@ def score_and_pick(client, cands, L, now, summary):
                         "tried": {"bid": tried[0], "ask": tried[1], "usd": round(usd_at(*tried), 2),
                                   "proj": round(pt, 3)},
                         "carried": carried, "usd_max": usd_max, "lvl": lvl_,
-                        "cut_usd": cap_f if cut_ is not None else None}
+                        "cut_usd": cap_f if cut_ is not None else None,
+                        "market_cap": MARKET_CAP if mcap_ is not None else None}
                     # what clears, HERE: rate / size_at / usd_at read this market's loop variables
                     # (after the loop they would read the last market's)
                     if not off and clears_s < LEFT_OUT_CLEARS_SEC:
                         t0_ = time.monotonic()
                         try:
-                            rec_["clears"] = clears_at(rate, size_at, usd_at, hrs, max(mult, 1.0))
+                            def size_rests(x_):
+                                """size_at, as the bot rests it (THE BOT'S MARKET $ CAP)"""
+                                s2 = size_at(x_)
+                                m2 = market_cut(s2[0], s2[1], cost_b, cost_a)
+                                return m2[0] if m2 else s2
+                            rec_["clears"] = clears_at(rate, size_rests, usd_at, hrs, max(mult, 1.0))
                         except Exception as e:  # noqa: BLE001 -- a name without "what clears" still helps
                             rec_["clears_error"] = str(e)[:120]
                         clears_s += time.monotonic() - t0_
@@ -1463,13 +1531,14 @@ def score_and_pick(client, cands, L, now, summary):
                 continue
             # HELD MARKETS RELIST: listed for its unwind, under the bar, at the size it was judged at
             held_, n_held = HELD[t], n_held + 1
-        cb, ca = cut_ or sized or tiered or capped(fb, fa)
+        cb, ca = mcap_ or cut_ or sized or tiered or capped(fb, fa)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
         n_sub += int(sub_b and ok_b) + int(sub_a and ok_a)
         scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
                            judged=(cb if ok_b else 0, ca if ok_a else 0),
                            lvl=lvl_, lvl_rec=lvl_rec if lvl_ is not None else None,
                            cut=cut_, cut_from=cut_from, cut_usd=cap_f if cut_ is not None else None,
+                           mcap=mcap_, mcap_from=mcap_from,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
@@ -1545,7 +1614,17 @@ def score_and_pick(client, cands, L, now, summary):
            + f"; ${sum(x['cut_from'][2] for x in taken if x.get('cut')):,.0f} at the size above it -> "
            f"${sum(x['coll'] for x in taken if x.get('cut')):,.0f} at risk; "
            f"{n_cut_under} under the bar only once cut)"
-           if HARD_CUT and caps else ""))
+           if HARD_CUT and caps else "")
+        + (f"; {sum(1 for x in scored if x.get('mcap'))} judged and counted at the bot's market $ cap "
+           f"${MARKET_CAP:,.0f} ({sum(1 for x in taken if x.get('mcap'))} taken: "
+           f"${sum(x['mcap_from'][2] for x in taken if x.get('mcap')):,.0f} at the size above it -> "
+           f"${sum(x['coll'] for x in taken if x.get('mcap')):,.0f} at risk; "
+           f"{n_mcap_under} under the bar only once cut to it)"
+           if MARKET_CAP > 0 else "; the bot's market $ cap not applied (PVD_SCAN_MARKET_CAP=0 or the bot's is off)"))
+    summary["market_cap"] = MARKET_CAP
+    summary["mcap_scored"] = sum(1 for x in scored if x.get("mcap"))
+    summary["mcap_taken"] = sum(1 for x in taken if x.get("mcap"))
+    summary["mcap_under_bar"] = n_mcap_under
     summary["cut_taken"] = sum(1 for x in taken if x.get("cut"))
     summary["cut_under_bar"] = n_cut_under
     summary["usd_sized_taken"] = sum(1 for x in taken if x.get("usd"))

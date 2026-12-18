@@ -78,7 +78,8 @@ class HardCut(unittest.TestCase):
         knobs = dict(VOTE_CHECK=False, LIVE_SIZE=200, DEAD_SIZE=200, BAR=1.10, SIM_HOURS=0, REPORT=None,
                      BUDGET=1e9, OWN_BUDGET=0.0, SERIES_TIERS={}, TIER_SKIP=set(), CARRY=True, USD_MAX={},
                      MULT_FILE=self.multf, CAP_FILE=self.capf, CAP_STEP=True, HARD_CUT=True,
-                     SIDE_MULTS={}, COST_MULTS={}, HELD={}, HELD_RELIST=True)
+                     SIDE_MULTS={}, COST_MULTS={}, HELD={}, HELD_RELIST=True,
+                     MARKET_CAP=0.0)     # the bot's market $ cap has its own tests (test_pvd_scan_market_cap)
         knobs.update(WAVE)
         knobs.update(env)
         summary = {}
@@ -151,6 +152,11 @@ class HardCut(unittest.TestCase):
 
 
 class EntryColl(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(ps, "MARKET_CAP", 0.0)    # the hard file alone (test_pvd_scan_market_cap: the cap)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_counts(self):
         with mock.patch.object(ps, "HARD_CUT", True):
             self.assertEqual(ps.entry_coll({"coll_usd": 6525}), 6525.0)

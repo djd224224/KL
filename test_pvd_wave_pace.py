@@ -13,6 +13,7 @@ import types
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
 imm_test_sandbox.install()
 
@@ -119,6 +120,17 @@ class ScanBudget(unittest.TestCase):
         self.assertEqual(r["room"], 40_000)
         L.pop("KXOTHER-1")
         self.assertEqual(pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)["room"], 40_000)
+
+    def test_room_counts_an_entry_at_no_more_than_the_bots_market_cap(self):
+        # THE BOT'S MARKET $ CAP (2026-12-18): as pvd_scan.entry_coll counts it
+        L = {"KXFOO-1": {"added": "scan 2026-12-18T05:06Z", "stop": LATER, "coll_usd": 20_790},
+             "KXFOO-2": {"added": "scan 2026-12-18T05:06Z", "stop": LATER, "coll_usd": 1_000}}
+        with mock.patch.dict(os.environ, {"PVD_SCAN_MARKET_CAP": "2500"}):
+            r = pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)
+            self.assertEqual((r["live_own"], r["room"]), (3_500, 46_500))
+            self.assertEqual(pw.scan_market_cap(), 2500.0)
+        with mock.patch.dict(os.environ, {"PVD_SCAN_MARKET_CAP": "0"}):
+            self.assertEqual(pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)["live_own"], 21_790)
 
 
 class PassLock(unittest.TestCase):

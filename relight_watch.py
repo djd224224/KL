@@ -52,6 +52,14 @@ RX_BUDGET = re.compile(r"\(budget \$([\d,]+)\)")
 PVD_DIR = os.path.join(HERE, "run-logs", "pvd-scan")
 RX_WHERE_WAVE = re.compile(r"^waves task / wave (\S+) (main|near)$")
 LEFT_STALE_MIN = 15      # a file written this long before the pass's own line is an older pass's
+# A HELD COUNT WITH NO PASS BEHIND IT IS DROPPED (Jack 2026-12-18, of "RELIGHT: 51 events (762 mkts)
+# listed ... 11 held over budget", 10 of them real): a pass label's held count is kept across checks
+# "where no pass ran since", with no end. The election scan last ran 2026-12-12 12:07Z holding 1
+# market; switched off that day, it never ran again to clear the count, and every relight alert
+# since added its 1. Now a kept count is carried only while its label's newest pass in the logs is
+# within HELD_STALE_MIN of the newest pass of any label (the logs' own clock: a box asleep for a
+# night drops nothing). A label with no pass left in the logs is dropped too.
+HELD_STALE_MIN = 120
 
 
 def left_out_for(takes: list, pvd_dir: str = "") -> dict:
@@ -83,9 +91,10 @@ def _minus_min(ts: str, mins: int) -> str:
     return t.strftime("%Y-%m-%d %H:%M:%SZ")
 
 
-def scan(since: str, held: Optional[dict] = None):
+def scan(since: str, held: Optional[dict] = None, last_pass: Optional[dict] = None):
     """(passes that listed or held markets, live program counts) since `since`; `held`, when
-    given, gets each pass label's LATEST over-budget count (0 included: it is cleared)."""
+    given, gets each pass label's LATEST over-budget count (0 included: it is cleared);
+    `last_pass`, when given, each label's newest pass in the logs, at any time."""
     takes, progs = [], []
     for path in LOGS:
         src = "waves task" if "waves" in os.path.basename(path) else "election scan"
@@ -110,6 +119,8 @@ def scan(since: str, held: Optional[dict] = None):
                     progs.append((m.group(1), int(m.group(2))))
                 m = RX_TAKE.search(line)
                 over = 0
+                if m and last_pass is not None and m.group(1) > last_pass.get(f"{src} / {label}", ""):
+                    last_pass[f"{src} / {label}"] = m.group(1)
                 if m and m.group(1) > since:
                     k = RX_OVER.search(line)
                     over = int(k.group(1)) if k else 0
@@ -154,6 +165,23 @@ def scan(since: str, held: Optional[dict] = None):
     return takes, progs
 
 
+def live_held(held_was: dict, held: dict, last_pass: dict) -> tuple:
+    """(the held counts now, the stale ones dropped). This check's counts (`held`) over the last
+    check's (`held_was`); a count no pass refreshed is kept only while its label's newest pass is
+    within HELD_STALE_MIN of the newest pass of any label (A HELD COUNT WITH NO PASS BEHIND IT)."""
+    ref = max(last_pass.values(), default="")
+    floor = _minus_min(ref, HELD_STALE_MIN) if ref else ""
+    now, dropped = dict(held), {}
+    for w, n in held_was.items():
+        if w in held:
+            continue
+        if n and (not last_pass.get(w) or last_pass[w] < floor):
+            dropped[w] = {"held": n, "last_pass": last_pass.get(w)}
+            continue
+        now[w] = n
+    return now, dropped
+
+
 def new_waves(since: str, until: str = "9999") -> list:
     """Registry waves added in (since, until] -- the wave check's own listings --
     each with the markets the list now holds for its series and their est $/day."""
@@ -195,12 +223,13 @@ def main() -> int:
         pass
     since = a.since or st.get("last_ts") or "0000"
     held: dict = {}
-    takes, progs = scan(since, held)
+    last_pass: dict = {}
+    takes, progs = scan(since, held, last_pass)
     # each wave's held count, the last known where no pass ran since; a nonzero count that
     # differs from the last check's alerts once (held_new), so the 15-min passes that hold the
     # same markets again do not
     held_was = dict(st.get("held") or {})
-    held_now = dict(held_was, **held)
+    held_now, held_dropped = live_held(held_was, held, last_pass)
     held_new = {w: n for w, n in held.items() if n and n != held_was.get(w)}
     p0 = st.get("last_programs")
     p_now = progs[-1][1] if progs else p0
@@ -214,6 +243,9 @@ def main() -> int:
     for w, n_ in sorted(held_now.items()):
         if n_:
             print(f"  held over budget: {w} {n_}" + (" (new)" if w in held_new else ""))
+    for w, d in sorted(held_dropped.items()):
+        print(f"  held count dropped: {w} {d['held']} (its last pass: {d['last_pass'] or 'none left in the logs'}; "
+              f"no pass within {HELD_STALE_MIN} min of the newest)")
     for t in takes:
         print(f"  {t['ts']}  {t['where']}: {t['taken']} listed (relit {t['relit']}, new {t['new']}, "
               f"extended {t['extended']}" + (f", split unknown {t['unsplit']}" if t.get("unsplit") else "")
@@ -227,6 +259,7 @@ def main() -> int:
     out = {"since": since, "until": last_ts, "listed": n, "usd_day": round(usd, 2), "passes": takes,
            "programs_before": p0, "programs_now": p_now, "programs_jump": jump, "new_waves": waves,
            "held": {w: n_ for w, n_ in held_now.items() if n_}, "held_new": held_new,
+           "held_dropped": held_dropped,
            "left_out": left_out_for(takes)}
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:

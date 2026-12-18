@@ -192,5 +192,72 @@ class HeldOverBudget(unittest.TestCase):
         self.assertEqual(self.run_main(again.replace("05:31:20Z", "06:01:20Z"), "2026-11-25 05:50:00Z")[0], 3)
 
 
+class StaleHeldCount(unittest.TestCase):
+    """Jack 2026-12-18, of "RELIGHT: 51 events (762 mkts) listed ... 11 held over budget": 10 were the
+    2028 wave's; 1 was the election scan's count from its last pass, 2026-12-12 12:07Z. Switched off
+    that day, it never ran again to clear it."""
+
+    OLD = ("    2026-12-12 12:07:39Z scored 1 clearing $1.10 | skipped {'no book': 0} | taking 0 by ROI "
+           "(extended 0, relit 0, new 0), new at risk if filled $0 (budget $300,000), ~$0/day; 1 over budget\n")
+    WAVE = ("== wave w1111-elec2028 main 2026-12-18T05:00:30Z: scan (write)\n"
+            "    2026-12-18 05:06:15Z scored 772 clearing $1.10 | skipped {'no book': 3} | taking 762 by ROI "
+            "(extended 0, relit 762, new 0), new at risk if filled $1,577,761 (budget $2,000,000), ~$1,385/day; "
+            "10 over budget\n")
+    E, W = "election scan / election scan", "waves task / wave w1111-elec2028 main"
+    setUp = HeldOverBudget.setUp
+
+    def run_two(self, old_text, state_held):
+        """main() over an election-scan log and a waves log, from a state that kept `state_held`."""
+        scan_log = os.path.join(self.tmp, "scan-task.log")
+        with open(scan_log, "w", encoding="utf-8") as fh:
+            fh.write(old_text)
+        with open(self.log, "w", encoding="utf-8") as fh:
+            fh.write(self.WAVE)
+        with open(self.state, "w", encoding="utf-8") as fh:
+            json.dump({"last_ts": "2026-12-18 04:50:00Z", "last_programs": 9000, "held": state_held}, fh)
+        argv = ["relight_watch.py", "--update-state", "--json", self.out]
+        with mock.patch.object(rw, "LOGS", [self.log, scan_log]), mock.patch.object(rw, "STATE", self.state), \
+                mock.patch.object(rw, "new_waves", lambda *a, **k: []), mock.patch("sys.argv", argv), \
+                mock.patch("builtins.print"):
+            rw.main()
+        return json.load(open(self.out, encoding="utf-8")), json.load(open(self.state, encoding="utf-8"))
+
+    def test_a_count_from_a_scan_that_stopped_days_ago_is_dropped(self):
+        out, st = self.run_two(self.OLD, {self.E: 1})
+        self.assertEqual(out["held"], {self.W: 10})
+        self.assertEqual(out["held_dropped"], {self.E: {"held": 1, "last_pass": "2026-12-12 12:07:39Z"}})
+        self.assertEqual(st["held"], {self.W: 10})          # gone from the state too: it never comes back
+
+    def test_a_count_whose_scan_left_the_logs_is_dropped(self):
+        out, _st = self.run_two("", {self.E: 1})
+        self.assertEqual((out["held"], out["held_dropped"][self.E]["last_pass"]), ({self.W: 10}, None))
+
+    def test_a_count_from_a_recent_pass_is_kept(self):
+        # the election scan ran 61 min before the newest pass: no pass since the last check, kept
+        out, st = self.run_two(self.OLD.replace("2026-12-12 12:07:39Z", "2026-12-18 04:05:00Z"), {self.E: 1})
+        self.assertEqual((out["held"], out["held_dropped"]), ({self.W: 10, self.E: 1}, {}))
+        self.assertEqual(st["held"], {self.W: 10, self.E: 1})
+        # ...and 121 min before: dropped
+        out, _st = self.run_two(self.OLD.replace("2026-12-12 12:07:39Z", "2026-12-18 03:05:00Z"), {self.E: 1})
+        self.assertEqual(out["held"], {self.W: 10})
+
+    def test_live_held(self):
+        lp = {"a": "2026-12-18 05:06:15Z", "b": "2026-12-18 03:06:15Z", "c": "2026-12-18 03:06:14Z"}
+        now, dropped = rw.live_held({"a": 4, "b": 2, "c": 3, "d": 5, "z": 0}, {"a": 0}, lp)
+        self.assertEqual(now, {"a": 0, "b": 2, "z": 0})      # a: this check's count; b: exactly 120 min, kept
+        self.assertEqual(dropped, {"c": {"held": 3, "last_pass": "2026-12-18 03:06:14Z"},
+                                   "d": {"held": 5, "last_pass": None}})
+        self.assertEqual(rw.live_held({"a": 4}, {}, {}), ({}, {"a": {"held": 4, "last_pass": None}}))
+
+    def test_scan_gives_each_labels_newest_pass_at_any_time(self):
+        with open(self.log, "w", encoding="utf-8") as fh:
+            fh.write(self.OLD + self.WAVE)
+        held, last = {}, {}
+        with mock.patch.object(rw, "LOGS", [self.log]):
+            rw.scan("2026-12-18 04:50:00Z", held, last)
+        self.assertEqual(held, {self.W: 10})                 # only passes since the check set a count
+        self.assertEqual(last, {"waves task / waves task": "2026-12-12 12:07:39Z", self.W: "2026-12-18 05:06:15Z"})
+
+
 if __name__ == "__main__":
     unittest.main()
