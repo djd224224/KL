@@ -639,8 +639,10 @@ def _ns_pool_line(ps: Optional[dict]) -> str:
             f"{now.get('to')} (pool {money(now.get('pool_usd'), False)}/day, our credits "
             f"{money(now.get('credited_usd'), False)}/day)"
             + (f"; {rv._f(pr['share']) * 100:.2f}% the {span} before" if pr.get("share") is not None else "")
-            + (f"; the credits on file end {ps.get('credits_through')}, {late} days back: paste the newest "
-               "statements" if late > 3 else "") + ".")
+            # the age is stated, never asked about (Jack 2026-12-18: "dont bring up rewards
+            # statement paste and repo visibility anymore")
+            + (f"; the credits on file end {ps.get('credits_through')}, {late} days back"
+               if late > 3 else "") + ".")
 
 
 def _ns_lines(ns: dict) -> dict:

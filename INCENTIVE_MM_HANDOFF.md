@@ -11787,6 +11787,17 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `IMM_ACCOUNT_DROP_OWN_BOOK=0` (the plain drop; task-level restart).
 - **Tests:** test_incentive_mm `TestAccountGuardOwnBook` (18); test_imm_risk_controls `test_the_account_row_reads_the_counted_drop`.
 
+## 2026-12-18 — One-shot own-book rebook: fills of ours another run booked (Jack: "Trace and fix")
+
+- **What Jack saw:** Michigan and New Mexico's Democratic-primary events (16 + 15 markets) stood in the manual standoff from the 00:52Z 12/18 start: `KXDPRESPRIMARY-28MI-JTAL` own +525.4 vs account +166.0, `KXDPRESPRIMARY-28NM-AOC` own +300.0 vs account +186.3.
+- **Traced (Kalshi's fills against the bot's fills sink):** every fill on both markets is on an order with the bot's `imm-` client id; no hand trade. The difference is one fill each: 359.46 YES sold at 2.7c at 06:33:23Z 12/17 (MI) and 113.71 at 2.1c at 07:06:05Z 12/17 (NM), both off asks placed by run `3cf29701`, the second bot of the 12/16-17 overlap. That run booked them in its own memory and wrote the fills-sink rows.
+- **Why the surviving bot never booked them:** `fetch_new_fills` books a fill only when its ORDER is in `our_order_ids`, and moves the fills cursor past every fill it reads. The surviving bot had not placed those orders. The startup reconcile looks back one hour from the inherited cursor, so no later start reached 12/17 06:33Z. Neither fill id is in `seen_fill_ids`.
+- **The fix (`run-logs/incentive-mm/own_book_rebook.txt`, hot-loaded, one shot):** lines of `TICKER FILL_ID [FILL_ID ...]`. On the next full cycle with a trusted account read (not in wake grace, live), before the startup reconcile and before the manual standoff reads the own book, the bot books each named fill into the own book with its own averaging rule (position, average, realized P&L, gross filled), marks the fill seen, sets `prev_pos` so the fill tripwires do not read it as a sweep, saves, and renames the file `.done`.
+- **A market's fills are booked only when all of these hold; otherwise nothing on it changes and the log says why (`! own-book rebook: T NOT booked: ...`):** Kalshi lists each named fill on that market; none is in `seen_fill_ids`; each is on one of our orders (`our_order_ids`, or the order's client id starts `imm-`: the startup reconcile's test); booked oldest first they bring the own position within 0.5 contracts of what the account holds now (`OWN_BOOK_REBOOK_TOL`). The last gate makes a wrong line harmless: an old fill already booked and pruned from `seen_fill_ids`, a hand trade, or a missing fill leave the book off the account.
+- **What it does not write:** no fills-sink row (the run that took the fill wrote it), no `fills_today`, no pick-off / pause / bait / hedge notes, nothing in `our_order_ids`.
+- **Not fixed here:** the other 29 startup divergences of 12/18 (not traced); the reconcile's one-hour lookback itself. The overlap that caused these is closed by the one-bot lock (f939ff4).
+- **Tests:** test_imm_own_book_rebook (12).
+
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
 
 - **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.

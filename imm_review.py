@@ -10932,7 +10932,7 @@ def _ev_payout_floor(ev: dict, a) -> None:
       + f"; last run {pf.get('updated')}" + (f" ({pf['age_h']:g} h before this pack)" if pf.get("age_h") is not None
                                              else "")
       + f"; rewards ledger through {pf.get('ledger_through') or 'n/a'}"
-      + (" (stale: the credits check waits on a pasted statement)" if pf.get("ledger_stale") else "")
+      + (" (stale: the credits check reads no newer credit)" if pf.get("ledger_stale") else "")
       + f". The switch plan: {pf.get('plan') or PAYOUT_FLOOR_PLAN}.")
     for f in pf.get("findings") or []:
         a(f"- {f.get('check')}: {_cell(f.get('title'), 160)} (first {f.get('first_seen')})")
@@ -12564,8 +12564,9 @@ def _ev_pool_share(ps: Optional[dict], a) -> None:
     notes = []
     if age > 0:
         notes.append(f"the weeks end at the last credit on file, {ps.get('credits_through')}, {age} day"
-                     + ("s" if age != 1 else "") + " before the review day"
-                     + (" (paste the newest statements: imm_reward_recon.py --statement)" if age > 3 else ""))
+                     + ("s" if age != 1 else "") + " before the review day")
+        # no prompt to paste a statement (Jack 2026-12-18: "dont bring up rewards statement
+        # paste and repo visibility anymore"): the age is stated, never asked about
     for lab, w in (("current", now), ("earlier", pr)):
         if w.get("pool_gaps"):
             notes.append(f"the program list pays nothing on {w['pool_gaps']} of the {lab} window's days")
