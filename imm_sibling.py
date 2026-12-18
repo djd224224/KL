@@ -169,7 +169,7 @@ OWN_FILES: Tuple[str, ...] = (
     "defense_registry.json", "fills_",
     # one-shot commands about ONE account's book: write them into the dir of
     # the instance they are for
-    "event_live_clear.txt", "own_book_flatten.txt",
+    "event_live_clear.txt", "own_book_flatten.txt", "own_book_rebook.txt",
     "book_depth", "wedge_", "ca_shadow_",
     # the fairs and states the instance's own refreshers write
     "approval_fair.json", "bway_fair.json", "cpi_fair.json", "cpi_far_fair.json",
