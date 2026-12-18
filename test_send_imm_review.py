@@ -282,7 +282,9 @@ class NorthstarPoolLineTests(unittest.TestCase):
         ps = dict(self.PS, credits_age_days=6, prior={})
         line = sr._ns_pool_line(ps)
         self.assertNotIn("the 4 weeks before", line)
-        self.assertIn("the credits on file end 2026-12-05, 6 days back: paste the newest statements", line)
+        self.assertIn("the credits on file end 2026-12-05, 6 days back.", line)
+        # Jack 2026-12-18: "dont bring up rewards statement paste and repo visibility anymore"
+        self.assertNotIn("paste", line)
         self.assertEqual(sr._ns_pool_line({"error": "reward_credits.csv holds no credit"}),
                          "Our share of Kalshi's reward pool: not read (reward_credits.csv holds no credit).")
         self.assertEqual(sr._ns_pool_line(None), "")
