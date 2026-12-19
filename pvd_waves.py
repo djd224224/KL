@@ -3112,32 +3112,52 @@ def latest_guard(tickers, now: datetime) -> dict:
     return out
 
 
+BOT_START_MARK = b"=== incentive_mm"
+BOT_LOG_CHUNK = 4_000_000       # bytes of the day log read at a time
+
+
+def last_bot_start(path: str) -> "float | None":
+    """Epoch seconds of the LATEST bot start line in a day log, however far back it is (None:
+    none), read backward a chunk at a time. (Until 2026-12-19 only the last 4 MB were searched,
+    18-37 min of log; past that the log's FIRST start stood in, so pace and resize averaged in
+    cycles from before the latest restart.)"""
+    with open(path, "rb") as fh:
+        end = os.path.getsize(path)
+        while end > 0:
+            pos = max(0, end - BOT_LOG_CHUNK)
+            fh.seek(pos)
+            # past the chunk's end by a mark's length less one: a mark across two chunks is whole here
+            buf = fh.read(end - pos + len(BOT_START_MARK) - 1)
+            i = buf.rfind(BOT_START_MARK)
+            if i < 0:
+                end = pos
+                continue
+            at = pos + i
+            fh.seek(max(0, at - 200))
+            head = fh.read(at - max(0, at - 200))      # its own line's stamp is before the mark
+            ts = _ts_of(head[head.rfind(b"\n") + 1:].decode("utf-8", "replace"))
+            if ts is not None:
+                return ts
+            end = at
+    return None
+
+
 def bot_status(now: datetime) -> dict:
-    """The bot's latest start and latest cycle line from the newest day log's tail."""
+    """The bot's latest start (last_bot_start) and latest cycle line (the tail), newest day log."""
     logs = sorted(glob.glob(os.path.join(INC, "incentive-mm-20*.log")), key=os.path.getmtime)
     st = {"log": logs[-1] if logs else None, "started": None, "cycled": None}
     if not logs:
         return st
     try:
         with open(logs[-1], "rb") as fh:
-            fh.seek(max(0, os.path.getsize(logs[-1]) - 4_000_000))
+            fh.seek(max(0, os.path.getsize(logs[-1]) - BOT_LOG_CHUNK))
             tail = fh.read().decode("utf-8", "replace").splitlines()
+        st["started"] = last_bot_start(logs[-1])
     except OSError:
         return st
     for ln in tail:
-        if "=== incentive_mm" in ln:
-            st["started"] = _ts_of(ln)
-        elif "mkts quoted" in ln:
+        if "mkts quoted" in ln:
             st["cycled"] = _ts_of(ln)
-    if st["started"] is None:     # the start is older than the tail: the log's first line
-        try:
-            with open(logs[-1], encoding="utf-8", errors="replace") as fh:
-                for ln in fh:
-                    if "=== incentive_mm" in ln:
-                        st["started"] = _ts_of(ln)
-                        break
-        except OSError:
-            pass
     return st
 
 

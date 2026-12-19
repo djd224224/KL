@@ -1053,6 +1053,55 @@ class DarkcheckTests(unittest.TestCase):
         self.assertEqual(self._twice(res(held, 724), res([], 724))[1], 0)
 
 
+class BotStartTests(unittest.TestCase):
+    """Jack 2026-12-19 ("Yes fix pacing tool"): the latest restart is found however much log came
+    after it. Before, once it left the last 4 MB the day log's FIRST start stood in for it."""
+    FIRST, LAST = "2026-11-08 10:52:08Z", "2026-11-08 18:53:01Z"
+    CYCLE = "2026-11-08 21:38:08Z [IMM] 1036/1204 mkts quoted, 1815 resting, 8 amend"
+
+    def setUp(self):
+        self.p = os.path.join(INC, "incentive-mm-2026-11-08.log")
+        self.now = datetime(2026, 11, 8, 21, 39, tzinfo=timezone.utc)
+        self.addCleanup(write_bot)
+
+    def start(self, at):
+        return f"{at} === incentive_mm_v1.2 run=a1 mode=LIVE config=b2 ==="
+
+    def write(self, *lines):
+        with open(self.p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+    def filler(self, n):
+        return [f"2026-11-08 19:00:00Z [IMM] line {i} " + "x" * 60 for i in range(n)]
+
+    def test_the_latest_start_is_found_past_the_tail(self):
+        self.write(self.start(self.FIRST), *self.filler(40), self.start(self.LAST), *self.filler(400), self.CYCLE)
+        with mock.patch.object(pw, "BOT_LOG_CHUNK", 4000):
+            st = pw.bot_status(self.now)
+        self.assertEqual(st["started"], pw._ts_of(self.LAST))
+        self.assertEqual(st["cycled"], pw._ts_of(self.CYCLE))
+
+    def test_past_the_real_chunk(self):
+        n = pw.BOT_LOG_CHUNK // 80 + 2000
+        self.write(self.start(self.FIRST), self.start(self.LAST), *self.filler(n), self.CYCLE)
+        self.assertGreater(os.path.getsize(self.p), pw.BOT_LOG_CHUNK)
+        self.assertEqual(pw.bot_status(self.now)["started"], pw._ts_of(self.LAST))
+
+    def test_a_start_line_across_two_chunks(self):
+        self.write(self.start(self.FIRST), *self.filler(5), self.start(self.LAST), *self.filler(5))
+        for size in range(20, 700):         # every way a chunk's edge can cut the line
+            with mock.patch.object(pw, "BOT_LOG_CHUNK", size):
+                self.assertEqual(pw.last_bot_start(self.p), pw._ts_of(self.LAST), size)
+
+    def test_in_the_tail_and_none(self):
+        self.write(self.start(self.FIRST), self.start(self.LAST), self.CYCLE)
+        self.assertEqual(pw.bot_status(self.now)["started"], pw._ts_of(self.LAST))
+        self.write("2026-11-08 10:52:05Z launcher: starting incentive_mm live", self.CYCLE)
+        self.assertIsNone(pw.bot_status(self.now)["started"])
+        self.write("")
+        self.assertIsNone(pw.last_bot_start(self.p))
+
+
 class ScanEnvTests(unittest.TestCase):
     """Jack 2026-11-11: "should quote larger size if <=5c, otherwise if still under the
     $1.1 bar then yes dont quote it" -- a wave's scan judges markets at the group's own

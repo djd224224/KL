@@ -417,6 +417,10 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Live 02:52Z (442dbf5). 42 strikes whose listed contracts cost over \$2,500, held there only by the one cap, went straight to as much as \$5,000 (~\$42k more resting), some already at \$1+: Jack had been told they step \$500 at a time and stop at \$1. -> LIMIT STEPS: a strike keeps \$2,500 until its entry's `usd_max` steps. A cap raised for some markets frees every market it was holding, not only the ones that need it.
 - Jack (~03:18Z): "Crypto and s&p can go up to 3000 if necessary" -> \$3,000 on the four coins' and the S&P ladders, by the same steps.
 
+## 12/19: `pace` lost track of a restart after 18-37 min
+
+`pvd_waves.bot_status` searched only the last 4 MB of the bot's day log for its start. Over 43 restarts (12/15-12/18) a start left that tail 18-37 min later; from then on the day log's FIRST start stood in, so `pace` and `resize` (the floor check runs on it) averaged in cycles from before the latest restart, up to their window. On 12/19 at 04:38Z, 45 min after the 03:53Z restart, 8 of 676 strikes read on the wrong side of \$1. The 15-min no-resize guard after a restart was never affected (the start is still in the tail then). Jack: "Yes fix pacing tool". Now the log is read backward until the latest start is found, however far back it is.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
