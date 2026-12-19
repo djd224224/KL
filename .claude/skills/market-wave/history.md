@@ -406,6 +406,14 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Dry run before landing (MODELLED; the worktree's scan on the 10:42-10:51Z books, all 1,267 of the wave's programs re-judged for a full 168 h, the same reads for both counts, nothing live written): old count 1,261 clear, 1,247 taken, \$1,993,034, 14 held; new count 1,261 clear, 1,261 taken, \$1,476,334, 0 held. 185 cut (179 D, 6 R): \$1,213,219 -> \$462,496, modelled \$319 -> \$229/day. None fell under the bar; the 1,076 uncut were judged identically. The ten held project \$3.26-\$5.44 a week each at \$2,500 by the scan's model; the bot's own estimate paced them \$0.20-\$0.99 the week before at \$1,500-\$2,500, so expect the floor check to turn some off.
 - Also found, not fixed here: Michigan and New Mexico (31 relit markets) were out from the bot's 00:52Z start under the manual standoff, from two own-book gaps (KXDPRESPRIMARY-28MI-JTAL own +525.4 vs account +166.0, -28NM-AOC own +300.0 vs account +186.3). Of the 762 at 10:14Z: 594 resting, 105 sized 0 on the bid (59 traced to the national bid ceiling re-pricing the bid behind the book), 31 in the order queue, 2 reduce-only.
 
+## 12/18-19: \$2,500 a strike on the FX / S&P / Treasury ladders, and the one-sided strikes that got half of it
+
+- Jack 12/18: "at 5pm EST a bunch of treasury/crypto/s&p/fx are lighting up. make sure they're all slated to quote (allow up to \$2.5k to meet the payout floor)". 530 strikes, 22:01Z 12/18 to 05:00Z 12/20, ~\$20 each. Set before the open: `scan_usd_max` 2500 a series, floor max_mult 4.75 + rescue 5, `--cap-usd-step-own` 0.25, then 0.01 from 22:21Z (2c strikes behind 550,000-860,000-contract walls paced \$0.05-0.21 and never stepped). 528 quoting by 22:17Z, 530 by 01:33Z, 0 past the fair, 0 fills on the four waves to 01:33Z.
+- Pace at 01:23Z 12/19, strikes at \$1+ of those judged: crypto 99 of 103, S&P 53 of 53, FX 26 of 96, Treasury 12 of 53.
+- The fault: 69 strikes under \$1 rested one side only (makers quote ~19c x 81c on strikes whose fair is 2c or 98c, so one side is always past the fair). The \$ level counted both listed sides, so "\$2,500" rested ~\$1,250, and the step's test (resting at least half the level) then failed. 47 levels were raised by hand at 01:29Z so the resting side listed \$2,500 (31 of them modelled to \$1+); then the step itself was fixed (Jack: "Yes").
+- Replay before landing, on a copy of the live list: levels over \$2,500 45 -> 0, the resting side lists up to \$2,500, no strike past it.
+- Also lifted at 01:25Z (Jack: "the 56 treasury and 27 FX strikes should also go up to 2500 each"): the 66 older offs the re-check had not brought back.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

@@ -588,6 +588,178 @@ class CapTests(unittest.TestCase):
         self.assertEqual(L[R1]["bid_size"], 2551)
         self.assertNotIn("usd_cap", L[R2])
 
+    # -- ONE SIDE (--cap-usd-step-own-one-side, Jack 2026-12-18/19: a one-sided strike uses the full
+    # $2,500 on the side it can quote) --
+    def _os(self, *more):
+        return self._own("--cap-usd-step-own-one-side", *more)
+
+    def _bid_only(self, n=1000):
+        self.rest[R1] = {"bid": [n, n * 0.40], "ask": [0, 0.0]}
+
+    def _one_back(self, L, t=R1, minutes=11):
+        L[t]["usd_cap"]["one"]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+
+    def _alone(self):
+        """R1 rests its bid only (1,000 x 40c = $400 of the $980 it lists), seen so on two reads 11 min apart."""
+        self.proj[R1] = 0.40
+        self._bid_only()
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L[R1]["usd_cap"]["one"]["seen"], "bid")               # a first sight: nothing yet
+        self.assertNotIn("side", L[R1]["usd_cap"]["one"])
+        self._one_back(L)
+        L, out = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L[R1]["usd_cap"]["one"]["side"], "bid")
+        self.assertIn("1 counted on the one side they rest", out)
+        self.assertNotIn("bid_size", L[R1])                                    # counted, not re-sized
+        return L
+
+    def test_one_side_steps_to_2500_on_the_side_it_rests(self):
+        L = self._alone()
+        for want in (900, 1400, 1900, 2400, 2500, 2500):
+            self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+            L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+            self.assertEqual(L[R1]["usd_cap"]["lvl"], want)
+            self.assertAlmostEqual(L[R1]["bid_size"] * 0.40, want, delta=0.5)  # all of it on the bid
+            self.assertNotIn("ask_size", L[R1])                                # the ask keeps its own size
+            self._bid_only(L[R1]["bid_size"])
+        L2, out2 = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("WROTE", out2)
+
+    def test_one_side_the_fault_without_the_flag(self):
+        # as it was: $400 rests of a $980 level, under half, so it never steps
+        self.proj[R1] = 0.80
+        self._bid_only()
+        L, _ = self.run_tune(extra=self._own())
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.assertNotIn("one", L[R1]["usd_cap"])
+
+    def test_one_side_the_ask_alone(self):
+        self.proj[R1] = 0.80
+        self.rest[R1] = {"bid": [0, 0.0], "ask": [1000, 580.0]}
+        L, _ = self.run_tune(extra=self._os())
+        self._one_back(L)
+        L, _ = self.run_tune(extra=self._os())
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._os())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1080)                        # $580 + $500
+        self.assertEqual(L[R1]["ask_size"], 1862)
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("the ask alone, 1000 x 58c", L[R1]["usd_cap"]["why"])
+
+    def test_one_side_a_short_gap_changes_nothing_and_both_sides_come_back_the_same_way(self):
+        L = self._alone()
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 900)
+        both = {"bid": [2250, 900.0], "ask": [1000, 580.0]}
+        self.rest[R1] = both                                                   # both rest on one read: still alone
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual((L[R1]["usd_cap"]["one"]["side"], L[R1]["usd_cap"]["one"]["seen"]), ("bid", "two"))
+        self.assertEqual(L[R1]["bid_size"], 2250)
+        self._bid_only(2250)                                                   # gone again: the pending read drops
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertNotIn("seen", L[R1]["usd_cap"]["one"])
+        self.rest[R1] = both
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self._one_back(L)
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))     # both on two reads: both counted
+        self.assertNotIn("one", L[R1]["usd_cap"])
+        self.assertLessEqual(usd(L[R1], self.touch[R1]), 900.0)                # its $900 over the two sides
+        self.assertGreater(usd(L[R1], self.touch[R1]), 898.0)
+
+    def test_one_side_unknown_reads_leave_it_as_it_is(self):
+        L = self._alone()
+        one = L[R1]["usd_cap"]["one"]
+        self.rest[R1] = {"bid": [0, 0.0], "ask": [0, 0.0]}                     # nothing rests: no news
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L[R1]["usd_cap"]["one"], one)
+        self.rest_fails = True
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L[R1]["usd_cap"]["one"], one)
+        self.rest_fails, self.dash_up = False, False
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L[R1]["usd_cap"]["one"], one)
+
+    def test_one_side_a_held_market_counts_both(self):
+        L = self._alone()
+        self.pos[R1] = -40
+        L, out = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertNotIn("one", L[R1]["usd_cap"])
+        self.assertIn("0 counted on the one side they rest", out)
+
+    def test_one_side_an_off_side_is_not_a_one_sided_market(self):
+        d = json.load(open(self.lst)); d["markets"][R1]["ask_size"] = 0; json.dump(d, open(self.lst, "w"))
+        self.proj[R1] = 0.80
+        self._bid_only()
+        L, _ = self.run_tune(extra=self._os())
+        self.assertNotIn("one", L[R1]["usd_cap"])                              # the off side costs nothing as it is
+
+    def test_one_side_a_level_set_by_hand_over_both_sides_comes_down_to_the_max(self):
+        # 12/19 01:29Z: 47 strikes' levels were raised over both sides so the side that rests lists $2,500
+        L = self._alone()
+        self._back(L, R1, "since")
+        L[R1]["usd_cap"]["lvl"] = 6125.0
+        L[R1]["usd_cap"]["one"] = {"seen": "bid", "at": L[R1]["usd_cap"]["since"]}
+        hand = json.loads(json.dumps(L))
+        hand[R1]["usd_cap"]["one"]["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": hand}, open(self.lst, "w"))
+        L1, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L1[R1]["usd_cap"]["lvl"], 6125.0)                     # a first sight: as it was set
+        self.assertAlmostEqual(L1[R1]["bid_size"] * 0.40, 2500, delta=1)
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L2, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        self.assertEqual(L2[R1]["usd_cap"]["lvl"], 2500)
+        self.assertEqual(L2[R1]["bid_size"], 6250)                             # the same $2,500 on the bid
+
+    def test_one_side_pacing_1_already_keeps_the_size_it_rests(self):
+        # its $1,480 level over both sides rests $604 of bid and paces $1.10: no size-up it doesn't need
+        for proj, lvl in ((1.10, 604.0), (0.80, 1480.0)):
+            json.dump({"markets": {R1: entry(), R2: entry()}}, open(self.lst, "w"))
+            self.rest[R1] = {"bid": [1000, 400.0], "ask": [1000, 580.0]}
+            L, _ = self._own_stepped()
+            self.proj[R1] = proj
+            self._bid_only(1510)
+            L, _ = self.run_tune(extra=self._os())
+            self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)
+            self._one_back(L)
+            L, _ = self.run_tune(extra=self._os())
+            self.assertEqual(L[R1]["usd_cap"]["one"]["side"], "bid")
+            self.assertEqual(L[R1]["usd_cap"]["lvl"], lvl)
+            self.assertAlmostEqual(L[R1]["bid_size"] * 0.40, lvl, delta=0.5)
+            L2, _ = self.run_tune(extra=self._os())                            # and it holds there
+            self.assertEqual(L2[R1], L[R1])
+
+    def test_one_side_takes_over_a_cut_its_resting_side_is_under(self):
+        # a $1,000 cut of a $1,960 listing whose ask rests nothing: $800 of bid alone is under the level
+        d = json.load(open(self.lst))
+        d["markets"][R1].update(size=2000, usd_cap={"period": PS, "since": "2026-12-02T06:00:00Z", "lvl": 1000.0,
+                                                    "one": {"side": "bid", "since": "2026-12-02T06:00:00Z"}})
+        json.dump(d, open(self.lst, "w"))
+        self.proj[R1] = 0.80
+        self._bid_only(1020)
+        L, out = self.run_tune(extra=self._os())
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.assertEqual(L[R1]["usd_cap"]["paced"]["lvl"], 1000.0)
+        self.assertIn("1 taken from a cut that no longer binds", out)
+
+    def test_one_side_off_unset_and_by_its_switch(self):
+        L = self._alone()
+        os.environ["PVD_CAP_STEP_ONE_SIDE"] = "0"
+        try:
+            L, out = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))
+        finally:
+            os.environ.pop("PVD_CAP_STEP_ONE_SIDE")
+        self.assertNotIn("one", L[R1]["usd_cap"])
+        self.assertIn("one side: off (PVD_CAP_STEP_ONE_SIDE=0)", out)
+        L = self._alone()
+        L, out = self.run_tune(extra=self._own("--cap-usd-step-own", "0.01"))
+        self.assertNotIn("one", L[R1]["usd_cap"])
+        self.assertNotIn("counted on the one side", out)
+
     def test_own_step_clock_dropped_at_1_before_a_step_and_cuts_as_before(self):
         self.proj[R1] = 0.80
         L, _ = self.run_tune(extra=self._own())

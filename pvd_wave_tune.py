@@ -180,6 +180,21 @@ after --since, series in --series), idempotently:
                      market's own listing, and the own-size step left any market with a cut
                      record alone. --cap-usd-step-own-only SERIES[,...] limits the own-size step to
                      those series (w1111-w28: its presidential ones).
+                     ONE SIDE (--cap-usd-step-own-one-side, Jack 2026-12-18/19: "allow up to $2.5k to
+                     meet the payout floor", then "Yes" to a one-sided strike using the full $2,500 on
+                     the side it can quote): a market that rests ONE side -- the other side's wall is
+                     past the bot's fair, so nothing rests there -- has its own-size clock, level and
+                     half-resting test counted on that side alone. Why: 12/19 01:24Z, 69 FX / Treasury
+                     strikes under $1 rested ~$1,250 at a "$2,500" level (the level was the listed cost
+                     of both sides), and the step waits for half its level to rest, so they stopped
+                     stepping. Counted alone only once that side has been the only one resting on two
+                     reads 10+ min apart (a breaker's or a re-place's gap is not a one-sided market),
+                     and both sides again by the same rule ("one" in usd_cap); never on a market that
+                     holds a position (its other side is its close). A market pacing $1+ when it is first
+                     counted alone keeps the size that side lists. The side not resting keeps its own
+                     size; if it comes back, the bot's market $ cap ($2,500, both sides) bounds the two.
+                     Off by default, on per wave (an election primary's one resting side is a name
+                     bet); PVD_CAP_STEP_ONE_SIDE=0 = off everywhere.
   --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
                      wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
                      turn off", made automatic): a market quoting to earn (the dashboard's row this
@@ -306,6 +321,31 @@ def read_resting_usd():
     return out
 
 
+ONE_SIDE_MIN_S = 600.0
+
+
+def one_side(prev, seen, now, stamp):
+    """ONE SIDE (the docstring): the record {"side": the side counted alone, "since"} and / or
+    {"seen": what rests now, "at"} of a state not yet held ONE_SIDE_MIN_S; None = both sides counted.
+    `seen` is "bid" / "ask" (that side alone rests), "two", or None (unknown: the record stands)."""
+    prev = prev if isinstance(prev, dict) else {}
+    conf = prev.get("side") if prev.get("side") in ("bid", "ask") else None
+    keep = {k: prev[k] for k in ("side", "since") if k in prev} if conf else {}
+    if seen is None:
+        return prev or None
+    if seen == (conf or "two"):
+        return keep or None
+    if prev.get("seen") == seen:
+        try:
+            held = (now - ts(prev["at"])).total_seconds() >= ONE_SIDE_MIN_S
+        except (TypeError, ValueError, KeyError):
+            held = False
+        if not held:
+            return prev
+        return None if seen == "two" else {"side": seen, "since": prev["at"]}
+    return dict(keep, seen=seen, at=stamp)
+
+
 def side_n(e, k):
     """What the bot rests on a side of a list entry: "bid_size"/"ask_size", else "size", else
     its PVD_SIZE 40; a side given as 0 is OFF (0)."""
@@ -421,6 +461,9 @@ def main() -> int:
                          "it\"); 0 = off; PVD_CAP_STEP_OWN=0 turns it off")
     ap.add_argument("--cap-usd-step-own-skip", default="",
                     help="SERIES[,SERIES...]: series the own-size step leaves alone")
+    ap.add_argument("--cap-usd-step-own-one-side", action="store_true",
+                    help="a market that rests one side only (the other past the fair) has its own-size level counted "
+                         "on that side alone; PVD_CAP_STEP_ONE_SIDE=0 turns it off (see the docstring)")
     ap.add_argument("--cap-usd-step-own-only", default="",
                     help="SERIES[,SERIES...]: the own-size step covers only these series (empty: every one)")
     ap.add_argument("--cap-usd-release", type=float, default=1.10,
@@ -608,6 +651,8 @@ def main() -> int:
     own_why = ""
     if a.cap_usd_step_own > 0 and os.environ.get("PVD_CAP_STEP_OWN", "1").strip().lower() in ("0", "off", "false", "no"):
         a.cap_usd_step_own, own_why = 0.0, "; own-size step: off (PVD_CAP_STEP_OWN=0)"
+    if a.cap_usd_step_own_one_side and os.environ.get("PVD_CAP_STEP_ONE_SIDE", "1").strip().lower() in ("0", "off", "false", "no"):
+        a.cap_usd_step_own_one_side, own_why = False, own_why + "; one side: off (PVD_CAP_STEP_ONE_SIDE=0)"
     own_skip = {x_.strip() for x_ in str(a.cap_usd_step_own_skip or "").split(",") if x_.strip()}
     own_only = {x_.strip() for x_ in str(a.cap_usd_step_own_only or "").split(",") if x_.strip()}
     # PER-MARKET $ CAP (--cap-usd-file, Jack 2026-12-04 "Yes, size up the 32" -- the 2028 wave's D
@@ -750,6 +795,7 @@ def main() -> int:
         n_fair = n_fair_none = 0
         n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = n_ucap_hard = 0
         n_step = n_step_room = n_stepped = 0
+        n_alone = 0                           # (ONE SIDE) markets whose level is counted on the one side they rest
         n_pstep = n_plvl = n_pstep_room = 0    # (FLIP -> STEP) paced cuts stepped / held above --cap-usd / held by the name room
         n_own = n_ostep = n_ostep_room = 0     # (OWN-SIZE STEP) records held / stepped this run / held by the name room
         n_otake = 0                            # (OWN-SIZE STEP TAKEOVER) paced cuts handed to it this run
@@ -1284,6 +1330,21 @@ def main() -> int:
                            and t.split("-")[0] not in own_skip
                            and (not own_only or t.split("-")[0] in own_only))
                 own_prev_ = held_ and not rel_ and bool(uc_prev.get("own"))
+                # (ONE SIDE) the side that rests alone, held 10+ min: the level is counted on it
+                one_on_ = own_on_ and a.cap_usd_step_own_one_side
+                one_ = None
+                if one_on_:
+                    seen_ = None
+                    if rest_usd is not None and x_ is not None:
+                        r_ = rest_usd.get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
+                        rb_, ra_ = float(r_["bid"][1]) > 0, float(r_["ask"][1]) > 0
+                        if rb_ or ra_:
+                            seen_ = ("two" if rb_ == ra_ or not (side_n(e, "bid_size") and side_n(e, "ask_size"))
+                                     else "bid" if rb_ else "ask")
+                    one_ = one_side(uc_prev.get("one") if held_ else None, seen_, now, stamp)
+                    if x_ is not None and abs(float(x_.get("pos") or 0)) >= 1:
+                        one_ = None                 # it holds a position: its other side is its close
+                alone_ = one_.get("side") if one_ else None
                 po_off_ = bool(po_prev) and po_prev.get("period") == pk_ and isinstance(po_prev.get("pre"), dict)
                 earn_ = (x_ is not None and x_.get("est_src") == "bot" and bool(x_.get("active"))
                          and float(x_.get("rest_ct") or 0) > 0
@@ -1375,6 +1436,8 @@ def main() -> int:
                             ca0_ = (100.0 - ya0_) if 0 < ya0_ < 100 else 100.0 - float(e.get("ask_min") or 100)
                         except (TypeError, ValueError):
                             cb0_ = ca0_ = 0.0
+                        if alone_:                  # (ONE SIDE) its listing is the side that rests
+                            cb0_, ca0_ = (cb0_, 0.0) if alone_ == "bid" else (0.0, ca0_)
                         usd0_ = (side_n(e, "bid_size") * max(cb0_, 0.0) + side_n(e, "ask_size") * max(ca0_, 0.0)) / 100.0
                         if 0 < usd0_ <= plv_ + 0.5:
                             take_ = True
@@ -1410,6 +1473,10 @@ def main() -> int:
                         except (TypeError, ValueError):
                             c_b = c_a = 0.0
                         n_b, n_a = side_n(e, "bid_size"), side_n(e, "ask_size")
+                        if alone_ and (own_prev_ or own_new_):
+                            # (ONE SIDE) the other side rests nothing: no $ of the level is its, its size stays
+                            c_b, c_a = (c_b, 0.0) if alone_ == "bid" else (0.0, c_a)
+                            n_alone += 1
                         usd_ = (n_b * max(c_b, 0.0) + n_a * max(c_a, 0.0)) / 100.0
                         rec_ = {"period": pk_, "since": since_}
                         if rel_:
@@ -1523,7 +1590,21 @@ def main() -> int:
                                 except (TypeError, ValueError):
                                     olv_ = None
                             rec_.setdefault("lvl_at", since_)
+                            if one_on_ and olv_ is not None and olv_ > a.cap_usd_step_max and (alone_ or not one_):
+                                # (ONE SIDE) a level set over both sides to fill one (by hand, 12/19): the most
+                                olv_ = rec_["lvl"] = float(a.cap_usd_step_max)
+                            if (alone_ and olv_ is not None and not ((uc_prev or {}).get("one") or {}).get("side")
+                                    and not (proj_ is not None and proj_ < a.cap_usd_step_under)):
+                                # (ONE SIDE) newly counted alone while pacing $1+: it needs no more, so its
+                                # level is what that side lists now, not the whole two-sided level on it
+                                k_ = alone_ + "_size"
+                                now_ = int((uc_prev.get("set") or {}).get(k_) or (n_b if alone_ == "bid" else n_a))
+                                now_ = now_ * (c_b if alone_ == "bid" else c_a) / 100.0
+                                if 0 < now_ < olv_:
+                                    olv_ = rec_["lvl"] = round(now_, 2)
                             tgt_ = olv_ if olv_ is not None else usd_
+                            if alone_:
+                                tgt_ = min(tgt_, float(a.cap_usd_step_max))
                             try:
                                 oage_ = min((now - ts(since_)).total_seconds(),
                                             (now - ts(rec_["lvl_at"])).total_seconds())
@@ -1568,8 +1649,11 @@ def main() -> int:
                             rec_.update({"pre": pre_, "set": set_, "usd": round(usd_, 2),
                                          "why": (f"{stamp}: " + (f"resting ${rec_['rest_usd']:,.0f} on Kalshi; "
                                                                  if rec_.get("rest_usd") is not None else "")
-                                                 + f"listed ${usd_:,.0f} by the touch (bid {n_b} x {c_b:g}c, ask {n_a} x "
-                                                 f"{c_a:g}c), " + (f"pacing ${proj_:.2f}" if proj_ is not None else "pace unknown")
+                                                 + f"listed ${usd_:,.0f} by the touch ("
+                                                 + (f"bid {n_b} x {c_b:g}c, ask {n_a} x {c_a:g}c"
+                                                    if not (alone_ and own_) else f"the {alone_} alone, {n_b} x {c_b:g}c"
+                                                    if alone_ == "bid" else f"the {alone_} alone, {n_a} x {c_a:g}c")
+                                                 + "), " + (f"pacing ${proj_:.2f}" if proj_ is not None else "pace unknown")
                                                  + f" -> ${new_:,.0f}: " + ", ".join(f"{k.split('_')[0]} {v}" for k, v in
                                                                                     sorted(set_.items()))
                                                  + f" {a.note}").strip()})
@@ -1609,6 +1693,10 @@ def main() -> int:
                         # (STEP UP) a level stays with the market though nothing was cut this run
                         e["usd_cap"] = {k_: uc_prev[k_] for k_ in ("lvl", "lvl_at", "lvl_why", "steps", "cap") if k_ in uc_prev}
                         e["usd_cap"].update({"period": pk_, "since": stamp})
+                    if isinstance(e.get("usd_cap"), dict):      # (ONE SIDE) its record rides on the market's
+                        e["usd_cap"].pop("one", None)
+                        if one_ and not e["usd_cap"].get("released"):
+                            e["usd_cap"]["one"] = one_
             # PACE OFF (--pace-off, Jack 2026-12-03: "Standing rule"): last, after the $ cap
             if a.pace_off > 0 and pin is None:
                 pk_ = e.get("period_start") or "wave-1104"
@@ -1803,6 +1891,7 @@ def main() -> int:
                        + (f", only {', '.join(sorted(own_only))}" if own_only else "")
                        + f"): {n_own} on it (clock or level), {n_ostep} stepped, {n_ostep_room} held by the name room, "
                        f"{n_otake} taken from a cut that no longer binds"
+                       + (f", {n_alone} counted on the one side they rest" if a.cap_usd_step_own_one_side else "")
                        if a.cap_usd_step_own > 0 and a.cap_usd_step > 0 else "")
                     + own_why
                     + ucap_why)                      # (with the cap on: only a $ cap file it could not read)
