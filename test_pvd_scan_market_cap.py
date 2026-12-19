@@ -127,6 +127,17 @@ class MarketCap(unittest.TestCase):
         self.assertEqual((x["sized"], x["mcap"], s["mcap_taken"], s["market_cap"]), (CARRIED, None, 0, 0.0))
         self.assertAlmostEqual(x["coll"], 1620.0)
 
+    def test_a_series_own_cap_is_the_one_judged_at(self):
+        pd = 1.10 / share(*CUT_600) * 1.5
+        env = {k: v for k, v in os.environ.items() if k != "PVD_SCAN_MARKET_CAP"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(ps.imm, "MARKET_USD_CAP_SERIES", {"KXFOOPRIMARY": 600.0}):
+                x = self.score(pd, MARKET_CAP=300.0)[0][0]
+            self.assertEqual((x["mcap"], x["judged"]), (CUT_600, CUT_600))
+            with mock.patch.object(ps.imm, "MARKET_USD_CAP_SERIES", {"KXOTHER": 600.0}):
+                x = self.score(pd * 2, MARKET_CAP=300.0)[0][0]
+            self.assertLessEqual(x["coll"], 300.0)
+
     def test_it_cuts_after_the_hard_file(self):
         pd = 1.10 / share(*CUT_300) * 1.5
         taken, s = self.score(pd, CAP_FILE=self.capf, CAP_STEP=True, MARKET_CAP=300.0)
@@ -234,6 +245,23 @@ class EntryCollAtTheCap(unittest.TestCase):
         with mock.patch.multiple(ps, HARD_CUT=True, MARKET_CAP=0.0):
             self.assertEqual(ps.entry_coll({"coll_usd": 20790}), 20790.0)
             self.assertEqual(ps.entry_coll(live(6525.0, hard=True, cap=2250.0, lvl=4500.0)), 4500.0)
+
+    def test_a_series_own_cap(self):
+        """Jack 2026-12-18: $5,000 on the FX and Treasury after-events strikes only"""
+        fx, gold = "KXEURUSDEVENT-23DEC261100-T10475", "KXGOLDEVENT-23DEC261100-T4400"
+        env = {k: v for k, v in os.environ.items() if k != "PVD_SCAN_MARKET_CAP"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.multiple(ps, HARD_CUT=True, MARKET_CAP=2500.0):
+            self.assertEqual((ps.market_cap_of(fx), ps.market_cap_of(gold), ps.market_cap_of("")),
+                             (5000.0, 2500.0, 2500.0))
+            self.assertEqual(ps.entry_coll({"coll_usd": 20790}, fx), 5000.0)
+            self.assertEqual(ps.entry_coll({"coll_usd": 20790}, gold), 2500.0)
+            now = datetime.now(timezone.utc)
+            with mock.patch.multiple(ps, OWN_SERIES=("KXEURUSDEVENT", "KXGOLDEVENT"), SERIES_PREFIXES=None):
+                self.assertEqual(ps.own_live_collateral({fx: live(20790.0), gold: live(20790.0)}, now, {}), 7500.0)
+            with mock.patch.object(ps, "MARKET_CAP", 0.0):
+                self.assertEqual(ps.market_cap_of(fx), 0.0)                       # off is off everywhere
+            with mock.patch.dict(os.environ, {"PVD_SCAN_MARKET_CAP": "1500"}), mock.patch.object(ps, "MARKET_CAP", 1500.0):
+                self.assertEqual(ps.market_cap_of(fx), 1500.0)                    # the scan's own override: every market
 
     def test_own_live_collateral_counts_the_cap(self):
         now = datetime.now(timezone.utc)

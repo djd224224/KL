@@ -450,6 +450,10 @@ def main() -> int:
                          "under --cap-usd-release, steps its level up $X (Jack 2026-12-04: \"can go up to "
                          "$2.5k if needed\"; flip -> step: \"Yes, all three\"); 0 = off")
     ap.add_argument("--cap-usd-step-max", type=float, default=2500.0)
+    ap.add_argument("--cap-usd-step-max-series", default="",
+                    help="SERIES:USD[,...]: a series' own step ceiling in place of --cap-usd-step-max, to go with "
+                         "the bot's own market $ cap on it (incentive_mm.MARKET_USD_CAP_SERIES; Jack 2026-12-18: "
+                         "$5,000 a strike on the FX and Treasury after-events ladders, metals at $2,500)")
     ap.add_argument("--cap-usd-step-under", type=float, default=1.00)
     ap.add_argument("--cap-usd-step-min", type=float, default=30.0)
     ap.add_argument("--cap-usd-step-name-room", type=float, default=95000.0,
@@ -655,6 +659,19 @@ def main() -> int:
         a.cap_usd_step_own_one_side, own_why = False, own_why + "; one side: off (PVD_CAP_STEP_ONE_SIDE=0)"
     own_skip = {x_.strip() for x_ in str(a.cap_usd_step_own_skip or "").split(",") if x_.strip()}
     own_only = {x_.strip() for x_ in str(a.cap_usd_step_own_only or "").split(",") if x_.strip()}
+    smax_by: dict = {}                      # --cap-usd-step-max-series: {series: its step ceiling $}
+    for x_ in str(a.cap_usd_step_max_series or "").split(","):
+        if x_.strip():
+            ser_, usd_ceil = x_.split(":")
+            if not ser_.strip() or not 0 < float(usd_ceil) <= 10000:
+                raise SystemExit(f"--cap-usd-step-max-series: {x_!r} (SERIES:USD, over 0 and at most 10,000)")
+            smax_by[ser_.strip()] = float(usd_ceil)
+
+    def smax(t_: str) -> float:
+        """The most a market's $ level steps to: its series' own ceiling, else --cap-usd-step-max."""
+        return smax_by.get(t_.split("-")[0], float(a.cap_usd_step_max))
+    smax_txt = "".join(f", ${c_:,.0f} on {'/'.join(sorted(s_ for s_, v_ in smax_by.items() if v_ == c_))}"
+                       for c_ in sorted(set(smax_by.values())))
     # PER-MARKET $ CAP (--cap-usd-file, Jack 2026-12-04 "Yes, size up the 32" -- the 2028 wave's D
     # primaries pacing $0.75-1, sized to their $1 size "with the cap at $1.5k for those markets"):
     # {TICKER or SERIES: $X}, that market's cut level in place of --cap-usd's (a ticker over its
@@ -1420,7 +1437,7 @@ def main() -> int:
                         plage_ = (now - ts(uc_prev.get("lvl_at") or since_)).total_seconds() if held_ else 0.0
                     except (TypeError, ValueError):
                         plage_ = 0.0
-                    p_hold_ = pstep_on_ and held_ and (plv_ < a.cap_usd_step_max - 0.5
+                    p_hold_ = pstep_on_ and held_ and (plv_ < smax(t) - 0.5
                                                        or plage_ < 60.0 * a.cap_usd_step_min)
                     # (OWN-SIZE STEP TAKEOVER, Jack 2026-12-05: "Yes but also for republican primaries and
                     # any presidential election waves too") a paced cut whose level no longer binds -- its
@@ -1521,7 +1538,7 @@ def main() -> int:
                                 lage_ = 0.0
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
-                            new_lvl_ = min(a.cap_usd_step_max, tgt_ + a.cap_usd_step)
+                            new_lvl_ = min(smax(t), tgt_ + a.cap_usd_step)
                             if (lage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None and proj_ < a.cap_usd_step_under
                                     and (x_ or {}).get("est_src") == "bot" and rest_usd is not None
                                     and rnow_ >= 0.5 * tgt_ and new_lvl_ > tgt_ + 0.5):
@@ -1534,7 +1551,7 @@ def main() -> int:
                                                  "steps": int(rec_.get("steps") or 0) + 1,
                                                  "lvl_why": (f"{stamp}: pacing ${proj_:.2f}, under ${a.cap_usd_step_under:.2f}, "
                                                              f"resting ${rnow_:,.0f}: ${tgt_:,.0f} -> ${new_lvl_:,.0f} "
-                                                             f"(at most ${a.cap_usd_step_max:,.0f}) {a.note}").strip()})
+                                                             f"(at most ${smax(t):,.0f}) {a.note}").strip()})
                                     lvl_, up_, tgt_ = new_lvl_, True, new_lvl_
                                     n_step += 1
                         if pstep_on_:
@@ -1550,7 +1567,7 @@ def main() -> int:
                             tgt_ = min(usd_, plv_)
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
-                            new_lvl_ = min(a.cap_usd_step_max, plv_ + a.cap_usd_step)
+                            new_lvl_ = min(smax(t), plv_ + a.cap_usd_step)
                             if (held_ and plage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None
                                     and proj_ < a.cap_usd_release and (x_ or {}).get("est_src") == "bot"
                                     and rest_usd is not None and rnow_ >= 0.5 * tgt_ and new_lvl_ > plv_ + 0.5
@@ -1566,7 +1583,7 @@ def main() -> int:
                                                  "lvl_why": (f"{stamp}: pacing ${proj_:.2f} at the cut, under "
                                                              f"${a.cap_usd_release:.2f}, resting ${rnow_:,.0f}: "
                                                              f"${plv_:,.0f} -> ${new_lvl_:,.0f} (at most "
-                                                             f"${a.cap_usd_step_max:,.0f}) instead of a release "
+                                                             f"${smax(t):,.0f}) instead of a release "
                                                              f"{a.note}").strip()})
                                     plv_, tgt_ = new_lvl_, min(usd_, new_lvl_)
                                     n_pstep += 1
@@ -1590,9 +1607,9 @@ def main() -> int:
                                 except (TypeError, ValueError):
                                     olv_ = None
                             rec_.setdefault("lvl_at", since_)
-                            if one_on_ and olv_ is not None and olv_ > a.cap_usd_step_max and (alone_ or not one_):
+                            if one_on_ and olv_ is not None and olv_ > smax(t) and (alone_ or not one_):
                                 # (ONE SIDE) a level set over both sides to fill one (by hand, 12/19): the most
-                                olv_ = rec_["lvl"] = float(a.cap_usd_step_max)
+                                olv_ = rec_["lvl"] = float(smax(t))
                             if (alone_ and olv_ is not None and not ((uc_prev or {}).get("one") or {}).get("side")
                                     and not (proj_ is not None and proj_ < a.cap_usd_step_under)):
                                 # (ONE SIDE) newly counted alone while pacing $1+: it needs no more, so its
@@ -1604,7 +1621,7 @@ def main() -> int:
                                     olv_ = rec_["lvl"] = round(now_, 2)
                             tgt_ = olv_ if olv_ is not None else usd_
                             if alone_:
-                                tgt_ = min(tgt_, float(a.cap_usd_step_max))
+                                tgt_ = min(tgt_, float(smax(t)))
                             try:
                                 oage_ = min((now - ts(since_)).total_seconds(),
                                             (now - ts(rec_["lvl_at"])).total_seconds())
@@ -1612,7 +1629,7 @@ def main() -> int:
                                 oage_ = 0.0
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
-                            new_lvl_ = min(a.cap_usd_step_max, tgt_ + a.cap_usd_step)
+                            new_lvl_ = min(smax(t), tgt_ + a.cap_usd_step)
                             if (own_prev_ and earn_ and not po_off_ and oage_ >= 60.0 * a.cap_usd_step_min
                                     and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under
                                     and rest_usd is not None and usd_ > 0 and rnow_ >= 0.5 * tgt_
@@ -1629,7 +1646,7 @@ def main() -> int:
                                                              + f" (${a.cap_usd_step_own:.2f} to under "
                                                              f"${a.cap_usd_step_under:.2f}), resting ${rnow_:,.0f}: "
                                                              f"${tgt_:,.0f} -> ${new_lvl_:,.0f} (at most "
-                                                             f"${a.cap_usd_step_max:,.0f}), own-size step "
+                                                             f"${smax(t):,.0f}), own-size step "
                                                              f"{a.note}").strip()})
                                     tgt_ = new_lvl_
                                     n_ostep += 1
@@ -1758,7 +1775,7 @@ def main() -> int:
                                 lv_ = float(uc_.get("lvl") or uc_.get("cap") or 0)
                             except (TypeError, ValueError):
                                 lv_ = 0.0
-                            capheld_ = a.cap_usd_step > 0 and lv_ < a.cap_usd_step_max - 0.5
+                            capheld_ = a.cap_usd_step > 0 and lv_ < smax(t) - 0.5
                         else:
                             capheld_ = uc_.get("set") is not None
                     under_ = (proj_ is not None and proj_ < a.pace_off and age_h_ >= a.pace_off_after_h
@@ -1886,7 +1903,7 @@ def main() -> int:
                        f"{n_pstep_room} held by the name room"
                        if a.cap_usd_step > 0 else "")
                     + (f"; own-size step ${a.cap_usd_step:g} from ${a.cap_usd_step_own:.2f} to under "
-                       f"${a.cap_usd_step_under:.2f} (to ${a.cap_usd_step_max:,.0f}"
+                       f"${a.cap_usd_step_under:.2f} (to ${a.cap_usd_step_max:,.0f}{smax_txt}"
                        + (f", not {', '.join(sorted(own_skip))}" if own_skip else "")
                        + (f", only {', '.join(sorted(own_only))}" if own_only else "")
                        + f"): {n_own} on it (clock or level), {n_ostep} stepped, {n_ostep_room} held by the name room, "

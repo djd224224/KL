@@ -550,6 +550,18 @@ def _market_cap() -> float:
 MARKET_CAP = _market_cap()
 
 
+def market_cap_of(t: str) -> float:
+    """One market's cap: its series' own where the bot has one (incentive_mm.MARKET_USD_CAP_SERIES:
+    $5,000 on the FX and Treasury *EVENT strikes, Jack 2026-12-18), else MARKET_CAP. 0 = off.
+    PVD_SCAN_MARKET_CAP=N is N on every market."""
+    if MARKET_CAP <= 0:
+        return 0.0
+    if os.environ.get("PVD_SCAN_MARKET_CAP", "").strip():
+        return MARKET_CAP
+    own = (getattr(imm, "MARKET_USD_CAP_SERIES", None) or {}).get((t or "").split("-")[0].upper())
+    return MARKET_CAP if own is None else float(own)
+
+
 def market_cut(sb: int, sa: int, cost_b, cost_a, cap: "float | None" = None):
     """(THE BOT'S MARKET $ CAP) ((bid, ask) as the bot rests them, the $ they would add uncut) when
     the two sides would add more than the cap; None when they fit or the cap is off. cost_b /
@@ -844,7 +856,7 @@ def scan(write: bool) -> int:
                                  f"the tune cuts it there")
             if x.get("mcap"):
                 e["scan_market_cap"] = (f"scan {stamp}: judged and counted at the bot's market $ cap "
-                                        f"${MARKET_CAP:,.0f} -> {x['mcap'][0]}/{x['mcap'][1]} (${x['coll']:,.0f} at risk, "
+                                        f"${market_cap_of(x['t']):,.0f} -> {x['mcap'][0]}/{x['mcap'][1]} (${x['coll']:,.0f} at risk, "
                                         f"${x['proj']:.2f} projected), not the {x['mcap_from'][0]}/{x['mcap_from'][1]} "
                                         f"(${x['mcap_from'][2]:,.0f}) above it: the bot cuts it there")
             if x.get("lvl") is not None:
@@ -1023,7 +1035,7 @@ def pool_clears(t: str, pr: dict, hrs: float) -> bool:
     return pr["pd"] * hrs / 24 >= BAR or (HELD_RELIST and t in HELD)
 
 
-def entry_coll(e: dict) -> float:
+def entry_coll(e: dict, t: str = "") -> float:
     """A live entry's scan collateral for the budgets: its coll_usd -- or, for a market the tune cuts
     by its listing every run (HARD $ FILE, AT THE CUT: usd_cap "hard" with its file $ "cap"), no more
     than that $, or its stepped level where higher, the $ the tune lists it at."""
@@ -1040,7 +1052,8 @@ def entry_coll(e: dict) -> float:
         except (KeyError, TypeError, ValueError):
             pass
     # (THE BOT'S MARKET $ CAP) ...and never more than the bot adds on one market
-    return min(c, MARKET_CAP) if MARKET_CAP > 0 else c
+    cap = market_cap_of(t)
+    return min(c, cap) if cap > 0 else c
 
 
 def own_live_collateral(L: dict, now, past) -> float:
@@ -1049,7 +1062,7 @@ def own_live_collateral(L: dict, now, past) -> float:
     pref = OWN_SERIES or SERIES_PREFIXES or ()
     if not pref:
         return 0.0
-    return sum(entry_coll(e) for t, e in L.items()
+    return sum(entry_coll(e, t) for t, e in L.items()
                if t.split("-")[0].startswith(pref) and str(e.get("added", "")).startswith("scan 20")
                and ts(e["stop"]) > now and t not in past)
 
@@ -1246,7 +1259,7 @@ def score_and_pick(client, cands, L, now, summary):
             break
     rest_pvd = sum((px if sd == "bid" else 100 - px) / 100 * q
                    for t, os_ in own.items() if t in L for sd, px, q in os_)
-    live_scan = sum(entry_coll(e) for t, e in L.items()
+    live_scan = sum(entry_coll(e, t) for t, e in L.items()
                     if str(e.get("added", "")).startswith("scan 20") and ts(e["stop"]) > now and t not in past)
     live_own = own_live_collateral(L, now, past)
     summary["pvd_resting_collateral"] = round(rest_pvd, 2)
@@ -1476,7 +1489,8 @@ def score_and_pick(client, cands, L, now, summary):
         # adds on one market, each side at the price the budget counts it at
         cost_b, cost_a = (qb if ok_b else None), ((100 - qa) if ok_a else None)
         mcap_, mcap_from, r_unmc = None, None, r
-        mc = market_cut(*(cut_ or sized or tiered or capped(fb, fa)), cost_b, cost_a)
+        mkt_cap_ = market_cap_of(t)
+        mc = market_cut(*(cut_ or sized or tiered or capped(fb, fa)), cost_b, cost_a, mkt_cap_)
         if mc:
             mcap_, mcap_from = mc[0], (*(cut_ or sized or tiered or capped(fb, fa)), round(mc[1], 2))
             r = rate(*mcap_)
@@ -1510,7 +1524,7 @@ def score_and_pick(client, cands, L, now, summary):
                                   "proj": round(pt, 3)},
                         "carried": carried, "usd_max": usd_max, "lvl": lvl_,
                         "cut_usd": cap_f if cut_ is not None else None,
-                        "market_cap": MARKET_CAP if mcap_ is not None else None}
+                        "market_cap": mkt_cap_ if mcap_ is not None else None}
                     # what clears, HERE: rate / size_at / usd_at read this market's loop variables
                     # (after the loop they would read the last market's)
                     if not off and clears_s < LEFT_OUT_CLEARS_SEC:
@@ -1519,7 +1533,7 @@ def score_and_pick(client, cands, L, now, summary):
                             def size_rests(x_):
                                 """size_at, as the bot rests it (THE BOT'S MARKET $ CAP)"""
                                 s2 = size_at(x_)
-                                m2 = market_cut(s2[0], s2[1], cost_b, cost_a)
+                                m2 = market_cut(s2[0], s2[1], cost_b, cost_a, mkt_cap_)
                                 return m2[0] if m2 else s2
                             rec_["clears"] = clears_at(rate, size_rests, usd_at, hrs, max(mult, 1.0))
                         except Exception as e:  # noqa: BLE001 -- a name without "what clears" still helps

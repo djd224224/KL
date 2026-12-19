@@ -495,7 +495,8 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod, now_ts: "float | None" = 
     sb, sa = (float(x or 0) for x in (m.get("pre_sizes") or [0, 0])[:2])
     nb = sb if pb is not None and sb > 0 else 0.0                      # THE COME-BACK SIZE
     na = sa if pa is not None and sa > 0 else 0.0
-    cap = float(getattr(imm_mod, "MARKET_USD_CAP", 0.0) or 0.0)       # ...the bot's market $ cap
+    cap_of = getattr(imm_mod, "market_usd_cap_of", None)               # ...the bot's market $ cap, this
+    cap = float(cap_of(m["ticker"]) if cap_of else getattr(imm_mod, "MARKET_USD_CAP", 0.0) or 0.0)   # series' own
     add = (nb * (pb or 0.0) + na * (100.0 - pa if pa is not None else 0.0)) / 100.0     # adding $ (YES / NO cost)
     if cap > 0 and add > cap:
         nb, na = (float(int(x * cap / add)) for x in (nb, na))

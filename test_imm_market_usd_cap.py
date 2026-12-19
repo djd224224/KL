@@ -137,6 +137,75 @@ class TestTheCut(unittest.TestCase):
         self.assertEqual(out[0].count, int(2000 * 100 / 200))
 
 
+FX = "KXEURUSDEVENT-23DEC261100-T10475"
+Y10 = "KX10YRRATEEVENT-14JAN270845-T485"
+OWN_5K = {"KXEURUSDEVENT", "KXGBPUSDEVENT", "KXUSDJPYEVENT", "KXAUDUSDEVENT", "KXUSDCADEVENT",
+          "KXUSDMXNEVENT", "KX2YRRATEEVENT", "KX5YRRATEEVENT", "KX10YRRATEEVENT", "KX30YRRATEEVENT"}
+
+
+class TestASeriesOwnCap(unittest.TestCase):
+    """Jack 2026-12-18: "Yes", to "raise the limit to $5,000 a strike for the FX and Treasury
+    strikes only"."""
+
+    def test_the_shipped_default_is_fx_and_treasury_only(self):
+        self.assertEqual(imm.MARKET_USD_CAP_SERIES, {s: 5000.0 for s in OWN_5K})
+        for t in (FX, Y10):
+            self.assertEqual(imm.market_usd_cap_of(t), 5000.0)
+        for t in (T, "KXGOLDEVENT-27JAN271500-T4400", "KXSILVEREVENT-27JAN271500-T60", "KXCOPPEREVENT-1-T5",
+                  "KXINXEVENT-27JAN271015-T760000", "KXBTCEVENT-15JAN271015-T4250000", "KXETHEVENT-1-T3000",
+                  "KXEURUSD-26DEC19-T1.1", "", None):                     # metals, S&P, crypto, elections, FX dailies
+            self.assertEqual(imm.market_usd_cap_of(t), 2500.0, t)
+
+    def test_each_market_is_cut_to_its_own(self):
+        qs = [Quote(FX, "bid", 87, 10000), Quote(T, "bid", 5, 100000), Quote(Y10, "ask", 77, 9000)]
+        out, cuts = market_usd_cap(qs)                                    # $8,700, $5,000, $2,070
+        self.assertEqual([q.count for q in out], [int(10000 * 5000 / 8700), 50000, 9000])
+        self.assertEqual([(t, round(w)) for t, w, _k in cuts], [(FX, 8700), (T, 5000)])
+        for t, c in ((FX, 5000.0), (T, 2500.0), (Y10, 5000.0)):
+            self.assertLessEqual(cost(out, t), c + 1e-6)
+        self.assertGreater(cost(out, FX), 4999.0)
+
+    def test_both_sides_count_together(self):
+        out, _ = market_usd_cap([Quote(FX, "bid", 40, 10000), Quote(FX, "ask", 60, 10000)])   # $4,000 + $4,000
+        self.assertLessEqual(cost(out), 5000.0)
+        self.assertEqual([q.count for q in out], [6250, 6250])
+
+    def test_an_explicit_cap_is_that_cap_on_every_market(self):
+        out, _ = market_usd_cap([Quote(FX, "bid", 50, 10000)], 1000)
+        self.assertEqual(out[0].count, 2000)
+
+    def test_zero_turns_every_cap_off(self):
+        qs = [Quote(FX, "bid", 87, 100000)]
+        with mock.patch.object(imm, "MARKET_USD_CAP", 0.0):
+            self.assertEqual(imm.market_usd_cap_of(FX), 0.0)
+            self.assertEqual(market_usd_cap(qs), (qs, []))
+
+    def test_none_named_is_the_one_cap(self):
+        with mock.patch.object(imm, "MARKET_USD_CAP_SERIES", {}):
+            self.assertEqual(imm.market_usd_cap_of(FX), 2500.0)
+
+    def test_the_spec(self):
+        self.assertEqual(imm._parse_series_usd(" kxfoo:3000 ,KXBAR:10000,"), {"KXFOO": 3000.0, "KXBAR": 10000.0})
+        self.assertEqual(imm._parse_series_usd(""), {})
+        for bad in ("KXFOO", "KXFOO:0", "KXFOO:-5", "KXFOO:10001", "KXFOO:x", ":500", "KXFOO:nan"):
+            with self.assertRaises(ValueError, msg=bad):
+                imm._parse_series_usd(bad)
+
+    def test_the_bot_cuts_and_logs_at_the_markets_own_cap(self):
+        bot = mock.Mock(tag="[IMM]", _mkt_cap_last={}, _mkt_cap_logged=0.0)
+        bot.pnl.pos = {}
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            out = IncentiveMarketMaker._market_usd_cap(
+                bot, [Quote(FX, "bid", 87, 10000), Quote(T, "bid", 5, 100000)], 1000.0)
+        self.assertLessEqual(cost(out, FX), 5000.0)
+        self.assertGreater(cost(out, FX), 4999.0)
+        self.assertEqual(cost(out, T), 2500.0)
+        self.assertTrue(any(FX in x and "$5,000 a market" in x for x in lines), lines)
+        self.assertTrue(any(T in x and "$2,500 a market" in x for x in lines), lines)
+        self.assertTrue(any("2 market(s) cut to $2,500 / $5,000 this cycle" in x for x in lines), lines)
+
+
 class TestTheDiff(unittest.TestCase):
     """The kept-rung band keeps an order within 20% of the size wanted; a capped quote's
     keep_max (its own size) stops it past the cap; a smaller one inside the band is kept."""

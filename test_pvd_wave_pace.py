@@ -132,6 +132,19 @@ class ScanBudget(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PVD_SCAN_MARKET_CAP": "0"}):
             self.assertEqual(pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)["live_own"], 21_790)
 
+    def test_room_counts_a_series_at_its_own_cap(self):
+        # Jack 2026-12-18: $5,000 a strike on the FX and Treasury after-events ladders
+        L = {"KXEURUSDEVENT-1-T1": {"added": "scan 2026-12-18T05:06Z", "stop": LATER, "coll_usd": 20_790},
+             "KXFOO-1": {"added": "scan 2026-12-18T05:06Z", "stop": LATER, "coll_usd": 20_790}}
+        env = {k: v for k, v in os.environ.items() if k != "PVD_SCAN_MARKET_CAP"}
+        own = {"KXEURUSDEVENT": 5000.0, "KX10YRRATEEVENT": 5000.0}       # the stub bot's caps
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                _imm, "market_usd_cap_of", lambda t: own.get(t.split("-")[0], 2500.0), create=True):
+            r = pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)
+            self.assertEqual((r["live_all"], r["live_own"]), (7_500, 2_500))
+            self.assertEqual((pw.scan_market_cap("KX10YRRATEEVENT-1-T485"), pw.scan_market_cap("KXGOLDEVENT-1-T1"),
+                              pw.scan_market_cap()), (5000.0, 2500.0, 2500.0))
+
 
 class PassLock(unittest.TestCase):
     def setUp(self):
@@ -1380,6 +1393,15 @@ class BookRecheck(unittest.TestCase):
         k = 2500.0 / 4245.0
         self.assertEqual((big["bid"], big["ask"]), ([40, float(int(300 * k))], [45, float(int(7500 * k))]))
         self.assertLessEqual(big["bid"][1] * 0.40 + big["ask"][1] * 0.55, 2500.0)
+        ser = self._off()["ticker"].split("-")[0].upper()
+        own = dict(self.imm.MARKET_USD_CAP_SERIES)
+        self.imm.MARKET_USD_CAP_SERIES[ser] = 3000.0              # ...or its series' own (Jack 12/18)
+        try:
+            k = 3000.0 / 4245.0
+            self.assertEqual(self._bk(self._off(sizes=(300, 7500)))["ask"], [45, float(int(7500 * k))])
+        finally:
+            self.imm.MARKET_USD_CAP_SERIES.clear()
+            self.imm.MARKET_USD_CAP_SERIES.update(own)
         saved = self.imm.MARKET_USD_CAP
         self.imm.MARKET_USD_CAP = 0.0                             # the cap off (IMM_MARKET_USD_CAP=0): uncut
         try:

@@ -627,6 +627,32 @@ class CapTests(unittest.TestCase):
         self.assertEqual(L2[R1], L[R1])
         self.assertNotIn("WROTE", out2)
 
+    def test_a_series_own_step_ceiling(self):
+        # Jack 2026-12-18: $5,000 a strike on the FX and Treasury ladders only
+        self._own_ceiling(R1.split("-")[0], 3000)
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))     # the ceiling gone: back to the wave's
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 2500)
+
+    def test_another_series_own_step_ceiling_changes_nothing_here(self):
+        self._own_ceiling("KXOTHER", 2500)
+
+    def _own_ceiling(self, ser, top):
+        L, got = self._alone(), []
+        for _ in range(7):
+            self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+            L, out = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01",
+                                                  "--cap-usd-step-max-series", ser + ":3000"))
+            got.append(L[R1]["usd_cap"]["lvl"])
+            self._bid_only(L[R1]["bid_size"])
+        self.assertEqual((max(got), got[-1]), (top, top), got)
+        self.assertAlmostEqual(L[R1]["bid_size"] * 0.40, top, delta=0.5)
+        self.assertIn(f"(to $2,500, $3,000 on {ser}", out)
+
+    def test_a_bad_series_step_ceiling_stops_the_tune(self):
+        for bad in ("KXFOO:0", "KXFOO:10001", ":500", "KXFOO:nan"):
+            with self.assertRaises(SystemExit):
+                self.run_tune(extra=self._os("--cap-usd-step-max-series", bad))
+
     def test_one_side_the_fault_without_the_flag(self):
         # as it was: $400 rests of a $980 level, under half, so it never steps
         self.proj[R1] = 0.80

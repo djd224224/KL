@@ -20560,6 +20560,44 @@ def cash_fit_desired(desired: list, resting: List[dict], order_ages: Dict[str, f
 MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 2500.0))
 
 
+# ...AND A SERIES' OWN (Jack 2026-12-18: "Yes", to "raise the limit to $5,000 a
+# strike for the FX and Treasury strikes only"). 165 of those after-events
+# strikes paced under the $1 payout floor behind other makers' ~$25k walls; on
+# their live books 54 clear it at $2,500, 143 at $4,000, all 165 at $5,000
+# (MODELLED at each one's measured pace, 02:18Z 12/19). A series named here has
+# its own $ in place of MARKET_USD_CAP; every other market keeps that one
+# (metals, S&P, crypto, elections: $2,500). market_usd_cap_of is the one reader:
+# the cycle's cut, the wave scan (pvd_scan), the waves' budget room (pvd_waves),
+# the floor check (pvd_wave_pace) and the cash-trim email all ask it.
+# IMM_MARKET_USD_CAP_SERIES="" = none; IMM_MARKET_USD_CAP=0 = every cap off.
+def _parse_series_usd(spec: str) -> Dict[str, float]:
+    """{"SERIES": $} of "SERIES:USD,...". A bad item raises: a cap never loads half."""
+    out: Dict[str, float] = {}
+    for part in (spec or "").split(","):
+        if not part.strip():
+            continue
+        ser, usd = part.split(":")
+        v = float(usd)
+        if not ser.strip() or not 0 < v <= 10000:
+            raise ValueError(f"IMM_MARKET_USD_CAP_SERIES: {part!r} (SERIES:USD, over 0 and at most 10,000)")
+        out[ser.strip().upper()] = v
+    return out
+
+
+MARKET_USD_CAP_SERIES = _parse_series_usd(os.environ.get(
+    "IMM_MARKET_USD_CAP_SERIES",
+    "KXEURUSDEVENT:5000,KXGBPUSDEVENT:5000,KXUSDJPYEVENT:5000,KXAUDUSDEVENT:5000,KXUSDCADEVENT:5000,"
+    "KXUSDMXNEVENT:5000,KX2YRRATEEVENT:5000,KX5YRRATEEVENT:5000,KX10YRRATEEVENT:5000,KX30YRRATEEVENT:5000"))
+
+
+def market_usd_cap_of(ticker: str) -> float:
+    """The most dollars `ticker`'s orders may add: its series' own cap, else MARKET_USD_CAP.
+    0 = no cap (MARKET_USD_CAP 0 turns every cap off)."""
+    if MARKET_USD_CAP <= 0:
+        return 0.0
+    return MARKET_USD_CAP_SERIES.get((ticker or "").split("-")[0].upper(), MARKET_USD_CAP)
+
+
 def _quote_px(q) -> float:
     return q.price_exact if q.price_exact is not None else float(q.price_cents)
 
@@ -20567,11 +20605,11 @@ def _quote_px(q) -> float:
 def market_usd_cap(quotes: list, cap: Optional[float] = None, pos_of=None
                    ) -> Tuple[list, List[Tuple[str, float, float]]]:
     """MARKET $ CAP: (`quotes` with every market whose orders would add more than `cap`
-    dollars (MARKET_USD_CAP when None; 0 = off) cut to it, [(ticker, adding $ wanted,
+    dollars (its own, market_usd_cap_of, when None; 0 = off) cut to it, [(ticker, adding $ wanted,
     adding $ kept)] for each market cut). pos_of(ticker) -> the bot's YES position: the
     contracts that close it are free and never cut. A quote cut to nothing is dropped."""
-    cap = MARKET_USD_CAP if cap is None else float(cap)
-    if cap <= 0:
+    one = None if cap is None else float(cap)
+    if (MARKET_USD_CAP if one is None else one) <= 0:
         return list(quotes), []
     by_t: Dict[str, List[int]] = {}
     for i, q in enumerate(quotes):
@@ -20579,6 +20617,7 @@ def market_usd_cap(quotes: list, cap: Optional[float] = None, pos_of=None
     out: List[Optional[object]] = list(quotes)
     cuts: List[Tuple[str, float, float]] = []
     for t, idx in by_t.items():
+        cap = market_usd_cap_of(t) if one is None else one
         held = float(pos_of(t) or 0.0) if pos_of is not None else 0.0
         free = {i: 0 for i in idx}
         long_left = int(math.floor(held + 1e-9)) if held >= 1 else 0
@@ -21788,7 +21827,7 @@ _CONFIG_CODE_KNOBS = (
     # ...and the fit: a new order sized to its shard's free cash (2026-11-30)
     "SHARD_CASH_FIT", "SHARD_CASH_FIT_MAX_AGE_SECS",
     # ...and a market's dollars, both sides together (2026-12-10)
-    "MARKET_USD_CAP",
+    "MARKET_USD_CAP", "MARKET_USD_CAP_SERIES",
     # exchange pause: Kalshi's own answers hold the writes (2026-10-22)
     "EXCH_PAUSE_MODE", "EXCH_PAUSE_CODES", "EXCH_PAUSE_POLL_SECS",
     "EXCH_PAUSE_PROBE_SECS", "EXCH_PAUSE_EVENTS", "EXCH_PAUSE_ALERT_MIN",
@@ -49576,7 +49615,7 @@ class IncentiveMarketMaker:
         return out
 
     def _market_usd_cap(self, desired: list, now_ts: float) -> list:
-        """MARKET $ CAP: `desired` with each market cut to MARKET_USD_CAP of adding cost
+        """MARKET $ CAP: `desired` with each market cut to its cap (market_usd_cap_of) of adding cost
         (market_usd_cap). Logs a market when its cut starts or its want moves 20%+, and every
         5 min how many are cut. On an error the orders go as built, logged loudly."""
         try:
@@ -49598,7 +49637,7 @@ class IncentiveMarketMaker:
                 b0, a0 = before[t]["bid"], before[t]["ask"]
                 b1, a1 = after.get(t, {}).get("bid", 0), after.get(t, {}).get("ask", 0)
                 log(f"{self.tag} market $ cap: {t} would add ${wanted:,.0f} -> ${kept:,.0f} "
-                    f"(bid {b0}x -> {b1}x, ask {a0}x -> {a1}x; ${MARKET_USD_CAP:,.0f} a market, "
+                    f"(bid {b0}x -> {b1}x, ask {a0}x -> {a1}x; ${market_usd_cap_of(t):,.0f} a market, "
                     f"closes not counted; IMM_MARKET_USD_CAP)")
             self._mkt_cap_last[t] = wanted
         for t in [t for t in self._mkt_cap_last if t in before and t not in cut_now]:
@@ -49606,7 +49645,8 @@ class IncentiveMarketMaker:
         if cuts and now_ts - self._mkt_cap_logged >= 300.0:
             self._mkt_cap_logged = now_ts
             t, wanted, _k = max(cuts, key=lambda c: c[1])
-            log(f"{self.tag} market $ cap: {len(cuts)} market(s) cut to ${MARKET_USD_CAP:,.0f} "
+            log(f"{self.tag} market $ cap: {len(cuts)} market(s) cut to "
+                + " / ".join(f"${c:,.0f}" for c in sorted({market_usd_cap_of(x[0]) for x in cuts})) + " "
                 f"this cycle (largest want ${wanted:,.0f} on {t})")
         return out
 
@@ -67704,7 +67744,10 @@ class IncentiveMarketMaker:
                + ("" if NAME_BID_CAP_MODE == "on" else " (dry: logged, nothing cut)")
                if NAME_BID_CAP_MODE in ("on", "dry") else " (IMM_NAME_BID_CAP=off)"))
         log(f"market $ cap (2026-12-10): "
-            + (f"a market's orders add at most ${MARKET_USD_CAP:,.0f}, both sides together "
+            + (f"a market's orders add at most ${MARKET_USD_CAP:,.0f}"
+               + ("".join(f", ${c:,.0f} on " + "/".join(sorted(s for s, v in MARKET_USD_CAP_SERIES.items() if v == c))
+                          for c in sorted(set(MARKET_USD_CAP_SERIES.values()))))
+               + f", both sides together "
                f"(closes of our position free); over it the rungs are cut by one fraction to "
                f"rest the whole cap, never kept past it"
                if MARKET_USD_CAP > 0 else "off (IMM_MARKET_USD_CAP=0)"))

@@ -413,6 +413,7 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - The fault: 69 strikes under \$1 rested one side only (makers quote ~19c x 81c on strikes whose fair is 2c or 98c, so one side is always past the fair). The \$ level counted both listed sides, so "\$2,500" rested ~\$1,250, and the step's test (resting at least half the level) then failed. 47 levels were raised by hand at 01:29Z so the resting side listed \$2,500 (31 of them modelled to \$1+); then the step itself was fixed (Jack: "Yes").
 - Replay before landing, on a copy of the live list: levels over \$2,500 45 -> 0, the resting side lists up to \$2,500, no strike past it.
 - Also lifted at 01:25Z (Jack: "the 56 treasury and 27 FX strikes should also go up to 2500 each"): the 66 older offs the re-check had not brought back.
+- At 02:01Z 165 FX / Treasury strikes still paced under \$1 (Jack: "What's needed to get them over \$1"). Priced on their live books at 02:18Z, each one's model scaled to its measured pace (median 0.92 of the model): 54 clear at \$2,500, 143 at \$4,000, 165 at \$5,000; the wall at a strike's price is worth ~\$25,000, so \$1 takes ~12% of it, and the \$ needed rises ~4% an hour as the time runs down. Quoting 1c ahead would cost ~\$250 a strike, but stays ruled out ("No, stay at walls"). Jack: "Yes", to \$5,000 a strike on FX and Treasury only -> `IMM_MARKET_USD_CAP_SERIES` + `--cap-usd-step-max-series`.
 
 ## Open questions closed since 11/08
 

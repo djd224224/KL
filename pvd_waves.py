@@ -1880,9 +1880,10 @@ TRUNC_MARK = "RESTING_READ_TRUNCATED"
 PLACE_CAP_MARK = "placement cap "
 
 
-def scan_market_cap() -> float:
-    """The $ a market at most the scan counts an entry at: pvd_scan's MARKET_CAP, read the same way
-    (PVD_SCAN_MARKET_CAP, else the bot's MARKET_USD_CAP; 0 = off). 0 when the bot can't be read."""
+def scan_market_cap(t: str = "") -> float:
+    """The $ a market at most the scan counts an entry at: pvd_scan's market_cap_of, read the same way
+    (PVD_SCAN_MARKET_CAP, else the bot's cap on market `t`, its series' own or MARKET_USD_CAP; 0 = off).
+    0 when the bot can't be read."""
     raw = os.environ.get("PVD_SCAN_MARKET_CAP", "").strip()
     try:
         if raw:
@@ -1892,7 +1893,7 @@ def scan_market_cap() -> float:
     try:
         sys.path.insert(0, HERE)
         import incentive_mm as imm                  # noqa: E402  (reads only)
-        return max(0.0, float(getattr(imm, "MARKET_USD_CAP", 0.0) or 0.0))
+        return max(0.0, float(imm.market_usd_cap_of(t)))
     except Exception:  # noqa: BLE001  (a display number: the uncapped count still reads)
         return 0.0
 
@@ -1903,7 +1904,7 @@ def scan_budget_room(w: dict, L: "dict | None" = None, now: "datetime | None" = 
     Each entry counts at no more than the bot's market $ cap, as the scan counts it (THE BOT'S
     MARKET $ CAP, 2026-12-18; pvd_scan.entry_coll)."""
     now = now or datetime.now(timezone.utc)
-    cap = scan_market_cap()
+    caps: dict = {}
     if L is None:
         try:
             with open(LIST, encoding="utf-8") as fh:
@@ -1920,8 +1921,11 @@ def scan_budget_room(w: dict, L: "dict | None" = None, now: "datetime | None" = 
         if st is None or st <= nts:
             continue
         c = float(e.get("coll_usd") or 0)
-        if cap > 0:
-            c = min(c, cap)
+        ser = t.split("-")[0]
+        if ser not in caps:
+            caps[ser] = scan_market_cap(t)
+        if caps[ser] > 0:
+            c = min(c, caps[ser])
         live_all += c
         if mine and t.split("-")[0].startswith(mine):
             live_own += c

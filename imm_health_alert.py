@@ -78,7 +78,7 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from incentive_mm import (STATUS_DIR, Alerter, log,  # noqa: E402
                           RESTART_HANDOFF_FILE, RESTART_HANDOFF_MAX_AGE_SECS,
-                          RESTART_REQUEST_FILE, INSTANCE, MARKET_USD_CAP,
+                          RESTART_REQUEST_FILE, INSTANCE, MARKET_USD_CAP, MARKET_USD_CAP_SERIES,
                           FALLBACK_CUTOFF_FILE)
 import imm_sibling  # noqa: E402
 
@@ -879,12 +879,20 @@ def wave_list_tickers(status_dir: str):
         return None
 
 
+def _market_cap_of(ticker: str) -> float:
+    """The bot's market $ cap on one market: its series' own ($5,000 on the FX and Treasury *EVENT
+    strikes, Jack 2026-12-18), else MARKET_USD_CAP; 0 = off."""
+    if not MARKET_USD_CAP or MARKET_USD_CAP <= 0:
+        return 0.0
+    return float(MARKET_USD_CAP_SERIES.get(str(ticker or "").split("-")[0].upper(), MARKET_USD_CAP))
+
+
 def capped_fit(f: dict) -> dict:
-    """A parsed fit with its ask cut to MARKET_USD_CAP (the bot's market $ cap, applied after the
+    """A parsed fit with its ask cut to its market's cap (the bot's market $ cap, applied after the
     cash fit): want_usd at most the cap, want scaled by the same ratio and never under got. The
     bot's own ask stays in want_raw_usd. Unchanged at or under the cap or with the cap off;
     applying it twice changes nothing."""
-    cap = float(MARKET_USD_CAP or 0.0)
+    cap = _market_cap_of(f.get("ticker"))
     w = float(f.get("want_usd") or 0.0)
     if cap <= 0 or w <= cap:
         return f
@@ -903,6 +911,16 @@ def _is_trim(f: dict) -> bool:
 def _trim_amount(gap: float) -> float:
     """A transfer that covers `gap`, rounded up to the next $100."""
     return max(100.0, 100.0 * int((gap + 99.99) // 100))
+
+
+def _own_caps(sides: list) -> dict:
+    """{cap $: {series}} of the trimmed sides whose series has its own market $ cap."""
+    out: dict = {}
+    for s in sides:
+        c = _market_cap_of(s["ticker"])
+        if c != MARKET_USD_CAP:
+            out.setdefault(c, set()).add(s["ticker"].split("-")[0])
+    return out
 
 
 def _wave_trim_message(n: int, rec: dict, cash: dict, now: str) -> tuple:
@@ -935,7 +953,9 @@ def _wave_trim_message(n: int, rec: dict, cash: dict, now: str) -> tuple:
         f"biggest order asked for, ${biggest:,.0f}, / {WAVE_TRIM_FIT_SHARE:.0%})"
         + (f"; it has ${v:,.0f} now." if v is not None else "."),
         "Biggest trims (contracts asked -> rested, price, cost"
-        + (f"; an ask counts up to the ${MARKET_USD_CAP:,.0f} market cap, which the bot applies "
+        + (f"; an ask counts up to the ${MARKET_USD_CAP:,.0f} market cap"
+           + "".join(f" (${c:,.0f} here on {', '.join(sorted(ss))})" for c, ss in _own_caps(sides).items())
+           + f", which the bot applies "
            f"after this fit" if MARKET_USD_CAP > 0 else "") + "):"]
     rows = [f"  {s['ticker']} {s['side']} {s['want']:,} -> {s['got']:,} @ {s['px']:g}c "
             f"(${s['want_usd']:,.0f} -> ${s['got_usd']:,.0f})" for s in sides[:WAVE_TRIM_TOP]]
@@ -998,13 +1018,16 @@ def check_wave_trims(alerter, state: dict, now: str, get=None, status_dir: str =
             rec = shards[key]
             n = int(key)
             cut = now_ts - WAVE_TRIM_WINDOW_HOURS * 3600
+            own = [_market_cap_of(s["ticker"]) for s in rec["sides"].values()]   # its sides' own caps
             # a side kept from before the market $ cap counted is capped (and judged) again
             rec["sides"] = {k: c for k, c in ((k, capped_fit(s)) for k, s in rec["sides"].items())
                             if c["ts"] >= cut and _is_trim(c)}
             if rec["sides"]:
                 rec["biggest"] = max(s["want_usd"] for s in rec["sides"].values())
             if MARKET_USD_CAP > 0 and rec.get("biggest"):
-                rec["biggest"] = min(float(rec["biggest"]), float(MARKET_USD_CAP))
+                # no side left to say which market it was: bounded when its sides were last read
+                rec["biggest"] = min(float(rec["biggest"]),
+                                     max(own or [float(MARKET_USD_CAP), *MARKET_USD_CAP_SERIES.values()]))
             if now_ts - float(rec.get("last_ts") or 0.0) >= WAVE_TRIM_FORGET_HOURS * 3600:
                 log(f"[IMM-HEALTH] wave trims: shard {n}'s alert (since {rec.get('since', '?')}) "
                     f"closed: no trim for {WAVE_TRIM_FORGET_HOURS:g} h")
