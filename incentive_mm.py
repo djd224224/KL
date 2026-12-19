@@ -20569,7 +20569,9 @@ MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 2500.0))
 # their live books 54 clear it at $2,500, 143 at $4,000, all 165 at $5,000
 # (MODELLED at each one's measured pace, 02:18Z 12/19). A series named here has
 # its own $ in place of MARKET_USD_CAP; every other market keeps that one
-# (metals, S&P, crypto, elections: $2,500). market_usd_cap_of is the most a market
+# (metals, elections: $2,500). The crypto and S&P after-events ladders have
+# $3,000 (Jack, the same evening: "Crypto and s&p can go up to 3000 if
+# necessary"). market_usd_cap_of is the most a market
 # can reach: the wave scan (pvd_scan), the waves' budget room (pvd_waves), the
 # floor check (pvd_wave_pace) and the cash-trim email ask it.
 # REACHED IN STEPS (the same evening). The cycle cuts to market_usd_cap_now: on a
@@ -20596,7 +20598,8 @@ def _parse_series_usd(spec: str) -> Dict[str, float]:
 MARKET_USD_CAP_SERIES = _parse_series_usd(os.environ.get(
     "IMM_MARKET_USD_CAP_SERIES",
     "KXEURUSDEVENT:5000,KXGBPUSDEVENT:5000,KXUSDJPYEVENT:5000,KXAUDUSDEVENT:5000,KXUSDCADEVENT:5000,"
-    "KXUSDMXNEVENT:5000,KX2YRRATEEVENT:5000,KX5YRRATEEVENT:5000,KX10YRRATEEVENT:5000,KX30YRRATEEVENT:5000"))
+    "KXUSDMXNEVENT:5000,KX2YRRATEEVENT:5000,KX5YRRATEEVENT:5000,KX10YRRATEEVENT:5000,KX30YRRATEEVENT:5000,"
+    "KXBTCEVENT:3000,KXETHEVENT:3000,KXSOLEVENT:3000,KXHYPEEVENT:3000,KXINXEVENT:3000"))
 
 
 def market_usd_cap_of(ticker: str) -> float:

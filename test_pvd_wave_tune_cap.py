@@ -649,7 +649,7 @@ class CapTests(unittest.TestCase):
         self.assertIn(f"(to $2,500, $3,000 on {ser}", out)
 
     def _limit(self, *more):
-        return self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-max", "500",
+        return self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-max", "500", "--limit-base", "500",
                         "--cap-usd-step-max-series", R1.split("-")[0] + ":2000", *more)
 
     def _lists_more_than_it_may_rest(self, rest=500.0, proj=0.40):
@@ -712,8 +712,7 @@ class CapTests(unittest.TestCase):
         L = self._live()
         for _ in range(5):
             self._back(L, R1, "since"); self._back(L, R1, "lvl_at"); self._age(L)
-            L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-max", "500",
-                                                "--cap-usd-step-max-series", R1.split("-")[0] + ":2000"))
+            L, _ = self.run_tune(extra=self._limit())
             got.append((L[R1]["usd_cap"]["lvl"], L[R1]["usd_max"]["usd"]))
             self._bid_only(L[R1]["bid_size"])
         self.assertEqual(got, [(900, 900), (1400, 1400), (1900, 1900), (2000, 2000), (2000, 2000)])
@@ -730,6 +729,40 @@ class CapTests(unittest.TestCase):
         self._put(L)
         L, _ = self.run_tune(extra=self._limit())
         self.assertEqual(L[R1]["usd_max"]["usd"], 500.0)
+
+    def test_limit_of_a_hard_listed_market_never_follows_its_level(self):
+        # Jack 2026-12-18: "Crypto and s&p can go up to 3000 if necessary": 69 crypto strikes listed
+        # $3,000-5,250 on their hard levels while resting $2,500 at $1+; their limits must not jump
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 800}, open(f, "w"))
+        args = self._step_args(f, "--cap-usd-step-max", "7500", "--limit-base", "500",
+                               "--cap-usd-step-max-series", R1.split("-")[0] + ":600")
+        self.proj[R1] = 1.20
+        self.rest[R1] = {"bid": [625, 250.0], "ask": [431, 250.0]}             # $500: all it may rest
+        L, _ = self.run_tune(extra=args)
+        L[R1]["usd_cap"].update({"lvl": 900.0, "lvl_at": L[R1]["usd_cap"]["since"]})
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, out = self.run_tune(extra=args)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 900.0)                        # the listing as it was...
+        self.assertNotIn("usd_max", L[R1])                                      # ...and at $1+ no limit step
+        self.assertIn("limit over $500 on 0 (0 stepped)", out)
+        self.proj[R1] = 0.90                                                    # under $1: its clock first
+        L, _ = self.run_tune(extra=args)
+        self.assertEqual(L[R1]["usd_max"]["usd"], 500.0)
+        self._age(L)
+        self.proj[R1] = 1.05                                                    # back at $1: the clock starts over
+        L, _ = self.run_tune(extra=args)
+        self.assertNotIn("usd_max", L[R1])
+        self.proj[R1] = 0.90                                                    # still under 30 min on: one step
+        L, _ = self.run_tune(extra=args)
+        self._age(L)
+        L, out = self.run_tune(extra=args)
+        self.assertEqual(L[R1]["usd_max"]["usd"], 600.0)
+        self.assertIn("limit over $500 on 1 (1 stepped)", out)
+        self._age(L)
+        L, _ = self.run_tune(extra=args)
+        self.assertEqual(L[R1]["usd_max"]["usd"], 600.0)
+        self.assertGreater(L[R1]["usd_cap"]["lvl"], 600.0)                      # the level keeps its own ceiling
 
     def _live(self):
         with open(self.lst, encoding="utf-8") as fh:

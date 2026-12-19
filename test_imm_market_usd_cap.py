@@ -141,19 +141,26 @@ FX = "KXEURUSDEVENT-23DEC261100-T10475"
 Y10 = "KX10YRRATEEVENT-14JAN270845-T485"
 OWN_5K = {"KXEURUSDEVENT", "KXGBPUSDEVENT", "KXUSDJPYEVENT", "KXAUDUSDEVENT", "KXUSDCADEVENT",
           "KXUSDMXNEVENT", "KX2YRRATEEVENT", "KX5YRRATEEVENT", "KX10YRRATEEVENT", "KX30YRRATEEVENT"}
+OWN_3K = {"KXBTCEVENT", "KXETHEVENT", "KXSOLEVENT", "KXHYPEEVENT", "KXINXEVENT"}
 
 
 class TestASeriesOwnCap(unittest.TestCase):
     """Jack 2026-12-18: "Yes", to "raise the limit to $5,000 a strike for the FX and Treasury
-    strikes only"."""
+    strikes only"; then "Crypto and s&p can go up to 3000 if necessary"."""
 
-    def test_the_shipped_default_is_fx_and_treasury_only(self):
-        self.assertEqual(imm.MARKET_USD_CAP_SERIES, {s: 5000.0 for s in OWN_5K})
+    def test_the_shipped_default(self):
+        self.assertEqual(imm.MARKET_USD_CAP_SERIES, {**{s: 5000.0 for s in OWN_5K}, **{s: 3000.0 for s in OWN_3K}})
+        for t in ("KXINXEVENT-27JAN271015-T760000", "KXBTCEVENT-15JAN271015-T4250000", "KXHYPEEVENT-1-T30"):
+            self.assertEqual(imm.market_usd_cap_of(t), 3000.0)
+            with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True):
+                self.assertEqual(imm.market_usd_cap_now(t), 2500.0)            # "if necessary": until it steps
+            with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": 5000.0}}, clear=True):
+                self.assertEqual(imm.market_usd_cap_now(t), 3000.0)
         for t in (FX, Y10):
             self.assertEqual(imm.market_usd_cap_of(t), 5000.0)
         for t in (T, "KXGOLDEVENT-27JAN271500-T4400", "KXSILVEREVENT-27JAN271500-T60", "KXCOPPEREVENT-1-T5",
-                  "KXINXEVENT-27JAN271015-T760000", "KXBTCEVENT-15JAN271015-T4250000", "KXETHEVENT-1-T3000",
-                  "KXEURUSD-26DEC19-T1.1", "", None):                     # metals, S&P, crypto, elections, FX dailies
+                  "KXBTCD-26DEC1917-T90000", "KXINX-26DEC18-T6000", "KXEURUSD-26DEC19-T1.1", "", None):
+            # metals, elections, the crypto / S&P / FX dailies
             self.assertEqual(imm.market_usd_cap_of(t), 2500.0, t)
 
     def stepped(self, **usd):
