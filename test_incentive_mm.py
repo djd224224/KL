@@ -29276,6 +29276,88 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(imm.corr_member_move_c("rain:2026-12", "KXRAINLAXM-26DEC-4", 1, 1, 50.0),
                          imm.corr_move_c(1, 1, 50.0, imm.CORR_KINDS["rain"][0]))
 
+    # ROOM AT THE ORDER'S OWN COST (Jack 2026-12-19: "yes fix the sizing and turn the 4 back
+    # on"): a 1c bid on a strike the fair puts near 50c can lose 1c a contract, not the ~32c
+    # the strike moves on a 2-sigma day.
+    INX = "KXINXEVENT-07JAN271015-T722500"
+
+    def _inx(self, p=0.5, sd=0.04, sig=0.0165):
+        snap = {"markets": {self.INX: {"series": "KXINXEVENT", "p": p,
+                                       "risk": {"p": p, "sd": sd, "sig_d": sig}}}, "series": {}}
+        return mock.patch.dict(imm._fx_event_state, {"snap": snap})
+
+    def test_room_counts_a_cheap_order_at_its_cost(self):
+        with self._inx(), mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            mv = imm.corr_und_move_c(self.INX, 1, 2.0)
+            self.assertGreater(mv, 25.0)
+            # the move alone, as before: what no price (or the switch off) gives
+            b, s = imm.corr_side_rooms(self.INX, 50.0, {})
+            self.assertAlmostEqual(b, 5000.0 / (mv / 100.0), places=3)
+            self.assertAlmostEqual(s, 5000.0 / (mv / 100.0), places=3)
+            # a 1c bid and a 99c ask: $5,000 / 1c
+            b, s = imm.corr_side_rooms(self.INX, 50.0, {}, *imm.corr_order_costs(0, 1, 99))
+            self.assertAlmostEqual(b, 500000.0)
+            self.assertAlmostEqual(s, 500000.0)
+            # an order that costs more than the move keeps the move's room
+            b, s = imm.corr_side_rooms(self.INX, 50.0, {}, *imm.corr_order_costs(0, 48, 52))
+            self.assertAlmostEqual(b, 5000.0 / (mv / 100.0), places=3)
+            self.assertAlmostEqual(s, 5000.0 / (mv / 100.0), places=3)
+
+    def test_what_is_held_is_judged_as_before(self):
+        # 20,000 YES held: the stress is the strike's move, whatever was paid, and at the
+        # cap the adding side rests nothing however cheap its order
+        with self._inx(), mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            mv = imm.corr_und_move_c(self.INX, -1, 2.0)
+            st = imm.corr_group_stress({self.INX: 20000.0}, lambda t: 1.0)
+            self.assertAlmostEqual(st["und:INX"]["down"], -20000 * mv / 100.0, places=3)
+            self.assertEqual(imm.corr_blocked_dirs("und:INX", st["und:INX"]), (-1,))
+            b, _s = imm.corr_side_rooms(self.INX, 50.0, st, *imm.corr_order_costs(0, 1, 99))
+            self.assertEqual(b, 0.0)
+            # under the cap the loss so far comes off the room first
+            st = {"und:INX": {"up": 0.0, "down": -4000.0, "net": 0.0, "n": 1}}
+            b, _s = imm.corr_side_rooms(self.INX, 50.0, st, *imm.corr_order_costs(0, 1, 99))
+            self.assertAlmostEqual(b, 100000.0)
+
+    def test_only_the_adding_side_and_only_an_underlying(self):
+        self.assertEqual(imm.corr_order_costs(0, 1, 99), (1.0, 1.0))
+        self.assertEqual(imm.corr_order_costs(5, 1, 99), (1.0, None))      # long: the ask closes
+        self.assertEqual(imm.corr_order_costs(-5, 1, 99), (None, 1.0))     # short: the bid closes
+        self.assertEqual(imm.corr_order_costs(0, None, None), (None, None))
+        self.assertEqual(imm.corr_order_costs(0, 0, 100), (None, None))
+        with mock.patch.object(imm, "CORR_UND_COST_ROOM", False):
+            self.assertEqual(imm.corr_order_costs(0, 1, 99), (None, None))
+        # rain's room is its 20c move at any price
+        with mock.patch.dict(imm.CORR_KINDS, {"rain": (20.0, 1000.0)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            self.assertEqual(imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, {}, 1.0, 1.0),
+                             imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, {}))
+
+    def test_a_rung_nearer_the_taker_never_keeps_the_bigger_room(self):
+        Q = imm.Quote
+        with self._inx(), mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            mv = imm.corr_und_move_c(self.INX, 1, 2.0)
+
+            def q(side, px, n, pad=False):
+                return Q(ticker=self.INX, book_side=side, price_cents=px, count=n, is_pad=pad)
+            # at 1c / 99c nothing is cut
+            qs = [q("bid", 1, 58000), q("ask", 99, 58000)]
+            self.assertEqual(imm.corr_price_trim(qs, self.INX, 50.0, {}, 0), qs)
+            # a bid that ended at 40c, an ask at 60c: the strike's own move binds
+            out = imm.corr_price_trim([q("bid", 40, 58000), q("ask", 60, 58000)], self.INX, 50.0, {}, 0)
+            for x in out:
+                self.assertEqual(x.count, int(5000.0 / (mv / 100.0)))
+            # at 10c the cost binds: $5,000 / 10c; pads and the far rung's order are kept to rule
+            out = imm.corr_price_trim([q("bid", 10, 40000), q("bid", 2, 30000), q("bid", 1, 9, True)],
+                                      self.INX, 50.0, {}, 0)
+            self.assertEqual([(x.price_cents, x.count, x.is_pad) for x in out],
+                             [(10, 40000, False), (2, 10000, False), (1, 9, True)])
+            # the side that reduces the position is left alone
+            qs = [q("ask", 60, 58000)]
+            self.assertEqual(imm.corr_price_trim(qs, self.INX, 50.0, {}, 200), qs)
+            # at the cap the adding side goes
+            st = {"und:INX": {"up": 0.0, "down": -5000.0, "net": 0.0, "n": 1}}
+            self.assertEqual(imm.corr_price_trim([q("bid", 1, 58000)], self.INX, 50.0, st, 0), [])
+
     def test_at_a_red_cap_the_blue_adding_sides_stop(self):
         # long blue to the red cap: no D bid, no R ask; the D ask and R bid quote
         st = {"party:2028": {"up": 300.0, "down": -5000.0, "net": 30000.0, "n": 80}}
@@ -29355,6 +29437,55 @@ class TestCorrGroups(unittest.TestCase):
         self.assertLessEqual(self._size(bot, "ask"), 25)
         self.assertEqual(self._size(bot, "bid"), 35)
 
+    def _run_und(self, cost_on, cap=2.0):
+        """One cycle with the test market on an underlying's ladder: its strikes have no live
+        read, so each moves the flat 20c."""
+        real, real_s = imm.corr_groups, imm.corr_und_series
+
+        def fake(t):
+            return (("und:TEST", 1),) if t.startswith("KXGOOD-99DEC31-") else real(t)
+        with mock.patch.object(imm, "corr_groups", fake), \
+                mock.patch.object(imm, "corr_und_series", lambda s: s == "KXGOOD" or real_s(s)), \
+                mock.patch.dict(imm.CORR_KINDS, {"und": (2.0, cap)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}), \
+                mock.patch.object(imm, "CORR_UND_COST_ROOM", cost_on), \
+                mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "CORR_GROUPS_MODE", "on"):
+            bot = self._bot(0.0)
+            bot._corr_marks_ready = True
+            bot.run_cycle()
+        return bot
+
+    def test_the_quote_loop_counts_an_underlyings_room_at_the_order_price(self):
+        # $2 of room at 20c a contract = 10 a side; the test market's orders cost over 20c,
+        # so counting their cost changes nothing there
+        for on in (False, True):
+            bot = self._run_und(on)
+            self.assertGreater(self._size(bot, "bid"), 0, on)
+            self.assertLessEqual(self._size(bot, "bid"), 10, on)
+            self.assertLessEqual(self._size(bot, "ask"), 10, on)
+        # the loop hands the reference prices over, and checks the rungs' own price last
+        whole = self._run_und(True, cap=1e6)
+        self.assertGreater(self._size(whole, "bid"), 10)
+        with mock.patch.object(imm, "corr_order_costs", return_value=(1.0, 1.0)) as oc, \
+                mock.patch.object(imm, "corr_price_trim", side_effect=lambda q, *a: q) as pt:
+            bot = self._run_und(True)
+        self.assertEqual(self._size(bot, "bid"), self._size(whole, "bid"))   # $2 at 1c = 200
+        self.assertEqual(self._size(bot, "ask"), self._size(whole, "ask"))
+        self.assertTrue(any(c.args[1] is not None and c.args[2] is not None for c in oc.call_args_list))
+        self.assertTrue(pt.called)
+        # ...and that last check alone holds a room counted too big down to the rung's own price
+        real = imm.corr_order_costs
+        calls = []
+
+        def first_cheap(own_pos, bid_c, ask_c):
+            calls.append((bid_c, ask_c))
+            return (1.0, 1.0) if len(calls) == 1 else real(own_pos, bid_c, ask_c)
+        with mock.patch.object(imm, "corr_order_costs", side_effect=first_cheap):
+            bot = self._run_und(True)
+        self.assertGreater(len(calls), 1)
+        self.assertLessEqual(self._size(bot, "bid"), 10)
+
     def test_a_close_of_the_markets_own_position_is_never_held_back(self):
         # the group is over its cap wetter, but this market is LONG 10: its
         # asks only flatten it -- they rest, up to the 10
@@ -29389,6 +29520,8 @@ class TestCorrGroups(unittest.TestCase):
         self.assertIn("ON", d)
         self.assertIn("person 100c $7,500", d)          # Jack 2026-12-04: 1.5x ($5k before)
         self.assertIn("und 2 daily sigmas $5,000", d)   # Jack 2026-12-12: "set it at $5k"
+        self.assertTrue(imm.CORR_UND_COST_ROOM)         # Jack 2026-12-19: "yes fix the sizing"
+        self.assertIn("und room at the order's own cost", d)
         with mock.patch.object(imm, "CORR_GROUPS_MODE", "off"):
             self.assertIn("OFF", imm.corr_groups_desc())
 

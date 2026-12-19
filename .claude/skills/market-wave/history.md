@@ -426,6 +426,12 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - 09:46Z: Treasury, crypto and S&P all at \$1+, 93 FX strikes under it. 75 sat at the \$5,000 most, pacing \$0.88-1.00 (median \$0.95; EUR 59, CAD 10, GBP 6). Modelled on each one's own share: 45 clear \$1 at \$5,500, 73 at \$6,000. Jack: "yes raise fx to 6000 and fix the 7 stuck".
 - The 7: the \$1,000 trim had cut them, the flip -> step took them to \$2,500, the most then, and they were released there. A released record was never the own-size step's, so when the most became \$5,000 nothing looked at them again: \$0.54-0.98 for hours with room to step. A ceiling raised mid-period has to reach what the old ceiling had already closed out.
 
+## 12/19: the \$5,000 underlying cap held 1x99 S&P strikes under \$1
+
+- 18:56Z: 15 of the 85 S&P strikes paced under \$1 (\$0.76-0.98) and the pace check had turned 4 off at 17:33Z (KXINXEVENT-07JAN271015 T725000, T727500, T730000, T740000, \$0.69-0.74). Each listed 58,000 a side (\$1,160) and rested 15-30k (\$350-550), so the own-size step, which needs half of what is listed resting, never moved again.
+- Why: the `und:INX` room was \$5,000 / the strike's 2-sigma move on its live fair (~32c near the money), though a 1c bid or a 99c ask can lose 1c a contract. 26 S&P strikes and 7 on FX / Treasury were cut. Jack: "yes fix the sizing and turn the 4 back on" -> an adding side's room counts the smaller of the move and its order's cost; what is held, the cap and the blocked side are as before.
+- The readouts had missed it: `pace` counts JUDGED strikes only, and a strike the bot rests under its listed size reads `held`. "56 of 56" was 56 of 85. For a full count read `proj_period` on the wave page's `/data`, held and off strikes included.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

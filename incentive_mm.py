@@ -4314,6 +4314,20 @@ CORR_KINDS: Dict[str, Tuple[float, float]] = {
 # (breaker_group_of). IMM_CORR_HOME_CAP=0 turns the group off.
 # an underlying's strike with no live read moves this many cents (clipped at 0 / 100)
 CORR_UND_FALLBACK_C = _env_float("IMM_CORR_UND_FALLBACK_C", 20.0)
+# ROOM AT THE ORDER'S OWN COST (Jack 2026-12-19: "yes fix the sizing and turn the 4 back on").
+# An underlying's strike moves by its live FAIR, but its order may rest far from that fair: a 1c
+# bid (or a 99c ask) on a strike the model puts near 50c can lose 1c a contract, not the ~32c the
+# strike moves on a 2-sigma day. Sized at the 32c, 26 S&P strikes on 1x99 books rested 15-30k of
+# the 58k a side they list ($350-550), 15 of 85 paced under $1 and the pace check turned 4 off
+# (12/19 17:33Z). So the side that ADDS to this market's position has its room counted at the
+# smaller of the strike's move and what one contract costs at its price (a bid's YES price, 100 -
+# an ask's). Counted at the reference first (corr_order_costs), then again at the price the rungs
+# really rest (corr_price_trim), so a rung placed nearer the taker never keeps the bigger room.
+# What is HELD is judged as before: the group's stress, its cap and its blocked side do not change.
+# Only the und kind: the others' move is already clipped at the book's mark.
+# IMM_CORR_UND_COST_ROOM=0 = the strike's move alone.
+CORR_UND_COST_ROOM = os.environ.get("IMM_CORR_UND_COST_ROOM", "1").strip().lower() not in (
+    "0", "off", "false", "no")
 
 
 def _parse_corr_group_caps(spec: str) -> Dict[str, float]:
@@ -4628,12 +4642,29 @@ def corr_blocked_dirs(key: str, g: Optional[dict]) -> Tuple[int, ...]:
     return tuple(d for d in (1, -1) if cap + g["up" if d > 0 else "down"] <= 0)
 
 
-def corr_side_rooms(ticker: str, mark_c: float, stress: Dict[str, dict]
-                    ) -> Tuple[float, float]:
+def corr_order_costs(own_pos: float, bid_c: Optional[float], ask_c: Optional[float]
+                     ) -> Tuple[Optional[float], Optional[float]]:
+    """(buy, sell) cents one contract of the side that ADDS to `own_pos` costs at
+    these YES prices (both sides while flat): a bid its price, an ask 100 - its
+    price -- the most it can lose. None for the side that reduces the position, with
+    no price, or with CORR_UND_COST_ROOM off."""
+    if not CORR_UND_COST_ROOM:
+        return None, None
+    buy = float(bid_c) if bid_c is not None and own_pos > -1 else None
+    sell = 100.0 - float(ask_c) if ask_c is not None and own_pos < 1 else None
+    return (buy if buy is not None and buy > 0 else None,
+            sell if sell is not None and sell > 0 else None)
+
+
+def corr_side_rooms(ticker: str, mark_c: float, stress: Dict[str, dict],
+                    buy_cost_c: Optional[float] = None,
+                    sell_cost_c: Optional[float] = None) -> Tuple[float, float]:
     """(buy, sell) contracts this market may still add to its groups' stress:
     for each group and direction, the cap less the loss so far, at this
     market's move per contract; inf where no group binds. A sale adds loss in
-    the direction its YES rises with, a buy in the other."""
+    the direction its YES rises with, a buy in the other. `buy_cost_c` /
+    `sell_cost_c` (corr_order_costs): on an underlying's group a side's contract
+    counts no more than it costs (CORR_UND_COST_ROOM)."""
     buy = sell = math.inf
     for key, s in corr_groups(ticker):
         cap = corr_cap(key)
@@ -4644,12 +4675,49 @@ def corr_side_rooms(ticker: str, mark_c: float, stress: Dict[str, dict]
             mv = corr_member_move_c(key, ticker, s, d, mark_c)
             if mv <= 0:
                 continue
+            cost = sell_cost_c if s * d > 0 else buy_cost_c
+            if cost is not None and cost > 0 and corr_kind(key) == "und":
+                mv = min(mv, cost)
             n = max(0.0, cap + g.get("up" if d > 0 else "down", 0.0)) / (mv / 100.0)
             if s * d > 0:
                 sell = min(sell, n)
             else:
                 buy = min(buy, n)
     return buy, sell
+
+
+def corr_price_trim(quotes: List["Quote"], ticker: str, mark_c: float,
+                    stress: Dict[str, dict], own_pos: float) -> List["Quote"]:
+    """The quotes with each ADDING side cut to the room its groups leave at the price it
+    really rests (its rung nearest the taker), farthest-from-the-touch rung first: the room
+    was counted at the reference (CORR_UND_COST_ROOM), and a later step may have moved the
+    rung nearer the taker. Pads and the side that reduces `own_pos` are left alone."""
+    def qpx(q: "Quote") -> float:
+        return q.price_exact if q.price_exact is not None else float(q.price_cents)
+
+    bids = [q for q in quotes if q.book_side == "bid" and not q.is_pad]
+    asks = [q for q in quotes if q.book_side == "ask" and not q.is_pad]
+    bc, sc = corr_order_costs(own_pos, max(map(qpx, bids)) if bids else None,
+                              min(map(qpx, asks)) if asks else None)
+    if bc is None and sc is None:
+        return quotes
+    rooms = dict(zip(("bid", "ask"), corr_side_rooms(ticker, mark_c, stress, bc, sc)))
+    out = list(quotes)
+    for side, cost, rungs in (("bid", bc, bids), ("ask", sc, asks)):
+        if cost is None:
+            continue
+        cut = sum(q.count for q in rungs) - rooms[side]
+        if cut <= 0:
+            continue
+        cut = int(math.ceil(cut))
+        for i in sorted((i for i, q in enumerate(out) if q.book_side == side and not q.is_pad),
+                        key=lambda i: qpx(out[i]), reverse=side == "ask"):
+            take = min(cut, out[i].count)
+            out[i] = replace(out[i], count=out[i].count - take)
+            cut -= take
+            if cut <= 0:
+                break
+    return [q for q in out if q.count > 0]
 
 
 def corr_dir_label(key: str, direction: int) -> str:
@@ -4684,6 +4752,8 @@ def corr_groups_desc() -> str:
         for k, (s, c) in CORR_KINDS.items())
     extra = (", groups " + ",".join(f"{k}=${v:,.0f}" for k, v in sorted(CORR_GROUP_CAPS.items()))
              if CORR_GROUP_CAPS else "")
+    if CORR_UND_COST_ROOM:
+        extra += "; und room at the order's own cost where that is under the move"
     return (f"{CORR_GROUPS_MODE.upper()} -- {kinds}{extra} (shock, cap on the loss "
             f"if the whole group moves against the book; at the cap the adding "
             f"side rests nothing in the group, closes pass; {CORR_STATUS_FILE})")
@@ -61414,8 +61484,12 @@ class IncentiveMarketMaker:
             # rests no more than the room the group has left at this market's
             # move per contract -- nothing at the cap. A close of this market's
             # OWN position is never held back (reduce-only rests closes alone).
+            # An underlying's adding side counts what its order costs where that
+            # is under the strike's move (CORR_UND_COST_ROOM), at the reference
+            # here and at the rungs' own price below (corr_price_trim).
             if corr_stress is not None and not reduce_only:
-                _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress)
+                _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress,
+                                           *corr_order_costs(own_pos, ref_bid_px, ref_ask_px))
                 if own_pos <= -1:
                     _cb = max(_cb, -own_pos)
                 elif own_pos >= 1:
@@ -61936,6 +62010,12 @@ class IncentiveMarketMaker:
                             f"{'/'.join(sorted(_v_dropped))} is out of the scored "
                             f"walk (book {ext_bid}x{ext_ask}) -- not resting it")
                     self._vercel_unearning[t] = _v_dropped
+            # CORRELATED GROUPS AT THE RUNGS' OWN PRICE (CORR_UND_COST_ROOM): every
+            # price step is done -- an adding side now nearer the taker than the
+            # reference its room was counted at comes down to the room there
+            if (CORR_UND_COST_ROOM and mq and corr_stress is not None and not reduce_only
+                    and CORR_GROUPS_MODE == "on" and corr_und_series(meta.series)):
+                mq = corr_price_trim(mq, t, self._corr_mark(t, meta), corr_stress, own_pos)
             # FULL-EARN SIZE (PVD_FULL_EARN_MODE): a listed market's side
             # rests no more than it takes to earn PVD_FULL_EARN_KEEP of its
             # side share on the book as it stands, never under the target;
