@@ -67770,6 +67770,275 @@ class TestOrderGroups(unittest.TestCase):
         self.assertEqual(bot._og_st["delete_failed"], 1)
 
 
+class _OGLimitClient(_OGClient):
+    """_OGClient whose group create fails for the contracts limits in
+    `fail_limits` (a series' group, say) and works for every other."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_limits = set()
+
+    def create_order_group(self, contracts_limit, exchange_index=0):
+        if contracts_limit in self.fail_limits:
+            raise RuntimeError("timeout")
+        return super().create_order_group(contracts_limit, exchange_index)
+
+
+class TestOrderGroupSeries(unittest.TestCase):
+    """ONE GROUP PER SERIES AND SIDE (Jack 2026-12-19: "Yes", to "Should I
+    build the series-wide cancel for the two primaries series at a
+    5,000-contract limit?"). A series ORDER_GROUP_SERIES lists puts its
+    orders in one Kalshi order group per side and shard for the whole series
+    -- every state, every name -- at its own contracts limit, in place of its
+    events' groups. 12/16: a seller took our Massie bid in Delaware, then our
+    Carlson bid in New Mexico 11 s later: another name in another state, which
+    neither the event's group nor the candidate breaker covers."""
+
+    DE = "KXRPRESPRIMARY-28DE-TMAS"
+    NM = "KXRPRESPRIMARY-28NM-TCAR"     # another state, another name
+    NM2 = "KXRPRESPRIMARY-28NM-TMAS"    # the same state as NM
+    DEM = "KXDPRESPRIMARY-28DE-AAAA"    # the other listed series
+    OTHER = "KXGOOD-99DEC31-A"          # a series that is not listed
+    SER = {"KXDPRESPRIMARY": 5000, "KXRPRESPRIMARY": 5000}
+
+    def setUp(self):
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+        self.dir = tempfile.mkdtemp(prefix="imm_ogseries_")
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.dir),
+                  mock.patch.object(imm, "ORDER_GROUPS", "on"),
+                  mock.patch.object(imm, "ORDER_GROUP_EXCL_EVENT", "on"),
+                  mock.patch.object(imm, "ORDER_GROUP_LIMIT", 20),
+                  mock.patch.object(imm, "ORDER_GROUP_SERIES", dict(self.SER))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _bot(self, client=None, live=True):
+        bot = IncentiveMarketMaker(client=client or _OGClient(), live=live)
+        bot.state.universe_at = time.time()
+        for t in (self.DE, self.NM, self.NM2, self.DEM, self.OTHER):
+            bot._ticker_shard[t] = 0
+        return bot
+
+    def _place(self, bot, t, side="bid", px=5, n=1000):
+        return bot.place_order(Quote(t, side, px, n), time.time())
+
+    def _sink_rows(self):
+        out = []
+        for p in sorted(glob.glob(os.path.join(self.dir, "ws_ogroup_*.jsonl"))):
+            with open(p, encoding="utf-8") as f:
+                out.extend(json.loads(ln) for ln in f if ln.strip())
+        return out
+
+    # -- the knob ----------------------------------------------------------------
+
+    def test_the_default_lists_the_two_primaries_at_5000(self):
+        self.assertEqual(imm.parse_og_series(imm.ORDER_GROUP_SERIES_DEFAULT), self.SER)
+
+    def test_the_knob_is_read_strictly(self):
+        p = imm.parse_og_series
+        self.assertEqual(p("kxfoo:100, KXBAR:2500"), {"KXFOO": 100, "KXBAR": 2500})
+        for off in ("", "off", "OFF", "none", "0", None, "   "):
+            self.assertEqual(p(off), {})
+        # no limit, a limit that is not a whole number, out of Kalshi's range,
+        # no series: skipped, never guessed
+        self.assertEqual(p("KXFOO,KXBAR:,KXBAZ:abc,KXQ:12.5,KXZ:0,KXY:1000001,:500,KXOK:1"),
+                         {"KXOK": 1})
+        self.assertEqual(p("KXA:1000000"), {"KXA": 1000000})
+
+    def test_a_keys_limit(self):
+        self.assertEqual(imm.og_key_limit("series:KXRPRESPRIMARY:5000|bid|0"), 5000)
+        self.assertEqual(imm.og_key_limit("series:KXFOO:750|ask|2"), 750)
+        for k in ("KXGOOD-99DEC31|bid|0", "KXGOOD-99DEC31|both|0", "KXGOOD-99DEC31|0",
+                  "series:KXFOO:abc|bid|0", "series:KXFOO:0|bid|0", "series:|bid|0", "", None):
+            self.assertEqual(imm.og_key_limit(k), 20, k)
+
+    # -- joining -----------------------------------------------------------------
+
+    def test_every_state_and_name_of_a_listed_series_shares_one_group_per_side(self):
+        bot = self._bot()
+        self.assertTrue(self._place(bot, self.DE))
+        self.assertTrue(self._place(bot, self.NM))               # another state and name
+        self.assertTrue(self._place(bot, self.NM2))
+        self.assertTrue(self._place(bot, self.NM, "ask", 9))     # the asks: their own group
+        self.assertTrue(self._place(bot, self.DE, "ask", 9))
+        self.assertEqual(bot.client.groups_made, [(5000, 0), (5000, 0)])
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-1", "og-1", "og-2", "og-2"])
+        self.assertEqual(bot._og, {"series:KXRPRESPRIMARY:5000|bid|0": "og-1",
+                                   "series:KXRPRESPRIMARY:5000|ask|0": "og-2"})
+        rows = self._sink_rows()
+        self.assertEqual([(r["ev"], r["limit"]) for r in rows],
+                         [("created", 5000), ("created", 5000)])
+
+    def test_each_listed_series_and_each_shard_has_its_own_group(self):
+        bot = self._bot()
+        bot._ticker_shard[self.NM] = 2
+        self._place(bot, self.DE)
+        self._place(bot, self.DEM)                               # the other series
+        self._place(bot, self.NM)                                # another shard
+        self.assertEqual(bot.client.groups_made, [(5000, 0), (5000, 0), (5000, 2)])
+        self.assertEqual(sorted(bot._og), ["series:KXDPRESPRIMARY:5000|bid|0",
+                                           "series:KXRPRESPRIMARY:5000|bid|0",
+                                           "series:KXRPRESPRIMARY:5000|bid|2"])
+
+    def test_a_series_not_listed_keeps_its_events_group_and_limit(self):
+        bot = self._bot()
+        self._place(bot, self.DE)
+        self._place(bot, self.OTHER, "bid", 40, 10)
+        self.assertEqual(bot.client.groups_made, [(5000, 0), (20, 0)])
+        self.assertEqual(bot._og_key(self.OTHER, "bid"), ("KXGOOD-99DEC31|both|0", 0))
+        self.assertEqual(bot._og_keys(self.OTHER, "bid"), [("KXGOOD-99DEC31|both|0", 0)])
+
+    def test_off_sends_the_series_back_to_its_events_groups(self):
+        for off in ({}, {"KXOTHERSERIES": 5000}):
+            with mock.patch.object(imm, "ORDER_GROUP_SERIES", off):
+                bot = self._bot()
+                self._place(bot, self.DE)
+                self._place(bot, self.NM)
+                self.assertEqual(bot.client.groups_made, [(20, 0), (20, 0)])
+                self.assertEqual(sorted(bot._og), ["KXRPRESPRIMARY-28DE|both|0",
+                                                   "KXRPRESPRIMARY-28NM|both|0"])
+
+    def test_no_group_where_none_was_made_before(self):
+        bot = self._bot()
+        self.assertIsNone(bot._og_key("KXRPRESPRIMARY-28ZZ-NEW", "bid"))   # shard unread
+        self.assertEqual(bot._og_keys("KXRPRESPRIMARY-28ZZ-NEW", "bid"), [])
+        self.assertIsNone(bot._og_key(self.DE, ""))
+        with mock.patch.object(imm, "ORDER_GROUPS", "off"):
+            self.assertIsNone(bot._og_key(self.DE, "bid"))
+        dry = self._bot(live=False)
+        self.assertIsNone(dry._og_key(self.DE, "bid"))
+        # a series the sweep breaker exempts goes without, listed or not
+        with mock.patch.object(imm, "ORDER_GROUP_SERIES", {"KXFOOMENTION": 5000}):
+            bot._ticker_shard["KXFOOMENTION-99DEC31-A"] = 0
+            self.assertIsNone(bot._og_key("KXFOOMENTION-99DEC31-A", "bid"))
+
+    def test_a_changed_limit_is_a_new_group(self):
+        bot = self._bot()
+        self._place(bot, self.DE)
+        with mock.patch.object(imm, "ORDER_GROUP_SERIES", {"KXRPRESPRIMARY": 2000}):
+            self._place(bot, self.NM)
+        self.assertEqual(bot.client.groups_made, [(5000, 0), (2000, 0)])
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-2")
+        # the old one keeps the orders it holds: its trigger is still known
+        self.assertEqual(bot._og, {"series:KXRPRESPRIMARY:5000|bid|0": "og-1",
+                                   "series:KXRPRESPRIMARY:2000|bid|0": "og-2"})
+
+    # -- triggers ------------------------------------------------------------------
+
+    def test_a_trigger_drops_the_series_side_and_the_next_order_opens_a_fresh_group(self):
+        bot = self._bot()
+        self._place(bot, self.DE)
+        self._place(bot, self.NM, "ask", 9)
+        now = time.time()
+        logs = []
+        with mock.patch.object(imm, "log", logs.append):
+            bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1",
+                                "ts_ms": int(now * 1000)}, now)
+        self.assertEqual(bot._og, {"series:KXRPRESPRIMARY:5000|ask|0": "og-2"})   # asks stay
+        self.assertIn("og-1", bot._og_dead)
+        self.assertTrue(any("passed 5000 contracts in 15 s" in ln for ln in logs), logs)
+        self._place(bot, self.NM)                                # the next bid, any state
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-3")
+        self.assertEqual(bot.client.groups_made, [(5000, 0)] * 3)
+        bot._og_housekeep(now + 10)
+        self.assertEqual(bot.client.groups_deleted, [("og-1", 0)])
+
+    def test_an_events_trigger_still_reads_the_events_limit(self):
+        bot = self._bot()
+        self._place(bot, self.OTHER, "bid", 40, 10)
+        logs = []
+        with mock.patch.object(imm, "log", logs.append):
+            bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1"},
+                               time.time())
+        self.assertTrue(any("passed 20 contracts in 15 s" in ln for ln in logs), logs)
+
+    def test_a_create_into_a_triggered_series_group_opens_a_fresh_one(self):
+        bot = self._bot()
+        self._place(bot, self.DE)
+        bot.client.refuse["og-1"] = \
+            '{"error":{"code":"exceeded_order_group_contracts_limit"}}'
+        self.assertFalse(self._place(bot, self.NM))
+        self.assertEqual(bot._og_st["refused_triggered"], 1)
+        self.assertIn("og-1", bot._og_dead)
+        self.assertTrue(self._place(bot, self.NM))
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-2")
+        self.assertEqual(bot.client.groups_made, [(5000, 0), (5000, 0)])
+
+    # -- the fallback: the event's group ---------------------------------------------
+
+    def test_a_failed_series_group_create_falls_back_to_the_events_group(self):
+        client = _OGLimitClient()
+        client.fail_limits = {5000}
+        bot = self._bot(client)
+        self.assertTrue(self._place(bot, self.DE))
+        self.assertEqual(client.groups_made, [(20, 0)])          # the event's, at its limit
+        self.assertEqual(client.created[0]["order_group_id"], "og-1")
+        self.assertEqual(bot._og, {"KXRPRESPRIMARY-28DE|both|0": "og-1"})
+        self.assertEqual(bot._og_st["create_failed"], 1)
+        client.fail_limits = set()
+        self.assertTrue(self._place(bot, self.NM))               # inside the wait: by event
+        self.assertEqual(client.groups_made, [(20, 0), (20, 0)])
+        self.assertEqual(client.created[1]["order_group_id"], "og-2")
+        later = time.time() + imm.ORDER_GROUP_RETRY_SECS + 1
+        with mock.patch.object(imm.time, "time", return_value=later):
+            self.assertTrue(self._place(bot, self.NM2))          # the series' group again
+        self.assertEqual(client.groups_made[-1], (5000, 0))
+        self.assertEqual(client.created[2]["order_group_id"], "og-3")
+        self.assertEqual(bot._og["series:KXRPRESPRIMARY:5000|bid|0"], "og-3")
+
+    def test_both_creates_failing_sends_the_order_without_a_group(self):
+        client = _OGClient()
+        client.group_create_error = RuntimeError("timeout")
+        bot = self._bot(client)
+        self.assertTrue(self._place(bot, self.DE))
+        self.assertNotIn("order_group_id", client.created[0])
+        self.assertEqual(bot._og_st["create_failed"], 2)         # the series', then the event's
+        self.assertEqual(bot._og, {})
+
+    def test_a_series_group_that_refuses_for_another_reason_falls_back_to_the_event(self):
+        bot = self._bot()
+        self._place(bot, self.DE)
+        bot.client.refuse["og-1"] = '{"error":{"code":"order_group_not_found"}}'
+        self.assertFalse(self._place(bot, self.NM))
+        self.assertEqual(bot._og_st["refused_other"], 1)
+        self.assertEqual(bot._og_dead, {})                       # it may still hold orders
+        self.assertTrue(self._place(bot, self.NM))               # by event meanwhile
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-2")
+        self.assertEqual(bot.client.groups_made, [(5000, 0), (20, 0)])
+        self.assertEqual(bot._og, {"KXRPRESPRIMARY-28NM|both|0": "og-2"})
+
+    # -- across a restart, status -----------------------------------------------------
+
+    def test_a_series_group_rides_a_restart(self):
+        bot = self._bot()
+        self._place(bot, self.DE)
+        raw = json.loads(json.dumps(bot._og_payload()))
+        new = self._bot()
+        new._og_load(raw)
+        self.assertEqual(new._og, {"series:KXRPRESPRIMARY:5000|bid|0": "og-1"})
+        self._place(new, self.NM)
+        self.assertEqual(new.client.groups_made, [])              # no new group
+        self.assertEqual(new.client.created[-1]["order_group_id"], "og-1")
+        logs = []
+        with mock.patch.object(imm, "log", logs.append):
+            new._og_note_event({"event_type": "triggered", "order_group_id": "og-1"},
+                               time.time())
+        self.assertTrue(any("passed 5000 contracts" in ln for ln in logs), logs)
+
+    def test_the_run_config_and_status_carry_the_series(self):
+        self.assertIn("ORDER_GROUP_SERIES", imm._CONFIG_CODE_KNOBS)
+        bot = self._bot()
+        self._place(bot, self.DE)
+        self._place(bot, self.NM)
+        self._place(bot, self.OTHER, "bid", 40, 10)
+        og = bot._latency_status()["order_groups"]
+        self.assertEqual(og["series"], self.SER)
+        self.assertEqual((og["series_groups"], og["series_members"], og["members"]),
+                         (1, 2, 3))
+
+
 class TestBreakerKeepSide(unittest.TestCase):
     """THE HIT SIDE ONLY (BREAKER_KEEP_SIDE, Jack 2026-12-12: "Yes, build
     it"): a live trip of the sweep breaker or the tape trigger leaves the hit

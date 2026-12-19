@@ -7563,6 +7563,81 @@ ORDER_GROUP_RETRY_SECS = 300.0     # a key whose group create failed waits this 
 # it holds no order (Kalshi caps the groups an account may keep)
 ORDER_GROUP_IDLE_SECS = 6 * 3600.0
 ORDER_GROUP_PRUNE_PER_CYCLE = 5
+# ONE GROUP PER SERIES AND SIDE (Jack 2026-12-19: "Yes", to "Should I build
+# the series-wide cancel for the two primaries series at a 5,000-contract
+# limit?"). In the per-state presidential primaries every state is its own
+# event, so the event's group only ever cancels the state just hit. 12/16
+# 16:16:11Z a seller took our whole Massie bid in Delaware (39,682 @ 6.3c);
+# 11 s later the Carlson bid in New Mexico (42,605 @ 4.6c) went the same way
+# -- another name in another state, so neither the event's group nor the
+# candidate breaker (one name across states) covered it. A series listed
+# here puts its orders in ONE group per side and shard (key
+# "series:<SERIES>:<limit>|side|shard"; every primaries event was on shard 0
+# at 12/19) with its own contracts limit: the fill that takes the series'
+# side past it in 15 s has Kalshi cancel that side in every state and every
+# name, and the bot re-places it at its next cycle (the breakers' holds are
+# unchanged). An order joins one group only (Kalshi's create order takes one
+# order_group_id), so the series' group REPLACES its events' groups.
+# Replay, 426 maker fills 11/07 - 12/19 (41.5 days), the side back in 60 s,
+# marked at the 12/19 mid: a group per NAME x side removes nothing in the
+# last 30 days (50 fills, -$687, all on 11/15-11/16); per SERIES x side at
+# 5,000 it removes the New Mexico fill (-$1,236; -$1,321 at 4 h) -- ONE
+# event -- and triggers 10 times in the 41.5 days (0.6 a day over the last
+# 7). Rewards given up: $0.30-0.90 a day (MODELLED upper bound: all of the
+# series' rewards for 110-373 s dark); the events' groups it replaces caught
+# 16 small fills worth $86 over the same days. At limit 20 the same key
+# triggers 22 times a day and gives up $11-36 a day.
+# A changed limit is a new key: orders move to the new group as they are
+# replaced, and the old one is pruned once it is empty and idle. If the
+# series' group cannot be made, or refuses an order for a reason other than
+# its trigger, the series' orders join their events' groups for
+# ORDER_GROUP_RETRY_SECS.
+#    IMM_ORDER_GROUP_SERIES="KXDPRESPRIMARY:5000,KXRPRESPRIMARY:5000"
+#    (default); "off" or empty = every series by event, as before (restart)
+ORDER_GROUP_SERIES_DEFAULT = "KXDPRESPRIMARY:5000,KXRPRESPRIMARY:5000"
+ORDER_GROUP_SERIES_KEY = "series:"
+
+
+def parse_og_series(raw) -> Dict[str, int]:
+    """IMM_ORDER_GROUP_SERIES -> {SERIES: contracts limit}: "SERIES:LIMIT"
+    entries split on commas. "off", "none", "0" or empty = {}. An entry with
+    no limit, a limit that is not a whole number of 1 to 1,000,000 contracts
+    (Kalshi's range), or no series name is skipped -- never guessed."""
+    s = str(raw or "").strip()
+    if s.lower() in ("", "off", "none", "0"):
+        return {}
+    out: Dict[str, int] = {}
+    for part in s.split(","):
+        ser, sep, lim = part.strip().partition(":")
+        ser = ser.strip().upper()
+        if not ser or not sep:
+            continue
+        try:
+            n = int(lim.strip())
+        except ValueError:
+            continue
+        if 1 <= n <= 1_000_000:
+            out[ser] = n
+    return out
+
+
+ORDER_GROUP_SERIES = parse_og_series(
+    os.environ.get("IMM_ORDER_GROUP_SERIES", ORDER_GROUP_SERIES_DEFAULT))
+
+
+def og_key_limit(key: str) -> int:
+    """The contracts limit of the order group behind `key`: a series' key
+    ("series:<SERIES>:<limit>|side|shard") carries its own; every other key
+    (an event's) is ORDER_GROUP_LIMIT."""
+    head = str(key or "").split("|", 1)[0]
+    if head.startswith(ORDER_GROUP_SERIES_KEY):
+        try:
+            n = int(head.rsplit(":", 1)[1])
+            if n >= 1:
+                return n
+        except (ValueError, IndexError):
+            pass
+    return ORDER_GROUP_LIMIT
 
 
 def tape_burst_trips(ct: float, levels: int, series: str = "") -> bool:
@@ -21895,6 +21970,7 @@ _CONFIG_CODE_KNOBS = (
     "TAPE_PULL_BATCH",
     # exchange-side order groups (2026-12-12)
     "ORDER_GROUPS", "ORDER_GROUP_LIMIT", "ORDER_GROUP_AUDIT_SECS", "ORDER_GROUP_AUDIT_N",
+    "ORDER_GROUP_SERIES",
     # ...the breakers pull the hit side only (2026-12-12)
     "BREAKER_KEEP_SIDE", "EVENT_EXCL_READS",
     # ...and the sweep keeps every market's other side too (2026-12-13)
@@ -45331,8 +45407,10 @@ class IncentiveMarketMaker:
         ("event|side|shard", shard) -- one event's bids together, its asks
         together (Jack 2026-12-12: "Yes, split by side") -- or, in an event
         Kalshi marks mutually exclusive or not read yet, ("event|both|shard",
-        shard): both sides in one (ORDER_GROUP_EXCL_EVENT) -- or None: groups
-        off, a dry run, no side, a series the sweep breaker exempts
+        shard): both sides in one (ORDER_GROUP_EXCL_EVENT) -- or, for a series
+        ORDER_GROUP_SERIES lists, ("series:<SERIES>:<limit>|side|shard",
+        shard): the whole series' side in one (Jack 2026-12-19) -- or None:
+        groups off, a dry run, no side, a series the sweep breaker exempts
         (mentions), a market whose shard no read has named yet."""
         side = str(side or "").lower()
         if ORDER_GROUPS != "on" or not self.live or not ticker or \
@@ -45343,43 +45421,69 @@ class IncentiveMarketMaker:
         shard = self._ticker_shard.get(ticker)
         if shard is None:
             return None
+        ser = series_of(ticker)
+        lim = ORDER_GROUP_SERIES.get(ser)
+        if lim:
+            # ONE GROUP PER SERIES AND SIDE (ORDER_GROUP_SERIES): every state
+            # and every name of the series, on this side
+            return (f"{ORDER_GROUP_SERIES_KEY}{ser}:{int(lim)}|{side}|{int(shard)}",
+                    int(shard))
+        return self._og_event_key(ticker, side, int(shard))
+
+    def _og_event_key(self, ticker: str, side: str, shard: int) -> Tuple[str, int]:
+        """The event's key for a quote on `ticker`'s `side`: "event|side|shard",
+        or "event|both|shard" in an event Kalshi marks mutually exclusive or
+        has not been read yet (ORDER_GROUP_EXCL_EVENT)."""
         ev = self._event_of(ticker)
         if ORDER_GROUP_EXCL_EVENT == "on" and self._event_exclusive(ev) is not False:
             return f"{ev}|both|{int(shard)}", int(shard)
         return f"{ev}|{side}|{int(shard)}", int(shard)
 
-    def _og_for(self, ticker: str, side: str, now_ts: float) -> Optional[str]:
-        """The live group id for `ticker`'s event, `side` and shard, made on
-        first use (one create call). None = the order goes out without a
-        group, as before; a key whose create failed waits
-        ORDER_GROUP_RETRY_SECS. Never raises."""
+    def _og_keys(self, ticker: str, side: str) -> List[Tuple[str, int]]:
+        """The keys a quote may join, first choice first: _og_key's, then --
+        when that is a series' key -- its event's, which the order joins
+        while the series' group cannot be made or refuses orders."""
         k = self._og_key(ticker, side)
         if k is None:
-            return None
-        key, shard = k
-        gid = self._og.get(key)
-        if gid:
+            return []
+        if not k[0].startswith(ORDER_GROUP_SERIES_KEY):
+            return [k]
+        return [k, self._og_event_key(ticker, str(side or "").lower(), k[1])]
+
+    def _og_for(self, ticker: str, side: str, now_ts: float) -> Optional[str]:
+        """The live group id for `ticker`'s key (its series' and side's where
+        ORDER_GROUP_SERIES lists the series, else its event's), made on first
+        use (one create call). A key whose create failed, or whose group
+        refused an order for a reason other than its trigger, waits
+        ORDER_GROUP_RETRY_SECS: a series' orders join their events' groups
+        meanwhile, any other order goes out without a group, as before (None).
+        Never raises."""
+        for key, shard in self._og_keys(ticker, side):
+            gid = self._og.get(key)
+            if gid:
+                return gid
+            if self._og_fail_until.get(key, 0.0) > now_ts:
+                continue
+            limit = og_key_limit(key)
+            try:
+                resp = self.client.create_order_group(limit, exchange_index=shard)
+                gid = str((resp or {}).get("order_group_id") or "")
+                if not gid:
+                    raise ValueError(f"no order_group_id in {str(resp)[:120]}")
+            except Exception as e:  # noqa: BLE001 - the next key, else no group
+                self._og_st["create_failed"] += 1
+                self._og_fail_until[key] = now_ts + ORDER_GROUP_RETRY_SECS
+                log(f"{self.tag} ! order group create failed for {key} ({e}); its "
+                    f"orders go out without it for {ORDER_GROUP_RETRY_SECS / 60:.0f} min")
+                continue
+            self._og[key] = gid
+            self._og_rev[gid] = [key, shard]
+            self._og_used[gid] = now_ts
+            self._og_st["created"] += 1
+            self._sink("ws_ogroup", {"ev": "created", "ts": round(now_ts, 3), "key": key,
+                                     "group": gid, "limit": limit})
             return gid
-        if self._og_fail_until.get(key, 0.0) > now_ts:
-            return None
-        try:
-            resp = self.client.create_order_group(ORDER_GROUP_LIMIT, exchange_index=shard)
-            gid = str((resp or {}).get("order_group_id") or "")
-            if not gid:
-                raise ValueError(f"no order_group_id in {str(resp)[:120]}")
-        except Exception as e:      # noqa: BLE001 - the order goes out without one
-            self._og_st["create_failed"] += 1
-            self._og_fail_until[key] = now_ts + ORDER_GROUP_RETRY_SECS
-            log(f"{self.tag} ! order group create failed for {key} ({e}); its "
-                f"orders go out without one for {ORDER_GROUP_RETRY_SECS / 60:.0f} min")
-            return None
-        self._og[key] = gid
-        self._og_rev[gid] = [key, shard]
-        self._og_used[gid] = now_ts
-        self._og_st["created"] += 1
-        self._sink("ws_ogroup", {"ev": "created", "ts": round(now_ts, 3), "key": key,
-                                 "group": gid, "limit": ORDER_GROUP_LIMIT})
-        return gid
+        return None
 
     def _og_drop(self, gid: str, why: str, now_ts: float, triggered: bool,
                  ts_ms=None) -> None:
@@ -45412,7 +45516,7 @@ class IncentiveMarketMaker:
             self._og_st["triggered"] += 1
             key = self._og_rev[gid][0]
             log(f"{self.tag} ORDER GROUP TRIGGERED: {key} ({gid[:8]}) passed "
-                f"{ORDER_GROUP_LIMIT} contracts in 15 s; Kalshi cancelled its "
+                f"{og_key_limit(key)} contracts in 15 s; Kalshi cancelled its "
                 f"orders, the next ones open a fresh group")
             self._og_drop(gid, "triggered", now_ts, True, body.get("ts_ms"))
         except Exception as e:      # noqa: BLE001
@@ -63902,7 +64006,14 @@ class IncentiveMarketMaker:
                 live_groups=len(self._og), dead_pending=len(self._og_dead),
                 members=len(self._og_members), amended=len(self._og_amended),
                 excl_event=ORDER_GROUP_EXCL_EVENT,
-                both_groups=sum(1 for k in self._og if "|both|" in k))
+                both_groups=sum(1 for k in self._og if "|both|" in k),
+                series=dict(ORDER_GROUP_SERIES),
+                series_groups=sum(1 for k in self._og
+                                  if k.startswith(ORDER_GROUP_SERIES_KEY)),
+                series_members=sum(
+                    1 for g in self._og_members.values()
+                    if str((self._og_rev.get(g) or [""])[0]).startswith(
+                        ORDER_GROUP_SERIES_KEY)))
             out["fast_pull"] = dict(
                 self._pull_st, batch=PULL_BATCH,
                 tokens_per_sec=PULL_TOKENS_PER_SEC,
@@ -67370,6 +67481,11 @@ class IncentiveMarketMaker:
                   "both sides in one group (IMM_ORDER_GROUP_EXCL_EVENT=off: by side "
                   "everywhere); " if ORDER_GROUP_EXCL_EVENT == "on" else
                   "by side in every event (IMM_ORDER_GROUP_EXCL_EVENT=off); ")
+               + ("one group per side for the whole series, every event and "
+                  "name, at its own limit: "
+                  + ", ".join(f"{s} {n:,}" for s, n in sorted(ORDER_GROUP_SERIES.items()))
+                  + " contracts (IMM_ORDER_GROUP_SERIES=off: by event); "
+                  if ORDER_GROUP_SERIES else "")
                + f"mention series "
                f"and markets of unknown shard go without; ws_ogroup_<date>.jsonl; "
                f"amend audit every {ORDER_GROUP_AUDIT_SECS / 60:g} min; "
