@@ -137,10 +137,12 @@ numbers and never emailed, when the list's own timing explains it: the list was 
 USD_LIST_SETTLED_S ago, or an order on the side was placed before that write or within
 USD_PLACED_AFTER_S of it. Otherwise (a settled list, every order placed well after it) the
 contract breach stands: nothing about the list explains the size. That is what two bots at
-once looked like on 12/17: dollars alone would have confirmed it (two runs in a row) at
-13:12Z at the earliest; with this test it confirms at 05:42Z, as before. Swept over 12/11-12/19 (age 0-3,600 s,
-after 0-300 s): the same 48 two-bot keys confirm at 300 s and 0-120 s; 900 s loses ten of
-them and five minutes. Any other entry (no "usd_cap", or a released one) keeps the contract test. The caps
+once looked like from 05:00Z on 12/17. The recorded findings of 12/10-12/19 replayed through
+advance and count_day_sightings (which reproduce what the live audit confirmed): dollars
+alone first confirm it at 13:07Z, on 8 keys; with this test at 05:17Z, on 163 (206 before);
+12/18's 37 and 12/19's 2 go to none. Swept (age 0-1,800 s, after 0-300 s): 900 s keeps 120 of
+the 163 and 1,800 s 100, first at 05:42Z; 120 s adds 6-7; after 0 or 120 s reads the same at
+300 s. Any other entry (no "usd_cap", or a released one) keeps the contract test. The caps
 are the running bot's (its config_history row: code:MARKET_USD_CAP, code:MARKET_USD_CAP_SERIES),
 else its IMM_ env, else the $2,500 default with no series cap (stricter). A bot running
 with no $ cap (0) is judged in contracts. IMM_LIMITS_AUDIT_USD_BASIS=0 turns this off.
