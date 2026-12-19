@@ -83,7 +83,7 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 | `IMM_NAME_BID_CAP`, `_USD` | on, 100000 (7edf442, 12/04) |
 | `IMM_SHARD_CASH_FIT` | 0.9 (d8ff57a, live 11/30): a new order is sized to 90% of its shard's free cash; closes free |
 | `IMM_MARKET_USD_CAP` | 2500 (Jack 12/10: \$5k, then "Yes, \$2,500"): a market's orders, both sides together, add at most \$2,500 (closes of our position free); over it the rungs are cut by one fraction to rest the whole cap, never kept past it; 0 = off. A wave \$ step past it rests nothing more |
-| `IMM_MARKET_USD_CAP_SERIES` | the six FX pairs' and four Treasury yields' `*EVENT` series at 5000 (Jack 12/18): a series' own cap in place of `IMM_MARKET_USD_CAP`, `SERIES:USD,...` (at most 10,000); `""` = none; `IMM_MARKET_USD_CAP=0` turns every cap off. `market_usd_cap_of` is the most a market can reach; the bot's cut uses `market_usd_cap_now`: \$2,500 until the list entry's `usd_max` steps past it |
+| `IMM_MARKET_USD_CAP_SERIES` | the six FX pairs' and four Treasury yields' `*EVENT` series at 5000, the four coins' and `KXINXEVENT` at 3000 (Jack 12/18): a series' own cap in place of `IMM_MARKET_USD_CAP`, `SERIES:USD,...` (at most 10,000); `""` = none; `IMM_MARKET_USD_CAP=0` turns every cap off. `market_usd_cap_of` is the most a market can reach; the bot's cut uses `market_usd_cap_now`: \$2,500 until the list entry's `usd_max` steps past it |
 | `IMM_POLITICS_WAVES_OFF` | 1 (04182e0, 12/01): a news-driven Politics series is off every wave for good |
 | `IMM_NATNOM_FLOOR_ADJ_C`, `IMM_NATNOM_FLOOR_SLACK_FRAC` | -1.5 (launcher), 0.10 (eaabb82, 11/29) |
 | `IMM_TAPE_TRIGGER`, `IMM_TAPE_WAVE_MIN_CT`, `IMM_WAVE_BREAKER` | ab 100%, 200, on |
