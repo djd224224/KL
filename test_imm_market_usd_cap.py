@@ -139,25 +139,25 @@ class TestTheCut(unittest.TestCase):
 
 FX = "KXEURUSDEVENT-23DEC261100-T10475"
 Y10 = "KX10YRRATEEVENT-14JAN270845-T485"
-OWN_5K = {"KXEURUSDEVENT", "KXGBPUSDEVENT", "KXUSDJPYEVENT", "KXAUDUSDEVENT", "KXUSDCADEVENT",
-          "KXUSDMXNEVENT", "KX2YRRATEEVENT", "KX5YRRATEEVENT", "KX10YRRATEEVENT", "KX30YRRATEEVENT"}
+OWN_6K = {"KXEURUSDEVENT", "KXGBPUSDEVENT", "KXUSDJPYEVENT", "KXAUDUSDEVENT", "KXUSDCADEVENT", "KXUSDMXNEVENT"}
+OWN_5K = {"KX2YRRATEEVENT", "KX5YRRATEEVENT", "KX10YRRATEEVENT", "KX30YRRATEEVENT"}
 OWN_3K = {"KXBTCEVENT", "KXETHEVENT", "KXSOLEVENT", "KXHYPEEVENT", "KXINXEVENT"}
 
 
 class TestASeriesOwnCap(unittest.TestCase):
     """Jack 2026-12-18: "Yes", to "raise the limit to $5,000 a strike for the FX and Treasury
-    strikes only"; then "Crypto and s&p can go up to 3000 if necessary"."""
+    strikes only"; then "Crypto and s&p can go up to 3000 if necessary"; 12/19 "yes raise fx to 6000"."""
 
     def test_the_shipped_default(self):
-        self.assertEqual(imm.MARKET_USD_CAP_SERIES, {**{s: 5000.0 for s in OWN_5K}, **{s: 3000.0 for s in OWN_3K}})
+        self.assertEqual(imm.MARKET_USD_CAP_SERIES, {**{s: 6000.0 for s in OWN_6K}, **{s: 5000.0 for s in OWN_5K},
+                                                     **{s: 3000.0 for s in OWN_3K}})
         for t in ("KXINXEVENT-27JAN271015-T760000", "KXBTCEVENT-15JAN271015-T4250000", "KXHYPEEVENT-1-T30"):
             self.assertEqual(imm.market_usd_cap_of(t), 3000.0)
             with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True):
                 self.assertEqual(imm.market_usd_cap_now(t), 2500.0)            # "if necessary": until it steps
             with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": 5000.0}}, clear=True):
                 self.assertEqual(imm.market_usd_cap_now(t), 3000.0)
-        for t in (FX, Y10):
-            self.assertEqual(imm.market_usd_cap_of(t), 5000.0)
+        self.assertEqual((imm.market_usd_cap_of(FX), imm.market_usd_cap_of(Y10)), (6000.0, 5000.0))
         for t in (T, "KXGOLDEVENT-27JAN271500-T4400", "KXSILVEREVENT-27JAN271500-T60", "KXCOPPEREVENT-1-T5",
                   "KXBTCD-26DEC1917-T90000", "KXINX-26DEC18-T6000", "KXEURUSD-26DEC19-T1.1", "", None):
             # metals, elections, the crypto / S&P / FX dailies
@@ -173,7 +173,7 @@ class TestASeriesOwnCap(unittest.TestCase):
             self.assertEqual(imm.market_usd_cap_now(FX), 2500.0)              # no entry
             out, _ = market_usd_cap([Quote(FX, "bid", 87, 10000)])
             self.assertLessEqual(cost(out), 2500.0)
-        for u, want in ((None, 2500.0), (2000.0, 2500.0), (3000.0, 3000.0), (5000.0, 5000.0), (9000.0, 5000.0)):
+        for u, want in ((None, 2500.0), (2000.0, 2500.0), (3000.0, 3000.0), (5000.0, 5000.0), (9000.0, 6000.0)):
             with self.stepped(fx=u, t=u):
                 self.assertEqual(imm.market_usd_cap_now(FX), want)
                 self.assertEqual(imm.market_usd_cap_now(T), 2500.0)           # a step moves no other series

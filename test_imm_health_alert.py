@@ -1267,18 +1267,18 @@ class TestWaveTrims(unittest.TestCase):
             self.assertIs(ha.capped_fit(f), f)                 # cap off: as it was
 
     def test_cap_is_the_series_own(self):
-        """Jack 2026-12-18: $5,000 a strike on the FX and Treasury after-events ladders"""
+        """Jack 2026-12-18: $5,000 a strike on the FX and Treasury after-events ladders; FX $6,000 since 12/19"""
         self._cap_off.stop()
         fx, gold = "KXEURUSDEVENT-23DEC261100-T10475", "KXGOLDEVENT-23DEC261100-T4400"
-        for t, want in ((fx, 5000.0), (gold, 2500.0)):
+        for t, want in ((fx, 6000.0), (gold, 2500.0)):
             f = ha.parse_fit_line(self.line(self.T0, t, "BID", 10000, 2000, "80", shard=0, free=1778, cap=1600))
             self.assertEqual(ha.capped_fit(f)["want_usd"], want)
-        self.assertEqual(ha._own_caps([{"ticker": fx}, {"ticker": gold}]), {5000.0: {"KXEURUSDEVENT"}})
+        self.assertEqual(ha._own_caps([{"ticker": fx}, {"ticker": gold}]), {6000.0: {"KXEURUSDEVENT"}})
         body = ha._wave_trim_message(0, {"sides": {
             k: ha.capped_fit(ha.parse_fit_line(self.line(self.T0, t, "BID", 10000, 2000, "80", 0, 1778, 1600)))
             for k, t in (("a", fx), ("b", gold))}}, {0: 1778.0}, "now")
         text = "\n".join(str(x) for x in body)
-        self.assertIn("up to the $2,500 market cap ($5,000 here on KXEURUSDEVENT)", text)
+        self.assertIn("up to the $2,500 market cap ($6,000 here on KXEURUSDEVENT)", text)
         with mock.patch.object(ha, "MARKET_USD_CAP", 0.0):
             self.assertEqual(ha._market_cap_of(fx), 0.0)
             self.assertEqual(ha._own_caps([{"ticker": fx}]), {})

@@ -421,6 +421,11 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 
 `pvd_waves.bot_status` searched only the last 4 MB of the bot's day log for its start. Over 43 restarts (12/15-12/18) a start left that tail 18-37 min later; from then on the day log's FIRST start stood in, so `pace` and `resize` (the floor check runs on it) averaged in cycles from before the latest restart, up to their window. On 12/19 at 04:38Z, 45 min after the 03:53Z restart, 8 of 676 strikes read on the wrong side of \$1. The 15-min no-resize guard after a restart was never affected (the start is still in the tail then). Jack: "Yes fix pacing tool". Now the log is read backward until the latest start is found, however far back it is.
 
+## 12/19: FX strikes to \$6,000, and 7 released strikes no step looked at
+
+- 09:46Z: Treasury, crypto and S&P all at \$1+, 93 FX strikes under it. 75 sat at the \$5,000 most, pacing \$0.88-1.00 (median \$0.95; EUR 59, CAD 10, GBP 6). Modelled on each one's own share: 45 clear \$1 at \$5,500, 73 at \$6,000. Jack: "yes raise fx to 6000 and fix the 7 stuck".
+- The 7: the \$1,000 trim had cut them, the flip -> step took them to \$2,500, the most then, and they were released there. A released record was never the own-size step's, so when the most became \$5,000 nothing looked at them again: \$0.54-0.98 for hours with room to step. A ceiling raised mid-period has to reach what the old ceiling had already closed out.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

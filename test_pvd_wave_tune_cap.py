@@ -1120,6 +1120,83 @@ class CapTests(unittest.TestCase):
         self.assertTrue(L[R1]["usd_cap"]["own"])
         self.assertIn("1 taken from a cut that no longer binds", out)
 
+    def _stuck(self, *more, size=1000, mins_ago=240):
+        """R1 released at its $2,500 level mins_ago, then pacing $0.60; run once with a $6,000 series ceiling."""
+        ago = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cur = json.load(open(self.lst))
+        cur["markets"][R1]["size"] = size
+        self.was = {"period": cur["markets"][R1].get("period_start") or "wave-1104", "since": ago(300),
+                    "released": ago(mins_ago), "why": "at its $2,500 level, the most", "lvl": 2500.0, "steps": 3,
+                    "lvl_why": "$2,000 -> $2,500"}
+        cur["markets"][R1]["usd_cap"] = dict(self.was)
+        json.dump(cur, open(self.lst, "w"))
+        self.proj[R1] = 0.60
+        return self.run_tune(extra=self._st(*more))
+
+    def _st(self, *more):
+        return self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-max-series", "KXRPRESPRIMARY:6000", *more)
+
+    def test_a_released_strike_under_1_with_room_steps_again(self):
+        """Jack 2026-12-19, "fix the 7 stuck": released at $2,500, the most then; the most is $6,000 now"""
+        L, out = self._stuck()
+        u = L[R1]["usd_cap"]
+        self.assertTrue(u["own"])
+        self.assertNotIn("released", u)
+        self.assertNotIn("lvl", u)                                              # a fresh clock at its own size
+        self.assertEqual(u["paced"], self.was)                                  # its release rides along
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("under the $6,000 it can step to (taken from its release)", u["why"])
+        self.assertIn("0 taken from a cut that no longer binds, 1 taken from a release", out)
+        L2, out = self.run_tune(extra=self._st())                               # under 30 min: no step, no churn
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("from a release", out)
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._st())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)                         # $980 + $500, past its own 1,000
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1510, 1510))
+
+    def test_a_released_one_sided_strike_steps_on_the_side_it_rests(self):
+        """CAD 28JAN27 T14300: 5,550 listed a side, the bid alone resting ~$2,400. Both sides' listing is
+        past the most here; the side that rests is not."""
+        self._bid_only(8000)
+        L, _ = self._stuck(size=8000)                                           # bid $3,200, both $7,840
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self._one_back(L)
+        L, _ = self.run_tune(extra=self._st())
+        self.assertEqual(L[R1]["usd_cap"]["one"]["side"], "bid")
+        for _ in range(9):
+            self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+            for k in ("usd_max",):
+                if k in L[R1]:
+                    L[R1][k]["at"] = self.was["since"]
+            json.dump({"markets": L}, open(self.lst, "w"))
+            L, _ = self.run_tune(extra=self._st())
+            self._bid_only(L[R1].get("bid_size") or 8000)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 6000)                         # to the most, and no further
+        self.assertEqual(L[R1]["usd_max"]["usd"], 6000)
+
+    def test_a_released_strike_back_at_1_keeps_its_release(self):
+        L, _ = self._stuck()
+        self.proj[R1] = 1.02                                                    # $1 before a first step
+        L, _ = self.run_tune(extra=self._st())
+        self.assertEqual(L[R1]["usd_cap"], self.was)                            # released, level and all: not cut
+        self.assertNotIn("bid_size", L[R1])
+        self.proj[R1] = 0.95                                                    # under it again: a fresh clock again
+        L, _ = self.run_tune(extra=self._st())
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.assertEqual(L[R1]["usd_cap"]["paced"], self.was)
+
+    def test_a_released_strike_left_alone(self):
+        for kw, more in (({"size": 8000}, ()),                                  # $7,840 listed: no room to step
+                         ({"mins_ago": 20}, ()),                                # released 20 min ago: not judged yet
+                         ({}, ("--cap-usd-step-own-skip", "KXRPRESPRIMARY"))):  # out of scope
+            L, out = self._stuck(*more, **kw)
+            self.assertEqual(L[R1]["usd_cap"], self.was, (kw, more))
+            self.assertNotIn("from a release", out)
+        self.row[R1] = {"ustate": "unwinding"}                                  # not quoting to earn
+        L, _ = self._stuck()
+        self.assertEqual(L[R1]["usd_cap"], self.was)
+
     def test_own_only_limits_a_new_clock_too(self):
         self.proj[R1] = 0.80
         L, _ = self.run_tune(extra=self._ot("--cap-usd-step-own-only", "KXFOO"))

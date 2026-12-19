@@ -247,17 +247,18 @@ class EntryCollAtTheCap(unittest.TestCase):
             self.assertEqual(ps.entry_coll(live(6525.0, hard=True, cap=2250.0, lvl=4500.0)), 4500.0)
 
     def test_a_series_own_cap(self):
-        """Jack 2026-12-18: $5,000 on the FX and Treasury after-events strikes only"""
+        """Jack 2026-12-18: $5,000 on the FX and Treasury after-events strikes only; FX $6,000 since 12/19"""
         fx, gold = "KXEURUSDEVENT-23DEC261100-T10475", "KXGOLDEVENT-23DEC261100-T4400"
         env = {k: v for k, v in os.environ.items() if k != "PVD_SCAN_MARKET_CAP"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.multiple(ps, HARD_CUT=True, MARKET_CAP=2500.0):
             self.assertEqual((ps.market_cap_of(fx), ps.market_cap_of(gold), ps.market_cap_of("")),
-                             (5000.0, 2500.0, 2500.0))
-            self.assertEqual(ps.entry_coll({"coll_usd": 20790}, fx), 5000.0)
+                             (6000.0, 2500.0, 2500.0))
+            self.assertEqual(ps.market_cap_of("KX10YRRATEEVENT-14JAN270845-T485"), 5000.0)
+            self.assertEqual(ps.entry_coll({"coll_usd": 20790}, fx), 6000.0)
             self.assertEqual(ps.entry_coll({"coll_usd": 20790}, gold), 2500.0)
             now = datetime.now(timezone.utc)
             with mock.patch.multiple(ps, OWN_SERIES=("KXEURUSDEVENT", "KXGOLDEVENT"), SERIES_PREFIXES=None):
-                self.assertEqual(ps.own_live_collateral({fx: live(20790.0), gold: live(20790.0)}, now, {}), 7500.0)
+                self.assertEqual(ps.own_live_collateral({fx: live(20790.0), gold: live(20790.0)}, now, {}), 8500.0)
             with mock.patch.object(ps, "MARKET_CAP", 0.0):
                 self.assertEqual(ps.market_cap_of(fx), 0.0)                       # off is off everywhere
             with mock.patch.dict(os.environ, {"PVD_SCAN_MARKET_CAP": "1500"}), mock.patch.object(ps, "MARKET_CAP", 1500.0):

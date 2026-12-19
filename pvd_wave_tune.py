@@ -180,6 +180,11 @@ after --since, series in --series), idempotently:
                      market's own listing, and the own-size step left any market with a cut
                      record alone. --cap-usd-step-own-only SERIES[,...] limits the own-size step to
                      those series (w1111-w28: its presidential ones).
+                     A RELEASED market too (Jack 2026-12-19: "fix the 7 stuck"): released at the most,
+                     60+ min ago (--cap-usd-recut-min), pacing in that band, with what it rests listed
+                     under the most it can step to now. Its release rides along the same way. Why: 7
+                     FX strikes released at $2,500 sat at $0.54-0.98 for hours after the most became
+                     $5,000: no step looked at a released market again.
                      ONE SIDE (--cap-usd-step-own-one-side, Jack 2026-12-18/19: "allow up to $2.5k to
                      meet the payout floor", then "Yes" to a one-sided strike using the full $2,500 on
                      the side it can quote): a market that rests ONE side -- the other side's wall is
@@ -830,7 +835,7 @@ def main() -> int:
         n_alone = 0                           # (ONE SIDE) markets whose level is counted on the one side they rest
         n_pstep = n_plvl = n_pstep_room = 0    # (FLIP -> STEP) paced cuts stepped / held above --cap-usd / held by the name room
         n_own = n_ostep = n_ostep_room = 0     # (OWN-SIZE STEP) records held / stepped this run / held by the name room
-        n_otake = 0                            # (OWN-SIZE STEP TAKEOVER) paced cuts handed to it this run
+        n_otake = n_rtake = 0                  # (OWN-SIZE STEP TAKEOVER) paced cuts handed to it this run / of them, released
         usd_cut, ucap_snap = 0.0, {}
         n_poff = n_poff_new = n_poff_pend = n_poff_lift = 0
         n_poff_cap = 0                     # not judged: the $ cap holds them
@@ -1368,9 +1373,8 @@ def main() -> int:
                 own_prev_ = held_ and not rel_ and bool(uc_prev.get("own"))
                 # (ONE SIDE) the side that rests alone, held 10+ min: the level is counted on it
                 one_on_ = own_on_ and a.cap_usd_step_own_one_side
-                one_ = None
+                one_ = seen_ = None
                 if one_on_:
-                    seen_ = None
                     if rest_usd is not None and x_ is not None:
                         r_ = rest_usd.get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                         rb_, ra_ = float(r_["bid"][1]) > 0, float(r_["ask"][1]) > 0
@@ -1379,7 +1383,7 @@ def main() -> int:
                                      else "bid" if rb_ else "ask")
                     one_ = one_side(uc_prev.get("one") if held_ else None, seen_, now, stamp)
                     if x_ is not None and abs(float(x_.get("pos") or 0)) >= 1:
-                        one_ = None                 # it holds a position: its other side is its close
+                        one_ = seen_ = None         # it holds a position: its other side is its close
                 alone_ = one_.get("side") if one_ else None
                 po_off_ = bool(po_prev) and po_prev.get("period") == pk_ and isinstance(po_prev.get("pre"), dict)
                 earn_ = (x_ is not None and x_.get("est_src") == "bot" and bool(x_.get("active"))
@@ -1394,6 +1398,7 @@ def main() -> int:
                     if pr_ is not None:
                         uc_prev = dict(pr_, period=pk_)
                         own_prev_ = False
+                        rel_ = bool(uc_prev.get("released"))    # a released strike's record: released again
                     else:
                         held_ = own_prev_ = False
                         uc_prev = None
@@ -1463,8 +1468,12 @@ def main() -> int:
                     # own listing by the touch at or under its level, so it sits at its own size -- pacing
                     # in the own-size band is the own-size step's, on a fresh clock; its cut record rides
                     # along ("paced") and comes back if that clock is dropped
+                    # (RELEASED TOO, Jack 2026-12-19: "fix the 7 stuck") a strike released at the most its
+                    # level could reach kept that release for the period and no step ever looked at it again:
+                    # 7 FX strikes released at $2,500 sat at $0.54-0.98 after the most became $5,000. Judged
+                    # afresh, under $1 with what it rests listed under the most: the own-size step's too
                     take_ = False
-                    if (own_on_ and pstep_on_ and held_ and not rel_ and t in touch and earn_ and not po_off_
+                    if (own_on_ and pstep_on_ and (held_ or rel_) and t in touch and earn_ and not po_off_
                             and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under):
                         yb0_, ya0_ = touch[t][0], touch[t][1]
                         try:
@@ -1472,15 +1481,21 @@ def main() -> int:
                             ca0_ = (100.0 - ya0_) if 0 < ya0_ < 100 else 100.0 - float(e.get("ask_min") or 100)
                         except (TypeError, ValueError):
                             cb0_ = ca0_ = 0.0
-                        if alone_:                  # (ONE SIDE) its listing is the side that rests
-                            cb0_, ca0_ = (cb0_, 0.0) if alone_ == "bid" else (0.0, ca0_)
+                        # (ONE SIDE) its listing is the side that rests (a released record keeps no "one":
+                        # what rests now)
+                        side0_ = alone_ or (seen_ if rel_ and seen_ in ("bid", "ask") else None)
+                        if side0_:
+                            cb0_, ca0_ = (cb0_, 0.0) if side0_ == "bid" else (0.0, ca0_)
                         usd0_ = (side_n(e, "bid_size") * max(cb0_, 0.0) + side_n(e, "ask_size") * max(ca0_, 0.0)) / 100.0
-                        if 0 < usd0_ <= plv_ + 0.5:
+                        if (0 < usd0_ < smax(t) - 0.5) if rel_ else (0 < usd0_ <= plv_ + 0.5):
                             take_ = True
-                            paced_ = {k_: uc_prev[k_] for k_ in ("since", "lvl", "lvl_at", "steps", "lvl_why", "flips",
-                                                                 "rest_usd") if k_ in uc_prev}
-                            take_from_ = plv_
-                            held_ = pstep_on_ = p_hold_ = False
+                            paced_ = dict(rel_rec_) if rel_ else {
+                                k_: uc_prev[k_] for k_ in ("since", "lvl", "lvl_at", "steps", "lvl_why", "flips",
+                                                           "rest_usd") if k_ in uc_prev}
+                            take_from_ = (f"the ${smax(t):,.0f} it can step to (taken from its release)" if rel_
+                                          else f"its ${plv_:,.0f} cut level (taken from the cut)")
+                            n_rtake += rel_
+                            held_ = rel_ = pstep_on_ = p_hold_ = False
                             own_new_ = True
                             since_ = stamp
                             n_otake += 1
@@ -1698,8 +1713,7 @@ def main() -> int:
                         elif own_:
                             rec_["why"] = (f"{stamp}: " + (f"pacing ${proj_:.2f} " if proj_ is not None else "")
                                            + f"at its own ${usd_:,.0f} by the touch"
-                                           + (f", under its ${take_from_:,.0f} cut level (taken from the cut)"
-                                              if take_ else "")
+                                           + (f", under {take_from_}" if take_ else "")
                                            + f": own-size step clock from {rec_['lvl_at']} {a.note}").strip()
                         else:
                             rec_["why"] = (f"{stamp}: ${usd_:,.0f} by the touch, under ${cap_t:g}: "
@@ -1971,7 +1985,8 @@ def main() -> int:
                        + (f", not {', '.join(sorted(own_skip))}" if own_skip else "")
                        + (f", only {', '.join(sorted(own_only))}" if own_only else "")
                        + f"): {n_own} on it (clock or level), {n_ostep} stepped, {n_ostep_room} held by the name room, "
-                       + f"{n_otake} taken from a cut that no longer binds"
+                       + f"{n_otake - n_rtake} taken from a cut that no longer binds"
+                       + (f", {n_rtake} taken from a release" if n_rtake else "")
                        + (f", {n_alone} counted on the one side they rest" if a.cap_usd_step_own_one_side else "")
                        if a.cap_usd_step_own > 0 and a.cap_usd_step > 0 else "")
                     + (f"; limit steps to the series' own cap{smax_txt}: limit over ${a.limit_base:,.0f} on {n_lim} "
