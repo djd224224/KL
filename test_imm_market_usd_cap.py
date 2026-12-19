@@ -156,9 +156,37 @@ class TestASeriesOwnCap(unittest.TestCase):
                   "KXEURUSD-26DEC19-T1.1", "", None):                     # metals, S&P, crypto, elections, FX dailies
             self.assertEqual(imm.market_usd_cap_of(t), 2500.0, t)
 
+    def stepped(self, **usd):
+        return mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": u} for t, u in
+                                                 ((FX, usd.get("fx")), (Y10, usd.get("y10")), (T, usd.get("t")))}, clear=True)
+
+    def test_a_strike_keeps_2500_until_its_entry_steps(self):
+        """12/19 02:52Z: 42 strikes listing more than $2,500 of contracts went straight past it"""
+        with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True):
+            self.assertEqual(imm.market_usd_cap_now(FX), 2500.0)              # no entry
+            out, _ = market_usd_cap([Quote(FX, "bid", 87, 10000)])
+            self.assertLessEqual(cost(out), 2500.0)
+        for u, want in ((None, 2500.0), (2000.0, 2500.0), (3000.0, 3000.0), (5000.0, 5000.0), (9000.0, 5000.0)):
+            with self.stepped(fx=u, t=u):
+                self.assertEqual(imm.market_usd_cap_now(FX), want)
+                self.assertEqual(imm.market_usd_cap_now(T), 2500.0)           # a step moves no other series
+        with self.stepped(fx=3000.0), mock.patch.object(imm, "MARKET_USD_CAP", 0.0):
+            self.assertEqual(imm.market_usd_cap_now(FX), 0.0)                 # off is off
+        with self.stepped(fx=3000.0), mock.patch.object(imm, "MARKET_USD_CAP_SERIES", {"KXEURUSDEVENT": 1000.0}):
+            self.assertEqual(imm.market_usd_cap_now(FX), 1000.0)              # a series under the one cap: its own
+
+    def test_the_entrys_limit_reads(self):
+        for raw, want in (({"usd": 3000.0, "at": "x"}, 3000.0), (3500, 3500.0), ("4000", 4000.0), (None, None), ({}, None),
+                          ({"usd": None}, None), ("x", None), (-5, None), (0, None), (20000, None), (float("nan"), None)):
+            self.assertEqual(imm.pvd_usd_max({"usd_max": raw}), want, raw)
+        self.assertIsNone(imm.pvd_usd_max({}))
+        with open(imm.__file__, encoding="utf-8") as fh:
+            self.assertIn('"usd_max": pvd_usd_max(raw),', fh.read())          # the list loader carries it
+
     def test_each_market_is_cut_to_its_own(self):
         qs = [Quote(FX, "bid", 87, 10000), Quote(T, "bid", 5, 100000), Quote(Y10, "ask", 77, 9000)]
-        out, cuts = market_usd_cap(qs)                                    # $8,700, $5,000, $2,070
+        with self.stepped(fx=5000.0, y10=5000.0):
+            out, cuts = market_usd_cap(qs)                                # $8,700, $5,000, $2,070
         self.assertEqual([q.count for q in out], [int(10000 * 5000 / 8700), 50000, 9000])
         self.assertEqual([(t, round(w)) for t, w, _k in cuts], [(FX, 8700), (T, 5000)])
         for t, c in ((FX, 5000.0), (T, 2500.0), (Y10, 5000.0)):
@@ -166,7 +194,8 @@ class TestASeriesOwnCap(unittest.TestCase):
         self.assertGreater(cost(out, FX), 4999.0)
 
     def test_both_sides_count_together(self):
-        out, _ = market_usd_cap([Quote(FX, "bid", 40, 10000), Quote(FX, "ask", 60, 10000)])   # $4,000 + $4,000
+        with self.stepped(fx=5000.0):
+            out, _ = market_usd_cap([Quote(FX, "bid", 40, 10000), Quote(FX, "ask", 60, 10000)])   # $4,000 + $4,000
         self.assertLessEqual(cost(out), 5000.0)
         self.assertEqual([q.count for q in out], [6250, 6250])
 
@@ -195,7 +224,7 @@ class TestASeriesOwnCap(unittest.TestCase):
         bot = mock.Mock(tag="[IMM]", _mkt_cap_last={}, _mkt_cap_logged=0.0)
         bot.pnl.pos = {}
         lines = []
-        with mock.patch.object(imm, "log", lines.append):
+        with mock.patch.object(imm, "log", lines.append), self.stepped(fx=5000.0):
             out = IncentiveMarketMaker._market_usd_cap(
                 bot, [Quote(FX, "bid", 87, 10000), Quote(T, "bid", 5, 100000)], 1000.0)
         self.assertLessEqual(cost(out, FX), 5000.0)

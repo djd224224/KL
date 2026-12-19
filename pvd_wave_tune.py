@@ -670,6 +670,14 @@ def main() -> int:
     def smax(t_: str) -> float:
         """The most a market's $ level steps to: its series' own ceiling, else --cap-usd-step-max."""
         return smax_by.get(t_.split("-")[0], float(a.cap_usd_step_max))
+
+    def limit_of(t_: str, um_) -> float:
+        """(LIMIT STEPS) the $ the bot lets the market's orders add: its "usd_max", at least --cap-usd-step-max."""
+        try:
+            return min(smax(t_), max(float(a.cap_usd_step_max), float((um_ or {}).get("usd") or 0)))
+        except (TypeError, ValueError):
+            return float(a.cap_usd_step_max)
+    n_lstep = n_lim = 0
     smax_txt = "".join(f", ${c_:,.0f} on {'/'.join(sorted(s_ for s_, v_ in smax_by.items() if v_ == c_))}"
                        for c_ in sorted(set(smax_by.values())))
     # PER-MARKET $ CAP (--cap-usd-file, Jack 2026-12-04 "Yes, size up the 32" -- the 2028 wave's D
@@ -883,7 +891,7 @@ def main() -> int:
             # back, so every step below works on its own sizes; the cut is made again at the end.
             # Sizes changed since the cut (by hand, a resize) stand as they are.
             if "usd_cap" in e or a.cap_usd > 0:
-                ucap_snap[t] = json.dumps({k: e.get(k) for k in ("size", "bid_size", "ask_size", "usd_cap")},
+                ucap_snap[t] = json.dumps({k: e.get(k) for k in ("size", "bid_size", "ask_size", "usd_cap", "usd_max")},
                                           sort_keys=True)
             # PACE OFF (--pace-off): an off market gets the sizes it had before the off back first,
             # so every step below works on its own sizes; the off is made again last
@@ -903,6 +911,10 @@ def main() -> int:
                     n_poff_lift += 1
             uc_prev = e.pop("usd_cap", None)
             uc_prev = uc_prev if isinstance(uc_prev, dict) else None
+            um_prev = e.pop("usd_max", None)            # (LIMIT STEPS) its $ limit, this period's only
+            if not (isinstance(um_prev, dict) and um_prev.get("period") == (e.get("period_start") or "wave-1104")
+                    and smax(t) > a.cap_usd_step_max):
+                um_prev = None
             if uc_prev and isinstance(uc_prev.get("pre"), dict):
                 if all(e.get(k) == v for k, v in (uc_prev.get("set") or {}).items()):
                     for k, v in uc_prev["pre"].items():
@@ -1630,6 +1642,8 @@ def main() -> int:
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
                             new_lvl_ = min(smax(t), tgt_ + a.cap_usd_step)
+                            if olv_ is None and smax(t) > a.cap_usd_step_max and usd_ > limit_of(t, um_prev) + 0.5:
+                                new_lvl_ = tgt_     # it lists more than it may rest: its limit steps (LIMIT STEPS)
                             if (own_prev_ and earn_ and not po_off_ and oage_ >= 60.0 * a.cap_usd_step_min
                                     and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under
                                     and rest_usd is not None and usd_ > 0 and rnow_ >= 0.5 * tgt_
@@ -1714,6 +1728,44 @@ def main() -> int:
                         e["usd_cap"].pop("one", None)
                         if one_ and not e["usd_cap"].get("released"):
                             e["usd_cap"]["one"] = one_
+            # LIMIT STEPS (Jack 2026-12-18: "Yes", to $5,000 a strike on FX and Treasury, told that a strike steps
+            # $500 at a time and stops once it paces $1). On a series with its own step ceiling the bot rests a
+            # market at most --cap-usd-step-max until this entry's "usd_max" says more
+            # (incentive_mm.market_usd_cap_now). It follows the market's $ level; a market listing more than it
+            # may rest (its contracts, no level) steps here, the same step, clock and pace test: pacing under
+            # $1 on the bot's own read, resting 90%+ of the limit, flat. Never lowered inside a period.
+            if a.cap_usd > 0 and pin is None and a.cap_usd_step > 0 and smax(t) > a.cap_usd_step_max:
+                uc_ = e.get("usd_cap") if isinstance(e.get("usd_cap"), dict) else {}
+                lim_ = limit_of(t, um_prev)
+                um_ = dict(um_prev) if um_prev else None
+                try:
+                    lv_ = min(smax(t), float(uc_.get("lvl") or 0))
+                except (TypeError, ValueError):
+                    lv_ = 0.0
+                if lv_ > lim_ + 0.5:
+                    um_ = {"usd": lv_, "at": stamp, "period": pk_, "why": f"{stamp}: its level {a.note}".strip()}
+                elif (proj_ is not None and proj_ < a.cap_usd_step_under and x_.get("est_src") == "bot"
+                      and x_.get("active") and float(x_.get("rest_ct") or 0) > 0
+                      and abs(float(x_.get("pos") or 0)) < 1 and rest_usd is not None and lim_ < smax(t) - 0.5):
+                    sd_ = rest_usd.get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
+                    rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
+                    if rnow_ >= 0.9 * lim_:
+                        at_ = (um_ or {}).get("at") or uc_.get("lvl_at") or uc_.get("since") or stamp
+                        try:
+                            age_ = (now - ts(at_)).total_seconds()
+                        except (TypeError, ValueError):
+                            age_ = 0.0
+                        if age_ >= 60.0 * a.cap_usd_step_min:
+                            new_ = min(smax(t), lim_ + a.cap_usd_step)
+                            um_ = {"usd": new_, "at": stamp, "period": pk_,
+                                   "why": (f"{stamp}: pacing ${proj_:.2f}, resting ${rnow_:,.0f} of ${lim_:,.0f}: "
+                                           f"-> ${new_:,.0f} (at most ${smax(t):,.0f}) {a.note}").strip()}
+                            n_lstep += 1
+                        elif um_ is None:
+                            um_ = {"usd": lim_, "at": at_, "period": pk_, "why": f"{stamp}: step clock {a.note}".strip()}
+                if um_ is not None:
+                    e["usd_max"] = um_
+                    n_lim += float(um_["usd"]) > a.cap_usd_step_max + 0.5
             # PACE OFF (--pace-off, Jack 2026-12-03: "Standing rule"): last, after the $ cap
             if a.pace_off > 0 and pin is None:
                 pk_ = e.get("period_start") or "wave-1104"
@@ -1818,7 +1870,7 @@ def main() -> int:
         if ucap_snap:
             n_ucap_chg = sum(1 for t_, s_ in ucap_snap.items()
                              if json.dumps({k: (cur.get("markets") or {}).get(t_, {}).get(k)
-                                            for k in ("size", "bid_size", "ask_size", "usd_cap")},
+                                            for k in ("size", "bid_size", "ask_size", "usd_cap", "usd_max")},
                                            sort_keys=True) != s_)
         else:
             n_ucap_chg = 0
@@ -1907,7 +1959,8 @@ def main() -> int:
                        + (f", not {', '.join(sorted(own_skip))}" if own_skip else "")
                        + (f", only {', '.join(sorted(own_only))}" if own_only else "")
                        + f"): {n_own} on it (clock or level), {n_ostep} stepped, {n_ostep_room} held by the name room, "
-                       f"{n_otake} taken from a cut that no longer binds"
+                       + (f"limit over ${a.cap_usd_step_max:,.0f} on {n_lim} ({n_lstep} stepped), " if smax_by else "")
+                       + f"{n_otake} taken from a cut that no longer binds"
                        + (f", {n_alone} counted on the one side they rest" if a.cap_usd_step_own_one_side else "")
                        if a.cap_usd_step_own > 0 and a.cap_usd_step > 0 else "")
                     + own_why

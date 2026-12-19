@@ -648,6 +648,106 @@ class CapTests(unittest.TestCase):
         self.assertAlmostEqual(L[R1]["bid_size"] * 0.40, top, delta=0.5)
         self.assertIn(f"(to $2,500, $3,000 on {ser}", out)
 
+    def _limit(self, *more):
+        return self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-max", "500",
+                        "--cap-usd-step-max-series", R1.split("-")[0] + ":2000", *more)
+
+    def _lists_more_than_it_may_rest(self, rest=500.0, proj=0.40):
+        # 1,000 x 40c + 1,000 x 58c = $980 listed, the bot holds it at $500
+        self.proj[R1] = proj
+        self.rest[R1] = {"bid": [int(rest / 0.8), rest / 2], "ask": [int(rest / 1.16), rest / 2]}
+
+    def test_limit_steps_500_at_a_time_while_it_paces_under_1(self):
+        self._lists_more_than_it_may_rest()
+        L, out = self.run_tune(extra=self._limit())
+        self.assertEqual((L[R1]["usd_max"]["usd"], L[R1]["usd_cap"].get("lvl")), (500.0, None))     # the clock
+        self.assertIn("limit over $500 on 0 (0 stepped)", out)
+        sizes = (L[R1].get("bid_size"), L[R1].get("ask_size"), L[R1]["size"])
+        L, _ = self.run_tune(extra=self._limit())
+        self.assertEqual(L[R1]["usd_max"]["usd"], 500.0)                       # inside its 30 min
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at"); self._age(L)
+        L, out = self.run_tune(extra=self._limit())
+        self.assertEqual(L[R1]["usd_max"]["usd"], 1000.0)
+        self.assertIn("resting $500 of $500: -> $1,000 (at most $2,000)", L[R1]["usd_max"]["why"])
+        self.assertIn("limit over $500 on 1 (1 stepped)", out)
+        self.assertEqual((L[R1].get("bid_size"), L[R1].get("ask_size"), L[R1]["size"]), sizes)    # its sizes as they were
+        self.assertIsNone(L[R1]["usd_cap"].get("lvl"))
+
+    def test_limit_stops_at_1_dollar_and_is_kept(self):
+        self._lists_more_than_it_may_rest()
+        L, _ = self.run_tune(extra=self._limit())
+        self._age(L)
+        L, _ = self.run_tune(extra=self._limit())
+        self.assertEqual(L[R1]["usd_max"]["usd"], 1000.0)
+        self._lists_more_than_it_may_rest(rest=980.0, proj=1.05)
+        self._age(L)
+        for _ in range(2):
+            L, _ = self.run_tune(extra=self._limit())
+            self.assertEqual(L[R1]["usd_max"]["usd"], 1000.0)                  # paced: no step, and not taken back
+
+    def test_limit_holds_for_a_strike_already_at_1_dollar_or_not_filling_it(self):
+        for rest, proj in ((500.0, 1.10), (400.0, 0.40)):                      # paced / resting 80% of its limit
+            with self.subTest(rest=rest, proj=proj):
+                self._lists_more_than_it_may_rest(rest, proj)
+                for _ in range(2):
+                    L, _ = self.run_tune(extra=self._limit())
+                    self._age(L)
+                self.assertNotIn("usd_max", L[R1])
+
+    def test_limit_unknown_pace_failed_read_or_a_position_is_no_step(self):
+        self._lists_more_than_it_may_rest()
+        L, _ = self.run_tune(extra=self._limit())
+        for k, v in (("rest_fails", True), ("dash_up", False), ("pos", {R1: 5}), ("est_src", "model")):
+            with self.subTest(k=k):
+                old = getattr(self, k)
+                setattr(self, k, v)
+                self._age(L)
+                L, _ = self.run_tune(extra=self._limit())
+                self.assertEqual(L[R1]["usd_max"]["usd"], 500.0)
+                setattr(self, k, old)
+
+    def test_limit_follows_the_level_and_tops_at_the_ceiling(self):
+        self._alone()
+        got = []
+        L = self._live()
+        for _ in range(5):
+            self._back(L, R1, "since"); self._back(L, R1, "lvl_at"); self._age(L)
+            L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-max", "500",
+                                                "--cap-usd-step-max-series", R1.split("-")[0] + ":2000"))
+            got.append((L[R1]["usd_cap"]["lvl"], L[R1]["usd_max"]["usd"]))
+            self._bid_only(L[R1]["bid_size"])
+        self.assertEqual(got, [(900, 900), (1400, 1400), (1900, 1900), (2000, 2000), (2000, 2000)])
+
+    def test_limit_is_the_periods_and_goes_with_the_setting(self):
+        self._lists_more_than_it_may_rest()
+        L, _ = self.run_tune(extra=self._limit())
+        self._age(L)
+        L, _ = self.run_tune(extra=self._limit())
+        self.assertEqual(L[R1]["usd_max"]["usd"], 1000.0)
+        L2, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01"))    # no series ceiling: no limit record
+        self.assertNotIn("usd_max", L2[R1])
+        L[R1]["usd_max"]["period"] = "2026-11-01T00:00:00Z"                    # another period's: started over
+        self._put(L)
+        L, _ = self.run_tune(extra=self._limit())
+        self.assertEqual(L[R1]["usd_max"]["usd"], 500.0)
+
+    def _live(self):
+        with open(self.lst, encoding="utf-8") as fh:
+            return json.load(fh)["markets"]
+
+    def _put(self, L):
+        with open(self.lst, encoding="utf-8") as fh:
+            cur = json.load(fh)
+        cur["markets"].update(L)
+        with open(self.lst, "w", encoding="utf-8") as fh:
+            json.dump(cur, fh)
+
+    def _age(self, L):
+        """The limit's clock 31 min back, on the list."""
+        if isinstance(L[R1].get("usd_max"), dict):
+            L[R1]["usd_max"]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._put(L)
+
     def test_a_bad_series_step_ceiling_stops_the_tune(self):
         for bad in ("KXFOO:0", "KXFOO:10001", ":500", "KXFOO:nan"):
             with self.assertRaises(SystemExit):
