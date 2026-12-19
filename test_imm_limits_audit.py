@@ -496,6 +496,159 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual((cover["plain_path"], cover["listed"]), (1, 0))
 
 
+class TestUsdBasis(unittest.TestCase):
+    """DOLLAR BASIS (review R-261216-02; Jack 2026-12-17: "do 1,2, ...", 2026-12-19: "Do audit fix
+    and change reward ledger email"): an entry the wave tuner's $ cap sized is judged in the
+    dollars the bot caps, not the contracts the list says at this minute's price."""
+
+    T = "KXRPRESPRIMARY-28OR-RKHA"
+    FX = "KXEURUSDEVENT-27JAN270930-T10525"
+
+    def setUp(self):
+        self.k = knobs(usd_cap=2500.0, usd_cap_series={"KXEURUSDEVENT": 5000.0}, usd_basis=True,
+                       count_band=0.2, refresh_secs=1500)
+
+    def entry(self, written=None, **over):
+        written = written or T0 - timedelta(minutes=4)
+        e = dict(FULL, bid_size=55555, ask_size=0, flip_through=True, follow_book=True, kind="live",
+                 usd_cap={"pre": {"bid_size": None}, "set": {"bid_size": 55555}, "lvl": 1500.0,
+                          "since": z(written)})
+        e.update(over)
+        return e
+
+    def at(self, o, made):
+        return dict(o, created=z(made))
+
+    def ev(self, e, orders, pos=0.0, t=None, **k):
+        t = t or self.T
+        kk = dict(self.k, **k)
+        b, w, _ = A.evaluate(T0, cfg(waves={t: e}, k=kk), kk, orders, {t: pos})
+        return b, w
+
+    def test_the_12_16_shape_is_a_warning_with_both_numbers(self):
+        # 28OR-RKHA: 84,865 at 2.7c ($2,291) against a 55,555 list size, placed before the write
+        o = self.at(order(self.T, "bid", 2.7, 84865), T0 - timedelta(minutes=9))
+        b, w = self.ev(self.entry(), [o])
+        self.assertEqual(b, [])
+        self.assertEqual([(x["rule"], x["side"]) for x in w], [("inside_usd_cap", "bid")])
+        self.assertEqual((w[0]["post"], w[0]["cap"], w[0]["add_usd"], w[0]["cap_usd"]),
+                         (84865.0, 55555.0, 2291.36, 2500.0))
+        self.assertIn("$2,291 of its $2,500", w[0]["detail"])
+        self.assertIn("84865 > the list's 55555", w[0]["detail"])
+        # ...and in contracts, as before the change, a breach
+        b, _ = self.ev(self.entry(), [o], usd_basis=False)
+        self.assertEqual(rules(b), [("position_cap", "bid")])
+        self.assertNotIn("basis", b[0])
+
+    def test_over_the_dollars_breaches_whatever_the_list_says(self):
+        # two bots' bids at ~$2.4k each, inside a 200,000 list size and just re-listed
+        e = self.entry(bid_size=200000)
+        os_ = [self.at(order(self.T, "bid", 2.7, 88000, i), T0 - timedelta(minutes=9)) for i in ("a", "b")]
+        b, w = self.ev(e, os_)
+        self.assertEqual(rules(b), [("position_cap", "bid")])
+        self.assertEqual((b[0]["basis"], b[0]["add_usd"], b[0]["cap_usd"]), ("usd", 4752.0, 2500.0))
+        self.assertIn("$4,752 > $2,500 ($3,026 with the kept-rung band)", b[0]["detail"])
+        self.assertEqual([x for x in w if x["rule"] == "inside_usd_cap"], [])
+
+    def test_a_settled_list_keeps_the_contract_test(self):
+        # 12/17's two bots on a market under $2,500 together: 28AL-GNEW 15,000 vs 8,100 at 8.5c,
+        # the list 26 minutes old, the orders placed long after it
+        wr = T0 - timedelta(minutes=26)
+        e = self.entry(wr, bid_size=8100)
+        os_ = [self.at(order(self.T, "bid", 8.5, 7500, i), T0 - timedelta(minutes=2)) for i in ("a", "b")]
+        b, w = self.ev(e, os_)
+        self.assertEqual(rules(b), [("position_cap", "bid")])
+        self.assertNotIn("basis", b[0])
+        # one of the two placed before the bot could have read that write: explained
+        os_[0] = self.at(os_[0], wr + timedelta(seconds=A.USD_PLACED_AFTER_S))
+        b, w = self.ev(e, os_)
+        self.assertEqual((b, [x["rule"] for x in w]), ([], ["inside_usd_cap"]))
+        os_[0] = self.at(os_[0], wr + timedelta(seconds=A.USD_PLACED_AFTER_S + 1))
+        self.assertEqual(rules(self.ev(e, os_)[0]), [("position_cap", "bid")])
+        # an order whose time can't be read explains nothing
+        self.assertEqual(rules(self.ev(e, [dict(os_[0], created=""), os_[1]])[0]), [("position_cap", "bid")])
+
+    def test_the_lists_age_line(self):
+        o = [self.at(order(self.T, "bid", 8.5, 15000), T0 - timedelta(seconds=30))]
+        young = self.entry(T0 - timedelta(seconds=A.USD_LIST_SETTLED_S - 1), bid_size=8100)
+        old = self.entry(T0 - timedelta(seconds=A.USD_LIST_SETTLED_S), bid_size=8100)
+        self.assertEqual(self.ev(young, o)[0], [])
+        self.assertEqual(rules(self.ev(old, o)[0]), [("position_cap", "bid")])
+
+    def test_both_sides_count_together(self):
+        # 12/18's S&P strike: bid 2,943 at 35c + ask 14,690 at 90c = $2,499, inside; at 1.3x, past
+        e = self.entry(bid_size=1176, ask_size=5882)
+        mk = lambda m: [self.at(order(self.T, "bid", 35, 2943 * m, "a"), T0 - timedelta(minutes=60)),
+                        self.at(order(self.T, "ask", 90, 14690 * m, "b"), T0 - timedelta(minutes=60))]
+        b, w = self.ev(e, mk(1))
+        self.assertEqual((b, [x["rule"] for x in w]), ([], ["inside_usd_cap"] * 2))
+        b, _ = self.ev(e, mk(1.3))
+        self.assertEqual(rules(b), [("position_cap", "ask"), ("position_cap", "bid")])
+        self.assertEqual({f["add_usd"] for f in b}, {3248.77})
+
+    def test_the_tolerance_and_the_kept_rung_band(self):
+        e = self.entry(bid_size=10)
+        old, young = T0 - timedelta(hours=2), T0 - timedelta(minutes=9)
+        # $2,500 + 1% + $1 = $2,526; + the 20% band while every order is young: $3,026
+        for usd, made, want in ((2525, old, 0), (2527, old, 1), (3025, young, 0), (3027, young, 1)):
+            b, _ = self.ev(e, [self.at(order(self.T, "bid", 50, usd * 2), made)])
+            self.assertEqual(len(b), want, (usd, made))
+
+    def test_contracts_that_close_are_free(self):
+        a = lambda px, n, i="a": self.at(order(self.T, "ask", px, n, i), T0 - timedelta(hours=1))
+        self.assertEqual(A.adding_usd([], [a(40, 1000)], 1000.0), 0.0)
+        self.assertEqual(A.adding_usd([], [a(40, 1000)], 400.0), 360.0)       # 600 x 60c
+        # the cheapest ask closes first: 500 at 40c free, 500 at 90c add 10c each
+        self.assertEqual(A.adding_usd([], [a(90, 500, "b"), a(40, 500)], 500.0), 50.0)
+        b = lambda px, n, i="a": self.at(order(self.T, "bid", px, n, i), T0 - timedelta(hours=1))
+        # the dearest bid closes a short first
+        self.assertEqual(A.adding_usd([b(10, 500, "b"), b(60, 500)], [], -500.0), 50.0)
+        self.assertEqual(A.adding_usd([b(60, 500)], [], 0.4), 300.0)
+        # a closing ask beside a bid over the cap: the bid alone is the breach
+        e = self.entry(bid_size=10, ask_size=10)
+        hit, _ = self.ev(e, [b(50, 8000), a(60, 900, "c")], pos=1000.0)
+        self.assertEqual(rules(hit), [("position_cap", "bid")])
+
+    def test_a_series_own_cap_is_reached_in_steps(self):
+        o = lambda usd: [self.at(order(self.FX, "bid", 50, usd * 2), T0 - timedelta(hours=1))]
+        e = lambda **k: self.entry(bid_size=10, **k)
+        step = lambda v: {"usd_max": {"usd": v, "at": z(T0)}}
+        for usd, over, cap in ((4400, step(4500), None), (4600, step(4500), 4500.0),
+                               (4400, {}, 2500.0), (2400, {}, None),
+                               (5400, step(9000), 5000.0),            # never past the series' own
+                               (4400, {"usd_max": "x"}, 2500.0)):
+            b, _ = self.ev(e(**over), o(usd), t=self.FX)
+            self.assertEqual([f["cap_usd"] for f in b], [] if cap is None else [cap], (usd, over))
+        # a step on a series with no cap of its own does nothing
+        b, _ = self.ev(e(**step(4500)), [dict(x, ticker=self.T) for x in o(4400)])
+        self.assertEqual([f["cap_usd"] for f in b], [2500.0])
+
+    def test_other_entries_and_a_bot_with_no_dollar_cap_stay_in_contracts(self):
+        o = [self.at(order(self.T, "bid", 2.7, 84865), T0 - timedelta(minutes=9))]
+        e = self.entry()
+        rel = dict(e, usd_cap=dict(e["usd_cap"], released=z(T0 - timedelta(minutes=4))))
+        hand = {k: v for k, v in e.items() if k != "usd_cap"}
+        for ent, k in ((rel, {}), (hand, {}), (e, {"usd_cap": 0.0})):
+            b, w = self.ev(ent, o, **k)
+            self.assertEqual(rules(b), [("position_cap", "bid")])
+            self.assertEqual([x for x in w if x["rule"] == "inside_usd_cap"], [])
+
+    def test_the_caps_come_from_the_running_bot(self):
+        code = {"MARKET_USD_CAP": "2500.0", "MARKET_USD_CAP_SERIES": "{'KXEURUSDEVENT': 6000.0, 'KXINXEVENT': 3000.0}"}
+        got = A.usd_cap_knobs(code, {"IMM_MARKET_USD_CAP": "100"})
+        self.assertEqual((got["usd_cap"], got["usd_cap_series"], got["usd_basis"]),
+                         (2500.0, {"KXEURUSDEVENT": 6000.0, "KXINXEVENT": 3000.0}, True))
+        got = A.usd_cap_knobs({}, {"IMM_MARKET_USD_CAP": "1500", "IMM_MARKET_USD_CAP_SERIES": "kxa:4000, KXB:3000"})
+        self.assertEqual((got["usd_cap"], got["usd_cap_series"]), (1500.0, {"KXA": 4000.0, "KXB": 3000.0}))
+        got = A.usd_cap_knobs({}, {})
+        self.assertEqual((got["usd_cap"], got["usd_cap_series"]), (2500.0, {}))
+        self.assertEqual(A.usd_cap_knobs({"MARKET_USD_CAP": "0.0"}, {})["usd_cap"], 0.0)
+        for bad in ("{'KXA': ", "{'KXA': 'x'}", "KXA", "KXA:y", "[1]", "__import__('os')"):
+            self.assertEqual(A.parse_series_usd(bad), {}, bad)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_USD_BASIS": "0"}):
+            self.assertFalse(A.usd_cap_knobs(code, {})["usd_basis"])
+
+
 class TestWriteRace(unittest.TestCase):
     """Review R-261205-07 (Jack 2026-12-06: "do ... R-261205-07"). The audit's first evening
     recorded 4 breaches at 12/06 04:47:02Z, all one race: the wave tuner cut two bid sizes at
@@ -1159,6 +1312,28 @@ class TestRun(unittest.TestCase):
         self.assertEqual(rc4, 0)
         self.assertEqual(A.status(A.build_parser().parse_args(["status", "--status-dir", self.sd])), 0)
 
+    def test_the_run_reads_the_dollar_caps_from_the_bots_row(self):
+        made = T0 - timedelta(minutes=2, seconds=2)                    # raw_order's created_time
+        e = dict(FULL, size=300, bid_size=300, ask_size=0,
+                 usd_cap={"since": z(made + timedelta(seconds=30)), "set": {"bid_size": 300}})
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": AHEAD, "markets": {"KXA-1": e, "KXB-1": e}}, fh)
+        with open(os.path.join(self.sd, "config_history_2026-12-04.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"run_id": "r1", "mode": "LIVE", "ts": z(T0), "config": {
+                "IMM_PVD": "1", "code:MARKET_USD_CAP": 2500.0,
+                "code:MARKET_USD_CAP_SERIES": "{'KXB': 5000.0}"}}) + "\n")
+        k = FakeKalshi([raw_order("KXA-1", "bid", "0.0500", 40000, oid="a"),       # $2,000
+                        raw_order("KXB-1", "bid", "0.0500", 80000, oid="b")], [])  # $4,000, no step
+        for m in (5, 10):                      # (past the write grace: 90 s at T0)
+            A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=m), sender=self.sender)
+        r = self.rows()[-1]
+        self.assertEqual(r["usd_basis"], {"on": True, "cap": 2500.0, "series": 1})
+        self.assertEqual(r["new_confirmed"], ["position_cap|KXB-1|bid"])
+        self.assertEqual(r["findings"][0]["cap_usd"], 2500.0)
+        self.assertEqual(r["warn_rules"], {"inside_usd_cap": 1})
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("KXA-1", "".join(str(x) for x in self.sent[0]))
+
     def test_no_alert_flag_sends_nothing(self):
         k = FakeKalshi([raw_order("KXDPRESPRIMARY-28DC-WMOO", "ask", "0.0300", 120)], [])
         for m in (0, 5, 10):
@@ -1305,8 +1480,9 @@ class TestRun(unittest.TestCase):
         with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
             json.dump({"stop": AHEAD, "markets": {"KX-OK": dict(
                 FULL, bid_size=100, ask_size=300,
-                usd_cap={"since": "2026-12-04T12:09:30Z", "pre": {"bid_size": 300},
-                         "why": "2026-12-04T12:09:30Z: cut"})}}, fh)
+                # (the pacer's cut: a usd_cap one is judged in dollars, TestUsdBasis)
+                pace_off={"since": "2026-12-04T12:09:30Z", "pre": {"bid_size": 300},
+                          "set": {"bid_size": 100}, "why": "2026-12-04T12:09:30Z: cut"})}}, fh)
         k = FakeKalshi([raw_order("KX-OK", "bid", "0.0500", 300, oid="b")], [])
         A.run(self.args(), get=k, now=T0, sender=self.sender)
         A.run(self.args("--write-grace-secs", "0"), get=k, now=T0 + timedelta(seconds=1),
@@ -1859,7 +2035,27 @@ class TestBotSourceDrift(unittest.TestCase):
                           "IMM_CA_CHEAP_TRIAL", "IMM_CA_TRIAL_MAX_USD",
                           "IMM_LS_TRIAL", "IMM_LS_TRIAL_MAX_USD",
                           "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
-                          "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS"})
+                          "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS",
+                          "IMM_MARKET_USD_CAP", "IMM_MARKET_USD_CAP_SERIES"})
+
+    def test_the_market_dollar_cap(self):
+        """DOLLAR BASIS restates market_usd_cap, market_usd_cap_now and pvd_usd_max"""
+        for s in ('MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 2500.0))',
+                  '    "IMM_MARKET_USD_CAP_SERIES",',
+                  'return MARKET_USD_CAP_SERIES.get((ticker or "").split("-")[0].upper(), MARKET_USD_CAP)',
+                  'stepped = (PVD_MARKETS.get(ticker) or {}).get("usd_max") or 0.0',
+                  'return min(top, max(MARKET_USD_CAP, float(stepped)))',
+                  'v = float(v["usd"] if isinstance(v, dict) else v)',
+                  'return v if 0 < v <= 10000 else None',
+                  'long_left = int(math.floor(held + 1e-9)) if held >= 1 else 0',
+                  'short_left = int(math.floor(-held + 1e-9)) if held <= -1 else 0',
+                  'add = {i: max(0, int(quotes[i].count) - free[i]) * unit[i] for i in idx}',
+                  'if total <= cap + 1e-9:',
+                  'return (px if q.book_side == "bid" else 100.0 - px) / 100.0'):
+            self.has(s)
+        # the running bot's record carries both (the audit's first source)
+        self.assertRegex(self.src, r'"MARKET_USD_CAP",')
+        self.assertRegex(self.src, r'"MARKET_USD_CAP_SERIES",')
 
     def test_exchange_status_reading(self):
         """EXCHANGE CLOSED restates incentive_mm.exchange_status_paused"""

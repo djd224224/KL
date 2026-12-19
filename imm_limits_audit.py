@@ -34,7 +34,8 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
   side_off      a live wave entry's side sized 0 is OFF: that side closes only.
   position_cap  a live wave entry: position + resting bids <= bid_size x k, and
                 -position + resting asks <= ask_size x k, where
-                k = max_position / max(size, bid_size, ask_size).
+                k = max_position / max(size, bid_size, ask_size). An entry the wave tuner's
+                $ cap sized is judged in dollars instead (DOLLAR BASIS below).
   cheap_book    a live cheap-side book: its own side at its px or cheaper -- a whole-cent
                 px on a sub-penny book may move up inside its own cent (under px + 1c)
                 keeping the entry's dollars, (position + resting) x price <= size x px --
@@ -118,6 +119,31 @@ shows past the grace, and one placed AFTER the write still breaches: SBES 1,562 
 alerts either way.
 IMM_LIMITS_AUDIT_CHEAP_RACE=0 judges cheap-side sizes as before (the fields are still
 recorded); --write-grace-secs 0 turns both lists' races off.
+
+DOLLAR BASIS (review R-261216-02; Jack 2026-12-17: "do 1,2, ...", then 2026-12-19: "Do audit
+fix and change reward ledger email"). The bot's own limit on a market is dollars, not
+contracts: its orders together, both sides, may ADD at most MARKET_USD_CAP ($2,500), or on a
+series with its own cap (MARKET_USD_CAP_SERIES) as far as the entry's "usd_max" has stepped
+(incentive_mm.market_usd_cap / market_usd_cap_now). The wave tuner turns a $ level into the
+entry's bid_size / ask_size at the touch it reads, every 15 minutes, so on a market it sizes
+that way ("usd_cap", not released) the contract number moves with the price and the level
+while the bot is mid-cycle: on 12/18, 37 of the 38 breaches confirmed and emailed were
+position_cap, none resting over $2,500 -- 278 of the day's 370 findings were orders placed
+before the list shrank, read 2-5 minutes after it did. So such an entry breaches position_cap
+when its orders add more than the dollars the bot allows it (+ 1% and $1; + the kept-rung
+band while every order is young), whether or not it is inside its contract number. Past the
+contract number but inside the dollars, it is an inside_usd_cap WARNING, recorded with both
+numbers and never emailed, when the list's own timing explains it: the list was written under
+USD_LIST_SETTLED_S ago, or an order on the side was placed before that write or within
+USD_PLACED_AFTER_S of it. Otherwise (a settled list, every order placed well after it) the
+contract breach stands: nothing about the list explains the size. That is what two bots at
+once looked like on 12/17: dollars alone would have confirmed it (two runs in a row) at
+13:12Z at the earliest; with this test it confirms at 05:42Z, as before. Swept over 12/11-12/19 (age 0-3,600 s,
+after 0-300 s): the same 48 two-bot keys confirm at 300 s and 0-120 s; 900 s loses ten of
+them and five minutes. Any other entry (no "usd_cap", or a released one) keeps the contract test. The caps
+are the running bot's (its config_history row: code:MARKET_USD_CAP, code:MARKET_USD_CAP_SERIES),
+else its IMM_ env, else the $2,500 default with no series cap (stricter). A bot running
+with no $ cap (0) is judged in contracts. IMM_LIMITS_AUDIT_USD_BASIS=0 turns this off.
 
 EXCHANGE CLOSED (Jack 2026-12-10, of four "IMM LIMITS: ... breaches confirmed" emails at
 03:12-03:32 ET: "Yes, build it"). Kalshi closes 03:00-05:00 ET every Thursday (its standard
@@ -214,6 +240,7 @@ truncated read (prune: a file it could not delete), 4 a crash that couldn't even
 from __future__ import annotations
 
 import argparse
+import ast
 import gzip
 import hashlib
 import json
@@ -276,6 +303,14 @@ DAY_SIGHTINGS = 3                   # CONFIRM BY DAY: sightings of one key in an
 DAY_SIGHTING_TIMES = 12             # the sighting times kept per key (the last ones)
 EXCHANGE_STATUS_PATH = "/exchange/status"     # EXCHANGE CLOSED (incentive_mm.exchange_status_paused)
 WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
+# DOLLAR BASIS: what a market's adding dollars may read over its cap -- whole contracts and
+# the book's sub-cent prices against the bot's own rounding
+USD_TOL_FRAC = 0.01
+USD_TOL = 1.0
+# ...and past the contract number but inside the dollars: the list's timing explains it while
+# the list is younger than this, or an order on the side is no older than the write + this
+USD_LIST_SETTLED_S = 300.0
+USD_PLACED_AFTER_S = 120.0
 # CHEAP LIST WRITE (above): the cheap scan's record of every listing it wrote
 # (cheap_scan.write_list), beside the status dir; the tail read for its last two lines
 CHEAP_HISTORY = os.path.join("cheap-scan", "list_history.jsonl")
@@ -295,6 +330,8 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_PVD": "1",                          # PVD_ENABLE: == "1"
     "IMM_PVD_SIZE": "40",                    # PVD_SIZE
     "IMM_PVD_MAX_POSITION": "40",            # PVD_MAX_POSITION
+    "IMM_MARKET_USD_CAP": "2500.0",          # MARKET_USD_CAP: max(0, x); 0 = off (DOLLAR BASIS)
+    "IMM_MARKET_USD_CAP_SERIES": None,       # MARKET_USD_CAP_SERIES: read from the bot's record
     "IMM_PVD_ZERO_OFF": "1",                 # PVD_ZERO_OFF: != "0"
     "IMM_PVD_NO_LIMITS_OFF": "1",            # PVD_NO_LIMITS_OFF: != "0"
     "IMM_UNWIND_WAVES_EXEMPT_NEW": "1",      # UNWIND_WAVES_EXEMPT_NEW: != "0"
@@ -422,6 +459,35 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
                                               LS_TRIAL_HISTORY),
     }
     return k
+
+
+def parse_series_usd(v: Any) -> Dict[str, float]:
+    """{SERIES: $} of MARKET_USD_CAP_SERIES as the bot's config_history row holds it (a dict's
+    repr) or as its IMM_ env does ("SERIES:USD,..."); {} for anything else (no series cap: the
+    $2,500 is the stricter reading)."""
+    s = str(v or "").strip()
+    out: Dict[str, float] = {}
+    try:
+        pairs = (list(ast.literal_eval(s).items()) if s.startswith("{") else
+                 [p.split(":") for p in s.split(",") if p.strip()])
+        for ser, usd in pairs:
+            x = float(usd)
+            if math.isfinite(x) and x > 0 and str(ser).strip():
+                out[str(ser).strip().upper()] = x
+    except (ValueError, SyntaxError, TypeError, AttributeError):
+        return {}
+    return out
+
+
+def usd_cap_knobs(code: Dict[str, str], record: Dict[str, str]) -> Dict[str, Any]:
+    """DOLLAR BASIS: {"usd_cap", "usd_cap_series", "usd_basis"} as the running bot has them --
+    its config_history row's code:MARKET_USD_CAP(_SERIES), else its IMM_ env, else the bot's
+    $2,500 default and no series cap. 0 = the bot has no $ cap: nothing is judged in dollars."""
+    v = code.get("MARKET_USD_CAP", record.get("IMM_MARKET_USD_CAP"))
+    d = float(KNOBS["IMM_MARKET_USD_CAP"] or 0)
+    ser = code.get("MARKET_USD_CAP_SERIES", record.get("IMM_MARKET_USD_CAP_SERIES"))
+    return {"usd_cap": max(0.0, _f(v, d)), "usd_cap_series": parse_series_usd(ser),
+            "usd_basis": os.environ.get("IMM_LIMITS_AUDIT_USD_BASIS", "1").strip() != "0"}
 
 
 def bot_knob_record(status_dir: str) -> Tuple[Optional[dict], Dict[str, str]]:
@@ -603,6 +669,55 @@ def _entry_sizes(raw: dict, k: Dict[str, Any], no_limits: bool) -> Dict[str, Any
     return {"size": size, "bsize": bsize, "asize": asize, "off": off, "max_pos": max_pos}
 
 
+def entry_usd_max(raw: dict) -> Optional[float]:
+    """An entry's stepped $ limit, as incentive_mm.pvd_usd_max reads it (0 < $ <= 10,000)."""
+    v = raw.get("usd_max")
+    try:
+        x = float(v["usd"] if isinstance(v, dict) else v)
+    except (TypeError, ValueError, KeyError):
+        return None
+    return x if 0 < x <= 10000 else None
+
+
+def usd_cap_now(t: str, w: dict, k: Dict[str, Any]) -> float:
+    """DOLLAR BASIS: the dollars the bot lets `t`'s orders add now (market_usd_cap_now): the
+    market $ cap, or on a series with its own, higher one, as far as "usd_max" has stepped.
+    0 = no cap."""
+    base = float(k.get("usd_cap") or 0.0)
+    if base <= 0:
+        return 0.0
+    top = float((k.get("usd_cap_series") or {}).get(series_of(t).upper(), base))
+    return top if top <= base else min(top, max(base, float(w.get("usd_max") or 0.0)))
+
+
+def adding_usd(bids: List[dict], asks: List[dict], pos: float) -> float:
+    """DOLLAR BASIS: what a market's resting orders would add in dollars, both sides together,
+    as incentive_mm.market_usd_cap counts it: a bid's YES price, an ask's 100 - YES, with the
+    contracts that close the position free (an ask up to a long, the cheapest ask first; a bid
+    up to a short, the dearest bid first)."""
+    usd = 0.0
+    for os_, left, asc in ((asks, math.floor(pos + 1e-9) if pos >= 1 else 0, True),
+                           (bids, math.floor(-pos + 1e-9) if pos <= -1 else 0, False)):
+        for o in sorted(os_, key=lambda o: o["yes_c"] if asc else -o["yes_c"]):
+            free = min(o["n"], left)
+            left -= free
+            usd += (o["n"] - free) * (100.0 - o["yes_c"] if asc else o["yes_c"]) / 100.0
+    return usd
+
+
+def list_timing_explains(w: dict, os_: List[dict], now_ts: float) -> bool:
+    """DOLLAR BASIS: True when the bot may rest other contracts than the list now says because
+    of when the list was written: under USD_LIST_SETTLED_S ago, or an order on the side was
+    placed before that write or within USD_PLACED_AFTER_S of it (the bot had not read it yet).
+    False with no write time, or an order whose time can't be read."""
+    wts = w.get("written")
+    made = [parse_iso_utc(o.get("created")) for o in os_]
+    if wts is None or any(d is None for d in made):
+        return False
+    return (now_ts - wts < USD_LIST_SETTLED_S
+            or any(d.timestamp() <= wts + USD_PLACED_AFTER_S for d in made))
+
+
 def load_wave_list(doc: Optional[dict], k: Dict[str, Any], file_mtime: Optional[float] = None
                    ) -> Tuple[Dict[str, dict], Dict[str, str]]:
     """(entries the bot loads, {ticker: why} for entries it skips), as load_pvd_markets.
@@ -637,7 +752,11 @@ def load_wave_list(doc: Optional[dict], k: Dict[str, Any], file_mtime: Optional[
             continue
         wa = parse_iso_utc(raw.get("wave_added"))
         written, pre = entry_written(raw, file_mtime)
+        uc = raw.get("usd_cap")
         out[t] = dict(_entry_sizes(raw, k, no_limits), stop=stop, no_limits=no_limits,
+                      # DOLLAR BASIS: sized by the tuner's $ cap now, and its stepped $ limit
+                      usd_sized=isinstance(uc, dict) and bool(uc) and not uc.get("released"),
+                      usd_max=entry_usd_max(raw),
                       wave_added=wa.timestamp() if wa else None,
                       # pvd_side_sizes: the reducing side rests its size + the position
                       # (flip_through), or max(its size, the position) (flip_to_flat too)
@@ -1261,6 +1380,11 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
             # POSITION CAP (the quote loop's pvd room: long to bid_size x k, short to
             # ask_size x k)
             kk = w["max_pos"] / max(w["size"], w["bsize"], w["asize"], 1)
+            # DOLLAR BASIS: the market's adding dollars against what the bot allows it
+            ucap = usd_cap_now(t, w, k) if k.get("usd_basis") and w.get("usd_sized") else 0.0
+            uadd = adding_usd(bids, asks, pos) if ucap > 0 else 0.0
+            umax = ucap * (1.0 + USD_TOL_FRAC + band(allo)) + USD_TOL
+            uover = ucap > 0 and uadd > umax
             for side, os_, cap, held in (("bid", bids, w["bsize"] * kk, pos),
                                          ("ask", asks, w["asize"] * kk, -pos)):
                 if not os_ or side in w["off"]:
@@ -1269,7 +1393,35 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
                 post = held + n
                 b = band(os_)
                 allowed = cap + max(0.0, cap - held) * b
-                if post <= allowed + tol:
+                over = post > allowed + tol
+                if ucap > 0:
+                    # (a side that only closes adds nothing: not the side over the $ cap)
+                    adds = adding_usd(bids if side == "bid" else [], asks if side == "ask" else [], pos)
+                    if uover and adds > 1e-9:
+                        hit.append(_finding("position_cap", t, side, os_, pos,
+                                            f"resting past the market's dollar cap: its orders add "
+                                            f"${uadd:,.0f} > ${ucap:,.0f}"
+                                            + (f" (${umax:,.0f} with the kept-rung band)" if band(allo) else "")
+                                            + f", this side ${adds:,.0f}; {n:g} resting "
+                                            f"({_orders_brief(os_)}), held {pos:g}; list size "
+                                            f"{w['bsize'] if side == 'bid' else w['asize']}",
+                                            cap=round(cap, 4), post=round(post, 4), basis="usd",
+                                            add_usd=round(uadd, 2), cap_usd=round(ucap, 2),
+                                            **bot_size_of(w, os_, w["bsize"] if side == "bid" else w["asize"],
+                                                          "bsize" if side == "bid" else "asize")))
+                        continue
+                    if over and list_timing_explains(w, os_, now_ts):
+                        warns.append(_finding("inside_usd_cap", t, side, os_, pos,
+                                              f"{'long' if side == 'bid' else 'short'} after fills {post:g} > "
+                                              f"the list's {cap:g}, but the market's orders add "
+                                              f"${uadd:,.0f} of its ${ucap:,.0f}; {n:g} resting "
+                                              f"({_orders_brief(os_)}), held {pos:g}",
+                                              cap=round(cap, 4), post=round(post, 4), basis="usd",
+                                              add_usd=round(uadd, 2), cap_usd=round(ucap, 2),
+                                              **bot_size_of(w, os_, w["bsize"] if side == "bid" else w["asize"],
+                                                            "bsize" if side == "bid" else "asize")))
+                        continue
+                if not over:
                     continue
                 hit.append(_finding("position_cap", t, side, os_, pos,
                                     f"{RULE_TEXT['position_cap']}: {'long' if side == 'bid' else 'short'} "
@@ -1519,12 +1671,15 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     meta, record = bot_knob_record(sd)
     k = resolve_knobs(record, sd)
     # WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it
-    k["unwind_full_c"], k["unwind_full_how"] = unwind_full_knob(
-        bot_code_knobs(meta), record, read_bot_source())
+    code = bot_code_knobs(meta)
+    k["unwind_full_c"], k["unwind_full_how"] = unwind_full_knob(code, record, read_bot_source())
+    k.update(usd_cap_knobs(code, record))        # DOLLAR BASIS
     row: Dict[str, Any] = {"ts": iso_z(now_ts), "ok": False, "err": None,
                            "bot_config": (meta or {}).get("run_id"),
                            "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record},
-                           "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]}}
+                           "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]},
+                           "usd_basis": {"on": bool(k["usd_basis"] and k["usd_cap"] > 0),
+                                         "cap": k["usd_cap"], "series": len(k["usd_cap_series"])}}
     err = None
     truncated = False
     stage = "read"
