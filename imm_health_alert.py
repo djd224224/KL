@@ -393,8 +393,11 @@ def save_state(d: dict) -> None:
 CREDITS_PATH = os.path.join(STATUS_DIR, "reward_credits.csv")
 # 8, not 3 (review R-261209-06; Jack 2026-12-10: "do the housekeeping"): the statement is
 # pasted about once a week, so at 3 the alert fired every Thursday to Saturday by design (twice in
-# the 5 days to 12/09) and meant nothing. At 8 it fires only when a whole week's paste is missed.
-CREDIT_STALE_DAYS = 8
+# the 5 days to 12/09) and meant nothing. At 8 it fired only when a whole week's paste was missed.
+# 30 since 2026-12-19 (review R-261209-06 again; Jack: "Do audit fix and change reward ledger
+# email"): he is not to be asked for the statement any more (12/18), so the email states the
+# ledger's age and what it means, asks for nothing, and waits until the ledger is a month old.
+CREDIT_STALE_DAYS = 30
 
 
 def check_credit_staleness(alerter, state: dict, now: str) -> None:
@@ -426,24 +429,21 @@ def check_credit_staleness(alerter, state: dict, now: str) -> None:
         behind = (today - datetime.strptime(latest, "%Y-%m-%d").date()).days
         if behind <= CREDIT_STALE_DAYS:
             if state.pop("credit_alert_date", None):
-                log(f"credit ledger current again (latest {latest})")
+                log(f"credit ledger inside its {CREDIT_STALE_DAYS}-day bar (latest {latest})")
             return
         if state.get("credit_alert_date") == today.isoformat():
             return                       # already warned today
         state["credit_alert_date"] = today.isoformat()
         log(f"! credit ledger {behind}d stale (latest {latest})")
         alerter.send_message(
-            f"The IMM reward-credit ledger is {behind} days stale as of {now}.\n\n"
+            f"The IMM reward-credit ledger is {behind} days old as of {now}. Nothing to do: "
+            f"this is how far back the last check against paid rewards goes.\n\n"
             f"  Latest credit in reward_credits.csv: {latest}\n"
             f"  File: {CREDITS_PATH}\n\n"
-            f"Kalshi has no credits API, so this ledger only grows when the "
-            f"rewards statement is pasted in by hand. While it is stale the "
-            f"digest and the reward calibration keep reconciling against old "
-            f"data and the realization factor drifts silently — nothing else "
-            f"fails visibly.\n\n"
-            f"To refresh: open the Kalshi rewards page, select all, paste into "
-            f"a text file, then run\n\n"
-            f"  python imm_reward_recon.py --statement \"<that file>\"\n",
+            f"Reward figures since then are the bot's own estimates. The factor "
+            f"that turns them into paid dollars (paid over estimated) still rests "
+            f"on credits up to that date, so the digest and the reward calibration "
+            f"may drift from what Kalshi pays. Quoting is not affected.\n",
             subject=f"IMM reward ledger {behind}d stale")
     except Exception as e:
         log(f"! credit staleness check failed ({e}); continuing")

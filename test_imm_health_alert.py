@@ -1469,8 +1469,9 @@ class FallbackBreakerTests(unittest.TestCase):
 
 
 class CreditStalenessTests(unittest.TestCase):
-    """R-261209-06 (Jack 2026-12-10: "do the housekeeping"): the rewards statement is pasted
-    about weekly, so the ledger alerts only when a whole week is missed, not every Thursday."""
+    """R-261209-06 (Jack 2026-12-10: "do the housekeeping"; 2026-12-19: "Do audit fix and
+    change reward ledger email"): the email states the ledger's age once it is over 30 days,
+    and asks for nothing (Jack 12/18: never ask for a rewards statement paste)."""
 
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -1482,23 +1483,42 @@ class CreditStalenessTests(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8", newline="") as fh:
             fh.write("credit_date,amount\n" + f"{(today - timedelta(days=days_behind)).isoformat()},1.00\n")
         sent = []
+        self.texts = []
+        texts = self.texts
 
         class Alerter:
             def send_message(self, text, subject=None, **kw):
                 sent.append(subject)
+                texts.append(text)
 
         with mock.patch.object(ha, "CREDITS_PATH", self.path), mock.patch.object(ha, "log", lambda *a, **k: None):
             ha.check_credit_staleness(Alerter(), {} if state is None else state, "now")
         return sent
 
-    def test_a_week_behind_is_quiet_past_eight_days_alerts(self):
-        self.assertEqual(ha.CREDIT_STALE_DAYS, 8)
-        self.assertEqual(self.subjects(4), [])          # 12/09's case: 4 days behind, alerted at 3
-        self.assertEqual(self.subjects(8), [])
-        self.assertEqual(self.subjects(9), ["IMM reward ledger 9d stale"])
+    def test_a_month_behind_is_quiet_past_thirty_days_alerts(self):
+        self.assertEqual(ha.CREDIT_STALE_DAYS, 30)
+        self.assertEqual(self.subjects(13), [])         # 12/18's case: 13 days behind, alerted at 8
+        self.assertEqual(self.subjects(30), [])
         st = {}
-        self.assertEqual(self.subjects(9, st), ["IMM reward ledger 9d stale"])
-        self.assertEqual(self.subjects(9, st), [])      # once a day
+        self.assertEqual(self.subjects(31, st), ["IMM reward ledger 31d stale"])
+        self.assertEqual(self.subjects(31, st), [])     # once a day
+
+    def test_the_email_states_the_age_and_asks_for_nothing(self):
+        self.subjects(31)
+        body = self.texts[0]
+        latest = (datetime.now(timezone.utc).date() - timedelta(days=31)).isoformat()
+        self.assertIn("31 days old", body)
+        self.assertIn(latest, body)
+        self.assertIn("Nothing to do", body)
+        for ask in ("paste", "statement", "imm_reward_recon", "To refresh", "rewards page"):
+            self.assertNotIn(ask.lower(), body.lower())
+        self.assertIn("estimates", body)                # what the age means for the numbers
+
+    def test_the_alert_already_sent_today_clears_under_the_new_bar(self):
+        st = {"credit_alert_date": "2026-12-19"}        # the live state when the bar moved 8 -> 30
+        self.assertEqual(self.subjects(13, st), [])
+        self.assertNotIn("credit_alert_date", st)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
