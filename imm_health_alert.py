@@ -365,6 +365,25 @@ def probe():
         return False, "TASK STATE UNREAD", base + (
             " (no bot log line found)" if log_age is None
             else f" (task state unread; the bot last logged {log_age:.0f}s ago)")
+    if state == "Ready" and LOG_ALIVE_SECS > 0:
+        # A TASK THAT READS READY OVER A BOT STILL WRITING ITS LOG IS NOT DOWN
+        # (review R-261217-11; Jack 2026-12-19: "Do 1,2"). From 12/17 22:04Z the
+        # task read Ready while its launcher (started 2 s after the task's last
+        # run) kept supervising the bot: Task Scheduler had stopped tracking the
+        # chain at the elevated restart. This probe then wrote "DOWN -- task
+        # Ready -- ... (launcher exited)" every five minutes for two days (288
+        # lines on 12/18 against 997 clean cycles, 0 dark minutes), so a real
+        # outage would have changed nothing in the log or the inbox. A Ready task
+        # is now checked against the bot's own log, as an empty pid and an unread
+        # state are above: a python that logged inside LOG_ALIVE_SECS is running,
+        # and the line says UNKNOWN (what holds the bot up is not the task); a
+        # silent one pages as before. Disabled and Queued are judged as before.
+        # IMM_HEALTH_LOG_ALIVE_SECS=0 restores the old reading.
+        log_age = bot_log_age_secs()
+        if log_age is not None and log_age <= LOG_ALIVE_SECS:
+            return True, "UNKNOWN", base + (f" (task reads Ready, yet the bot logged "
+                                            f"{max(0.0, log_age):.0f}s ago: its launcher "
+                                            f"is not running under the task)")
     if state != "Running":
         return False, f"task {state}", base + " (launcher exited)"
     if age > STALE_MIN:

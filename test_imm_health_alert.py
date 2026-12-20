@@ -292,13 +292,14 @@ class ProbeUnreadTaskState(_ProbeFixture):
         self.assertFalse(ok)
         self.assertEqual(headline, "TASK STATE UNREAD")
 
-    def test_a_state_that_reads_ready_is_judged_as_before(self):
+    def test_a_state_that_reads_disabled_or_queued_is_judged_as_before(self):
         self._log((5, "[IMM] still logging"))
-        with self._ps_as("165928", "Ready"):
-            ok, headline, detail = ha.probe()
-        self.assertFalse(ok)
-        self.assertEqual(headline, "task Ready")
-        self.assertIn("launcher exited", detail)
+        for state in ("Disabled", "Queued"):
+            with self._ps_as("165928", state):
+                ok, headline, detail = ha.probe()
+            self.assertFalse(ok, state)
+            self.assertEqual(headline, f"task {state}")
+            self.assertIn("launcher exited", detail)
 
     def test_the_kill_switch_restores_the_old_reading(self):
         self._log((5, "[IMM] fine"))
@@ -306,6 +307,77 @@ class ProbeUnreadTaskState(_ProbeFixture):
             ok, headline, detail = ha.probe()
         self.assertFalse(ok)
         self.assertEqual(headline, "task ")
+        self.assertIn("launcher exited", detail)
+
+
+class ProbeReadyTaskLiveBot(_ProbeFixture):
+    """A TASK THAT READS READY OVER A BOT STILL WRITING ITS LOG IS NOT DOWN
+    (review R-261217-11; Jack 2026-12-19: "Do 1,2"): 288 "DOWN -- task Ready --
+    pid=195392 task=Ready heartbeat=0.6m (launcher exited)" lines on 12/18
+    while the bot ran 997 cycles with 0 dark minutes. The launcher was up; the
+    task had stopped tracking it."""
+
+    _log = ProbeProcessReadConfirmed._log
+    _ps_as = ProbeUnreadTaskState._ps_as
+
+    def setUp(self):
+        super().setUp()
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(_status(age_min=0.6))                   # as on 12/18
+
+    def test_the_12_18_shape_reads_unknown_not_down(self):
+        self._log((240, "[IMM] earlier"), (20, "[IMM] cycle 512 done"))
+        with self._ps_as("195392", "Ready"):
+            ok, headline, detail = ha.probe()
+        self.assertTrue(ok, detail)
+        self.assertEqual(headline, "UNKNOWN")
+        self.assertRegex(detail, r"task reads Ready, yet the bot logged (19|20|21)s ago")
+        self.assertIn("pid=195392 task=Ready heartbeat=0.6m", detail)
+        self.assertNotIn("launcher exited", detail)
+
+    def test_a_ready_task_over_a_silent_bot_still_pages(self):
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"))
+        with self._ps_as("195392", "Ready"):
+            ok, headline, detail = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task Ready")
+        self.assertIn("launcher exited", detail)
+
+    def test_right_at_the_line(self):
+        self._log((ha.LOG_ALIVE_SECS - 10, "[IMM] slow cycle"))
+        with self._ps_as("195392", "Ready"):
+            self.assertTrue(ha.probe()[0])
+        self._log((ha.LOG_ALIVE_SECS + 10, "[IMM] slow cycle"))
+        with self._ps_as("195392", "Ready"):
+            self.assertFalse(ha.probe()[0])
+
+    def test_a_ready_task_with_no_bot_log_still_pages(self):
+        with self._ps_as("195392", "Ready"):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task Ready")
+
+    def test_the_launchers_own_lines_are_not_the_bot(self):
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"), (3, "launcher: bot exited 1"))
+        with self._ps_as("195392", "Ready"):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task Ready")
+
+    def test_a_ready_task_with_no_python_is_process_gone(self):
+        # the real outage: the launcher AND the bot are gone
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"))
+        with self._ps_as("", "Ready"):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "PROCESS GONE")
+
+    def test_the_kill_switch_restores_the_old_reading(self):
+        self._log((5, "[IMM] fine"))
+        with self._ps_as("195392", "Ready"), mock.patch.object(ha, "LOG_ALIVE_SECS", 0.0):
+            ok, headline, detail = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task Ready")
         self.assertIn("launcher exited", detail)
 
 
