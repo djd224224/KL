@@ -1279,6 +1279,11 @@ class TestWaveTrims(unittest.TestCase):
             for k, t in (("a", fx), ("b", gold))}}, {0: 1778.0}, "now")
         text = "\n".join(str(x) for x in body)
         self.assertIn("up to the $2,500 market cap ($6,000 here on KXEURUSDEVENT)", text)
+        # close to $1 the tuner steps a strike past its series' own (Jack 2026-12-19: "up to 8k")
+        import incentive_mm as imm
+        for usd, want in ((7500.0, 7500.0), (3000.0, 6000.0)):
+            with mock.patch.dict(imm.PVD_MARKETS, {fx: {"usd_max": usd}, gold: {"usd_max": usd}}, clear=True):
+                self.assertEqual((ha._market_cap_of(fx), ha._market_cap_of(gold)), (want, 2500.0))
         with mock.patch.object(ha, "MARKET_USD_CAP", 0.0):
             self.assertEqual(ha._market_cap_of(fx), 0.0)
             self.assertEqual(ha._own_caps([{"ticker": fx}]), {})

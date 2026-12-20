@@ -123,7 +123,8 @@ recorded); --write-grace-secs 0 turns both lists' races off.
 DOLLAR BASIS (review R-261216-02; Jack 2026-12-17: "do 1,2, ...", then 2026-12-19: "Do audit
 fix and change reward ledger email"). The bot's own limit on a market is dollars, not
 contracts: its orders together, both sides, may ADD at most MARKET_USD_CAP ($2,500), or on a
-series with its own cap (MARKET_USD_CAP_SERIES) as far as the entry's "usd_max" has stepped
+series with its own cap (MARKET_USD_CAP_SERIES; MARKET_USD_CAP_NEAR_SERIES, the higher one a
+strike pacing close to $1 steps to) as far as the entry's "usd_max" has stepped
 (incentive_mm.market_usd_cap / market_usd_cap_now). The wave tuner turns a $ level into the
 entry's bid_size / ask_size at the touch it reads, every 15 minutes, so on a market it sizes
 that way ("usd_cap", not released) the contract number moves with the price and the level
@@ -143,8 +144,8 @@ alone first confirm it at 13:07Z, on 8 keys; with this test at 05:17Z, on 163 (2
 12/18's 37 and 12/19's 2 go to none. Swept (age 0-1,800 s, after 0-300 s): 900 s keeps 120 of
 the 163 and 1,800 s 100, first at 05:42Z; 120 s adds 6-7; after 0 or 120 s reads the same at
 300 s. Any other entry (no "usd_cap", or a released one) keeps the contract test. The caps
-are the running bot's (its config_history row: code:MARKET_USD_CAP, code:MARKET_USD_CAP_SERIES),
-else its IMM_ env, else the $2,500 default with no series cap (stricter). A bot running
+are the running bot's (its config_history row: code:MARKET_USD_CAP, code:MARKET_USD_CAP_SERIES,
+code:MARKET_USD_CAP_NEAR_SERIES), else its IMM_ env, else the $2,500 default with no series cap (stricter). A bot running
 with no $ cap (0) is judged in contracts. IMM_LIMITS_AUDIT_USD_BASIS=0 turns this off.
 
 EXCHANGE CLOSED (Jack 2026-12-10, of four "IMM LIMITS: ... breaches confirmed" emails at
@@ -334,6 +335,7 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_PVD_MAX_POSITION": "40",            # PVD_MAX_POSITION
     "IMM_MARKET_USD_CAP": "2500.0",          # MARKET_USD_CAP: max(0, x); 0 = off (DOLLAR BASIS)
     "IMM_MARKET_USD_CAP_SERIES": None,       # MARKET_USD_CAP_SERIES: read from the bot's record
+    "IMM_MARKET_USD_CAP_NEAR_SERIES": None,  # MARKET_USD_CAP_NEAR_SERIES: the same
     "IMM_PVD_ZERO_OFF": "1",                 # PVD_ZERO_OFF: != "0"
     "IMM_PVD_NO_LIMITS_OFF": "1",            # PVD_NO_LIMITS_OFF: != "0"
     "IMM_UNWIND_WAVES_EXEMPT_NEW": "1",      # UNWIND_WAVES_EXEMPT_NEW: != "0"
@@ -482,13 +484,15 @@ def parse_series_usd(v: Any) -> Dict[str, float]:
 
 
 def usd_cap_knobs(code: Dict[str, str], record: Dict[str, str]) -> Dict[str, Any]:
-    """DOLLAR BASIS: {"usd_cap", "usd_cap_series", "usd_basis"} as the running bot has them --
-    its config_history row's code:MARKET_USD_CAP(_SERIES), else its IMM_ env, else the bot's
+    """DOLLAR BASIS: {"usd_cap", "usd_cap_series", "usd_cap_near", "usd_basis"} as the running bot has
+    them -- its config_history row's code:MARKET_USD_CAP(_SERIES, _NEAR_SERIES), else its IMM_ env, else the bot's
     $2,500 default and no series cap. 0 = the bot has no $ cap: nothing is judged in dollars."""
     v = code.get("MARKET_USD_CAP", record.get("IMM_MARKET_USD_CAP"))
     d = float(KNOBS["IMM_MARKET_USD_CAP"] or 0)
     ser = code.get("MARKET_USD_CAP_SERIES", record.get("IMM_MARKET_USD_CAP_SERIES"))
+    near = code.get("MARKET_USD_CAP_NEAR_SERIES", record.get("IMM_MARKET_USD_CAP_NEAR_SERIES"))
     return {"usd_cap": max(0.0, _f(v, d)), "usd_cap_series": parse_series_usd(ser),
+            "usd_cap_near": parse_series_usd(near),
             "usd_basis": os.environ.get("IMM_LIMITS_AUDIT_USD_BASIS", "1").strip() != "0"}
 
 
@@ -683,13 +687,16 @@ def entry_usd_max(raw: dict) -> Optional[float]:
 
 def usd_cap_now(t: str, w: dict, k: Dict[str, Any]) -> float:
     """DOLLAR BASIS: the dollars the bot lets `t`'s orders add now (market_usd_cap_now): the
-    market $ cap, or on a series with its own, higher one, as far as "usd_max" has stepped.
-    0 = no cap."""
+    market $ cap, or on a series with its own, higher one, as far as "usd_max" has stepped (past
+    that one, up to the close-to-$1 cap, where the tuner stepped it there). 0 = no cap."""
     base = float(k.get("usd_cap") or 0.0)
     if base <= 0:
         return 0.0
     top = float((k.get("usd_cap_series") or {}).get(series_of(t).upper(), base))
-    return top if top <= base else min(top, max(base, float(w.get("usd_max") or 0.0)))
+    if top <= base:
+        return top
+    top = max(top, float((k.get("usd_cap_near") or {}).get(series_of(t).upper(), 0.0)))
+    return min(top, max(base, float(w.get("usd_max") or 0.0)))
 
 
 def adding_usd(bids: List[dict], asks: List[dict], pos: float) -> float:

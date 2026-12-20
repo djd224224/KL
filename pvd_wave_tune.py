@@ -200,6 +200,15 @@ after --since, series in --series), idempotently:
                      size; if it comes back, the bot's market $ cap ($2,500, both sides) bounds the two.
                      Off by default, on per wave (an election primary's one resting side is a name
                      bet); PVD_CAP_STEP_ONE_SIDE=0 = off everywhere.
+  --cap-usd-near-max-series SERIES:USD[,...]
+                     CLOSE TO $1 (Jack 2026-12-19: "Any still quoting but close (.8 pacing or more) can
+                     go higher up to 8k"): a market of these series pacing from --cap-usd-near (0.80) to
+                     under --cap-usd-step-under steps its $ level and limit on, past its series' own
+                     ceiling, to this $: the same $ step, 30 min clock and resting test. Under $0.80 its
+                     series' own ceiling stands; a market already past it keeps the limit it has for the
+                     period and steps no further while it paces outside the band. Set no higher than the
+                     bot's IMM_MARKET_USD_CAP_NEAR_SERIES: past it nothing more rests.
+                     PVD_CAP_NEAR=0 = off.
   --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
                      wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
                      turn off", made automatic): a market quoting to earn (the dashboard's row this
@@ -460,6 +469,13 @@ def main() -> int:
                          "Jack 2026-12-18: $5,000 a strike on the FX and Treasury after-events ladders, $3,000 on crypto "
                          "and the S&P 'if necessary'): its markets' $ limits step to it (LIMIT STEPS), and their $ levels "
                          "step to it too where it is over --cap-usd-step-max")
+    ap.add_argument("--cap-usd-near", type=float, default=0.80,
+                    help="$X: a market pacing from $X to under --cap-usd-step-under is close to the payout "
+                         "floor and may step to --cap-usd-near-max-series")
+    ap.add_argument("--cap-usd-near-max-series", default="",
+                    help="SERIES:USD[,...]: how far a market close to $1 steps, past its series' own ceiling (Jack "
+                         "2026-12-19: \"Any still quoting but close (.8 pacing or more) can go higher up to 8k\"; the "
+                         "bot's IMM_MARKET_USD_CAP_NEAR_SERIES); PVD_CAP_NEAR=0 turns it off (see the docstring)")
     ap.add_argument("--limit-base", type=float, default=2500.0,
                     help="the $ the bot rests on a market whose limit has not stepped (its IMM_MARKET_USD_CAP)")
     ap.add_argument("--cap-usd-step-under", type=float, default=1.00)
@@ -667,21 +683,31 @@ def main() -> int:
         a.cap_usd_step_own_one_side, own_why = False, own_why + "; one side: off (PVD_CAP_STEP_ONE_SIDE=0)"
     own_skip = {x_.strip() for x_ in str(a.cap_usd_step_own_skip or "").split(",") if x_.strip()}
     own_only = {x_.strip() for x_ in str(a.cap_usd_step_own_only or "").split(",") if x_.strip()}
-    smax_by: dict = {}                      # --cap-usd-step-max-series: {series: its step ceiling $}
-    for x_ in str(a.cap_usd_step_max_series or "").split(","):
-        if x_.strip():
-            ser_, usd_ceil = x_.split(":")
-            if not ser_.strip() or not 0 < float(usd_ceil) <= 10000:
-                raise SystemExit(f"--cap-usd-step-max-series: {x_!r} (SERIES:USD, over 0 and at most 10,000)")
-            smax_by[ser_.strip()] = float(usd_ceil)
+    def series_usd(flag_: str, spec_) -> dict:
+        """{series: $} of SERIES:USD[,...]; a bad item stops the run."""
+        out_: dict = {}
+        for x_ in str(spec_ or "").split(","):
+            if x_.strip():
+                ser_, usd_ceil = x_.split(":")
+                if not ser_.strip() or not 0 < float(usd_ceil) <= 10000:
+                    raise SystemExit(f"{flag_}: {x_!r} (SERIES:USD, over 0 and at most 10,000)")
+                out_[ser_.strip()] = float(usd_ceil)
+        return out_
+
+    smax_by = series_usd("--cap-usd-step-max-series", a.cap_usd_step_max_series)   # {series: its step ceiling $}
+    # CLOSE TO $1 (--cap-usd-near-max-series): {series: $}, and {ticker: the $ it may step to this run}
+    near_by, near_top = series_usd("--cap-usd-near-max-series", a.cap_usd_near_max_series), {}
+    if near_by and os.environ.get("PVD_CAP_NEAR", "1").strip().lower() in ("0", "off", "false", "no"):
+        near_by, own_why = {}, own_why + "; close to $1: off (PVD_CAP_NEAR=0)"
 
     def smax(t_: str) -> float:
-        """The most a market's $ level steps to: --cap-usd-step-max, or its series' own cap where that is more."""
-        return max(float(a.cap_usd_step_max), smax_by.get(t_.split("-")[0], 0.0))
+        """The most a market's $ level steps to: --cap-usd-step-max, or its series' own cap where that is
+        more, or past both what it may step to close to $1 (near_top)."""
+        return max(float(a.cap_usd_step_max), smax_by.get(t_.split("-")[0], 0.0), near_top.get(t_, 0.0))
 
     def ltop(t_: str) -> float:
-        """(LIMIT STEPS) the most the bot may rest on it: its series' own cap, else --limit-base."""
-        return smax_by.get(t_.split("-")[0], float(a.limit_base))
+        """(LIMIT STEPS) the most the bot may rest on it: its series' own cap (past it, near_top), else --limit-base."""
+        return max(smax_by.get(t_.split("-")[0], float(a.limit_base)), near_top.get(t_, 0.0))
 
     def limit_of(t_: str, um_) -> float:
         """(LIMIT STEPS) the $ the bot lets the market's orders add: its "usd_max", at least --limit-base."""
@@ -689,7 +715,7 @@ def main() -> int:
             return min(ltop(t_), max(float(a.limit_base), float((um_ or {}).get("usd") or 0)))
         except (TypeError, ValueError):
             return float(a.limit_base)
-    n_lstep = n_lim = 0
+    n_lstep = n_lim = n_near = 0
     smax_txt = "".join(f", ${c_:,.0f} on {'/'.join(sorted(s_ for s_, v_ in smax_by.items() if v_ == c_))}"
                        for c_ in sorted(set(smax_by.values())))
     # PER-MARKET $ CAP (--cap-usd-file, Jack 2026-12-04 "Yes, size up the 32" -- the 2028 wave's D
@@ -1363,6 +1389,20 @@ def main() -> int:
                     proj_ = float(x_["proj_period"]) if x_ is not None and x_.get("proj_period") is not None else None
                 except (TypeError, ValueError):
                     proj_ = None
+                # CLOSE TO $1 (--cap-usd-near-max-series, Jack 2026-12-19: "close (.8 pacing or more) can go
+                # higher up to 8k"): in the band it may step to that $; a market already past its series' own
+                # ceiling keeps the limit it has for the period, and steps on only in the band
+                nt_, t_ser_ = near_by.get(t.split("-")[0], 0.0), t.split("-")[0]
+                if t_ser_ in smax_by and nt_ > ltop(t):
+                    try:
+                        was_ = min(nt_, float((um_prev or {}).get("usd") or 0))
+                    except (TypeError, ValueError):
+                        was_ = 0.0
+                    if proj_ is not None and a.cap_usd_near <= proj_ < a.cap_usd_step_under:
+                        near_top[t] = nt_
+                    elif was_ > ltop(t) + 0.5:
+                        near_top[t] = was_
+                    n_near += was_ > smax_by[t_ser_] + 0.5
                 held_ = bool(uc_prev) and uc_prev.get("period") == pk_
                 rel_ = held_ and bool(uc_prev.get("released"))
                 # OWN-SIZE STEP (--cap-usd-step-own, Jack 2026-12-04 "Yes, extend it"): a market no cap
@@ -1991,6 +2031,9 @@ def main() -> int:
                        if a.cap_usd_step_own > 0 and a.cap_usd_step > 0 else "")
                     + (f"; limit steps to the series' own cap{smax_txt}: limit over ${a.limit_base:,.0f} on {n_lim} "
                        f"({n_lstep} stepped)" if smax_by else "")
+                    + (f"; close to $1 (${a.cap_usd_near:.2f}+) on to "
+                       + ", ".join(f"${c_:,.0f}" for c_ in sorted(set(near_by.values())))
+                       + f": {n_near} past the series' own cap" if near_by else "")
                     + own_why
                     + ucap_why)                      # (with the cap on: only a $ cap file it could not read)
         elif n_ucap_lift or ucap_why:

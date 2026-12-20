@@ -20748,6 +20748,19 @@ MARKET_USD_CAP_SERIES = _parse_series_usd(os.environ.get(
     "KXUSDMXNEVENT:6000,KX2YRRATEEVENT:5000,KX5YRRATEEVENT:5000,KX10YRRATEEVENT:5000,KX30YRRATEEVENT:5000,"
     "KXBTCEVENT:3000,KXETHEVENT:3000,KXSOLEVENT:3000,KXHYPEEVENT:3000,KXINXEVENT:3000"))
 
+# ...AND A STRIKE CLOSE TO $1 (Jack 2026-12-19: "Any still quoting but close (.8 pacing or more)
+# can go higher up to 8k"). A strike of these series pacing $0.80 to under $1 may step past its
+# series' own cap, to this. The pace is the wave tuner's test (pvd_wave_tune --cap-usd-near):
+# only there does a strike's "usd_max" pass its series' own cap, so the bot asks no pace here.
+# market_usd_cap_of, what the scan, the budgets and the floor check judge a strike at, keeps the
+# series' own cap. IMM_MARKET_USD_CAP_NEAR_SERIES="" = none.
+MARKET_USD_CAP_NEAR_SERIES = _parse_series_usd(os.environ.get(
+    "IMM_MARKET_USD_CAP_NEAR_SERIES",
+    ",".join(f"{s}:8000" for s in (
+        "KXEURUSDEVENT", "KXGBPUSDEVENT", "KXUSDJPYEVENT", "KXAUDUSDEVENT", "KXUSDCADEVENT", "KXUSDMXNEVENT",
+        "KX2YRRATEEVENT", "KX5YRRATEEVENT", "KX10YRRATEEVENT", "KX30YRRATEEVENT",
+        "KXBTCEVENT", "KXETHEVENT", "KXSOLEVENT", "KXHYPEEVENT", "KXINXEVENT"))))
+
 
 def market_usd_cap_of(ticker: str) -> float:
     """The most dollars `ticker`'s orders may add: its series' own cap, else MARKET_USD_CAP.
@@ -20760,10 +20773,13 @@ def market_usd_cap_of(ticker: str) -> float:
 def market_usd_cap_now(ticker: str) -> float:
     """The dollars `ticker`'s orders may add NOW (the cycle's cut): market_usd_cap_of, but a
     series' own cap over MARKET_USD_CAP is reached only as far as the market's wave entry has
-    stepped ("usd_max"); no entry or no step = MARKET_USD_CAP. 0 = no cap."""
+    stepped ("usd_max"); no entry or no step = MARKET_USD_CAP. 0 = no cap. A strike the tuner
+    stepped past its series' own cap while it paced close to $1 rests up to
+    MARKET_USD_CAP_NEAR_SERIES."""
     top = market_usd_cap_of(ticker)
     if top <= MARKET_USD_CAP:
         return top
+    top = max(top, MARKET_USD_CAP_NEAR_SERIES.get((ticker or "").split("-")[0].upper(), 0.0))
     stepped = (PVD_MARKETS.get(ticker) or {}).get("usd_max") or 0.0
     return min(top, max(MARKET_USD_CAP, float(stepped)))
 
@@ -22008,7 +22024,7 @@ _CONFIG_CODE_KNOBS = (
     # ...and the fit: a new order sized to its shard's free cash (2026-11-30)
     "SHARD_CASH_FIT", "SHARD_CASH_FIT_MAX_AGE_SECS",
     # ...and a market's dollars, both sides together (2026-12-10)
-    "MARKET_USD_CAP", "MARKET_USD_CAP_SERIES",
+    "MARKET_USD_CAP", "MARKET_USD_CAP_SERIES", "MARKET_USD_CAP_NEAR_SERIES",
     # exchange pause: Kalshi's own answers hold the writes (2026-10-22)
     "EXCH_PAUSE_MODE", "EXCH_PAUSE_CODES", "EXCH_PAUSE_POLL_SECS",
     "EXCH_PAUSE_PROBE_SECS", "EXCH_PAUSE_EVENTS", "EXCH_PAUSE_ALERT_MIN",
@@ -67978,7 +67994,10 @@ class IncentiveMarketMaker:
         log(f"market $ cap (2026-12-10): "
             + (f"a market's orders add at most ${MARKET_USD_CAP:,.0f}"
                + ("".join(f", up to ${c:,.0f} in steps (its wave entry's usd_max) on " + "/".join(sorted(s for s, v in MARKET_USD_CAP_SERIES.items() if v == c))
-                          for c in sorted(set(MARKET_USD_CAP_SERIES.values()))))
+                          for c in sorted(set(MARKET_USD_CAP_SERIES.values())))
+                  + "".join(f", and to ${c:,.0f} while pacing close to $1 (the wave tuner's test) on "
+                            + "/".join(sorted(s for s, v in MARKET_USD_CAP_NEAR_SERIES.items() if v == c))
+                            for c in sorted(set(MARKET_USD_CAP_NEAR_SERIES.values()))))
                + f", both sides together "
                f"(closes of our position free); over it the rungs are cut by one fraction to "
                f"rest the whole cap, never kept past it"

@@ -79,6 +79,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from incentive_mm import (STATUS_DIR, Alerter, log,  # noqa: E402
                           RESTART_HANDOFF_FILE, RESTART_HANDOFF_MAX_AGE_SECS,
                           RESTART_REQUEST_FILE, INSTANCE, MARKET_USD_CAP, MARKET_USD_CAP_SERIES,
+                          market_usd_cap_now,
                           FALLBACK_CUTOFF_FILE)
 import imm_sibling  # noqa: E402
 
@@ -881,10 +882,12 @@ def wave_list_tickers(status_dir: str):
 
 def _market_cap_of(ticker: str) -> float:
     """The bot's market $ cap on one market: its series' own ($5,000 on the FX and Treasury *EVENT
-    strikes, Jack 2026-12-18), else MARKET_USD_CAP; 0 = off."""
+    strikes, Jack 2026-12-18), else MARKET_USD_CAP; 0 = off. More where the wave tuner stepped the
+    strike past its series' own, close to $1 (its "usd_max"; up to $8,000, Jack 2026-12-19)."""
     if not MARKET_USD_CAP or MARKET_USD_CAP <= 0:
         return 0.0
-    return float(MARKET_USD_CAP_SERIES.get(str(ticker or "").split("-")[0].upper(), MARKET_USD_CAP))
+    own = float(MARKET_USD_CAP_SERIES.get(str(ticker or "").split("-")[0].upper(), MARKET_USD_CAP))
+    return max(own, float(market_usd_cap_now(ticker)))
 
 
 def capped_fit(f: dict) -> dict:

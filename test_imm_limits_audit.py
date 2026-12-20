@@ -619,6 +619,14 @@ class TestUsdBasis(unittest.TestCase):
                                (4400, {"usd_max": "x"}, 2500.0)):
             b, _ = self.ev(e(**over), o(usd), t=self.FX)
             self.assertEqual([f["cap_usd"] for f in b], [] if cap is None else [cap], (usd, over))
+        # close to $1 (Jack 2026-12-19, "up to 8k"): past the series' own, up to the near cap
+        for usd, over, cap in ((7900, step(8000), None), (8200, step(9000), 8000.0), (7000, step(6500), 6500.0),
+                               (4400, {}, 2500.0)):
+            b, _ = self.ev(e(**over), o(usd), t=self.FX, usd_cap_near={self.FX.split("-")[0]: 8000.0})
+            self.assertEqual([f["cap_usd"] for f in b], [] if cap is None else [cap], (usd, over))
+        b, _ = self.ev(e(**step(8000)), [dict(x, ticker=self.T) for x in o(4400)],
+                       usd_cap_near={self.T.split("-")[0]: 8000.0})       # no cap of its own: the near one is nothing
+        self.assertEqual([f["cap_usd"] for f in b], [2500.0])
         # a step on a series with no cap of its own does nothing
         b, _ = self.ev(e(**step(4500)), [dict(x, ticker=self.T) for x in o(4400)])
         self.assertEqual([f["cap_usd"] for f in b], [2500.0])
@@ -641,7 +649,9 @@ class TestUsdBasis(unittest.TestCase):
         got = A.usd_cap_knobs({}, {"IMM_MARKET_USD_CAP": "1500", "IMM_MARKET_USD_CAP_SERIES": "kxa:4000, KXB:3000"})
         self.assertEqual((got["usd_cap"], got["usd_cap_series"]), (1500.0, {"KXA": 4000.0, "KXB": 3000.0}))
         got = A.usd_cap_knobs({}, {})
-        self.assertEqual((got["usd_cap"], got["usd_cap_series"]), (2500.0, {}))
+        self.assertEqual((got["usd_cap"], got["usd_cap_series"], got["usd_cap_near"]), (2500.0, {}, {}))
+        got = A.usd_cap_knobs(dict(code, MARKET_USD_CAP_NEAR_SERIES="{'KXINXEVENT': 8000.0}"), {})
+        self.assertEqual(got["usd_cap_near"], {"KXINXEVENT": 8000.0})
         self.assertEqual(A.usd_cap_knobs({"MARKET_USD_CAP": "0.0"}, {})["usd_cap"], 0.0)
         for bad in ("{'KXA': ", "{'KXA': 'x'}", "KXA", "KXA:y", "[1]", "__import__('os')"):
             self.assertEqual(A.parse_series_usd(bad), {}, bad)
@@ -2036,12 +2046,15 @@ class TestBotSourceDrift(unittest.TestCase):
                           "IMM_LS_TRIAL", "IMM_LS_TRIAL_MAX_USD",
                           "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
                           "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS",
-                          "IMM_MARKET_USD_CAP", "IMM_MARKET_USD_CAP_SERIES"})
+                          "IMM_MARKET_USD_CAP", "IMM_MARKET_USD_CAP_SERIES",
+                          "IMM_MARKET_USD_CAP_NEAR_SERIES"})
 
     def test_the_market_dollar_cap(self):
         """DOLLAR BASIS restates market_usd_cap, market_usd_cap_now and pvd_usd_max"""
         for s in ('MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 2500.0))',
                   '    "IMM_MARKET_USD_CAP_SERIES",',
+                  '    "IMM_MARKET_USD_CAP_NEAR_SERIES",',
+                  'top = max(top, MARKET_USD_CAP_NEAR_SERIES.get((ticker or "").split("-")[0].upper(), 0.0))',
                   'return MARKET_USD_CAP_SERIES.get((ticker or "").split("-")[0].upper(), MARKET_USD_CAP)',
                   'stepped = (PVD_MARKETS.get(ticker) or {}).get("usd_max") or 0.0',
                   'return min(top, max(MARKET_USD_CAP, float(stepped)))',
@@ -2056,6 +2069,7 @@ class TestBotSourceDrift(unittest.TestCase):
         # the running bot's record carries both (the audit's first source)
         self.assertRegex(self.src, r'"MARKET_USD_CAP",')
         self.assertRegex(self.src, r'"MARKET_USD_CAP_SERIES",')
+        self.assertRegex(self.src, r'"MARKET_USD_CAP_NEAR_SERIES",')
 
     def test_exchange_status_reading(self):
         """EXCHANGE CLOSED restates incentive_mm.exchange_status_paused"""

@@ -4,6 +4,7 @@ payout threshold, move it down to $500"."""
 import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
 imm_test_sandbox.install()
 import importlib.util, io, json, os, sys, tempfile, unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 
@@ -729,6 +730,67 @@ class CapTests(unittest.TestCase):
         self._put(L)
         L, _ = self.run_tune(extra=self._limit())
         self.assertEqual(L[R1]["usd_max"]["usd"], 500.0)
+
+    def _near(self, proj, n, *more, top="3000", one=True):
+        """R1 one-sided on its own-size steps, series ceiling $2,000, close-to-$1 ceiling $3,000: n runs 31 min
+        apart at pace `proj` from where the list stands -> [(level, limit)]."""
+        self.proj[R1], got, out = proj, [], ""
+        for _ in range(n):
+            L = self._live()
+            if L[R1].get("usd_cap"):
+                self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+            L, out = self.run_tune(extra=self._limit("--cap-usd-near-max-series", R1.split("-")[0] + ":" + top, *more))
+            got.append((L[R1]["usd_cap"].get("lvl"), (L[R1].get("usd_max") or {}).get("usd")))
+            self._bid_only(L[R1].get("bid_size") or 1000)
+        return got, out, L
+
+    def test_close_to_1_dollar_steps_past_the_series_ceiling(self):
+        """Jack 2026-12-19: "Any still quoting but close (.8 pacing or more) can go higher up to 8k"."""
+        self._alone()
+        got, _, _ = self._near(0.79, 6)
+        self.assertEqual(got[-2:], [(2000, 2000), (2000, 2000)])                # under $0.80: its series' own
+        got, out, _ = self._near(0.80, 4)
+        self.assertEqual(got, [(2500, 2500), (3000, 3000), (3000, 3000), (3000, 3000)])
+        self.assertIn("close to $1 ($0.80+) on to $3,000: 1 past the series' own cap", out)
+        for proj in (1.02, 0.60, None):                                        # past $1, under $0.80, pace unknown:
+            got, _, _ = self._near(proj, 2)                                    # what it has, for its period
+            self.assertEqual(got, [(3000, 3000)] * 2, proj)
+        L = self._live()
+        L[R1]["usd_max"]["period"] = L[R1]["usd_cap"]["period"] = "2026-11-01T00:00:00Z"
+        self._put(L)
+        got, _, _ = self._near(0.60, 1)                                        # a new period starts over
+        self.assertNotEqual(got[0], (3000, 3000))
+
+    def test_close_to_1_dollar_part_way_holds_outside_the_band(self):
+        self._alone()
+        self._near(0.79, 5)
+        self.assertEqual(self._near(0.95, 1)[0], [(2500, 2500)])
+        self.assertEqual(self._near(0.70, 3)[0], [(2500, 2500)] * 3)           # not close now: no further, not back
+        self.assertEqual(self._near(0.99, 2)[0], [(3000, 3000)] * 2)
+
+    def test_close_to_1_dollar_off(self):
+        self._alone()
+        with mock.patch.dict(os.environ, {"PVD_CAP_NEAR": "0"}):
+            got, out, _ = self._near(0.90, 6)
+        self.assertEqual(got[-1], (2000, 2000))
+        self.assertIn("close to $1: off (PVD_CAP_NEAR=0)", out)
+        L, out = self.run_tune(extra=self._limit())                             # the setting unset
+        self.assertNotIn("close to $1", out)
+        for bad in ("KXFOO:0", "KXFOO:10001", ":500"):
+            with self.assertRaises(SystemExit):
+                self.run_tune(extra=self._limit("--cap-usd-near-max-series", bad))
+
+    def test_close_to_1_dollar_needs_the_series_own_ceiling(self):
+        # a series with no ceiling of its own (metals): the near one alone moves nothing
+        self._alone()
+        self.proj[R1] = 0.90
+        for _ in range(6):
+            L = self._live()
+            self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+            L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01", "--cap-usd-near-max-series",
+                                                R1.split("-")[0] + ":8000"))
+            self._bid_only(L[R1]["bid_size"])
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 2500)
 
     def test_limit_of_a_hard_listed_market_never_follows_its_level(self):
         # Jack 2026-12-18: "Crypto and s&p can go up to 3000 if necessary": 69 crypto strikes listed

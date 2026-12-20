@@ -432,6 +432,12 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Why: the `und:INX` room was \$5,000 / the strike's 2-sigma move on its live fair (~32c near the money), though a 1c bid or a 99c ask can lose 1c a contract. 26 S&P strikes and 7 on FX / Treasury were cut. Jack: "yes fix the sizing and turn the 4 back on" -> an adding side's room counts the smaller of the move and its order's cost; what is held, the cap and the blocked side are as before.
 - The readouts had missed it: `pace` counts JUDGED strikes only, and a strike the bot rests under its listed size reads `held`. "56 of 56" was 56 of 85. For a full count read `proj_period` on the wave page's `/data`, held and off strikes included.
 
+## 12/19: strikes close to \$1 go on to \$8,000
+
+- 01:08Z 12/20, four hours before the batch of 530 ended: 4 EUR/USD strikes sat at the \$6,000 most pacing \$0.86-0.98, and 13 S&P strikes set to \$3,000 paced \$1.00-1.11 against ~932k contracts a side of other makers. Jack: "Any still quoting but close (.8 pacing or more) can go higher up to 8k".
+- A strike pacing \$0.80 to under \$1 now steps past its series' own cap, to \$8,000. It is a pace band, not a higher series cap, because the scan, the budgets and the floor check judge a strike at its series' cap before it has any pace.
+- What a higher limit did not reach that night: a one-sided FX order stops at 90% of shard 0's free cash (\$6,641 free = \$5,976), and 3 strikes whose price had moved 5-7c toward the taker rested base size under the off-usual guard.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

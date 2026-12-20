@@ -155,7 +155,7 @@ class TestASeriesOwnCap(unittest.TestCase):
             self.assertEqual(imm.market_usd_cap_of(t), 3000.0)
             with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True):
                 self.assertEqual(imm.market_usd_cap_now(t), 2500.0)            # "if necessary": until it steps
-            with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": 5000.0}}, clear=True):
+            with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": 3000.0}}, clear=True):
                 self.assertEqual(imm.market_usd_cap_now(t), 3000.0)
         self.assertEqual((imm.market_usd_cap_of(FX), imm.market_usd_cap_of(Y10)), (6000.0, 5000.0))
         for t in (T, "KXGOLDEVENT-27JAN271500-T4400", "KXSILVEREVENT-27JAN271500-T60", "KXCOPPEREVENT-1-T5",
@@ -173,7 +173,7 @@ class TestASeriesOwnCap(unittest.TestCase):
             self.assertEqual(imm.market_usd_cap_now(FX), 2500.0)              # no entry
             out, _ = market_usd_cap([Quote(FX, "bid", 87, 10000)])
             self.assertLessEqual(cost(out), 2500.0)
-        for u, want in ((None, 2500.0), (2000.0, 2500.0), (3000.0, 3000.0), (5000.0, 5000.0), (9000.0, 6000.0)):
+        for u, want in ((None, 2500.0), (2000.0, 2500.0), (3000.0, 3000.0), (5000.0, 5000.0), (9000.0, 8000.0)):
             with self.stepped(fx=u, t=u):
                 self.assertEqual(imm.market_usd_cap_now(FX), want)
                 self.assertEqual(imm.market_usd_cap_now(T), 2500.0)           # a step moves no other series
@@ -181,6 +181,30 @@ class TestASeriesOwnCap(unittest.TestCase):
             self.assertEqual(imm.market_usd_cap_now(FX), 0.0)                 # off is off
         with self.stepped(fx=3000.0), mock.patch.object(imm, "MARKET_USD_CAP_SERIES", {"KXEURUSDEVENT": 1000.0}):
             self.assertEqual(imm.market_usd_cap_now(FX), 1000.0)              # a series under the one cap: its own
+
+    def test_a_strike_close_to_1_dollar_goes_on_to_8000(self):
+        """Jack 2026-12-19: "Any still quoting but close (.8 pacing or more) can go higher up to 8k"."""
+        self.assertEqual(imm.MARKET_USD_CAP_NEAR_SERIES, {s: 8000.0 for s in OWN_6K | OWN_5K | OWN_3K})
+        self.assertIn("MARKET_USD_CAP_NEAR_SERIES", imm._CONFIG_CODE_KNOBS if hasattr(imm, "_CONFIG_CODE_KNOBS")
+                      else open(imm.__file__, encoding="utf-8").read())
+        gold = "KXGOLDEVENT-27JAN271500-T4400"
+        for t, own in ((FX, 6000.0), (Y10, 5000.0), ("KXINXEVENT-27JAN271015-T760000", 3000.0),
+                       ("KXBTCEVENT-15JAN271015-T4250000", 3000.0)):
+            self.assertEqual(imm.market_usd_cap_of(t), own)          # what the scan and the budgets judge it at
+            for u, want in ((None, 2500.0), (own, own), (own + 500, own + 500), (8000.0, 8000.0), (9999.0, 8000.0)):
+                with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": u}}, clear=True):
+                    self.assertEqual(imm.market_usd_cap_now(t), want, (t, u))
+            with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": 8000.0}}, clear=True), \
+                    mock.patch.object(imm, "MARKET_USD_CAP_NEAR_SERIES", {}):
+                self.assertEqual(imm.market_usd_cap_now(t), own)     # off: its series' own again
+        for t in (gold, T):                                          # no cap of its own: $2,500 whatever it says
+            with mock.patch.dict(imm.PVD_MARKETS, {t: {"usd_max": 8000.0}}, clear=True):
+                self.assertEqual(imm.market_usd_cap_now(t), 2500.0)
+        with mock.patch.dict(imm.PVD_MARKETS, {FX: {"usd_max": 8000.0}}, clear=True):
+            out, cuts = market_usd_cap([Quote(FX, "bid", 87, 20000)])
+            self.assertTrue(7999.0 < cost(out) <= 8000.0)
+            with mock.patch.object(imm, "MARKET_USD_CAP", 0.0):
+                self.assertEqual(imm.market_usd_cap_now(FX), 0.0)
 
     def test_the_entrys_limit_reads(self):
         for raw, want in (({"usd": 3000.0, "at": "x"}, 3000.0), (3500, 3500.0), ("4000", 4000.0), (None, None), ({}, None),
