@@ -64,6 +64,33 @@ email per stall, at most one an hour, in watch and armed mode alike (not when OF
 A stale heartbeat with RAM to spare is imm_health_alert.py's (a wedge, not memory).
 Off: create run-logs/memguard/HURT_OFF; MEMGUARD_HURT_MIN sets the minutes.
 
+A BOT'S FIRST MINUTES ARE NOT A STALL (Jack 2026-12-19: "Kxloxallaw and memory guard fix",
+after the 12/17 review's fix -- demote and stop the Claude sessions, alert on time under
+the floor -- proved wrong as written: no session is near the per-job limits, about 0.2 GB
+each, and the box is under 1 GB free for 393-1,002 minutes of every full day 12/10-12/19).
+What the guard did get wrong, on its own samples 12/09-12/20 (14,010 runs, MEASURED, one
+read a minute): 6 of its 8 bot-hurt emails were a restarted bot's first cycle. A bot
+writes no heartbeat until that cycle ends, and on the 10 restarts that crossed HURT_MIN
+that took 5.1 to 8.5 minutes (the oldest heartbeat read inside any bot's first 20 minutes:
+507 s), so the 5-minute rule called each one a stall and told Jack to close sessions. Now
+a bot under HURT_YOUNG_MIN minutes from its start is judged at HURT_YOUNG_STALL_MIN
+minutes of heartbeat age, not HURT_MIN. Replayed over the same samples (bot younger than
+10/15/20/30/45 min x a bound of 5/7/8/9/10/12/15 min): 20 and 10 leave 2 emails, both the
+running bot's 10-13 minute stalls of 12/15 08:22-09:33Z, and a 12/08-size start (14
+minutes to its first cycle) still emails, at minute 10. The running bot's rule is
+unchanged. MEMGUARD_HURT_YOUNG_MIN=0 is the old rule.
+
+WHAT WINDOWS ITSELF HOLDS (the same change). Each sample also records the kernel's own
+memory -- paged and non-paged pool, handles, threads -- and the box's uptime, from one
+GetPerformanceInfo call (5 ms; `kern`), and the bot-hurt email and the report print them.
+Read 2026-12-20 04:16Z, 84.5 days after the last boot: paged pool 5,952 MB (about 1.4 GB
+of it in RAM by Windows' Pool Paged Resident counter), non-paged 1,415 MB, 378,679
+handles. No process list shows that memory and no rule here can free it: only a restart
+of the box does (imm_planned_reboot.ps1). The email no longer says the Claude sessions
+hold the memory in its subject (they held 1.3 GB of 16 on 12/17): it gives the bot's age
+and the box's uptime, and the body lists every holder. No alert is set on the kernel's
+memory yet: there is no reading from a fresh boot to set a limit from.
+
 OFF SWITCH. Create run-logs/memguard/OFF (any content): no demotion and no stop; one
 email says it is off, and it still writes its one-line sample. Delete the file to turn it
 back on. Full stop: Disable-ScheduledTask -TaskName 'KL memguard'.
@@ -71,7 +98,8 @@ back on. Full stop: Disable-ScheduledTask -TaskName 'KL memguard'.
 FILES (run-logs/memguard/, gitignored):
   samples_<UTC day>.jsonl  one row a run: free RAM and commit, every Python process of
                            DETAIL_MB+ (lineage, job, size, peak), every session job, the
-                           IMM, the biggest owners by process name, what it did or would do
+                           IMM (its age and heartbeat age too), the biggest owners by process
+                           name, what Windows itself holds (kern), what it did or would do
   actions.jsonl            every demotion and stop (and, in watch mode, the first would-act
                            of each job); kept for good
   state.json               failures in a row, demoted processes, emails sent today
@@ -124,6 +152,10 @@ HURT_MIN = 5.0              # the IMM's heartbeat this many minutes old (RAM sho
                             # MEMGUARD_HURT_MIN overrides (0 = no such email). The health alert
                             # says DOWN at 6, so this lands with it and says why
 HURT_EVERY_MIN = 60         # at most one bot-hurt email this often
+HURT_YOUNG_MIN = 20.0       # a bot this many minutes from its start is judged at...
+HURT_YOUNG_STALL_MIN = 10.0 # ...this heartbeat age, not HURT_MIN: its first cycle writes none
+                            # (A BOT'S FIRST MINUTES ARE NOT A STALL; MEMGUARD_HURT_YOUNG_MIN
+                            # overrides the 20, 0 = the old rule)
 ELIGIBLE = ("session",)
 
 PY_NAMES = ("python.exe", "pythonw.exe", "py.exe")
@@ -235,6 +267,27 @@ def hurt_min() -> float:
         return HURT_MIN
 
 
+def hurt_young_min() -> float:
+    """Minutes from its start during which the IMM is a young bot (judged at
+    HURT_YOUNG_STALL_MIN); MEMGUARD_HURT_YOUNG_MIN overrides, 0 = no such allowance."""
+    v = (os.environ.get("MEMGUARD_HURT_YOUNG_MIN") or "").strip()
+    if not v:
+        return HURT_YOUNG_MIN
+    try:
+        return max(0.0, float(v))
+    except ValueError:
+        return HURT_YOUNG_MIN
+
+
+def hurt_bound_s(hm: float, age_s) -> float:
+    """The heartbeat age, in seconds, that makes a bot `age_s` seconds from its start a
+    stalled one: HURT_YOUNG_STALL_MIN minutes while it is young (never under `hm`), else
+    `hm` minutes. An age that was not read is an old bot's."""
+    if age_s is not None and age_s < hurt_young_min() * 60.0:
+        return max(hm, HURT_YOUNG_STALL_MIN) * 60.0
+    return hm * 60.0
+
+
 def limits() -> dict:
     return {"free_mb": FREE_TRIGGER_MB, "demote_mb": DEMOTE_MB, "stop_mb": STOP_MB}
 
@@ -269,10 +322,47 @@ def read_memory() -> dict:
             "commit_mb": None, "limit_mb": None}
 
 
+def read_kernel():
+    """What Windows itself holds, from one GetPerformanceInfo call plus the tick count:
+    {paged, nonpaged} kernel pool in MB (the paged pool's size, in RAM or paged out),
+    handles, threads, procs and up_d (days since boot); None when the read fails. No
+    process list shows this memory, and only a restart of the box releases a leak in it
+    (WHAT WINDOWS ITSELF HOLDS)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PI(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("CommitTotal", ctypes.c_size_t),
+                        ("CommitLimit", ctypes.c_size_t), ("CommitPeak", ctypes.c_size_t),
+                        ("PhysicalTotal", ctypes.c_size_t), ("PhysicalAvailable", ctypes.c_size_t),
+                        ("SystemCache", ctypes.c_size_t), ("KernelTotal", ctypes.c_size_t),
+                        ("KernelPaged", ctypes.c_size_t), ("KernelNonpaged", ctypes.c_size_t),
+                        ("PageSize", ctypes.c_size_t), ("HandleCount", wintypes.DWORD),
+                        ("ProcessCount", wintypes.DWORD), ("ThreadCount", wintypes.DWORD)]
+        psapi = ctypes.WinDLL("psapi")
+        psapi.GetPerformanceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        psapi.GetPerformanceInfo.restype = wintypes.BOOL
+        p = _PI()
+        p.cb = ctypes.sizeof(p)
+        if not psapi.GetPerformanceInfo(ctypes.byref(p), p.cb):
+            return None
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetTickCount64.restype = ctypes.c_ulonglong
+        page = int(p.PageSize)
+        return {"paged": int(p.KernelPaged * page // MB), "nonpaged": int(p.KernelNonpaged * page // MB),
+                "handles": int(p.HandleCount), "threads": int(p.ThreadCount),
+                "procs": int(p.ProcessCount), "up_d": round(k32.GetTickCount64() / 86400000.0, 1)}
+    except Exception:  # noqa: BLE001  (not Windows, or the call is gone: the sample goes on)
+        return None
+
+
 def read_imm_heartbeat():
     """The IMM's last heartbeat (status_incentive_mm.json updated_at), epoch seconds, or
-    None when it can't be read (the bot rewrites the file every ~11 s with os.replace: a
-    read landing in the swap fails, and the next minute's run reads it again)."""
+    None when it can't be read (the bot rewrites the file with os.replace: a read landing
+    in the swap fails, and the next minute's run reads it again). The running bot's
+    heartbeat is a median 28-35 s old at a sample and 3 minutes at the 99th percentile
+    (12/09-12/20), and a starting bot writes none until its first cycle ends."""
     try:
         with open(IMM_STATUS, encoding="utf-8") as fh:
             st = json.load(fh)
@@ -706,6 +796,15 @@ def _email(st: dict, now: datetime, sender, subject: str, body: str) -> int:
     return rc
 
 
+def _age_text(age_s: float) -> str:
+    """A process age for a person: minutes under 90 min, hours under 2 days, else days."""
+    if age_s < 90 * 60:
+        return f"{age_s / 60.0:.0f} min"
+    if age_s < 48 * 3600:
+        return f"{age_s / 3600.0:.0f} h"
+    return f"{age_s / 86400.0:.0f} days"
+
+
 def _job_line(j: dict) -> str:
     return (f"{j['scr']} (pid {j['root']}, {len(j['members'])} Python process"
             f"{'es' if len(j['members']) != 1 else ''}, {gb(j['priv'])} private, "
@@ -815,7 +914,9 @@ def _bot_hurt(st: dict, now: datetime, sender, row: dict, procs: dict, jobs: lis
     stall = row.get("imm_stall_s")
     if hm <= 0 or mode == "off" or stall is None:
         return
-    if stall < hm * 60.0 or row.get("free_mb") is None or row["free_mb"] >= lim["free_mb"]:
+    age = row.get("imm_age_s")
+    if stall < hurt_bound_s(hm, age) or row.get("free_mb") is None \
+            or row["free_mb"] >= lim["free_mb"]:
         return
     key = row.get("imm_quiet_since")
     h = st.get("hurt") or {}
@@ -858,17 +959,30 @@ def _bot_hurt(st: dict, now: datetime, sender, row: dict, procs: dict, jobs: lis
     lines.append("- Session Python jobs of 100 MB+: " +
                  ("; ".join(_job_line(j) for j in sj[:3]) if sj else "none") + ".")
     lines.append("- Biggest owners: " + ", ".join(f"{n} x{c} {gb(m)}" for n, c, m in (row.get("top") or [])[:5]) + ".")
-    lines.append(f"- The IMM (pid {imm['pid']}): {gb(imm['priv'])} private, {gb(imm['ws'])} in RAM."
+    kern = row.get("kern")
+    if kern:
+        lines.append(f"- Windows itself (no process shows it): paged pool {gb(kern['paged'])} "
+                     f"(in RAM or paged out), non-paged pool {gb(kern['nonpaged'])} (always in "
+                     f"RAM), {kern['handles']:,} handles; the box has been up {kern['up_d']:g} days.")
+    lines.append((f"- The IMM (pid {imm['pid']}): {gb(imm['priv'])} private, {gb(imm['ws'])} in RAM"
+                  + (f", up {_age_text(age)}." if age is not None else "."))
                  if imm else "- The IMM process was not found in this read.")
     lines += ["",
-              "What to do: close the Claude Code sessions you are not using. The memory guard "
-              "never stops a Claude session (that would end your own work), so this is yours. "
+              "What to do: the list above is where the memory is. Closing the Claude Code "
+              "sessions and browser tabs you are not using frees theirs (the memory guard never "
+              "stops a Claude session: that would end your own work). What Windows itself holds "
+              "comes back only with a restart of the box (imm_planned_reboot.ps1 keeps the book). "
               "If the IMM does not recover, imm_health_alert.py's DOWN email follows.",
               "",
               f"One email per stall, at most one an hour. Off: create {path('HURT_OFF')}. "
               f"Samples: {path('samples_<UTC day>.jsonl')} (imm_stall_s, claude)."]
-    subj = (f"IMM stalled {stall / 60.0:.0f} min with {row['free_mb']} MB free -- Claude "
-            f"sessions hold {gb(sess_mb)}")
+    bits = []
+    if age is not None:
+        bits.append(f"bot up {_age_text(age)}")
+    if kern:
+        bits.append(f"box up {kern['up_d']:.0f} days")
+    subj = (f"IMM stalled {stall / 60.0:.0f} min with {row['free_mb']} MB free"
+            + (f" ({', '.join(bits)})" if bits else ""))
     rc = _email(st, now, sender, subj, "\n".join(lines))
     rec["rc"] = rc
     if rc == 0:
@@ -910,11 +1024,12 @@ def announce_text(mode: str):
 
 def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None,
              sender=send_email, dry_run=False, own_pid=None, sleep=time.sleep,
-             heartbeat=None) -> dict:
+             heartbeat=None, kernel=None) -> dict:
     """One check: read, decide, act (armed) or record (watch), write the sample row.
     Returns the row. Raises only when the row itself can't be written."""
     now = now or utc_now()
     heartbeat = heartbeat or read_imm_heartbeat
+    kernel = kernel or read_kernel
     t0 = time.monotonic()
     own_pid = os.getpid() if own_pid is None else own_pid
     st = load_state()
@@ -969,12 +1084,21 @@ def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None
     row["top"] = _top_names(procs)
     cl = [r["priv"] for r in procs.values() if (r.get("name") or "") == "claude.exe"]
     row["claude"] = [len(cl), round(sum(cl))]
+    try:        # what Windows itself holds (never costs the sample)
+        kern = kernel()
+    except Exception:  # noqa: BLE001
+        kern = None
+    if kern:
+        row["kern"] = kern
     # the IMM's heartbeat age: from its last heartbeat, or from its process start when that
-    # is later (a restarted bot has HURT_MIN to write its first)
+    # is later (a restarted bot is judged from its start, at the young bot's bound)
     if row["imm"] is not None:
+        started = procs.get(row["imm"]["pid"], {}).get("ct") or 0.0
+        if started > 0:
+            row["imm_age_s"] = round(max(0.0, now.timestamp() - started), 1)
         hb = heartbeat()
         if hb is not None:
-            quiet = max(hb, procs.get(row["imm"]["pid"], {}).get("ct") or 0.0)
+            quiet = max(hb, started)
             row["imm_quiet_since"] = iso(datetime.fromtimestamp(quiet, timezone.utc))
             row["imm_stall_s"] = round(max(0.0, now.timestamp() - quiet), 1)
 
@@ -1238,6 +1362,17 @@ def report(days: float = 7.0, end=None, out=print) -> int:
     if any("imm_stall_s" in r for r in ok):
         out(f"IMM heartbeat {hm:g}+ min old: {len(st_)} runs ({sum(1 for r in st_ if (r.get('free_mb') or 0) < FREE_TRIGGER_MB)} "
             f"with free RAM under {FREE_TRIGGER_MB} MB); bot-hurt emails {sum(1 for r in ok if (r.get('hurt') or {}).get('rc') == 0)}")
+        yb = [r for r in st_ if r.get("imm_age_s") is not None
+              and (r.get("imm_stall_s") or 0) < hurt_bound_s(hm, r["imm_age_s"])]
+        if yb:
+            out(f"  of those, {len(yb)} were a bot under {hurt_young_min():g} min from its start "
+                f"(judged at {HURT_YOUNG_STALL_MIN:g} min, not a stall)")
+    kn = [r["kern"] for r in ok if r.get("kern")]
+    if kn:
+        a, b = kn[0], kn[-1]
+        out(f"Windows itself: paged pool {gb(a['paged'])} -> {gb(b['paged'])}, non-paged "
+            f"{gb(a['nonpaged'])} -> {gb(b['nonpaged'])}, handles {a['handles']:,} -> "
+            f"{b['handles']:,} (first -> last run); the box has been up {b['up_d']:g} days")
     names = {}
     for r in ok:
         for nm, c, m in r.get("top") or []:

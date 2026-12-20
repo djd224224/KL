@@ -118,7 +118,9 @@ class Base(unittest.TestCase):
         for p in (mock.patch.object(M, "OUT_DIR", self.tmp),
                   mock.patch.object(M, "_read_field", no_reads),
                   mock.patch.object(M, "IMM_STATUS", os.path.join(self.tmp, "no_status.json")),
-                  mock.patch.dict(os.environ, {"MEMGUARD_KEEP_DAYS": "", "MEMGUARD_HURT_MIN": ""})):
+                  mock.patch.object(M, "read_kernel", lambda: None),    # never this machine's
+                  mock.patch.dict(os.environ, {"MEMGUARD_KEEP_DAYS": "", "MEMGUARD_HURT_MIN": "",
+                                               "MEMGUARD_HURT_YOUNG_MIN": ""})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -176,6 +178,24 @@ class TestThePlanAsStated(unittest.TestCase):
         # hour, naming the Claude sessions; it acts on nothing
         self.assertEqual((M.HURT_MIN, M.HURT_EVERY_MIN), (5.0, 60))
         self.assertTrue(M.IMM_STATUS.endswith(os.path.join("incentive-mm", "status_incentive_mm.json")))
+
+    def test_a_bots_first_minutes_are_not_a_stall(self):
+        # Jack 2026-12-19 "Kxloxallaw and memory guard fix". On the guard's samples
+        # 12/09-12/20 (14,010 runs, MEASURED) 6 of its 8 bot-hurt emails were a restarted
+        # bot's first cycle (no heartbeat for 5.1-8.5 min; the oldest read inside a bot's
+        # first 20 minutes was 507 s). A bot under 20 min from its start is judged at 10
+        # min: the replay leaves 2 emails, both the running bot's 12/15 stalls, and a
+        # 12/08-size start (14 min to its first cycle) still emails
+        self.assertEqual((M.HURT_YOUNG_MIN, M.HURT_YOUNG_STALL_MIN), (20.0, 10.0))
+        with mock.patch.dict(os.environ, {"MEMGUARD_HURT_YOUNG_MIN": ""}):
+            for age_s in (306, 332, 341, 345, 356, 367, 380, 432, 488, 507, 508):   # the measured ones
+                self.assertGreater(M.hurt_bound_s(M.HURT_MIN, age_s), age_s, age_s)
+            self.assertEqual(M.hurt_bound_s(5.0, 0), 600.0)
+            self.assertEqual(M.hurt_bound_s(5.0, 19 * 60 + 59), 600.0)
+            self.assertEqual(M.hurt_bound_s(5.0, 20 * 60), 300.0)      # the running bot: unchanged
+            self.assertEqual(M.hurt_bound_s(5.0, None), 300.0)         # age not read = an old bot
+            self.assertEqual(M.hurt_bound_s(15.0, 60), 900.0)          # never under MEMGUARD_HURT_MIN
+            self.assertLess(M.hurt_bound_s(5.0, 600), 14 * 60)         # the 12/08 start still emails
 
 
 class TestScriptOf(unittest.TestCase):
@@ -389,19 +409,25 @@ class TestBotHurt(Base):
 
     def test_a_stalled_imm_with_ram_short_emails_once_naming_the_sessions(self):
         t = box(*sessions(700, 650, 600), py(500, 160192, "replay.py", 1500))
+        t[179164]["ct"] = (T0 - timedelta(hours=5)).timestamp()     # a running bot
         quiet = T0 - timedelta(minutes=7)
         row, act, mail = self.run1(t, free=300, heartbeat=hb_at(quiet))
         self.assertEqual(row["imm_stall_s"], 420.0)
+        self.assertEqual(row["imm_age_s"], 18000.0)
+        self.assertNotIn("kern", row)                               # the read gave nothing
         self.assertEqual(row["claude"], [6, 1980])        # 3 app/session in box() + 3 sessions
         sent = self.hurt(mail)
         self.assertEqual(len(sent), 1, mail.sent)
         subj, body = sent[0]
-        self.assertTrue(subj.startswith("IMM stalled 7 min with 300 MB free -- Claude sessions hold "), subj)
+        self.assertEqual(subj, "IMM stalled 7 min with 300 MB free (bot up 5 h)")
+        self.assertNotIn("Claude sessions hold", subj)
         self.assertIn("Claude Code sessions: 4 processes", body)   # box()'s one + three
         self.assertIn("The Claude app itself: 2 processes", body)
         self.assertIn("replay.py (pid 500", body)
-        self.assertIn("The IMM (pid 179164)", body)
-        self.assertIn("close the Claude Code sessions you are not using", body)
+        self.assertIn("The IMM (pid 179164): 1.0 GB private, 0.5 GB in RAM, up 5 h.", body)
+        self.assertIn("Closing the Claude Code sessions and browser tabs you are not using", body)
+        self.assertIn("only with a restart of the box", body)
+        self.assertNotIn("Windows itself (no process shows it)", body)   # no kernel read, no line
         self.assertEqual(act.calls, [])                            # it acts on nothing
         self.assertEqual(row["hurt"]["rc"], 0)
         # the same stall a minute later: no second email
@@ -423,11 +449,109 @@ class TestBotHurt(Base):
         t[179164]["ct"] = (T0 - timedelta(minutes=2)).timestamp()   # the IMM started 2 min ago
         row, _, mail = self.run1(t, free=200, heartbeat=hb_at(T0 - timedelta(minutes=30)))
         self.assertEqual(row["imm_stall_s"], 120.0)
+        self.assertEqual(row["imm_age_s"], 120.0)
         self.assertEqual(self.hurt(mail), [])
-        # still no first heartbeat 6 min after its start: that is a stall
-        row, _, mail = self.run1(t, free=200, now=T0 + timedelta(minutes=4),
+        # no first heartbeat 6 and 9 min after its start: its first cycle, not a stall
+        # (12/17 22:04:35Z: 508 s to the first heartbeat at 253-437 MB free)
+        for mins in (4, 7):
+            row, _, mail = self.run1(t, free=200, now=T0 + timedelta(minutes=mins),
+                                     heartbeat=hb_at(T0 - timedelta(minutes=30)))
+            self.assertEqual(self.hurt(mail), [], mins)
+            self.assertNotIn("hurt", row)
+        self.assertEqual(row["imm_stall_s"], 540.0)                # still measured
+        # none 10 min after its start: that is a stall (12/08: 14 min to the first cycle)
+        row, _, mail = self.run1(t, free=200, now=T0 + timedelta(minutes=8),
                                  heartbeat=hb_at(T0 - timedelta(minutes=30)))
+        sent = self.hurt(mail)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "IMM stalled 10 min with 200 MB free (bot up 10 min)")
+        self.assertIn("up 10 min.", sent[0][1])
+
+    def test_a_young_bots_later_gap_waits_for_its_bound_too(self):
+        # 12/17 22:13:24Z: 338 s without a heartbeat in the second cycle, 9-14 min after the
+        # start. Under 10 min it is no stall while the bot is young; at 10 min it is one at
+        # any age
+        t = box(*sessions(700))
+        t[179164]["ct"] = (T0 - timedelta(minutes=14)).timestamp()
+        quiet = hb_at(T0 - timedelta(minutes=6))                    # its last heartbeat at minute 8
+        row, _, mail = self.run1(t, free=300, heartbeat=quiet)
+        self.assertEqual((row["imm_age_s"], row["imm_stall_s"]), (840.0, 360.0))
+        self.assertEqual(self.hurt(mail), [])
+        row, _, mail = self.run1(t, free=300, now=T0 + timedelta(minutes=3), heartbeat=quiet)
+        self.assertEqual((row["imm_age_s"], row["imm_stall_s"]), (1020.0, 540.0))
+        self.assertEqual(self.hurt(mail), [])
+        row, _, mail = self.run1(t, free=300, now=T0 + timedelta(minutes=4), heartbeat=quiet)
         self.assertEqual(len(self.hurt(mail)), 1)
+
+    def test_past_twenty_minutes_the_running_bots_rule_decides(self):
+        # 6 min without a heartbeat: nothing from a bot 19 min old, an email from one 21 min old
+        t = box(*sessions(700))
+        t[179164]["ct"] = (T0 - timedelta(minutes=19)).timestamp()
+        row, _, mail = self.run1(t, free=300, heartbeat=hb_at(T0 - timedelta(minutes=6)))
+        self.assertEqual(self.hurt(mail), [])
+        t[179164]["ct"] = (T0 - timedelta(minutes=21)).timestamp()
+        row, _, mail = self.run1(t, free=300, heartbeat=hb_at(T0 - timedelta(minutes=6)))
+        sent = self.hurt(mail)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "IMM stalled 6 min with 300 MB free (bot up 21 min)")
+
+    def test_the_old_rule_is_one_env_away(self):
+        t = box(*sessions(700))
+        t[179164]["ct"] = (T0 - timedelta(minutes=6)).timestamp()
+        with mock.patch.dict(os.environ, {"MEMGUARD_HURT_YOUNG_MIN": "0"}):
+            self.assertEqual(M.hurt_young_min(), 0.0)
+            row, _, mail = self.run1(t, free=200, heartbeat=hb_at(T0 - timedelta(minutes=30)))
+        self.assertEqual(len(self.hurt(mail)), 1)                   # 6 min from its start: emailed
+        for raw, want in (("", 20.0), ("junk", 20.0), ("-3", 0.0), ("45", 45.0)):
+            with mock.patch.dict(os.environ, {"MEMGUARD_HURT_YOUNG_MIN": raw}):
+                self.assertEqual(M.hurt_young_min(), want, raw)
+
+    def test_what_windows_itself_holds_is_recorded_and_named(self):
+        kern = {"paged": 5953, "nonpaged": 1424, "handles": 379749, "threads": 25831,
+                "procs": 661, "up_d": 84.5}                         # read 2026-12-20, this box
+        t = box(*sessions(700))
+        t[179164]["ct"] = (T0 - timedelta(days=3)).timestamp()
+        row, act, mail = self.run1(t, free=300, heartbeat=hb_at(T0 - timedelta(minutes=7)),
+                                   kernel=lambda: dict(kern))
+        self.assertEqual(row["kern"], kern)
+        (subj, body), = self.hurt(mail)
+        self.assertEqual(subj, "IMM stalled 7 min with 300 MB free (bot up 3 days, box up 84 days)")
+        self.assertIn("- Windows itself (no process shows it): paged pool 5.8 GB (in RAM or paged "
+                      "out), non-paged pool 1.4 GB (always in RAM), 379,749 handles; the box has "
+                      "been up 84.5 days.", body)
+        self.assertEqual(act.calls, [])
+        s = self.rows(f"samples_{T0:%Y-%m-%d}.jsonl")
+        self.assertEqual(s[-1]["kern"], kern)                       # in the sample on disk
+        # a healthy minute records it too; a read that fails or raises costs nothing
+        row, _, mail = self.run1(t, free=2000, now=T0 + timedelta(minutes=1),
+                                 heartbeat=hb_at(T0 + timedelta(minutes=1)), kernel=lambda: dict(kern))
+        self.assertEqual((row["kern"]["paged"], self.hurt(mail)), (5953, []))
+
+        def boom():
+            raise OSError("no psapi")
+        for reader in (boom, lambda: None):
+            row, _, mail = self.run1(t, free=2000, now=T0 + timedelta(minutes=2),
+                                     heartbeat=hb_at(T0 + timedelta(minutes=2)), kernel=reader)
+            self.assertNotIn("kern", row)
+            self.assertNotIn("err", row)
+
+    def test_the_report_splits_young_bots_and_prints_the_kernel(self):
+        t = box(*sessions(700))
+        t[179164]["ct"] = (T0 - timedelta(minutes=1)).timestamp()
+        for i in range(12):          # a bot's first 12 minutes without a heartbeat
+            k = {"paged": 5000 + 10 * i, "nonpaged": 1400, "handles": 300000 + 100 * i,
+                 "threads": 20000, "procs": 600, "up_d": 84.0}
+            self.run1(t, free=300, now=T0 + timedelta(minutes=i), heartbeat=hb_at(T0 - timedelta(hours=1)),
+                      kernel=lambda k=k: dict(k), mail=FakeMail())
+        out = []
+        self.assertEqual(M.report(days=1, end=T0 + timedelta(minutes=20), out=out.append), 0)
+        text = "\n".join(out)
+        # 5+ min from its start with no heartbeat at minutes 4..11 = 8 runs; under the young
+        # bot's 10 min at minutes 4..8 = 5; the email goes at minute 9 (10 min from its start)
+        self.assertIn("IMM heartbeat 5+ min old: 8 runs (8 with free RAM under 1024 MB); bot-hurt emails 1", text)
+        self.assertIn("of those, 5 were a bot under 20 min from its start (judged at 10 min, not a stall)", text)
+        self.assertIn("Windows itself: paged pool 4.9 GB -> 5.0 GB, non-paged 1.4 GB -> 1.4 GB, "
+                      "handles 300,000 -> 301,100 (first -> last run); the box has been up 84 days", text)
 
     def test_a_new_stall_inside_the_hour_waits_then_emails(self):
         t = box(*sessions(700))
@@ -719,6 +843,21 @@ class TestRealSnapshot(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows only")
+class TestRealKernel(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_the_real_read_of_what_windows_holds(self):
+        k = M.read_kernel()
+        self.assertIsNotNone(k)
+        self.assertEqual(sorted(k), ["handles", "nonpaged", "paged", "procs", "threads", "up_d"])
+        self.assertGreater(k["paged"], 50)           # MB: any running Windows holds this much
+        self.assertGreater(k["nonpaged"], 50)
+        self.assertLess(k["paged"] + k["nonpaged"], 256 * 1024)
+        self.assertGreater(k["handles"], 1000)
+        self.assertGreater(k["threads"], k["procs"])
+        self.assertGreaterEqual(k["up_d"], 0.0)
+        json.dumps(k)                                # goes into the sample row as it is
+
+
 class TestRealActuator(unittest.TestCase):
     """Demotes and stops a sleeping Python child that this test starts itself."""
 
