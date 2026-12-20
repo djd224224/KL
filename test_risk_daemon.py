@@ -8,6 +8,7 @@ import ast
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -519,10 +520,10 @@ class DaemonTests(unittest.TestCase):
 
     def test_a_trip_needs_two_consecutive_reads_at_least_30_s_apart(self):
         b = self.box
-        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        b.sink("orders", [place(b.now - 60, "e1", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 240000)])
         d = b.daemon()
         m = d.read()["limits"]["6_event_resting"]
-        self.assertEqual((m["state"], m["key"], m["value"]), ("trip_pending", "KXBTCEVENT-04FEB270915", 120000.0))
+        self.assertEqual((m["state"], m["key"], m["value"]), ("trip_pending", "KXGOLDEVENT-26NOV1517", 120000.0))
         self.assertIn("re-read to confirm", m["would"])
         b.now += 10
         self.assertEqual(d.read()["limits"]["6_event_resting"]["state"], "trip_pending")   # too soon
@@ -530,8 +531,8 @@ class DaemonTests(unittest.TestCase):
         line = d.read()
         m = line["limits"]["6_event_resting"]
         self.assertEqual(m["state"], "trip")
-        self.assertEqual(m["would"], ["TRIP email: event KXBTCEVENT-04FEB270915's resting orders over the trip line"])
-        self.assertIn("6_event_resting: TRIP email: event KXBTCEVENT-04FEB270915's resting orders over the trip line",
+        self.assertEqual(m["would"], ["TRIP email: event KXGOLDEVENT-26NOV1517's resting orders over the trip line"])
+        self.assertIn("6_event_resting: TRIP email: event KXGOLDEVENT-26NOV1517's resting orders over the trip line",
                       line["would"])
         # a read under the line breaks the run: the next breach starts over
         b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=100)])
@@ -544,7 +545,7 @@ class DaemonTests(unittest.TestCase):
     def test_a_trip_is_one_email_a_day_per_key_and_never_holds(self):
         # Jack 2026-12-11: "risk daemon shouldnt cancel everything automatically. just warnings"
         b = self.box
-        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        b.sink("orders", [place(b.now - 60, "e1", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 240000)])
         d = b.daemon()
         d.state["held"] = {"6_event_resting|X": {"limit": "6_event_resting", "key": "X", "action": "old",
                                                  "since": b.now - 99, "until": b.now + 99}}   # a 12/09-12/11 hold
@@ -556,7 +557,7 @@ class DaemonTests(unittest.TestCase):
         self.assertNotIn("held", line)
         self.assertNotIn("ack", line)
         self.assertTrue(line["authority"].startswith("warnings only"))
-        email = "6_event_resting: TRIP email: event KXBTCEVENT-04FEB270915's resting orders over the trip line"
+        email = "6_event_resting: TRIP email: event KXGOLDEVENT-26NOV1517's resting orders over the trip line"
         self.assertEqual(line["would"], [email])
         # the book falls back under the line: nothing held, nothing more to say
         b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=100)])
@@ -571,12 +572,12 @@ class DaemonTests(unittest.TestCase):
         line = d.read()
         m = line["limits"]["6_event_resting"]
         self.assertEqual(m["state"], "trip")
-        self.assertEqual(m["would"], ["TRIP email sent today: KXBTCEVENT-04FEB270915"])
+        self.assertEqual(m["would"], ["TRIP email sent today: KXGOLDEVENT-26NOV1517"])
         self.assertEqual([w for w in line["would"] if w.startswith("6_")], [])
         # the next ET day: a fresh TRIP email
         b.now = datetime(2026, 12, 10, 12, 0, tzinfo=D.ET).timestamp()
         b.heartbeat(b.now - 5)
-        b.sink("orders", [place(b.now - 60, "e2", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        b.sink("orders", [place(b.now - 60, "e2", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 240000)])
         sent = d.read()["would"]
         b.now += 40
         sent += d.read()["would"]
@@ -600,6 +601,80 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(m["state"], "warn")
         self.assertEqual([x[0] for x in m["over"]], ["KXFRENCHPRES-27", "KXGOLDEVENT-26NOV1517"])
         self.assertIn("WARN email (first today): KXFRENCHPRES-27, KXGOLDEVENT-26NOV1517", m["would"])
+
+    def test_a_raised_cap_ladder_event_is_judged_at_its_series_line(self):
+        """Review R-261219-01 (Jack 2026-12-20: "do 1, 2, 7, 10"). 12/19: FX events rested
+        $110k-$118k as Jack's caps set them and the general $100k line tripped all day."""
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "x1", "KXEURUSDEVENT-03DEC260930-T11075", "bid", 50, 236000),  # $118k
+                          place(b.now - 60, "y1", "KX10YRRATEEVENT-12JAN271315-T485", "bid", 50, 190000),  # $95k
+                          place(b.now - 60, "g1", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 100000)])   # $50k
+        m = b.daemon().read()["limits"]["6_event_resting"]
+        self.assertEqual((m["state"], m["over"]), ("ok", []))
+        self.assertEqual(m["top_general"], [["KXGOLDEVENT-26NOV1517", 50000.0]])
+        self.assertEqual(m["top_by_series"], [["KXEURUSDEVENT-03DEC260930", 118000.0],
+                                              ["KX10YRRATEEVENT-12JAN271315", 95000.0]])
+        self.assertEqual(m["by_series"]["lines"], [[200000.0, 250000.0]])
+        self.assertEqual(len(m["by_series"]["series"]), 15)
+        self.assertEqual((m["warn"], m["trip"]), (75000.0, 100000.0))      # the general line is unchanged
+
+    def test_a_ladder_event_past_what_its_caps_allow_still_warns_and_trips(self):
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "x1", "KXEURUSDEVENT-03DEC260930-T11075", "bid", 50, 420000)])  # $210k
+        m = b.daemon().read()["limits"]["6_event_resting"]
+        self.assertEqual((m["state"], [x[0] for x in m["over"]]), ("warn", ["KXEURUSDEVENT-03DEC260930"]))
+        b.sink("orders", [place(b.now - 30, "x2", "KXEURUSDEVENT-03DEC260930-T11100", "bid", 50, 100000)])  # +$50k
+        d = b.daemon()
+        self.assertEqual(d.read()["limits"]["6_event_resting"]["state"], "trip_pending")
+        b.now += 40
+        m = d.read()["limits"]["6_event_resting"]
+        self.assertEqual((m["state"], m["value"]), ("trip", 260000.0))
+        self.assertEqual(m["would"], ["TRIP email: event KXEURUSDEVENT-03DEC260930's resting orders over the trip line"])
+
+    def test_a_general_event_keeps_the_general_line_beside_the_ladders(self):
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "x1", "KXEURUSDEVENT-03DEC260930-T11075", "bid", 50, 236000),  # $118k
+                          place(b.now - 60, "g1", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 160000)])   # $80k
+        m = b.daemon().read()["limits"]["6_event_resting"]
+        self.assertEqual((m["state"], [x[0] for x in m["over"]]), ("warn", ["KXGOLDEVENT-26NOV1517"]))
+
+    def test_the_ladder_lines_are_one_switch_from_the_general_line(self):
+        """RISK_DAEMON_LADDER_LINES=0 leaves by_series empty: the 15 series read at $75k / $100k."""
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "x1", "KXEURUSDEVENT-03DEC260930-T11075", "bid", 50, 236000)])
+        with unittest.mock.patch.dict(D.LIMITS["6_event_resting"], {"by_series": {}}):
+            m = b.daemon().read()["limits"]["6_event_resting"]
+            self.assertEqual((m["state"], m["key"]), ("trip_pending", "KXEURUSDEVENT-03DEC260930"))
+            self.assertNotIn("by_series", m)
+            self.assertNotIn("top_by_series", m)
+            self.assertEqual(D.lines_for(D.LIMITS["6_event_resting"], "KXEURUSDEVENT-03DEC260930"),
+                             (75000.0, 100000.0))
+
+    def test_the_lines_each_key_is_judged_at(self):
+        L = D.LIMITS["6_event_resting"]
+        self.assertEqual(D.lines_for(L, "KXFRENCHPRES-27"), (200000.0, 250000.0))
+        self.assertEqual(D.lines_for(L, "KXUSDCADEVENT-23DEC261100"), (200000.0, 250000.0))
+        self.assertEqual(D.lines_for(L, "KXGOLDEVENT-26NOV1517"), (75000.0, 100000.0))
+        self.assertEqual(D.lines_for(L, "KXEURUSD-26DEC2117"), (75000.0, 100000.0))     # not the event ladder
+        self.assertEqual(D.lines_for(D.LIMITS["5_name_bids"], "WMOO"), (100000.0, 125000.0))
+
+    def test_the_ladder_list_is_the_bots_own_raised_cap_list(self):
+        """The list goes stale the day a cap is raised on a series it does not name (the 12/19
+        mechanism): it must hold every series of the bot's MARKET_USD_CAP_SERIES default, and of
+        the launcher's IMM_MARKET_USD_CAP_SERIES when it sets one."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "incentive_mm.py"), encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
+        i = src.index('MARKET_USD_CAP_SERIES = _parse_series_usd(os.environ.get(')
+        block = src[i:src.index("))", i)]
+        bot = set(re.findall(r"(KX[A-Z0-9]+):\d+", block))
+        self.assertGreaterEqual(len(bot), 15)
+        self.assertEqual(bot - set(D.LADDER_CAP_SERIES), set())
+        with open(os.path.join(here, "run_incentive_mm.ps1"), encoding="utf-8", errors="replace") as fh:
+            env = re.findall(r"IMM_MARKET_USD_CAP_SERIES=([^&\"]*)", fh.read())
+        for v in env:
+            self.assertEqual(set(re.findall(r"(KX[A-Z0-9]+):\d+", v)) - set(D.LADDER_CAP_SERIES), set())
+        self.assertEqual(set(D.LIMITS["6_event_resting"]["by_series"]), set(D.LADDER_CAP_SERIES))
 
     def test_a_warn_email_on_a_fresh_crossing_at_most_once_per_et_day_per_key(self):
         b = self.box
@@ -672,7 +747,7 @@ class DaemonTests(unittest.TestCase):
 
     def test_the_emails_one_per_read_with_its_page(self):
         b = self.box
-        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        b.sink("orders", [place(b.now - 60, "e1", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 240000)])
         d = b.daemon()
         line = D.run_once(d)                              # trip_pending: nothing new
         self.assertEqual((b.sent, line["email"]), ([], None))
@@ -680,7 +755,7 @@ class DaemonTests(unittest.TestCase):
         line = D.run_once(d)
         self.assertEqual(len(b.sent), 1)
         subj, body, html = b.sent[0]
-        self.assertTrue(subj.startswith("RISK DAEMON TRIP: 6. Resting per event: KXBTCEVENT-04FEB270915 $120,000"), subj)
+        self.assertTrue(subj.startswith("RISK DAEMON TRIP: 6. Resting per event: KXGOLDEVENT-26NOV1517 $120,000"), subj)
         self.assertIn("warnings only: it never cancels or halts anything", body)
         self.assertIn("Lines: warn $75,000 / trip $100,000; KXFRENCHPRES-27: $200,000 / $250,000", body)
         self.assertIn("run-logs/risk/DISABLE", body)
@@ -710,7 +785,7 @@ class DaemonTests(unittest.TestCase):
         os.makedirs(b.risk, exist_ok=True)
         with open(os.path.join(b.risk, "DISABLE"), "w", encoding="utf-8") as fh:
             fh.write("x")
-        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        b.sink("orders", [place(b.now - 60, "e1", "KXGOLDEVENT-26NOV1517-T390000", "bid", 50, 240000)])
         b.now += 300
         b.heartbeat(b.now - 5)
         D.run_once(d)
