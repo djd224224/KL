@@ -11850,6 +11850,18 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_imm_own_book_trace (13), test_precip_days_fair (`TestNewCity`, `TestDiscover`), test_snow_days_fair, test_incentive_mm `TestPrecipDaysBookMode`.
 
+## 2026-12-19 — USD/ARS CCL month-end strikes quote on a fair, like the FX wave (Jack: "KXUSDARSCCL-26DEC30, KXUSDARSCCL-27JAN29 and similar shaped families should quote like the FX wave")
+
+- **`ccl_fair.py` (new), one more series kind inside `fx_event_fair.FxEventWatch`:** KXUSDARSCCL joins `FX_EVENT_SERIES`, so the FX gate, the fair hold pull, near spot, the wave limits and the `und:` group read it with no code of their own. The model, its measurements and what makes it stand aside are in the module's docstring; the wave's setup is in the market-wave skill, section 12.
+- **The hours are BYMA's:** `hours_to_measurement` takes the series, so the 12 h cutoff and the 24 h near-spot window count 11:00-17:00 ART sessions for it and FX's open hours for the rest.
+- **The group name:** `und:<NAME>` cut the last five letters of any `FX_EVENT_SERIES` name; it now cuts only "EVENT" (`und:USDARSCCL`, not `und:USDAR`), in the bot and in the risk daemon's copy.
+- **A restart** reads the kept vol and T-bill rates from the status file (`fx_event_fair.json` "ccl"), and fetches both again every 6 h.
+- **Public sources, no key:** data-api.binance.vision (15 s), criptoya.com (60 s in the session, 15 min outside), data912.com and api.argentinadatos.com (6 h).
+- **Similar families:** the daily Treasury ladders (KXUST2AD ... KXUST30AD) already quote in the bot's normal path on the Treasury fair; no other month-end currency series has a program.
+- **Off:** `python pvd_waves.py stop w1219-arsccl`. Never by `IMM_FX_EVENT_SERIES` alone: a listed strike out of that list has no fair gate.
+
+**Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
+
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
 
 - **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.

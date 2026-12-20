@@ -29182,7 +29182,8 @@ class TestCorrGroups(unittest.TestCase):
                      ("KXUSDMXNEVENT-27JAN271500-T201500", "und:USDMXN"),
                      ("KXGOLDEVENT-26NOV1517-T390000", "und:GOLD"),
                      ("KXSILVEREVENT-23DEC260930-T54500", "und:SILVER"),
-                     ("KXINXEVENT-30DEC261415-T780000", "und:INX")):
+                     ("KXINXEVENT-30DEC261415-T780000", "und:INX"),
+                     ("KXUSDARSCCL-26DEC30-T1775", "und:USDARSCCL")):     # no EVENT suffix to cut
             self.assertEqual(g(t), ((k, 1),), t)
         # not an "above K" strike, not a strike at all, or another series of the coin
         for t in ("KXBTCEVENT-18DEC260330", "KXBTCEVENT-18DEC260330-B4700000",
@@ -63863,10 +63864,13 @@ class TestFxEventFair(unittest.TestCase):
         self.assertFalse(imm.treasury_gated_series("KX2YRRATEEVENT"))
         with mock.patch.object(imm, "FX_EVENT_FAIR", False):
             self.assertFalse(imm.fx_event_series("KXGOLDEVENT"))
-        self.assertEqual(len(imm.FX_EVENT_SERIES), 14)
+        # ...and USD/ARS CCL at month-end (Jack 2026-12-19: "should quote like the FX wave")
+        self.assertEqual(imm.fair_gate_of("KXUSDARSCCL"), "fx event")
+        self.assertEqual(len(imm.FX_EVENT_SERIES), 15)
         # the bot's gate covers what the fair prices
         import fx_event_fair
-        self.assertEqual(set(imm.FX_EVENT_SERIES), set(fx_event_fair.SERIES) | set(fx_event_fair.YIELD_SERIES))
+        self.assertEqual(set(imm.FX_EVENT_SERIES), set(fx_event_fair.SERIES) | set(fx_event_fair.YIELD_SERIES)
+                         | set(fx_event_fair.CCL_SERIES))
 
     def test_a_yield_strike(self):
         """The yield events (Jack 2026-12-17): the gate names a yield's hold (a release window, the
