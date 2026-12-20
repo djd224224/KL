@@ -420,6 +420,34 @@ class TestHtml(unittest.TestCase):
         ctx["d"]["mode"] = "dry"
         self.assertIn("DRY: nothing was held", jw.render_html(ctx))
 
+    def test_the_scheduled_run_stores_the_day_and_sends_nothing(self):
+        """Review R-261219-03 (Jack 2026-12-20: "do 1, 2, 7, 10"): the email is retired, and the
+        daily review still reads join_wait_report.json, so the run must keep writing it."""
+        with mock.patch.object(jw.slr, "day_log_lines", side_effect=lambda a, b: iter([MODE_LINE])), \
+                mock.patch.object(jw.slr, "low_priority"), \
+                mock.patch.object(imm, "Alerter") as al:
+            self.assertEqual(jw.main(["--day", "2026-11-03", "--no-tape"]), 0)
+        al.assert_not_called()
+        with open(jw.store_path(), encoding="utf-8") as f:
+            self.assertIn("2026-11-03", json.load(f))
+
+    def test_the_switch_file_or_the_flag_sends_it_again(self):
+        for how in ("file", "flag"):
+            on = os.path.join(imm.STATUS_DIR, jw.EMAIL_ON_NAME)
+            if how == "file":
+                open(on, "w").close()
+            elif os.path.exists(on):
+                os.remove(on)
+            with mock.patch.object(jw.slr, "day_log_lines", side_effect=lambda a, b: iter([MODE_LINE])), \
+                    mock.patch.object(jw.slr, "low_priority"), \
+                    mock.patch.object(imm, "Alerter") as al:
+                al.return_value.enabled = True
+                al.return_value.send_message.return_value = True
+                self.assertEqual(jw.main(["--day", "2026-11-03", "--no-tape"]
+                                         + ([] if how == "file" else ["--email"])), 0, how)
+            self.assertEqual(al.return_value.send_message.call_count, 1, how)
+            self.assertTrue(al.return_value.send_message.call_args.kwargs["subject"].startswith("IMM join wait 11/03"))
+
     def test_main_sends_the_html_part(self):
         out = os.path.join(self.dir, "page.html")
         with mock.patch.object(jw.slr, "day_log_lines", side_effect=lambda a, b: iter([MODE_LINE])), \

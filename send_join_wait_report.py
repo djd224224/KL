@@ -50,7 +50,8 @@ other morning emails, so the launcher env and the alert credentials apply.
 Idle priority: the bot shares the PC.
 
 USAGE:
-  python send_join_wait_report.py                   # the scheduled daily run
+  python send_join_wait_report.py                   # the scheduled daily run (stores, no email)
+  python send_join_wait_report.py --email           # the same, and send the email
   python send_join_wait_report.py --dry             # build + print, send nothing
   python send_join_wait_report.py --test            # send now, ignore the marker
   python send_join_wait_report.py --day 2026-11-03  # a specific ET day
@@ -927,6 +928,18 @@ def render_html(ctx) -> str:
     return "\n".join(h)
 
 
+# THE EMAIL IS RETIRED (review R-261219-03; Jack 2026-12-20: "do 1, 2, 7, 10"). The daily review
+# prints this monitor's level and figures every morning from join_wait_report.json, and the
+# email never asked for an action. The scheduled run still builds the day and writes
+# join_wait_report.json and the day's marker (so the review's read is unchanged); it sends
+# nothing. BACK ON: an empty file of this name in the status folder (no task change), or --email.
+EMAIL_ON_NAME = "join_wait_email_on.txt"
+
+
+def email_on() -> bool:
+    return os.path.exists(os.path.join(imm.STATUS_DIR, EMAIL_ON_NAME))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -934,6 +947,8 @@ def main(argv=None) -> int:
                     help="send now regardless of the sent-marker; no marker written")
     ap.add_argument("--dry", action="store_true",
                     help="build and print only; no email, no marker, no store")
+    ap.add_argument("--email", action="store_true",
+                    help="send the email too (retired 2026-12-20: the scheduled run stores only)")
     ap.add_argument("--day", help="ET day to report (YYYY-MM-DD); default yesterday")
     ap.add_argument("--no-tape", action="store_true",
                     help="skip the Kalshi public reads (no kept-out fills)")
@@ -970,28 +985,32 @@ def main(argv=None) -> int:
         save_store(ctx["store"])
     except OSError as e:
         log(f"! join_wait_report.json not written ({e!r})")
-    alerter = imm.Alerter("IMM-JOINWAIT", live=True)
-    if not alerter.enabled:
-        log("cannot send join-wait email: alert credentials not configured")
-        return 1
-    attempts = 1 if args.test else 8
-    ok = False
-    for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subject, html=page)
-        if ok:
-            break
-        log(f"join-wait send attempt {attempt}/{attempts} failed; retry 5min")
-        if attempt < attempts:
-            time.sleep(300)
-    log(f"join-wait send: {'ok' if ok else 'FAILED'}")
-    if not ok:
-        return 1
+    if not (args.test or args.email or email_on()):
+        log("join-wait email RETIRED (Jack 2026-12-20): stored for the daily review, not sent "
+            f"(--email, or {EMAIL_ON_NAME} in the status folder, sends it again)")
+    else:
+        alerter = imm.Alerter("IMM-JOINWAIT", live=True)
+        if not alerter.enabled:
+            log("cannot send join-wait email: alert credentials not configured")
+            return 1
+        attempts = 1 if args.test else 8
+        ok = False
+        for attempt in range(1, attempts + 1):
+            ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subject, html=page)
+            if ok:
+                break
+            log(f"join-wait send attempt {attempt}/{attempts} failed; retry 5min")
+            if attempt < attempts:
+                time.sleep(300)
+        log(f"join-wait send: {'ok' if ok else 'FAILED'}")
+        if not ok:
+            return 1
     if not (args.test or args.day):
         try:
             with open(marker, "w") as f:
                 f.write(now_utc.isoformat())
         except OSError as e:
-            log(f"! sent-marker not written ({e!r}); a re-run today would send again")
+            log(f"! sent-marker not written ({e!r}); a re-run today would run again")
         cutoff = today_et - timedelta(days=7)
         for old in glob.glob(os.path.join(imm.STATUS_DIR, "imm_join_wait_report_sent_*.marker")):
             name = os.path.basename(old)[len("imm_join_wait_report_sent_"):-len(".marker")]

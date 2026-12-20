@@ -10,6 +10,9 @@ short of the level fills the queue ahead of us first. It costs writes, not
 rewards (Kalshi's scoring ignores queue position). The 10/17 design replay
 put it at ~$23/day; the 10/21 live replay (the method below) at +$22.65.
 
+THE EMAIL WAS RETIRED 2026-12-20 (EMAIL_ON_NAME below): the scheduled run builds and stores the
+day for the daily review and sends nothing. What follows describes the report it builds.
+
 ONE EMAIL per ET day, ending in OK / WATCH / PROBLEM:
   saved     each move's window -- until the same order's next cancel / gone,
             price change or size-up amend (either forfeits the spot in both
@@ -32,7 +35,8 @@ env and the alert credentials apply. Runs at idle priority: the bot shares
 the PC. Only BOL order ids are kept from the orders sink (~640k rows a day).
 
 USAGE:
-  python send_bol_report.py                   # the scheduled daily run
+  python send_bol_report.py                   # the scheduled daily run (stores, no email)
+  python send_bol_report.py --email           # the same, and send the email
   python send_bol_report.py --dry             # build + print, send nothing
   python send_bol_report.py --test            # send now, ignore the marker
   python send_bol_report.py --day 2026-10-21  # a specific ET day
@@ -85,6 +89,18 @@ def cache_dir(day) -> str:
 
 def dash_path() -> str:
     return os.path.join(imm.STATUS_DIR, "dashboard", "imm_dashboard.html")
+
+
+# THE EMAIL IS RETIRED (review R-261219-03; Jack 2026-12-20: "do 1, 2, 7, 10"). The daily review
+# prints this monitor's level and figures every morning from bol_report.json, and the email
+# never asked for an action. The scheduled run still builds the day and writes bol_report.json,
+# the tape cache and the day's marker (so the review's read is unchanged); it sends nothing.
+# BACK ON: an empty file of this name in the status folder (no task change), or --email.
+EMAIL_ON_NAME = "bol_email_on.txt"
+
+
+def email_on() -> bool:
+    return os.path.exists(os.path.join(imm.STATUS_DIR, EMAIL_ON_NAME))
 
 
 def low_priority() -> None:
@@ -478,6 +494,8 @@ def main(argv=None) -> int:
                     help="send now regardless of the sent-marker; no marker written")
     ap.add_argument("--dry", action="store_true",
                     help="build and print only; no email, no marker, no store")
+    ap.add_argument("--email", action="store_true",
+                    help="send the email too (retired 2026-12-20: the scheduled run stores only)")
     ap.add_argument("--day", help="ET day to report (YYYY-MM-DD); default yesterday")
     ap.add_argument("--no-tape", action="store_true",
                     help="skip the Kalshi public reads (no saved figure)")
@@ -503,28 +521,32 @@ def main(argv=None) -> int:
         except OSError as e:
             log(f"! bol_report.json not written ({e!r})")
     prune_cache(today_et)
-    attempts = 1 if args.test else 8
-    alerter = imm.Alerter("IMM-BOL", live=True)
-    if not alerter.enabled:
-        log("cannot send back-of-line email: alert credentials not configured")
-        return 1
-    ok = False
-    for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=subject)
-        if ok:
-            break
-        log(f"back-of-line send attempt {attempt}/{attempts} failed; retry 5min")
-        if attempt < attempts:
-            time.sleep(300)
-    log(f"back-of-line send: {'ok' if ok else 'FAILED'}")
-    if not ok:
-        return 1
+    if not (args.test or args.email or email_on()):
+        log("back-of-line email RETIRED (Jack 2026-12-20): stored for the daily review, not sent "
+            f"(--email, or {EMAIL_ON_NAME} in the status folder, sends it again)")
+    else:
+        attempts = 1 if args.test else 8
+        alerter = imm.Alerter("IMM-BOL", live=True)
+        if not alerter.enabled:
+            log("cannot send back-of-line email: alert credentials not configured")
+            return 1
+        ok = False
+        for attempt in range(1, attempts + 1):
+            ok = alerter.send_message(text, subject=subject)
+            if ok:
+                break
+            log(f"back-of-line send attempt {attempt}/{attempts} failed; retry 5min")
+            if attempt < attempts:
+                time.sleep(300)
+        log(f"back-of-line send: {'ok' if ok else 'FAILED'}")
+        if not ok:
+            return 1
     if not (args.test or args.day):
         try:
             with open(marker, "w") as f:
                 f.write(now_utc.isoformat())
         except OSError as e:
-            log(f"! sent-marker not written ({e!r}); a re-run today would send again")
+            log(f"! sent-marker not written ({e!r}); a re-run today would run again")
         cutoff = today_et - timedelta(days=7)
         for old in glob.glob(os.path.join(imm.STATUS_DIR, "imm_bol_report_sent_*.marker")):
             name = os.path.basename(old)[len("imm_bol_report_sent_"):-len(".marker")]
