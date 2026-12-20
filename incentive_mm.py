@@ -5688,6 +5688,12 @@ TOXIC_PICKOFF_USD = max(0.0, _env_float("IMM_TOXIC_PICKOFF_USD", 250.0))
 #     beat doing nothing; max($50, 20% x $ resting) came closest, about +$2/day with an
 #     interval across zero, 54 trips in 52 days, biggest save $383. A tail stop, not an
 #     edge: Jack's call (IMM_P5_HALT_FRAC / _FLOOR / _CAP; IMM_P5_LOSS_HALT=0 off).
+#     NEVER ON A MARKET WAVE (Jack 2026-12-19, on KXUSDCADEVENT's trip at 04:54Z 12/20:
+#     "remove this halt on market waves. It should keep quoting"): a series on the wave
+#     list is never tripped, and a halt already standing on one is lifted
+#     (p5_halt_exempt). A wave keeps its own guards: the fair gates and holds, the sweep
+#     and group breakers, the und: groups, the market $ cap and the account halts.
+#     IMM_P5_HALT_WAVES=1 puts waves back under it.
 #  3. THE WEEKLY SCORE'S OVERRIDES (defense_overrides.json): the toxic side halt or the
 #     join wait in logging only for a class, or for the book, until the action expires.
 # NOTHING CHANGES BEFORE P5_FROM: 2026-12-14 ET, after the ~12/13 first read of the
@@ -5704,6 +5710,7 @@ P5_OVERRIDES = os.environ.get("IMM_DEFENSE_OVERRIDES", "1").strip() != "0"
 P5_HALT_FRAC = _env_float("IMM_P5_HALT_FRAC", 0.20)
 P5_HALT_FLOOR = _env_float("IMM_P5_HALT_FLOOR", 50.0)
 P5_HALT_CAP = _env_float("IMM_P5_HALT_CAP", 0.0)
+P5_HALT_WAVES = os.environ.get("IMM_P5_HALT_WAVES", "0").strip() == "1"
 P5_SEED_FILL_DAYS = 30
 P5_OVERRIDES_RECHECK_SECS = 600.0
 # the bot's P5 view, refreshed each full cycle (Bot._p5_refresh); the exemption tests
@@ -5725,6 +5732,14 @@ def p5_from_ok(now_utc: datetime) -> bool:
 def p5_new_series(series: str) -> bool:
     """A series first seen after the registry's seed (P5 is live)."""
     return bool(_P5["on"]) and _p5d is not None and _p5d.is_new(_P5["reg"], series)
+
+
+def p5_halt_exempt(series: str) -> bool:
+    """P5's loss halt never stands a market wave's series aside: any series with an entry
+    on the wave list, its program running or ended (a cheap-side or trial book is no wave)."""
+    g = globals()
+    return not P5_HALT_WAVES and (series in g.get("PVD_GROUP_SERIES", ())
+                                  or series in g.get("PVD_NO_HALT_SERIES", ()))
 
 
 def p5_exempt(defense: str, series: str) -> bool:
@@ -56098,9 +56113,10 @@ class IncentiveMarketMaker:
                     ex = [d for d in ("toxic", "sweep") if _p5d.class_default(cls, d) == "exempt"]
                     log(f"{self.tag} P5 new series {s} (class {cls}): its standard set"
                         + (f", {' and '.join(ex)} exempt by class" if ex else "")
-                        + f"; loss halt max(${P5_HALT_FLOOR:g}, {P5_HALT_FRAC:.0%} x its average "
-                          f"$ resting today)"
-                        + (f", cap ${P5_HALT_CAP:g}" if P5_HALT_CAP > 0 else ""))
+                        + ("; no loss halt (a market wave)" if p5_halt_exempt(s) else
+                           f"; loss halt max(${P5_HALT_FLOOR:g}, {P5_HALT_FRAC:.0%} x its average "
+                           f"$ resting today)"
+                           + (f", cap ${P5_HALT_CAP:g}" if P5_HALT_CAP > 0 else "")))
             ov = _P5.get("ov") or {}
             if P5_OVERRIDES:
                 path = os.path.join(STATUS_DIR, _p5d.OVERRIDES_FILE)
@@ -56212,6 +56228,8 @@ class IncentiveMarketMaker:
                         continue                     # a pilot's own budget rules it
                     pnl = _p5d.new_fill_pnl(fl, self.state.last_mark)
                     self.state.p5_pnl_today_last[s] = pnl
+                    if p5_halt_exempt(s):
+                        continue                     # a market wave: never (Jack 2026-12-19)
                     acc = self._p5_size.get(s) or [0.0, 0.0]
                     size = acc[0] / acc[1] if acc[1] else 0.0
                     lim = _p5d.loss_limit(size, P5_HALT_FRAC, P5_HALT_FLOOR, P5_HALT_CAP)
@@ -56231,6 +56249,14 @@ class IncentiveMarketMaker:
                             key=f"p5_halt:{s}")
                         self._save_persist()
             halted = {s for s, d in self.state.p5_halt_day.items() if d == roll}
+            lifted = sorted(s for s in halted if p5_halt_exempt(s))
+            if lifted:                               # tripped before it was a wave's / before 12/19
+                for s in lifted:
+                    self.state.p5_halt_day.pop(s, None)
+                halted -= set(lifted)
+                log(f"{self.tag} P5 loss halt lifted: {', '.join(lifted)} (a market wave never stands "
+                    f"aside on it)")
+                self._save_persist()
             if halted:
                 desired = [q for q in desired if series_of(q.ticker) not in halted]
             if len(self.state.p5_halt_day) > 500:
@@ -60872,7 +60898,7 @@ class IncentiveMarketMaker:
             # the persisted halt before P5's refresh; IMM_P5_LOSS_HALT=0 lifts it.)
             if self.state.p5_halt_day and P5_LOSS_HALT \
                     and self.state.p5_halt_day.get(meta.series) == _halt_day_key(now_utc) \
-                    and p5_from_ok(now_utc):
+                    and p5_from_ok(now_utc) and not p5_halt_exempt(meta.series):
                 self.cancel_market_orders(t, resting)
                 p5_in = {"pnl_today": round(self.state.p5_pnl_today_last.get(meta.series, 0.0), 2),
                          "series": meta.series}

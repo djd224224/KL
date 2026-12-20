@@ -11822,6 +11822,16 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not covered:** the book already held ($124k marked 12/18), the other bots on the account, and the box losing power or internet (resting orders expire by themselves within the order TTL, 30-60 minutes; positions ride).
 - **Tests:** test_imm_low_risk (34).
 
+## 2026-12-19 — P5's loss halt never stands a market wave aside (Jack, on KXUSDCADEVENT's trip: "remove this halt on market waves. It should keep quoting")
+
+- **The trip:** 04:54:58Z 12/20, "own fills today $-78.75 <= -$50 (max($50, 20% x $0 average resting today))": one 2,250-lot USD/CAD fill at 23:02Z, judged on the first full cycle after the 04:50Z restart. The average $ resting is kept in memory only, so a restart drops the limit to the $50 floor.
+- **Now** (`p5_halt_exempt`): a series with an entry on the wave list, live or ended, is never tripped, and one already standing aside is lifted at the bot's next cycle (log: `P5 loss halt lifted: ...`). Its P&L today is still worked out.
+- **Other new series keep the halt as it was,** the restart's $50 limit included.
+- **A wave's own guards stand:** the fair gates and holds, the sweep, group and candidate breakers, the `und:` groups ($5,000), the market $ cap, the pick-off watch, the account-value guard and the daily loss halt.
+- **Back:** `IMM_P5_HALT_WAVES=1` (restart).
+
+**Tests:** test_incentive_mm `TestP5Defenses` (2 new).
+
 ## 2026-12-19 — One unreadable city no longer takes its series dark, and the bot finds its own missed fills (Jack: "Yes, and fix the root issue for next time")
 
 **The question:** "Why is precipitation weekend not earning?" Both precipitation-count series were dark, for two unrelated reasons.
