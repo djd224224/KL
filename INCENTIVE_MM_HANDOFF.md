@@ -11822,11 +11822,29 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not covered:** the book already held ($124k marked 12/18), the other bots on the account, and the box losing power or internet (resting orders expire by themselves within the order TTL, 30-60 minutes; positions ride).
 - **Tests:** test_imm_low_risk (34).
 
+## 2026-12-20 — P5's loss halt keeps its limit through a restart (Jack: "Yes", to fixing it)
+
+- **The bug:** the limit is max($50, 20% x the series' average $ resting today), and that average lived in memory only. Every restart read it as $0, so the first full cycle judged the whole day's fills against $50.
+- **What it cost:** 3 of the 4 trips since 12/14 were this. Replayed from the cycle log and the fills sink, the limit each should have had:
+
+| Series | Tripped | Own fills that day | Average resting | Proper limit | Should it trip |
+|---|---|---|---|---|---|
+| KXUSDCADEVENT | 12/20 04:54Z | -$78.75 | $226,492 | $45,298 | no |
+| KXBAFTA | 12/20 05:54Z | -$73.89 | $2,707 | $541 | no |
+| KXSAGNOM | 12/20 05:54Z | -$52.32 | $4,601 | $920 | no |
+| KXCHIPCEILING | 12/19 10:46Z | -$53.60 (-$59.20 at the trip) | $192 ($295 at the trip) | $50 ($59) | yes |
+
+- **Rewards lost to the BAFTA and SAG nominations trips: none.** Both programs had ended at 05:00Z, 54 minutes before.
+- **Now** (`BotState.p5_size_day`, `p5_size`): the average is saved in the state file with its roll day and read back at the start (`p5_size_parse`; a bad entry is skipped and that series starts over). A restart inside the roll day carries on from it; the 5am CT roll starts it over, whether the bot runs through the roll or restarts past it.
+- **Unchanged:** the level, the $50 floor for a series that has rested nothing yet today, and no halt on market waves.
+
+**Tests:** test_incentive_mm `TestP5Defenses` (3 new).
+
 ## 2026-12-19 — P5's loss halt never stands a market wave aside (Jack, on KXUSDCADEVENT's trip: "remove this halt on market waves. It should keep quoting")
 
 - **The trip:** 04:54:58Z 12/20, "own fills today $-78.75 <= -$50 (max($50, 20% x $0 average resting today))": one 2,250-lot USD/CAD fill at 23:02Z, judged on the first full cycle after the 04:50Z restart. The average $ resting is kept in memory only, so a restart drops the limit to the $50 floor.
 - **Now** (`p5_halt_exempt`): a series with an entry on the wave list, live or ended, is never tripped, and one already standing aside is lifted at the bot's next cycle (log: `P5 loss halt lifted: ...`). Its P&L today is still worked out.
-- **Other new series keep the halt as it was,** the restart's $50 limit included.
+- **Other new series keep the halt.** (The restart's $50 limit was fixed on 12/20, above.)
 - **A wave's own guards stand:** the fair gates and holds, the sweep, group and candidate breakers, the `und:` groups ($5,000), the market $ cap, the pick-off watch, the account-value guard and the daily loss halt.
 - **Back:** `IMM_P5_HALT_WAVES=1` (restart).
 
