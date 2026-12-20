@@ -55,6 +55,23 @@ and ET block (BLOCKS), over the WINDOW_DAYS ET days to the review day:
             paying pool in the last 2 days. 11/27: the dry run called a STAND
             DOWN on Carbon Arc *POS, whose pool was $0 from 11/12 while the
             bot rested ~$48k-hours a day of breakeven unwinds until 11/25.
+  TAGGED INCIDENTS OUT: a fill on a market-day inside a tagged incident's
+            scope (daily_review/moat/incidents.json: open or ruled, by the
+            review's own scope test, imm_review._tagging_incidents, so series,
+            series_re, events, prefixes, from and to mean here what they mean
+            in section 0b's tax) is a one-off with a mechanism of its own, not
+            a quoting decision of that hour. It stays out of every cell figure
+            and test, and of the group's other hours, like the tax read
+            without incidents: rewards kept whole. The cell says how many days
+            and dollars were left out (rec["incident"]: the figures with them,
+            and whether it clears the losers bar with them), and the
+            scan lists those cells. An OPEN incident's loss is still running:
+            its cell says so, and no LEAN IN is called over it. 12/19: the
+            biggest loser on the board, General elections 07-12 ET at -$3,231
+            over 28 days, was one taker sweep on 12/16 (-$3,383 in one hour)
+            whose rule shipped the same day; the review ruled a stand-down out
+            by hand. IMM_QUOTED_WINDOWS_INCIDENTS=0 counts every day, as
+            before; a missing or unreadable registry does the same and says so.
   STATS     per cell, the daily nets over the window's days with something
             resting in the block or a fill in it; a two-sided sign-flip
             permutation p (exact to EXACT_MAX days); BH q over every cell
@@ -133,6 +150,10 @@ NEAR_Q = 0.30
 MIN_PRIZE_DAY = 2.0           # $ a day, modelled: a smaller call is not worth Jack's time
 LOSER_USD, LOSER_DAY = 50.0, 2.0   # a cell this far under water is listed, called or not
 LEAN_MIN_REST_H = 100.0       # resting $-hours a day on both sides before a day pairs
+# TAGGED INCIDENTS OUT (review R-261219-05; Jack 2026-12-20: "do 1, 2, 7, 10"): fills on the
+# market-days inside a tagged incident's scope stay out of every cell. "0" counts every day.
+INCIDENTS_ENV = "IMM_QUOTED_WINDOWS_INCIDENTS"
+INCIDENT_SHOW_USD = 1.0       # a cell is listed when its incident days carry at least this much trading
 
 
 def _f(v, d: float = 0.0) -> float:
@@ -468,6 +489,43 @@ def lean_gain(share: Optional[float], step: float = LEAN_STEP) -> Optional[float
     return f2 / share
 
 
+# ---- the incident registry --------------------------------------------------------
+
+def incidents_on() -> bool:
+    return (os.environ.get(INCIDENTS_ENV, "1") or "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def load_incidents(review_dir: str) -> Tuple[List[Tuple[str, str, Callable[[str, str], bool]]], dict]:
+    """([(incident id, status, its test (ET day, ticker) -> bool)], the
+    registry's state) from review_dir/moat/incidents.json. The tests are the
+    review's own (imm_review._tagging_incidents: open and ruled incidents, in
+    registry order; a dropped one tags nothing), so a scope means here what it
+    means in the tax read. Off, missing, unreadable or unimportable: no tests,
+    and the state's note says which -- every day counts, never a crash."""
+    info: dict = {"on": incidents_on(), "exists": False, "n": 0, "tagging": 0, "errors": [], "note": None}
+    if not info["on"]:
+        info["note"] = f"off ({INCIDENTS_ENV}=0): every day counts, tagged incidents included"
+        return [], info
+    path = os.path.join(review_dir, "moat", "incidents.json")
+    if not os.path.exists(path):
+        info["note"] = "no incident registry (moat/incidents.json): every day counts"
+        return [], info
+    info["exists"] = True
+    try:
+        with open(path, encoding="utf-8") as fh:
+            reg = json.load(fh)
+        if not isinstance(reg, dict) or not isinstance(reg.get("incidents"), list):
+            raise ValueError('not a registry ({"version": 1, "incidents": [...]})')
+        import imm_review                       # lazy: imm_review imports this module the same way
+        incs, errs = imm_review._tagging_incidents(reg)
+    except Exception as e:                      # a bad registry must not cost the scan
+        info["note"] = (f"moat/incidents.json could not be used ({type(e).__name__}: {str(e)[:160]}): "
+                        "every day counts, tagged incidents included")
+        return [], info
+    info.update({"n": len(reg["incidents"]), "tagging": len(incs), "errors": [str(x)[:200] for x in errs][:10]})
+    return [(str(x.get("id")), str(x.get("status") or "open"), test) for x, test, _sc in incs], info
+
+
 # ---- the scan ---------------------------------------------------------------------
 
 _ACC = ("rew", "pool", "rest_h", "mkt_h", "hm_rest", "fills", "cts", "usd", "mt", "mt_cts",
@@ -494,6 +552,7 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
     days = [day - timedelta(days=i) for i in range(WINDOW_DAYS - 1, -1, -1)]
     hourly, missing = load_hourly(review_dir, days)
     used = [d for d in days if d.isoformat() in hourly]
+    incs, inc_info = load_incidents(review_dir)
     out: dict = {"day": day.isoformat(), "generated": now.isoformat(),
                  "window": {"from": days[0].isoformat(), "to": day.isoformat(), "days": WINDOW_DAYS,
                             "with_hours": len(used), "missing": missing},
@@ -503,9 +562,10 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
                          "lean_step": LEAN_STEP, "one_event": ONE_EVENT, "recent_days": RECENT_DAYS,
                          "recent_fell": RECENT_FELL, "min_events": MIN_EVENTS, "min_valued": MIN_VALUED,
                          "min_prize_day": MIN_PRIZE_DAY, "loser_usd": LOSER_USD, "loser_day": LOSER_DAY}}
+    out["incidents"] = dict(inc_info, fills=0, contracts=0.0, trading=0.0, market_days=0, cells=0, by_id=[])
     if not used:
         out.update({"tested": 0, "stand_down": [], "lean_in": [], "losers": [], "near": [], "top": [],
-                    "cells": 0, "tests": 0,
+                    "incident_cells": [], "cells": 0, "tests": 0,
                     "note": "no hourly rows in the window yet (imm_review keeps them in moat/hourly/)"})
         return out
     # cells[(family, group, block)][iso] -> sums; the group's hourly profile; its series
@@ -551,6 +611,12 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
     nowv = now_values({f["t"] for f in fills}, settle, held, meta)
     used_iso = {d.isoformat() for d in used}
     srcs: Dict[str, float] = defaultdict(float)
+    # tagged incidents: inc_cells[cell][ET day] -> what was left out; who left it out
+    inc_cells: Dict[tuple, Dict[str, Dict[str, float]]] = defaultdict(
+        lambda: defaultdict(lambda: {"fills": 0.0, "cts": 0.0, "mt": 0.0}))
+    inc_ids: Dict[tuple, Dict[str, str]] = defaultdict(dict)
+    inc_tot: Dict[str, Dict[str, object]] = {}
+    inc_md: set = set()
     day_fills: Dict[str, int] = defaultdict(int)
     day_m4: Dict[str, float] = defaultdict(float)
     n_in = 0
@@ -576,6 +642,20 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
             u["fills"] += 1
             u["cts"] += f["n"]
             u["trading"] += mt or 0.0
+            continue
+        hit = next((x for x in incs if x[2](iso, f["t"])), None) if incs else None
+        if hit is not None:
+            c = inc_cells[key][iso]                         # a tagged incident's fill: reported, not tested
+            c["fills"] += 1
+            c["cts"] += f["n"]
+            c["mt"] += mt or 0.0
+            inc_ids[key][hit[0]] = hit[1]
+            tt = inc_tot.setdefault(hit[0], {"id": hit[0], "status": hit[1], "fills": 0, "contracts": 0.0,
+                                             "trading": 0.0})
+            tt["fills"] += 1
+            tt["contracts"] += f["n"]
+            tt["trading"] += mt or 0.0
+            inc_md.add((iso, f["t"]))
             continue
         a = cells[key][iso]
         a["fills"] += 1
@@ -627,6 +707,14 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
         "top": [{"family": fa, "group": gr, "fills": int(u["fills"]), "trading": round(u["trading"], 2),
                  "rest_k_days": round(u["rest_h"] / 24.0 / 1000.0, 1)}
                 for (fa, gr), u in sorted(ug.items(), key=lambda kv: (-kv[1]["rest_h"], kv[1]["trading"]))[:8]]}
+    out["incidents"].update({
+        "fills": int(sum(c["fills"] for by in inc_cells.values() for c in by.values())),
+        "contracts": round(sum(c["cts"] for by in inc_cells.values() for c in by.values()), 1),
+        "trading": round(sum(c["mt"] for by in inc_cells.values() for c in by.values()), 2),
+        "market_days": len(inc_md), "cells": len(inc_cells),
+        "by_id": sorted(({"id": t["id"], "status": t["status"], "fills": int(t["fills"]),
+                          "contracts": round(t["contracts"], 1), "trading": round(t["trading"], 2)}
+                         for t in inc_tot.values()), key=lambda t: (t["trading"], t["id"]))})
     out["tie_out"] = tie_out(cache_dir, sorted(used_iso), day_rew, day_m4, day_fills)
     # the cells
     used_isos = [d.isoformat() for d in used]
@@ -682,7 +770,28 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
             if a_["rest_h"] >= LEAN_MIN_REST_H and r_rest >= LEAN_MIN_REST_H:
                 diffs.append((a_["rew"] + a_["mt"]) / (a_["rest_h"] / 24000.0) - r_net / (r_rest / 24000.0))
         top = sorted(members[(fa, gr)].items(), key=lambda kv: -kv[1])
+        # the cell with its tagged-incident days back in: reported beside it, never tested
+        ic = inc_cells.get(key) or {}
+        inc = None
+        if ic:
+            i_mt = sum(c["mt"] for c in ic.values())
+            i_cts = sum(c["cts"] for c in ic.values())
+            act_all = sorted(set(act) | set(ic))
+            nets_all = [by_day[iso]["rew"] + by_day[iso]["mt"] + (ic[iso]["mt"] if iso in ic else 0.0)
+                        for iso in act_all]
+            m_all = mean_sd(nets_all)[0]
+            net_all = S["rew"] + S["mt"] + i_mt
+            tested_all = len(act_all) >= MIN_DAYS and (S["rew"] >= MIN_CELL_REW or S["cts"] + i_cts >= MIN_CELL_CTS)
+            inc = {"days": len(ic), "fills": int(sum(c["fills"] for c in ic.values())), "cts": round(i_cts, 1),
+                   "trading": round(i_mt, 2),
+                   "ids": sorted([i, st] for i, st in inc_ids[key].items()),
+                   "open": any(st == "open" for st in inc_ids[key].values()),
+                   "days_all": len(act_all), "trading_all": round(S["mt"] + i_mt, 2), "net_all": round(net_all, 2),
+                   "net_day_all": round(m_all, 2), "p_all": _r(sign_flip_p(nets_all), 4) if tested_all else None,
+                   "loser_all": bool(tested_all and round(net_all, 2) <= -LOSER_USD
+                                     and round(m_all, 2) <= -LOSER_DAY)}
         recs.append({
+            "incident": inc,
             "family": fa, "group": gr, "block": b, "series": [s_ for s_, _ in top[:6]], "n_series": len(top),
             "days": len(act), "days_window": len(used), "tested": tested,
             "rew": round(S["rew"], 2), "trading": round(S["mt"], 2), "net": round(S["rew"] + S["mt"], 2),
@@ -748,10 +857,22 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
     near.sort(key=lambda r: min(x for x in (r["q"], r["q_rel"], 9.0) if x is not None))
     out["stand_down"], out["lean_in"] = stand[:SHOW], lean[:SHOW]
     out["losers"], out["near"] = losers[:SHOW], near[:SHOW]
-    out["counts"] = {"stand_down": len(stand), "lean_in": len(lean), "losers": len(losers), "near": len(near)}
+    # the cells a tagged incident touched: what was left out, and what it changed
+    inc_recs = [r for r in recs if r.get("incident") and abs(r["incident"]["trading"]) >= INCIDENT_SHOW_USD]
+    for r in inc_recs:
+        r["incident"]["off_losers"] = bool(r["incident"]["loser_all"] and r["call"] != "STAND DOWN"
+                                           and not (r["tested"] and r["net"] <= -LOSER_USD
+                                                    and r["net_day"] <= -LOSER_DAY))
+    # an open incident's cells first (their loss is still running), then the ones off the losers list
+    inc_recs.sort(key=lambda r: (not r["incident"]["open"], not r["incident"]["off_losers"],
+                                 r["incident"]["trading"]))
+    out["incident_cells"] = inc_recs[:SHOW]
+    out["counts"] = {"stand_down": len(stand), "lean_in": len(lean), "losers": len(losers), "near": len(near),
+                     "incident_cells": len(inc_recs),
+                     "off_losers": sum(1 for r in inc_recs if r["incident"]["off_losers"])}
     out["top"] = sorted((r for r in recs if r["tested"]), key=lambda r: -abs(r["net"]))[:SHOW]
     # the group's hourly profile (to pick the exact hours), on the cells shown
-    for r in out["stand_down"] + out["lean_in"] + out["losers"] + out["near"] + out["top"]:
+    for r in out["stand_down"] + out["lean_in"] + out["losers"] + out["near"] + out["top"] + out["incident_cells"]:
         if "hours" not in r:
             r["hours"] = [{"h": h, "rew": round(v[0], 2), "trading": round(v[1], 2),
                            "net": round(v[0] + v[1], 2)} for h, v in sorted(prof[(r["family"], r["group"])].items())]
@@ -801,6 +922,11 @@ def classify(r: dict) -> Tuple[Optional[str], Optional[str]]:
         return None, "earns, but its 4h mark-out is worse"
     if thin:
         return None, f"THIN: its fills fall in {r['events']} event(s)"
+    inc = r.get("incident")
+    if inc and inc.get("open"):
+        # the figures above leave an unruled incident's fills out, and those fills are still coming
+        return None, ("earns without " + _inc_ids(inc) + f", an OPEN incident ({inc['trading']:+.2f} on "
+                      f"{inc['days']} day(s) left out): its loss runs until it has a rule")
     r["basis"] = "against the group's other hours"
     return "LEAN IN", None
 
@@ -870,7 +996,25 @@ def _c(v) -> str:
     return "n/a" if v is None else f"{v:+.1f}c"
 
 
+def _inc_ids(inc: dict) -> str:
+    return ", ".join(f"{i} ({'OPEN, no rule yet' if st == 'open' else st})" for i, st in inc.get("ids") or [])
+
+
+def _inc_note(r: dict) -> str:
+    """What a tagged incident left out of the cell, for its line ('' when nothing)."""
+    inc = r.get("incident")
+    if not inc:
+        return ""
+    return (f"; WITHOUT {inc['days']} incident day(s), {_inc_ids(inc)}: trading {inc['trading']:+.2f} on "
+            f"{inc['cts']:g} contracts left out (with them: net {inc['net_all']:+.2f}, "
+            f"{inc['net_day_all']:+.2f}/day over {inc['days_all']} days, p {inc['p_all']})")
+
+
 def _cell_line(r: dict) -> str:
+    return _cell_core(r) + _inc_note(r)
+
+
+def _cell_core(r: dict) -> str:
     wk = r["weekday"]
     return (f"{r['group']} ({r['family']}) {r['block']} ET: net {r['net']:+.2f} over {r['days']} days "
             f"({r['net_day']:+.2f}/day, mde {r['mde_day']}), rewards {r['rew']:.2f}, trading {r['trading']:+.2f} "
@@ -901,6 +1045,19 @@ def summary_lines(res: dict) -> List[str]:
                  f"ended): {un.get('fills')} fills, {un.get('contracts')} contracts, trading "
                  f"{_f(un.get('trading')):+.2f} to date; {_f(un.get('rest_share')):.0%} of the resting $-days, "
                  f"most in {top or 'none'}")
+    ir = res.get("incidents") or {}
+    if ir.get("note"):
+        L.append("  tagged incidents: " + ir["note"])
+    elif ir:
+        ids = ", ".join(f"{t['id']} ({'OPEN' if t['status'] == 'open' else t['status']}) {t['trading']:+.2f}"
+                        for t in ir.get("by_id") or [])
+        L.append(f"  left out, tagged incidents (moat/incidents.json, {ir.get('tagging')} tagging; "
+                 f"{INCIDENTS_ENV}=0 counts them): {ir.get('fills')} fills, {ir.get('contracts')} contracts, trading "
+                 f"{_f(ir.get('trading')):+.2f} to date on {ir.get('market_days')} market-days in {ir.get('cells')} "
+                 f"cells" + (f": {ids}" if ids else "") + ". Every call and test below is made without them; "
+                 "rewards kept whole")
+        for e in (ir.get("errors") or [])[:3]:
+            L.append("    registry: " + e)
     for r in res.get("stand_down") or []:
         L.append("  STAND DOWN " + _cell_line(r) + f"; saves {r['prize_day']}/day modelled")
     for r in res.get("lean_in") or []:
@@ -909,6 +1066,15 @@ def summary_lines(res: dict) -> List[str]:
         L.append("  LOSER " + _cell_line(r) + f" -- not called: {r['why_not']}")
     for r in (res.get("near") or [])[:4]:
         L.append("  near " + _cell_line(r) + f" -- {r['why_not']}")
+    for r in (res.get("incident_cells") or [])[:8]:
+        inc = r["incident"]
+        now = r["call"] or ("LOSER" if r in (res.get("losers") or []) else "no call")
+        L.append(f"  incident days out: {r['group']} ({r['family']}) {r['block']} ET: {inc['days']} day(s), "
+                 f"{_inc_ids(inc)}, trading {inc['trading']:+.2f} on {inc['cts']:g} contracts. With them net "
+                 f"{inc['net_all']:+.2f} ({inc['net_day_all']:+.2f}/day over {inc['days_all']} days, p {inc['p_all']}); "
+                 f"without them net {r['net']:+.2f} ({r['net_day']:+.2f}/day over {r['days']} days, q {r['q']}): {now}"
+                 + ("; with them it clears the losers bar (a LOSER or a STAND DOWN)" if inc.get("off_losers") else "")
+                 + ("; OPEN: its incident has no rule yet" if inc.get("open") else ""))
     return L
 
 
