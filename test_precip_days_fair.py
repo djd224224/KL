@@ -62,7 +62,7 @@ class TestParse(unittest.TestCase):
 
     def test_rejections(self):
         self.assertIn("custom strike", pdf.parse_market(market(cap="23"))[1])
-        self.assertIn("no IEM id", pdf.parse_market(market(rules=RULES.replace("KDJT", "KXYZ")))[1])
+        self.assertIn("station KXYZ is not on file", pdf.parse_market(market(rules=RULES.replace("KDJT", "KXYZ")))[1])
         self.assertIn("not a", pdf.parse_market(market(rules="Will it rain?"))[1])
 
     def test_every_station_has_a_zone(self):
@@ -1106,12 +1106,35 @@ class TestDiscover(unittest.TestCase):
         j2, _r2, at2 = pdf.discover(old, self.T0 + pdf.DISCOVER_SECS, self.get_json)
         self.assertEqual((j2, at2), (joined, self.T0 + pdf.DISCOVER_SECS))
         self.assertEqual(self.market_reads(), {"KXNEWWETCOUNT"})
-        # one market that does not parse rejects the series whole
-        self.markets["KXPRECIPNIGHTSWEEKENDS"].append(
-            nights_market(ticker=NT.replace("WPB", "XXX"), rules="Will it rain?"))
+        # one market that does not parse is left out alone (Jack 2026-12-19; it rejected
+        # the series whole until then)...
+        bad = NT.replace("WPB", "XXX")
+        self.markets["KXPRECIPNIGHTSWEEKENDS"].append(nights_market(ticker=bad, rules="Will it rain?"))
         j3, r3, _ = pdf.discover(old, self.T0 + pdf.RETRY_SECS, self.get_json)
-        self.assertNotIn("KXPRECIPNIGHTSWEEKENDS", j3)
-        self.assertIn("-XXX", r3["KXPRECIPNIGHTSWEEKENDS"]["why"])
+        self.assertEqual(j3["KXPRECIPNIGHTSWEEKENDS"]["sample"], NT)
+        self.assertEqual(list(j3["KXPRECIPNIGHTSWEEKENDS"]["skipped"]), [bad])
+        self.assertNotIn("KXPRECIPNIGHTSWEEKENDS", r3)
+        # ... but a series most of whose markets do not parse is not this contract
+        for k in range(2):
+            self.markets["KXPRECIPNIGHTSWEEKENDS"].append(
+                nights_market(ticker=NT.replace("WPB", f"YY{k}"), rules="Will it rain?"))
+        j4, r4, _ = pdf.discover(old, self.T0 + pdf.RETRY_SECS, self.get_json)
+        self.assertNotIn("KXPRECIPNIGHTSWEEKENDS", j4)
+        self.assertIn("-XXX", r4["KXPRECIPNIGHTSWEEKENDS"]["why"])
+
+    def test_an_older_classifiers_rejection_is_read_again_at_once(self):
+        # 2026-12-19: KXPRECIPNIGHTSWEEKENDS was out on KCAE for RETRY_SECS at a time
+        old = {"series": {}, "discovered_at": self.T0, "rejected": {
+            "KXPRECIPNIGHTSWEEKENDS": {"at": self.T0, "why": "station KCAE has no IEM id / time zone on file"},
+            "KXGONE": {"at": self.T0, "why": "not a scalar"},
+            "KXNEWWETCOUNT": {"at": self.T0, "why": pdf.NO_OPEN_MARKET}}}
+        joined, rejected, at = pdf.discover(old, self.T0 + 60, self.get_json)
+        self.assertEqual(list(joined), ["KXPRECIPNIGHTSWEEKENDS"])
+        self.assertNotIn("KXGONE", rejected)                  # Kalshi lists it no more: no verdict kept
+        self.reads.clear()
+        old = {"series": joined, "rejected": rejected, "discovered_at": at}
+        self.assertEqual(pdf.discover(old, at + 60, self.get_json), (joined, rejected, at))
+        self.assertEqual(self.reads, [])                      # this classifier's verdicts wait as before
 
     def test_the_kill_switch_and_an_empty_listing(self):
         joined, rejected, at = pdf.discover({}, self.T0, self.get_json)
@@ -1121,6 +1144,93 @@ class TestDiscover(unittest.TestCase):
         self.listing = {"series": []}
         with self.assertRaises(RuntimeError):
             pdf.discover(old, self.T0 + 1e6, self.get_json)
+
+
+CAE_T = NT.replace("WPB", "CAE")
+CAE_RULES = NIGHTS_RULES.replace("West Palm Beach (President Donald J. Trump International Airport, KDJT)",
+                                 "Columbia, SC (Columbia Metropolitan Airport, KCAE)")
+CAE_CLOSE = "2027-05-31T01:50:00Z"          # Kalshi's: Sunday May 30, 9:50 PM EDT
+TWC = [{"icao": "KCAE", "name": "Columbia", "tz": "America/New_York"}]
+
+
+def cae(close=CAE_CLOSE, rules=CAE_RULES):
+    return dict(nights_market(ticker=CAE_T, rules=rules), close_time=close)
+
+
+class TestNewCity(unittest.TestCase):
+    """ONE CITY, NOT THE SERIES (Jack 2026-12-19: "Yes, and fix the root issue for next
+    time"): Columbia, SC, with no row in STATIONS, took the 32 other cities dark."""
+
+    def stations(self, rows):
+        import twc_stations
+        p = mock.patch.object(twc_stations, "stations", lambda *a, **k: list(rows))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_station_from_the_dashboards_list(self):
+        self.assertNotIn("KCAE", pdf.STATIONS)
+        self.stations(TWC)
+        s, why = pdf.parse_market(cae())
+        self.assertEqual((why, s["station"], s["iem"], s["tz"], s["auto"]),
+                         ("", "KCAE", "CAE", "America/New_York", True))
+        self.assertNotIn("auto", pdf.parse_market(nights_market())[0])       # a hand row, unchanged
+
+    def test_the_hand_rows_win_and_read_no_list(self):
+        import twc_stations
+        with mock.patch.object(twc_stations, "stations", side_effect=AssertionError("read")):
+            self.assertEqual(pdf.parse_market(nights_market())[0]["iem"], "DJT")
+
+    def test_fails_closed(self):
+        self.stations(TWC)
+        # a zone the market's own close does not fit, either way; no close to check it on
+        for close, bit in (("2027-05-31T02:50:00Z", "does not fit"), ("2027-05-31T00:50:00Z", "does not fit"),
+                           (None, "no close time"), ("soon", "no close time")):
+            s, why = pdf.parse_market(cae(close))
+            self.assertIsNone(s)
+            self.assertIn(bit, why)
+        self.assertIsNone(pdf.parse_market(cae(rules=CAE_RULES.replace("KCAE", "KZZZ")))[0])
+        with mock.patch.object(pdf, "AUTO_STATIONS", False):
+            self.assertIn("no IEM id", pdf.parse_market(cae())[1])
+        self.stations([])
+        self.assertIn("could not be read", pdf.parse_market(cae())[1])
+
+    def _write(self, path, markets, now, fetch=None, **kw):
+        return pdf.write_fair_file(path, now=now, markets_in=markets, daily=lambda *a: {},
+                                   fetch=fetch or (lambda iem, tz, a, b: rows_text([])),
+                                   nbe=lambda icao: (None, []), **kw)
+
+    def test_the_file_names_the_city_it_cannot_read_and_keeps_naming_it(self):
+        self.stations([])                                     # the list is down: Columbia cannot be read
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "f.json")
+        now = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+        s = "KXPRECIPNIGHTSWEEKENDS"
+        with mock.patch.object(pdf, "HIST_DIR", os.path.join(d, "h")), \
+                mock.patch.object(pdf, "IEM_GAP_SECS", 0.0), mock.patch.object(pdf, "_log") as lg:
+            self._write(path, {s: [nights_market(), cae()]}, now)
+            js = pdf._read_json(path)
+            self.assertEqual((list(js["specs"]), list(js["unread"])), ([NT], [CAE_T]))
+            self.assertIn("KCAE", js["missing"][CAE_T])
+            self.assertEqual(sum("stands aside alone" in str(c) for c in lg.call_args_list), 1)
+            # a pass that does not read the markets again still names it
+            old = dict(js, series={s: {"sample": NT, "at": now.timestamp()}},
+                       discovered_at=now.timestamp(), specs_at=now.timestamp())
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(old, f)
+
+            def no_read(p, q):
+                raise AssertionError("read")
+            pdf.write_fair_file(path, now=now + timedelta(minutes=5), get_json=no_read,
+                                fetch=lambda iem, tz, a, b: rows_text([]), nbe=lambda icao: (None, []),
+                                daily=lambda *a: {})
+            self.assertEqual(list(pdf._read_json(path)["unread"]), [CAE_T])
+            # the list is back: the city reads, and while it has no fair row it still stands aside
+            self.stations(TWC)
+            self._write(path, {s: [nights_market(), cae()]}, now + timedelta(hours=1))
+            js = pdf._read_json(path)
+            self.assertIn(CAE_T, js["specs"])
+            self.assertIn("dashboard's list", js["unread"][CAE_T])
+            self.assertNotIn(NT, js["unread"])                # (a hand station without one quotes on the book)
 
 
 if __name__ == "__main__":

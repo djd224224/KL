@@ -119,8 +119,12 @@ AUTO-ENROLL (Jack 2026-10-31's "make sure new markets with 'RAIN', 'TEMP', etc
 are always considered for auto-quoting"). Every DISCOVER_SECS Kalshi's weather
 category is listed and each SNOW-named series no other snow family claims
 (KX<CITY>SNOWM monthlies, KX<RESORT>SNOW resorts, Big Sky) is read on its open
-markets: one whose every market parses as this contract (parse_market) joins
-("series" in the file, which enrolls it in the bot); one that does not waits
+markets: one whose markets parse as this contract (parse_market) joins
+("series" in the file, which enrolls it in the bot), at least half of them: a
+market that does not read is left out alone ("skipped" in the joined row, no
+fair, so the bot's gate stands it aside), never the whole series with it (Jack
+2026-12-19, "fix the root issue for next time": one new city had taken the 32
+others of the precipitation counts dark). One that does not waits
 RETRY_SECS ("rejected", with why), one with no open market yet only until
 the next pass (2026-11-26: Kalshi creates a series before its markets open;
 rain_wknd_fair's LISTED BEFORE IT OPENS).
@@ -468,15 +472,22 @@ def _open_markets(get_json: Optional[Callable], series: str) -> List[dict]:
 
 
 def classify(markets: List[dict]) -> Tuple[Optional[dict], str]:
-    """({'sample'}, '') when every open market is the snow-day scalar, else
-    (None, why)."""
+    """({'sample'}, '') when the open markets are the snow-day scalar, plus
+    'skipped': {ticker: why} for the ones that do not read; (None, the first
+    why) when more than half of them do not."""
     if not markets:
         return None, NO_OPEN_MARKET
+    sample, skipped = "", {}
     for m in markets:
+        t = str(m.get("ticker") or "")
         spec, why = parse_market(m)
         if spec is None:
-            return None, why
-    return {"sample": str(markets[0].get("ticker") or "")}, ""
+            skipped[t] = why
+        else:
+            sample = sample or t
+    if not sample or 2 * len(skipped) > len(markets):
+        return None, next(iter(skipped.values()))
+    return dict({"sample": sample}, **({"skipped": skipped} if skipped else {})), ""
 
 
 def discover(old: dict, now_ts: float, get_json: Optional[Callable] = None
@@ -517,7 +528,9 @@ def discover(old: dict, now_ts: float, get_json: Optional[Callable] = None
         rejected.pop(s, None)
         out[s] = dict(got, at=now_ts)
         if s not in found:
-            _log(f"series {s} joins the family: e.g. {got['sample']}")
+            _log(f"series {s} joins the family: e.g. {got['sample']}"
+                 + (f"; {len(got['skipped'])} market(s) it cannot read stand aside"
+                    if got.get("skipped") else ""))
     return out, rejected, now_ts
 
 

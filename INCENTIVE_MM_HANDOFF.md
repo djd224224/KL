@@ -11822,6 +11822,34 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not covered:** the book already held ($124k marked 12/18), the other bots on the account, and the box losing power or internet (resting orders expire by themselves within the order TTL, 30-60 minutes; positions ride).
 - **Tests:** test_imm_low_risk (34).
 
+## 2026-12-19 — One unreadable city no longer takes its series dark, and the bot finds its own missed fills (Jack: "Yes, and fix the root issue for next time")
+
+**The question:** "Why is precipitation weekend not earning?" Both precipitation-count series were dark, for two unrelated reasons.
+
+**1. KXPRECIPNIGHTSWEEKENDS: one new city rejected all 33.**
+- Kalshi added Columbia, SC (KCAE) on 12/18 00:00Z. `precip_days_fair.py` had no station row for it, and one market that did not parse rejected the whole series. Its next program ($215 x 33, to 12/25) began 12/19 04:11Z unquoted.
+- **Now a series joins while at least half its open markets parse.** Each market that does not is named in the file's `unread` {ticker: why} and stands aside alone. `snow_days_fair.py` had the same all-or-nothing check and has the same fix; its gate already fails closed without a fair. `rain_wknd_fair.py` has left out single unreadable stations since 11/22.
+- **A new city's station comes from the settlement dashboard's own list** (`twc_stations`) when the hand table has none. Its time zone must agree with the market's own close (0-45 minutes before its last window ends), and the city quotes only while it has a fair row. `IMM_PRECIP_DAYS_AUTO_STATIONS=0` keeps to the hand table.
+- **The bot's side:** `precip_days_gate` stands a market aside when the writer names it in `unread`, or has not read it yet. Book mode (14+ days from the last day) quotes without a fair, so without this it would have rested through a window it could not see. A city that reads but has no fair row for a while still quotes on the book, as before.
+- **Rejections carry a version** (`CLASSIFY_VERSION`): a change to the check is applied at the next pass, not after 6 hours.
+- **Dry run on live data, 12/20 03:13Z:** 33 weekend cities and 32 weekday ones with a fair, none unread. Columbia 59c against a 61.2 x 63.5 book.
+
+**2. KXPRECIPDAYSWEEKDAYS: dark as `manual` from 12/17 06:47Z to 12/20 03:01Z.**
+- The stray run of 12/17 (3cf29701) took three fills on it (Houston -237 and -227, Los Angeles +213) that the surviving bot never booked, so the gap read as Jack's own trading and all 32 cities stood aside. Booked by name on 12/20 03:01:22Z through `own_book_rebook.txt`; orders back at 03:02Z.
+- In all, 10 fills of that run in the fills sink were still unbooked: those three, four on markets still open (KXBAFTA-FILM27-ODY -75, KXBAFTANOM-STAR27-ANT -58, KXCPI-27AUG-T0.7 +112, KXGTA6UNITS-01JAN27-T45000000 +120), and three on markets since settled (KXAPRPOTUS-26DEC18 37.0 and 37.2, KXTRUMPVH-26DEC18-T36.9), which are left as they are.
+- **Why nothing found them:** the fills read skips an order it did not place and moves its cursor on. The startup reconcile looks one hour back from that cursor, and only at `known_tickers`; the surviving bot had never managed the Houston market.
+- **THE OWN-BOOK TRACE (`_trace_own_book`, every full cycle):** a market whose account position has stood 5+ contracts off the own book by the same amount for 15 minutes has its Kalshi fills read back to the oldest one still in `seen_fill_ids` (about two weeks).
+  - Ours: the fill is in our own fills sink, whichever run wrote it, or its order is in `our_order_ids` or carries the `imm-` client id.
+  - Booked only when our unbooked fills plus everyone else's over the same span account for the whole gap to within 0.5 contracts, and none is at or past the fills cursor. A hand trade is never claimed: it stays the part left over, and the standoff with it.
+  - A fill the sink already has gets no second row; one no run logged goes through `_book_fill`.
+  - Otherwise nothing changes: one log line (`own-book trace: T ...`), read again after 6 hours, or after 15 minutes if a read failed.
+  - At most 3 markets and 25 order lookups a cycle.
+- **Replayed read-only on the live book, 12/20 03:16Z:** 33 markets traced. It booked exactly the four open ones above, each landing on the account, and left the other 29. Slowest cycle 0.9 s, 33 fill reads, no order lookups.
+- **Not covered:** fills older than `seen_fill_ids` reaches, and a market the account holds nothing in (`_settle_or_drop` takes that one).
+- **Off:** `IMM_OWN_BOOK_TRACE=0`. `own_book_rebook.txt` still works by hand.
+
+**Tests:** test_imm_own_book_trace (13), test_precip_days_fair (`TestNewCity`, `TestDiscover`), test_snow_days_fair, test_incentive_mm `TestPrecipDaysBookMode`.
+
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
 
 - **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.

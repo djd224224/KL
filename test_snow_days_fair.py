@@ -93,6 +93,17 @@ class TestContract(unittest.TestCase):
         self.assertEqual(s.classify([])[1], "no open market")
         self.assertEqual(s.classify([market()])[0], {"sample": market()["ticker"]})
 
+    def test_one_city_it_cannot_read_is_left_out_alone(self):
+        # Jack 2026-12-19, "fix the root issue for next time": one new city, not its series
+        odd = dict(market("HNL"), ticker="KXSNOWDAYS-01DEC26-01APR27-HNL",
+                   rules_primary=ATL_RULES.replace("KATL", "PHNL"))
+        got, why = s.classify([odd, market()])
+        self.assertEqual((why, got["sample"], list(got["skipped"])), ("", market()["ticker"], [odd["ticker"]]))
+        odd2 = dict(odd, ticker=odd["ticker"].replace("-HNL", "-ANC"))
+        got, why = s.classify([odd, odd2, market()])          # most of them: not this contract
+        self.assertIsNone(got)
+        self.assertIn("K-station", why)
+
     def test_payout_is_linear_capped_and_rounded_down(self):
         spec = s.parse_market(market(floor=11, cap=31))[0]
         self.assertEqual([s.payout(spec, n) for n in (0, 11, 12, 21, 30, 31, 40)],
