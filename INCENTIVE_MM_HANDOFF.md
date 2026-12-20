@@ -11872,6 +11872,19 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
 
+## 2026-12-20 — The reward estimate counts only what the fair check lets rest (Jack: "Fix the estimate", on KXCPIYOY-27NOV)
+
+- **Before:** the selection estimate and the $1 floor projection scored both sides at the book's price for every family under `fair_file_gate`, and for the snow monthlies, rain periods and rain monthlies (one branch of the quote loop). The quote loop then dropped the side past the fair. KXCPIYOY on 12/20: books 14-45c under the model (median 30c), so every ask was out; markets were admitted on a two-sided $1-3, rested a bid alone worth cents, read hopeless a median 41 minutes later and came back, 437 times on 108 markets in 13 hours.
+- **The rule now (`IMM_ESTIMATE_FAIR_GATE`, on):** `estimate_fair_caps` is that branch, read by the probe ladder.
+  - A capped side counts at its cap, and only while the scored walk reaches it.
+  - A market the price parks on both sides counts nothing.
+  - Any other stand-aside (no fair yet, a late read, a release window, a review jump, rain at the station) leaves the estimate alone, as before: the market keeps its place and quotes the cycle the wait ends.
+- **Not touched:** what the bot places, the fairs, their tolerances and sizes. Carbon Arc's band gate is off since 11/07 and has no caps to read. Rotten Tomatoes' band is off too (`RT_FAIR_BAND`), so nothing changes there today.
+- **For the next family:** `test_every_gate_that_caps_a_quote_is_in_the_estimate` fails when a gate caps quotes in the loop and the estimate does not read it.
+- **Off:** `IMM_ESTIMATE_FAIR_GATE=0` (task-level restart).
+
+**Tests:** test_incentive_mm `TestEstimateFairGate` (6).
+
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
 
 - **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.
