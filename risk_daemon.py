@@ -64,8 +64,24 @@ each a warning email since Jack's 12/11 rule):
   5 resting YES bids per name, past flat (below)              $100k / $125k
   6 resting $ per event                                       $75k / $100k
       KXFRENCHPRES-27 (at market by design)                   $200k / $250k
+      the raised-cap ladder series (LADDER_CAP_SERIES, below) $200k / $250k
   7 the bot's own group stress (corr_group_stress)            1.5x / 2x its cap
   8 venue: exchange status trading off, or 3 failed reads in 2 min    alert
+
+LIMIT 6, THE LADDER SERIES' OWN LINE (review R-261219-01; Jack 2026-12-20: "do 1, 2, 7, 10").
+The general line ($75k / $100k) was measured on 30 days in which no event but the French
+presidency rested past $69.2k. Jack's cap raises of 12/18-12/19 (442dbf5, 426f274, e81e183,
+62ec026, 6d762e0) let a strike of 15 after-events ladder series rest up to $6,000 (FX), $5,000
+(Treasury) or $3,000 (crypto, S&P), and up to $8,000 while it paces $0.80 to under $1 a period.
+An FX event lists 21 strikes, so the bot's own caps allow $126k an event and $168k with every
+strike at $8,000. On 12/19 the general line read over its trip on 217 of 291 reads (214 of
+them confirmed trips), all of them FX events at $110k-$118k resting as Jack set them (the same
+stale basis limit 2 had on 12/18); the shipped lines read ok on all 291. The 15 series (the bot's MARKET_USD_CAP_SERIES; a test holds this list
+to the bot's, so a series whose cap is raised later cannot be missed) are judged at $200k /
+$250k, the French presidency's lines: above anything their caps allow ($168k), so a read over
+them is something the caps did not put there. Every other event keeps $75k / $100k. Still a
+warning email, never an order. RISK_DAEMON_LADDER_LINES=0 puts the 15 series back on the
+general line.
 
 LIMIT 5, NET OF SHORTS (review R-261212-14; Jack 2026-12-13: "yes"). Limit 5 counts a name's
 YES bids the way the bot's own name bid cap counts them since 26e3e32 (live 12/05): in a
@@ -170,6 +186,29 @@ IMM_CLIENT_PREFIX = "imm-"               # incentive_mm.CLIENT_ORDER_PREFIX + "-
 # ---------------------------------------------------------------------------------------
 # THE LIMITS: the memo's section 4, account A, all 8 PICKED by Jack 2026-12-09 as proposed
 # ---------------------------------------------------------------------------------------
+# THE RAISED-CAP LADDER SERIES (limit 6, docstring): the after-events ladders whose strikes Jack
+# let rest past the general market $ cap. The same 15 as the bot's MARKET_USD_CAP_SERIES
+# (incentive_mm.py); test_risk_daemon holds the two lists together.
+LADDER_CAP_SERIES = (
+    "KXEURUSDEVENT", "KXGBPUSDEVENT", "KXUSDJPYEVENT", "KXAUDUSDEVENT", "KXUSDCADEVENT", "KXUSDMXNEVENT",
+    "KX2YRRATEEVENT", "KX5YRRATEEVENT", "KX10YRRATEEVENT", "KX30YRRATEEVENT",
+    "KXBTCEVENT", "KXETHEVENT", "KXSOLEVENT", "KXHYPEEVENT", "KXINXEVENT")
+LADDER_LINES = os.environ.get("RISK_DAEMON_LADDER_LINES", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _series_of_key(key: str) -> str:
+    """An event key's series: "KXEURUSDEVENT-27JAN270930" -> "KXEURUSDEVENT"."""
+    return str(key or "").split("-")[0].upper()
+
+
+def lines_for(L: dict, key: str) -> Tuple[float, float]:
+    """The (warn, trip) one key of a keyed limit is judged at: its own (by_key), else its
+    series' (by_series), else the limit's general lines."""
+    own = (L.get("by_key") or {}).get(key) or (L.get("by_series") or {}).get(_series_of_key(key))
+    if own:
+        return own[0], own[1]
+    return L["warn"], L["trip"]
+
 LIMITS: Dict[str, Dict[str, Any]] = {
     "1_account_drop": {
         "measure": "$ lost since the 5am-CT roll: Kalshi cash + position value against its "
@@ -205,9 +244,13 @@ LIMITS: Dict[str, Dict[str, Any]] = {
         "measure": "resting cost per event, both sides",
         "warn": 75000.0, "trip": 100000.0,
         "by_key": {"KXFRENCHPRES-27": [200000.0, 250000.0]},
+        # THE LADDER SERIES' OWN LINE (docstring): an event of these series is judged here
+        "by_series": ({s: [200000.0, 250000.0] for s in LADDER_CAP_SERIES}
+                      if LADDER_LINES else {}),
         "action": TRIP_EMAIL, "needs_key": False,
-        "basis": "30 days: every event but KXFRENCHPRES-27 max $69.2k; KXFRENCHPRES-27 "
-                 "p90 $167k, max $190k"},
+        "basis": "30 days to 12/09: every event but KXFRENCHPRES-27 max $69.2k; KXFRENCHPRES-27 "
+                 "p90 $167k, max $190k. The 15 raised-cap ladder series: 21 strikes at $8,000 = "
+                 "$168k an event at most (12/19: FX events $110k-$118k)"},
     "7_group_stress": {
         "measure": "the bot's own group stress (corr_group_stress): the held book's loss "
                    "when the group's factor moves its shock, the worse direction",
@@ -1608,6 +1651,9 @@ class Daemon:
         out: Dict[str, Any] = {"warn": L["warn"], "trip": L["trip"], "value": None, "key": None}
         if L.get("by_key"):
             out["by_key"] = L["by_key"]
+        if L.get("by_series"):
+            lines = sorted({tuple(v) for v in L["by_series"].values()})
+            out["by_series"] = {"series": sorted(L["by_series"]), "lines": [list(x) for x in lines]}
         vals: Dict[str, float] = {}
         src: Dict[str, Any] = {}
         pos = net_of[0] if net_of else None
@@ -1636,7 +1682,7 @@ class Daemon:
             return {**out, "state": "blind", "why": sink_err or "no source"}
         keyed: Dict[str, Tuple[float, str]] = {}
         for kk, v in vals.items():
-            w, t = (L["by_key"].get(kk) if L.get("by_key") else None) or (L["warn"], L["trip"])
+            w, t = lines_for(L, kk)
             lv = level_of(v, w, t)
             if lv != "ok":
                 keyed[kk] = (v, lv)
@@ -1644,10 +1690,14 @@ class Daemon:
         if vals:
             top = max(vals.items(), key=lambda kv: kv[1])
             out["value"], out["key"] = round(top[1], 2), top[0]
-        if L.get("by_key"):
-            others = {kk: v for kk, v in vals.items() if kk not in L["by_key"]}
+        if L.get("by_key") or L.get("by_series"):
+            by_key, by_series = L.get("by_key") or {}, L.get("by_series") or {}
+            ladder = {kk: v for kk, v in vals.items() if kk not in by_key and _series_of_key(kk) in by_series}
+            others = {kk: v for kk, v in vals.items() if kk not in by_key and kk not in ladder}
             out["top_general"] = _top(others, 3)
-            out["top_by_key"] = [[kk, round(vals.get(kk, 0.0), 2)] for kk in L["by_key"]]
+            out["top_by_key"] = [[kk, round(vals.get(kk, 0.0), 2)] for kk in by_key]
+            if by_series:
+                out["top_by_series"] = _top(ladder, 3)
         else:
             out["top"] = _top(vals, 3)
         lvls = [lv for _v, lv in keyed.values()]
@@ -2004,6 +2054,11 @@ def lines_str(name: str) -> str:
     out = f"warn {f(L.get('warn'))} / trip {f(L.get('trip'))}"
     for kk, (w, t) in (L.get("by_key") or {}).items():
         out += f"; {kk}: {f(w)} / {f(t)}"
+    groups: Dict[Tuple[float, float], int] = {}
+    for _s, (w, t) in (L.get("by_series") or {}).items():
+        groups[(w, t)] = groups.get((w, t), 0) + 1
+    for (w, t), n in groups.items():
+        out += f"; the {n} raised-cap ladder series: {f(w)} / {f(t)}"
     return out
 
 
