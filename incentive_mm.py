@@ -4495,7 +4495,7 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
         return ((f"snow:{mo}", 1),) if mo else ()
     if corr_und_series(s):               # KXBTCEVENT-18DEC260330-T4700000: one underlying
         if len(p) == 3 and p[2][:1] == "T" and len(p[2]) > 1:
-            return ((f"und:{s[2:-5]}", 1),)
+            return ((f"und:{s[2:-5] if s.endswith('EVENT') else s[2:]}", 1),)
         return ()
     if "HOME" in s:
         if not corr_home_series(s):      # KXEXUSHOME: no Zillow index
@@ -30268,11 +30268,15 @@ FX_EVENT_FAIR_FILE = os.environ.get(
 # 11/19's typed-in 1.25% a day (fx_event_fair THE S&P'S VOL FROM THE LIVE VIX; IMM_INX_VOL=fixed); and
 # while Treasuries are shut an S&P perp jump, or 0.6% from its price at their last trade, holds the
 # four yield series until they reopen (THE WEEKEND YIELD HOLD; IMM_YIELD_SHUT_GUARD=0).
+# + KXUSDARSCCL (Jack 2026-12-19: "KXUSDARSCCL-26DEC30, KXUSDARSCCL-27JAN29 and similar shaped
+# families should quote like the FX wave"): USD/ARS CCL above K at a month's end (BYMA's AL30 / AL30C
+# close), the same gate off ccl_fair.py -- the last CCL moved by USDT/ARS, which trades round the
+# clock; 2c of edge each side; every event of the series; quoted only as wave books (w1219-arsccl).
 FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
     "IMM_FX_EVENT_SERIES",
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
     "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX5YRRATEEVENT,KX10YRRATEEVENT,"
-    "KX30YRRATEEVENT"
+    "KX30YRRATEEVENT,KXUSDARSCCL"
 ).split(",") if s_.strip())
 # FX NEAR SPOT (Jack 2026-12-09: "also apply the 2% holdout within 24h for wave skill on markets
 #   with a fair e.g. metals/fx"). The crypto ladders' NEAR SPOT rule (CRYPTO_EVENT_NEAR_PCT /
@@ -30322,7 +30326,7 @@ def fx_event_hours_left(e: dict, now_ts: float) -> Optional[float]:
     try:
         import fx_event_fair as _fxf
         return _fxf.hours_to_measurement(datetime.fromtimestamp(n_ts, timezone.utc),
-                                         datetime.fromtimestamp(t_ts, timezone.utc))
+                                         datetime.fromtimestamp(t_ts, timezone.utc), e.get("series"))
     except Exception:  # noqa: BLE001 -- calendar hours: never fewer than the open ones (holds longer)
         return (t_ts - n_ts) / 3600.0
 

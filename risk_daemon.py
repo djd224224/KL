@@ -270,7 +270,7 @@ CORR_UND_FALLBACK_C = 20.0
 FX_EVENT_SERIES = frozenset((
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
     "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX5YRRATEEVENT,KX10YRRATEEVENT,"
-    "KX30YRRATEEVENT").split(","))
+    "KX30YRRATEEVENT,KXUSDARSCCL").split(","))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(SOL|ETH|BTC|XRP|ZEC|HYPE|DOGE|BNB)EVENT$")
 _CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
 _CORR_PARTY_CONTROL = frozenset({"CONTROLH", "CONTROLS", "KXPRESPARTY"})
@@ -420,7 +420,7 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
         return ((f"snow:{mo}", 1),) if mo else ()
     if s in FX_EVENT_SERIES or _CRYPTO_EVENT_RE.match(s):
         if len(p) == 3 and p[2][:1] == "T" and len(p[2]) > 1:
-            return ((f"und:{s[2:-5]}", 1),)
+            return ((f"und:{s[2:-5] if s.endswith('EVENT') else s[2:]}", 1),)
         return ()
     if "HOME" in s:
         if not corr_home_series(s):

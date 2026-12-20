@@ -63,6 +63,7 @@ PARITY_TICKERS = [
     # the Treasury yield ladders (in the bot's FX_EVENT_SERIES since 12/17)
     "KX2YRRATEEVENT-14JAN270845-T440", "KX5YRRATEEVENT-28DEC261315-T435",
     "KX10YRRATEEVENT-12JAN271315-T485", "KX30YRRATEEVENT-13JAN271315-T525",
+    "KXUSDARSCCL-26DEC30-T1775", "KXUSDARSCCL-27JAN29",      # the peso's CCL (12/19)
     "KXFRENCHPRES-27-FBAY", "", "X", "KXFOO-BAR",
     # the home group (2026-12-12): hand-named Zillow cities, GT and LT; no index; no strike
     "KXSEAHOME-31DEC26-GT870000", "KXLAHOME-30JUN27-LT1000000", "KXEXUSHOME-27JAN12-T400000",
@@ -228,7 +229,7 @@ class ParserParityTests(unittest.TestCase):
         for s in sorted(D.FX_EVENT_SERIES):
             t = f"{s}-14JAN270845-T440"
             self.assertEqual(D.corr_groups(t), self.imm.corr_groups(t), t)
-            self.assertEqual(D.corr_groups(t), ((f"und:{s[2:-5]}", 1),), t)
+            self.assertEqual(D.corr_groups(t), ((f"und:{s[2:].removesuffix('EVENT')}", 1),), t)
 
     def test_kinds_and_caps_match_the_bots(self):
         self.assertEqual(D.CORR_KINDS, self.imm.CORR_KINDS)
