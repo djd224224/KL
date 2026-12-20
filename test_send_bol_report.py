@@ -203,6 +203,48 @@ class TestMain(_Base):
         send.assert_not_called()
         self.assertFalse(os.path.exists(br.store_path()))
 
+    _CTX = {"day": DAY, "now": None, "store": {"days": {}},
+            "run": {"days": 0, "saved": 0.0, "per_day": 0.0},
+            "d": {"day": "2026-10-21", "moves": 0, "markets": 0, "covered": 0, "traded": 0,
+                  "mattered": 0, "avoided_ct": 0.0, "saved": 0.0, "losses_avoided": 0.0,
+                  "wins_forgone": 0.0, "bol_amends": 0, "writes": 0, "restore_fails": 0,
+                  "with_tape": True, "by_family": {}}}
+
+    def _markers(self):
+        return [f for f in os.listdir(imm.STATUS_DIR) if f.startswith("imm_bol_report_sent_")]
+
+    def test_the_scheduled_run_stores_the_day_and_sends_nothing(self):
+        """Review R-261219-03 (Jack 2026-12-20: "do 1, 2, 7, 10"): the email is retired, and the
+        daily review still reads bol_report.json, so the run must keep writing it."""
+        with mock.patch.object(br, "build_report", return_value=self._CTX), \
+                mock.patch.object(br, "low_priority"), \
+                mock.patch.object(imm, "Alerter") as al:
+            self.assertEqual(br.main([]), 0)
+            al.assert_not_called()
+            self.assertTrue(os.path.exists(br.store_path()))
+            self.assertEqual(len(self._markers()), 1)
+            # the marker makes a second run the same day exit before it builds anything
+            with mock.patch.object(br, "build_report", side_effect=AssertionError("built twice")):
+                self.assertEqual(br.main([]), 0)
+
+    def test_the_switch_file_or_the_flag_sends_it_again(self):
+        for how in ("file", "flag"):
+            for f in self._markers():
+                os.remove(os.path.join(imm.STATUS_DIR, f))
+            on = os.path.join(imm.STATUS_DIR, br.EMAIL_ON_NAME)
+            if how == "file":
+                open(on, "w").close()
+            elif os.path.exists(on):
+                os.remove(on)
+            with mock.patch.object(br, "build_report", return_value=self._CTX), \
+                    mock.patch.object(br, "low_priority"), \
+                    mock.patch.object(imm, "Alerter") as al:
+                al.return_value.enabled = True
+                al.return_value.send_message.return_value = True
+                self.assertEqual(br.main([] if how == "file" else ["--email"]), 0, how)
+            self.assertEqual(al.return_value.send_message.call_count, 1, how)
+            self.assertEqual(len(self._markers()), 1, how)
+
     def test_old_caches_are_pruned(self):
         for d in ("2026-10-10", "2026-10-20"):
             os.makedirs(os.path.join(imm.STATUS_DIR, "bol_report_cache", d))
