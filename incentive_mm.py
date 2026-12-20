@@ -20991,6 +20991,35 @@ OWN_BOOK_FLATTEN_FILE = os.path.join(STATUS_DIR, "own_book_flatten.txt")
 # Jack's word.
 OWN_BOOK_REBOOK_FILE = os.path.join(STATUS_DIR, "own_book_rebook.txt")
 OWN_BOOK_REBOOK_TOL = 0.5
+# THE OWN-BOOK TRACE (Jack 2026-12-19: "Yes, and fix the root issue for next time").
+# The file above waits for someone to notice a dark event, trace it and name the
+# fills. Past the two fills named on 12/18, the stray run of 12/17 had taken ten
+# more that the surviving bot never booked: three, on the Houston and Los Angeles
+# markets, kept every city of KXPRECIPDAYSWEEKDAYS dark for 2.8 days; four left a
+# KXBAFTA, a KXBAFTANOM, a KXCPI and a KXGTA6UNITS market off the account, unseen;
+# three were on markets since settled. The startup reconcile could find none of
+# them: it looks one hour back, and only at known_tickers (the survivor had never
+# managed Houston). So the bot now does the trace itself. A market whose account
+# position has stood MANUAL_STANDOFF_CONTRACTS or more off the own book, by the
+# same amount, for OWN_BOOK_TRACE_HOLD_SECS, and that this bot has managed
+# (known_tickers) or has a fills-sink row for, has its Kalshi fills read back to the
+# oldest one seen_fill_ids holds. Its unbooked fills on OUR orders -- the fill is in
+# our own fills sink (written by whichever run took it), or its order is in
+# our_order_ids or carries our client_order_id prefix -- are booked only when, with
+# the fills on anyone else's orders over the same span, they account for the whole
+# divergence to within OWN_BOOK_REBOOK_TOL contracts; and never one the next fills
+# read can still book (at or past the fills cursor). So a hand trade is never
+# claimed: it stays the part left over, and the standoff with it. Anything else
+# changes nothing, is logged once per divergence, and is read again after
+# OWN_BOOK_TRACE_RETRY_SECS. At most OWN_BOOK_TRACE_PER_CYCLE markets and
+# OWN_BOOK_TRACE_LOOKUPS order lookups a full cycle (a verdict on an order is kept,
+# so a market with many foreign orders finishes over several).
+# IMM_OWN_BOOK_TRACE=0 turns it off (the file above still works).
+OWN_BOOK_TRACE = os.environ.get("IMM_OWN_BOOK_TRACE", "1") == "1"
+OWN_BOOK_TRACE_HOLD_SECS = _env_int("IMM_OWN_BOOK_TRACE_HOLD_SECS", 900)
+OWN_BOOK_TRACE_RETRY_SECS = _env_int("IMM_OWN_BOOK_TRACE_RETRY_SECS", 6 * 3600)
+OWN_BOOK_TRACE_PER_CYCLE = _env_int("IMM_OWN_BOOK_TRACE_PER_CYCLE", 3)
+OWN_BOOK_TRACE_LOOKUPS = _env_int("IMM_OWN_BOOK_TRACE_LOOKUPS", 25)
 
 # THE SNIPER'S BOOK IS NOT MANUAL (Jack 2026-10-04: "Build the sniper taker
 # bot separately"). nfl_snipe_bot.py, run on this account (its subaccount 0
@@ -21428,6 +21457,7 @@ _CONFIG_CODE_KNOBS = (
     # silent-skip class as PAYOUT_FLOOR above -- so the band was never hashed)
     "PRICE_MIN_CENTS", "PRICE_MAX_CENTS", "STP_TYPE",
     "EVENT_LEVEL_STANDOFF", "SCAN_TOP_N", "SCAN_DAILY_OPENINGS",
+    "OWN_BOOK_TRACE", "OWN_BOOK_TRACE_HOLD_SECS", "OWN_BOOK_TRACE_RETRY_SECS",   # (2026-12-19)
     "SCAN_DAILY_LOSS_LIMIT", "SCAN_FILL_HALT_CONTRACTS", "SCAN_MID_JUMP_CENTS",
     "SCAN_DRIFT_CENTS", "EVENT_DEPTH_MIN_CONTRACTS", "EVENT_DEPTH_JUMP_CENTS",
     "EVENT_DEPTH_STACK_CONTRACTS",
@@ -25560,7 +25590,7 @@ PRECIP_DAYS_FAIR_DAYS = max(0, _env_int("IMM_PRECIP_DAYS_FAIR_DAYS", 14))
 PRECIP_DAYS_BOOK_BAND_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_BOOK_BAND_CENTS", 20))
 # AUTO-ENROLL (Jack 2026-12-01: "this should be governed by the same rules. why wouldnt it be autoincluded", on KXPRECIPNIGHTSWEEKENDS: the same PRECIPDAYSSCALAR contract
 # on Friday-Sunday evenings, 5-10 PM local -- a fixed series list had no place for it).
-# precip_days_fair.py discovers every Climate and Weather series whose open markets all
+# precip_days_fair.py discovers every Climate and Weather series whose open markets
 # parse as the template and lists it under the file's "series"; a listed series joins
 # the family at its next load with every rule above: the archetype's override (x4,
 # 1-99c), PRECIP_DAYS_MAX_POSITION a city, its own PRECIP_DAYS_EVENT_CAP, the precip
@@ -25569,12 +25599,19 @@ PRECIP_DAYS_BOOK_BAND_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_BOOK_BAND_CENTS",
 # of its eligible days (the row's "days", Mon-Fri when absent; 08:45 for the weekdays'
 # 9 AM) until the writer has counted that day. IMM_PRECIP_DAYS_AUTO=0: the configured
 # series only.
+# ONE CITY, NOT THE SERIES (Jack 2026-12-19: "Yes, and fix the root issue for next
+# time"). Columbia, SC, a station the writer had no row for, took the 32 other cities of
+# KXPRECIPNIGHTSWEEKENDS dark with it. The series now joins on the markets that read, and
+# a market the writer could not read (the file's "unread"), or has not read yet (not in
+# its "specs"), stands aside alone -- in book mode too, which quotes without a fair and
+# would have rested through a window it could not see.
 PRECIP_DAYS_AUTO = os.environ.get("IMM_PRECIP_DAYS_AUTO", "1") == "1"
 PRECIP_DAYS_ASIDE_LEAD_MIN = max(0, _env_int("IMM_PRECIP_DAYS_ASIDE_LEAD_MIN", 15))
 PRECIP_DAYS_FILE = os.environ.get(
     "IMM_PRECIP_DAYS_FILE", os.path.join(STATUS_DIR, "precip_days_fair.json"))
 PRECIP_DAYS_ARCHETYPE = "KXPRECIPDAYSWEEKDAYS"
-_precip_days_state: dict = {"mtime": 0.0, "markets": {}, "auto": frozenset()}
+_precip_days_state: dict = {"mtime": 0.0, "markets": {}, "auto": frozenset(),
+                            "unread": {}, "specs": None}
 SERIES_OVERRIDES[PRECIP_DAYS_ARCHETYPE] = SeriesOverride(
     price_min_cents=1, price_max_cents=99, size_mult=PRECIP_DAYS_SIZE_MULT)
 for _s in PRECIP_DAYS_SERIES:
@@ -25626,6 +25663,13 @@ def load_precip_days() -> int:
             continue
         markets[str(t)] = row
     _precip_days_state["markets"] = markets
+    # ONE CITY, NOT THE SERIES: what the writer could not read, and what it has read
+    # (a file from before 2026-12-19 says neither: no market stands aside on it)
+    unread, specs = data.get("unread"), data.get("specs")
+    _precip_days_state["unread"] = ({str(t): str(w) for t, w in unread.items()}
+                                    if isinstance(unread, dict) else {})
+    _precip_days_state["specs"] = (frozenset(str(t) for t in specs)
+                                   if isinstance(unread, dict) and isinstance(specs, dict) else None)
     # AUTO-ENROLL: the writer's discovered series join on the archetype's override
     global SIZE_TEST_EXCLUDE
     auto = frozenset(str(s) for s in (data.get("series") or {})) if PRECIP_DAYS_AUTO else frozenset()
@@ -25667,6 +25711,13 @@ def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     may quote -- bids at most bid_cap, asks at least ask_floor, None = that
     side not at all -- else (why, guard-skip inputs, None). Fails CLOSED."""
     e = _precip_days_state["markets"].get(ticker)
+    # ONE CITY, NOT THE SERIES: a market the writer cannot read, in every mode
+    unread = (_precip_days_state.get("unread") or {}).get(ticker)
+    if unread:
+        return f"the writer cannot read this city: {unread}", {"reason": "unread"}, None
+    specs = _precip_days_state.get("specs")
+    if e is None and specs is not None and ticker not in specs:
+        return "the writer has not read this city yet", {"reason": "unread"}, None
     if precip_days_book_mode(ticker, now_ts):
         # BOOK MODE: no fair -- only the weekday window, read off the writer's count
         why = precip_days_aside(e, now_ts) if e is not None else ""
@@ -42608,6 +42659,11 @@ class IncentiveMarketMaker:
         #   possibly half-connected post-sleep network (see run())
         self._reconciled = False      # one-time orphaned-own-fill cleanup pending
         self._reconcile_recheck_at = 0.0   # two-shot: second pass after sweep window
+        # THE OWN-BOOK TRACE: ticker -> {"gap", "next"}; order id -> ours?;
+        # fills-sink file -> (size, {fill id: ticker})
+        self._own_trace: Dict[str, dict] = {}
+        self._own_trace_orders: Dict[str, bool] = {}
+        self._own_trace_sink: Dict[str, Tuple[int, Dict[str, str]]] = {}
         # the last run_cycle saved the state right after placing, and nothing
         # it persists changed after that save: write_status's save is skipped
         self._cycle_saved = False
@@ -58834,6 +58890,172 @@ class IncentiveMarketMaker:
             f"realized {self.pnl.realized.get(t, 0.0) - real0:+.2f}")
         return True
 
+    def _own_sink_fills(self, since_ts: float, now_ts: float) -> Dict[str, str]:
+        """{fill id: ticker} of every fill in this instance's fills sink from
+        `since_ts`'s UTC day to now, whichever run wrote it (THE OWN-BOOK TRACE).
+        A file is read again only when its size changed; an unreadable one gives
+        nothing (its fills fall to the order lookup)."""
+        out: Dict[str, str] = {}
+        day = datetime.fromtimestamp(since_ts, timezone.utc).date()
+        last = datetime.fromtimestamp(now_ts, timezone.utc).date()
+        while day <= last:
+            path = os.path.join(STATUS_DIR, f"fills_{day.isoformat()}.jsonl")
+            day += timedelta(days=1)
+            try:
+                size = os.path.getsize(path)
+                got = self._own_trace_sink.get(path)
+                if got is None or got[0] != size:
+                    rows: Dict[str, str] = {}
+                    with open(path, encoding="utf-8") as fh:
+                        for ln in fh:
+                            try:
+                                r = json.loads(ln)
+                            except ValueError:
+                                continue
+                            if isinstance(r, dict) and r.get("fill_id") and r.get("ticker"):
+                                rows[str(r["fill_id"])] = str(r["ticker"])
+                    got = self._own_trace_sink[path] = (size, rows)
+            except OSError:
+                continue
+            out.update(got[1])
+        return out
+
+    def _trace_own_book(self, positions: Dict[str, float], now_ts: float) -> None:
+        """THE OWN-BOOK TRACE (see OWN_BOOK_TRACE): find and book the fills of
+        our own behind a standing divergence between the account and the own
+        book."""
+        if not OWN_BOOK_TRACE:
+            return
+        gaps: Dict[str, float] = {}
+        for t, acct in positions.items():
+            d = acct - self.pnl.pos.get(t, 0.0)
+            if abs(d) >= MANUAL_STANDOFF_CONTRACTS:
+                gaps[t] = d
+        for t in [t for t, m in self._own_trace.items()
+                  if t not in gaps or abs(gaps[t] - m["gap"]) >= OWN_BOOK_REBOOK_TOL]:
+            self._own_trace.pop(t)              # closed, or another divergence: held afresh
+        due = []
+        for t in sorted(gaps):
+            m = self._own_trace.setdefault(
+                t, {"gap": gaps[t], "next": now_ts + OWN_BOOK_TRACE_HOLD_SECS})
+            if now_ts >= m["next"]:
+                due.append(t)
+        if not due or not self.state.seen_fill_ids or not self.state.last_fill_ts:
+            return                              # (no fill memory to look back on: nothing)
+        since = int(min(self.state.seen_fill_ids.values()))
+        sink = self._own_sink_fills(since, now_ts)
+        traded = set(sink.values())
+        budget = [OWN_BOOK_TRACE_LOOKUPS]
+        done, booked = 0, []
+        for t in due:
+            m = self._own_trace[t]
+            if t not in self.state.known_tickers and t not in traded:
+                m["next"] = now_ts + OWN_BOOK_TRACE_RETRY_SECS      # another bot's market, or Jack's
+                continue
+            if done >= OWN_BOOK_TRACE_PER_CYCLE or budget[0] <= 0:
+                break
+            done += 1
+            try:
+                n = self._trace_market(t, float(positions[t]), since, sink, budget, now_ts)
+            except Exception as e:              # noqa: BLE001 - a failed read books nothing
+                m["next"] = now_ts + OWN_BOOK_TRACE_HOLD_SECS
+                log(f"{self.tag} ! own-book trace: {t} failed ({e!r:.120}); nothing booked")
+                continue
+            if n is None:
+                continue                        # out of lookups: goes on next cycle
+            m["next"] = now_ts + OWN_BOOK_TRACE_RETRY_SECS
+            if n:
+                booked.append(f"{t} ({n} fill(s))")
+        if booked:
+            self.alerter.alert(
+                "reconcile", f"booked missed fills of our own on {len(booked)} market(s): "
+                f"{', '.join(booked)}", key="own_trace", urgent=False)
+            self._save_persist()
+
+    def _trace_market(self, t: str, acct: float, since: int, sink: Dict[str, str],
+                      budget: List[int], now_ts: float) -> Optional[int]:
+        """One market of _trace_own_book: the number of fills booked (0: none,
+        the log says why), or None when the cycle's order lookups ran out before
+        its fills were all judged. Raises on a failed read, before anything is
+        changed."""
+        fills: Dict[str, dict] = {}
+        cursor = None
+        for _page in range(20):
+            resp = self.client.get_fills(ticker=t, min_ts=since, limit=200, cursor=cursor)
+            batch = resp.get("fills") or []
+            for f in batch:
+                fid = str(f.get("fill_id") or f.get("trade_id") or "")
+                if fid and f.get("ticker", t) == t and fid not in self.state.seen_fill_ids:
+                    fills[fid] = f
+            cursor = resp.get("cursor")
+            if not cursor or not batch:
+                break
+        else:
+            raise RuntimeError("over 20 pages of fills")
+        own_fills: List[Tuple[int, str, dict, tuple]] = []
+        ours_n = foreign = 0.0
+        for fid, f in fills.items():
+            side, action = f.get("side"), f.get("action")
+            count = float(f.get("count_fp") or f.get("count") or 0)
+            px = f.get("yes_price_dollars")
+            px_cents = float(px) * 100 if px is not None else float(f.get("yes_price") or 0)
+            if side not in ("yes", "no") or action not in ("buy", "sell") or count <= 0:
+                raise ValueError(f"unparseable fill {fid}")
+            signed = count if (action == "buy") == (side == "yes") else -count
+            oid = str(f.get("order_id") or "")
+            ours = fid in sink or (bool(oid) and oid in self.state.our_order_ids)
+            if not ours and oid:
+                if oid not in self._own_trace_orders:
+                    if budget[0] <= 0:
+                        return None
+                    budget[0] -= 1
+                    try:
+                        cid = ((self.client.get_order(oid) or {}).get("order") or {}).get("client_order_id")
+                    except HttpError as e:
+                        if e.status != 404:
+                            raise
+                        cid = ""            # Kalshi no longer has the order: not shown to be ours
+                    self._own_trace_orders[oid] = str(cid or "").startswith(CLIENT_ORDER_PREFIX + "-")
+                ours = self._own_trace_orders[oid]
+            if ours:
+                ours_n += signed
+                own_fills.append((self._fill_ts(f), fid, f, (side, action, count, px_cents)))
+            else:
+                foreign += signed
+        own = self.pnl.pos.get(t, 0.0)
+        head = f"own {own:+.2f} vs account {acct:+.2f}"
+        if not own_fills:
+            log(f"{self.tag} own-book trace: {t} {head}: no unbooked fill on our orders since "
+                f"{datetime.fromtimestamp(since, timezone.utc):%m-%d %H:%M}Z ({foreign:+.2f} on other "
+                f"orders); left to the manual standoff")
+            return 0
+        own_fills.sort(key=lambda x: x[:2])
+        if own_fills[-1][0] >= self.state.last_fill_ts - 2:
+            raise RuntimeError("a fill of ours is still the fills read's to book")
+        if abs(own + ours_n + foreign - acct) >= OWN_BOOK_REBOOK_TOL:
+            log(f"{self.tag} ! own-book trace: {t} {head}: {len(own_fills)} unbooked fill(s) of ours "
+                f"({ours_n:+.2f}; {', '.join(x[1] for x in own_fills[:6])}) and {foreign:+.2f} on other "
+                f"orders do not account for it; nothing booked")
+            return 0
+        avg, real0 = self.pnl.avg.get(t, 0.0), self.pnl.realized.get(t, 0.0)
+        for fts, fid, f, parsed in own_fills:
+            self.state.seen_fill_ids[fid] = fts
+            if fid in sink:                     # the run that took it wrote its row
+                self.pnl.on_fill(t, *parsed)
+            else:
+                if f.get("order_id"):
+                    self.state.our_order_ids.setdefault(f["order_id"], float(fts))
+                self._book_fill(f, now_ts, toxic=False)
+        # the fill tripwires compare the own book with last cycle's: an old fill, not a sweep
+        self.state.prev_pos[t] = self.pnl.pos.get(t, 0.0)
+        self.state.known_tickers.add(t)
+        log(f"{self.tag} own-book trace: {t} own {own:+.2f} @ {avg:.2f}c -> "
+            f"{self.pnl.pos.get(t, 0.0):+.2f} @ {self.pnl.avg.get(t, 0.0):.2f}c (account {acct:+.2f}, "
+            f"{foreign:+.2f} on other orders): booked {len(own_fills)} missed fill(s) of our own "
+            f"({', '.join(x[1] for x in own_fills)}), realized "
+            f"{self.pnl.realized.get(t, 0.0) - real0:+.2f}")
+        return len(own_fills)
+
     def run_cycle(self, fast_only: bool = False) -> None:
         # fast_only = a FAST-LANE mini-cycle (see FAST_LANE_SECS): same managed
         # set, same resting read, but only fast-lane series are (re)quoted and
@@ -59018,6 +59240,8 @@ class IncentiveMarketMaker:
                 and not in_grace and self.live and not fast_only):
             self._reconcile_recheck_at = 0.0
             self._reconcile_orphaned_fills(positions)
+        elif self._reconciled and not in_grace and self.live and not fast_only:
+            self._trace_own_book(positions, now_ts)      # THE OWN-BOOK TRACE (2026-12-19)
         # Release standoffs whose manual activity is gone — the market's own
         # divergence/foreign-order must be clear AND no sibling market of its
         # event is still manual (event-level yield). The yielded market never

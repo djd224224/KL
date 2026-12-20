@@ -37,11 +37,28 @@ lead past the table's last row does -- and no NBE run is read for it or needed
 AUTO-ENROLL (2026-12-01; snow_days_fair's AUTO-ENROLL). Every DISCOVER_SECS
 Kalshi's weather category is listed and each series not in SERIES that may be
 this template's (PRECIP in its ticker, or TEMPLATE_TAG in its contract's file
-name: PRECIPDAYSSCALAR.pdf) is read on its open markets: one whose every
-market parses (parse_market) joins ("series" in the file) and is priced like
-the named ones; one that does not waits RETRY_SECS ("rejected", with why), one
-with no open market yet only until the next pass. IMM_PRECIP_DAYS_AUTO=0 turns
-it off (a joined series' markets leave the file at the next pass).
+name: PRECIPDAYSSCALAR.pdf) is read on its open markets: one whose markets
+parse (parse_market; ONE CITY, NOT THE SERIES below) joins ("series" in the
+file) and is priced like the named ones; one that does not waits RETRY_SECS
+("rejected", with why), one with no open market yet only until the next pass.
+IMM_PRECIP_DAYS_AUTO=0 turns it off (a joined series' markets leave the file at
+the next pass).
+
+ONE CITY, NOT THE SERIES (Jack 2026-12-19: "Yes, and fix the root issue for next
+time"). Until then one market that did not parse rejected its whole series:
+Kalshi added Columbia, SC (KCAE) to KXPRECIPNIGHTSWEEKENDS on 12/18 00:00Z, no
+row here named that station, and the other 32 cities went dark with it (their
+next program, $7,095 to 12/25, began 12/19 04:11Z unquoted). Now a series joins
+while at least half its open markets parse, and each one that does not is named
+in the joined row's "skipped" and in the file's "unread" {ticker: why}: the bot
+stands that market aside, in book mode too, and quotes the rest.
+A NEW CITY'S STATION (AUTO_STATIONS) comes from the settlement dashboard's own
+list (twc_stations: every station with its id and time zone) when STATIONS has
+no row for it, under its own id at the IEM (KCAE -> CAE). The zone must agree
+with the market itself -- trading closes AUTO_CLOSE_MAX_MIN or less before the
+last window ends, on that zone's clock -- and the city quotes only while it has
+a fair row (else it is "unread" too). The hand rows always win.
+IMM_PRECIP_DAYS_AUTO_STATIONS=0 keeps to them.
 
 THE MEASURE. The station's ROUTINE hourly METARs (the Iowa Environmental
 Mesonet's ASOS archive, asos.py report_type=3, p01i: the hour's precipitation,
@@ -102,8 +119,9 @@ day's count can still change.
 
 Writes PRECIP_DAYS_FILE for incentive_mm in the weather loaders' shape:
 markets {ticker: {p, event, fetched_at, tz, h0, h1, window, days, next,
-through, forecast_off, ...}}, missing {ticker: why}, series {joined series:
-{sample, at}}, rejected {series: {at, why}}, discovered_at.
+through, forecast_off, ...}}, missing {ticker: why}, unread {ticker: why} (the
+markets the bot stands aside in every mode), series {joined series: {sample,
+at, skipped}}, rejected {series: {at, why}}, discovered_at.
 
 Standalone:  python precip_days_fair.py [--out path]
 """
@@ -140,6 +158,11 @@ TEMPLATE_TAG = "PRECIPDAYS"          # the contract's file: PRECIPDAYSSCALAR.pdf
 DISCOVER_SECS = 3600
 RETRY_SECS = 6 * 3600
 NO_OPEN_MARKET = "no open market"     # read again at every pass, not after RETRY_SECS
+# a rejection by an older classifier is read again at once, not after RETRY_SECS
+# (2: ONE CITY, NOT THE SERIES, 2026-12-19)
+CLASSIFY_VERSION = 2
+AUTO_STATIONS = os.environ.get("IMM_PRECIP_DAYS_AUTO_STATIONS", "1") == "1"
+AUTO_CLOSE_MAX_MIN = 45.0             # every market closes 10 minutes before its last window ends
 KALSHI_API = os.environ.get("IMM_PRECIP_DAYS_KALSHI_URL",
                             "https://api.elections.kalshi.com/trade-api/v2")
 IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
@@ -273,12 +296,42 @@ def parse_day_set(noun: str, names: str) -> Optional[Tuple[int, ...]]:
     return days
 
 
+def auto_station(icao: str, close_time, start: date, end: date, days: Tuple[int, ...],
+                 h1: int) -> Tuple[Optional[Tuple[str, str]], str]:
+    """((IEM id, zone), '') for a station STATIONS lacks (A NEW CITY'S STATION):
+    the settlement dashboard's row for it, its zone checked on the market's own
+    close; else (None, why)."""
+    if not AUTO_STATIONS:
+        return None, f"station {icao} has no IEM id / time zone on file"
+    import twc_stations
+    rows = twc_stations.stations()
+    if not rows:
+        return None, f"station {icao} is not on file and the settlement dashboard's list could not be read"
+    row = twc_stations.by_icao(icao, rows)
+    if row is None:
+        return None, f"station {icao} is not on file nor on the settlement dashboard's list"
+    tz = row["tz"]
+    try:
+        z = pytz.timezone(tz)
+        close = datetime.fromisoformat(str(close_time).replace("Z", "+00:00")).astimezone(timezone.utc)
+        last = eligible_days(start, end, days)[-1]
+    except Exception:
+        return None, f"station {icao}: no close time (or zone {tz}) to check its time zone on"
+    ends = z.localize(datetime(last.year, last.month, last.day) + timedelta(hours=h1))
+    gap = (ends - close).total_seconds() / 60.0
+    if not 0.0 <= gap <= AUTO_CLOSE_MAX_MIN:
+        return None, (f"station {icao}: the market closes {gap:.0f} min before its last window ends in "
+                      f"{tz}, not 0-{AUTO_CLOSE_MAX_MIN:.0f}: the zone does not fit")
+    return (icao[1:], tz), ""
+
+
 def parse_market(m: dict) -> Tuple[Optional[dict], str]:
     """(spec, '') for a precipitation-count scalar market (the weekdays, the
     weekend nights: any day set parse_day_set reads), else (None, why).
     spec: {floor, cap, y0, y1, start, end (ISO), station (ICAO), iem, tz,
     h0, h1 (local window hours), thr, city, days (eligible weekdays, Mon=0,
-    sorted)}."""
+    sorted)}, plus auto: True on a station the dashboard's list gave
+    (auto_station)."""
     t = str(m.get("ticker") or "")
     rules = str(m.get("rules_primary") or "")
     pay, per, st = _PAY_RE.search(rules), _PERIOD_RE.search(rules), _STATION_RE.search(rules)
@@ -308,16 +361,19 @@ def parse_market(m: dict) -> Tuple[Optional[dict], str]:
     if not icao:
         return None, f"{t}: no K-station in '({st.group(2)})'"
     icao = icao[-1]
-    if icao not in STATIONS:
-        return None, f"{t}: station {icao} has no IEM id / time zone on file"
     h0, h1 = _hour24(st.group(3), st.group(4)), _hour24(st.group(5), st.group(6))
     if not 0 <= h0 < h1 <= 24:
         return None, f"{t}: window hours {h0}-{h1}"
-    iem, tz = STATIONS[icao]
+    known, why = STATIONS.get(icao), ""
+    if known is None:
+        known, why = auto_station(icao, m.get("close_time"), start, end, days, h1)
+        if known is None:
+            return None, f"{t}: {why}"
+    iem, tz = known
     return {"floor": floor, "cap": cap, "y0": y0, "y1": y1, "start": start.isoformat(),
             "end": end.isoformat(), "station": icao, "iem": iem, "tz": tz,
             "h0": h0, "h1": h1, "thr": float(st.group(7)), "city": st.group(1).strip(),
-            "days": list(days)}, ""
+            "days": list(days), **({} if icao in STATIONS else {"auto": True})}, ""
 
 
 def payout(spec: dict, n: float) -> float:
@@ -1100,15 +1156,23 @@ def _template_candidate(s: dict) -> bool:
 
 
 def classify(markets: List[dict]) -> Tuple[Optional[dict], str]:
-    """({'sample'}, '') when every open market is this scalar template
-    (parse_market), else (None, why)."""
+    """({'sample'}, '') when the open markets are this scalar template
+    (parse_market), plus 'skipped': {ticker: why} for the ones that do not
+    read (ONE CITY, NOT THE SERIES); (None, the first why) when more than half
+    of them do not."""
     if not markets:
         return None, NO_OPEN_MARKET
+    sample, skipped = "", {}
     for m in markets:
+        t = str(m.get("ticker") or "")
         spec, why = parse_market(m)
         if spec is None:
-            return None, why
-    return {"sample": str(markets[0].get("ticker") or "")}, ""
+            skipped[t] = why
+        else:
+            sample = sample or t
+    if not sample or 2 * len(skipped) > len(markets):
+        return None, next(iter(skipped.values()))
+    return dict({"sample": sample}, **({"skipped": skipped} if skipped else {})), ""
 
 
 def discover(old: dict, now_ts: float, get_json: Optional[Callable] = None
@@ -1117,27 +1181,33 @@ def discover(old: dict, now_ts: float, get_json: Optional[Callable] = None
     at): the file's until DISCOVER_SECS has passed, then the weather category
     re-listed and each candidate not in SERIES (_template_candidate) re-read
     once its verdict is RETRY_SECS old (AUTO-ENROLL), one with no open market
-    at every pass. A series whose read fails keeps its verdict; a listing with
-    no series at all raises (the caller keeps the file's)."""
+    at every pass, one an older classifier rejected (CLASSIFY_VERSION) at once.
+    A series whose read fails keeps its verdict; a listing with no series at
+    all raises (the caller keeps the file's)."""
     found = dict(old.get("series") or {})
     rejected = dict(old.get("rejected") or {})
     at = float(old.get("discovered_at") or 0.0)
     if not AUTO_ENABLE:
         return {}, rejected, at
-    if now_ts - at < DISCOVER_SECS:
+
+    def outdated(v: dict) -> bool:
+        return v.get("why") != NO_OPEN_MARKET and int(v.get("v") or 1) != CLASSIFY_VERSION
+    if now_ts - at < DISCOVER_SECS and not any(outdated(v) for v in rejected.values()):
         return found, rejected, at
     js = _get(get_json, "/series", {"category": SERIES_CATEGORY})
     listed = [s for s in js.get("series") or [] if isinstance(s, dict)]
     if not listed:
         raise RuntimeError("the weather category listed no series")
     names = sorted({str(s.get("ticker") or "") for s in listed if _template_candidate(s)})
+    rejected = {s: v for s, v in rejected.items() if s in names}     # (a series Kalshi dropped)
     out: Dict[str, dict] = {}
     for s in names:
         if not s or s in SERIES:
             continue
         last = found.get(s) or rejected.get(s) or {}
         if last and last.get("why") != NO_OPEN_MARKET \
-                and now_ts - float(last.get("at") or 0.0) < RETRY_SECS:
+                and now_ts - float(last.get("at") or 0.0) < RETRY_SECS \
+                and (s in found or not outdated(last)):
             if s in found:
                 out[s] = found[s]
             continue
@@ -1148,13 +1218,15 @@ def discover(old: dict, now_ts: float, get_json: Optional[Callable] = None
                 out[s] = found[s]
             continue
         if got is None:
-            rejected[s] = {"at": now_ts, "why": why}
+            rejected[s] = {"at": now_ts, "why": why, "v": CLASSIFY_VERSION}
             out.pop(s, None)
             continue
         rejected.pop(s, None)
         out[s] = dict(got, at=now_ts)
         if s not in found:
-            _log(f"series {s} joins the family: e.g. {got['sample']}")
+            _log(f"series {s} joins the family: e.g. {got['sample']}"
+                 + (f"; {len(got['skipped'])} market(s) it cannot read stand aside"
+                    if got.get("skipped") else ""))
     return out, rejected, now_ts
 
 
@@ -1286,6 +1358,10 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     joined, rejected, disc_at = dict(old.get("series") or {}), dict(old.get("rejected") or {}), \
         float(old.get("discovered_at") or 0.0)
     missing: Dict[str, str] = {}
+    # ONE CITY, NOT THE SERIES: the family's open markets this writer cannot
+    # read, kept between the hourly reads (a market with a spec is not one)
+    unread: Dict[str, str] = {str(t): str(w) for t, w in (old.get("unread") or {}).items()
+                              if t not in specs}
     if markets_in is None:
         try:
             joined, rejected, disc_at = discover(old, ts, get_json)
@@ -1295,6 +1371,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
         names = set(SERIES) | set(joined)
         # a series no longer named or joined (IMM_PRECIP_DAYS_AUTO=0) leaves at once
         specs = {t: s_ for t, s_ in specs.items() if s_.get("series") in names}
+        unread = {t: w for t, w in unread.items() if t.split("-", 1)[0] in names}
         if ts - specs_at >= EVENTS_TTL_SECS or not specs or disc_at == ts:
             try:
                 markets_in = {s: _open_markets(get_json, s) for s in sorted(names)}
@@ -1302,16 +1379,23 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                 _log(f"markets read failed ({type(ex).__name__}: {str(ex)[:120]}); "
                      f"the file's markets stand")
     if markets_in is not None:
+        was, unread = unread, {}
         specs = {}
         for s, ms in markets_in.items():
             for m in ms:
                 t = str(m.get("ticker") or "")
                 spec, why = parse_market(m)
                 if spec is None:
-                    missing[t] = why
+                    unread[t] = why
+                    if was.get(t) != why:
+                        _log(f"! {t} stands aside alone: {why}")
                     continue
                 specs[t] = dict(spec, event=str(m.get("event_ticker") or ""), series=s)
+                if spec.get("auto") and t not in (old.get("specs") or {}):
+                    _log(f"{t}: station {spec['station']} ({spec['city']}, {spec['tz']}) "
+                         f"from the settlement dashboard's list")
         specs_at = ts
+    missing.update(unread)
     obs_cache: Dict[str, dict] = dict(old.get("obs") or {})
     nbe_cache: Dict[str, dict] = dict(old.get("nbe") or {})
     # THE BLEND FROM NOAA (Jack 2026-12-16: "yes build it"): the NBE's PoPs
@@ -1465,7 +1549,10 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                       floor=spec["floor"], cap=spec["cap"],
                       window=[spec["start"], spec["end"]], thr=spec["thr"],
                       days=list(spec_days(spec)), series=spec.get("series"))
-    payload = {"generated_at": stamp, "markets": out, "missing": missing,
+    # (a station nobody has checked by hand quotes only off a fair row)
+    unread.update({t: f"{why} (a station from the dashboard's list)" for t, why in missing.items()
+                   if (specs.get(t) or {}).get("auto")})
+    payload = {"generated_at": stamp, "markets": out, "missing": missing, "unread": unread,
                "series": joined, "rejected": rejected, "discovered_at": disc_at,
                "specs": specs, "specs_at": specs_at, "obs": obs_cache, "nbe": nbe_cache,
                "nbe_noaa": noaa_st,
@@ -1482,7 +1569,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                          "forecast_recal": FORECAST_RECAL,
                          "forecast_fit": [FORECAST_FIT[0], FORECAST_FIT[1],
                                           list(FORECAST_FIT[2]), FORECAST_FIT[3]],
-                         "auto": AUTO_ENABLE,
+                         "auto": AUTO_ENABLE, "auto_stations": AUTO_STATIONS,
                          "nbe_max_age_h": NBE_MAX_AGE_HOURS,
                          "nbe_first_max_h": NBE_FIRST_MAX_H, "nbe_min_reach_h": NBE_MIN_REACH_H,
                          "obs_max_age_min": OBS_MAX_AGE_MIN}}

@@ -65131,6 +65131,38 @@ class TestPrecipDaysBookMode(unittest.TestCase):
             self.assertTrue(imm.precip_days_book_mode(self.T, self._et(2027, 5, 31, 12)))
         self.assertIsNone(imm.precip_days_days_left("KXPRECIPDAYSWEEKDAYS-BAD-NYC", time.time()))
 
+    def test_a_city_the_writer_cannot_read_stands_aside_alone(self):
+        # Jack 2026-12-19, "fix the root issue for next time": Columbia, SC. Book mode needs no
+        # fair, so without this it would rest through a window it cannot see
+        sat = self._et(2026, 12, 5, 12)
+        cae = self.T.replace("-NYC", "-CAE")
+        new = self.T.replace("-NYC", "-NEW")
+        self._write(p=0.50, nxt="2026-12-07")
+        with open(self.path, encoding="utf-8") as f:
+            js = json.load(f)
+        js.update(unread={cae: "station KCAE is not on file"}, specs={self.T: {}})
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(js, f)
+        for days in (14, 10 ** 6):                            # book mode, then the fair gate
+            imm._precip_days_state["mtime"] = 0.0
+            imm.load_precip_days()
+            with mock.patch.object(imm, "PRECIP_DAYS_FAIR_DAYS", days), \
+                    mock.patch.object(imm, "PRECIP_DAYS_TTL_MIN", 10 ** 7):
+                why, inp, caps = imm.precip_days_gate(cae, sat, 50.0, 52.0)
+                self.assertIn("cannot read this city", why)
+                self.assertEqual((inp, caps), ({"reason": "unread"}, None))
+                # a market opened since the writer's last read waits for it too
+                self.assertIn("has not read this city yet", imm.precip_days_gate(new, sat, 50.0, 52.0)[0])
+                self.assertEqual(imm.precip_days_gate(self.T, sat, 50.0, 52.0)[0], "")
+        # read, but without a fair row: book mode quotes on the book, as before
+        js.update(unread={}, markets={})
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(js, f)
+        imm._precip_days_state["mtime"] = 0.0
+        imm.load_precip_days()
+        with mock.patch.object(imm, "PRECIP_DAYS_FAIR_DAYS", 14):
+            self.assertEqual(imm.precip_days_gate(self.T, sat, 50.0, 52.0)[0], "")
+
     def test_book_mode_uses_no_fair(self):
         # (the 12/01 book mode as built: its 20c fair band of 12/15 off -- TestPrecipDaysBookBand)
         sat = self._et(2026, 12, 5, 12)                       # a Saturday: no weekday window
