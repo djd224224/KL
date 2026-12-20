@@ -66,6 +66,9 @@ Every row carries `run_id` and `config_hash`.
 | `ws_group_*.jsonl` | per cross-event group-breaker trip or held fill | the group breaker's trips across events (2026-10-19) |
 | `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16) |
 | `comp_hedge_*.jsonl` | per lock job and its orders | the complement hedge's locks (2026-10-29) |
+| `ws_ogroup_*.jsonl` | per order-group create, fill, trigger, delete | Kalshi's own cancel-on-fill groups, by event (or series) x side: what tripped and when (2026-12-12) |
+| `tox_ab_*.jsonl` | per unit opened, extended, closed; one row a start | the two toxic-fill A/Bs: which arm each fill or book move drew, and what the treated arm gave up (2026-12-15) |
+| `natflow_*.jsonl` | per national-flow fire | a big YES sale on a national nominee market, and the state bids it held (2026-12-15) |
 | `exchange_pauses_*.jsonl` | per exchange pause episode | when the exchange paused trading, and for how long (2026-10-29) |
 | `bait_stops_*.jsonl` | per bait-fingerprint stop | the bait-fingerprint stop's firings (2026-11-06) |
 
@@ -885,6 +888,65 @@ bids).
 
 **Readers:** none (only tests). `IMM_NATNOM_FLOOR=off` and
 `IMM_NATNOM_BID_CEIL=off` stop it; `dry` logs without re-pricing.
+
+### ws_ogroup (2026-12-12)
+
+Written by the bot's order groups (`_og_note_event`, `_og_drop`, `_og_housekeep`;
+ORDER GROUPS BY SIDE in incentive_mm.py). Each resting order joins a Kalshi
+order group keyed `<event>|<side>|<n>`, or `<series>|<side>` for the two
+primaries series since a883e53: past the group's contract limit in 15 s,
+Kalshi itself cancels every order in the group. `ev` is one of:
+
+- `created`: `key`, `group` (Kalshi's id), `limit` (contracts);
+- `fill`: `group`, `ticker`, `order_id`, `trade_id`, `count`, `fill_ts` (a fill
+  of an order in a group, from the fill feed);
+- `triggered`: `key`, `group`, `ts_ms` (Kalshi's own time): the limit was
+  passed and Kalshi cancelled the group's orders;
+- `refused_triggered`: an order sent to a group Kalshi had already triggered;
+  the bot drops the group and the side's next order opens a fresh one;
+- `deleted`: a dropped group removed at Kalshi;
+- `pruned_idle`: a group with nothing resting let go by the housekeeper.
+
+There is no hold timer here: the side comes back on the bot's next cycle,
+under whatever its own breakers decide. Off: `IMM_ORDER_GROUPS=off`; the
+series key: `IMM_ORDER_GROUP_SERIES=off`.
+
+### tox_ab (2026-12-15)
+
+Written by the two toxic-fill A/Bs (c66681d; the rule and its stop lines are
+PREREGISTRATION_TOX_AB.md, written before either arm had a number). `ab` is
+`pause` (after a fill, pull that side for a window) or `halve` (halve a side
+while the book moves against it), plus one `boot` row a start with both
+tests' settings (`pause`, `halve`, `frac`, `pause_windows`). A unit is one
+fill (pause) or one book move (halve); a coin flip on its key and the test's
+salt puts it in an arm (`u` in [0, 1), treated when under `frac`). `ev`:
+
+- `open`: `ticker`, `event`, `series`, `family`, `side`, `arm` (`treated` /
+  `control`), `hkey` (the unit's key), `u`, `salt`, `frac`, `mode`, `held`,
+  `est_day` and `pool_day` (the market's modelled reward and pool a day);
+  pause adds `fill_ts`, `trade_id`, `px`, `count`, `window_at`, `until`;
+  halve adds `mid`, `prev_mid`, `drift`, `quoting`;
+- `extend` (pause only): a second fill inside the window moved `until`;
+- `close`: `reason`, `rate_usd` over `rate_s` (the reward rate the unit ran
+  at, for what the treated arm gave up); pause adds `n_inside`, `n_ext`,
+  `pull_ts`; halve adds `moves`, `move_end`, `cut_at`, `cut_cycles`, `cut_max`.
+
+A control unit logs the same rows and changes nothing, so the arms compare
+on fills the day's sinks already hold. Read by the review's running-tests
+block. Back out, either test, no restart: `tox_pause_off.txt` /
+`tox_halve_off.txt` in the status folder.
+
+### natflow (2026-12-15)
+
+Written by the national flow stand-down (7691d25). One row a fire: YES sold
+on a national nominee market reaching `IMM_NATFLOW_USD` (10,000) inside
+`win_s` (300 s). Fields: `national` (that market), `usd`, `prints`, `px`,
+`trade_ts`, `trade_id`, `mode` and `cand_breaker` (it holds only when both are
+on; else the row is what it would have done), `targets` (the state series and
+name codes it maps to), `pull` (each order pulled: ticker, order id, price,
+remaining), `hold_s` and `until`. An empty `targets` is a national market no
+state market's name matches: nothing held, logged once a market. Off:
+`IMM_NATFLOW=off`.
 
 ### The `risk:` log line (2026-10-03)
 
