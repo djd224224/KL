@@ -5687,14 +5687,24 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     if not isinstance(data, dict):
         raise SystemExit(f"findings file missing or not a JSON object: {path}")
     items = ledger_state()
-    by_fp = {}
-    # an item this same file closes keeps its id on a second ingest of the day,
-    # instead of reopening as a new item (a closed fingerprint seen on a LATER
-    # day still reopens, as before)
+    # ONE ROW PER FINGERPRINT PER DAY (R-261219-11). A finding resolves to the open item that
+    # carries its fingerprint. A terminal item still takes it when this day's own run is what
+    # ended it or already used it: the file closes it, the file evaluates it (a "verified"
+    # verdict is terminal), or an earlier ingest of this day already recorded the sighting on it
+    # (a hand close or Jack's rejection in between included). On 12/19 a second ingest, after
+    # its own first pass had verified R-261216-07, opened R-261219-10 with the same fingerprint
+    # and the same body. A closed fingerprint seen on a LATER day still opens a new item, as
+    # before: a problem that comes back is a new finding, never a line on a closed row.
     closing = {c.get("id") for c in data.get("closures") or [] if isinstance(c, dict)}
+    judged = {e.get("id") for e in data.get("evaluations") or [] if isinstance(e, dict)}
+    live: Dict[str, str] = {}
+    same_day: Dict[str, str] = {}
     for iid, it in sorted(items.items()):
-        if it.get("status") not in TERMINAL or iid in closing:
-            by_fp[it.get("fingerprint")] = iid
+        if it.get("status") not in TERMINAL:
+            live[it.get("fingerprint")] = iid
+        elif iid in closing or iid in judged or iso in (it.get("seen_days") or []):
+            same_day.setdefault(it.get("fingerprint"), iid)      # the first row: a duplicate is the later one
+    by_fp = {**same_day, **live}
     ids, created, seen = {}, [], []
     raws = [r for r in data.get("findings") or [] if isinstance(r, dict)]
     raws += [_clean_compound(c) for c in data.get("compound") or [] if isinstance(c, dict)]

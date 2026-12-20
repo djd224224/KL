@@ -850,6 +850,52 @@ class LedgerTests(Base):
         b = rv.ledger_ingest(d2)["ids"]["bug-x"]
         self.assertNotEqual(a, b)
 
+    def test_a_second_ingest_after_its_own_verdict_opens_no_duplicate(self):
+        # R-261219-11, the 12/19 shape: the day's file sees the fingerprint AND evaluates its
+        # item "verified" (terminal). The second ingest of that day used to open a new row.
+        f = {"fingerprint": "book:dark-ls-trial", "kind": "data", "title": "dark"}
+        self.findings(DAY, [f])
+        a = rv.ledger_ingest(DAY)["ids"]["book-dark-ls-trial"]
+        d2 = DAY + timedelta(days=1)
+        self.findings(d2, [f], evaluations=[{"id": a, "verdict": "verified", "note": "re-confirmed"}])
+        first = rv.ledger_ingest(d2)
+        self.assertEqual((first["ids"]["book-dark-ls-trial"], first["created"]), (a, []))
+        self.assertEqual(rv.ledger_state()[a]["status"], "verified")
+        again = rv.ledger_ingest(d2)
+        self.assertEqual((again["ids"]["book-dark-ls-trial"], again["created"]), (a, []))
+        st = rv.ledger_state()
+        self.assertEqual(list(st), [a])
+        self.assertEqual(st[a]["seen_days"], [DAY.isoformat(), d2.isoformat()])
+        self.assertEqual(len(st[a]["evals"]), 1)                 # and the verdict is not written twice
+        # the day after, the closed fingerprint is a new finding, as before
+        d3 = d2 + timedelta(days=1)
+        self.findings(d3, [f])
+        self.assertNotEqual(rv.ledger_ingest(d3)["ids"]["book-dark-ls-trial"], a)
+
+    def test_a_same_day_rejection_holds_through_a_second_ingest(self):
+        # Jack rejects the item during the day; the launcher's catch-up ingests the same file
+        # again. It must stay one rejected row, not come back as a new proposed one.
+        f = {"fingerprint": "strategy:close-the-book", "kind": "strategy", "title": "close it",
+             "decision_needed": True}
+        self.findings(DAY, [f])
+        a = rv.ledger_ingest(DAY)["ids"]["strategy-close-the-book"]
+        rv.ledger_append({"op": "decide", "id": a, "status": "rejected", "by": "jack", "note": "no"})
+        again = rv.ledger_ingest(DAY)
+        self.assertEqual((again["ids"]["strategy-close-the-book"], again["created"]), (a, []))
+        st = rv.ledger_state()
+        self.assertEqual((list(st), st[a]["status"]), ([a], "rejected"))
+
+    def test_an_open_item_takes_the_fingerprint_over_a_closed_one_of_the_day(self):
+        f = {"fingerprint": "bug:y", "kind": "bug", "title": "y"}
+        self.findings(DAY, [f])
+        a = rv.ledger_ingest(DAY)["ids"]["bug-y"]
+        rv.ledger_append({"op": "close", "id": a, "status": "closed"})
+        d2 = DAY + timedelta(days=1)
+        self.findings(d2, [f])
+        b = rv.ledger_ingest(d2)["ids"]["bug-y"]                  # a later day: a new item
+        self.findings(d2, [f], closures=[{"id": a, "status": "closed", "note": "again"}])
+        self.assertEqual(rv.ledger_ingest(d2)["ids"]["bug-y"], b)   # the open one, not the row the file closes
+
     def test_put_writes_only_whitelisted_files(self):
         p = rv.put(DAY, "findings.json", '{"findings": []}')
         self.assertTrue(p.endswith(os.path.join(DAY.isoformat(), "findings.json")))
