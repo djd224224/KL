@@ -815,13 +815,27 @@ class DaemonTests(unittest.TestCase):
         m = d.read()["limits"]["7_group_stress"]
         self.assertEqual((m["src"]["used"], m["value"], m["state"]), ("own", 600.0, "ok"))
 
+    def test_limit_2_warns_at_28x_and_trips_at_34x(self):
+        # RE-PICKED (review R-261218-01; Jack 2026-12-19: "Do 1,2"): 21.4x-24.9x on 12/19 is the book
+        b = self.box
+        b.now = datetime(2026, 12, 9, 5, 5, tzinfo=CT).timestamp()
+        b.heartbeat(b.now - 5)
+        seen = []
+        for contracts in (5_400_000, 6_100_000, 6_200_000, 7_400_000, 7_500_000):   # x 50c on $110,000
+            k = FakeKalshi()
+            k.resp["/portfolio/orders"] = {"orders": [k_order("KXFOO-26DEC-T1", "bid", 50, contracts)]}
+            m2 = b.daemon(getter=k, key="ok").read()["limits"]["2_resting_ratio"]
+            seen.append((m2["value"], m2["state"]))
+        self.assertEqual(seen, [(24.545, "ok"), (27.727, "ok"), (28.182, "warn"), (33.636, "warn"),
+                                (34.091, "trip_pending")])       # a trip is confirmed on a second read
+
     def test_kalshi_measures_on_fake_reads(self):
         b = self.box
         b.now = datetime(2026, 12, 9, 5, 5, tzinfo=CT).timestamp()       # just after the roll
         b.heartbeat(b.now - 5)
         k = FakeKalshi()
         k.resp["/portfolio/orders"] = {"orders": [
-            k_order("KXFOO-26DEC-T1", "bid", 50, 3_600_000),                                  # $1.8M
+            k_order("KXFOO-26DEC-T1", "bid", 50, 6_400_000),                                  # $3.2M
             k_order("KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 230000, coid="crypto-1"),          # $115k
             k_order("KXFOO-26DEC-T2", "ask", 90, 10, coid="imm-a-2"),
             {"order_id": "bad", "ticker": "KXFOO-26DEC-T3", "side": "no", "action": "sell",
@@ -835,7 +849,8 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual((m1["state"], m1["value"], m1["baseline_usd"], m1["baseline_late"]),
                          ("ok", 0.0, 110000.0, False))
         m2 = lim["2_resting_ratio"]
-        self.assertEqual((m2["state"], m2["value"], m2["unparsed"]), ("warn", 17.409, 1))
+        # a warn at the 12/19 levels (28x / 34x); the 12/11 levels (16x / 20x) warned at $1.8M here
+        self.assertEqual((m2["state"], m2["value"], m2["unparsed"]), ("warn", 30.136, 1))
         self.assertEqual((lim["3_fill_burst_5m"]["state"], lim["3_fill_burst_5m"]["src"]["kalshi_account"]),
                          ("warn", 16000.0))
         self.assertEqual((lim["4_dead_bot"]["orders_resting"], lim["4_dead_bot"]["orders_src"]), (2, "kalshi"))
@@ -1032,7 +1047,7 @@ class IndependenceTests(unittest.TestCase):
         self.assertEqual(list(L), ["1_account_drop", "2_resting_ratio", "3_fill_burst_5m", "4_dead_bot",
                                    "5_name_bids", "6_event_resting", "7_group_stress", "8_venue"])
         self.assertEqual((L["1_account_drop"]["warn"], L["1_account_drop"]["trip"]), (2000.0, 3000.0))
-        self.assertEqual((L["2_resting_ratio"]["warn"], L["2_resting_ratio"]["trip"]), (16.0, 20.0))
+        self.assertEqual((L["2_resting_ratio"]["warn"], L["2_resting_ratio"]["trip"]), (28.0, 34.0))
         self.assertEqual((L["3_fill_burst_5m"]["warn"], L["3_fill_burst_5m"]["trip"],
                           L["3_fill_burst_5m"]["window_s"]), (10000.0, 30000.0, 300.0))
         self.assertEqual((L["4_dead_bot"]["warn"], L["4_dead_bot"]["trip"]), (None, 600.0))

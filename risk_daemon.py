@@ -178,8 +178,14 @@ LIMITS: Dict[str, Dict[str, Any]] = {
         "basis": "1.5x the IMM's own $2,000 line; its measure reached 88% at worst in 47 days"},
     "2_resting_ratio": {
         "measure": "resting order cost on the account / (cash + Kalshi position value)",
-        "warn": 16.0, "trip": 20.0, "action": TRIP_EMAIL, "needs_key": True,
-        "basis": "9.4x on 12/07, 14.3x on 12/05"},
+        # RE-PICKED 28x / 34x (review R-261218-01; Jack 2026-12-19: "Do 1,2"). The 16x / 20x
+        # of 12/11 were set on a $1.2-1.4m book. Jack's cap raises of 12/18-12/19 (442dbf5,
+        # 426f274, e81e183, 62ec026, 6d762e0) put $2.9-3.6m resting on a $146k account: the
+        # limit tripped on 29 of 300 reads on 12/18 and on all 267 on 12/19 (21.4x-24.9x). The
+        # review's own 24x / 30x would still have warned on 81 of those 267. Warnings only,
+        # as before: no cancel, no halt (Jack 12/11).
+        "warn": 28.0, "trip": 34.0, "action": TRIP_EMAIL, "needs_key": True,
+        "basis": "21.4x-24.9x on 12/19 after the 12/18-12/19 cap raises (9.4x on 12/07, 14.3x on 12/05)"},
     "3_fill_burst_5m": {
         "measure": "maker fill cost in any 5 minutes", "window_s": 300.0,
         "warn": 10000.0, "trip": 30000.0, "action": TRIP_EMAIL, "needs_key": False,
