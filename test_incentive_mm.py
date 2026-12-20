@@ -17128,9 +17128,14 @@ class TestRainMonthlyGate(unittest.TestCase):
         bot._estimate_candidate_yield(meta, [])
         self.assertAlmostEqual(meta.est_frac, both / 2, places=6)
         self.assertAlmostEqual(meta.floor_dollars_per_day, floor_both / 2, places=6)
+        # the one side off, the breach parks both and nothing rests: nothing counts
+        # (the two-sided estimate until 2026-12-20: ESTIMATE_FAIR_GATE)
         with mock.patch.object(imm, "RAIN_MONTHLY_ONE_SIDE", False):
             bot._estimate_candidate_yield(meta, [])
-        self.assertAlmostEqual(meta.est_frac, both, places=6)
+            self.assertEqual(meta.est_frac, 0.0)
+            with mock.patch.object(imm, "ESTIMATE_FAIR_GATE", False):
+                bot._estimate_candidate_yield(meta, [])
+            self.assertAlmostEqual(meta.est_frac, both, places=6)
 
     ALL = ("KXRAINAUSM", "KXRAINCHIM", "KXRAINCLLM", "KXRAINCMHM", "KXRAINDALM",
            "KXRAINDENM", "KXRAINHOUM", "KXRAINLAXM", "KXRAINLEXM", "KXRAINMIAM",
@@ -45981,6 +45986,158 @@ class TestIndexFloorBoost(unittest.TestCase):
         with mock.patch.object(imm, "rt_locked_size", return_value=0):
             self.assertFalse(bot._room_priority(rt))
 
+
+
+class TestEstimateFairGate(unittest.TestCase):
+    """Jack 2026-12-20: "Fix the estimate", on KXCPIYOY-27NOV ("why is this quoting at
+    small size and doesnt seem will hit $1"). The selection estimate and its $1 floor
+    projection score the ladder the quote loop rests under the fair check the other
+    families share (fair_file_gate, the snow monthlies, the rain periods): a side capped
+    past the walk counts nothing, a market the price parks counts nothing, and any other
+    stand-aside (a wait) leaves the estimate alone. On 12/20 the family was admitted on
+    both sides, rested a bid alone and read hopeless, 437 times on 108 markets.
+    Fixture: TestCpiFar's market on its 49x51 book (300 at the touch, 400 a level
+    behind), one 20-lot rung a side at the reference."""
+
+    T, EV = TestCpiFar.T, TestCpiFar.EV
+    _bot, _fair, _quotes = TestCpiFar._bot, TestCpiFar._fair, TestCpiFar._quotes
+    tearDown = TestCpiFar.tearDown
+
+    def setUp(self):
+        TestCpiFar.setUp(self)
+        for p_ in (mock.patch.object(imm, "SERIES_HOUR_MULTS", []),
+                   mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "FAMILY_SIDE_LEANS", {}),
+                   mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0),
+                   mock.patch.object(imm, "LADDER_MODE", "atref"),
+                   mock.patch.object(imm, "LEVELS", [(0, 20)]),
+                   mock.patch.object(imm, "EARN_ONLY_MODE", _EARN_ONLY_CODE_DEFAULT)):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def _est(self, p=None, gate=None, series="KXCPI"):
+        """(est_frac, floor $/day) with the market's fair at `p`, or with fair_file_gate
+        answering `gate`, on a two-window schedule (x1 and x3 halves)."""
+        bot = self._bot()
+        if p is not None:
+            self._fair([self.T], p=p)
+        meta = imm.MarketMeta(
+            ticker=self.T, event_ticker=self.EV, series=series,
+            dollars_per_day=20.0, program_end=None, target_size=1000.0,
+            discount_factor=0.5, cutoff=None,
+            close_time=datetime.now(timezone.utc) + timedelta(days=300),
+            mid_cents=50.0, spread_cents=2, volume=500.0)
+        prof = [((1.0, 1.0, 1.0), 0.5), ((3.0, 1.0, 1.0), 0.5)]
+        ctx = (mock.patch.object(imm, "fair_file_gate", lambda *a: gate)
+               if gate is not None else contextlib.nullcontext())
+        with ctx, mock.patch.object(imm, "floor_size_profile", lambda *a, **k: prof):
+            self.assertTrue(bot._estimate_candidate_yield(meta, []))
+        return meta.est_frac, meta.floor_dollars_per_day
+
+    def test_only_the_side_the_fair_lets_rest_counts(self):
+        f2, fl2 = self._est(p=0.50)                  # both touches within 10c of the fair
+        self.assertGreater(f2, 0.0)
+        self.assertGreater(fl2, 0.0)
+        # KXCPIYOY on 12/20: the fair 30c over the book. The ask may rest at 70 at the
+        # lowest, behind the whole walk, so the bid alone counts: half on this mirror
+        # book, in the floor projection's x1 and x3 ladders too
+        f1, fl1 = self._est(p=0.80)
+        self.assertAlmostEqual(f1, f2 / 2, places=9)
+        self.assertAlmostEqual(fl1, fl2 / 2, places=9)
+        # ...and the fair 30c under it: the ask alone
+        fa, fla = self._est(p=0.20)
+        self.assertAlmostEqual(fa, f2 / 2, places=9)
+        self.assertAlmostEqual(fla, fl2 / 2, places=9)
+        # a cap the walk still reaches: the ask at 53 (fair 63 - 10), 700 in front of it,
+        # earns at its decayed weight
+        f53, _fl = self._est(p=0.63)
+        self.assertGreater(f53, f2 / 2)
+        self.assertLess(f53, f2)
+        # the switch
+        with mock.patch.object(imm, "ESTIMATE_FAIR_GATE", False):
+            self.assertEqual(self._est(p=0.80), (f2, fl2))
+
+    def test_parked_by_price_counts_nothing_and_a_wait_changes_nothing(self):
+        f2 = self._est(p=0.50)
+        gate = ("x", "book fights the fair", {"reason": "band"}, None)
+        self.assertEqual(self._est(p=0.50, gate=gate), (0.0, 0.0))
+        for reason in ("no_read", "stale", "hold", "window", "review_jump", "raining", "drying"):
+            gate = ("x", "waits", {"reason": reason}, None)
+            self.assertEqual(self._est(p=0.50, gate=gate), f2, reason)
+        self.assertEqual(self._est(p=0.50, gate=("x", "", {}, None)), f2)
+
+    def test_every_branch_of_the_loop_is_read(self):
+        now = time.time()
+        band = ("parked", {"reason": "band"}, None)
+        capped = ("", {"side_out": "bid"}, (40, 20))
+        off = lambda *a: False
+        on = lambda *a: True
+        with mock.patch.object(imm, "fair_file_gate", lambda *a: None), \
+                mock.patch.object(imm, "snow_monthly_series", off), \
+                mock.patch.object(imm, "rain_period_gated", off), \
+                mock.patch.object(imm, "rain_monthly_series", off):
+            caps = lambda: imm.estimate_fair_caps("KXX", "KXX-1-2", now, 49, 51)
+            self.assertIsNone(caps())                # no check on it
+            with mock.patch.object(imm, "snow_monthly_series", on), \
+                    mock.patch.object(imm, "snow_monthly_gate", lambda *a: capped):
+                self.assertEqual(caps(), (40, 20))
+            with mock.patch.object(imm, "rain_period_gated", on), \
+                    mock.patch.object(imm, "rain_period_gate", lambda *a: capped):
+                self.assertEqual(caps(), (40, 20))
+            with mock.patch.object(imm, "rain_monthly_series", on):
+                # its one side is rain_monthly_side_out's; a breach that parks both is not
+                with mock.patch.object(imm, "rain_monthly_gate", lambda *a: capped):
+                    self.assertIsNone(caps())
+                with mock.patch.object(imm, "rain_monthly_gate", lambda *a: band):
+                    self.assertEqual(caps(), (None, None))
+
+    def test_every_gate_that_caps_a_quote_is_in_the_estimate(self):
+        """The hole this closed, for the next family: a gate whose caps the quote loop
+        applies must be read by the estimate (the Carbon Arc band gate is off since
+        2026-11-07, CA_FAIR_BAND_GATE, and takes its caps from ca_fair_caps)."""
+        import inspect
+        import re
+        loop = inspect.getsource(IncentiveMarketMaker)
+        est = (inspect.getsource(IncentiveMarketMaker._estimate_candidate_yield)
+               + inspect.getsource(imm.estimate_fair_caps))
+        gates = set(re.findall(r"_caps = (\w+_gate)\(\s*t,", loop)) \
+            | set(re.findall(r"ffg = (\w+)\(", loop))
+        self.assertIn("fair_file_gate", gates)
+        self.assertIn("index_touch_gate", gates)
+        self.assertGreaterEqual(len(gates), 14, gates)
+        self.assertEqual({g for g in gates if g + "(" not in est}, set())
+        self.assertFalse(imm.CA_FAIR_BAND_GATE)
+
+    def test_a_one_sided_market_under_the_dollar_is_not_admitted(self):
+        # both sides project P; a bar at 0.8 P takes the market on a fair the book
+        # agrees with, and leaves it out when the fair lets the bid alone rest (P / 2)
+        self._fair([self.T], p=0.50)
+        bot = self._bot()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        P = bot._est_peak[self.T][0]
+        self.assertGreater(P, 0.0)
+        for p, inside in ((0.50, True), (0.80, False)):
+            for gate_on in (True, False):
+                _clean_persist()
+                self._fair([self.T], p=p)
+                bot = self._bot()
+                with mock.patch.object(imm, "floor_bar_dollars",
+                                       lambda series, banked: 0.8 * P), \
+                        mock.patch.object(imm, "ESTIMATE_FAIR_GATE", gate_on):
+                    bot.run_cycle()
+                # (off: admitted on two sides it does not rest -- the 12/20 loop)
+                self.assertEqual(self.T in bot.state.selected, inside or not gate_on,
+                                 (p, gate_on))
+                if p == 0.80 and not gate_on:
+                    pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+                    self.assertEqual({s for s, px in self._quotes(bot) if px not in pads},
+                                     {"bid"})
+
+    def test_wiring(self):
+        self.assertTrue(imm.ESTIMATE_FAIR_GATE)
+        self.assertIn("ESTIMATE_FAIR_GATE", imm._CONFIG_CODE_KNOBS)
 
 
 class TestIndexTouchEstimate(unittest.TestCase):

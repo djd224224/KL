@@ -19810,6 +19810,28 @@ FLOOR_PROJECTION_SIDES = os.environ.get("IMM_FLOOR_PROJECTION_SIDES", "1") == "1
 # finecon, forced or banked >= $0.85, so none would have been exited.
 # IMM_ESTIMATE_SIDE_BAND=0 restores the unbanded estimate.
 ESTIMATE_SIDE_BAND = os.environ.get("IMM_ESTIMATE_SIDE_BAND", "1") == "1"
+# THE ESTIMATE SCORES ONLY WHAT THE FAIR CHECK LETS REST (Jack 2026-12-20: "Fix the
+# estimate", on KXCPIYOY-27NOV "why is this quoting at small size and doesnt seem will
+# hit $1"). The selection estimate -- and the $1 floor projection built on it -- scored
+# the book's own price on BOTH sides for every family under fair_file_gate (far CPI and
+# the core CPI pilot, drought, tornado, Fear & Greed, precipitation amount, weekend and
+# holiday rain / snow days, the RCP daily, Trump mentions, ERCOT peak, Broadway, resort
+# snow) and for the snow monthlies and rain periods, whose caps the quote loop applies
+# in the same branch. Where the book sits past the fair by more than the tolerance, the
+# side that fights it rests nothing. On 12/20 all 123 KXCPIYOY books quoted sat 14-45c
+# under the model (median 30c): the asks were out, a market projected $1-3 on both sides,
+# was admitted, rested a bid alone worth cents (27NOV: $0.03-0.61 for the whole period),
+# read hopeless a median 41 minutes on, left, projected $1-3 again -- 437 times on 108
+# markets in 13 hours (drops to a quarter or less of the estimate that admitted them).
+# The index touch gate had the same hole (c25ae44, 2026-12-03), closed there for that family alone.
+# estimate_fair_caps() is that branch of the loop, read by the probe ladder: a capped
+# side counts at its cap and only while the scored walk reaches it (as EARN ONLY pulls
+# it), and a market the PRICE parks on both sides counts nothing. Any other stand-aside
+# (no fair yet, a late read, a release window, a review jump, rain at the station) is a
+# wait, not a price: the estimate stands through it, as before, so the market keeps its
+# place and quotes the cycle the wait ends instead of being dropped and re-admitted.
+# IMM_ESTIMATE_FAIR_GATE=0 restores the two-sided estimate (env = task restart).
+ESTIMATE_FAIR_GATE = os.environ.get("IMM_ESTIMATE_FAIR_GATE", "1") != "0"
 # (3) THE $/DAY RATE BAR READS THE SCHEDULE-WEIGHTED RATE. The per-series
 # rate floor (series_min_est_rate: $2/day on 68 re-entry / Treasury /
 # gas-daily series) compared est_dollars_per_day, which carries the LIVE
@@ -21888,6 +21910,7 @@ _CONFIG_CODE_KNOBS = (
     # ...and the estimator-fidelity trio: per-side floor schedule, the
     # loop's side band in the estimate, the schedule-weighted rate bar
     "FLOOR_PROJECTION_SIDES", "ESTIMATE_SIDE_BAND", "RATE_FLOOR_SCHEDULE",
+    "ESTIMATE_FAIR_GATE",                       # the estimate reads the fair check (2026-12-20)
     # family size x1.5 on the Treasury yields and the daily rain (2026-09-27)
     "RATES_SIZE_MULT", "RAIN_DAILY_SIZE_MULT",
     # election family: membership, the election-day table (2026-09-28)
@@ -27757,6 +27780,34 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
     if rt_fair_series(series):
         return ("rt-fair",) + rt_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     return None
+
+
+def estimate_fair_caps(series: str, ticker: str, now_ts: float,
+                       ext_bid: Optional[float], ext_ask: Optional[float]
+                       ) -> Optional[Tuple[Optional[int], Optional[int]]]:
+    """The (bid cap, ask floor) the selection estimate scores a market under (see
+    ESTIMATE_FAIR_GATE): the quote loop's own branch -- fair_file_gate, else the snow
+    monthlies, else the rain periods, else the rain monthlies. None = the check changes
+    nothing on these touches, or the market only waits; (None, None) = nothing rests.
+    A monthly's ONE SIDE is rain_monthly_side_out's; here only the breach that parks it."""
+    if not ESTIMATE_FAIR_GATE:
+        return None
+    ffg = fair_file_gate(series, ticker, now_ts, ext_bid, ext_ask)
+    if ffg is not None:
+        _label, why, inp, caps = ffg
+    elif snow_monthly_series(series):
+        why, inp, caps = snow_monthly_gate(ticker, now_ts, ext_bid, ext_ask)
+    elif rain_period_gated(ticker):
+        why, inp, caps = rain_period_gate(ticker, now_ts, ext_bid, ext_ask)
+    elif rain_monthly_series(series):
+        why, inp, caps = rain_monthly_gate(ticker, now_ts, ext_bid, ext_ask)
+        if caps is not None:
+            return None
+    else:
+        return None
+    if caps is not None:
+        return caps
+    return (None, None) if why and inp.get("reason") == "band" else None
 
 
 # ----------------------------------------------------------------------------
@@ -57092,6 +57143,14 @@ class IncentiveMarketMaker:
                     out, *_nc, price_step=meta.price_step)
                 out = drop_unearning_sides(
                     out, yes_levels, no_levels,
+                    own_live if self.live else [],
+                    meta.target_size, meta.discount_factor)
+            # the fair check every other family shares (ESTIMATE_FAIR_GATE): each
+            # rung inside its caps, and only the sides that still earn there
+            _efc = estimate_fair_caps(meta.series, meta.ticker, _now.timestamp(), eb, ea)
+            if _efc is not None:
+                out = drop_unearning_sides(
+                    mort_cap_quotes(out, *_efc), yes_levels, no_levels,
                     own_live if self.live else [],
                     meta.target_size, meta.discount_factor)
             # monthly rain one side (RAIN_MONTHLY_ONE_SIDE): on a band breach
