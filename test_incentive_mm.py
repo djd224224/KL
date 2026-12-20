@@ -67151,6 +67151,70 @@ class TestP5Defenses(unittest.TestCase):
         self.assertTrue(self._sides(bot2, self.NEW))
         self.assertEqual(bot2.state.p5_halt_day.get("KXPFIVE"), "2000-01-01")
 
+    def test_a_market_wave_never_stands_aside_on_the_loss_halt(self):
+        """Jack 2026-12-19, on KXUSDCADEVENT's trip: "remove this halt on market waves. It
+        should keep quoting"."""
+        self._seed("KXGOOD")
+        roll = imm._halt_day_key(datetime.now(timezone.utc))
+        for attr in ("PVD_GROUP_SERIES", "PVD_NO_HALT_SERIES"):      # a wave entry, with or without no_halts
+            with self.subTest(attr), mock.patch.object(imm, attr, {"KXPFIVE"}), \
+                    mock.patch.object(imm, "load_pvd_markets", lambda: 0):     # the box's list is not read
+                _clean_persist()
+                imm._P5.update(on=False, reg={}, ov={})
+                bot = self._bot()
+                bot.run_cycle()
+                quoted = self._sides(bot, self.NEW)
+                self.assertTrue(quoted)
+                # 5 bought at 99c: -$2.45 at the mark, over a $1 limit
+                bot.pnl.pos[self.NEW] = 5.0
+                bot.client.positions = {self.NEW: 5.0}
+                self.enterContext(mock.patch.object(imm, "P5_HALT_FLOOR", 1.0))
+                self.enterContext(mock.patch.object(imm, "P5_HALT_FRAC", 0.0))
+                bot._p5_note_fill({"trade_id": "w-1"}, self.NEW, 0.0, 99.0)
+                bot.run_cycle()
+                self.assertLess(bot.state.p5_pnl_today_last["KXPFIVE"], -imm.P5_HALT_FLOOR)
+                self.assertEqual(bot.state.p5_halt_day, {})
+                self.assertEqual([c for c, _m in bot.alerter.today].count("p5_halt"), 0)
+                self.assertTrue(self._sides(bot, self.NEW))
+                # a halt standing when the bot starts on this code: no cycle is lost to it
+                bot.state.p5_halt_day["KXPFIVE"] = roll
+                bot._save_persist()
+                bot2 = IncentiveMarketMaker(client=bot.client, live=False)
+                self.assertEqual(bot2.state.p5_halt_day.get("KXPFIVE"), roll)
+                bot2.run_cycle()
+                self.assertTrue(self._sides(bot2, self.NEW))
+                self.assertEqual(bot2.state.p5_halt_day, {})
+                # IMM_P5_HALT_WAVES=1: under it again
+                with mock.patch.object(imm, "P5_HALT_WAVES", True):
+                    bot._p5_loss_halts(datetime.now(timezone.utc), [], [], False)
+                    self.assertEqual(bot.state.p5_halt_day.get("KXPFIVE"), roll)
+
+    def test_only_a_wave_entry_exempts(self):
+        """A cheap-side or trial book is no wave; a wave entry whose stop has passed still is one
+        (ended entries stay on the list, so an ended wave does not trip on its last fills)."""
+        with mock.patch.object(imm, "PVD_GROUP_SERIES", set()), mock.patch.object(imm, "PVD_NO_HALT_SERIES", set()):
+            self.assertFalse(imm.p5_halt_exempt("KXPFIVE"))
+        now = datetime.now(timezone.utc)
+        ent = {"bid_max": 40, "ask_min": 60, "size": 40}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(imm, "STATUS_DIR", d):
+            try:
+                with open(os.path.join(d, imm.PVD_FILE), "w", encoding="utf-8") as f:
+                    json.dump({"stop": (now - timedelta(days=2)).isoformat(),
+                               "markets": {"KXWAVEA-99DEC31-A": ent}}, f)
+                with open(os.path.join(d, imm.CHEAP_FILE), "w", encoding="utf-8") as f:
+                    json.dump({"stop": (now + timedelta(days=2)).isoformat(), "markets": {
+                        "KXCHEAPB-99DEC31-A": {"side": "yes", "px": 1, "size": 10}}}, f)
+                imm.load_pvd_markets()
+                self.assertIn("KXCHEAPB-99DEC31-A", imm.PVD_MARKETS)
+                self.assertTrue(imm.p5_halt_exempt("KXWAVEA"))
+                self.assertFalse(imm.p5_halt_exempt("KXCHEAPB"))
+            finally:
+                for n in (imm.PVD_FILE, imm.CHEAP_FILE):
+                    with open(os.path.join(d, n), "w", encoding="utf-8") as f:
+                        json.dump({"markets": {}}, f)
+                os.utime(os.path.join(d, imm.PVD_FILE), (time.time() + 5, time.time() + 5))
+                imm.load_pvd_markets()
+
     def test_the_limit_is_sized_to_its_average_resting(self):
         imm._P5.update(on=True, reg=self._reg_new(), ov={})
         bot = self._bot(new=False)
