@@ -67233,10 +67233,10 @@ class TestP5Defenses(unittest.TestCase):
                      "yes_price": 40, "remaining_count": 10000}]
         for usd in (100.0, 400.0, 1000.0):           # $200, $800, $2,000: average $1,000
             bot._p5_loss_halts(self.NOW, rest(usd), [], False)
-        self.assertEqual(bot._p5_size["KXPFIVE"], [3000.0, 3.0])
-        self.assertNotIn("KXGOOD", bot._p5_size)                    # existing: not sized
+        self.assertEqual(bot.state.p5_size["KXPFIVE"], [3000.0, 3.0])
+        self.assertNotIn("KXGOOD", bot.state.p5_size)                    # existing: not sized
         bot._p5_loss_halts(self.NOW, rest(5000.0), [], True)        # a fast cycle: no
-        self.assertEqual(bot._p5_size["KXPFIVE"], [3000.0, 3.0])
+        self.assertEqual(bot.state.p5_size["KXPFIVE"], [3000.0, 3.0])
         self.assertEqual(self.D.loss_limit(1000.0, imm.P5_HALT_FRAC, imm.P5_HALT_FLOOR,
                                            imm.P5_HALT_CAP), 200.0)  # max($50, 20% x $1,000)
         bot.state.last_mark[self.NEW] = 50.0
@@ -67249,6 +67249,78 @@ class TestP5Defenses(unittest.TestCase):
         self.assertEqual([q.ticker for q in out], [self.GOOD])
         self.assertEqual(bot.state.p5_halt_day["KXPFIVE"], "2026-12-15")
         self.assertAlmostEqual(bot.state.p5_pnl_today_last["KXPFIVE"], -210.0)
+
+    def test_a_restart_keeps_the_average_the_limit_is_sized_to(self):
+        """Jack 2026-12-20, "Yes" to keeping the limit through a restart. KXBAFTA, 12/20
+        05:54Z: -$73.89 of fills hours old, $2,707 resting on average all day (a $541
+        limit), tripped on the first cycle after a restart because the average read $0
+        and the limit $50. (Here $2,500 and $500.)"""
+        imm._P5.update(on=True, reg=self._reg_new(), ov={})
+        bot = self._bot(new=False)
+        rest = [{"order_id": "b", "ticker": self.NEW, "book_side": "bid",
+                 "yes_price": 40, "remaining_count": 2500.0 / 0.40}]
+        for _ in range(3):
+            bot._p5_loss_halts(self.NOW, rest, [], False)
+        self.assertEqual(bot.state.p5_size, {"KXPFIVE": [7500.0, 3.0]})
+        with open(os.path.join(self.sd, "fills_2026-12-15.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": self.NOW.timestamp() - 7200, "fill_id": "old",
+                                "ticker": self.NEW, "pos_before": 0.0, "pos_after": 1000.0,
+                                "yes_price_cents": 57.389}) + "\n")
+        self.assertTrue(bot._save_persist())
+
+        def restarted():
+            b = IncentiveMarketMaker(client=bot.client, live=False)
+            b.state.last_mark[self.NEW] = 50.0                         # the fill: -$73.89
+            return b
+        # the restart's first full cycle, nothing resting yet: the limit is still $500
+        bot2 = restarted()
+        self.assertEqual((bot2.state.p5_size_day, bot2.state.p5_size),
+                         ("2026-12-15", {"KXPFIVE": [7500.0, 3.0]}))
+        keep = [types.SimpleNamespace(ticker=self.NEW)]
+        self.assertEqual(bot2._p5_loss_halts(self.NOW, [], keep, False), keep)
+        self.assertAlmostEqual(bot2.state.p5_pnl_today_last["KXPFIVE"], -73.89)
+        self.assertEqual(bot2.state.p5_halt_day, {})
+        # and it goes on averaging from there
+        bot2._p5_loss_halts(self.NOW, rest, [], False)
+        self.assertEqual(bot2.state.p5_size, {"KXPFIVE": [10000.0, 4.0]})
+        # a save before the restarted bot's first P5 cycle loses nothing
+        bot3 = restarted()
+        self.assertTrue(bot3._save_persist())
+        self.assertEqual(restarted().state.p5_size, {"KXPFIVE": [7500.0, 3.0]})
+        # the limit it keeps is a limit: $500 lost trips it
+        bot2._p5_add_fill("f2", self.NEW, 1000.0, 2000.0, 93.0)        # -$430 more: -$503.89
+        self.assertEqual(bot2._p5_loss_halts(self.NOW, [], keep, False), [])
+        self.assertEqual(bot2.state.p5_halt_day, {"KXPFIVE": "2026-12-15"})
+
+    def test_yesterdays_average_never_sizes_todays_limit(self):
+        imm._P5.update(on=True, reg=self._reg_new(), ov={})
+        bot = self._bot(new=False)
+        bot.state.p5_size_day, bot.state.p5_size = "2026-12-14", {"KXPFIVE": [90000.0, 3.0]}
+        self.assertTrue(bot._save_persist())
+        bot2 = IncentiveMarketMaker(client=bot.client, live=False)
+        self.assertEqual(bot2.state.p5_size_day, "2026-12-14")
+        bot2.state.last_mark[self.NEW] = 50.0
+        bot2._p5_loss_halts(self.NOW, [], [], False)                   # restarted past the roll
+        self.assertEqual((bot2.state.p5_size_day, bot2.state.p5_size), ("2026-12-15", {}))
+        bot2._p5_add_fill("f1", self.NEW, 0.0, 1000.0, 57.0)           # -$70 on a $50 limit
+        bot2._p5_loss_halts(self.NOW, [], [], False)
+        self.assertEqual(bot2.state.p5_halt_day, {"KXPFIVE": "2026-12-15"})
+        # a bot that runs through the roll starts over too
+        bot2._p5_loss_halts(self.NOW, [{"order_id": "b", "ticker": self.NEW, "book_side": "bid",
+                                        "yes_price": 40, "remaining_count": 100}], [], False)
+        self.assertEqual(bot2.state.p5_size, {"KXPFIVE": [40.0, 1.0]})
+        bot2._p5_loss_halts(self.NOW + timedelta(days=1), [], [], False)
+        self.assertEqual((bot2.state.p5_size_day, bot2.state.p5_size), ("2026-12-16", {}))
+
+    def test_a_bad_saved_average_is_skipped(self):
+        parse = imm.p5_size_parse
+        for raw in (None, [], "x", 3, {}, {"day": "2026-12-15"},
+                    {"day": "2026-12-15", "series": [1]}):
+            self.assertEqual(parse(raw)[1], {}, raw)
+        day, size = parse({"day": "2026-12-15", "series": {
+            "KXA": [100, 2], "KXB": None, "KXC": [1], "KXD": ["x", 2], "KXE": [5.0, 0],
+            "KXF": [float("nan"), 2], "KXG": [-5.0, 2], "KXH": {}}})
+        self.assertEqual((day, size), ("2026-12-15", {"KXA": [100.0, 2.0]}))
 
     def test_the_roll_days_fills_reload_from_the_sink_once(self):
         imm._P5.update(on=True, reg=self._reg_new(), ov={})

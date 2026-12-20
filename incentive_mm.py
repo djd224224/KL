@@ -5679,7 +5679,8 @@ TOXIC_PICKOFF_USD = max(0.0, _env_float("IMM_TOXIC_PICKOFF_USD", 250.0))
 #  2. THE LOSS HALT SIZED TO THE SERIES. A new series' own fills on the 5am-CT roll day,
 #     marked to market (imm_defense.new_fill_pnl: carry from before the day never
 #     counts), at or under -max(P5_HALT_FLOOR, P5_HALT_FRAC x its average $ resting
-#     today -- both sides, all its markets, over the roll day's full cycles so far), at
+#     today -- both sides, all its markets, over the roll day's full cycles so far; kept
+#     across a restart since 12/20, see BotState.p5_size), at
 #     most P5_HALT_CAP, stand the series aside until the roll; positions ride. A series
 #     under a pilot budget (pilot_budget_key) keeps the pilot's. THE LEVEL is the
 #     replay's least costly (scratchpad replay 2026-12-06, roll days 10/15-12/05, 2,968
@@ -5740,6 +5741,23 @@ def p5_halt_exempt(series: str) -> bool:
     g = globals()
     return not P5_HALT_WAVES and (series in g.get("PVD_GROUP_SERIES", ())
                                   or series in g.get("PVD_NO_HALT_SERIES", ()))
+
+
+def p5_size_parse(raw: object) -> Tuple[str, Dict[str, List[float]]]:
+    """The state file's p5_size as (roll day, {series: [sum $, cycles]}). A bad entry is
+    skipped, never fatal to the load: that series' average starts over."""
+    out: Dict[str, List[float]] = {}
+    if not isinstance(raw, dict):
+        return "", out
+    ser = raw.get("series")
+    for s, v in (ser.items() if isinstance(ser, dict) else ()):
+        try:
+            usd, n = float(v[0]), float(v[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if math.isfinite(usd) and math.isfinite(n) and usd >= 0.0 and n > 0.0:
+            out[str(s)] = [usd, n]
+    return str(raw.get("day") or ""), out
 
 
 def p5_exempt(defense: str, series: str) -> bool:
@@ -42517,6 +42535,14 @@ class BotState:
     # roll day it tripped (persisted) / its new-fill P&L today (NOT persisted)
     p5_halt_day: Dict[str, str] = field(default_factory=dict)
     p5_pnl_today_last: Dict[str, float] = field(default_factory=dict)
+    # the average $ resting its limit is sized to: series -> [sum of its $ resting over
+    # p5_size_day's full cycles, cycles]. PERSISTED with its roll day (Jack 2026-12-20,
+    # "Yes" to keeping the limit through a restart): in memory only, every restart read
+    # it as $0 and dropped the limit to the $50 floor -- KXUSDCADEVENT 04:54Z, KXBAFTA
+    # and KXSAGNOM 05:54Z 12/20 all tripped on that, their fills hours old and inside the
+    # limits their size had earned
+    p5_size_day: str = ""
+    p5_size: Dict[str, List[float]] = field(default_factory=dict)
     programmed: Set[str] = field(default_factory=set)   # markets with a LIVE incentive
     #   program at the last universe refresh — the no-rent freeze (Jack 2026-07-26,
     #   KXRT: "why still quoting when the rewards have expired") keys off this
@@ -44898,6 +44924,8 @@ class IncentiveMarketMaker:
                 str(k): str(v) for k, v in (data.get("twk_halt_day") or {}).items()}
             self.state.p5_halt_day = {
                 str(k): str(v) for k, v in (data.get("p5_halt_day") or {}).items()}
+            self.state.p5_size_day, self.state.p5_size = p5_size_parse(
+                data.get("p5_size"))
             for _t in sorted(self.state.scan_book):
                 ensure_scan_override(series_of(_t))
             # MIGRATION (2026-08-04, first load after the paid-basis counters
@@ -45441,6 +45469,9 @@ class IncentiveMarketMaker:
                            "ytw_pnl_carry": round(self.state.ytw_pnl_today_last, 2),
                            "twk_halt_day": dict(self.state.twk_halt_day),
                            "p5_halt_day": dict(self.state.p5_halt_day),
+                           "p5_size": {"day": self.state.p5_size_day, "series": {
+                               s: [round(v[0], 2), v[1]]
+                               for s, v in self.state.p5_size.items()}},
                            "twk_pnl_carry": {k: round(v, 2) for k, v in
                                              self.state.twk_pnl_today_last.items()},
                            # live-event depth halts (pruned with the same 7d
@@ -56054,8 +56085,6 @@ class IncentiveMarketMaker:
             self._p5_day = ""
             self._p5_fills: Dict[str, List[Tuple[str, float, float]]] = {}
             self._p5_fill_ids: Set[str] = set()
-            # series -> [sum of its $ resting over the roll day's full cycles, cycles]
-            self._p5_size: Dict[str, List[float]] = {}
             self._p5_ov_mtime: Optional[float] = None
             self._p5_ov_checked = 0.0
             self._p5_ov_sig = ""
@@ -56202,8 +56231,10 @@ class IncentiveMarketMaker:
             roll = _halt_day_key(now_utc)
             if self._p5_day != roll:
                 self._p5_day = roll
-                self._p5_fills, self._p5_fill_ids, self._p5_size = {}, set(), {}
+                self._p5_fills, self._p5_fill_ids = {}, set()
                 self._p5_load_fills(now_utc)
+            if self.state.p5_size_day != roll:       # a restart inside the roll day keeps it
+                self.state.p5_size_day, self.state.p5_size = roll, {}
             if not fast_only:
                 # the size: each new series' $ resting, both sides, all its markets,
                 # averaged over the roll day's full cycles that had any (the replay's rest$)
@@ -56220,7 +56251,7 @@ class IncentiveMarketMaker:
                     cur[s] = cur.get(s, 0.0) + order_remaining(o) * (
                         px if side == "bid" else 100 - px) / 100.0
                 for s, usd in cur.items():
-                    acc = self._p5_size.setdefault(s, [0.0, 0.0])
+                    acc = self.state.p5_size.setdefault(s, [0.0, 0.0])
                     acc[0] += usd
                     acc[1] += 1.0
                 for s, fl in sorted(self._p5_fills.items()):
@@ -56230,7 +56261,7 @@ class IncentiveMarketMaker:
                     self.state.p5_pnl_today_last[s] = pnl
                     if p5_halt_exempt(s):
                         continue                     # a market wave: never (Jack 2026-12-19)
-                    acc = self._p5_size.get(s) or [0.0, 0.0]
+                    acc = self.state.p5_size.get(s) or [0.0, 0.0]
                     size = acc[0] / acc[1] if acc[1] else 0.0
                     lim = _p5d.loss_limit(size, P5_HALT_FRAC, P5_HALT_FLOOR, P5_HALT_CAP)
                     if pnl <= -lim and self.state.p5_halt_day.get(s) != roll:
