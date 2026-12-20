@@ -9393,10 +9393,14 @@ def _rd_warn_what(s: str) -> str:
     m = re.match(r"^WARN email (?:\(first today\): )?\(?(.*?)\)?$", str(s or ""))
     return m.group(1) if m else str(s or "")
 
+_RD_LADDER_VIEW = "the raised-cap ladder series"
+
+
 def _rd_views(name: str, m: dict) -> List[tuple]:
     """One limit's reads judged against its own lines: [(view, warn, trip, value, key, usd)].
     Limit 6: the general line on every other event (top_general) and a view per key with its own
-    lines (by_key: KXFRENCHPRES-27). Limit 7: x_cap against warn_x_cap / trip_x_cap. A line
+    lines (by_key: KXFRENCHPRES-27), and one for the raised-cap ladder series' worst event
+    (by_series / top_by_series, from 2026-12-20). Limit 7: x_cap against warn_x_cap / trip_x_cap. A line
     without those fields (an older line) is read as value against warn / trip."""
     if name.startswith("6_") and ("top_general" in m or m.get("by_key")):
         tg = m.get("top_general") or []
@@ -9407,6 +9411,14 @@ def _rd_views(name: str, m: dict) -> List[tuple]:
         for k, lines in (m.get("by_key") or {}).items():
             if isinstance(lines, (list, tuple)) and len(lines) > 1:
                 out.append((f"{name}:{k}", _f(lines[0]), _f(lines[1]), tb.get(str(k), 0.0), k, None))
+        # the raised-cap ladder series' own line (risk_daemon by_series, 4663802): their worst event
+        bs = m.get("by_series") if isinstance(m.get("by_series"), dict) else {}
+        lines = next((x for x in (bs.get("lines") or []) if isinstance(x, (list, tuple)) and len(x) > 1), None)
+        if lines:
+            ts_ = next((x for x in (m.get("top_by_series") or [])
+                        if isinstance(x, (list, tuple)) and len(x) > 1), None)
+            out.append((f"{name}:{_RD_LADDER_VIEW}", _f(lines[0]), _f(lines[1]),
+                        _f(ts_[1]) if ts_ else 0.0, ts_[0] if ts_ else None, None))
         return out
     if name.startswith("7_") and "x_cap" in m:
         return [(name, m.get("warn_x_cap"), m.get("trip_x_cap"), m.get("x_cap"), m.get("key"), m.get("value"))]
@@ -11024,7 +11036,8 @@ def _ev_risk_daemon(ev: dict, a) -> None:
             fmt = (lambda v: f"{v:.2f}x cap") if xc else (lambda v, _n=lm: _rd_fmt(_n, v))
             worst = fmt(x["max"]) if x.get("max") is not None else "n/a"
             bits = ([f"${_f(x['max_usd']):,.0f} loss"] if xc else []) \
-                + ([_cell(x["max_key"], 40)] if x.get("max_key") and n == lm else []) \
+                + ([_cell(x["max_key"], 40)] if x.get("max_key")
+                   and (n == lm or n.endswith(":" + _RD_LADDER_VIEW)) else []) \
                 + ([et_str(x["max_at"], "%H:%M")] if x.get("max_at") else [])
             if bits:
                 worst += " (" + ", ".join(bits) + ")"

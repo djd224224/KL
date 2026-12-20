@@ -3470,6 +3470,34 @@ class RiskDaemonTests(Base):
                   "last read 2 min ago, key ok."):
             self.assertIn(s, md)
 
+    def test_limit_6_reads_the_ladder_series_at_their_own_line(self):
+        """risk_daemon 4663802: an event of the 15 raised-cap ladder series is judged at its
+        series' line, and top_general leaves it out. The review shows that worst event too."""
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        def lim(fx):
+            out = self.limits()
+            out["6_event_resting"] = {"warn": 75000.0, "trip": 100000.0, "value": 146000.0, "key": "KXFRENCHPRES-27",
+                                      "by_key": {"KXFRENCHPRES-27": [200000.0, 250000.0]},
+                                      "by_series": {"series": ["KXEURUSDEVENT"], "lines": [[200000.0, 250000.0]]},
+                                      "top_general": [["KXBTCY", 36000.0]],
+                                      "top_by_key": [["KXFRENCHPRES-27", 146000.0]],
+                                      "top_by_series": [["KXEURUSDEVENT-27JAN270930", fx]], "state": "ok"}
+            return out
+        rows = [{"t": _ts(DAY, 22, 45) + 300 * i, "mode": "warn", "key": "ok", "limits": lim(110000.0 + 1000 * i),
+                 "would": [], "held": []} for i in range(9)]
+        self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", rows)
+        self.risk_lines(f"shadow_{(DAY + timedelta(days=1)).isoformat()}.jsonl",
+                        [{"t": now - 60, "mode": "warn", "key": "ok", "limits": lim(1.0), "would": []}])
+        rd = rv.sec_risk_daemon(DAY, now=now)
+        lim6 = {x["name"]: x for x in rd["limits"] if x["limit"] == "6_event_resting"}
+        self.assertEqual(sorted(lim6), ["6_event_resting", "6_event_resting:KXFRENCHPRES-27",
+                                        "6_event_resting:the raised-cap ladder series"])
+        ld = lim6["6_event_resting:the raised-cap ladder series"]
+        self.assertEqual((ld["max"], ld["max_key"], ld["warn"], ld["trip"]),
+                         (118000.0, "KXEURUSDEVENT-27JAN270930", 200000.0, 250000.0))
+        self.assertEqual(lim6["6_event_resting"]["max"], 36000.0)          # the general line: every other event
+
     def test_limit_6_per_its_own_lines_limit_7_per_cap_and_the_start_at_the_first_keyed_read(self):
         e = rv.et_bounds(DAY)[1]
         now = e + 4.5 * 3600
