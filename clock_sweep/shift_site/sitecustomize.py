@@ -32,6 +32,14 @@ host:port" once.
 
 The process runs at below-normal CPU priority, and its children inherit that.
 
+A SWEEP INSIDE A SHIFTED RUN (2026-12-20): CLOCK_SHIFT_BASE_DAYS is added to
+CLOCK_SHIFT_DAYS. sweep.child_env sets it to the shift its own process runs at,
+so a sweep started under the harness (test_clock_sweep's end-to-end fixture,
+when the weekly sweep runs that module at +N days) gives its children the same
+"now" it has itself. Without it they ran from the REAL date, N days behind the
+fixture's deadline: three of that module's tests read as date bombs at any
+outer shift past 25.5 days (or 1 day), whatever the calendar said.
+
 CLOCK_SHIFT_DAYS=0 keeps every patch and guard but moves nothing: the harness's
 own baseline. CLOCK_SWEEP_SKIP (hook, time, datetime, stat; comma-separated)
 leaves a part out. Use it only to isolate a harness artifact.
@@ -42,7 +50,8 @@ import sys
 import time as _time
 
 ACTIVE = True
-SHIFT_DAYS = float(os.environ.get("CLOCK_SHIFT_DAYS", "0") or 0)
+SHIFT_DAYS = (float(os.environ.get("CLOCK_SHIFT_DAYS", "0") or 0)
+              + float(os.environ.get("CLOCK_SHIFT_BASE_DAYS", "0") or 0))
 SHIFT = SHIFT_DAYS * 86400.0
 SHIFT_NS = int(round(SHIFT * 1e9))
 SHIFT_INT = int(round(SHIFT))

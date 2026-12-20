@@ -479,19 +479,34 @@ def sandbox_first(copy: str, dry: bool = False) -> List[dict]:
 
 
 # ---------------------------------------------------------------- one run
+def own_shift_days() -> float:
+    """The days this process's own clock is shifted: the harness's SHIFT_DAYS when this
+    process runs under it (a sweep inside a swept test module), else 0."""
+    sc = sys.modules.get("sitecustomize")
+    try:
+        return float(getattr(sc, "SHIFT_DAYS", 0.0)) if getattr(sc, "ACTIVE", False) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def child_env(shift: Optional[float]) -> dict:
     """The environment of one test run: the harness on PYTHONPATH with CLOCK_SHIFT_DAYS, or,
     for a plain run (shift None), neither. Every other PYTHONPATH entry stays: the box's
-    tasks put the user site-packages there."""
+    tasks put the user site-packages there. A sweep that itself runs under the harness hands
+    its own shift on as CLOCK_SHIFT_BASE_DAYS, so its children count their shift from the
+    "now" it sees (the harness's docstring: A SWEEP INSIDE A SHIFTED RUN)."""
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
-    for k in ("CLOCK_SHIFT_DAYS", "CLOCK_SWEEP_SKIP"):
+    own = own_shift_days()
+    for k in ("CLOCK_SHIFT_DAYS", "CLOCK_SHIFT_BASE_DAYS", "CLOCK_SWEEP_SKIP"):
         env.pop(k, None)
     site = os.path.normcase(os.path.abspath(SITE))
     parts = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep)
              if p and os.path.normcase(os.path.abspath(p)) != site]
     if shift is not None:
         env["CLOCK_SHIFT_DAYS"] = repr(float(shift))
+        if own:
+            env["CLOCK_SHIFT_BASE_DAYS"] = repr(own)
         parts.insert(0, SITE)
     if parts:
         env["PYTHONPATH"] = os.pathsep.join(parts)
@@ -667,9 +682,10 @@ def probe_harness(copy: str, cfg: "Config", shift: float = 7.0) -> dict:
     else:
         if res.get("site") != want:
             why.append(f"sitecustomize loaded from {res.get('site')}, not {want}")
+        moved = shift + own_shift_days()      # from the real clock: this process's own shift comes too
         for k in ("time_s", "now_s"):
-            if abs(float(res.get(k) or 0) - shift * 86400) > 120:
-                why.append(f"{k} moved {float(res.get(k) or 0) / 86400:.3f} days, not {shift:g}")
+            if abs(float(res.get(k) or 0) - moved * 86400) > 120:
+                why.append(f"{k} moved {float(res.get(k) or 0) / 86400:.3f} days, not {moved:g}")
         if not res.get("guard"):
             why.append("the guard let a live write through")
     return dict(res, ok=not why, why=why)

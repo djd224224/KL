@@ -54,6 +54,36 @@ def refused(name, f):
 
 class TestHarnessClock(unittest.TestCase):
 
+    def test_a_sweep_inside_a_shifted_run_hands_its_own_shift_on(self):
+        """Found 2026-12-20: the weekly sweep read three of this module's end-to-end tests as
+        date bombs (first failing at +26 days, and at +1). Their fixture sweep ran its children
+        from the real date while its own clock, and the fixture's deadline, sat N days on."""
+        e = sweep.child_env(7.0)
+        self.assertEqual(e["CLOCK_SHIFT_DAYS"], "7.0")
+        if not sweep.own_shift_days():                # this module run plainly: nothing to hand on
+            self.assertNotIn("CLOCK_SHIFT_BASE_DAYS", e)
+        fake = type(sys)("sitecustomize")
+        fake.ACTIVE, fake.SHIFT_DAYS = True, 26.0
+        with mock.patch.dict(sys.modules, {"sitecustomize": fake}), \
+                mock.patch.dict(os.environ, {"CLOCK_SHIFT_DAYS": "26.0"}):
+            e = sweep.child_env(7.0)
+            self.assertEqual((e["CLOCK_SHIFT_DAYS"], e["CLOCK_SHIFT_BASE_DAYS"]), ("7.0", "26.0"))
+            self.assertNotIn("CLOCK_SHIFT_BASE_DAYS", sweep.child_env(None))   # a plain run: real clock
+            self.assertNotIn("CLOCK_SHIFT_DAYS", sweep.child_env(None))
+            # a third level adds up: the child at 7 + 26 hands 33 on
+            p, out = child("""
+                import json, sys, time
+                sys.path.insert(0, sys.argv[1])
+                from clock_sweep import sweep
+                real = time.time.__wrapped__()
+                e = sweep.child_env(14.0)
+                print(json.dumps({"days": (time.time() - real) / 86400.0, "own": sweep.own_shift_days(),
+                                  "shift": e["CLOCK_SHIFT_DAYS"], "base": e.get("CLOCK_SHIFT_BASE_DAYS")}))
+            """, shift=7.0, args=(os.path.dirname(os.path.abspath(__file__)),))
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        self.assertAlmostEqual(out["days"], 33.0, places=3)
+        self.assertEqual((out["own"], out["shift"], out["base"]), (33.0, "14.0", "33.0"))
+
     def test_every_clock_a_test_reads_moves_by_the_shift(self):
         p, out = child("""
             import calendar, datetime, json, time
