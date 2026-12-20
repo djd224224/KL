@@ -4099,6 +4099,10 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
         out["clock_sweep"] = clock_sweep_status()
     except Exception as e:      # never fail the system section over it
         out["clock_sweep"] = {"present": False, "error": f"{type(e).__name__}: {e}"}
+    try:            # what the sweep called red, run again at main this morning (R-261214-05)
+        out["clock_sweep_rerun"] = clock_sweep_rerun(day)
+    except Exception as e:      # never fail the system section over it: the flags stay as the report has them
+        out["clock_sweep_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
     try:
         out["remote_control"] = remote_control_status()
     except Exception as e:      # never fail the system section over it
@@ -10393,8 +10397,133 @@ def clock_sweep_status(now: Optional[float] = None) -> dict:
             "flags_off": os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0"}
 
 
-def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None) -> List[dict]:
-    """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json)."""
+# RE-RUN WHAT THE SWEEP CALLED RED (R-261214-05; Jack 2026-12-20: "do 1, 2, 7, 10").
+# The sweep is weekly (Sundays 22:00 ET), so its report is up to 7 days old when a morning
+# reads it. A bomb pinned on Monday stayed a P1 "is red now" flag until the next Sunday: on
+# 12/15-12/19 four such flags were raised five mornings running, each green by hand.
+# So collect runs the modules behind the report's TRIPPED bombs and its red-today tests again,
+# the way the sweep's own plain run does: a --shared clone of main outside the live tree
+# (its own work folder, never the sweep's), imm_test_sandbox.install() moved above each
+# module's first KL import, then `python -m unittest <module>` for one module by name at a
+# time, below normal priority, 300 s each. Never bare discovery, never the live tree.
+# (The plan said 120 s. MEASURED 12/20 on the live report's three modules, in a fresh clone
+# with no bytecode cache and 750-840 MB of RAM free: 101 s, 100 s and 55 s on one pass, and
+# two of them past 120 s on another, where the 12/14 sweep had run them in 1-29 s. So 300.)
+# - rc 0: the test is green at main today. Its flag is dropped and section 6 says so.
+# - any other rc, a timeout, or a module not re-run (the cap, the budget, free RAM under the
+#   sweep's floor, the clone failing): the flag stays and says what the re-run saw.
+# A bomb whose trip date is still ahead is not re-run: it passes today by definition.
+# IMM_REVIEW_BOMB_RERUN=0 turns the re-run off (every flag as the report has it).
+BOMB_RERUN_TIMEOUT_S = 300.0        # one module's run; its process tree is killed past this
+BOMB_RERUN_MAX_MODULES = 6
+BOMB_RERUN_BUDGET_S = 420.0         # no module starts past this: the worst case (420 + 300 s and the clone's
+#                                     ~30 s) still fits the launcher's 35-minute collect, which took 907 s on 12/19
+_TEST_MODULE = re.compile(r"^test_\w+$")
+
+
+def bomb_rerun_targets(rep: Optional[dict], now: Optional[float] = None) -> List[str]:
+    """The test modules behind the report's tripped bombs and its red-today tests, by name."""
+    if not isinstance(rep, dict) or not rep.get("run_id"):
+        return []
+    now = time.time() if now is None else now
+    mods = set()
+    for b in rep.get("bombs") or []:
+        by = _utc_ts(b.get("trips_by"))
+        if by is not None and by <= now:
+            mods.add(str(b.get("module") or str(b.get("test") or "").split(".")[0]))
+    for x in rep.get("red_today") or []:
+        mods.add(str(x.get("test") or "").split(".")[0])
+    return sorted(m for m in mods if _TEST_MODULE.match(m))
+
+
+def _bomb_rerun_work() -> str:
+    return os.environ.get("IMM_REVIEW_BOMB_RERUN_WORK") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "KL-clock-sweep-rerun")
+
+
+def _bomb_rerun_run(day: date, modules: List[str]) -> dict:
+    """The real re-run. Tests replace this: it clones the repo and starts test processes."""
+    from clock_sweep import sweep
+    t0 = time.time()
+    out: Dict[str, Any] = {"at": _now_iso(), "sha": None, "modules": {}, "not_run": {}, "error": None}
+    mb = sweep.avail_mb()
+    if mb < sweep.RAM_FLOOR_MB:
+        out["not_run"] = {m: f"{mb:.0f} MB of RAM free, under the sweep's {sweep.RAM_FLOOR_MB} MB floor" for m in modules}
+        return out
+    logs = os.path.join(REVIEW_DIR, day.isoformat(), "bomb_rerun")
+    cfg = sweep.Config(repo=LIVE_REPO, rev="main", work_root=_bomb_rerun_work(), timeout=BOMB_RERUN_TIMEOUT_S)
+    copy = None
+    try:
+        copy, sha, _ = sweep.prepare_copy(cfg.repo, cfg.rev, cfg.work_root,
+                                          datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), lambda _s: None)
+        out["sha"] = sha[:10]
+        sweep.sandbox_first(copy)
+        for i, m in enumerate(modules):
+            if i >= BOMB_RERUN_MAX_MODULES:
+                out["not_run"][m] = f"past the cap of {BOMB_RERUN_MAX_MODULES} modules a morning"
+            elif time.time() - t0 > BOMB_RERUN_BUDGET_S:
+                out["not_run"][m] = f"past the re-run's {BOMB_RERUN_BUDGET_S:.0f} s budget"
+            elif not os.path.isfile(os.path.join(copy, m + ".py")):
+                out["not_run"][m] = "no such test module at main"
+            else:
+                r = sweep.run_unittest(copy, [m], None, os.path.join(logs, m + ".log"), cfg)
+                out["modules"][m] = {"rc": r.get("rc"), "ran": r.get("ran"), "secs": r.get("secs"),
+                                     "failed": sorted(r.get("failed") or {})[:20]}
+    except Exception as x:              # noqa: BLE001 -- a failed re-run leaves every flag as the report has it
+        out["error"] = f"{type(x).__name__}: {x}"[:300]
+        for m in modules:
+            if m not in out["modules"]:
+                out["not_run"].setdefault(m, "the re-run failed before it")
+    finally:
+        if copy:
+            try:
+                sweep.rmtree(copy)
+            except OSError:
+                pass
+    out["secs"] = round(time.time() - t0, 1)
+    return out
+
+
+def clock_sweep_rerun(day: date, rep: Optional[dict] = None, now: Optional[float] = None) -> dict:
+    """What a re-run of the sweep's red modules saw this morning (system.clock_sweep_rerun):
+    {"at", "sha", "modules": {module: {"rc", "ran", "secs", "failed"}}, "not_run": {module: why},
+    "error", "secs"}; {"off": True} with the switch off; {} when the report names nothing red now."""
+    if os.environ.get("IMM_REVIEW_BOMB_RERUN", "1").strip() == "0":
+        return {"off": True}
+    if os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0":
+        return {}
+    if rep is None:
+        rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    mods = bomb_rerun_targets(rep, now)
+    return _bomb_rerun_run(day, mods) if mods else {}
+
+
+def _rerun_of(rerun: Optional[dict], tid: str) -> Tuple[Optional[bool], str]:
+    """(green?, what the re-run saw) for one test id: True = its module ran rc 0, False = it did
+    not, None = no re-run of it (no line)."""
+    if not isinstance(rerun, dict) or rerun.get("off"):
+        return None, ""
+    mod = tid.split(".")[0]
+    at, sha = str(rerun.get("at") or "?")[:16], rerun.get("sha") or "?"
+    m = (rerun.get("modules") or {}).get(mod)
+    if isinstance(m, dict):
+        if m.get("rc") == 0:
+            return True, f"green on a re-run at {at} UTC (main {sha}): {mod} rc 0, {m.get('ran')} tests"
+        failed = m.get("failed") or []
+        mine = any(f == tid or tid.startswith(f + ".") for f in failed)
+        return False, (f"re-run at {at} UTC (main {sha}): {mod} rc {m.get('rc')}, "
+                       + ("this test failed again" if mine else
+                          f"this test is not among its {len(failed)} failure(s)" if failed else
+                          "no test result (a timeout or a crash)"))
+    why = (rerun.get("not_run") or {}).get(mod)
+    return (False, f"not re-run this morning: {why}") if why else (None, "")
+
+
+def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None,
+                      rerun: Optional[dict] = None) -> List[dict]:
+    """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json). `rerun`
+    (clock_sweep_rerun, this morning) drops the flag of a tripped bomb or a red-today test
+    whose module is green at main now, and says what it saw on the ones that stay."""
     if os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0":
         return []
     if rep is None:
@@ -10431,6 +10560,9 @@ def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float
         days = (by - now) / 86400.0 if by is not None else None
         sev = "P1" if days is None or days <= CLOCK_BOMB_P1_DAYS else "P2"
         when = f"between {str(b.get('trips_after') or '?')[:16]} and {str(b.get('trips_by') or '?')[:16]} UTC"
+        green, saw = _rerun_of(rerun, tid) if days is not None and days <= 0 else (None, "")
+        if green:
+            continue                    # pinned or fixed since the sweep: section 6 names it
         title = f"Date bomb: {tid} " + (f"is red now (it tripped {when})" if days is not None and days <= 0
                                         else f"goes red {when}")
         fails = ", ".join(f"+{_f(s):g}d" for s in (b.get("fails_at") or [b.get("first_fail_shift")]))
@@ -10442,14 +10574,19 @@ def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float
                          "breaks as time passes, fix the code. Re-check: `python -m clock_sweep.sweep bisect "
                          f"{tid} {_f(b.get('last_pass_shift')):g} {_f(b.get('first_fail_shift'), 35.0):g}`.",
                          [x for x in (_one_line(b.get("detail") or "", 200),
-                                      f"passes at +{_f(b.get('last_pass_shift')):g}d; fails at {fails}") if x]))
-    red = rep.get("red_today") or []
+                                      f"passes at +{_f(b.get('last_pass_shift')):g}d; fails at {fails}", saw) if x]))
+    red_all = rep.get("red_today") or []
+    seen_red = [(x, *_rerun_of(rerun, str(x.get("test") or ""))) for x in red_all]
+    red = [x for x, green, _saw in seen_red if not green]
+    red_saw = list(dict.fromkeys(saw for _x, green, saw in seen_red if saw and not green))
     if red:
         out.append(_flag(f"tests:red-on-main-{run}", "bug", "P2",
                          f"{len(red)} test(s) fail on main at today's date (the clock-shift sweep's plain runs, {run})",
                          "A plain run (no harness, today's date) fails these, so they block any commit gated on "
-                         "their module's exit code. Each needs an owner: fix it, or name the commit that broke it.",
-                         [_one_line(f"{x.get('test')}: {x.get('detail') or ''}", 200) for x in red]))
+                         "their module's exit code. Each needs an owner: fix it, or name the commit that broke it."
+                         + (f" {len(red_all) - len(red)} more the sweep called red are green on this morning's "
+                            "re-run and are left out." if len(red_all) > len(red) else ""),
+                         red_saw[:2] + [_one_line(f"{x.get('test')}: {x.get('detail') or ''}", 200) for x in red]))
     return out
 
 
@@ -10477,7 +10614,7 @@ def sec_flags(day: date, ev: dict) -> dict:
         flags.append(_flag("ops:email-pass-failed", "ops", "P2", "The day's email flags failed to build",
                            _EMAIL.sub("<account>", f"{type(x).__name__}: {x}")[:300], []))
     try:                                             # the weekly clock-shift test sweep
-        flags += clock_sweep_flags(day)
+        flags += clock_sweep_flags(day, rerun=sy.get("clock_sweep_rerun"))
     except Exception as x:              # noqa: BLE001
         flags.append(_flag("ops:clock-sweep-read-failed", "ops", "P2",
                            "The clock-shift sweep's report could not be read",
@@ -13623,6 +13760,32 @@ def _ev_system(ev: dict, a) -> None:
         a("Log retention: no run yet (Task Scheduler 'KL imm log-retention', 02:40 ET)")
     if "clock_sweep" in sy:
         a(_clock_sweep_line(sy.get("clock_sweep") or {}))
+    rr = _clock_sweep_rerun_line(sy.get("clock_sweep_rerun"))
+    if rr:
+        a(rr)
+
+
+def _clock_sweep_rerun_line(rr: Optional[dict]) -> str:
+    """Section 6's line on this morning's re-run of the sweep's red modules (clock_sweep_rerun)."""
+    if not isinstance(rr, dict) or not rr:
+        return ""
+    head = "Re-run of what the sweep called red (R-261214-05, each module by name at main, plain, today's date): "
+    if rr.get("off"):
+        return head + "OFF (IMM_REVIEW_BOMB_RERUN=0); section 0 shows the report's flags as they are."
+    mods, skipped = rr.get("modules") or {}, rr.get("not_run") or {}
+    parts = [f"{m} rc {x.get('rc')} ({x.get('ran')} tests, {_f(x.get('secs')):.0f} s)" for m, x in sorted(mods.items())]
+    parts += [f"{m} NOT RE-RUN ({why})" for m, why in sorted(skipped.items())]
+    green = sorted(m for m, x in mods.items() if x.get("rc") == 0)
+    line = head + (f"at {str(rr.get('at') or '?')[:16]} UTC on {rr.get('sha') or '?'}: " if mods else "") + (
+        "; ".join(parts) or "nothing ran")
+    if rr.get("error"):
+        line += f"; the re-run failed ({rr['error']})"
+    if green:
+        line += (f". GREEN NOW, their section 0 flags dropped: {', '.join(green)}"
+                 + (". The others keep their flags." if len(green) < len(mods) + len(skipped) else ""))
+    elif mods or skipped:
+        line += ". None is green: every flag stays."
+    return line + ("" if line.endswith(".") else ".")
 
 
 def _clock_sweep_line(cs: dict) -> str:

@@ -21,6 +21,7 @@ import imm_review as rv
 import send_imm_review as sr
 
 DAY = date(2026, 11, 24)
+_REAL_BOMB_RERUN = rv._bomb_rerun_run          # Base replaces it: it clones the repo and starts test runs
 
 
 class LiveRead(BaseException):
@@ -70,6 +71,11 @@ class Base(unittest.TestCase):
                   mock.patch.object(rv, "_kalshi_get", side_effect=LiveRead("no Kalshi reads in tests"))):
             p.start()
             self.addCleanup(p.stop)
+        # the re-run of the clock sweep's red modules clones the repo and starts test processes
+        # (R-261214-05): never from a test. TestClockSweepFlags pass their own result.
+        p = mock.patch.object(rv, "_bomb_rerun_run", side_effect=AssertionError("no test re-runs in tests"))
+        p.start()
+        self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
         rv._FAM_CACHE.clear()
         rv._FAM_FN = lambda s: (("Fam " + s[:4]), s)
@@ -6247,6 +6253,160 @@ class TestClockSweepFlags(Base):
             fl = rv.sec_flags(DAY, {"system": {}})["flags"]
         self.assertEqual([(f["fingerprint"], f["title"]) for f in fl if "clock" in f["fingerprint"]],
                          [("ops:clock-sweep-read-failed", "The clock-shift sweep's report could not be read")])
+
+    # ---- the morning's re-run of what the sweep called red (R-261214-05)
+    def rerun(self, **mods):
+        return {"at": "2026-12-15T09:41:07Z", "sha": "b" * 10, "error": None, "not_run": {},
+                "modules": {m: {"rc": rc, "ran": 22, "secs": 14.2, "failed": failed} for m, (rc, failed) in mods.items()}}
+
+    def test_a_tripped_bomb_green_on_the_morning_rerun_is_not_flagged(self):
+        tripped = self.NOW + 7 * 86400                              # 12/15: the bomb tripped on 12/11
+        rep = self.rep(bombs=[self.BOMB])
+        self.assertEqual(len(rv.clock_sweep_flags(DAY, rep=rep, now=tripped)), 1)         # no re-run: as before
+        self.assertEqual(rv.clock_sweep_flags(DAY, rep=rep, now=tripped, rerun=self.rerun(test_x=(0, []))), [])
+        # still red: the flag stays P1 and says what the re-run saw
+        fl = rv.clock_sweep_flags(DAY, rep=rep, now=tripped,
+                                  rerun=self.rerun(test_x=(1, ["test_x.TestY.test_z"])))
+        self.assertEqual((fl[0]["severity"], fl[0]["evidence"][-1]),
+                         ("P1", "re-run at 2026-12-15T09:41 UTC (main bbbbbbbbbb): test_x rc 1, this test failed again"))
+        self.assertIn("is red now", fl[0]["title"])
+        # its class failing (setUpClass) is this test failing; another test's failure is said as such
+        fl = rv.clock_sweep_flags(DAY, rep=rep, now=tripped, rerun=self.rerun(test_x=(1, ["test_x.TestY"])))
+        self.assertTrue(fl[0]["evidence"][-1].endswith("this test failed again"))
+        fl = rv.clock_sweep_flags(DAY, rep=rep, now=tripped, rerun=self.rerun(test_x=(1, ["test_x.TestQ.test_other"])))
+        self.assertTrue(fl[0]["evidence"][-1].endswith("test_x rc 1, this test is not among its 1 failure(s)"))
+        # a timeout is not green
+        fl = rv.clock_sweep_flags(DAY, rep=rep, now=tripped, rerun=self.rerun(test_x=("timeout", [])))
+        self.assertTrue(fl[0]["evidence"][-1].endswith("test_x rc timeout, no test result (a timeout or a crash)"))
+        # not re-run: the flag stays and says why
+        nr = dict(self.rerun(), not_run={"test_x": "310 MB of RAM free, under the sweep's 600 MB floor"})
+        fl = rv.clock_sweep_flags(DAY, rep=rep, now=tripped, rerun=nr)
+        self.assertEqual(fl[0]["evidence"][-1],
+                         "not re-run this morning: 310 MB of RAM free, under the sweep's 600 MB floor")
+        # the switch off, or a re-run that never looked at the module: the report's flag, unchanged
+        for rr in ({"off": True}, self.rerun(test_other=(0, [])), {}):
+            self.assertEqual(rv.clock_sweep_flags(DAY, rep=rep, now=tripped, rerun=rr),
+                             rv.clock_sweep_flags(DAY, rep=rep, now=tripped))
+        # a bomb whose date is still ahead keeps its flag whatever the module did today
+        ahead = rv.clock_sweep_flags(DAY, rep=rep, now=self.NOW, rerun=self.rerun(test_x=(0, [])))
+        self.assertEqual(ahead, rv.clock_sweep_flags(DAY, rep=rep, now=self.NOW))
+        self.assertIn("goes red", ahead[0]["title"])
+
+    def test_red_today_keeps_only_what_is_still_red_on_the_rerun(self):
+        red = [{"test": "test_a.T.test_1", "detail": "boom"}, {"test": "test_b.T.test_2", "detail": "bang"}]
+        rep = self.rep(red_today=red)
+        fl = rv.clock_sweep_flags(DAY, rep=rep, now=self.NOW,
+                                  rerun=self.rerun(test_a=(0, []), test_b=(1, ["test_b.T.test_2"])))
+        self.assertEqual(len(fl), 1)
+        self.assertIn("1 test(s) fail on main", fl[0]["title"])
+        self.assertIn("1 more the sweep called red are green on this morning's re-run and are left out.", fl[0]["detail"])
+        self.assertEqual(fl[0]["evidence"], ["re-run at 2026-12-15T09:41 UTC (main bbbbbbbbbb): test_b rc 1, "
+                                             "this test failed again", "test_b.T.test_2: bang"])
+        self.assertEqual(rv.clock_sweep_flags(DAY, rep=rep, now=self.NOW,
+                                              rerun=self.rerun(test_a=(0, []), test_b=(0, []))), [])
+
+    def test_the_rerun_names_only_tripped_bombs_and_red_tests_by_module(self):
+        far = dict(self.BOMB, test="test_far.T.test_f", module="test_far", trips_by="2027-01-06T03:00:00Z")
+        odd = [{"test": "..\\evil.T.test_1"}, {"test": "os.path"}, {"test": "test_b"}, {"test": ""}]
+        rep = self.rep(bombs=[self.BOMB, far], red_today=odd)
+        self.assertEqual(rv.bomb_rerun_targets(rep, self.NOW), ["test_b"])                 # no bomb has tripped yet
+        self.assertEqual(rv.bomb_rerun_targets(rep, self.NOW + 7 * 86400), ["test_b", "test_x"])
+        self.assertEqual(rv.bomb_rerun_targets({}, self.NOW), [])
+        rv._bomb_rerun_run.side_effect = None
+        rv._bomb_rerun_run.return_value = {"at": "t", "modules": {}}
+        self.assertEqual(rv.clock_sweep_rerun(DAY, rep=rep, now=self.NOW + 7 * 86400), {"at": "t", "modules": {}})
+        rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_b", "test_x"])
+        rv._bomb_rerun_run.reset_mock()
+        self.assertEqual(rv.clock_sweep_rerun(DAY, rep=self.rep(bombs=[far]), now=self.NOW), {})   # nothing red now
+        self.assertEqual(rv.clock_sweep_rerun(DAY, now=self.NOW), {})                              # no report
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_BOMB_RERUN": "0"}):
+            self.assertEqual(rv.clock_sweep_rerun(DAY, rep=rep, now=self.NOW + 7 * 86400), {"off": True})
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CLOCK_SWEEP": "0"}):
+            self.assertEqual(rv.clock_sweep_rerun(DAY, rep=rep, now=self.NOW + 7 * 86400), {})
+        rv._bomb_rerun_run.assert_not_called()
+
+    def test_the_real_rerun_is_the_sweeps_plain_run_in_its_own_copy(self):
+        from clock_sweep import sweep
+        calls = []
+        copy = os.path.join(self.root, "work", "20261215T094100Z-cccccccccc")
+        os.makedirs(copy)
+        for m in ("test_x", "test_slow"):
+            open(os.path.join(copy, m + ".py"), "w").close()
+
+        def run(cp, targets, shift, log, cfg):
+            calls.append((cp, targets, shift, log, cfg.timeout, cfg.work_root, cfg.repo, cfg.rev))
+            return ({"rc": 0, "ran": 22, "secs": 14.2, "failed": {}} if targets == ["test_x"] else
+                    {"rc": "timeout", "ran": None, "secs": 300.0, "failed": {}})
+
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_BOMB_RERUN_WORK": os.path.join(self.root, "work")}), \
+                mock.patch.object(sweep, "avail_mb", return_value=4000.0), \
+                mock.patch.object(sweep, "prepare_copy", return_value=(copy, "c" * 40, [])) as prep, \
+                mock.patch.object(sweep, "sandbox_first", return_value=[]) as first, \
+                mock.patch.object(sweep, "run_unittest", side_effect=run), \
+                mock.patch.object(sweep, "rmtree") as rm:
+            out = _REAL_BOMB_RERUN(DAY, ["test_gone", "test_slow", "test_x"])
+        self.assertEqual((prep.call_args[0][0], prep.call_args[0][1], prep.call_args[0][2]),
+                         (self.root, "main", os.path.join(self.root, "work")))
+        first.assert_called_once_with(copy)                           # install() above the KL imports, in the copy
+        rm.assert_called_once_with(copy)
+        logs = os.path.join(self.review, DAY.isoformat(), "bomb_rerun")
+        self.assertEqual([(c[1], c[2], c[3], c[4]) for c in calls],  # one module a run, by name, plain, 300 s
+                         [(["test_slow"], None, os.path.join(logs, "test_slow.log"), 300.0),
+                          (["test_x"], None, os.path.join(logs, "test_x.log"), 300.0)])
+        self.assertTrue(all(c[0] == copy for c in calls))
+        self.assertNotEqual(os.path.normcase(calls[0][5]), os.path.normcase(sweep.DEFAULT_WORK))   # never the sweep's folder
+        self.assertEqual((out["sha"], out["error"], out["not_run"]),
+                         ("c" * 10, None, {"test_gone": "no such test module at main"}))
+        self.assertEqual(out["modules"], {"test_slow": {"rc": "timeout", "ran": None, "secs": 300.0, "failed": []},
+                                          "test_x": {"rc": 0, "ran": 22, "secs": 14.2, "failed": []}})
+        # under the sweep's RAM floor nothing is cloned or run
+        with mock.patch.object(sweep, "avail_mb", return_value=310.0), \
+                mock.patch.object(sweep, "prepare_copy", side_effect=AssertionError("no clone")):
+            out = _REAL_BOMB_RERUN(DAY, ["test_x"])
+        self.assertEqual((out["modules"], out["not_run"]),
+                         ({}, {"test_x": "310 MB of RAM free, under the sweep's 600 MB floor"}))
+        # a clone that fails leaves every module not re-run, and the error is kept
+        with mock.patch.object(sweep, "avail_mb", return_value=4000.0), \
+                mock.patch.object(sweep, "prepare_copy", side_effect=RuntimeError("git clone: rc 128")):
+            out = _REAL_BOMB_RERUN(DAY, ["test_x"])
+        self.assertEqual((out["error"], out["not_run"]),
+                         ("RuntimeError: git clone: rc 128", {"test_x": "the re-run failed before it"}))
+
+    def test_collect_reruns_and_section_0_and_6_read_it(self):
+        ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gone = dict(self.BOMB, trips_after="2026-11-01T03:00:00Z", trips_by="2026-11-02T03:00:00Z")
+        self.write_rep(self.rep(ended_at=ended, shifts=[7.0], bombs=[gone]))
+        rv._bomb_rerun_run.side_effect = None
+        rv._bomb_rerun_run.return_value = self.rerun(test_x=(0, []))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_x"])
+        self.assertEqual(ev["system"]["clock_sweep_rerun"]["modules"]["test_x"]["rc"], 0)
+        self.assertEqual([f for f in rv.sec_flags(DAY, ev)["flags"] if "clock-bomb" in f["fingerprint"]], [])
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read().splitlines()
+        i = next(n for n, x in enumerate(md) if x.startswith(self.HEAD))
+        self.assertEqual(md[i + 1], "Re-run of what the sweep called red (R-261214-05, each module by name at main, "
+                                    "plain, today's date): at 2026-12-15T09:41 UTC on bbbbbbbbbb: test_x rc 0 "
+                                    "(22 tests, 14 s). GREEN NOW, their section 0 flags dropped: test_x.")
+        # still red: the flag is there, and the line says none is green
+        rv._bomb_rerun_run.return_value = self.rerun(test_x=(1, ["test_x.TestY.test_z"]))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        self.assertEqual(len([f for f in rv.sec_flags(DAY, ev)["flags"] if "clock-bomb" in f["fingerprint"]]), 1)
+        self.assertTrue(rv._clock_sweep_rerun_line(ev["system"]["clock_sweep_rerun"]).endswith(
+            "test_x rc 1 (22 tests, 14 s). None is green: every flag stays."))
+        # a re-run that blows up never costs the system section, and the flag stays
+        rv._bomb_rerun_run.side_effect = OSError("disk")
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        self.assertNotIn("error", ev["system"])
+        self.assertEqual(ev["system"]["clock_sweep_rerun"]["error"], "OSError: disk")
+        self.assertEqual(len([f for f in rv.sec_flags(DAY, ev)["flags"] if "clock-bomb" in f["fingerprint"]]), 1)
+        self.assertIn("nothing ran; the re-run failed (OSError: disk)", rv._clock_sweep_rerun_line(ev["system"]["clock_sweep_rerun"]))
+        self.assertEqual(rv._clock_sweep_rerun_line({}), "")
+        self.assertTrue(rv._clock_sweep_rerun_line({"off": True}).endswith("OFF (IMM_REVIEW_BOMB_RERUN=0); section 0 "
+                                                                         "shows the report's flags as they are."))
 
     def write_rep(self, rep):
         os.makedirs(rv.MOAT_DIR, exist_ok=True)
