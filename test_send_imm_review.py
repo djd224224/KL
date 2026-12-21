@@ -300,6 +300,40 @@ class NorthstarPoolLineTests(unittest.TestCase):
         self.assertNotIn("reward pool", page)
 
 
+class UnofferedPassesTests(unittest.TestCase):
+    """The farming-ideas block names every block that cleared the scan's bar and that the
+    review did not offer (Jack 2026-12-21: "Why no new cheap books or night pilot suggestions")."""
+
+    @staticmethod
+    def ctx(passes, ideas=()):
+        return {"ev": {"ideas": {"series_scored": 3, "blocks_tested": 9, "ideas": passes, "vetoed": []}},
+                "findings": {"ideas": list(ideas)}, "ideas": []}
+
+    @staticmethod
+    def p(series, net, left=6, **kw):
+        return dict({"series": series, "block": "00-07", "net": net, "windows_left": left,
+                     "net_total": net * left, "stopped": None}, **kw)
+
+    def test_each_pass_no_idea_names_is_listed_biggest_first(self):
+        ps = [self.p("KXAAA", 2.0), self.p("KXBBB", 8.52), self.p("KXAAAB", 1.0, stopped={"by": "x"})]
+        line = sr.unoffered_passes(self.ctx(ps, [{"title": "Quote KXAAA 00-07 ET"}]))
+        self.assertTrue(line.startswith("Cleared the bar, not offered above (2;"), line)
+        self.assertIn("KXBBB 00-07 ET +$8.52 a window x 6; KXAAAB 00-07 ET +$1.00 a window x 6 (has a stop).", line)
+        self.assertNotIn("KXAAA 00-07", line)            # offered; KXAAAB is its own series
+        self.assertIn("KXBBB 00-07 ET", sr.render_ideas(self.ctx(ps)))
+
+    def test_nothing_to_say(self):
+        self.assertEqual(sr.unoffered_passes({}), "")
+        self.assertEqual(sr.unoffered_passes(self.ctx([])), "")
+        self.assertEqual(sr.unoffered_passes(self.ctx([self.p("KXAAA", 2.0)], [{"ask": "KXAAA at night?"}])), "")
+        self.assertEqual(sr.unoffered_passes({"ev": {"ideas": {"error": "x"}}}), "")
+
+    def test_a_long_list_is_cut_and_says_so(self):
+        line = sr.unoffered_passes(self.ctx([self.p(f"KXS{i:02d}X", 1.0 + i) for i in range(20)]))
+        self.assertIn("not offered above (20;", line)
+        self.assertIn("; and 5 more.", line)
+
+
 class RunningTestsBlockTests(unittest.TestCase):
     """The email's Running tests block (Jack 2026-12-14: "suggestions on improving the existing
     test? it should"): every test with the review's call, NO CALL in red where there is none,
