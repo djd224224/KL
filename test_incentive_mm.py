@@ -67746,6 +67746,114 @@ class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
             self.assertFalse(a(self.T))
             self.assertFalse(imm.quote_trial_rules("KXQTRIALA"))
 
+    # -- THE TRIAL CAP STOPS AT A MARKET WAVE (Jack 2026-12-21: "Yes", after the
+    #    KXUSDARSCCL trial's 3 an event left 9 of its wave's 24 strikes quoting) --
+
+    def _wave_list(self, markets, stop=None):
+        """Write and load a wave list; unloaded after the test."""
+        path = imm_test_sandbox.refuse_live(imm.pvd_path())
+
+        def unload():
+            try:
+                os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
+            except FileNotFoundError:
+                pass
+            imm._pvd_state["mtime"] = 0.0
+            imm.load_pvd_markets()
+            imm.PVD_REMOVED.clear()
+        self.addCleanup(unload)
+        stop = stop or (datetime.now(timezone.utc) + timedelta(days=3))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "markets": {t: {"bid_max": 70, "ask_min": 30} for t in markets}}, f)
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+
+    @staticmethod
+    def _strikes(series, n, ev="99DEC31", roi=1.0):
+        """n strikes of one event, the first the best paid."""
+        return [_meta(ticker=f"{series}-{ev}-T{i}", event_ticker=f"{series}-{ev}", series=series,
+                      est_dollars_per_day=roi * (n - i), est_exposure_dollars=10.0,
+                      quotable_sides=2) for i in range(n)]
+
+    def test_a_waves_strikes_are_outside_the_trial_cap(self):
+        self._trials({"KXQTRIALA": {"state": "on", "sources": []}})
+        ms = self._strikes("KXQTRIALA", 9)
+        t = [m.ticker for m in ms]
+        cap = imm._scaled_top_n(imm.SCAN_GRADUATE_EVENT_TOP_N)
+        self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[cap:]))      # no wave: 3 an event
+        # the wave lists the five worst paid: every one stands, and none holds a slot of the
+        # strikes it left out, which keep the cap among themselves
+        self._wave_list(t[4:])
+        self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[cap:4]))
+        self.assertEqual(imm.event_top_n_cut(ms, set(t), members=set(t)), set(t[cap:4]))
+        self.assertEqual([imm.event_top_n_for_market(x, "KXQTRIALA") for x in t],
+                         [cap] * 4 + [0] * 5)
+        self.assertEqual(imm.event_top_n_for("KXQTRIALA"), cap)             # the series' own cap stands
+        # another event of the series, not on the wave: capped as before
+        other = self._strikes("KXQTRIALA", 5, ev="99DEC30")
+        self.assertEqual(imm.event_top_n_cut(ms + other, set()),
+                         set(t[cap:4]) | {m.ticker for m in other[cap:]})
+        # IMM_QUOTE_TRIAL_CAP_WAVES=1: as before
+        with mock.patch.object(imm, "QUOTE_TRIAL_CAP_WAVES", True):
+            self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[cap:]))
+        # the wave's period over: the cap is back
+        self._wave_list(t[4:], stop=datetime.now(timezone.utc) - timedelta(minutes=1))
+        self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[cap:]))
+
+    def test_only_a_wave_lifts_the_trial_cap_and_only_the_trial_cap_is_lifted(self):
+        ms = self._strikes("KXQTRIALA", 6)
+        t = [m.ticker for m in ms]
+        cap = imm._scaled_top_n(imm.SCAN_GRADUATE_EVENT_TOP_N)
+        self._trials({"KXQTRIALA": {"state": "on", "sources": []}})
+        self._wave_list(t)
+        self.assertEqual(imm.event_top_n_cut(ms, set()), set())
+        # a cheap-side or longshot-trial book is no wave
+        with mock.patch.object(imm, "PVD_MARKETS",
+                               {x: dict(e, cheap={"side": "yes", "px": 1}) for x, e in imm.PVD_MARKETS.items()}):
+            self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[cap:]))
+        # a family's own per-event cap holds on a wave, trial or not
+        with mock.patch.object(imm, "EVENT_TOP_N", [("=KXQTRIALA", 4)]):
+            self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[4:]))
+            self._trials({})
+            self.assertEqual(imm.event_top_n_cut(ms, set()), set(t[4:]))
+
+    def test_the_bot_selects_every_strike_a_wave_lists_on_a_trial_series(self):
+        """End to end: the selection of a series on trial and on a wave at once."""
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+        now = datetime.now(timezone.utc)
+        iso = lambda d: (now + timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ev = "KXGOOD-99DEC31"
+        t = [f"{ev}-T{i}" for i in range(9)]
+        c = FakeClient()
+        c.programs = [{"market_ticker": x, "incentive_type": "liquidity", "period_reward": 7000000,
+                       "target_size_fp": "1000.00", "discount_factor_bps": 5000, "paid_out": False,
+                       "start_date": iso(-1), "end_date": iso(6)} for x in t]
+        c.markets = {x: {"ticker": x, "event_ticker": ev, "status": "active", "close_time": iso(30),
+                         # Kalshi's own date agrees with the ticker's (the trials' screens)
+                         "expected_expiration_time": "2099-12-31T15:00:00Z",
+                         "yes_bid_dollars": "0.4900", "yes_ask_dollars": "0.5100",
+                         "volume_fp": "500.00"} for x in t}
+        c.books = {x: {"orderbook_fp": {"yes_dollars": [[f"0.{p}", "150"] for p in range(40, 50)],
+                                        "no_dollars": [[f"0.{p}", "150"] for p in range(40, 50)]}}
+                   for x in t}
+        self._trials({"KXGOOD": {"state": "on", "sources": ["kalshi https://kalshi.com/"]}})
+        cap = imm._scaled_top_n(imm.SCAN_GRADUATE_EVENT_TOP_N)
+
+        def selected():
+            _clean_persist()
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.run_cycle()
+            return set(bot.state.selected)
+        self.assertEqual(len(selected()), cap)                              # a trial alone
+        self._wave_list(t[:6])
+        got = selected()
+        self.assertLessEqual(set(t[:6]), got)                               # the wave's six
+        self.assertEqual(len(got - set(t[:6])), min(cap, 3))                # and the cap on the rest
+        with mock.patch.object(imm, "QUOTE_TRIAL_CAP_WAVES", True):
+            self.assertEqual(len(selected()), cap)                          # the bug
+
     def test_a_trial_market_takes_the_open_scans_realtime_rules(self):
         self._trials({"KXQTRIALA": {"state": "on", "sources": ["kalshi https://kalshi.com/"]}})
         live = {"state": "on", "sources": ["espn https://www.espn.com/"]}

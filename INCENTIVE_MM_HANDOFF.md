@@ -11903,6 +11903,17 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestEstimateFairGate` (6).
 
+## 2026-12-21 — A QUOTE trial's 3-strike cap stops at a market wave (Jack: "Yes", to fixing it)
+
+- **The bug:** a series the family watch puts on a QUOTE trial quotes at most 3 strikes an event, and that cap also cut strikes a market wave had listed. KXUSDARSCCL went on trial at 05:20Z 12/20, before w1219-arsccl listed it, and 9 of the wave's 24 strikes quoted until the trial was stopped by hand at 06:14Z.
+- **Now** (`event_top_n_for_market`): a strike with a live wave entry is outside the trial's cap. The cap never cuts it, and it holds none of the event's 3 slots. When the wave's period ends, the cap is back.
+- **Strikes the wave left out keep the cap** (at most 3 an event, on the trial's own size). Beside listed strikes they already skip the payout floor and have none of the wave's limits.
+- **Unchanged on a wave:** every other per-event cap (`EVENT_TOP_N`, the graduates, the awards), the trial's realtime screens, its loss budget and x1 size. A cheap-side or longshot-trial book is no wave.
+- **On the day it was built** no series was on trial and on a wave at once (the 12 trials on file have no wave entry), so nothing the bot quotes changes until the next one.
+- **Back:** `IMM_QUOTE_TRIAL_CAP_WAVES=1` (restart).
+
+**Tests:** test_incentive_mm `TestQuoteTrialsAndShapeJoin` (3 new, one through the bot's own selection).
+
 ## 2026-12-21 — KXTRUMPPHOTO rests nothing 17:00-00:00 ET (Jack: "Yes, stop KXTRUMPPHOTO evenings", review R-261220-13)
 
 - **Why:** over 11/28-12/20 its evening fills lost $297 of trading, each marked at its settlement (26DEC27's at the mid), against $95 of modelled rewards; the other 17 hours made about $292. Thin: five weekly events, 14 of the 18 evenings with a fill lost, and one fill (12/19 17:24 ET, 135 sold @ 33) is $90 of it.
