@@ -202,6 +202,17 @@ class TestGuardHolds(_Dir):
                                    "ts": "2026-12-03T17:00:31.628337+00:00"}})   # KXOLD-1: 16 min ago
 
 
+class TestSeriesDarkHoursLabels(unittest.TestCase):
+    """A series' own stand-down hours (KXTRUMPPHOTO 17:00-00:00 ET, Jack
+    2026-12-21) read by name here and as a blackout in the daily digest."""
+
+    def test_the_guard_has_its_words_and_its_class(self):
+        import imm_risk_controls as irc
+        self.assertEqual(why.GUARDS["series_dark_hours"], "its series' own stand-down hours")
+        self.assertIn("series_dark_hours", irc.BLACKOUT_GUARDS)
+        self.assertIn("series_dark_hours", irc.GUARD_LABELS)
+
+
 class TestExplain(unittest.TestCase):
     """The FIRST step that stops a market binds, with its fix."""
 

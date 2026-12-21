@@ -124,6 +124,7 @@ GUARDS: Dict[str, str] = {
     "named_dark_hours": "a named event's dark hours",
     "cpi_blackout": "a CPI release blackout",
     "aprpotus_blackout": "the approval rating's morning stand-down",
+    "series_dark_hours": "its series' own stand-down hours",
     "astest_fill_pause": "paused after a fill (AS test)",
     "breaker_cooldown": "a breaker's cooldown",
     "move_breaker": "a price move tripped its breaker",

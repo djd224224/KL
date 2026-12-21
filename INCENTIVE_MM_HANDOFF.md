@@ -11903,6 +11903,16 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestEstimateFairGate` (6).
 
+## 2026-12-21 — KXTRUMPPHOTO rests nothing 17:00-00:00 ET (Jack: "Yes, stop KXTRUMPPHOTO evenings", review R-261220-13)
+
+- **Why:** over 11/28-12/20 its evening fills lost $297 of trading, each marked at its settlement (26DEC27's at the mid), against $95 of modelled rewards; the other 17 hours made about $292. Thin: five weekly events, 14 of the 18 evenings with a fill lost, and one fill (12/19 17:24 ET, 135 sold @ 33) is $90 of it.
+- **The rule (`IMM_SERIES_DARK_HOURS_ET`, "KXTRUMPPHOTO:17:00-00:00"):** a series' own stand-down hours, every day, through the blackout path: orders cancelled, closes included, the market kept, positions ride. Guard `series_dark_hours`.
+- **The $1 floor's projection counts those hours as nothing** (`size_mult_profile`), as it does an AS family's hours outside its window. The older blackouts (RCP weekly, CPI, Treasury, AAA) are still not counted out there.
+- **Off:** `IMM_SERIES_DARK_HOURS_ET=` (empty; task-level restart).
+- **Readout 12/28:** the series' whole-day net against +$89 over the 23 days before (rewards modelled), its other hours no worse.
+
+**Tests:** test_incentive_mm `TestSeriesDarkHours` (5).
+
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
 
 - **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.

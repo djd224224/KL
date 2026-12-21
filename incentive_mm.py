@@ -3028,13 +3028,15 @@ def size_mult_profile(series: str, start_utc: datetime,
     `ticker`, the hours a first-week streams market rests before its album is
     out (album_pre_release: every hour, 2026-12-02), each at that market's
     own hour multiplier (market_hour_mult: the quiet-hours and evening sizes
-    on top, 2026-12-03)."""
+    on top, 2026-12-03). A series' own stand-down hours (SERIES_DARK_HOURS_ET,
+    2026-12-21) carry 0 the same way."""
     if horizon_days <= 0:
         return [(market_hour_mult(ticker, series, start_utc), 1.0)]
     remaining = min(horizon_days, max(FLOOR_PROFILE_MAX_DAYS, 1.0 / 24)) * 24.0
     weights: Dict[float, float] = {}
     # read at call time: defined further down
-    win = globals().get("astest_window_series", lambda s: False)(series)
+    win = globals().get("astest_window_series", lambda s: False)(series) \
+        or series in SERIES_DARK_HOURS_ET
     t = start_utc
     while remaining > 1e-9:
         nxt = t.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
@@ -3202,6 +3204,9 @@ def series_in_blackout(series: str, now_utc: datetime) -> bool:
     inner = NIGHT_INNER_BLACKOUT.get(series)
     if inner is not None and _in_et_window(inner[0], inner[1], now_utc):
         return True                       # a night member's own blackout (2026-12-06)
+    dark = SERIES_DARK_HOURS_ET.get(series)
+    if dark is not None and _in_et_window(dark, False, now_utc):
+        return True                       # its own stand-down hours (2026-12-21)
     if not ov or not ov.blackout_et:
         return False
     return _in_et_window(ov.blackout_et, ov.blackout_weekdays_only, now_utc)
@@ -3232,6 +3237,39 @@ def _in_et_window(window: Tuple[str, str], weekdays_only: bool, now_utc: datetim
 # weekly/monthly books, 2026-08-04). Filled where the family's override is
 # written: series -> (its own blackout_et, blackout_weekdays_only).
 NIGHT_INNER_BLACKOUT: Dict[str, Tuple[Tuple[str, str], bool]] = {}
+
+# A SERIES' OWN STAND-DOWN HOURS (Jack 2026-12-21: "Yes, stop KXTRUMPPHOTO
+# evenings"), on the daily review's R-261220-13. KXTRUMPPHOTO (how many Trump
+# photos Getty posts in the week) quoted 17:00-00:00 ET lost $297 of trading,
+# each fill at its settlement (26DEC27's at the mid), against $95 of modelled
+# rewards over 11/28-12/20; the other 17 hours made about $292. The sample is
+# thin: five weekly events, 14 of the 18 evenings with a fill lost, and one fill
+# (12/19 17:24, 135 sold @ 33, settled YES) is $90 of it.
+# Every day of the week, through the blackout path: the resting orders are
+# cancelled, closes included, the market is kept and positions ride. The payout
+# floor's projection counts these hours as earning nothing (size_mult_profile),
+# as it does an AS family's hours outside its window. A map of its own and not a
+# SeriesOverride: the series has none, and an entry would change its other rules.
+# IMM_SERIES_DARK_HOURS_ET ("SERIES:HH:MM-HH:MM", comma-separated, ET; "" = off).
+
+
+def parse_series_dark_hours(spec: str) -> Dict[str, Tuple[str, str]]:
+    """IMM_SERIES_DARK_HOURS_ET ("KXA:17:00-00:00,KXB:08:00-12:00") ->
+    {"KXA": ("17:00", "00:00"), ...}. A malformed part raises (as
+    IMM_HOUR_SIZE_MULT's does): a stand-down never fails silently to off."""
+    out: Dict[str, Tuple[str, str]] = {}
+    for part in (p.strip() for p in str(spec or "").split(",") if p.strip()):
+        m = re.fullmatch(r"(KX[A-Z0-9]+):([01]\d|2[0-3]):([0-5]\d)"
+                         r"-(?:([01]\d|2[0-3]):([0-5]\d)|(24:00))", part)
+        if not m:
+            raise ValueError(f"bad IMM_SERIES_DARK_HOURS_ET part: {part!r}")
+        out[m.group(1)] = (f"{m.group(2)}:{m.group(3)}",
+                           m.group(6) or f"{m.group(4)}:{m.group(5)}")
+    return out
+
+
+SERIES_DARK_HOURS_ET = parse_series_dark_hours(
+    os.environ.get("IMM_SERIES_DARK_HOURS_ET", "KXTRUMPPHOTO:17:00-00:00"))
 
 
 # STATE STATISTICS RELEASE PAUSE (Jack 2026-10-22: "Can you pause state
@@ -21929,6 +21967,7 @@ _CONFIG_CODE_KNOBS = (
     # loop's side band in the estimate, the schedule-weighted rate bar
     "FLOOR_PROJECTION_SIDES", "ESTIMATE_SIDE_BAND", "RATE_FLOOR_SCHEDULE",
     "ESTIMATE_FAIR_GATE",                       # the estimate reads the fair check (2026-12-20)
+    "SERIES_DARK_HOURS_ET",                     # KXTRUMPPHOTO out 17:00-00:00 ET (2026-12-21)
     # family size x1.5 on the Treasury yields and the daily rain (2026-09-27)
     "RATES_SIZE_MULT", "RAIN_DAILY_SIZE_MULT",
     # election family: membership, the election-day table (2026-09-28)
@@ -59884,16 +59923,21 @@ class IncentiveMarketMaker:
                 # the RCP weekly's weekday stand-down (08-12 ET 2026-11-26,
                 # 08-16 ET 2026-12-05)
                 apr = meta.series == "KXAPRPOTUS" and APRPOTUS_BLACKOUT_ET is not None
+                # a series' own stand-down hours (KXTRUMPPHOTO, 2026-12-21)
+                dark = SERIES_DARK_HOURS_ET.get(meta.series)
                 if n:
                     log(f"{self.tag} {t}: "
                         + ("CPI pilot release blackout" if cpi else
                            "Treasury 06-07 ET blackout" if ust else
                            "outside its AS quote window" if _bo_win else
-                           "RCP weekly weekday stand-down" if apr else "AAA print blackout")
+                           "RCP weekly weekday stand-down" if apr else
+                           f"its stand-down hours ({'-'.join(dark)} ET)" if dark else
+                           "AAA print blackout")
                         + f"; cancelled {n}")
                 _bo_guard = ("cpi_blackout" if cpi else "ust_blackout" if ust else
                              "astest_window" if _bo_win else
-                             "aprpotus_blackout" if apr else "aaa_blackout")
+                             "aprpotus_blackout" if apr else
+                             "series_dark_hours" if dark else "aaa_blackout")
                 self._gskip(t, _bo_guard, lambda: dict(n_cx=n))
                 continue
             # A NAMED EVENT's dark hours (NAMED_EVENT_DARK_HOURS, 2026-11-30:
@@ -67281,6 +67325,9 @@ class IncentiveMarketMaker:
                 f"cancelled, markets held (08-12 fills lost $308 to "
                 f"settlement 10/20-11/26; makers lost 2.3c a contract at "
                 f"12-16 over the last 13 events' tape)")
+        for _ds, _dw in sorted(SERIES_DARK_HOURS_ET.items()):
+            log(f"series stand-down hours (2026-12-21): {_ds} out {'-'.join(_dw)} ET "
+                f"every day -- orders cancelled, markets held")
         if LOWT_ENABLE:
             log(f"low-temp family (2026-10-23): {LOWT_PREFIX}* next day only (out "
                 f"00:00 ET of the market day); lowt_fair gate tol "

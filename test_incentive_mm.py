@@ -45988,6 +45988,74 @@ class TestIndexFloorBoost(unittest.TestCase):
 
 
 
+class TestSeriesDarkHours(unittest.TestCase):
+    """A series' own stand-down hours (Jack 2026-12-21: "Yes, stop KXTRUMPPHOTO
+    evenings"): KXTRUMPPHOTO rests nothing 17:00-00:00 ET, every day, through the
+    blackout path; the payout floor's projection counts those hours as nothing."""
+
+    S = "KXTRUMPPHOTO"
+
+    @staticmethod
+    def _et(d, h, mi=0):
+        return imm.ET.localize(datetime(2026, 12, d, h, mi)).astimezone(timezone.utc)
+
+    def test_the_photo_weekly_is_out_every_evening(self):
+        self.assertEqual(imm.SERIES_DARK_HOURS_ET, {self.S: ("17:00", "00:00")})
+        for d in range(21, 28):                                  # Monday to Sunday
+            for h, mi, out in ((0, 0, False), (9, 0, False), (16, 59, False),
+                               (17, 0, True), (20, 30, True), (23, 59, True)):
+                self.assertEqual(imm.series_in_blackout(self.S, self._et(d, h, mi)), out,
+                                 (d, h, mi))
+        # its siblings and the RCP weekly's own window are untouched
+        for s in ("KXTRUMPMEETM", "KXTRUMPPHOTOS", "KXGOOD"):
+            self.assertFalse(imm.series_in_blackout(s, self._et(21, 20)), s)
+        self.assertTrue(imm.series_in_blackout("KXAPRPOTUS", self._et(21, 9)))
+        self.assertFalse(imm.series_in_blackout("KXAPRPOTUS", self._et(21, 20)))
+        # no SeriesOverride was made for it: its other rules are the plain ones
+        self.assertNotIn(self.S, imm.SERIES_OVERRIDES)
+
+    def test_the_setting_parses_and_a_bad_one_raises(self):
+        p = imm.parse_series_dark_hours
+        self.assertEqual(p(""), {})
+        self.assertEqual(p(None), {})
+        self.assertEqual(p(" KXA:17:00-00:00 , KXB2:08:30-24:00,"),
+                         {"KXA": ("17:00", "00:00"), "KXB2": ("08:30", "24:00")})
+        for bad in ("KXA", "KXA:17-24", "KXA:17:00", "KXA:24:00-02:00", "KXA:17:60-18:00",
+                    "KXA:17:00-24:30", "off", "KXA:17:00-00:00:x"):
+            with self.assertRaises(ValueError, msg=bad):
+                p(bad)
+
+    def test_the_payout_floor_counts_those_hours_as_nothing(self):
+        start = self._et(21, 9, 17)
+        prof = dict(imm.size_mult_profile(self.S, start, 1.0))
+        self.assertAlmostEqual(prof[0.0], 7 / 24, places=9)
+        self.assertAlmostEqual(sum(prof.values()), 1.0, places=9)
+        # a window that ends before 17:00 loses nothing
+        self.assertNotIn(0.0, dict(imm.size_mult_profile(self.S, start, 4 / 24)))
+        with mock.patch.object(imm, "SERIES_DARK_HOURS_ET", {}):
+            self.assertNotIn(0.0, dict(imm.size_mult_profile(self.S, start, 1.0)))
+        self.assertNotIn(0.0, dict(imm.size_mult_profile("KXGOOD", start, 1.0)))
+
+    def test_the_loop_cancels_keeps_the_market_and_comes_back(self):
+        quotes = TestOpportunisticAsTestBillboardVoteHub._quotes
+        t = "KXGOOD-99DEC31-A"
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.run_cycle()
+        self.assertNotEqual(quotes(bot, t), [])
+        with mock.patch.object(imm, "SERIES_DARK_HOURS_ET", {"KXGOOD": ("00:00", "24:00")}):
+            bot.run_cycle()
+            self.assertEqual(quotes(bot, t), [])
+            self.assertEqual(bot._guard_now[t]["guard"], "series_dark_hours")
+            self.assertIn(t, bot.state.selected)
+        bot.run_cycle()
+        self.assertNotEqual(quotes(bot, t), [])
+
+    def test_wiring(self):
+        # its label in the digest and in imm_why: test_imm_why (importing either here
+        # would bring the launcher's env into this module's process)
+        self.assertIn("SERIES_DARK_HOURS_ET", imm._CONFIG_CODE_KNOBS)
+
+
 class TestEstimateFairGate(unittest.TestCase):
     """Jack 2026-12-20: "Fix the estimate", on KXCPIYOY-27NOV ("why is this quoting at
     small size and doesnt seem will hit $1"). The selection estimate and its $1 floor

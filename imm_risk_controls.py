@@ -138,6 +138,8 @@ BLACKOUT_GUARDS = ("cpi_blackout", "aaa_blackout", "ust_blackout", "release_paus
                    "astest_window",
                    # the RCP weekly's weekday 08-12 ET stand-down (2026-11-26)
                    "aprpotus_blackout",
+                   # a series' own stand-down hours (KXTRUMPPHOTO 17-24 ET, 2026-12-21)
+                   "series_dark_hours",
                    # a named event's 07-19 ET on every bond market day
                    # (KX30YMORTW-26DEC03, 2026-11-30)
                    "named_dark_hours",
@@ -178,6 +180,7 @@ GUARD_LABELS = {
     "cpi_blackout": "CPI", "aaa_blackout": "AAA gas", "ust_blackout": "Treasury 6-7am",
     "release_pause": "state stats", "astest_window": "AS quote windows",
     "aprpotus_blackout": "RCP weekly 8am-4pm",
+    "series_dark_hours": "series stand-down hours",
     "named_dark_hours": "named event 7am-7pm market days",
     "family_hours": "family weekday hours",
     "election_week_dark": "legislation election week",
