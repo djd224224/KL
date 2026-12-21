@@ -744,6 +744,142 @@ class TestRun(unittest.TestCase):
         self.assertIn("our own book: pick-offs 3d n/a (read failed), m5 7d n/a (read failed)", lines)
 
 
+    # ---- THE EVENT CAP ON A NIGHT WINDOW (Jack 2026-12-21: "Yes fix") ----
+
+    def write_cap_config(self, own=None, cap="900.0", levels="[(0, 20)]"):
+        """A run config with the nights family at x6, its event cap and the ladder."""
+        c = {"code:ASTEST_MLB_ENABLE": "True", "code:ASTEST_MLB_SERIES": "frozenset({'KXMEMBER'})",
+             "code:ASTEST_MLB_SIZE_MULT": "6.0", "code:ASTEST_MLB_DAILY_LOSS": "100.0"}
+        if cap is not None:
+            c["code:ASTEST_MLB_EVENT_CAP"] = cap
+        if levels is not None:
+            c["code:LEVELS"] = levels
+        if own is not None:
+            c["code:ASTEST_EVENT_CAP_SERIES"] = repr(own)
+        with open(os.path.join(ii.STATUS_DIR, "config_history_2026-11-26.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": "2026-11-26T23:01:00+00:00", "model_version": "x", "config": c}) + "\n")
+
+    def write_programs(self, counts, start=NOW - 86400, end=NOW + 5 * 86400):
+        """reward_programs.json: {series: {event: markets}}, every market paying start..end."""
+        iso = lambda x: datetime.fromtimestamp(x, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        progs = {f"{s}-{ev}-M{i}": {"start": iso(start), "end": iso(end), "paid": False, "reward": 1400000,
+                                    "periods": [[iso(start), iso(end), False]], "period_rewards": [1400000]}
+                 for s, evs in counts.items() for ev, n in evs.items() for i in range(n)}
+        with open(os.path.join(ii.STATUS_DIR, "reward_programs.json"), "w", encoding="utf-8") as fh:
+            json.dump(progs, fh)
+
+    def test_the_run_configs_event_cap(self):
+        self.write_cap_config()
+        self.assertEqual(ii.night_caps(), {"family": 900.0, "own": {}, "side": 20.0})
+        self.write_cap_config(own={"KXTRUMPPARDON": 2000.0, "KXB": 150.0}, levels="[(0, 20), (2, 10)]")
+        self.assertEqual(ii.night_caps(), {"family": 900.0, "own": {"KXTRUMPPARDON": 2000.0, "KXB": 150.0},
+                                           "side": 30.0})
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_EVENT_CAP": "0"}):
+            self.assertIsNone(ii.night_caps())
+        self.write_cap_config(cap=None)                     # an older run config: nothing is capped
+        self.assertIsNone(ii.night_caps())
+        self.write_cap_config(levels=None)
+        self.assertIsNone(ii.night_caps())
+        self.assertIsNone(ii.night_caps(os.path.join(self.tmp, "nope")))
+
+    def test_an_events_markets_are_counted_from_the_programs(self):
+        self.assertEqual(ii.night_event_markets({"KXA"}, self.tmp, NOW), ({}, "reward_programs.json missing"))
+        self.write_programs({"KXA": {"27DEC31": 23}, "KXB": {"E1": 3, "E2": 40}, "KXAA": {"E1": 7}})
+        got, err = ii.night_event_markets({"KXA", "KXB", "KXNONE"}, self.tmp, NOW)
+        self.assertIsNone(err)
+        self.assertEqual(got, {"KXA": {"KXA-27DEC31": 23}, "KXB": {"KXB-E1": 3, "KXB-E2": 40}})   # never KXAA's
+        # nothing pays it now: its next programs' markets; ended ones count for nothing
+        self.write_programs({"KXA": {"E1": 5}}, start=NOW + 3600, end=NOW + 86400)
+        self.assertEqual(ii.night_event_markets({"KXA"}, self.tmp, NOW)[0], {"KXA": {"KXA-E1": 5}})
+        self.write_programs({"KXA": {"E1": 5}}, start=NOW - 86400, end=NOW - 3600)
+        self.assertEqual(ii.night_event_markets({"KXA"}, self.tmp, NOW)[0], {})
+
+    def test_what_the_cap_leaves_of_the_familys_size(self):
+        caps = {"family": 900.0, "own": {"KXOWN": 2000.0}, "side": 20.0}
+        # the pardon market on 12/21: one event, 23 programmed markets, 900 -> 39 a side where x6 is 120
+        c = ii.capped_night("KXTRUMPPARDON", 6.0, caps, {"E": 23})
+        self.assertEqual(c, {"mult": 1.957, "event_cap": 900.0, "markets": 23, "events": 1})
+        # its own cap of 2,000 -> 87 a side
+        self.assertEqual(ii.capped_night("KXOWN", 6.0, caps, {"E": 23})["mult"], 4.348)
+        self.assertEqual(ii.capped_night("KXOWN", 6.0, caps, {"E": 23})["event_cap"], 2000.0)
+        # an event the cap does not cut (900 / 7 / 20 = 6.4 > 6), and exactly at the size
+        self.assertIsNone(ii.capped_night("KXA", 6.0, caps, {"E": 7}))
+        self.assertIsNone(ii.capped_night("KXA", 6.0, caps, {"E1": 3, "E2": 4}))
+        # two events, one cut: the market-weighted size (3 x 6 + 45 x 1) / 48
+        m = ii.capped_night("KXA", 6.0, caps, {"E1": 3, "E2": 45})
+        self.assertEqual((m["mult"], m["markets"], m["events"]), (round((3 * 6 + 45 * 1.0) / 48, 3), 45, 2))
+        for bad in ((None, caps, {"E": 23}), (6.0, None, {"E": 23}), (6.0, caps, None), (6.0, caps, {})):
+            self.assertIsNone(ii.capped_night("KXA", *bad))
+
+    def test_the_pardon_markets_first_night_as_the_scan_now_prices_it(self):
+        """The 12/20 run's own inputs (x3 67.39 a day, 23 markets, x6): it said 28.78 a window;
+        under the 900 cap 9.39 (the night earned 2.49, MODELLED), 20.85 at a cap of 2,000."""
+        row, night = {"x3": 67.39}, ii.BLOCKS[0]
+        caps = {"family": 900.0, "own": {}, "side": 20.0}
+        c = ii.capped_night("KXTRUMPPARDON", 6.0, caps, {"E": 23})
+        self.assertAlmostEqual(ii.at_size(row, night, 6.0)["x3"] * 7 / 24, 28.78, places=2)
+        self.assertAlmostEqual(ii.at_size(row, night, 6.0, c)["x3"] * 7 / 24, 9.39, places=2)
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_CAP_ELASTICITY": "0.55"}):
+            self.assertAlmostEqual(ii.at_size(row, night, 6.0, c)["x3"] * 7 / 24, 15.54, places=2)
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_CAP_ELASTICITY": "junk"}):
+            self.assertEqual(ii.cap_elasticity(), 1.0)
+        c2 = ii.capped_night("KXTRUMPPARDON", 6.0, dict(caps, own={"KXTRUMPPARDON": 2000.0}), {"E": 23})
+        self.assertAlmostEqual(ii.at_size(row, night, 6.0, c2)["x3"] * 7 / 24, 20.85, places=2)
+        # the scales: rewards the family's x (capped / family), fills (capped / 3)^0.73; uncapped as before
+        rs, fs = ii.night_scales(6.0, c)
+        self.assertAlmostEqual(rs, 2 ** 0.55 * 1.957 / 6.0, places=6)
+        self.assertAlmostEqual(fs, ii.size_scales(1.957)[1], places=6)
+        self.assertEqual(ii.night_scales(6.0), ii.size_scales(6.0))
+        # a day block is never cut; a family at the pool's x3 still is
+        self.assertIs(ii.at_size(row, ii.BLOCKS[1], 6.0, c), row)
+        c3 = ii.capped_night("KXA", 3.0, caps, {"E": 30})
+        self.assertAlmostEqual(ii.at_size(row, night, 3.0, c3)["x3"], 67.39 * 1.5 / 3.0, places=6)
+        self.assertIs(ii.at_size(row, night, 3.0), row)
+        self.assertEqual(ii.size_text({"mult": 6.0}), "at x6")
+        self.assertEqual(ii.size_text({"mult": 1.957, "family": 6.0, "event_cap": 900.0, "event_markets": 23}),
+                         "at x1.957 (x6 under the 900-contract event cap over 23 markets)")
+        self.assertEqual(ii.size_text(None), "")
+
+    def test_a_run_prices_a_many_market_event_under_the_cap(self):
+        now = datetime.fromtimestamp(NOW, UTC)
+        self.write_cap_config()
+        base = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        # no program file: nothing is cut, and the bar says why
+        self.assertEqual(base["bar"]["night_event_cap"],
+                         {"family": 900.0, "own": {}, "side": 20.0, "capped": 0, "elasticity": 1.0,
+                          "error": "reward_programs.json missing"})
+        self.write_programs({"KXGOOD": {"E1": 30}, "KXNOISY": {"E1": 2, "E2": 2}})
+        res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_EVENT_CAP": "0"}):
+            off = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        row = lambda r, s: next(x for x in r["night_blocks"] if x["series"] == s)
+        good, good0, goodx = row(res, "KXGOOD"), row(base, "KXGOOD"), row(off, "KXGOOD")
+        rs = 2 ** 0.55
+        self.assertEqual(good0["size"], {"mult": 6.0, "rewards_x": round(rs, 3), "fills_x": 1.66})
+        self.assertEqual(goodx["size"], good0["size"])
+        self.assertIsNone(off["bar"]["night_event_cap"])
+        self.assertAlmostEqual(good0["prize"], 48.0 * 7 / 24 * rs, places=2)
+        # 30 markets share 900: 30 a side, x1.5 -> a quarter of the family-size rewards
+        self.assertEqual(good["size"], {"mult": 1.5, "rewards_x": round(rs * 0.25, 3),
+                                        "fills_x": round(ii.size_scales(1.5)[1], 3), "family": 6.0,
+                                        "event_cap": 900.0, "event_markets": 30, "events": 1})
+        self.assertAlmostEqual(good["prize"], 48.0 * 7 / 24 * rs * 0.25, places=2)
+        self.assertAlmostEqual(goodx["prize"], good0["prize"], places=2)
+        # an event the cap does not cut is priced as before
+        self.assertEqual(row(res, "KXNOISY")["size"], row(base, "KXNOISY")["size"])
+        self.assertEqual(row(res, "KXNOISY")["prize"], row(base, "KXNOISY")["prize"])
+        self.assertEqual(res["bar"]["night_event_cap"]["capped"], 1)
+        self.assertIsNone(res["bar"]["night_event_cap"]["error"])
+        # the member's own cap from the run config
+        self.write_cap_config(own={"KXGOOD": 2400.0})
+        own = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        self.assertEqual((row(own, "KXGOOD")["size"]["mult"], row(own, "KXGOOD")["size"]["event_cap"]), (4.0, 2400.0))
+        # the day blocks are untouched
+        day = lambda r: sorted((sc["series"], sc["block"], sc["prize"]) for k in ("ideas", "vetoed", "near")
+                               for sc in r.get(k) or [] if sc["block"] != "00-07")
+        self.assertEqual(day(res), day(base))
+
+
 class TestPickoffWords(unittest.TestCase):
     """R-261129-06: the veto's line, and both numbers in the record column."""
 

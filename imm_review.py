@@ -14323,7 +14323,7 @@ def render_ideas(idx: dict, a) -> None:
             fam = _cell(sc.get("family") or sc.get("fam") or "", 30) + (
                 " (tax n/a: a night keeps the tape's net)" if night else ("" if tx is None else f" ({tx})"))
             sz = sc.get("size") or {}
-            blk = f"{sc.get('block')}" + (f" at x{_f(sz.get('mult')):g}" if sz.get("mult") else "")
+            blk = f"{sc.get('block')}" + (f" {imm_ideas.size_text(sz)}" if sz.get("mult") else "")
             a(f"| {sc.get('series')} | {_cell(sc.get('title') or '', 50)} | {blk} | {kept_txt} | "
               f"{_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
               f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {fam} | "
@@ -14339,6 +14339,15 @@ def render_ideas(idx: dict, a) -> None:
           "MODELLED (the 12/06 size study); the floor check takes the same rewards. A night pass stays a night idea "
           "whatever the all-day call (the scan call column says ADD where it would also enrol all day)"
           + ("" if b.get("night_keep", True) else " -- OFF this run (IMM_IDEAS_NIGHT_KEEP=0)") + ".")
+    nec = b.get("night_event_cap")
+    if nec:
+        a(f"...and under the family's event cap (12/21): an event's markets share {_f(nec.get('family')):,.0f} "
+          f"contracts (a member's own cap where the run config names one), over {_f(nec.get('side')):g} a side at "
+          f"x1, so an event with many markets is priced at the size that leaves it -- rewards x (capped / family "
+          f"size)^{_f(nec.get('elasticity')):g}, MODELLED. {int(_f(nec.get('capped')))} series cut this run"
+          + (f"; market counts unreadable ({nec.get('error')}): nothing cut" if nec.get("error") else "")
+          + ". The block column says which. The scan's own x3 share is still an upper bound (12/21: about 2-3x "
+            "the bot's own estimate on the pardon market).")
     tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
     tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
     tbl("The scan says ADD all day: enrolment (step 5), not a window", idx.get("enroll"), "our own record")
