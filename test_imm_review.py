@@ -3000,6 +3000,37 @@ class IdeasTests(Base):
         self.assertTrue(rows["KXUP"].startswith("| KXUP | SIZE UP | pays now, to 12/12 00:00 ET | 6 (6) | 2026-12-02 | "
                                                 "2026-12-07 | 40.0 | 0.0 |"), rows["KXUP"])
         self.assertTrue(rows["KXNEVER"].startswith("| KXNEVER | THIN | unknown | 0 (0) |  |  | n/a |"), rows["KXNEVER"])
+
+    def test_the_night_tables_say_the_realisation_factor(self):
+        # THE NIGHT REALISATION (Jack 2026-12-21: "Yes, calibrate the scan's share estimate"): the
+        # line under the night pricing gives the run's factor, its count and its spread
+        real = {"factor": 0.1927, "n": 24, "nights": 67, "window": ["2026-11-06", "2026-12-21"],
+                "why": "the median of 24 series that joined the family: their first nights earned x0.19 of what "
+                       "their night block said (middle half x0.04-0.37; together x0.23)"}
+        out = []
+        rv.render_ideas({"ideas": [], "bar": {"night_size": 6.0, "night_keep": True,
+                                              "size_model": {"rewards": 0.55, "fills": 0.731},
+                                              "night_realisation": real}}, out.append)
+        line = next(ln for ln in out if "THE NIGHT REALISATION" in ln)
+        self.assertTrue(line.startswith("...and at what joined series went on to earn (THE NIGHT REALISATION, 12/21): "
+                                        "night rewards are x0.1927 of the scan's figure [MODELLED]: the median of 24 "
+                                        "series"), line)
+        self.assertIn("Fills and trading are not scaled (67 series-nights, the joins since 2026-11-06). The rewards "
+                      "column is after the factor, the floor check before it.", line)
+        self.assertIn("Day blocks are not scaled", line)
+        # nothing measured: the line says why, and claims no factor
+        out = []
+        rv.render_ideas({"ideas": [], "bar": {"night_realisation": {
+            "factor": None, "n": 0, "rows": [], "why": "no series joined the nights family in the window"}}},
+            out.append)
+        line = next(ln for ln in out if "THE NIGHT REALISATION" in ln)
+        self.assertTrue(line.endswith("night rewards are not scaled to what joined series earned: no series joined "
+                                      "the nights family in the window."), line)
+        self.assertNotIn("rewards column", line)
+        # an archive from before the measure: no line
+        out = []
+        rv.render_ideas({"ideas": [], "bar": {"night_size": 6.0}}, out.append)
+        self.assertFalse([ln for ln in out if "THE NIGHT REALISATION" in ln])
         self.assertIn("size", rv.IDEA_KEEP)
         # a failed check says so; none at all prints nothing
         out = []

@@ -1534,6 +1534,13 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
         else:
             intro = (f'this scan kept only its top blocks, so {len(crow)} '
                      f'series show; the full table starts with the next morning\'s scan.')
+        # THE NIGHT REALISATION (imm_ideas, 2026-12-21): the rewards below are after its factor
+        nrl = sbar.get("night_realisation") or {}
+        if _num(nrl.get("factor")) > 0:
+            intro += (f' A night\'s rewards here are the scan\'s figure x{_num(nrl.get("factor")):g}'
+                      + (f': what the first nights of {int(_num(nrl.get("n")))} series that joined the family '
+                         f'earned against what their night block had said (the median; modelled on both sides)'
+                         if _num(nrl.get("n")) > 0 else ' (set by hand)') + '.')
         h.append(f'<p style="margin:0 0 4px 0;font-size:13px">From the morning review\'s ideas scan '
                  f'({scan_day}{at}): {intro}</p>')
         if crow:

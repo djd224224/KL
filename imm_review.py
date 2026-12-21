@@ -14441,8 +14441,17 @@ def render_ideas(idx: dict, a) -> None:
           f"bar) is priced at the size that leaves it -- rewards x (capped / family "
           f"size)^{_f(nec.get('elasticity')):g}, MODELLED. {int(_f(nec.get('capped')))} series cut this run"
           + (f"; market counts unreadable ({nec.get('error')}): nothing cut" if nec.get("error") else "")
-          + ". The block column says which. The scan's own x3 share is still an upper bound (12/21: about 2-3x "
-            "the bot's own estimate on the pardon market).")
+          + ". The block column says which.")
+    nrl = b.get("night_realisation")
+    if nrl:
+        nrt = imm_ideas.realisation_text(nrl)
+        a("...and at what joined series went on to earn (THE NIGHT REALISATION, 12/21): " + nrt[0].lower() + nrt[1:]
+          + (f" ({int(_f(nrl.get('nights')))} series-nights, the joins since {(nrl.get('window') or ['?'])[0]})"
+             if nrl.get("n") else "")
+          + (". The rewards column is after the factor, the floor check before it. One factor is blunt: when it "
+             "was built it ran lower on recent joins and on large prizes, so read a night prize as still likelier "
+             "over than under. Day blocks are not scaled: nothing joined on a day block to measure"
+             if nrl.get("factor") else "") + ".")
     tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
     tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
     tbl("The scan says ADD all day: enrolment (step 5), not a window", idx.get("enroll"), "our own record")

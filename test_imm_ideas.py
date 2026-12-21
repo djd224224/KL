@@ -921,6 +921,254 @@ class TestRun(unittest.TestCase):
         self.assertEqual(day(res), day(base))
 
 
+    # ---- THE NIGHT REALISATION (Jack 2026-12-21: "Yes, calibrate the scan's share estimate") ----
+
+    def write_family(self, rows):
+        """config_history rows [(utc iso, members or None = no family, size)], one file a UTC day."""
+        for t, members, size in rows:
+            c = {"code:ASTEST_MLB_SIZE_MULT": str(size), "code:ASTEST_MLB_DAILY_LOSS": "100.0"}
+            if members is not None:
+                c["code:ASTEST_MLB_ENABLE"] = "True"
+                c["code:ASTEST_MLB_SERIES"] = repr(frozenset(members))
+            with open(os.path.join(ii.STATUS_DIR, f"config_history_{t[:10]}.jsonl"), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": t, "model_version": "x", "config": c}) + "\n")
+
+    def write_archive(self, day, generated, blocks, key="night_blocks"):
+        """daily_review/<day>/ideas.json as a run of `generated` (utc iso) left it."""
+        d = os.path.join(ii.REVIEW_DIR, day)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "ideas.json"), "w", encoding="utf-8") as fh:
+            json.dump({"day": day, "generated": generated, key: blocks}, fh)
+
+    def write_hourly(self, rewards):
+        """reward_est_hourly_cache.json: {ticker: {(y, m, d, ET hour): $}}."""
+        markets = {t: {str(int(datetime(*k, tzinfo=ii.ET).timestamp() // 3600)): x for k, x in hrs.items()}
+                   for t, hrs in rewards.items()}
+        with open(os.path.join(ii.STATUS_DIR, "reward_est_hourly_cache.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cycle_log_2026-11-21.csv": {"sig": "1:1", "markets": markets}}, fh)
+
+    JOINED = [f"KXJ{i}" for i in range(9)]
+
+    def night_block(self, s, prize=10.0, **kw):
+        return dict({"series": s, "prize": prize, "period_end": "2026-11-25T05:00:00+00:00",
+                     "size": {"mult": 6.0, "rewards_x": 1.464, "fills_x": 1.66}}, **kw)
+
+    def joined_family(self, blocks=None, extra_hours=None):
+        """Nine series join the family on 11/20 15:00Z on a night block of 10.00 a window archived
+        the morning before (its program ends 11/25 00:00 ET: the nights of 11/21-11/24 are inside
+        it); KXJ<i> then earns i a night on 11/21 and 11/22 and nothing on 11/23 and 11/24."""
+        self.write_family([("2026-11-10T01:00:00+00:00", {"KXMEMBER"}, 6.0),
+                           ("2026-11-20T15:00:00+00:00", {"KXMEMBER", *self.JOINED}, 6.0)])
+        self.write_archive("2026-11-18", "2026-11-19T09:45:00+00:00",
+                           blocks if blocks is not None else [self.night_block(s) for s in self.JOINED])
+        hrs = {f"{s}-E1-M1": {(2026, 11, 21, 2): float(i), (2026, 11, 22, 2): float(i)}
+               for i, s in enumerate(self.JOINED)}
+        for t, more in (extra_hours or {}).items():
+            hrs.setdefault(t, {}).update(more)
+        self.write_hourly(hrs)
+
+    def test_the_familys_joins_are_read_from_the_run_config_history(self):
+        self.write_family([("2026-11-10T01:00:00+00:00", {"KXMEMBER"}, 3.0),
+                           ("2026-11-10T02:00:00+00:00", {"KXMEMBER"}, 3.0),                # no change: no row
+                           ("2026-11-12T15:00:00+00:00", {"KXMEMBER", "KXJOIN"}, 3.0),
+                           ("2026-11-14T15:00:00+00:00", {"KXJOIN"}, 3.0),
+                           ("2026-11-15T15:00:00+00:00", None, 3.0),                        # the family off
+                           ("2026-11-16T15:00:00+00:00", {"KXJOIN", "KXNEW"}, 6.0)])
+        hist = ii.night_member_history(self.tmp)
+        self.assertEqual(hist, [(ts(2026, 11, 10, 1), frozenset({"KXMEMBER"})),
+                                (ts(2026, 11, 12, 15), frozenset({"KXMEMBER", "KXJOIN"})),
+                                (ts(2026, 11, 14, 15), frozenset({"KXJOIN"})),
+                                (ts(2026, 11, 15, 15), frozenset()),
+                                (ts(2026, 11, 16, 15), frozenset({"KXJOIN", "KXNEW"}))])
+        # a first-row member has no join in view; a series counts at its first join only
+        self.assertEqual(ii.night_joins(hist), {"KXJOIN": (ts(2026, 11, 12, 15), ts(2026, 11, 15, 15)),
+                                                "KXNEW": (ts(2026, 11, 16, 15), None)})
+        # the files from a week before the day asked for
+        self.assertEqual(ii.night_member_history(self.tmp, date(2026, 11, 22))[0],
+                         (ts(2026, 11, 15, 15), frozenset()))
+        self.assertEqual(ii.night_member_history(os.path.join(self.tmp, "nope")), [])
+        self.assertEqual(ii.night_joins([]), {})
+
+    def test_what_joined_series_went_on_to_earn(self):
+        day = date(2026, 11, 27)
+        none = ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)
+        self.assertEqual((none["factor"], none["why"]), (None, "no series joined the nights family in the window"))
+        # rewards outside the night's hours, and on a night after the priced program ended, do not count
+        self.joined_family(extra_hours={"KXJ8-E1-M1": {(2026, 11, 21, 8): 100.0, (2026, 11, 25, 2): 100.0}})
+        r = ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)
+        # KXJ<i>: 4 nights said 10.00 each, earned i + i + 0 + 0 -> i / 20; the median of 9 is KXJ4's
+        self.assertEqual([(x["series"], x["nights"], x["said"], x["earned"], x["ratio"]) for x in r["rows"]],
+                         [(f"KXJ{i}", 4, 10.0, round(i / 2.0, 2), round(i / 20.0, 4)) for i in range(9)])
+        self.assertEqual((r["factor"], r["measured"], r["n"], r["nights"], r["q1"], r["q3"], r["sum_ratio"]),
+                         (0.2, 0.2, 9, 36, 0.1, 0.3, 0.2))
+        self.assertEqual(r["window"], ["2026-10-13", "2026-11-27"])
+        self.assertNotIn("KXMEMBER", [x["series"] for x in r["rows"]])      # in the first row: no join in view
+        self.assertEqual(ii.realisation_text(r),
+                         "Night rewards are x0.2 of the scan's figure [MODELLED]: the median of 9 series that joined "
+                         "the family: their first nights earned x0.20 of what their night block said (middle half "
+                         "x0.10-0.30; together x0.20). Fills and trading are not scaled")
+        # only the nights the review day has seen: 11/21 and 11/22 -> i / 10
+        early = ii.night_realisation(date(2026, 11, 22), self.tmp, ii.REVIEW_DIR)
+        self.assertEqual((early["factor"], early["nights"]), (0.4, 18))
+        # at most NIGHT_REAL_NIGHTS nights a series
+        with mock.patch.object(ii, "NIGHT_REAL_NIGHTS", 1):
+            self.assertEqual(ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["factor"], 0.4)
+        # too few series: measured, not used
+        with mock.patch.object(ii, "NIGHT_REAL_MIN_SERIES", 10):
+            few = ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)
+        self.assertEqual((few["factor"], few["measured"]), (None, 0.2))
+        self.assertIn("only 9 joined series", few["why"])
+        self.assertIn("not scaled", ii.realisation_text(few))
+        # held inside the bounds: never under the floor, never over 1
+        with mock.patch.object(ii, "NIGHT_REAL_BOUNDS", (0.25, 1.0)):
+            self.assertEqual(ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["factor"], 0.25)
+        with mock.patch.object(ii, "NIGHT_REAL_BOUNDS", (0.05, 0.1)):
+            self.assertEqual(ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["factor"], 0.1)
+        # the switch: off, a number (at most 1), junk = measured
+        for v, want in (("0", None), ("0.5", 0.5), ("3", 1.0), ("junk", 0.2)):
+            with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_REALISATION": v}):
+                self.assertEqual(ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["factor"], want, v)
+        # a member that left stops counting: KXJ8 out 11/23 15:00Z -> the nights of 11/21-11/23, 16 of 30
+        self.write_family([("2026-11-23T15:00:00+00:00", {"KXMEMBER", *self.JOINED[:8]}, 6.0)])
+        left = {x["series"]: x for x in ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["rows"]}
+        self.assertEqual((left["KXJ8"]["nights"], left["KXJ8"]["ratio"]), (3, 0.5333))
+        self.assertEqual(left["KXJ7"]["nights"], 4)
+
+    def test_the_block_a_join_is_measured_on(self):
+        day = date(2026, 11, 27)
+        # the figure before the factor where the archive has it; a block priced at the pool's x3
+        # is moved to the night's own family size (x6: 2^0.55)
+        blocks = [self.night_block(s) for s in self.JOINED]
+        blocks[4] = self.night_block("KXJ4", prize=2.0, prize_raw=10.0, realisation=0.2)
+        blocks[5] = self.night_block("KXJ5", prize=10.0 / 2 ** 0.55, size=None)
+        self.joined_family(blocks)
+        r = ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)
+        got = {x["series"]: x for x in r["rows"]}
+        self.assertEqual((got["KXJ4"]["said"], got["KXJ4"]["ratio"]), (10.0, 0.2))
+        self.assertEqual((got["KXJ5"]["said"], got["KXJ5"]["ratio"]), (10.0, 0.25))
+        self.assertEqual(r["factor"], 0.2)
+        # the newest block before the join; one archived after it, or over a week before, is not read
+        self.write_archive("2026-11-19", "2026-11-20T09:45:00+00:00", [self.night_block("KXJ4", prize=20.0)])
+        self.write_archive("2026-11-21", "2026-11-22T09:45:00+00:00", [self.night_block("KXJ4", prize=999.0)])
+        self.write_archive("2026-11-11", "2026-11-12T09:45:00+00:00", [self.night_block("KXJ3", prize=999.0)])
+        got = {x["series"]: x for x in ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["rows"]}
+        self.assertEqual((got["KXJ4"]["pred_day"], got["KXJ4"]["said"], got["KXJ4"]["ratio"]),
+                         ("2026-11-19", 20.0, 0.1))
+        self.assertEqual((got["KXJ3"]["pred_day"], got["KXJ3"]["said"]), ("2026-11-18", 10.0))
+        # a block that cleared nothing said nothing: not measured; nor a join with no block
+        self.write_archive("2026-11-18", "2026-11-19T09:45:00+00:00",
+                           [self.night_block(s, prize=0.0 if s == "KXJ0" else 10.0) for s in self.JOINED[:8]])
+        got = ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)
+        self.assertEqual([x["series"] for x in got["rows"]], [f"KXJ{i}" for i in range(1, 8)])
+        self.assertIsNone(got["factor"])                                    # 7 series: under the minimum
+        # the first archives kept no night table: a 00-07 block on the other lists is read, a day block is not
+        self.write_archive("2026-11-18", "2026-11-19T09:45:00+00:00",
+                           [dict(self.night_block("KXJ1"), block="00-07"),
+                            dict(self.night_block("KXJ2"), block="07-12")], key="ideas")
+        # (KXJ4's block is the 11/19 archive's, above)
+        self.assertEqual([x["series"] for x in ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["rows"]],
+                         ["KXJ1", "KXJ4"])
+        # an archive that will not read is skipped
+        for d in ("2026-11-18", "2026-11-19"):
+            with open(os.path.join(ii.REVIEW_DIR, d, "ideas.json"), "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+        self.assertEqual(ii.night_realisation(day, self.tmp, ii.REVIEW_DIR)["why"],
+                         "no joined series has a night block archived before its join")
+
+    def test_a_night_blocks_rewards_carry_the_factor_and_its_fills_do_not(self):
+        row = {"x3": 48.0, "x3_bar": 4, "n": 4, "end": ts(2026, 12, 3, 5), "pool": 480.0}
+        tape = {"days": 45, "rows": tape_rows("KXA", ["E1", "E2", "E3", "E4"], -1.0, -12.0, ct=20000.0),
+                "jrows": jump_rows("KXA", 0.0, 6.0)}
+        night, dayb = ii.BLOCKS[0], ii.BLOCKS[1]
+        raw = ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0)
+        cal = ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0, real=0.25)
+        self.assertNotIn("prize_raw", raw)
+        self.assertIsNone(raw["realisation"])
+        self.assertEqual((cal["prize_raw"], cal["realisation"]), (raw["prize"], 0.25))
+        self.assertAlmostEqual(cal["prize"], raw["prize"] * 0.25, places=2)
+        self.assertEqual((cal["trading"], cal["fills_day"], cal["size"]), (raw["trading"], raw["fills_day"], raw["size"]))
+        self.assertAlmostEqual(cal["net"], cal["prize"] + cal["trading"], places=2)
+        self.assertAlmostEqual(cal["total"], cal["prize"] * cal["windows_left"], places=1)
+        # the floor check is before the factor: 80 markets reach the bar on the scan's figure
+        # (48 x 2^0.55 / 80 a day over 35 h = 1.28) and would not on a quarter of it
+        thin = dict(row, x3_bar=80, n=80)
+        a, b = (ii.score_block(thin, tape, night, NOW, random.Random(3), size=6.0, real=x) for x in (None, 0.25))
+        self.assertTrue(a["clears"] and b["clears"])
+        self.assertEqual((a["window_accrual"], a["per_market_day"]), (b["window_accrual"], b["per_market_day"]))
+        self.assertLess(a["window_accrual"] * 0.25, ii.BAR_USD)
+        self.assertAlmostEqual(b["prize"], a["prize"] * 0.25, places=2)
+        # under the event cap too: the cap first, then the factor
+        capped = {"mult": 1.5, "event_cap": 900.0, "markets": 30, "listed": 30, "events": 1}
+        c0 = ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0, capped=capped)
+        c1 = ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0, capped=capped, real=0.25)
+        self.assertEqual(c1["prize_raw"], c0["prize"])
+        self.assertAlmostEqual(c1["prize"], c0["prize"] * 0.25, places=2)
+        self.assertEqual((c1["clears"], c1["window_accrual"], c1["trading"]), (c0["clears"], c0["window_accrual"], c0["trading"]))
+        # a night with no family size (the pool's x3) is scaled as well; a factor of 1 or none is no factor
+        n3 = ii.score_block(row, tape, night, NOW, random.Random(3))
+        h3 = ii.score_block(row, tape, night, NOW, random.Random(3), real=0.5)
+        self.assertEqual((h3["prize_raw"], h3["prize"]), (n3["prize"], round(n3["prize"] * 0.5, 2)))
+        for x in (1.0, 0.0, None):
+            self.assertNotIn("prize_raw", ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0, real=x))
+        # a day block is never scaled
+        d0 = ii.score_block(row, tape, dayb, NOW, random.Random(3), size=6.0)
+        d1 = ii.score_block(row, tape, dayb, NOW, random.Random(3), size=6.0, real=0.25)
+        self.assertEqual((d1["prize"], d1["trading"], d1["realisation"]), (d0["prize"], d0["trading"], None))
+        self.assertNotIn("prize_raw", d1)
+
+    def test_a_run_prices_its_nights_at_the_measured_factor(self):
+        now = datetime.fromtimestamp(NOW, UTC)
+        base = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
+                      write=False)
+        self.assertEqual(base["bar"]["night_realisation"]["factor"], None)   # nothing joined: nothing scaled
+        self.assertIn("Night rewards are not scaled to what joined series earned: no series joined",
+                      "\n".join(ii.summary_lines(base)))
+        self.joined_family()
+        with mock.patch.object(ii, "own_block_history", wraps=ii.own_block_history) as read:
+            res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        # one read of the hourly rewards: the series with a prize, the member and the measured joins
+        self.assertEqual(read.call_count, 1)
+        self.assertLessEqual({"KXGOOD", "KXMEMBER", *self.JOINED}, set(read.call_args[0][0]))
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_REALISATION": "0"}):
+            off = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
+                         write=False)
+        nr = res["bar"]["night_realisation"]
+        self.assertEqual((nr["factor"], nr["n"], nr["nights"]), (0.2, 9, 36))
+        self.assertEqual(off["bar"]["night_realisation"]["why"], "off (IMM_IDEAS_NIGHT_REALISATION=0)")
+        row = lambda r, s: next(x for x in r["night_blocks"] if x["series"] == s)
+        good, good0 = row(res, "KXGOOD"), row(off, "KXGOOD")
+        raw = 48.0 * 7 / 24 * 2 ** 0.55                                     # the family's x6 from the run config
+        self.assertAlmostEqual(good0["prize"], raw, places=2)
+        self.assertIsNone(good0["prize_raw"])
+        self.assertEqual((good["prize_raw"], good["realisation"]), (good0["prize"], 0.2))
+        self.assertAlmostEqual(good["prize"], raw * 0.2, places=2)
+        self.assertEqual((good["trading"], good["fills_day"]), (good0["trading"], good0["fills_day"]))
+        self.assertTrue(good["passes"])                                     # 4.10 a window, over the minimum
+        text = "\n".join(ii.summary_lines(res))
+        self.assertIn("Night rewards are x0.2 of the scan's figure [MODELLED]: the median of 9 series", text)
+        self.assertIn(f"(rewards {good['prize']:.2f} floor-checked, x0.2 of the scan's {good['prize_raw']:.2f}, trading",
+                      text)
+        # the archive keeps the figure before the factor, so the next measure never reads its own output
+        with open(os.path.join(ii.REVIEW_DIR, "2026-11-27", "ideas.json"), encoding="utf-8") as fh:
+            kept = next(x for x in json.load(fh)["night_blocks"] if x["series"] == "KXGOOD")
+        self.assertEqual((kept["prize"], kept["prize_raw"]), (good["prize"], good["prize_raw"]))
+        self.assertEqual(ii._said_basis(kept), (good["prize_raw"], 6.0))
+        # the day blocks are untouched (the lists are cut to their best, so the ones on both)
+        day = lambda r: {(sc["series"], sc["block"]): (sc["prize"], sc["trading"], sc.get("prize_raw"))
+                         for k in ("ideas", "vetoed", "near") for sc in r.get(k) or [] if sc["block"] != "00-07"}
+        both = set(day(res)) & set(day(off))
+        self.assertGreaterEqual(len(both), 6)
+        self.assertEqual({k: day(res)[k] for k in both}, {k: day(off)[k] for k in both})
+        self.assertTrue(all(v[2] is None for v in day(res).values()))
+        # a measure that fails leaves the scan standing, nothing scaled
+        with mock.patch.object(ii, "night_real_picks", side_effect=ValueError("boom")):
+            bad = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
+                         write=False)
+        self.assertEqual((bad["bar"]["night_realisation"]["factor"], bad["bar"]["night_realisation"]["why"]),
+                         (None, "FAILED: ValueError: boom"))
+        self.assertEqual(row(bad, "KXGOOD")["prize"], good0["prize"])
+
+
 class TestPickoffWords(unittest.TestCase):
     """R-261129-06: the veto's line, and both numbers in the record column."""
 

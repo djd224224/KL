@@ -636,6 +636,20 @@ class TestConsidered(_Base):
         with open(os.path.join(d, "ideas.json"), "w", encoding="utf-8") as fh:
             json.dump(obj, fh)
 
+    def test_the_intro_says_the_realisation_factor(self):
+        # THE NIGHT REALISATION (2026-12-21): the table's rewards are after the scan's measured factor
+        pool = {"pool_series": 158, "night_prize_ok": 2, "tested": 6, "untested": []}
+        self.scan(night_blocks=[self.block("KXGOOD")], night_pool=pool)
+        self.assertNotIn("the scan's figure x", mr.build(self.DAY, self.NOW, marks={})[1].replace("&#x27;", "'"))
+        self.scan(night_blocks=[self.block("KXGOOD")], night_pool=pool,
+                  bar=dict(self.BAR, night_realisation={"factor": 0.1927, "n": 24}))
+        page = mr.build(self.DAY, self.NOW, marks={})[1].replace("&#x27;", "'")
+        self.assertIn("A night's rewards here are the scan's figure x0.1927: what the first nights of 24 series "
+                      "that joined the family earned against what their night block had said", page)
+        self.scan(night_blocks=[self.block("KXGOOD")], night_pool=pool,
+                  bar=dict(self.BAR, night_realisation={"factor": None, "n": 3, "why": "only 3"}))
+        self.assertNotIn("the scan's figure x", mr.build(self.DAY, self.NOW, marks={})[1].replace("&#x27;", "'"))
+
     def test_every_series_with_why_and_a_modelled_night(self):
         rows = [self.block("KXGOOD", offered=True),
                 self.block("KXTRUMPADMINLEAVE", offered=True),

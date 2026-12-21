@@ -433,17 +433,29 @@ def size_text(sz: Optional[dict]) -> str:
     return t
 
 
-def at_size(row: dict, block: tuple, size: Optional[float], capped: Optional[dict] = None) -> dict:
+def at_size(row: dict, block: tuple, size: Optional[float], capped: Optional[dict] = None,
+            real: Optional[float] = None) -> dict:
     """The pool row as the block would be quoted: a night block at the family's size (its x3
-    rewards scaled), under the event cap where it binds (`capped`); any other block as the
-    scan prices it."""
-    if block[0] != NIGHT_BLOCK or not size or (size == SCAN_SIZE and not capped):
+    rewards scaled), under the event cap where it binds (`capped`), its rewards at `real` of
+    that (THE NIGHT REALISATION's factor; None or 1 = as the scan says); any other block as
+    the scan prices it."""
+    if block[0] != NIGHT_BLOCK:
         return row
-    out = dict(row, x3=_f(row.get("x3")) * night_scales(size, capped)[0])
-    if capped:
+    real = real if real and real > 0 and real != 1.0 else None
+    sized = bool(size) and (size != SCAN_SIZE or bool(capped))
+    if not sized and not real:
+        return row
+    x3 = _f(row.get("x3")) * (night_scales(size, capped)[0] if sized else 1.0)
+    out = dict(row, x3=x3)
+    if capped and sized:
         # the floor check stays at the family's size: the bot drops a market under the floor
         # and the event's others take its share of the cap, up to that size (window_prize)
         out["x3_floor"] = _f(row.get("x3")) * size_scales(size)[0]
+    if real:
+        # ...and before the realisation factor: it is what a block that clears goes on to earn
+        out.setdefault("x3_floor", x3)
+        out["x3_raw"] = x3
+        out["x3"] = x3 * real
     return out
 
 
@@ -492,6 +504,262 @@ def size_at(hist: List[Tuple[float, float]], ts: float) -> Optional[float]:
             break
         x = v
     return x
+
+
+# THE NIGHT REALISATION (Jack 2026-12-21: "Yes, calibrate the scan's share estimate"). A night
+# block's rewards are the scan's x3 share scaled to the family's size, and the series that
+# joined the family on that figure went on to earn far less than it said.
+# MEASURED 12/21 on the 24 series that joined between 11/28 and 12/20 with a night block
+# archived before the join, on their first nights inside the program the block priced (67
+# series-nights; rewards MODELLED on both sides, the scan's against the bot's own hourly
+# accrual): the blocks said 658 and the nights earned 150 (x0.23); the middle series earned
+# x0.19 of its block (middle half x0.04-0.37; the median's 90% range over series x0.08-0.33).
+# The pardon market's block said 28.78 a window and its first night earned 2.49. Where the
+# archive kept the bar count (14 series) the gap had two parts of about the same weight: the
+# markets that earned were about x0.65 of the markets the scan counted over the bar, and a
+# market that earned made about x0.46 of the scan's figure for it. WHY is not measured. One
+# candidate, read in the bot's code and not tested: the scan's x3 is the bot's floor
+# projection, a mean over its hour-size schedule, so it may be the share of a larger ladder
+# than x3, while a nights member rests the family's size alone.
+# The fills did not shrink with the rewards: about 1.06x the contracts the blocks said, on
+# 30 fills in 8 of the series (thin and lumpy), so the factor is not put on the fills.
+# One factor is a blunt fit, and it is said here plainly: it fell through the month (x0.33
+# on the first 12 joins, x0.07 on the last 12) and runs lower on larger prizes (rank
+# correlation -0.48 with the block's figure). Fitted on the first 12 it prices the last 12
+# at 43 where the blocks said 132 and the nights earned 14.5: closer by half the distance on
+# a log scale, and still over. Per series the mean miss falls from 8.78 a night to 1.58
+# (2.08 with each series priced off the others). So a calibrated night prize is still
+# likelier over than under, most on a large prize.
+# Six of the 24 had more than 7 markets earning in one event, where the family's event cap
+# binds (above); the median without them is the same x0.19, so the factor is not that cap
+# counted a second time.
+# So the REWARDS of a night block are multiplied by the measured factor, after the floor check
+# (every block measured had cleared it: the factor is what a block that clears goes on to
+# earn), and its fills and trading stay as the tape prices them. The factor is re-measured
+# every run from the review's own archives: each day's ideas.json night blocks (a block's
+# prize_raw, the figure before this factor, so the measure never chases itself), the run
+# config history (who joined the family when, and at what size) and the hourly rewards. A
+# series counts once, at its first join in the last NIGHT_REAL_DAYS days, on the newest block
+# archived before that join (at most NIGHT_REAL_PRED_AGE_DAYS old): sum(earned) over sum(said)
+# on its first NIGHT_REAL_NIGHTS nights that end inside the program the block priced, a night
+# that earned nothing counted as 0, the block's figure moved to each night's own family size.
+# The factor is the median over the series; with fewer than NIGHT_REAL_MIN_SERIES nothing is
+# scaled and the bar says why. Held inside NIGHT_REAL_BOUNDS: it never raises a prize.
+# IMM_IDEAS_NIGHT_REALISATION=0: off; a number over 0: that factor (at most 1).
+NIGHT_REAL_DAYS = 45
+NIGHT_REAL_NIGHTS = 5
+NIGHT_REAL_MIN_SERIES = 8
+NIGHT_REAL_PRED_AGE_DAYS = 7.0
+NIGHT_REAL_BOUNDS = (0.05, 1.0)
+_MEMBERS_RX = re.compile(r'"code:ASTEST_MLB_SERIES":\s*"([^"]*)"')
+_ENABLE_RX = re.compile(r'"code:ASTEST_MLB_ENABLE":\s*"?(\w+)')
+
+
+def night_member_history(status_dir: str, since_day: Optional[date] = None) -> List[Tuple[float, frozenset]]:
+    """[(ts, members)] each time the nights family's members changed in the run config
+    history (oldest first; no family or the family off = no members), from the files dated a
+    week before `since_day` on. Read by pattern, as night_size_history: the rows are large."""
+    try:
+        names = sorted(n for n in os.listdir(status_dir)
+                       if n.startswith("config_history_") and n.endswith(".jsonl"))
+    except OSError:
+        return []
+    if since_day is not None:
+        lo = (since_day - timedelta(days=7)).isoformat()
+        names = [n for n in names if n[len("config_history_"):-len(".jsonl")] >= lo]
+    out: List[Tuple[float, frozenset]] = []
+    prev = None
+    for n in names:
+        try:
+            with open(os.path.join(status_dir, n), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    t = _TS_RX.search(line)
+                    when = ts_of(t.group(1)) if t else None
+                    if when is None:
+                        continue
+                    m, on = _MEMBERS_RX.search(line), _ENABLE_RX.search(line)
+                    mem = (frozenset(re.findall(r"'([A-Z0-9]+)'", m.group(1)))
+                           if m and on and on.group(1).lower() == "true" else frozenset())
+                    if mem != prev:
+                        out.append((when, mem))
+                        prev = mem
+        except OSError:
+            continue
+    return out
+
+
+def night_joins(hist: List[Tuple[float, frozenset]]) -> Dict[str, Tuple[float, Optional[float]]]:
+    """{series: (joined ts, left ts or None)} for each series' FIRST join in the history: it
+    is in a row's members and not in the row before (a member of the first row has no join
+    in view). A later leave-and-rejoin is not counted again."""
+    out: Dict[str, List[Optional[float]]] = {}
+    prev = None
+    for when, mem in hist:
+        if prev is not None:
+            for s in mem - prev:
+                out.setdefault(s, [when, None])
+            for s in prev - mem:
+                if s in out and out[s][1] is None:
+                    out[s][1] = when
+        prev = mem
+    return {s: (v[0], v[1]) for s, v in out.items()}
+
+
+def _night_bounds(d: date) -> Tuple[float, float]:
+    """[00:00, 07:00) ET of `d`, the night block's hours."""
+    night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+    return _block_bounds(d, night[1], night[2])
+
+
+def archived_night_blocks(review_dir: str, first: date, last: date) -> Dict[str, List[Tuple[float, str, dict]]]:
+    """{series: [(generated ts, review day, the block)]}, oldest first, from each archived
+    daily_review/<day>/ideas.json of `first`..`last`: its night blocks, and any 00-07 block on
+    its other lists (the first archives kept no night table). A day that will not read is
+    skipped."""
+    out: Dict[str, List[Tuple[float, str, dict]]] = defaultdict(list)
+    d = first
+    while d <= last:
+        day = d.isoformat()
+        d += timedelta(days=1)
+        try:
+            with open(os.path.join(review_dir, day, "ideas.json"), encoding="utf-8") as fh:
+                a = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        gen = ts_of(a.get("generated")) if isinstance(a, dict) else None
+        if gen is None:
+            continue
+        seen = set()
+        for key in ("night_blocks", "ideas", "near", "vetoed"):
+            for r in a.get(key) or []:
+                if not isinstance(r, dict) or not r.get("series") or r["series"] in seen:
+                    continue
+                if key != "night_blocks" and r.get("block") != NIGHT_BLOCK:
+                    continue
+                seen.add(r["series"])
+                out[r["series"]].append((gen, day, r))
+    return out
+
+
+def _said_basis(rec: dict) -> Tuple[float, float]:
+    """(the rewards a window the block said before any realisation factor, the family size it
+    was priced at): prize_raw where the archive has it; the size the family's own where the
+    block was priced there, else the pool's x3."""
+    said = _f(rec.get("prize_raw")) if rec.get("prize_raw") is not None else _f(rec.get("prize"))
+    sz = rec.get("size") or {}
+    return said, (_f(sz.get("family")) or _f(sz.get("mult")) or SCAN_SIZE)
+
+
+def night_real_picks(day: date, status_dir: str, review_dir: str) -> Tuple[Optional[dict], Optional[dict]]:
+    """(picks, None), or (None, the result as it stands) when the measure is off, set by hand
+    or has nothing to read. picks = {"first", "joins": night_joins inside the window,
+    "picked": {series: (generated ts, review day, the newest night block before its join)}}:
+    the series night_realisation then reads the nights of."""
+    v = (os.environ.get("IMM_IDEAS_NIGHT_REALISATION") or "").strip()
+    if v:
+        try:
+            x = float(v)
+        except ValueError:
+            x = None
+        if x is not None and x <= 0:
+            return None, {"factor": None, "why": "off (IMM_IDEAS_NIGHT_REALISATION=0)", "n": 0, "rows": []}
+        if x is not None:
+            return None, {"factor": round(min(x, NIGHT_REAL_BOUNDS[1]), 4), "n": 0, "rows": [],
+                          "why": f"set by hand (IMM_IDEAS_NIGHT_REALISATION={v})"}
+    first = day - timedelta(days=NIGHT_REAL_DAYS)
+    lo_ts = _night_bounds(first)[0]
+    joins = {s: j for s, j in night_joins(night_member_history(status_dir, first)).items() if j[0] >= lo_ts}
+    if not joins:
+        return None, {"factor": None, "why": "no series joined the nights family in the window", "n": 0,
+                      "rows": []}
+    blocks = archived_night_blocks(review_dir, first - timedelta(days=int(NIGHT_REAL_PRED_AGE_DAYS) + 1), day)
+    picked = {}
+    for s, (jt, _left) in joins.items():
+        pre = [(g, dd, r) for g, dd, r in blocks.get(s, [])
+               if g < jt and jt - g <= NIGHT_REAL_PRED_AGE_DAYS * 86400 and _said_basis(r)[0] > 0]
+        if pre:
+            picked[s] = pre[-1]
+    if not picked:
+        return None, {"factor": None, "n": 0, "rows": [],
+                      "why": "no joined series has a night block archived before its join"}
+    return {"first": first, "joins": joins, "picked": picked}, None
+
+
+def night_realisation(day: date, status_dir: str, review_dir: str, own: Optional[Dict[str, dict]] = None,
+                      picks: Optional[dict] = None) -> dict:
+    """What a night block's rewards went on to earn (THE NIGHT REALISATION, above):
+    {"factor" (None = nothing scaled), "why", "measured" (the median, unbounded), "n", "q1",
+    "q3", "sum_ratio", "nights", "window", "rows": [{"series", "pred_day", "joined", "nights",
+    "said", "earned", "ratio"}]}. `picks` is night_real_picks' and `own` is
+    own_block_history(..., by_day=True) on its picked series, when the caller has them (one
+    read of the hourly rewards a run). MODELLED on both sides: the scan's rewards against the
+    bot's hourly accrual."""
+    if picks is None:
+        picks, early = night_real_picks(day, status_dir, review_dir)
+        if picks is None:
+            return early
+    first, joins, picked = picks["first"], picks["joins"], picks["picked"]
+    if own is None:
+        night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+        own = own_block_history(set(picked), night, status_dir, by_day=True)
+    sizes = night_size_history(status_dir, first)
+    rows = []
+    for s, (_gen, pday, rec) in sorted(picked.items()):
+        jt, left = joins[s]
+        said, basis = _said_basis(rec)
+        end = ts_of(rec.get("period_end"))
+        by_day = (own.get(s) or {}).get("by_day") or {}
+        d = datetime.fromtimestamp(jt, ET).date()
+        tot_said = tot_earned = 0.0
+        n = 0
+        while d <= day and n < NIGHT_REAL_NIGHTS:
+            ws, we = _night_bounds(d)
+            key = d.isoformat()
+            d += timedelta(days=1)
+            if ws < jt:
+                continue                                # the join landed inside or after this night
+            if (left is not None and we > left) or (end is not None and we > end):
+                break                                   # it left the family, or the priced program ended
+            m = size_at(sizes, (ws + we) / 2.0) or basis
+            tot_said += said * size_scales(m, basis)[0]
+            tot_earned += _f((by_day.get(key) or [0.0])[0])
+            n += 1
+        if n and tot_said > 0:
+            rows.append({"series": s, "pred_day": pday,
+                         "joined": datetime.fromtimestamp(jt, timezone.utc).isoformat(), "nights": n,
+                         "said": round(tot_said / n, 2), "earned": round(tot_earned / n, 2),
+                         "ratio": round(tot_earned / tot_said, 4)})
+    out = {"n": len(rows), "rows": rows, "nights": sum(r["nights"] for r in rows),
+           "window": [first.isoformat(), day.isoformat()], "min_series": NIGHT_REAL_MIN_SERIES,
+           "bounds": list(NIGHT_REAL_BOUNDS), "factor": None}
+    if not rows:
+        out["why"] = "no joined series has a full night inside the program its block priced"
+        return out
+    rs = sorted(r["ratio"] for r in rows)
+    med = (rs[len(rs) // 2] if len(rs) % 2 else (rs[len(rs) // 2 - 1] + rs[len(rs) // 2]) / 2.0)
+    out.update({"measured": round(med, 4), "q1": round(rs[int(0.25 * (len(rs) - 1))], 4),
+                "q3": round(rs[int(round(0.75 * (len(rs) - 1)))], 4),
+                "sum_ratio": round(sum(r["earned"] * r["nights"] for r in rows)
+                                   / sum(r["said"] * r["nights"] for r in rows), 4)})
+    if len(rows) < NIGHT_REAL_MIN_SERIES:
+        out["why"] = (f"only {len(rows)} joined series to measure on (needs {NIGHT_REAL_MIN_SERIES}): "
+                      "nothing scaled")
+        return out
+    out["factor"] = round(min(max(med, NIGHT_REAL_BOUNDS[0]), NIGHT_REAL_BOUNDS[1]), 4)
+    out["why"] = (f"the median of {len(rows)} series that joined the family: their first nights earned "
+                  f"x{med:.2f} of what their night block said (middle half x{out['q1']:.2f}-{out['q3']:.2f}; "
+                  f"together x{out['sum_ratio']:.2f})")
+    return out
+
+
+def realisation_text(real: Optional[dict]) -> str:
+    """The night realisation in a line (the summary, the review's note)."""
+    if not real:
+        return ""
+    if not real.get("factor"):
+        return f"Night rewards are not scaled to what joined series earned: {real.get('why') or 'not measured'}"
+    return (f"Night rewards are x{real['factor']:g} of the scan's figure [MODELLED]: {real.get('why')}. "
+            "Fills and trading are not scaled")
 
 
 def pool_rows() -> Tuple[Dict[str, dict], dict]:
@@ -580,9 +848,14 @@ def window_prize(row: dict, block: tuple, now_ts: float) -> dict:
     acc = per * hours_left / 24.0
     clears = acc >= BAR_USD and bar_n != 0
     prize = x3 * (h1 - h0) / 24.0 if clears else 0.0
-    return {"windows_left": n_left, "hours_left": round(hours_left, 1), "next": first,
-            "per_market_day": round(per, 3), "window_accrual": round(acc, 3), "clears": clears,
-            "prize": round(prize, 2), "total": round(prize * n_left, 2)}
+    out = {"windows_left": n_left, "hours_left": round(hours_left, 1), "next": first,
+           "per_market_day": round(per, 3), "window_accrual": round(acc, 3), "clears": clears,
+           "prize": round(prize, 2), "total": round(prize * n_left, 2)}
+    if row.get("x3_raw") is not None:
+        # a night block under the realisation factor: the scan's own figure rides along
+        # (the archive's, so the next measure reads what was said before the factor)
+        out["prize_raw"] = round(_f(row.get("x3_raw")) * (h1 - h0) / 24.0 if clears else 0.0, 2)
+    return out
 
 
 # ---- the tape ----------------------------------------------------------------
@@ -836,16 +1109,19 @@ def _worst(*pairs: float) -> Optional[float]:
 
 
 def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.Random,
-                size: Optional[float] = None, capped: Optional[dict] = None) -> dict:
+                size: Optional[float] = None, capped: Optional[dict] = None,
+                real: Optional[float] = None) -> dict:
     """One series x block against the bar; a night block at the family's `size` (THE NIGHTS
     FIXES: its rewards, floor check and our fills scaled from the pool's x3), cut to `capped`
-    (capped_night) where the family's event cap binds."""
+    (capped_night) where the family's event cap binds, its rewards at `real` of that (THE
+    NIGHT REALISATION; its fills are not scaled by it)."""
     name, h0, h1 = block
     hours = set(range(h0, h1))
     capped = capped if (name == NIGHT_BLOCK and size) else None
     sized = size if (name == NIGHT_BLOCK and size and (size != SCAN_SIZE or capped)) else None
     rs, fs = night_scales(sized, capped) if sized else (1.0, 1.0)
-    pz = window_prize(at_size(row, block, sized, capped), block, now_ts)
+    real = real if (name == NIGHT_BLOCK and real and real > 0 and real != 1.0) else None
+    pz = window_prize(at_size(row, block, sized, capped, real), block, now_ts)
     st = block_stats(tape.get("rows") or [], hours)
     jr_in, jr_out = jump_rates(tape.get("jrows") or [], hours)
     days = _f(tape.get("days"), TAPE_DAYS) or TAPE_DAYS
@@ -877,7 +1153,7 @@ def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.
     ratio = jump_ratio(jr_in, jr_out)
     bar = {"rewards": pz["prize"] >= MIN_REWARD and net > 0, "quiet": bool(quiet),
            "live": pz["windows_left"] >= 1, "data": st["ct"] >= MIN_CONTRACTS}
-    return {"block": name, "zero_code": name == NIGHT_BLOCK, **pz,
+    return {"block": name, "zero_code": name == NIGHT_BLOCK, **pz, "realisation": real,
             "size": (None if not sized else
                      {"mult": sized, "rewards_x": round(rs, 3), "fills_x": round(fs, 3)} if not capped else
                      {"mult": capped["mult"], "rewards_x": round(rs, 3), "fills_x": round(fs, 3),
@@ -2029,7 +2305,8 @@ def _reads_used() -> int:
 NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why", "passes", "bar", "veto",
                   "stop", "enroll_instead", "prize", "trading", "net", "net_total", "windows_left", "period_end",
                   "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "own_all_day", "n",
-                  "pool", "x3", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day", "size")
+                  "pool", "x3", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day", "size",
+                  "prize_raw", "realisation", "x3_bar")
 
 
 # THE MEMBERS' SIZE (THE NIGHTS FIXES). Nothing sized the members: they are out of the pool
@@ -2278,8 +2555,29 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     ncap = {s: c for s, c in ((s, capped_night(s, nsize, ncaps, ev_n.get(s), quoted_share(r)))
                               for s, r in rows.items()) if c}
     night_keep = os.environ.get("IMM_IDEAS_NIGHT_KEEP", "1") != "0"
+    # ...at what joined series' night blocks went on to earn (THE NIGHT REALISATION). One read
+    # of the hourly rewards (the cache is large) serves the measure, the scored night blocks
+    # and the members' size check: every series with a prize before the factor (it never
+    # raises one, so every series scored is among them), the members and the measured joins.
+    night_def = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+    with_prize = {s for s, r in rows.items()
+                  if max(window_prize(at_size(r, b, nsize, ncap.get(s)), b, now_ts)["prize"] for b in BLOCKS)
+                  >= MIN_REWARD}
+    try:
+        picks, nreal = night_real_picks(day, status_dir or STATUS_DIR, REVIEW_DIR)
+    except Exception as e:  # noqa: BLE001  (the scan stands without it: nothing scaled)
+        picks, nreal = None, {"factor": None, "why": f"FAILED: {type(e).__name__}: {str(e)[:200]}", "n": 0,
+                              "rows": []}
+    own_night = own_block_history(with_prize | set(members) | set((picks or {}).get("picked") or ()),
+                                  night_def, status_dir or STATUS_DIR, by_day=True)
+    if picks is not None:
+        try:
+            nreal = night_realisation(day, status_dir or STATUS_DIR, REVIEW_DIR, own=own_night, picks=picks)
+        except Exception as e:  # noqa: BLE001
+            nreal = {"factor": None, "why": f"FAILED: {type(e).__name__}: {str(e)[:200]}", "n": 0, "rows": []}
+    real = nreal.get("factor")
     # the best floor-checked prize of each series, before any tape: (block, prize)
-    best = {s: max(((b[0], window_prize(at_size(r, b, nsize, ncap.get(s)), b, now_ts)) for b in BLOCKS),
+    best = {s: max(((b[0], window_prize(at_size(r, b, nsize, ncap.get(s), real), b, now_ts)) for b in BLOCKS),
                    key=lambda z: z[1]["total"])
             for s, r in rows.items()}
     cand = sorted((s for s in rows if best[s][1]["prize"] >= MIN_REWARD), key=lambda s: -best[s][1]["total"])
@@ -2310,7 +2608,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         if s not in tapes:
             continue
         for b in BLOCKS:
-            sc = score_block(rows[s], tapes[s], b, now_ts, rng, size=nsize, capped=ncap.get(s))
+            sc = score_block(rows[s], tapes[s], b, now_ts, rng, size=nsize, capped=ncap.get(s), real=real)
             sc.update({"series": s, "title": rows[s]["title"], "fam": rows[s]["fam"], "source": rows[s]["source"],
                        "why_not_quoted": rows[s]["reason"], "call": rows[s]["call"], "call_why": rows[s]["why"],
                        "pool": round(_f(rows[s]["pool"]), 2), "x3": round(_f(rows[s]["x3"]), 2),
@@ -2325,10 +2623,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         sc["confident"] = q is not None and q <= Q_MAX
     own = own_history({sc["series"] for sc in scored})
     # a night block is judged on our own record in its hours alone (Jack 2026-12-06)
-    night_def = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
-    # one read for the scored night blocks and the members' size check (the hourly cache is large)
-    own_night = own_block_history({sc["series"] for sc in scored if sc["block"] == NIGHT_BLOCK} | set(members),
-                                  night_def, status_dir or STATUS_DIR, by_day=True)
+    # (own_night: read once above, for the realisation measure too)
     strip = lambda o: None if o is None else {k: v for k, v in o.items() if k != "by_day"}
     # picked off in our own book (R-261129-06): every scored series, each sink read once a run
     po_on = os.environ.get("IMM_IDEAS_PICKOFF_VETO", "1") != "0"
@@ -2409,7 +2704,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     night_blocks = sorted((night_row(sc, sc["series"] in offered) for sc in scored if sc["block"] == NIGHT_BLOCK),
                           key=lambda r: (not r["passes"], bool(r["stop"]), bool(r["veto"]), -r["net"]))
     night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
-    night_prize = {s: window_prize(at_size(r, night, nsize, ncap.get(s)), night, now_ts)["prize"]
+    night_prize = {s: window_prize(at_size(r, night, nsize, ncap.get(s), real), night, now_ts)["prize"]
                    for s, r in rows.items()}
     night_pool = {"pool_series": len(rows),
                   "night_prize_ok": sum(1 for v in night_prize.values() if v >= MIN_REWARD),
@@ -2434,6 +2729,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
                    "night_size": nsize, "night_keep": night_keep,
                    "night_event_cap": (None if not ncaps else
                                        dict(ncaps, capped=len(ncap), elasticity=cap_elasticity(), error=ev_err)),
+                   "night_realisation": nreal,
                    "size_model": {"rewards": REWARD_ELASTICITY, "fills": round(FILL_ELASTICITY, 3)},
                    "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
     # the second generator: windows on the groups the bot already quotes
@@ -2498,6 +2794,9 @@ def summary_lines(res: dict) -> List[str]:
     pl = pickoffs_line(res.get("pickoffs"))
     if pl:
         L.append(pl)
+    rl = realisation_text((res.get("bar") or {}).get("night_realisation"))
+    if rl:
+        L.append(rl)
     for sc in res.get("ideas") or []:
         po = pickoff_text(sc)
         L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
@@ -2505,7 +2804,10 @@ def summary_lines(res: dict) -> List[str]:
                  + (f"[all day: {sc['call']}] " if sc["block"] == NIGHT_BLOCK and sc.get("call") in ("ADD", "ADD WITH CARE")
                     else "")
                  +
-                 f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f})"
+                 f"(rewards {sc['prize']:.2f} floor-checked"
+                 + (f", x{_f(sc.get('realisation')):g} of the scan's {_f(sc['prize_raw']):.2f}"
+                    if sc.get("prize_raw") is not None else "")
+                 + f", trading {sc['trading']:+.2f})"
                  + kept_text(sc) + f"; worst mark-out "
                  f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}"
                  + (f"; our own book: {po}" if po else "")
