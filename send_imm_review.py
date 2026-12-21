@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import html as _html
+import json
 import os
 import re
 import smtplib
@@ -1367,6 +1368,29 @@ def ideas_line(ev: dict) -> str:
     return line
 
 
+PASSES_SHOWN = 15
+
+
+def unoffered_passes(ctx: dict) -> str:
+    """The blocks that cleared the scan's bar and that no idea above names, biggest first: the
+    review offered none of them, and the reader sees which (Jack 2026-12-21: "Why no new cheap
+    books or night pilot suggestions": 12 cleared the bar, the review explained one, and the
+    email gave only the count). '' when every pass is offered."""
+    idx = (ctx.get("ev") or {}).get("ideas") or {}
+    named = json.dumps((ctx.get("findings") or {}).get("ideas") or [])
+    left = [x for x in idx.get("ideas") or [] if isinstance(x, dict) and x.get("series")
+            and not re.search(rf"\b{re.escape(str(x['series']))}\b", named)]
+    if not left:
+        return ""
+    left.sort(key=lambda x: -(x.get("net_total") or 0.0))
+    bits = [f"{x['series']} {x.get('block')} ET +${rv._f(x.get('net')):,.2f} a window x {x.get('windows_left')}"
+            + (" (has a stop)" if x.get("stopped") else "") for x in left[:PASSES_SHOWN]]
+    more = f"; and {len(left) - PASSES_SHOWN} more" if len(left) > PASSES_SHOWN else ""
+    return (f"Cleared the bar, not offered above ({len(left)}; the scan's own modelled net, and measured night "
+            "pilots have read about a fifth of it): " + "; ".join(bits) + more
+            + ". The reasons, where the review gave one, are in the attached full review.")
+
+
 PLAN_CHECKS_SHOWN = 2
 
 
@@ -1396,6 +1420,9 @@ def render_ideas(ctx: dict) -> str:
         P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{esc(line)}</div>')
     if not ideas:
         P.append(_card(f'<span style="color:{MUTED}">No farming idea worth a pilot today.</span>', LINE))
+    skipped = unoffered_passes(ctx)
+    if skipped:
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{AMBER}">{esc(skipped)}</div>')
     fold = bool(ctx.get("fold_ideas"))          # THE BUDGET: headlines, plan checks and asks only
     for r in ideas:
         idt = r["id"] or "(not filed)"
