@@ -133,6 +133,21 @@ class TestFindSibling(unittest.TestCase):
         self.assertIn("has rules keyed by name that it would miss: SAT_MULT_EXCLUDE", why)
         self.assertEqual(sj.rule_gaps(imm, NEW, SIB, tick(SIB), NOW), [])   # without it, none
 
+    def test_the_lead_opt_in_is_not_a_gap(self):
+        # 8ff90b1 (12/16): new families lead only by opt-in. A joined series IS one, so
+        # the rule answers differently for every join; it never keeps a series out
+        names = {n for n, _k in sj.keyed_functions(imm)}
+        for f in ("new_family_paths", "new_family_lead_ok"):
+            self.assertTrue(callable(getattr(imm, f)), f)          # still the bot's names
+            self.assertNotIn(f, names)
+        self.assertEqual(sj.rule_gaps(imm, NEW, SIB, tick(SIB), NOW), [])
+        # and once joined it still takes no lead until Jack opts it in
+        with mock.patch.dict(imm.SHAPE_AUTO_SERIES, {NEW: SIB}), self._listed(SIB):
+            imm._new_family_cache.clear()
+            self.addCleanup(imm._new_family_cache.clear)
+            self.assertIsNotNone(imm.new_family_paths(tick(NEW)))
+            self.assertFalse(imm.new_family_lead_ok(tick(NEW)))
+
     def test_a_split_by_hash_is_not_a_gap(self):
         # the base size split test hashes the name into its arms: whatever arms
         # the two names land in, it is no rule the series would miss. The case
