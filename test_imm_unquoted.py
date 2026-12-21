@@ -7,6 +7,7 @@ promising ones"."""
 
 import json
 import os
+import pickle
 import shutil
 import tempfile
 import unittest
@@ -621,6 +622,175 @@ class ScoreAllTests(unittest.TestCase):
                          {"KXZZW": False, "KXZZS": False, "KXZZX": True})
         self.assertEqual(by["KXZZW"]["screens"], {"one_sided": 1})
         self.assertEqual(by["KXZZX"]["call"], "PASS")
+
+
+class BlockedTests(unittest.TestCase):
+    """THE BLOCKED SERIES (review R-261220-16; Jack 2026-12-21: "yes, do all three")."""
+
+    META = {"KXZZBIG": {"title": "Who will perform at the venue?", "category": "Entertainment",
+                        "frequency": "one_off"},
+            "KXZZDATA": {"title": "Weekly widget count", "category": "Economics", "frequency": "weekly"},
+            "KXZZTINY": {"title": "Weekly tiny count", "category": "Economics", "frequency": "weekly"},
+            "KXZZFEED": {"title": "Peak demand", "category": "Economics", "frequency": "monthly"}}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.cache = os.path.join(self.dir, "unquoted_tape.json")
+        self.book_reads = []
+
+    @staticmethod
+    def row(series, pool, est, n=1, reason="blocklisted"):
+        return dict(gap(series, f"{series}-27NOV20", pool, n=n, reason=reason), est=est,
+                    n_est=0 if est is None else n)
+
+    def _run(self, rows=None, stops=None, budget=120, **kw):
+        info = {"dollars_per_day": 40.0, "start": NOW - timedelta(days=1), "end": NOW + timedelta(days=4)}
+        progs = {f"{s}-27NOV20-{k}": dict(info) for s in list(self.META) + ["KXZZOPEN"] for k in "AB"}
+        per = {t: 1.0 for t in progs}
+        bot = FakeBot(progs, per=per)
+        est = bot._estimate_candidate_yield
+        bot._estimate_candidate_yield = lambda meta, own: self.book_reads.append(meta.ticker) or est(meta, own)
+        gaps_mod = SimpleNamespace(bulk_market_details=lambda client, tks: {
+            t: {"ticker": t, "status": "active"} for t in tks})
+
+        def build_meta(b, t, inf, m, now):
+            return SimpleNamespace(ticker=t, event_ticker=t.rsplit("-", 1)[0], series=imm.series_of(t),
+                                   cutoff=now + timedelta(days=10), close_time=None,
+                                   program_end=inf["end"], floor_dollars_per_day=0.0)
+        rows = rows if rows is not None else [
+            gap("KXZZOPEN", "KXZZOPEN-27NOV20", 80.0, n=2),
+            self.row("KXZZBIG", 511.0, 1.04, n=2), self.row("KXZZDATA", 200.0, 2.4, n=2),
+            self.row("KXZZTINY", 300.0, 0.05, n=2),
+            self.row("KXZZFEED", 305.0, 3.0, n=2, reason="excluded family (open-scan)"),
+            self.row("KXZZGATED", 999.0, 9.0, reason="under payout floor")]
+        args = dict(imm=imm, gaps_mod=gaps_mod, bot=bot, reads=FakeReads(series=dict(self.META)),
+                    cache_path=self.cache, watch_state_path=os.path.join(self.dir, "none.json"),
+                    watch_log_path=os.path.join(self.dir, "none.log"), build_meta=build_meta, blocked=True)
+        args.update(kw)
+        live = lambda imm_, obj: "ERCOT" if obj.get("title") == "Peak demand" else ""
+        with mock.patch.object(iu, "jack_stops", side_effect=lambda ss: (
+                {s: t for s, t in (stops or {}).items() if s in ss}, [])), \
+                mock.patch.object(iu, "live_source", side_effect=live), \
+                mock.patch.object(iu, "BLOCKED_MAX_BOOKS", budget), \
+                mock.patch.object(iu.score_blocked, "__defaults__", (budget, None)):
+            return iu.score_all(rows, NOW, **args)
+
+    def test_each_blocked_series_gets_its_own_verdict_apart_from_the_ideas(self):
+        line = 'Jack stopped it 2026-11-05: "Turn it off" (c53e21d)'
+        res = self._run(stops={"KXZZBIG": line})
+        self.assertEqual([r["series"] for r in res["rows"]], ["KXZZOPEN"])       # no reader of rows sees them
+        by = {r["series"]: r for r in res["blocked"]}
+        self.assertEqual([r["series"] for r in res["blocked"]], ["KXZZBIG", "KXZZFEED", "KXZZTINY", "KXZZDATA"])
+        self.assertEqual({r["call"] for r in res["blocked"]}, {"DON'T QUOTE"})
+        self.assertEqual(by["KXZZBIG"]["why"], "blocked in the bot; " + line)
+        self.assertEqual(by["KXZZFEED"]["why"], "on the bot's never-scan list")
+        self.assertEqual(by["KXZZBIG"]["open_call"], "PASS")                     # a one-off
+        self.assertEqual((by["KXZZFEED"]["open_call"], "a live feed settles it (ERCOT)" in
+                          by["KXZZFEED"]["open_why"]), ("PASS", True))
+        self.assertIn("under $1/day even at x3 (~$0.05/day at x1)", by["KXZZTINY"]["open_why"])
+        self.assertEqual(by["KXZZDATA"]["open_call"], "ADD WITH CARE")           # its books say so
+        self.assertEqual((by["KXZZDATA"]["x1"], by["KXZZDATA"]["x3_bar"]), (2.0, 2))   # its own books
+        self.assertEqual({s: r["x1_max"] for s, r in by.items()},                # the gap scan's: a ceiling
+                         {"KXZZBIG": True, "KXZZFEED": True, "KXZZTINY": True, "KXZZDATA": False})
+        self.assertIn("Worth at most about $1.04/day to us", iu.verdict_text(by["KXZZBIG"]))
+        self.assertIn("Worth about $2.00/day to us", iu.verdict_text(by["KXZZDATA"]))
+        self.assertEqual(sorted(t for t in self.book_reads if "OPEN" not in t),  # x1 and x3 of one series
+                         ["KXZZDATA-27NOV20-A"] * 2 + ["KXZZDATA-27NOV20-B"] * 2)
+        c = res["ctx"]["blocked"]
+        self.assertEqual((c["series"], c["pool"], c["x1"], c["books"]), (4, 1316.0, 6.09, 2))
+        self.assertFalse(any(iu.promising(r) for r in res["blocked"]))
+        own = dict(by["KXZZDATA"], owner="the bot's scan leaves these out on purpose", owner_bot=False)
+        self.assertEqual(iu.open_call(own)[0], "ADD WITH CARE")                  # that is the block itself
+        self.assertEqual(iu.open_call(dict(own, owner="the crypto fleet", owner_bot=True))[0], "DON'T QUOTE")
+
+    def test_a_series_is_read_once_a_day_and_whole_or_not_at_all(self):
+        self._run()
+        self.book_reads.clear()
+        res = self._run()                                                        # served from the cache
+        self.assertEqual([t for t in self.book_reads if "OPEN" not in t], [])
+        self.assertEqual({r["series"]: r for r in res["blocked"]}["KXZZDATA"]["open_call"], "ADD WITH CARE")
+        os.remove(self.cache)
+        rows = [self.row("KXZZDATA", 200.0, 2.4, n=2), self.row("KXZZTINY", 300.0, 5.0, n=2)]
+        res = self._run(rows=rows, budget=3)
+        by = {r["series"]: r for r in res["blocked"]}
+        self.assertEqual(by["KXZZTINY"]["open_call"], "ADD WITH CARE")           # the bigger one first
+        self.assertEqual((by["KXZZDATA"]["open_call"], by["KXZZDATA"]["open_why"]),
+                         ("", "its books are not read yet (the next pass)"))
+        self.assertEqual(res["ctx"]["blocked"]["put_off"], 1)
+        res = self._run(rows=rows, budget=3)
+        self.assertEqual({r["series"]: r["open_call"] for r in res["blocked"]},
+                         {"KXZZDATA": "ADD WITH CARE", "KXZZTINY": "ADD WITH CARE"})
+
+    def test_off_by_default_by_the_switch_and_a_failure_costs_only_itself(self):
+        self.assertNotIn("blocked", self._run(blocked=False))
+        with mock.patch.object(iu, "AUDIT_UNIVERSE", False):
+            res = self._run()
+            self.assertNotIn("blocked", res)
+            self.assertNotIn("blocked", res["ctx"])
+            self.assertEqual(iu.verdicts(["KXA"], self.dir), {})
+        with mock.patch.object(iu, "blocked_candidates", side_effect=RuntimeError("boom")):
+            res = self._run()
+        self.assertEqual((len(res["rows"]), res["blocked"]), (1, []))
+        self.assertIn("boom", res["ctx"]["blocked"]["error"])
+
+    def test_save_false_leaves_the_cache_alone(self):
+        self._run(save=False)
+        self.assertFalse(os.path.exists(self.cache))
+
+
+class VerdictTests(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.now = NOW.timestamp()
+
+    def scan(self, age_h=1.0):
+        p = os.path.join(self.dir, iu.SCAN_CACHE)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as fh:
+            pickle.dump({"at": self.now - age_h * 3600, "val": {
+                "rows": [{"series": "KXA", "pool": 348.0, "x1": 0.4, "call": "PASS", "why": "a one-off"}],
+                "blocked": [{"series": "KXB", "pool": 511.0, "x1": 1.04, "call": "DON'T QUOTE",
+                             "why": "blocked in the bot; Jack stopped it", "blocked": "blocked in the bot",
+                             "open_call": "PASS", "open_why": "someone decides it"}]}}, fh)
+
+    def test_the_scan_answers_and_the_rest_is_scored_now(self):
+        self.scan()
+        asked = []
+
+        def score(names):
+            asked.append(names)
+            return {"KXC": {"series": "KXC", "pool": 400.0, "x1": 2.0, "call": "ADD", "why": "weekly data"}}
+        v = iu.verdicts(["KXA", "KXB", "KXC", "KXD"], self.dir, self.now, score=score)
+        self.assertEqual(asked, [["KXC", "KXD"]])
+        self.assertEqual({s: x["short"] for s, x in v.items()},
+                         {"KXA": "PASS", "KXB": "blocked", "KXC": "ADD", "KXD": ""})
+        self.assertEqual(v["KXA"]["text"], "PASS: a one-off. Worth about $0.40/day to us at x1 (modelled).")
+        self.assertEqual(v["KXB"]["text"],
+                         "DON'T QUOTE: blocked in the bot; Jack stopped it. Worth about $1.04/day to us at x1 "
+                         "(modelled). If it were open: PASS, someone decides it.")
+        self.assertEqual(v["KXD"]["text"], "not scored: the scan has not reached it")
+
+    def test_an_old_scan_is_not_used_and_a_failed_score_says_so(self):
+        self.scan(age_h=iu.SCAN_MAX_AGE_H + 1)
+
+        def score(names):
+            raise RuntimeError("no network")
+        v = iu.verdicts(["KXA"], self.dir, self.now, score=score)
+        self.assertEqual(v, {"KXA": {"short": "", "text":
+                                     "not scored: scoring it now failed (RuntimeError: no network)"}})
+
+    def test_the_program_rows_carry_the_block(self):
+        progs = {"KXBLK-1-A": {"dollars_per_day": 10.0, "end": NOW}, "KXBLK-1-B": {"dollars_per_day": 5.0, "end": NOW},
+                 "KXNEW-1-A": {"dollars_per_day": 7.0, "end": NOW}, "KXOTHER-1-A": {"dollars_per_day": 7.0, "end": NOW}}
+        bot = SimpleNamespace(_blocked=lambda t: t.startswith("KXBLK"))
+        rows = {r["series"]: r for r in iu.program_rows(bot, imm, imm_quote_gaps, progs, {"KXBLK", "KXNEW"})}
+        self.assertEqual(sorted(rows), ["KXBLK", "KXNEW"])
+        self.assertEqual((rows["KXBLK"]["n"], rows["KXBLK"]["pool"], rows["KXBLK"]["reason"]), (2, 15.0, "blocklisted"))
+        self.assertEqual(rows["KXNEW"]["reason"], iu.CANDIDATE_REASON)
+        self.assertIsNone(iu.blocked_candidates(rows.values())["KXBLK"]["gap_x1"])    # nothing read yet
 
 
 class WeeklyEmailTests(unittest.TestCase):

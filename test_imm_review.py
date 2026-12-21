@@ -534,6 +534,31 @@ class CounterfactualTests(Base):
         self.assertIn("Unmeasured pool by class (R-261124-21)", md)
         self.assertIn("| blocked on purpose | 1 | $100 | none |", md)
 
+    def test_the_blocked_series_are_listed_with_their_verdicts(self):
+        # R-261220-16 (R-261201-08, open since 12/01): the pack priced none of them
+        def b(s, pool, x1, call, why="blocked in the bot"):
+            return {"series": s, "title": s.title(), "fam": "Econ", "pool": pool, "x1": x1, "why": why,
+                    "open_call": call, "open_why": "its own reason"}
+        small = [b(f"KXS{i}", 10.0, 0.5 + i / 100.0, "PASS") for i in range(12)]
+        val = {"rows": [], "ctx": {"calls": {}, "blocked": {"calls": {"PASS": 13, "ADD": 1}}},
+               "blocked": small + [b("KXBIGPOOL", 511.0, 0.01, "PASS", "blocked in the bot; Jack stopped it"),
+                                   b("KXWOULDADD", 5.0, 0.02, "ADD")]}
+        with open(os.path.join(rv.CACHE_DIR, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": 1.0, "val": val}, fh)
+        cf = rv.sec_counterfactual(DAY)
+        bl = cf["blocked_scored"]
+        self.assertEqual((bl["series"], bl["pool"]), (14, 636.0))
+        got = [x["series"] for x in bl["rows"]]
+        self.assertEqual(len(got), rv.BLOCKED_TOP + 2)                     # the top, the big pool, the ADD
+        self.assertEqual(got[0], "KXS11")
+        self.assertTrue({"KXBIGPOOL", "KXWOULDADD"} <= set(got))
+        md = rv.render_evidence({"day": DAY.isoformat(), "window_et": ["a", "b"], "generated": 0, "counterfactual": cf})
+        self.assertIn("Blocked on purpose, scored too (R-261220-16): 14 paying series", md)
+        self.assertIn('- KXBIGPOOL "Kxbigpool" (Econ): pool $511/day, x1 now $0.01/day; blocked in the bot; '
+                      'Jack stopped it; if open: PASS - its own reason', md)
+        self.assertIsNone(rv.blocked_scored({"rows": []}))                 # a scan with none: no block
+        self.assertEqual(rv.blocked_scored({"ctx": {"blocked": {"error": "x"}}}), {"error": "x"})
+
     def test_floor_misses_split_forced_and_cost(self):
         # R-261124-23: misses split by whether the bot quoted them to the end, the
         # wave that forced them, what they cost and the size they needed
