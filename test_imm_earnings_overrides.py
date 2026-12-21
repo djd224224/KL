@@ -844,7 +844,9 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
                      "  KXENDORSEAOCSEN $351/day pool", "  KXSTEAMTOPSELLER $347/day pool",
                      "  KXGFBESTMABANK $320/day pool", ""], [])
         feed.delta_for_email = delta
-        rc, last = self._run()
+        # no verdict read: the email as it was before 12/21
+        with mock.patch.object(ieo, "enrol_verdicts", side_effect=RuntimeError("no scan")):
+            rc, last = self._run()
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.mails), 1)
         self.assertEqual(self.mails[0][0],
@@ -853,6 +855,31 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
                          "KXSTEAMTOPSELLER $347/day, KXGFBESTMABANK $320/day")
         # the morning email's tallies count the findings, not the lines
         self.assertTrue(last["tallies"].endswith(", audit 4 new"), last["tallies"])
+
+    def test_each_new_paying_family_carries_the_scans_verdict(self):
+        # review R-261220-16 (Jack 2026-12-21: "yes, do all three"): the mail named
+        # KXVENUEPERFORM's $511/day pool and not that Jack had turned it off
+        feed = sys.modules["imm_feed_audit"]
+
+        def delta(client=None, save_state=True, found=None):
+            found.update(unearnable=[], absent=[], families=[("KXVENUEPERFORM", 511.0), ("KXUNSEC", 348.0)])
+            return (["FEED AUDIT — new paying families NOT in the allowlist:",
+                     "  KXVENUEPERFORM           $511/day pool", "  KXUNSEC                  $348/day pool",
+                     ""], [])
+        feed.delta_for_email = delta
+        said = {"KXVENUEPERFORM": {"short": "blocked", "text": "DON'T QUOTE: Jack stopped it."},
+                "KXUNSEC": {"short": "", "text": "not scored: the scan has not reached it"}}
+        with mock.patch.object(ieo, "enrol_verdicts", return_value=said) as ev:
+            rc, last = self._run()
+        self.assertEqual(rc, 0)
+        ev.assert_called_once_with(["KXVENUEPERFORM", "KXUNSEC"])
+        self.assertEqual(self.mails[0][0], "IMM overrides ACTION: 2 new paying families not enrolled: "
+                                           "KXVENUEPERFORM $511/day (blocked), KXUNSEC $348/day")
+        self.assertEqual(last["action_lines"][1:5],
+                         ["  KXVENUEPERFORM           $511/day pool", "      DON'T QUOTE: Jack stopped it.",
+                          "  KXUNSEC                  $348/day pool",
+                          "      not scored: the scan has not reached it"])
+        self.assertTrue(last["tallies"].endswith(", audit 2 new"), last["tallies"])
 
     def test_action_subject_words(self):
         self.assertEqual(ieo.action_subject(), "")

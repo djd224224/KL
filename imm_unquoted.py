@@ -60,13 +60,32 @@ against" -- and the family watch's quote_call words):
 Worth adding (promising) = ADD or ADD WITH CARE on PROMISING_MIN_X3 $/day or
 more at x3. A call is advice: nothing here enrolls anything.
 
+THE BLOCKED SERIES (review R-261220-16; Jack 2026-12-21: "yes, do all three", the
+third "make the scan score blocked series and show its verdicts in the enrolment
+email"). The rows above are only the "not in allowlist" ones, so a paying series
+the bot blocks (blocklisted, frozen, on the open-scan exclusion list) had no
+verdict anywhere, and the 06:45 ACTION email named KXVENUEPERFORM's $511/day pool
+with nothing to act on. score_all(blocked=True) scores them too, into their own
+list ("blocked"), so no reader of "rows" sees one as an idea. Each carries
+"blocked" (why it is out, with Jack's dated word), the call DON'T QUOTE, and
+"open_call" / "open_why": what the rules above would say were it not blocked.
+Books are read only where that could turn on them (at most BLOCKED_MAX_BOOKS a
+pass, each series once a BLOCKED_TTL_DAYS); the rest keep the gap scan's own x1,
+which screens no market out, so it is a ceiling ("x1_max"). verdicts() gives one line a series to
+the overrides ACTION email; `python imm_unquoted.py --series KXA,KXB` scores the
+named ones now. IMM_UNQUOTED_AUDIT_UNIVERSE=0 turns all of it off.
+
 Read-only against the live system: the offline bot never runs a cycle,
 places or cancels anything, or saves its state.
 """
 
+import argparse
 import json
 import os
+import pickle
 import re
+import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
@@ -100,6 +119,17 @@ TAPE_PASS_C = float(os.environ.get("IMM_UNQUOTED_TAPE_PASS_C", "-5.0"))
 TAPE_MIN_X3 = PROMISING_MIN_X3
 META_TTL_DAYS = 7.0
 TAPE_CACHE_NAME = "unquoted_tape.json"
+
+# THE BLOCKED SERIES (module doc). The gap scan's reason -> why it is out, in words.
+AUDIT_UNIVERSE = os.environ.get("IMM_UNQUOTED_AUDIT_UNIVERSE", "1") != "0"
+BLOCK_WORDS = (("blocklisted", "blocked in the bot"), ("frozen", "frozen in the bot"),
+               ("excluded family", "on the bot's never-scan list"))
+BLOCKED_MAX_BOOKS = int(os.environ.get("IMM_UNQUOTED_BLOCKED_BOOKS", "120"))
+BLOCKED_TTL_DAYS = float(os.environ.get("IMM_UNQUOTED_BLOCKED_TTL_DAYS", "1.0"))
+SCAN_CACHE = os.path.join("dashboard", "cache", "api_unquoted.pkl")   # under STATUS_DIR
+SCAN_MAX_AGE_H = 12.0          # an older scan names no verdict: verdicts() scores the series now
+SCORE_NOW_SECS = 240           # ... in its own process, at most this long
+SCORE_NOW_BOOKS = 80
 
 # the bot's screens that mean "cannot quote it now" (imm_quote_gaps.DEAD_REASONS)
 _DEAD = frozenset(("cutoff", "no_event_window", "closing", "program_over", "no_target",
@@ -142,9 +172,32 @@ def _ts(s) -> Optional[float]:
 def candidates(gap_rows) -> Dict[str, dict]:
     """{series: {"series", "events", "n", "pool", "end", "title"}} from the
     gap rows marked CANDIDATE_REASON; events biggest pool first."""
+    return _by_series(gap_rows, lambda reason: reason == CANDIDATE_REASON)
+
+
+def block_of(reason) -> str:
+    """Why the bot keeps a gap row's market out on purpose, in words, or ''."""
+    reason = str(reason or "")
+    return next((w for k, w in BLOCK_WORDS if k in reason), "")
+
+
+def blocked_candidates(gap_rows) -> Dict[str, dict]:
+    """candidates() for the rows the bot blocks on purpose (BLOCK_WORDS), each
+    with "blocked" (why, in words) and "gap_x1": the gap scan's own $/day at x1
+    over the series' blocked markets, or None when it read none of them."""
+    out = _by_series(gap_rows, lambda reason: bool(block_of(reason)))
+    for s, rec in out.items():
+        mine = [r for r in gap_rows if str(r.get("series") or "") == s and block_of(r.get("reason"))]
+        rec["blocked"] = block_of(max(mine, key=lambda r: _f(r.get("pool"))).get("reason"))
+        read = [r for r in mine if _f(r.get("n_est")) > 0]
+        rec["gap_x1"] = round(sum(_f(r.get("est")) for r in read), 2) if read else None
+    return out
+
+
+def _by_series(gap_rows, take: Callable[[str], bool]) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
     for r in gap_rows or []:
-        if str(r.get("reason") or "") != CANDIDATE_REASON:
+        if not take(str(r.get("reason") or "")):
             continue
         s = str(r.get("series") or "")
         if not s:
@@ -838,18 +891,139 @@ def watch_status(series: str, state: dict, alerts: Dict[str, dict], x1: float) -
 # The pass
 # ----------------------------------------------------------------------------
 
+def open_call(row: dict) -> Tuple[str, str]:
+    """(call, why) for a blocked series were it not blocked: call_for on its own
+    numbers. Before its books are read, a call no book can change (its owner, a
+    live feed, insiders, a one-off) is made on the title and the record alone;
+    ("", why) when it needs books it does not have yet."""
+    # an "owner" that is no other bot of Jack's is itself a block (the never-scan list)
+    row = dict(row, stop="", owner=row.get("owner") if row.get("owner_bot") else "")
+    if "x3_bar" in row:
+        return call_for(row)
+    pre = call_for(dict(row, scored=1, quotable=1, x3_bar=1))
+    if pre[0] not in PROMISING_CALLS:
+        return pre
+    x1 = row.get("x1")
+    if x1 is not None and x1 * MULTS[-1] < PROMISING_MIN_X3:
+        return "PASS", (f"worth under ${PROMISING_MIN_X3:,.0f}/day even at x{MULTS[-1]:g} "
+                        f"(~${x1:,.2f}/day at x1)")
+    return "", "its books are not read yet (the next pass)"
+
+
+def score_blocked(gap_rows, bot, imm, gaps_mod, build_meta, programs: dict, by_ev: dict,
+                  cache: dict, reads, now: datetime, max_books: int = BLOCKED_MAX_BOOKS,
+                  tape_budget: Optional[int] = None) -> Tuple[List[dict], dict]:
+    """(rows, stats) for THE BLOCKED SERIES (module doc), biggest pool first."""
+    now_ts = now.timestamp()
+    rows = blocked_candidates(gap_rows)
+    kept = cache.setdefault("blocked", {})
+    fw = _watch_rules()
+    stops, stop_errors = jack_stops(rows)
+    for e in stop_errors:
+        imm.log(f"[UNQUOTED] ! Jack's dated stops not read (blocked series): {e}")
+    holds = info_holds(imm, rows)
+    figs = ("x1", "x3", "x1_total", "x3_total", "x1_bar", "x3_bar", "quotable", "screens",
+            "unreadable", "bar", "unread", "scored", "undated")
+    for s, r in rows.items():
+        meta = series_meta(s, cache, reads, now_ts, imm)
+        r["title"] = meta.get("title") or r.get("title") or s
+        r["category"], r["frequency"] = meta.get("category", ""), meta.get("frequency", "")
+        r["sources"], r["live"] = meta.get("sources") or [], meta.get("live") or ""
+        r["owner"], r["owner_bot"] = fw.owner_of(s)
+        r["stop"], r["info_hold"] = stops.get(s, ""), holds.get(s, "")
+        r["tape"], r["x1"] = cache["tape"].get(s), r["gap_x1"]
+
+    def _wants_books(s: str) -> bool:
+        return rows[s]["gap_x1"] is None or open_call(rows[s])[0] == ""
+
+    want = [s for s in rows if _wants_books(s)]
+    age = lambda s: now_ts - _f((kept.get(s) or {}).get("at"))
+    due = [s for s in want if age(s) >= BLOCKED_TTL_DAYS * 86400
+           or (kept.get(s) or {}).get("events") != rows[s]["events"]]
+    due.sort(key=lambda s: (s in kept, -_f(rows[s]["gap_x1"]), -rows[s]["pool"]))   # never read first
+    books, put_off = 0, 0
+    tks = {s: sorted((t for ev in rows[s]["events"] for t in by_ev.get(ev, [])),
+                     key=lambda t: -_f(programs[t].get("dollars_per_day"))) for s in due}
+    for s in due:
+        if books and books + len(tks[s]) > max_books or books >= max_books:
+            put_off += 1                              # whole series only, the next pass's
+            continue
+        imm.ensure_family_override(s)
+        details = gaps_mod.bulk_market_details(getattr(bot, "client", None), tks[s]) if tks[s] else {}
+        markets, unread = [], 0
+        for t in tks[s]:
+            m = details.get(t)
+            if not m or m.get("status") not in ("active", "open"):
+                continue
+            try:
+                x = score_market(bot, imm, build_meta, t, programs[t], m, now, read_book=books < max_books)
+            except Exception as e:  # noqa: BLE001 -- one market must not cost the rest
+                imm.log(f"[UNQUOTED] ! {t} (blocked) not scored: {e!r}")
+                continue
+            if x.get("skipped"):
+                unread += 1
+            elif not x["screen"]:
+                books += 1
+            markets.append(x)
+        bar = float(imm.floor_bar_dollars(s, False))
+        fig = dict(roll_up(markets, int(imm.event_top_n_for(s) or 0), bar), bar=bar, unread=unread,
+                   scored=len(markets), undated=bool(markets) and all(x.get("cutoff") is None for x in markets))
+        fig["screens"] = dict(fig["screens"])
+        kept[s] = {"at": now_ts, "events": rows[s]["events"], "fig": fig}
+    for s in list(kept):
+        if s not in rows:
+            del kept[s]
+    for s in want:
+        fig = (kept.get(s) or {}).get("fig")
+        if fig:
+            rows[s].update({k: fig.get(k) for k in figs})
+            rows[s]["scored_at"] = kept[s]["at"]
+    for r in rows.values():                           # the gap scan's figure screens nothing out:
+        r["x1_max"] = "x3_bar" not in r               # a market past its cutoff counts, so a ceiling
+    tapes = 0
+    for s in sorted(want, key=lambda s: -_f(rows[s].get("x3"))):
+        r = rows[s]
+        if "x3_bar" not in r or (r["tape"] and now_ts - _f(r["tape"].get("at")) < TAPE_TTL_DAYS * 86400):
+            continue
+        if open_call(dict(r, tape=None))[0] not in PROMISING_CALLS or _f(r.get("x3")) < TAPE_MIN_X3:
+            continue
+        if tape_budget is not None and tapes >= tape_budget:
+            break
+        try:
+            tp = tape_read(s, now, imm, reads)
+        except Exception as e:  # noqa: BLE001
+            imm.log(f"[UNQUOTED] ! tape {s} (blocked) unreadable: {e!r}")
+            continue
+        tp["at"] = now_ts
+        cache["tape"][s] = r["tape"] = tp
+        tapes += 1
+    out = []
+    for s, r in rows.items():
+        r["open_call"], r["open_why"] = open_call(r)
+        r["call"] = "DON'T QUOTE"
+        r["why"] = r["blocked"] + (f"; {r['stop']}" if r["stop"] else "")
+        r["needs"], r["partial"] = "", bool(r.get("unread"))
+        out.append(r)
+    out.sort(key=lambda r: -r["pool"])
+    return out, {"series": len(out), "pool": round(sum(r["pool"] for r in out), 2),
+                 "x1": round(sum(_f(r.get("x1")) for r in out), 2), "books": books, "tape_reads": tapes,
+                 "put_off": put_off, "calls": dict(Counter(r["open_call"] or "not read yet" for r in out))}
+
+
 def score_all(gap_rows, now: Optional[datetime] = None, imm=None, gaps_mod=None,
               bot=None, reads=None, max_books: Optional[int] = None,
               cache_path: Optional[str] = None, tape_budget: Optional[int] = None,
               watch_state_path: Optional[str] = None, watch_log_path: Optional[str] = None,
-              build_meta=None) -> dict:
+              build_meta=None, blocked: bool = False, save: bool = True) -> dict:
     """Score every CANDIDATE_REASON series of the gap rows. Returns {"rows":
     [one dict per series, by x1 $/day], "enrolled": [series the bot allows
     now], "ctx": {...}}. `max_books` bounds the book reads (biggest pools
     first; a market not reached leaves its series "partial"), `tape_budget`
     the series whose tape may be read this pass (None = all that need it);
-    the cache at `cache_path` keeps series records and tapes between passes.
-    The watch paths default to the bot's STATUS_DIR files."""
+    the cache at `cache_path` keeps series records and tapes between passes
+    (`save` False reads it and leaves it alone). The watch paths default to the
+    bot's STATUS_DIR files. `blocked` adds "blocked" and ctx["blocked"]: THE
+    BLOCKED SERIES (module doc), with the tape reads the first list left over."""
     t0 = time.time()
     now = now or datetime.now(timezone.utc)
     now_ts = now.timestamp()
@@ -955,7 +1129,18 @@ def score_all(gap_rows, now: Optional[datetime] = None, imm=None, gaps_mod=None,
         cache["tape"][s] = tp
         rows[s]["tape"], rows[s]["tape_stale"] = tp, False
         tape_reads += 1
-    save_cache(cache_path, cache)
+    out_blocked: List[dict] = []
+    blocked_ctx: Optional[dict] = None
+    if blocked and AUDIT_UNIVERSE:
+        try:
+            out_blocked, blocked_ctx = score_blocked(
+                gap_rows, bot, imm, gaps_mod, build_meta, programs, by_ev, cache, reads, now,
+                tape_budget=None if tape_budget is None else max(0, tape_budget - tape_reads))
+        except Exception as e:  # noqa: BLE001 -- the first list stands whatever this one does
+            imm.log(f"[UNQUOTED] ! blocked series not scored: {e!r}")
+            blocked_ctx = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+    if save:
+        save_cache(cache_path, cache)
     # what the family watch has already sent
     status_dir = getattr(imm, "STATUS_DIR", "")
     try:
@@ -982,6 +1167,152 @@ def score_all(gap_rows, now: Optional[datetime] = None, imm=None, gaps_mod=None,
            "tape_reads": tape_reads, "tape_pending": max(0, len(need) - tape_reads),
            "enrolled": len(enrolled), "secs": round(time.time() - t0, 1),
            "calls": dict(Counter(r["call"] for r in out))}
+    if blocked_ctx is not None:
+        ctx["blocked"] = blocked_ctx
     imm.log(f"[UNQUOTED] scored {len(out)} series ({books} books, {tape_reads} tapes, "
-            f"{len(enrolled)} enrolled since the gap list) in {ctx['secs']}s")
-    return {"rows": out, "enrolled": sorted(enrolled), "ctx": ctx}
+            f"{len(enrolled)} enrolled since the gap list) in {ctx['secs']}s"
+            + (f"; blocked: {blocked_ctx}" if blocked_ctx is not None else ""))
+    res = {"rows": out, "enrolled": sorted(enrolled), "ctx": ctx}
+    if blocked_ctx is not None:
+        res["blocked"] = out_blocked
+    return res
+
+
+# ----------------------------------------------------------------------------
+# One line a series: the overrides ACTION email's verdicts
+# ----------------------------------------------------------------------------
+
+def price_90d(rows: List[dict], status_dir: str, now_ts: float) -> None:
+    """Each row's "x1_90d": its x1 over the next 90 days' listed pool, as the
+    daily review prices it (imm_program_life; MODELLED). None when unknown."""
+    import imm_program_life as pl
+    try:
+        lives, _err = pl.life_for([r["series"] for r in rows],
+                                  os.path.join(status_dir, pl.FILE_NAME), now_ts)
+    except Exception:  # noqa: BLE001 -- a figure left out, never a lost verdict
+        lives = {}
+    for r in rows:
+        try:
+            life = pl.with_scan(lives.get(r["series"]), r.get("pool"), r.get("end"), now_ts)
+            r["x1_90d"] = pl.value(r.get("x1"), r.get("pool"), life, now_ts).get("x1_90d") if lives else None
+        except Exception:  # noqa: BLE001
+            r["x1_90d"] = None
+
+
+def verdict_text(r: dict) -> str:
+    """The scan's word on a series in one line: the call, why, and what it is
+    worth to us (MODELLED); for a blocked one also what its own numbers say."""
+    x1, fwd = r.get("x1"), r.get("x1_90d")
+    worth = ("" if x1 is None else f" Worth {'at most ' if r.get('x1_max') else ''}about ${x1:,.2f}/day to us at x1"
+             + (f", ${fwd:,.2f}/day over the next 90 days" if fwd is not None else "") + " (modelled).")
+    if r.get("blocked"):
+        own = f"{r['open_call']}, {r['open_why']}" if r.get("open_call") else r.get("open_why") or "not read"
+        return f"{r['call']}: {r['why']}.{worth} If it were open: {own}."
+    return f"{r['call']}: {r['why']}.{worth}"
+
+
+def _scan_rows(status_dir: str, now_ts: float) -> Dict[str, dict]:
+    """{series: row} of the dashboard's last scan, {} when missing or over
+    SCAN_MAX_AGE_H old. A series on both lists reads as the blocked one."""
+    try:
+        with open(os.path.join(status_dir, SCAN_CACHE), "rb") as fh:
+            d = pickle.load(fh) or {}
+    except Exception:  # noqa: BLE001 -- a cache another process writes
+        return {}
+    if now_ts - _f(d.get("at")) > SCAN_MAX_AGE_H * 3600:
+        return {}
+    v = d.get("val") or {}
+    return {r["series"]: dict(r) for r in (v.get("rows") or []) + (v.get("blocked") or [])
+            if isinstance(r, dict) and r.get("series")}
+
+
+def score_now(series: List[str]) -> Dict[str, dict]:
+    """{series: row} scored now by this file in a process of its own (the
+    launcher's env, and no second bot in the caller's memory)."""
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), "--series", ",".join(series), "--json"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=SCORE_NOW_SECS, cwd=os.path.dirname(os.path.abspath(__file__)))
+    if p.returncode != 0:
+        raise RuntimeError(f"rc {p.returncode}: {(p.stderr or '').strip()[-160:]}")
+    return {r["series"]: r for r in json.loads(p.stdout.strip().splitlines()[-1])}
+
+
+def verdicts(series, status_dir: str, now_ts: Optional[float] = None,
+             score: Optional[Callable[[List[str]], Dict[str, dict]]] = score_now) -> Dict[str, dict]:
+    """{series: {"short", "text"}} for the named series: the dashboard's last
+    scan, else scored now. A series neither gives says so. Never raises."""
+    names = list(dict.fromkeys(series or []))
+    if not AUDIT_UNIVERSE or not names:
+        return {}
+    now_ts = time.time() if now_ts is None else now_ts
+    rows = {s: r for s, r in _scan_rows(status_dir, now_ts).items() if s in names}
+    left, why = [s for s in names if s not in rows], "the scan has not reached it"
+    if left and score is not None:
+        try:
+            rows.update({s: r for s, r in score(left).items() if s in left})
+        except Exception as e:  # noqa: BLE001
+            why = f"scoring it now failed ({type(e).__name__}: {str(e)[:120]})"
+    price_90d(list(rows.values()), status_dir, now_ts)
+    return {s: ({"short": "blocked" if rows[s].get("blocked") else rows[s]["call"],
+                 "text": verdict_text(rows[s])} if s in rows
+                else {"short": "", "text": f"not scored: {why}"}) for s in names}
+
+
+def program_rows(bot, imm, gaps_mod, programs: dict, names) -> List[dict]:
+    """The gap scan's rows for the named series, off the programs feed alone (no
+    estimate): what score_all needs for a series that scan has not seen."""
+    out: Dict[str, dict] = {}
+    for t, info in programs.items():
+        s = imm.series_of(t)
+        if s not in names or _f(info.get("dollars_per_day")) <= 0:
+            continue
+        if bot._blocked(t):
+            reason = "blocklisted"
+        else:
+            reason = gaps_mod.outside_reason(imm.scan_universe_reason(t) or "", s)
+        ev = t.rsplit("-", 1)[0]
+        r = out.setdefault(ev, {"event": ev, "series": s, "n": 0, "n_est": 0, "pool": 0.0,
+                                "est": None, "end": None, "reason": reason, "title": ""})
+        r["n"] += 1
+        r["pool"] += _f(info.get("dollars_per_day"))
+        end = info.get("end")
+        if end is not None:
+            r["end"] = max(r["end"] or 0.0, end.timestamp())
+    return list(out.values())
+
+
+def main(argv: Optional[list] = None) -> int:
+    ap = argparse.ArgumentParser(description="Score the named series now (read-only): the scan's call, "
+                                             "why, and what each is worth to us at x1 (modelled).")
+    ap.add_argument("--series", required=True, help="comma-separated series tickers")
+    ap.add_argument("--json", action="store_true", help="the scored rows as JSON on the last line")
+    ap.add_argument("--books", type=int, default=SCORE_NOW_BOOKS, help="book reads, at most")
+    a = ap.parse_args(argv)
+    names = [s.strip().upper() for s in a.series.split(",") if s.strip()]
+    import imm_quote_gaps as gaps_mod   # the launcher env, then incentive_mm
+    import incentive_mm as imm
+    reads = Reads()
+    reload_allowance(imm)
+    bot = offline_bot(imm, PublicBooks(imm.build_client(), reads.book))
+    programs = bot.fetch_programs() or {}
+    bot.fetch_programs = lambda: programs
+    res = score_all(program_rows(bot, imm, gaps_mod, programs, set(names)), imm=imm, gaps_mod=gaps_mod,
+                    bot=bot, reads=reads, max_books=a.books, tape_budget=3, blocked=True, save=False,
+                    cache_path=os.path.join(imm.STATUS_DIR, os.path.dirname(SCAN_CACHE), TAPE_CACHE_NAME))
+    rows = res["rows"] + (res.get("blocked") or [])
+    if a.json:
+        print("\n" + json.dumps(rows, default=str))
+        return 0
+    price_90d(rows, imm.STATUS_DIR, time.time())
+    for r in rows:
+        print(f"{r['series']} ${r['pool']:,.0f}/day pool -- {verdict_text(r)}".encode("ascii", "replace").decode())
+    for s in names:
+        if s in res["enrolled"]:
+            print(f"{s}: the bot allows it already")
+        elif s not in {r["series"] for r in rows}:
+            print(f"{s}: nothing pays it now")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

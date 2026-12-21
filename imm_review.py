@@ -3099,6 +3099,10 @@ def sec_counterfactual(day: date) -> dict:
         urows = [r for r in uval.get("rows") or [] if isinstance(r, dict)]
         out["not_enrolled_as_of"] = unq.get("at")
         out["not_enrolled_calls"] = (uval.get("ctx") or {}).get("calls")
+        try:
+            out["blocked_scored"] = blocked_scored(uval)
+        except Exception as ex:                  # a report section, never a crash
+            out["blocked_scored"] = {"error": f"{type(ex).__name__}: {ex}"}
     # each miss priced over its programs' life, and the not-enrolled list ranked so (12/05)
     try:
         out["program_life"] = attach_program_life(out, rows, urows if isinstance(uval, dict) else None)
@@ -3242,6 +3246,35 @@ def _not_enrolled_row(r: dict, life: Optional[dict], now_ts: float) -> dict:
         x["life_txt"] = pl.text(life, now_ts, r.get("x1"), r.get("pool"))
         x["life_flags"] = pl.reasons(life, now_ts)
     return x
+
+
+BLOCKED_BIG_POOL = 300.0     # the feed audit's own bar (imm_feed_audit.NEW_FAMILY_MIN_DPD)
+BLOCKED_TOP = 8
+
+
+def blocked_scored(uval: dict, now_ts: Optional[float] = None) -> Optional[dict]:
+    """The paying series the bot blocks on purpose, as the not-enrolled scan scored
+    them (imm_unquoted's THE BLOCKED SERIES; R-261220-16, open as R-261201-08 since
+    12/01): the totals, and a row for each pool the overrides ACTION email would
+    name (BLOCKED_BIG_POOL $/day), each one its own numbers would ADD, and the top
+    BLOCKED_TOP by x1 over the next 90 days. None when the scan scored none."""
+    rows = [r for r in uval.get("blocked") or [] if isinstance(r, dict) and r.get("series")]
+    ctx = (uval.get("ctx") or {}).get("blocked") or {}
+    if not rows:
+        return {"error": ctx["error"]} if ctx.get("error") else None
+    import imm_unquoted as iu
+    now_ts = time.time() if now_ts is None else now_ts
+    rows = [dict(r) for r in rows]
+    iu.price_90d(rows, STATUS_DIR, now_ts)
+    worth = lambda r: -_f(r.get("x1_90d") if r.get("x1_90d") is not None else r.get("x1"))
+    top = {r["series"] for r in sorted(rows, key=worth)[:BLOCKED_TOP]}
+    keep = [r for r in rows if r["series"] in top or _f(r.get("pool")) >= BLOCKED_BIG_POOL
+            or str(r.get("open_call") or "").startswith("ADD")]
+    return {"series": len(rows), "pool": round(sum(_f(r.get("pool")) for r in rows), 2),
+            "x1": round(sum(_f(r.get("x1")) for r in rows), 2), "calls": ctx.get("calls"),
+            "rows": [{k: r.get(k) for k in ("series", "fam", "pool", "x1", "x1_90d", "x3", "why",
+                                            "open_call", "open_why", "tape_txt", "x1_max")}
+                     | {"title": (r.get("title") or "")[:60]} for r in sorted(keep, key=worth)]}
 
 
 def attach_program_life(cf: dict, gap_rows: List[dict], urows: Optional[List[dict]],
@@ -13647,6 +13680,20 @@ def _ev_counterfactual(ev: dict, a) -> None:
                 a(f"  - program:{_ends_txt({'end': x['end']}, as_of)} (its history is unknown)")
             if x.get("life_flags"):
                 a(f"  - SHORT-LIVED: {'; '.join(x['life_flags'])}")
+    bl = cf.get("blocked_scored") or {}
+    if bl.get("error"):
+        a(f"\nBlocked series: not scored this run ({bl['error']})")
+    elif bl.get("rows"):
+        a(f"\nBlocked on purpose, scored too (R-261220-16): {bl['series']} paying series, pool "
+          f"{usd0(bl['pool'], False)}/day, worth at most {usd(bl['x1'], False)}/day to us at x1 in all (MODELLED). Were they "
+          f"open, the calls would be {bl.get('calls')}. They stay blocked: a re-open is Jack's call, naming the stop. "
+          f"Listed: pools of {usd0(BLOCKED_BIG_POOL, False)}/day and up, any ADD, and the top {BLOCKED_TOP} by x1 90d:")
+        for x in bl["rows"]:
+            fwd = f", x1 90d {usd(x['x1_90d'], False)}/day" if x.get("x1_90d") is not None else ""
+            cap = "at most " if x.get("x1_max") else ""
+            worth = f"x1 now {cap}{usd(x['x1'], False)}/day{fwd}" if x.get("x1") is not None else "x1 not read"
+            a(f"- {x['series']} \"{x.get('title') or ''}\" ({x.get('fam')}): pool {usd0(x.get('pool'), False)}/day, "
+              f"{worth}; {x.get('why')}; if open: {x.get('open_call') or 'not read yet'} - {x.get('open_why')}")
     if cf.get("config_gaps"):
         a("\nConfig gaps (standing down, fail closed):")
         for x in cf["config_gaps"]:

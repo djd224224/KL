@@ -3009,6 +3009,7 @@ def main(argv=None) -> int:
     except Exception as e:               # noqa: BLE001 — task must not die
         fa_act, fa_inf = [], [f"feed-audit FAILED this run: {e}"]
         log(f"! feed audit failed: {e}")
+    fa_act = with_verdicts(fa_act, fa_found)
     act += fa_act
     inf += fa_inf
 
@@ -3083,6 +3084,37 @@ def _n_found(found: dict) -> int:
     return sum(len((found or {}).get(k) or []) for k in ("unearnable", "absent", "families"))
 
 
+def enrol_verdicts(series) -> dict:
+    """imm_unquoted.verdicts for the feed audit's new paying families."""
+    import imm_unquoted
+    return imm_unquoted.verdicts(series, imm.STATUS_DIR)
+
+
+def with_verdicts(act, found) -> list:
+    """The feed audit's action lines with the scan's verdict under each new
+    paying family (review R-261220-16; Jack 2026-12-21: "yes, do all three", the
+    third "show its verdicts in the enrolment email"): the email named
+    KXVENUEPERFORM's $511/day pool and not that Jack had turned it off on 11/05.
+    found["verdicts"] gets each one's short word for the subject. The lines come
+    back as they were when no verdict can be read."""
+    fams = [s for s, _d in (found or {}).get("families") or []]
+    if not fams:
+        return act
+    try:
+        said = enrol_verdicts(fams)
+    except Exception as e:               # noqa: BLE001 -- the alert goes out without it
+        log(f"! enrolment verdicts not read: {type(e).__name__}: {e}")
+        return act
+    found["verdicts"] = {s: v.get("short") or "" for s, v in said.items()}
+    out = []
+    for ln in act:
+        out.append(ln)
+        s = (ln.split() or [""])[0]
+        if s in said and ln.startswith("  ") and "/day pool" in ln:
+            out.append(f"      {said[s]['text']}")
+    return out
+
+
 def _names(xs, n=3) -> str:
     xs = list(xs)
     return ", ".join(xs[:n]) + (f" +{len(xs) - n} more" if len(xs) > n else "")
@@ -3125,8 +3157,10 @@ def action_subject(read_err="", stale_open=(), conflicts=(), unresolved=(),
                      + _names(found["absent"]))
     if fams:
         n = len(fams)
+        said = found.get("verdicts") or {}
         parts.append(f"{n} new paying famil{'y' if n == 1 else 'ies'} not enrolled: "
-                     + _names(f"{s} ${d:,.0f}/day" for s, d in fams))
+                     + _names(f"{s} ${d:,.0f}/day" + (f" ({said[s]})" if said.get(s) else "")
+                              for s, d in fams))
     return "; ".join(parts)
 
 

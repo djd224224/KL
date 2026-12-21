@@ -2783,8 +2783,9 @@ def fetch_unquoted(gaps, imm, now_utc, rows):
         raise RuntimeError("no gap list to score yet")
     res = iu.score_all(rows, now_utc, imm=imm, gaps_mod=gaps, max_books=UNQUOTED_MAX_BOOKS,
                        cache_path=os.path.join(CACHE_DIR, iu.TAPE_CACHE_NAME),
-                       tape_budget=UNQUOTED_TAPE_SERIES)
-    for r in res["rows"]:
+                       tape_budget=UNQUOTED_TAPE_SERIES,
+                       blocked=True)        # their own list: the overrides email and the review read it
+    for r in res["rows"] + (res.get("blocked") or []):
         r["fam"] = family_of(r["series"], r.get("category") or "")[0]
         r["tape_c"] = iu.tape_cents(r.get("tape"))
         r["tape_txt"] = iu.tape_text(r.get("tape"))
