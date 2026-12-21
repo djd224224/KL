@@ -4184,8 +4184,11 @@ def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
     _asf = astest_family(series)
     if _asf is not None:
         # (a first-week streams event before release: room for every
-        # programmed strike's whole ladder, album_event_room, 2026-12-03)
-        return max(astest_knob(_asf, "EVENT_CAP"),
+        # programmed strike's whole ladder, album_event_room, 2026-12-03; a
+        # member with its own event cap takes that in place of the family's,
+        # ASTEST_EVENT_CAP_SERIES, 2026-12-21)
+        _own_cap = globals().get("ASTEST_EVENT_CAP_SERIES", {}).get(series)
+        return max(_own_cap if _own_cap else astest_knob(_asf, "EVENT_CAP"),
                    globals().get("album_event_room", lambda e: 0.0)(event_ticker)), True
     # the YouTube #1 leader-bid pilot (2026-10-14): YT1_EVENT_CAP net per event
     if series == globals().get("YT1_SERIES") and globals().get("YT1_ENABLE"):
@@ -18639,6 +18642,39 @@ ASTEST_MLB_UNTIL_TS = ASTEST_MLB_UNTIL.timestamp() if ASTEST_MLB_UNTIL else floa
 ASTEST_MLB_SIZE_MULT = max(0.0, _env_float("IMM_ASTEST_MLB_SIZE_MULT", 3.0))
 ASTEST_MLB_MAX_POSITION = _env_float("IMM_ASTEST_MLB_MAX_POSITION", 50.0 * ASTEST_MLB_SIZE_MULT)
 ASTEST_MLB_EVENT_CAP = _env_float("IMM_ASTEST_MLB_EVENT_CAP", 150.0 * ASTEST_MLB_SIZE_MULT)
+
+
+# A MEMBER'S OWN EVENT CAP (Jack 2026-12-21: "Raise event cap to 2k instead of
+# 900", on the pardon market's first night). An AS-test family's event cap is
+# one number for every member (the nights family's: 150 x its size, 900 at x6),
+# and an event's markets share it. KXTRUMPPARDON is ONE event of 23 programmed
+# names: on 12/21 00-07 ET its 21 quoted markets each rested 42 a side (900 /
+# 21) against a 1,000 target and the night earned $2.49 [MODELLED], where the
+# night scan, which prices each market at the family's size and reads no event
+# cap, had said $26.33. A series named here takes its own event cap, in
+# contracts net an event, IN PLACE OF its family's (higher or lower); every
+# other member keeps the family's, and the family's per-market cap, window,
+# $100 day halt, fill pause and burst breaker are unchanged. At 2,000 the
+# pardon event's 21 markets rest about 95 a side.
+# BACK OUT: IMM_ASTEST_EVENT_CAP_SERIES="" in the launcher (every member on its
+# family's cap again), then restart_imm.ps1 -Task. A bad item raises at start:
+# a cap never loads half.
+def _parse_series_contracts(spec: str, name: str) -> Dict[str, float]:
+    """{"SERIES": contracts} of "SERIES:N,...": over 0, at most 10,000."""
+    out: Dict[str, float] = {}
+    for part in (spec or "").split(","):
+        if not part.strip():
+            continue
+        ser, n = part.split(":")
+        v = float(n)
+        if not ser.strip() or not 0 < v <= 10000:
+            raise ValueError(f"{name}: {part!r} (SERIES:CONTRACTS, over 0 and at most 10,000)")
+        out[ser.strip().upper()] = v
+    return out
+
+
+ASTEST_EVENT_CAP_SERIES = _parse_series_contracts(os.environ.get(
+    "IMM_ASTEST_EVENT_CAP_SERIES", "KXTRUMPPARDON:2000"), "IMM_ASTEST_EVENT_CAP_SERIES")
 ASTEST_MLB_DAILY_LOSS = _env_float("IMM_ASTEST_MLB_DAILY_LOSS", 100.0)
 ASTEST_MLB_FILL_PAUSE_MIN = max(0.0, _env_float("IMM_ASTEST_MLB_FILL_PAUSE_MIN", 15.0))
 ASTEST_MLB_BURST_CONTRACTS = _env_float("IMM_ASTEST_MLB_BURST_CONTRACTS",
@@ -21801,6 +21837,7 @@ _CONFIG_CODE_KNOBS = (
     "ASTEST_MLB_ENABLE", "ASTEST_MLB_SERIES", "ASTEST_MLB_WINDOW_ET", "ASTEST_MLB_UNTIL",
     "ASTEST_MLB_SIZE_MULT",
     "ASTEST_MLB_MAX_POSITION", "ASTEST_MLB_EVENT_CAP", "ASTEST_MLB_DAILY_LOSS",
+    "ASTEST_EVENT_CAP_SERIES",                      # a member's own event cap (2026-12-21)
     "ASTEST_MLB_FILL_PAUSE_MIN", "ASTEST_MLB_BURST_CONTRACTS",
     "ASTEST_MLB_BURST_WINDOW_MIN", "ASTEST_MLB_BURST_PAUSE_MIN",
     # ...and its first-week streams before release (2026-12-02)
