@@ -27,10 +27,17 @@ from clock_sweep import sweep  # noqa: E402
 DAY = 86400.0
 
 
-def child(code: str, shift=7.0, env=None, args=(), timeout=180):
+def child(code: str, shift=7.0, env=None, args=(), timeout=180, nested=False):
     """`code` in a fresh Python under the harness at `shift` days (None: no harness).
-    Returns (process, the JSON its last stdout line printed, or None)."""
+    Returns (process, the JSON its last stdout line printed, or None).
+
+    The shift is from the REAL clock: these tests check the harness itself, so the child
+    does not take this run's own shift on top (the weekly sweep runs this module at
+    +7/+14/+35; with the shift handed on, a child at 7 read 14 and five tests looked like
+    date bombs, 2026-12-21). `nested=True` is the sweep's own way: its shift comes too."""
     e = sweep.child_env(shift)
+    if not nested:
+        e.pop("CLOCK_SHIFT_BASE_DAYS", None)
     e.update(env or {})
     p = subprocess.run([sys.executable, "-c", textwrap.dedent(code), *args], env=e,
                        cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=timeout)
@@ -79,7 +86,7 @@ class TestHarnessClock(unittest.TestCase):
                 e = sweep.child_env(14.0)
                 print(json.dumps({"days": (time.time() - real) / 86400.0, "own": sweep.own_shift_days(),
                                   "shift": e["CLOCK_SHIFT_DAYS"], "base": e.get("CLOCK_SHIFT_BASE_DAYS")}))
-            """, shift=7.0, args=(os.path.dirname(os.path.abspath(__file__)),))
+            """, shift=7.0, nested=True, args=(os.path.dirname(os.path.abspath(__file__)),))
         self.assertEqual(p.returncode, 0, p.stderr[-800:])
         self.assertAlmostEqual(out["days"], 33.0, places=3)
         self.assertEqual((out["own"], out["shift"], out["base"]), (33.0, "14.0", "33.0"))
@@ -339,7 +346,8 @@ class TestRunnerPieces(unittest.TestCase):
             sweep.rmtree(d)
         self.assertTrue(pr["ok"], pr["why"])
         self.assertTrue(pr["guard"])
-        self.assertAlmostEqual(pr["time_s"], 7 * DAY, delta=60)
+        # the probe's child is the sweep's own: this run's shift comes on top of the 7
+        self.assertAlmostEqual(pr["time_s"], (7 + sweep.own_shift_days()) * DAY, delta=60)
 
     def test_parse_reads_failures_by_runnable_id_and_never_a_log_line(self):
         sep1, sep2 = "=" * 70, "-" * 70
