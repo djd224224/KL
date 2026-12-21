@@ -6400,6 +6400,84 @@ class TestClockSweepFlags(Base):
         self.assertEqual((out["error"], out["not_run"]),
                          ("RuntimeError: git clone: rc 128", {"test_x": "the re-run failed before it"}))
 
+    def test_the_tests_of_the_days_changed_files_are_named_smallest_first(self):
+        for m, n in (("test_foo", 900), ("test_bar", 50), ("test_incentive_mm", 9), ("test_done", 5)):
+            with open(os.path.join(self.root, m + ".py"), "w") as fh:
+                fh.write("#" * n)
+        commits = [{"names": ["foo.py", "bar.py", "incentive_mm.py", "notes.md", "no_tests_here.py"]},
+                   {"names": ["test_foo.py", "test_incentive_mm.py", "done.py", "clock_sweep/bar.py"]}, {}]
+        self.assertEqual(rv.touched_test_modules(commits, ("test_done",)), ["test_bar", "test_foo"])
+        self.assertEqual(rv.touched_test_modules([]), [])
+        rv._bomb_rerun_run.side_effect = None
+        rv._bomb_rerun_run.return_value = {"at": "t", "modules": {}}
+        with mock.patch.object(rv, "sec_changes_commits", return_value=commits):
+            self.assertEqual(rv.touched_rerun(DAY, ("test_done",)), {"at": "t", "modules": {}})
+            rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_bar", "test_foo"], 3, 300.0, True)
+            rv._bomb_rerun_run.reset_mock()
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_RERUN_TOUCHED": "0"}):
+                self.assertEqual(rv.touched_rerun(DAY), {"off": True})
+        with mock.patch.object(rv, "sec_changes_commits", return_value=[]):
+            self.assertEqual(rv.touched_rerun(DAY), {})
+        rv._bomb_rerun_run.assert_not_called()
+
+    def test_the_budget_holds_the_whole_run_and_the_cap_holds(self):
+        from clock_sweep import sweep
+        copy = os.path.join(self.root, "work", "c")
+        os.makedirs(copy)
+        for m in ("test_a", "test_b", "test_c"):
+            open(os.path.join(copy, m + ".py"), "w").close()
+        clock, seen = [1000.0], []
+
+        def run(cp, targets, shift, log, cfg):
+            seen.append((targets[0], round(cfg.timeout)))
+            clock[0] += 200.0
+            return {"rc": 0, "ran": 1, "secs": 200.0, "failed": {}}
+
+        def go(mods, **kw):
+            clock[0], seen[:] = 1000.0, []
+            with mock.patch.object(sweep, "avail_mb", return_value=4000.0), \
+                    mock.patch.object(sweep, "prepare_copy", return_value=(copy, "c" * 40, [])), \
+                    mock.patch.object(sweep, "sandbox_first", return_value=[]), \
+                    mock.patch.object(sweep, "run_unittest", side_effect=run), \
+                    mock.patch.object(sweep, "rmtree"), \
+                    mock.patch.object(rv.time, "time", side_effect=lambda: clock[0]):
+                return _REAL_BOMB_RERUN(DAY, mods, **kw)
+
+        out = go(["test_a", "test_b", "test_c"], cap=3, budget_s=300.0, all_in=True)
+        self.assertEqual(seen, [("test_a", 300), ("test_b", 100)])          # the second gets what is left
+        self.assertEqual(out["not_run"], {"test_c": "past the re-run's 300 s budget"})
+        out = go(["test_a", "test_b"], cap=1, budget_s=300.0, all_in=True)
+        self.assertEqual(out["not_run"], {"test_b": "past the cap of 1 modules a morning"})
+
+    def test_a_red_module_of_the_days_commits_is_a_flag_and_a_line(self):
+        rr = self.rerun(test_x=(1, ["test_x.TestY.test_z"]), test_ok=(0, []), test_slow=("timeout", []))
+        rr["not_run"] = {"test_big": "past the cap of 3 modules a morning"}
+        flags = rv.touched_flags(rr)
+        self.assertEqual([(f["fingerprint"], f["kind"], f["severity"]) for f in flags],
+                         [("tests:red-on-main-" + rv._slug("test_x"), "bug", "P2")])
+        self.assertIn("test_x.TestY.test_z", flags[0]["evidence"])
+        for none in (None, {}, {"off": True}, {"error": "x", "modules": {}, "not_run": {}}):
+            self.assertEqual(rv.touched_flags(none), [])
+        line = rv._touched_line(rr)
+        for part in ("test_x rc 1", "test_ok rc 0", "test_slow rc timeout", "test_big NOT RUN (past the cap"):
+            self.assertIn(part, line)
+        self.assertEqual(rv._touched_line({}), "")
+        self.assertTrue(rv._touched_line({"off": True}).endswith("OFF (IMM_REVIEW_RERUN_TOUCHED=0)."))
+        # through collect: the flag in section 0, the line in section 6, a crash costs neither
+        rv._bomb_rerun_run.side_effect = None
+        rv._bomb_rerun_run.return_value = rr
+        for side, want in ((None, 1), (OSError("disk"), 0)):
+            rv._bomb_rerun_run.side_effect = side
+            with mock.patch.object(rv, "_ps_json", return_value=[]), \
+                    mock.patch.object(rv, "_run", return_value=(0, "")), \
+                    mock.patch.object(rv, "touched_test_modules", return_value=["test_x"]):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+            self.assertNotIn("error", ev["system"])
+            fl = [f for f in rv.sec_flags(DAY, ev)["flags"] if f["fingerprint"].startswith("tests:red-on-main-")]
+            self.assertEqual(len(fl), want)
+            with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+                self.assertIn("Tests of the files the day's commits changed (R-261220-11", fh.read())
+
     def test_collect_reruns_and_section_0_and_6_read_it(self):
         ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         gone = dict(self.BOMB, trips_after="2026-11-01T03:00:00Z", trips_by="2026-11-02T03:00:00Z")

@@ -4103,6 +4103,10 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
         out["clock_sweep_rerun"] = clock_sweep_rerun(day)
     except Exception as e:      # never fail the system section over it: the flags stay as the report has them
         out["clock_sweep_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
+    try:            # and the tests of the files the day's commits changed (R-261220-11)
+        out["touched_rerun"] = touched_rerun(day, tuple((out["clock_sweep_rerun"].get("modules") or {})))
+    except Exception as e:      # never fail the system section over it
+        out["touched_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
     try:
         out["remote_control"] = remote_control_status()
     except Exception as e:      # never fail the system section over it
@@ -5427,7 +5431,8 @@ def subject_ids(subject: str) -> List[str]:
     return sorted(ids)
 
 
-def sec_changes(day: date) -> dict:
+def sec_changes_commits(day: date) -> List[dict]:
+    """The day's commits on the box's branch and on origin/main, oldest first."""
     seen, commits = set(), []
     for ref in ("HEAD", "origin/main"):
         for c in commits_in(day, ref):
@@ -5435,6 +5440,11 @@ def sec_changes(day: date) -> dict:
                 seen.add(c["sha"])
                 commits.append(c)
     commits.sort(key=lambda c: c["at"])
+    return commits
+
+
+def sec_changes(day: date) -> dict:
+    commits = sec_changes_commits(day)
     return {"commits": commits[:60], "n_commits": len(commits),
             "n_bot": sum(1 for c in commits if c["bot"]),
             "config_files": snapshot_config(day)}
@@ -10453,8 +10463,11 @@ def _bomb_rerun_work() -> str:
         os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "KL-clock-sweep-rerun")
 
 
-def _bomb_rerun_run(day: date, modules: List[str]) -> dict:
-    """The real re-run. Tests replace this: it clones the repo and starts test processes."""
+def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MODULES,
+                    budget_s: float = BOMB_RERUN_BUDGET_S, all_in: bool = False) -> dict:
+    """The real re-run. Tests replace this: it clones the repo and starts test processes.
+    With `all_in` the budget holds the whole re-run, the clone and the last module included:
+    a module gets only the time left."""
     from clock_sweep import sweep
     t0 = time.time()
     out: Dict[str, Any] = {"at": _now_iso(), "sha": None, "modules": {}, "not_run": {}, "error": None}
@@ -10471,13 +10484,15 @@ def _bomb_rerun_run(day: date, modules: List[str]) -> dict:
         out["sha"] = sha[:10]
         sweep.sandbox_first(copy)
         for i, m in enumerate(modules):
-            if i >= BOMB_RERUN_MAX_MODULES:
-                out["not_run"][m] = f"past the cap of {BOMB_RERUN_MAX_MODULES} modules a morning"
-            elif time.time() - t0 > BOMB_RERUN_BUDGET_S:
-                out["not_run"][m] = f"past the re-run's {BOMB_RERUN_BUDGET_S:.0f} s budget"
+            if i >= cap:
+                out["not_run"][m] = f"past the cap of {cap} modules a morning"
+            elif time.time() - t0 > budget_s - (10.0 if all_in else 0.0):
+                out["not_run"][m] = f"past the re-run's {budget_s:.0f} s budget"
             elif not os.path.isfile(os.path.join(copy, m + ".py")):
                 out["not_run"][m] = "no such test module at main"
             else:
+                if all_in:
+                    cfg.timeout = min(BOMB_RERUN_TIMEOUT_S, budget_s - (time.time() - t0))
                 r = sweep.run_unittest(copy, [m], None, os.path.join(logs, m + ".log"), cfg)
                 out["modules"][m] = {"rc": r.get("rc"), "ran": r.get("ran"), "secs": r.get("secs"),
                                      "failed": sorted(r.get("failed") or {})[:20]}
@@ -10508,6 +10523,81 @@ def clock_sweep_rerun(day: date, rep: Optional[dict] = None, now: Optional[float
         rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
     mods = bomb_rerun_targets(rep, now)
     return _bomb_rerun_run(day, mods) if mods else {}
+
+
+# RUN THE TESTS OF WHAT THE DAY'S COMMITS TOUCHED (R-261220-11; standing approval S1).
+# test_imm_shape_join went red on main on 12/16 with 8ff90b1 and no review saw it until 12/21:
+# only the weekly sweep runs a module's tests. So collect also runs, the same way (a clone of
+# main outside the live tree, one module by name at a time), the test module that pairs with
+# each file the day's commits changed: foo.py -> test_foo.py, and a changed test module itself.
+# The smallest TOUCHED_MAX_MODULES by file size, TOUCHED_BUDGET_S in all, the clone included;
+# test_incentive_mm is left out (its run is far past the budget, and every bot landing runs it),
+# and so is a module the re-run above already ran. A module that fails is a section 0 flag
+# under its own name, so a red that stays red keeps one fingerprint; a timeout or a module not
+# run is only said in section 6. IMM_REVIEW_RERUN_TOUCHED=0 turns it off.
+TOUCHED_MAX_MODULES = 3
+TOUCHED_BUDGET_S = 300.0
+TOUCHED_SKIP = frozenset({"test_incentive_mm"})
+
+
+def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = ()) -> List[str]:
+    """The test modules on disk that pair with the files these commits changed, smallest first."""
+    mods = set()
+    for c in commits or []:
+        for name in c.get("names") or []:
+            if name.endswith(".py") and "/" not in name:
+                stem = name[:-3]
+                mods.add(stem if stem.startswith("test_") else "test_" + stem)
+    sized = []
+    for m in mods:
+        if m in TOUCHED_SKIP or m in done or not _TEST_MODULE.match(m):
+            continue
+        try:
+            sized.append((os.path.getsize(os.path.join(LIVE_REPO, m + ".py")), m))
+        except OSError:
+            continue                    # no such test module
+    return [m for _size, m in sorted(sized)]
+
+
+def touched_rerun(day: date, done: Tuple[str, ...] = ()) -> dict:
+    """What the tests of the day's changed files did at main this morning (system.touched_rerun):
+    the shape of clock_sweep_rerun; {"off": True} with the switch off; {} with nothing to run."""
+    if os.environ.get("IMM_REVIEW_RERUN_TOUCHED", "1").strip() == "0":
+        return {"off": True}
+    mods = touched_test_modules(sec_changes_commits(day), done)
+    return _bomb_rerun_run(day, mods, TOUCHED_MAX_MODULES, TOUCHED_BUDGET_S, True) if mods else {}
+
+
+def touched_flags(rr: Optional[dict]) -> List[dict]:
+    """A section 0 flag for each module of the day's changed files that fails at main."""
+    out = []
+    for m, x in sorted(((rr or {}).get("modules") or {}).items()):
+        failed = x.get("failed") or []
+        if x.get("rc") == 0 or not (failed or isinstance(x.get("rc"), int)):
+            continue                    # green, or no result (a timeout): section 6 says which
+        out.append(_flag(f"tests:red-on-main-{_slug(m)}", "bug", "P2",
+                         f"{m} fails on main after the day's commits ({len(failed) or 'no named'} test(s))",
+                         "A plain run at today's date fails it, so it blocks any commit gated on its exit code, and "
+                         "what it guards may be broken in the live code. Run it once more by name first (one test "
+                         "can fail by chance), then fix it or name the commit that broke it.",
+                         [f"{str((rr or {}).get('at') or '?')[:16]} UTC on main {(rr or {}).get('sha') or '?'}: "
+                          f"rc {x.get('rc')}, {x.get('ran')} tests"] + [_one_line(str(f), 200) for f in failed[:5]]))
+    return out
+
+
+def _touched_line(rr: Optional[dict]) -> str:
+    """Section 6's line on the tests of the day's changed files (touched_rerun)."""
+    if not isinstance(rr, dict) or not rr:
+        return ""
+    head = "Tests of the files the day's commits changed (R-261220-11, each module by name at main, today's date): "
+    if rr.get("off"):
+        return head + "OFF (IMM_REVIEW_RERUN_TOUCHED=0)."
+    mods, skipped = rr.get("modules") or {}, rr.get("not_run") or {}
+    parts = [f"{m} rc {x.get('rc')} ({x.get('ran')} tests, {_f(x.get('secs')):.0f} s)" for m, x in sorted(mods.items())]
+    parts += [f"{m} NOT RUN ({why})" for m, why in sorted(skipped.items())]
+    return (head + (f"at {str(rr.get('at') or '?')[:16]} UTC on {rr.get('sha') or '?'}: " if mods else "")
+            + ("; ".join(parts) or "nothing ran")
+            + (f"; the run failed ({rr['error']})" if rr.get("error") else "") + ".")
 
 
 def _rerun_of(rerun: Optional[dict], tid: str) -> Tuple[Optional[bool], str]:
@@ -10631,6 +10721,7 @@ def sec_flags(day: date, ev: dict) -> dict:
         flags.append(_flag("ops:clock-sweep-read-failed", "ops", "P2",
                            "The clock-shift sweep's report could not be read",
                            f"{type(x).__name__}: {x}"[:300], []))
+    flags += touched_flags(sy.get("touched_rerun"))      # the tests of the day's changed files
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -13776,6 +13867,9 @@ def _ev_system(ev: dict, a) -> None:
     rr = _clock_sweep_rerun_line(sy.get("clock_sweep_rerun"))
     if rr:
         a(rr)
+    tr = _touched_line(sy.get("touched_rerun"))
+    if tr:
+        a(tr)
 
 
 def _clock_sweep_rerun_line(rr: Optional[dict]) -> str:
