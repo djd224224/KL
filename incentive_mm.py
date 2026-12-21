@@ -5199,7 +5199,9 @@ EVENT_SLOT_EARNED_FILLS = _env_float("IMM_EVENT_SLOT_EARNED_FILLS", 6)
 EVENT_SLOTS_TTL_SECS = _env_float("IMM_EVENT_SLOTS_TTL_D", 14) * 86400.0
 
 
-def event_top_n_for(series: str) -> int:
+def event_top_n_for(series: str, trial: bool = True) -> int:
+    """The series' per-event strike cap, 0 = uncapped. `trial` False leaves out
+    the QUOTE trials' own cap (event_top_n_for_market)."""
     # A MENTION-family series is capped only by an EXACT entry (2026-09-25):
     # the KXOSCAR prefix cap must not trim KXOSCARMENTION's word legs, and
     # no prefix/suffix cap has ever been meant for a mention book.
@@ -5217,8 +5219,9 @@ def event_top_n_for(series: str) -> int:
         # a graduate family member by Kalshi metadata (2026-10-12): the
         # graduates' 3 per event
         return _scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)
-    if globals().get("quote_trial_rules", lambda s: False)(series):
-        # a QUOTE trial (2026-12-04): the graduates' 3 per event too
+    if trial and globals().get("quote_trial_rules", lambda s: False)(series):
+        # a QUOTE trial (2026-12-04): the graduates' 3 per event too (not on a
+        # market wave's strikes: event_top_n_for_market)
         return _scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)
     if awards_auto_rules(series):
         if series == GOODREADS_SERIES:
@@ -5232,6 +5235,30 @@ def event_top_n_for(series: str) -> int:
         # shows' cap (5 per event since 2026-11-06)
         return _scaled_top_n(AWARDS_AUTO_EVENT_TOP_N)
     return 0
+
+
+# THE TRIAL CAP STOPS AT A MARKET WAVE (Jack 2026-12-21: "Yes", to "fix the bot so
+# the 3-strike trial cap no longer applies to series on a market wave"). The family
+# watch put KXUSDARSCCL on a QUOTE trial at 05:20Z 12/20, before its wave listed it,
+# and the trial's 3 strikes an event then cut the wave's own strikes: 9 of its 24
+# quoted until the trial was stopped by hand at 06:14Z. A live wave entry's strike
+# (wave_entry: not a cheap-side or longshot-trial book) is now outside the trial's
+# cap: never cut by it, holding none of its slots. A strike of the series the wave
+# left out keeps the cap: beside listed siblings it already skips the payout floor
+# (FORCE_EVENTS) and has none of the wave's limits. Every other per-event cap
+# (EVENT_TOP_N, the graduates, the awards) and the trial's realtime screens stand
+# on a wave as before.
+# IMM_QUOTE_TRIAL_CAP_WAVES=1: the trial cap on wave strikes again.
+QUOTE_TRIAL_CAP_WAVES = os.environ.get("IMM_QUOTE_TRIAL_CAP_WAVES", "0").strip() == "1"
+
+
+def event_top_n_for_market(ticker: str, series: str) -> int:
+    """event_top_n_for, without the QUOTE trials' cap for a strike on a live
+    market wave (THE TRIAL CAP STOPS AT A MARKET WAVE)."""
+    n = event_top_n_for(series)
+    if n > 0 and not QUOTE_TRIAL_CAP_WAVES and wave_entry(ticker) is not None:
+        return event_top_n_for(series, trial=False)
+    return n
 
 
 def _scaled_top_n(n: int) -> int:
@@ -5292,11 +5319,11 @@ def event_top_n_cut(metas: List["MarketMeta"], incumbent: Set[str],
     caller owns the ledger and records admissions after the cut."""
     by_event: Dict[str, List["MarketMeta"]] = {}
     for _m in metas:
-        if event_top_n_for(_m.series) > 0:
+        if event_top_n_for_market(_m.ticker, _m.series) > 0:
             by_event.setdefault(_m.event_ticker, []).append(_m)
     cut: Set[str] = set()
     for _ev, group in by_event.items():
-        n = event_top_n_for(group[0].series)
+        n = event_top_n_for_market(group[0].ticker, group[0].series)
         if n <= 0:
             continue
         if len(group) <= n and not (EVENT_TOP_N_LIFETIME
@@ -16475,7 +16502,8 @@ def off_file_present(name: str, what: str) -> bool:
 # the trial guard set -- QUOTE_TRIAL_PARENT, a copy of the open-scan
 # graduates' (safe-join, the scan ladder and caps, no rate bar) at x1, never
 # a family size -- with the graduates' SCAN_GRADUATE_EVENT_TOP_N markets per
-# event, and none of the size-ups: no quiet-hours, evening or Saturday
+# event (a market wave's strikes outside it: event_top_n_for_market), and none
+# of the size-ups: no quiet-hours, evening or Saturday
 # multiplier, out of the base size split test (a series' own stand-down hours
 # still apply). Each of its markets also passes the open scan's
 # realtime-risk rules (quote_trial_screen, in _screen): it has a stand-down
@@ -22005,6 +22033,7 @@ _CONFIG_CODE_KNOBS = (
     "FLOOR_PROJECTION_SIDES", "ESTIMATE_SIDE_BAND", "RATE_FLOOR_SCHEDULE",
     "ESTIMATE_FAIR_GATE",                       # the estimate reads the fair check (2026-12-20)
     "SERIES_DARK_HOURS_ET",                     # KXTRUMPPHOTO out 17:00-00:00 ET (2026-12-21)
+    "QUOTE_TRIAL_CAP_WAVES",                    # the trial cap stops at a market wave (2026-12-21)
     # family size x1.5 on the Treasury yields and the daily rain (2026-09-27)
     "RATES_SIZE_MULT", "RAIN_DAILY_SIZE_MULT",
     # election family: membership, the election-day table (2026-09-28)
@@ -45007,7 +45036,7 @@ class IncentiveMarketMaker:
                 # inventory in more than N markets, and seeding that would
                 # start the ledger already over its own cap.
                 for _t in sorted(self.state.sticky_prev):
-                    if event_top_n_for(series_of(_t)) <= 0:
+                    if event_top_n_for_market(_t, series_of(_t)) <= 0:
                         continue
                     _e = "-".join(_t.split("-")[:2])
                     _s = self.state.event_slots.setdefault(
@@ -53140,7 +53169,7 @@ class IncentiveMarketMaker:
         # are still trimmed if they alone exceed N.
         topn_sticky = {m.ticker for m in ranked
                        if EVENT_TOP_N_STICKY
-                       and event_top_n_for(m.series) > 0
+                       and event_top_n_for_market(m.ticker, m.series) > 0
                        and m.ticker in prev_selected}
         # Lifetime slot ledger (Jack 2026-09-07 "3 max quoted markets on an
         # event, not 3 at a given time"): what each capped event has already
@@ -53168,7 +53197,7 @@ class IncentiveMarketMaker:
             # event a fresh lifetime budget — the exact "kept admitting
             # replacements" the ledger exists to stop.
             for _m in ranked:
-                if event_top_n_for(_m.series) <= 0:
+                if event_top_n_for_market(_m.ticker, _m.series) <= 0:
                     continue
                 _slot = self.state.event_slots.setdefault(
                     _m.event_ticker, {"markets": [], "ts": now_ts})
@@ -53379,7 +53408,8 @@ class IncentiveMarketMaker:
         # already allowed can reach here.
         if EVENT_TOP_N_LIFETIME:
             for _m in ranked:
-                if _m.ticker not in selected or event_top_n_for(_m.series) <= 0:
+                if _m.ticker not in selected \
+                        or event_top_n_for_market(_m.ticker, _m.series) <= 0:
                     continue
                 _slot = self.state.event_slots.setdefault(
                     _m.event_ticker, {"markets": [], "ts": now_ts})
