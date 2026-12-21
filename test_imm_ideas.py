@@ -798,7 +798,7 @@ class TestRun(unittest.TestCase):
         caps = {"family": 900.0, "own": {"KXOWN": 2000.0}, "side": 20.0}
         # the pardon market on 12/21: one event, 23 programmed markets, 900 -> 39 a side where x6 is 120
         c = ii.capped_night("KXTRUMPPARDON", 6.0, caps, {"E": 23})
-        self.assertEqual(c, {"mult": 1.957, "event_cap": 900.0, "markets": 23, "events": 1})
+        self.assertEqual(c, {"mult": 1.957, "event_cap": 900.0, "markets": 23, "listed": 23, "events": 1})
         # its own cap of 2,000 -> 87 a side
         self.assertEqual(ii.capped_night("KXOWN", 6.0, caps, {"E": 23})["mult"], 4.348)
         self.assertEqual(ii.capped_night("KXOWN", 6.0, caps, {"E": 23})["event_cap"], 2000.0)
@@ -810,6 +810,18 @@ class TestRun(unittest.TestCase):
         self.assertEqual((m["mult"], m["markets"], m["events"]), (round((3 * 6 + 45 * 1.0) / 48, 3), 45, 2))
         for bad in ((None, caps, {"E": 23}), (6.0, None, {"E": 23}), (6.0, caps, None), (6.0, caps, {})):
             self.assertIsNone(ii.capped_night("KXA", *bad))
+        # QUOTED markets share the cap, not listed ones: the college coach series on 12/21 (35
+        # listed, 6 quoted) rested the full 120 a side; the pardon market quoted all of its own
+        self.assertIsNone(ii.capped_night("KXNCAAFCOACHOUT", 6.0, caps, {"E": 35}, 6 / 35))
+        self.assertEqual(ii.capped_night("KXA", 6.0, caps, {"E": 40}, 0.5),
+                         {"mult": 2.25, "event_cap": 900.0, "markets": 20, "listed": 40, "events": 1})
+        self.assertIsNone(ii.capped_night("KXA", 6.0, caps, {"E": 40}, 0.0))
+        self.assertEqual(ii.quoted_share({"n": 23, "x3_bar": 23}), 1.0)
+        self.assertAlmostEqual(ii.quoted_share({"n": 35, "x3_bar": 6}), 6 / 35)
+        self.assertEqual(ii.quoted_share({"n": 35, "x3_bar": None}), 1.0)        # a gap-scan row: no bar count
+        self.assertEqual(ii.quoted_share({"n": 0, "x3_bar": 4}), 1.0)
+        self.assertEqual(ii.quoted_share({"n": 4, "x3_bar": 9}), 1.0)
+        self.assertEqual(ii.quoted_share({"n": 4, "x3_bar": 0}), 0.0)
 
     def test_the_pardon_markets_first_night_as_the_scan_now_prices_it(self):
         """The 12/20 run's own inputs (x3 67.39 a day, 23 markets, x6): it said 28.78 a window;
@@ -830,6 +842,19 @@ class TestRun(unittest.TestCase):
         self.assertAlmostEqual(rs, 2 ** 0.55 * 1.957 / 6.0, places=6)
         self.assertAlmostEqual(fs, ii.size_scales(1.957)[1], places=6)
         self.assertEqual(ii.night_scales(6.0), ii.size_scales(6.0))
+        # the floor check stays at the family's size (the bot drops a market under the floor and
+        # the rest take its room): a block that cleared before still clears, its prize cut
+        end = NOW + 3 * 86400
+        thin = {"x3": 40.0, "x3_bar": 23, "n": 23, "end": end}
+        a = ii.window_prize(ii.at_size(thin, night, 6.0), night, NOW)
+        b = ii.window_prize(ii.at_size(thin, night, 6.0, c), night, NOW)
+        self.assertTrue(a["clears"] and b["clears"])
+        # (checked on the cut rewards the average market would fall under the bar)
+        self.assertLess(a["window_accrual"] * 1.957 / 6.0, ii.BAR_USD)
+        self.assertEqual((a["per_market_day"], a["window_accrual"]), (b["per_market_day"], b["window_accrual"]))
+        self.assertAlmostEqual(b["prize"] / a["prize"], 1.957 / 6.0, places=2)
+        self.assertEqual(ii.at_size(thin, night, 6.0, c)["x3_floor"], ii.at_size(thin, night, 6.0)["x3"])
+        self.assertNotIn("x3_floor", ii.at_size(thin, night, 6.0))
         # a day block is never cut; a family at the pool's x3 still is
         self.assertIs(ii.at_size(row, ii.BLOCKS[1], 6.0, c), row)
         c3 = ii.capped_night("KXA", 3.0, caps, {"E": 30})
@@ -837,7 +862,7 @@ class TestRun(unittest.TestCase):
         self.assertIs(ii.at_size(row, night, 3.0), row)
         self.assertEqual(ii.size_text({"mult": 6.0}), "at x6")
         self.assertEqual(ii.size_text({"mult": 1.957, "family": 6.0, "event_cap": 900.0, "event_markets": 23}),
-                         "at x1.957 (x6 under the 900-contract event cap over 23 markets)")
+                         "at x1.957 (x6 under the 900-contract event cap over 23 quoted markets)")
         self.assertEqual(ii.size_text(None), "")
 
     def test_a_run_prices_a_many_market_event_under_the_cap(self):
@@ -849,6 +874,7 @@ class TestRun(unittest.TestCase):
                          {"family": 900.0, "own": {}, "side": 20.0, "capped": 0, "elasticity": 1.0,
                           "error": "reward_programs.json missing"})
         self.write_programs({"KXGOOD": {"E1": 30}, "KXNOISY": {"E1": 2, "E2": 2}})
+        self.assertEqual(ii.quoted_share({"n": 4, "x3_bar": 4}), 1.0)       # the pool rows here: every market over the bar
         res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
         with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_EVENT_CAP": "0"}):
             off = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
@@ -862,7 +888,7 @@ class TestRun(unittest.TestCase):
         # 30 markets share 900: 30 a side, x1.5 -> a quarter of the family-size rewards
         self.assertEqual(good["size"], {"mult": 1.5, "rewards_x": round(rs * 0.25, 3),
                                         "fills_x": round(ii.size_scales(1.5)[1], 3), "family": 6.0,
-                                        "event_cap": 900.0, "event_markets": 30, "events": 1})
+                                        "event_cap": 900.0, "event_markets": 30, "event_listed": 30, "events": 1})
         self.assertAlmostEqual(good["prize"], 48.0 * 7 / 24 * rs * 0.25, places=2)
         self.assertAlmostEqual(goodx["prize"], good0["prize"], places=2)
         # an event the cap does not cut is priced as before
@@ -874,6 +900,21 @@ class TestRun(unittest.TestCase):
         self.write_cap_config(own={"KXGOOD": 2400.0})
         own = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
         self.assertEqual((row(own, "KXGOOD")["size"]["mult"], row(own, "KXGOOD")["size"]["event_cap"]), (4.0, 2400.0))
+        # listed, not quoted: a row whose prize counts 1 market in 4 over the bar quotes 7.5 of the 30
+        # (900 / 7.5 / 20 = 6: no cut), so it is priced at the family's size
+        import pickle
+        pk = os.path.join(ii.CACHE_DIR, "api_unquoted.pkl")
+        with open(pk, "rb") as fh:
+            blob = pickle.load(fh)
+        for r in blob["val"]["rows"]:
+            if r["series"] == "KXGOOD":
+                r["x3_bar"] = 1
+        with open(pk, "wb") as fh:
+            pickle.dump(blob, fh)
+        self.write_cap_config()
+        few = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        self.assertEqual(row(few, "KXGOOD")["size"], {"mult": 6.0, "rewards_x": round(rs, 3), "fills_x": 1.66})
+        self.assertEqual(few["bar"]["night_event_cap"]["capped"], 0)
         # the day blocks are untouched
         day = lambda r: sorted((sc["series"], sc["block"], sc["prize"]) for k in ("ideas", "vetoed", "near")
                                for sc in r.get(k) or [] if sc["block"] != "00-07")

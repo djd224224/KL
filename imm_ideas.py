@@ -296,11 +296,22 @@ def size_scales(to: float, frm: float = SCAN_SIZE) -> Tuple[float, float]:
 # event, 23 programmed markets, 21 quoted, each resting 42 a side (900 / 21) where x6 is 120.
 # The scan had said 28.78 a window (the 12/20 run; x3 67.39/day x 2^0.55 x 7/24); the night
 # earned 2.49 [MODELLED, the hourly cache]. So a night block is now priced at what the cap
-# leaves: each event's markets (those a program pays now, else its next ones, from
-# reward_programs.json) share the cap -- the member's own in the run config's
+# leaves: each event's QUOTED markets share the cap -- the member's own in the run config's
 # code:ASTEST_EVENT_CAP_SERIES, else the family's code:ASTEST_MLB_EVENT_CAP -- over the
 # ladder's side at x1 (code:LEVELS summed); the size is the market-weighted mean of
-# min(family size, cap / markets / side). Its rewards are the family-size rewards x
+# min(family size, cap / quoted markets / side). Quoted, not listed: the bot splits the cap
+# among the markets it quotes, and it quotes only those over the payout floor. That same
+# night KXNCAAFCOACHOUT (35 markets a program paid, one event) quoted 6 and rested the full
+# 120 a side, as eight more members did on 2 to 11 quoted markets; KXADBEEPS, 8 quoted, rested
+# 112 (orders sink, medians, MEASURED). So an event's count is
+# its markets a program pays now (else its next ones, reward_programs.json) x the share of
+# the series' markets the scan's own prize counts (the row's x3_bar over its n: the markets
+# over the bar at x3; all of them where the row has no bar count). Pardon: 23 of 23, so 23.
+# The floor check stays at the family's size: the bot drops a market under the floor and the
+# event's other markets take its share of the cap, so with rewards moving in proportion to
+# size the event's total is the same on fewer, larger quotes (on that night 2 to 8 of the
+# pardon market's 23 sat out a cycle and the rest rested up to 66).
+# Its rewards are the family-size rewards x
 # (capped / family) ^ CAP_ELASTICITY, and its fills (capped / 3) ^ FILL_ELASTICITY.
 # CAP_ELASTICITY is 1.0 [MODELLED]: on 12/21 the bot's own share estimate on those markets
 # (selection snapshot est_frac, same tickers) read x0.28-0.29 in the window of what it read
@@ -371,21 +382,34 @@ def night_event_markets(series, status_dir: str, now_ts: float
     return out, None
 
 
+def quoted_share(row: dict) -> float:
+    """The share of a pool row's markets its prize counts as quoted: x3_bar (the markets over
+    the bar at x3) over n; 1.0 where the row has no bar count or no n."""
+    n, bar = _f(row.get("n")), row.get("x3_bar")
+    if bar is None or n <= 0:
+        return 1.0
+    return max(0.0, min(1.0, _f(bar) / n))
+
+
 def capped_night(series: str, size: Optional[float], caps: Optional[dict],
-                 counts: Optional[Dict[str, int]]) -> Optional[dict]:
-    """What the event cap leaves of a night at the family's `size` for `series`: {"mult": the
-    market-weighted size, "event_cap", "markets": its largest event's, "events"}; None when no
-    event of it is cut (or nothing is known)."""
-    if not size or not caps or not counts:
+                 counts: Optional[Dict[str, int]], share: float = 1.0) -> Optional[dict]:
+    """What the event cap leaves of a night at the family's `size` for `series`, each event
+    quoting `share` (quoted_share) of the markets in `counts`: {"mult": the market-weighted
+    size, "event_cap", "markets": its largest event's quoted markets, "listed": that event's
+    markets, "events"}; None when no event of it is cut (or nothing is known)."""
+    if not size or not caps or not counts or share <= 0:
         return None
     cap = caps["own"].get(series) or caps["family"]
-    n_all = sum(counts.values())
-    if n_all <= 0:
+    q = {ev: n * share for ev, n in counts.items() if n > 0}
+    q_all = sum(q.values())
+    if q_all <= 0:
         return None
-    eff = sum(n * min(size, cap / n / caps["side"]) for n in counts.values() if n > 0) / n_all
+    eff = sum(n * min(size, cap / n / caps["side"]) for n in q.values()) / q_all
     if eff >= size * 0.999:
         return None
-    return {"mult": round(eff, 3), "event_cap": cap, "markets": max(counts.values()), "events": len(counts)}
+    big = max(q, key=q.get)
+    return {"mult": round(eff, 3), "event_cap": cap, "markets": int(round(q[big])), "listed": counts[big],
+            "events": len(q)}
 
 
 def night_scales(size: float, capped: Optional[dict] = None) -> Tuple[float, float]:
@@ -399,13 +423,13 @@ def night_scales(size: float, capped: Optional[dict] = None) -> Tuple[float, flo
 
 
 def size_text(sz: Optional[dict]) -> str:
-    """"at x6", or "at x1.96 (x6 under the 900-contract event cap over 23 markets)"."""
+    """"at x6", or "at x1.957 (x6 under the 900-contract event cap over 23 quoted markets)"."""
     if not sz or not sz.get("mult"):
         return ""
     t = f"at x{_f(sz['mult']):g}"
     if sz.get("event_cap"):
         t += (f" (x{_f(sz.get('family')):g} under the {_f(sz['event_cap']):,.0f}-contract event cap over "
-              f"{sz.get('event_markets')} markets)")
+              f"{sz.get('event_markets')} quoted markets)")
     return t
 
 
@@ -415,7 +439,12 @@ def at_size(row: dict, block: tuple, size: Optional[float], capped: Optional[dic
     scan prices it."""
     if block[0] != NIGHT_BLOCK or not size or (size == SCAN_SIZE and not capped):
         return row
-    return dict(row, x3=_f(row.get("x3")) * night_scales(size, capped)[0])
+    out = dict(row, x3=_f(row.get("x3")) * night_scales(size, capped)[0])
+    if capped:
+        # the floor check stays at the family's size: the bot drops a market under the floor
+        # and the event's others take its share of the cap, up to that size (window_prize)
+        out["x3_floor"] = _f(row.get("x3")) * size_scales(size)[0]
+    return out
 
 
 _SIZE_RX = re.compile(r'"code:ASTEST_MLB_SIZE_MULT":\s*"([^"]*)"')
@@ -544,7 +573,10 @@ def window_prize(row: dict, block: tuple, now_ts: float) -> dict:
     _name, h0, h1 = block
     n_left, hours_left, first = windows_left(block, now_ts, row.get("end"))
     x3, bar_n, n = _f(row.get("x3")), row.get("x3_bar"), int(_f(row.get("n")))
-    per = x3 / bar_n if bar_n else (x3 / n if n else 0.0)
+    # (a night block under the event cap is floor-checked at the family's size, at_size's
+    # x3_floor: the cap cuts the prize, and the markets the bot keeps take the room)
+    x3f = _f(row.get("x3_floor")) if row.get("x3_floor") is not None else x3
+    per = x3f / bar_n if bar_n else (x3f / n if n else 0.0)
     acc = per * hours_left / 24.0
     clears = acc >= BAR_USD and bar_n != 0
     prize = x3 * (h1 - h0) / 24.0 if clears else 0.0
@@ -850,7 +882,7 @@ def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.
                      {"mult": sized, "rewards_x": round(rs, 3), "fills_x": round(fs, 3)} if not capped else
                      {"mult": capped["mult"], "rewards_x": round(rs, 3), "fills_x": round(fs, 3),
                       "family": sized, "event_cap": capped["event_cap"], "event_markets": capped["markets"],
-                      "events": capped["events"]}),
+                      "event_listed": capped.get("listed"), "events": capped["events"]}),
             "trading": round(trading, 2), "net": round(net, 2), "net_total": round(net * pz["windows_left"], 2),
             "contracts_day": round(ct_day, 1), "fills_day": round(fills_day, 1),
             "markout": {"edge": _r(st["mk"]["edge"]), "1h": _r(st["mk"]["1h"]), "24h": _r(st["mk"]["24h"]),
@@ -2243,7 +2275,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     # ...under the family's event cap where an event's markets share it (2026-12-21)
     ncaps = night_caps(status_dir) if nsize else None
     ev_n, ev_err = night_event_markets(set(rows), status_dir or STATUS_DIR, now_ts) if ncaps else ({}, None)
-    ncap = {s: c for s, c in ((s, capped_night(s, nsize, ncaps, ev_n.get(s))) for s in rows) if c}
+    ncap = {s: c for s, c in ((s, capped_night(s, nsize, ncaps, ev_n.get(s), quoted_share(r)))
+                              for s, r in rows.items()) if c}
     night_keep = os.environ.get("IMM_IDEAS_NIGHT_KEEP", "1") != "0"
     # the best floor-checked prize of each series, before any tape: (block, prize)
     best = {s: max(((b[0], window_prize(at_size(r, b, nsize, ncap.get(s)), b, now_ts)) for b in BLOCKS),

@@ -14437,7 +14437,8 @@ def render_ideas(idx: dict, a) -> None:
     if nec:
         a(f"...and under the family's event cap (12/21): an event's markets share {_f(nec.get('family')):,.0f} "
           f"contracts (a member's own cap where the run config names one), over {_f(nec.get('side')):g} a side at "
-          f"x1, so an event with many markets is priced at the size that leaves it -- rewards x (capped / family "
+          f"x1, so an event with many QUOTED markets (its listed markets x the share the prize counts over the "
+          f"bar) is priced at the size that leaves it -- rewards x (capped / family "
           f"size)^{_f(nec.get('elasticity')):g}, MODELLED. {int(_f(nec.get('capped')))} series cut this run"
           + (f"; market counts unreadable ({nec.get('error')}): nothing cut" if nec.get("error") else "")
           + ". The block column says which. The scan's own x3 share is still an upper bound (12/21: about 2-3x "
