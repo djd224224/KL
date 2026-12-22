@@ -11958,3 +11958,56 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not covered:** cash moved to the perps (margin) account. No list of those moves is read here, and the main account holds no perps (`perps_equity` $0.00 in the 12/17 morning snapshot). Such a move would still read as a drop.
 - **Off:** `IMM_ACCOUNT_DROP_TRANSFERS=0` (a transfer out counts as a drop again; task-level restart).
 - **Tests:** test_incentive_mm `TestAccountGuardTransfers` (17); test_imm_risk_controls `test_the_account_row_leaves_out_cash_taken_out_by_transfer`.
+
+
+## FAR-OUT DISASTERS: regional quake and hurricane series quote before their window opens (Jack 2026-12-21)
+
+**Jack 2026-12-21:** "KXBIGGESTQUAKEMONTH-31JAN27 and similar shaped earthquake markets should quote....i thought they did already", then "KXEARTHQUAKEMEX-31DEC27, KXQUAKEMEXMONTH-31JAN27 too" and "also autoquote far-out hurricanes like KXHURCROSSMEX-31DEC27-C1, KXHURCROSSMEX-31DEC27-C3". The family watch had listed all three new series as "a weather series no family takes".
+
+- **What was wrong:** nothing admitted KXQUAKEMEXMONTH, KXEARTHQUAKEMEX or KXHURCROSSMEX. The quake gate covers only the worldwide daily and monthly series (it prices off a worldwide table), and the weather hand list names KXHURCAT alone.
+- **The rule (`farout_kind` / `farout_until` / `farout_admit` / `farout_gate`):** a series joins by name while the window its own ticker carries is still ahead. Nothing can settle it yet, so it quotes in the normal book on safe-join, with no fair and no lead, like KXHURCAT and KXGTEMP.
+  - Quake, month: `KXQUAKE<region>MONTH`, ticker date = its month's last day. Out 24 h (`IMM_FAROUT_QUAKE_LEAD_H`) before 00:00Z on the month's first day.
+  - Quake, year: `KXEARTHQUAKE<region>`, ticker date 31DECyy. Out the same lead before 00:00Z on January 1.
+  - Hurricane: `KXHUR<...>` (never KXHURCAT's per-storm names), a ticker date on or after May 1 of its year. Out at 00:00Z on May 1 (`IMM_FAROUT_HURRICANE_UNTIL`, MM-DD).
+- **Past that instant:** the market is no longer admitted and the gate cancels what rests (`far-out stand-aside <t>`, guard skip `farout_window`). A position taken before it rides; nothing rests to unwind it. The family watch lists the series as not allowed again.
+- **Fails closed:** a ticker without the window (no date, another day) is not admitted. A series a hand list, the enroller file or the quake gate already runs keeps its own rules.
+- **Size and leads:** x1, the bot's ordinary caps. The path is in `NEW_FAMILY_PATHS`: no shape lead until Jack opts it in.
+- **Not built:** a Mexico quake fair (a table for the INEGI + territorial-sea area and a live read) and any in-season hurricane read. Without them these markets are dark once their window opens.
+- **Not changed:** KXBIGGESTQUAKEMONTH. It was already admitted and placed bids on 12/21; another maker's 2,000-19,000 contract walls sit within 2c of the monthly fair, so bids 5c under the fair are past the 1,000-contract walk and earn nothing. Margin and size there are Jack's call.
+- **Off:** `IMM_FAROUT_DISASTER=0`; an empty `IMM_FAROUT_QUAKE_MONTH_RE` / `IMM_FAROUT_QUAKE_YEAR_RE` / `IMM_FAROUT_HURRICANE_RE` drops that kind (task-level restart).
+- **Tests:** test_incentive_mm `TestSportsAndVenueAllowlist.test_far_out_*` (3).
+
+## 2026-12-21 — The monthly quake bids 2c under its fair, not 5c (Jack: "Ok for quotes to be 2c within fair")
+
+- **Why:** KXBIGGESTQUAKEMONTH-31JAN27 placed bids 12/21 16:03Z-23:13Z and then rested nothing. Another maker holds 2,000-19,000 contracts a side within 2c of the monthly fair on every strike, so bids 5c under the fair sat past the 1,000-contract walk and earned zero.
+- **Change:** `QUAKE_MONTH_MARGIN_CENTS` 5 -> 2 (`IMM_QUAKE_MONTH_MARGIN_CENTS`). Still YES bids only, no ask. The monthly FAIR LEAD's margin follows it (never under `FAIR_LEAD_MARGIN_C`).
+- **What it does on the 12/22 01:10Z books (a model: the fair is the table's):** only 6.6 reaches the touch (cap 91 = the 91c wall). 6.8-7.6 still sit 2-4c behind walls placed at or above the fair, and 7.8 one tick behind 19,000 at 12c.
+- **Risk taken:** the 5c margin was the table's era spread; 2016-2026 alone reads 0-6 points under the table at 7.0-7.6, so a bid 2c under the fair can be above that decade's rate.
+- **Off:** `IMM_QUAKE_MONTH_MARGIN_CENTS=5` (task-level restart).
+- **Tests:** test_incentive_mm `TestQuakeMonth.test_the_month_bids_two_cents_under_its_fair`.
+
+## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
+
+- **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:
+  - floor = ceil(fair + `QUAKE_MONTH_MARGIN_CENTS`), 2c;
+  - at most `QUAKE_ASK_MAX_CONTRACTS` (100) a strike, its own short included;
+  - a `QUAKE_ASK_TTL_SECS` (600 s) exchange expiry, renewed;
+  - one ask fill brakes every ask in the event for `QUAKE_ASK_FILL_BRAKE_MIN`;
+  - THE PULL every second from the quake refresher and on each EMSC push (both now run for the month even with no daily far strike);
+  - the verdict again at the moment an order is placed.
+- **When no ask may rest (`usgs_quake_fair.QuakeWatch.month_ask_verdict`; any resting one is pulled):**
+  - a quake of M >= K - 0.8 anywhere with an origin inside the last 24 h (`IMM_QUAKE_MONTH_ASK_QUIET_H`), on USGS, GFZ, EMSC or the ComCat catalog: "an earthquake today";
+  - USGS or GFZ stale;
+  - such a detection inside its 30 min cool-off or awaiting NEIC;
+  - the month's maximum so far within 0.4 of K, or unknown (catalog stale);
+  - no aftershock sources (catalog over `AS_STALE_SECS` old).
+- **The floor's fair is raise-only:** the higher of the table, the daily aftershock model over the window (`p_yes_month_as`: background `lam_month_bg` + the sources' expected count), and the table raised by a great quake's own tail (M >= `IMM_QUAKE_MONTH_ASK_GREAT_MAG`, 8.0). Quiet months are exactly the table. A model: on the 12/22 catalog an M8.3 two days before the month adds 2 points at 7.0, an M8.8 adds 6.
+- **Unchanged:** bids (cap = fair - 2c, FAIR LEAD on the bid side). No ask pad, no ask lead, no FAIR CLOSE. A strike whose fair leaves no bid (8.2-8.4) quotes its ask alone (`ask_only`).
+- **Far-out quake series (KXQUAKE<region>MONTH, KXEARTHQUAKE<region>) pause on the same risk** (`farout_gate`, `QuakeWatch.quiet_verdict`): out for `IMM_FAROUT_QUAKE_PAUSE_H` (24) hours after any M >= `IMM_FAROUT_QUAKE_PAUSE_MAG` (6.5) quake worldwide, and while the quake feed is stale or not running (fails closed). The watch has no regions: a big quake anywhere pauses all of them. Guard skip `farout_window` with `reason: farout_quake_risk` in its inputs. Hurricanes have no such read.
+- **What it does on the 12/22 02:25Z January books (a model):** ask floors 96 / 84 / 69 / 51 / 38 / 27 / 16 / 9 / 5 for 6.6-8.2. Only 7.4 (joins 3,563 at 38c) and 8.2 (the 9c ask is over its 5c floor) are inside the 1,000-contract walk; the other maker's asks sit 1-4c under our floor on the rest. With the 2c bid margin, 6.6's bid joins too.
+- **Risk taken, not fixed:**
+  - Inside the month an ask can be lifted in the seconds between a quake and the first feed that shows it (EMSC, then GFZ, then USGS). The cap is 100 contracts a strike; one quake can cross several strikes at once (asks at 96-38c on 6.6-7.4 = about $160 if every one is lifted at 100).
+  - `IMM_QUAKE_MONTH_ASKS=before` keeps asks to the days before the month opens (out `IMM_QUAKE_MONTH_ASK_LEAD_H`, 24 h, ahead), where no quake can settle the market.
+  - A quake under M8 in the past weeks is not in the floor: its tail is worth at most ~1 point, inside the margin.
+- **Off:** `IMM_QUAKE_MONTH_ASKS=0` (bids only, as before); `IMM_FAROUT_QUAKE_PAUSE_MAG=0` (no far-out pause). Task-level restart.
+- **Tests:** test_usgs_quake_fair `TestMonthAsks` (10); test_incentive_mm `TestQuakeMonth` (7 new or changed), `TestSportsAndVenueAllowlist.test_a_far_out_quake_series_stands_aside_after_an_earthquake_today`.

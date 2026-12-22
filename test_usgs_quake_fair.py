@@ -662,5 +662,154 @@ class TestMonth(unittest.TestCase):
         self.assertIn("month_catalog_stale_secs", snap["knobs"])
 
 
+NEXT0, NEXT1 = MONTH1, MONTH1 + 31 * D      # January 2027
+
+
+class TestMonthAsks(unittest.TestCase):
+    """QuakeWatch.month_ask_verdict and quiet_verdict (Jack 2026-12-21: "If
+    there's not a realtime pickoff risk (eg earthquake today) then ok to quote
+    both sides"): a monthly strike's YES ask rests only in a quiet world,
+    floored at the fair plus the margin."""
+
+    watch = staticmethod(TestMonth.watch)
+
+    def test_a_quiet_world_allows_an_ask_a_margin_over_the_fair(self):
+        now = MONTH0 + 20 * D
+        w = self.watch(now)
+        for start, end in ((NEXT0, NEXT1), (MONTH0, MONTH1)):   # next month; this one
+            fair = q.p_yes_month(7.0, start, end, now, q.GFZ_LAG_H) * 100
+            v = w.month_ask_verdict(7.0, start, end, now, 2.0)
+            self.assertTrue(v["ok"], v)
+            self.assertEqual(v["floor_c"], math.ceil(fair + 2.0))
+            self.assertEqual((v["fair"], v["great_n"]), (round(fair, 2), 0.0))
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now, 5.0)["floor_c"],
+                         math.ceil(q.p_yes_month(7.0, NEXT0, NEXT1, now, q.GFZ_LAG_H) * 100 + 5))
+        # a fair that leaves no ask under 100c
+        self.assertEqual(w.month_ask_verdict(6.6, NEXT0, NEXT1, now, 7.0)["reason"],
+                         "fair_ceiling")
+        self.assertEqual(w.month_ask_verdict(9.4, NEXT0, NEXT1, now)["reason"], "no_model")
+
+    def test_before_only_stops_a_lead_ahead_of_the_month(self):
+        now = MONTH0 + 20 * D
+        w = self.watch(now)
+        self.assertTrue(w.month_ask_verdict(7.0, NEXT0, NEXT1, now, 2.0, before_lead_h=24)["ok"])
+        self.assertEqual(
+            w.month_ask_verdict(7.0, MONTH0, MONTH1, now, 2.0, before_lead_h=24)["reason"],
+            "window")                                      # the month has begun
+        late = NEXT0 - 23 * H
+        self.assertEqual(self.watch(late).month_ask_verdict(
+            7.0, NEXT0, NEXT1, late, 2.0, before_lead_h=24)["reason"], "window")
+        self.assertTrue(self.watch(late).month_ask_verdict(7.0, NEXT0, NEXT1, late, 2.0)["ok"])
+
+    def test_an_earthquake_today_takes_the_ask_off_for_a_day(self):
+        now = MONTH0 + 20 * D
+        # an M6.3 five hours ago is within 0.8 of 7.0, not of 7.4
+        w = self.watch(now, usgs=[settled_ev("us1", 6.3, now - 5 * H)])
+        v = w.month_ask_verdict(7.0, NEXT0, NEXT1, now)
+        self.assertEqual((v["ok"], v["reason"], v["quake"]), (False, "quake_today", "us1"))
+        self.assertTrue(w.month_ask_verdict(7.4, NEXT0, NEXT1, now)["ok"])
+        # the catalog remembers it once it has left the live feed: 23 h off, 25 h on
+        w = self.watch(now, catalog=[cat_ev("us1", 6.3, now - 23 * H)])
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["reason"], "quake_today")
+        w = self.watch(now, catalog=[cat_ev("us1", 6.3, now - 25 * H)])
+        self.assertTrue(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["ok"])
+        # a GFZ detection a minute old, and an EMSC push
+        w = self.watch(now, gfz=[gfz_ev("g1", 6.4, now - 60)])
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["reason"], "quake_today")
+        w = self.watch(now)
+        w.update_emsc({"id": "e1", "mag": 6.9, "time": now - 90, "place": "x"}, now)
+        self.assertEqual(w.month_ask_verdict(7.6, NEXT0, NEXT1, now)["src"], "emsc")
+        self.assertTrue(w.month_ask_verdict(7.8, NEXT0, NEXT1, now)["ok"])
+
+    def test_the_quiet_hours_are_a_knob(self):
+        now = MONTH0 + 20 * D
+        w = self.watch(now, catalog=[cat_ev("us1", 6.3, now - 30 * H)])
+        with mock.patch.object(q, "MONTH_ASK_QUIET_H", 48.0):
+            self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["reason"],
+                             "quake_today")
+        self.assertTrue(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["ok"])
+
+    def test_stale_feeds_or_catalog_fail_closed(self):
+        now = MONTH0 + 20 * D
+        w = self.watch(now)
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1,
+                                             now + q.USGS_STALE_SECS + 1)["reason"], "usgs_stale")
+        w = _watch(now, gfz_age=q.GFZ_STALE_SECS + 10)
+        w.update_as_catalog([], now)
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["reason"], "gfz_stale")
+        # no catalog: next month has no aftershock sources, this month no known maximum
+        w = self.watch(now, catalog=None)
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["reason"], "as_stale")
+        self.assertEqual(w.month_ask_verdict(7.0, MONTH0, MONTH1, now)["reason"],
+                         "catalog_stale")
+        w = self.watch(now, cat_age=q.AS_STALE_SECS + 60)
+        self.assertEqual(w.month_ask_verdict(7.0, NEXT0, NEXT1, now)["reason"], "as_stale")
+
+    def test_no_ask_near_the_months_maximum(self):
+        now = MONTH0 + 20 * D
+        w = self.watch(now, catalog=[cat_ev("us1", 7.1, MONTH0 + 5 * D)])
+        v = w.month_ask_verdict(7.4, MONTH0, MONTH1, now)
+        self.assertEqual((v["reason"], v["mag"]), ("near_max", 7.1))
+        self.assertEqual(w.month_ask_verdict(6.6, MONTH0, MONTH1, now)["reason"], "near_max")
+        self.assertTrue(w.month_ask_verdict(7.6, MONTH0, MONTH1, now)["ok"])
+        self.assertTrue(w.month_ask_verdict(7.4, NEXT0, NEXT1, now)["ok"])   # not next month's
+
+    def test_a_great_quake_raises_the_floor_and_a_smaller_one_does_not(self):
+        now = MONTH0 + 20 * D
+        quiet = self.watch(now).month_ask_verdict(7.0, NEXT0, NEXT1, now)
+        v = self.watch(now, catalog=[cat_ev("us8", 8.8, now - 2 * D)]) \
+            .month_ask_verdict(7.0, NEXT0, NEXT1, now)
+        self.assertTrue(v["ok"])
+        self.assertGreater(v["great_n"], 0.1)
+        self.assertGreaterEqual(v["floor_c"], quiet["floor_c"] + 4)
+        self.assertEqual(v["floor_c"], math.ceil(v["fair"] + 2.0))
+        small = self.watch(now, catalog=[cat_ev("us7", 7.8, now - 2 * D)]) \
+            .month_ask_verdict(7.0, NEXT0, NEXT1, now)
+        self.assertEqual((small["floor_c"], small["great_n"]), (quiet["floor_c"], 0.0))
+        with mock.patch.object(q, "MONTH_ASK_GREAT_MAG", 7.5):
+            self.assertGreater(self.watch(now, catalog=[cat_ev("us7", 7.8, now - 2 * D)])
+                               .month_ask_verdict(7.0, NEXT0, NEXT1, now)["great_n"], 0.0)
+
+    def test_the_months_background_reaches_past_the_daily_table(self):
+        for k in q.KS_MONTH[:-1]:
+            bg, lm = q.lam_month_bg(k), q.lam_month_eff(k)
+            self.assertIsNotNone(bg, k)
+            self.assertLessEqual(bg, lm + 1e-12, k)     # never over the table's own rate
+        self.assertEqual(q.lam_month_bg(7.0), q.lam_bg_eff(7.0))
+        self.assertIsNone(q.lam_bg_eff(7.8))
+        self.assertAlmostEqual(q.lam_month_bg(7.8) / q.lam_month_eff(7.8),
+                               q.lam_bg_eff(7.4) / q.lam_month_eff(7.4))
+        self.assertIsNone(q.lam_month_bg(9.4))
+        # a quiet month: the aftershock fair sits under the table at every strike
+        now = MONTH0 + 20 * D
+        for k in q.KS_MONTH[:-1]:
+            table, adj = q.p_yes_month_as(k, NEXT0, NEXT1, now, q.GFZ_LAG_H, [])
+            self.assertLessEqual(adj, table + 1e-12, k)
+        self.assertEqual(q.p_yes_month_as(7.0, NEXT0, NEXT1, now, q.GFZ_LAG_H, None)[1], None)
+
+    def test_the_quiet_verdict_reads_the_whole_world(self):
+        now = MONTH0 + 20 * D
+        self.assertTrue(self.watch(now).quiet_verdict(6.5, 24.0, now)["ok"])
+        v = self.watch(now, catalog=[cat_ev("us1", 6.5, now - 20 * H)]) \
+            .quiet_verdict(6.5, 24.0, now)
+        self.assertEqual((v["ok"], v["reason"], v["mag"]), (False, "quake_today", 6.5))
+        self.assertTrue(self.watch(now, catalog=[cat_ev("us1", 6.4, now - 20 * H)])
+                        .quiet_verdict(6.5, 24.0, now)["ok"])
+        self.assertTrue(self.watch(now, catalog=[cat_ev("us1", 7.0, now - 25 * H)])
+                        .quiet_verdict(6.5, 24.0, now)["ok"])
+        self.assertEqual(self.watch(now, gfz=[gfz_ev("g1", 6.6, now - 60)])
+                         .quiet_verdict(6.5, 24.0, now)["src"], "gfz")
+        self.assertEqual(self.watch(now).quiet_verdict(
+            6.5, 24.0, now + q.USGS_STALE_SECS + 1)["reason"], "usgs_stale")
+        w = _watch(now, gfz_age=q.GFZ_STALE_SECS + 10)
+        self.assertEqual(w.quiet_verdict(6.5, 24.0, now)["reason"], "gfz_stale")
+
+    def test_the_status_file_names_the_ask_knobs(self):
+        now = MONTH0 + 10 * D
+        knobs = self.watch(now).snapshot(now)["knobs"]
+        self.assertEqual((knobs["month_ask_quiet_h"], knobs["month_ask_great_mag"]),
+                         (24.0, 8.0))
+
+
 if __name__ == "__main__":
     unittest.main()

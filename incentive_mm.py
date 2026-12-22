@@ -17723,6 +17723,8 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("snow monthly", lambda s, t: bool(snow_monthly_series(s))),
     ("snow days", lambda s, t: bool(snow_days_series(s))),
     ("first snow (weather)", lambda s, t: first_snow_admit(s)),
+    ("far-out disaster (quake / hurricane before its window)",
+     lambda s, t: farout_admit(s, t)),
     ("precipitation days", lambda s, t: bool(precip_days_series(s))),
     ("big sky", lambda s, t: bool(bigsky_series(s))),
     ("temperature threshold", lambda s, t: bool(temp_threshold_series(s))),
@@ -17796,6 +17798,8 @@ NEW_FAMILY_PATHS = frozenset({
     # amount family, 2026-12-17: his "Leads shouldn't auto apply to new families"
     # holds for one he asked for the day it starts quoting)
     "precipitation amount (precip_amount_fair.json)",
+    # FAR-OUT DISASTERS, 2026-12-21: the same -- he asked for it the day it starts
+    "far-out disaster (quake / hurricane before its window)",
 })
 LEAD_NEW_FAMILIES = os.environ.get("IMM_LEAD_NEW_FAMILIES", "off").strip().lower() == "on"
 LEAD_NEW_FAMILY_OK: Tuple[str, ...] = tuple(
@@ -21880,6 +21884,7 @@ _CONFIG_CODE_KNOBS = (
     "QUAKE_GFZ_POLL_SECS", "QUAKE_CUTOFF_FROM_CLOSE_MIN", "QUAKE_SIZE_MULT",
     "QUAKE_MONTH_ENABLE", "QUAKE_MONTH_SERIES",     # the monthly series (2026-12-02)
     "QUAKE_MONTH_MARGIN_CENTS", "QUAKE_MONTH_SIZE_MULT", "QUAKE_MONTH_LEAD",
+    "QUAKE_MONTH_ASKS", "QUAKE_MONTH_ASK_LEAD_H",   # the month's asks (2026-12-21)
     # ...its far-strike asks (2026-10-11); the ask verdict's knobs ride in the
     # same status-file "knobs" block
     "QUAKE_ASK_STRIKES", "QUAKE_ASK_MAX_CONTRACTS", "QUAKE_ASK_TTL_SECS",
@@ -28292,11 +28297,17 @@ QUAKE_SIZE_MULT = _env_float("IMM_QUAKE_SIZE_MULT", 4.0)
 #     USGS is stale, the month's maximum so far (live feed + ComCat catalog)
 #     reached K, that maximum is unknown (catalog stale), or the fair leaves
 #     no bid; HOLDS while a detection that could reach K awaits NEIC.
-#   - BID-ONLY, as the daily: a quake only makes YES worth more, and asks
-#     are what a quake picks off. No ask rung, no ask lead, no FAIR CLOSE (a
-#     close is an ask), never a far-strike ask (quake_ask_strike).
-#   - Bids at most QUAKE_MONTH_MARGIN_CENTS under the fair (5c: the era spread
-#     of the table is ~5 points).
+#   - Bids, and since 2026-12-21 asks while there is no realtime pick-off
+#     risk (QUAKE_MONTH_ASKS below; BID-ONLY before that: a quake only makes
+#     YES worth more, and asks are what a quake picks off). No ask pad, no
+#     ask lead, no FAIR CLOSE (a close is an ask).
+#   - Bids at most QUAKE_MONTH_MARGIN_CENTS under the fair. 2c since 2026-12-21
+#     (Jack: "Ok for quotes to be 2c within fair", once KXBIGGESTQUAKEMONTH-
+#     31JAN27's bids 5c under the fair sat behind another maker's 2,000-19,000
+#     contract walls within 2c of it, past the 1,000-contract walk, earning
+#     nothing). It was 5c from 12/03, the table's era spread (2016-2026 alone
+#     reads 0-6 points under it at 7.0-7.6): at 2c a bid can sit above that
+#     decade's rate. IMM_QUAKE_MONTH_MARGIN_CENTS=5 restores it.
 #   - FAIR LEAD (QUAKE_MONTH_LEAD) off that fair: one target/5 rung (200) at
 #     the cheapest price ahead of the shell that takes 95% of the side, at
 #     least FAIR_LEAD_MARGIN_C inside the fair -- ~7 ticks over a 5c wall, so
@@ -28310,9 +28321,30 @@ QUAKE_SIZE_MULT = _env_float("IMM_QUAKE_SIZE_MULT", 4.0)
 QUAKE_MONTH_ENABLE = _QUAKE_MONTH_LIVE
 QUAKE_MONTH_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_QUAKE_MONTH_SERIES", _DEFAULT_QUAKE_MONTH_SERIES).split(",") if s.strip())
-QUAKE_MONTH_MARGIN_CENTS = _env_float("IMM_QUAKE_MONTH_MARGIN_CENTS", 5.0)
+QUAKE_MONTH_MARGIN_CENTS = _env_float("IMM_QUAKE_MONTH_MARGIN_CENTS", 2.0)
 QUAKE_MONTH_SIZE_MULT = _env_float("IMM_QUAKE_MONTH_SIZE_MULT", 1.0)
 QUAKE_MONTH_LEAD = os.environ.get("IMM_QUAKE_MONTH_LEAD", "1") == "1"
+# THE MONTH'S ASKS (Jack 2026-12-21: "If there's not a realtime pickoff risk
+# (eg earthquake today) then ok to quote both sides"). A monthly strike may
+# also rest YES asks, through the daily far strikes' whole ask path
+# (quake_ask_strike): floored at the fair plus QUAKE_MONTH_MARGIN_CENTS, at
+# most QUAKE_ASK_MAX_CONTRACTS a strike (its own short included), a
+# QUAKE_ASK_TTL_SECS exchange expiry, the fill brake on the whole event, and
+# THE PULL every second from the quake refresher and the EMSC reader. The ask
+# verdict is usgs_quake_fair's month_ask_verdict: no ask for
+# IMM_QUAKE_MONTH_ASK_QUIET_H (24) hours after a quake of M >= K - 0.8
+# anywhere -- "an earthquake today" -- nor while a feed is stale, such a
+# detection awaits NEIC, the month's maximum so far is within 0.4 of K or
+# unknown, or the aftershock sources are stale; the floor's fair is raised
+# (never lowered) by the aftershock model and by a great quake's own tail.
+# Still no ask pad, no ask lead and no FAIR CLOSE.
+# IMM_QUAKE_MONTH_ASKS: always (default) | before (asks only until
+# QUAKE_MONTH_ASK_LEAD_H hours before the month opens: a quake cannot settle a
+# month that has not begun) | 0 (bids only, as before 12/21).
+QUAKE_MONTH_ASKS = {"1": "always", "on": "always", "always": "always",
+                    "before": "before"}.get(
+    os.environ.get("IMM_QUAKE_MONTH_ASKS", "always").strip().lower(), "off")
+QUAKE_MONTH_ASK_LEAD_H = _env_float("IMM_QUAKE_MONTH_ASK_LEAD_H", 24.0)
 # HOLD RENEWAL (Jack 2026-09-28, "yes" to renewing held bids): a hold leaves
 # the resting bids exactly as they are, but every IMM order carries an
 # exchange-side expiration (ORDER_TTL_SECS; 1800 in the launcher) and a held
@@ -28428,15 +28460,28 @@ def series_bid_only(series: str) -> bool:
         and sports_ladder_league(series) is not None)
 
 
+def quake_asks_on() -> bool:
+    """Some quake market may rest a YES ask: the daily's far strikes
+    (QUAKE_ASK_STRIKES) or the month's asks (QUAKE_MONTH_ASKS). What runs THE
+    PULL, the EMSC reader and the fill brake."""
+    return QUAKE_ENABLE and (bool(QUAKE_ASK_STRIKES)
+                             or (QUAKE_MONTH_ENABLE and QUAKE_MONTH_ASKS != "off"))
+
+
 def quake_ask_strike(ticker: str) -> bool:
-    """A quake strike that may also rest a YES ask (QUAKE_ASK_STRIKES)."""
-    if not QUAKE_ASK_STRIKES or not quake_gated(series_of(ticker)) \
-            or quake_month_series(series_of(ticker)):     # (the month: never an ask)
+    """A quake strike that may also rest a YES ask: a daily far strike
+    (QUAKE_ASK_STRIKES), or any monthly strike while the month's asks are on
+    (QUAKE_MONTH_ASKS)."""
+    series = series_of(ticker)
+    if not quake_gated(series):
         return False
     try:
-        return round(float(ticker.rpartition("-")[2]), 1) in QUAKE_ASK_STRIKES
+        k = round(float(ticker.rpartition("-")[2]), 1)
     except ValueError:
         return False
+    if quake_month_series(series):
+        return QUAKE_MONTH_ASKS != "off" and math.isfinite(k)
+    return bool(QUAKE_ASK_STRIKES) and k in QUAKE_ASK_STRIKES
 
 
 def quake_ask_floor(ticker: str, now_ts: float) -> Tuple[Optional[int], str]:
@@ -28454,6 +28499,17 @@ def quake_ask_floor(ticker: str, now_ts: float) -> Tuple[Optional[int], str]:
     if until > now_ts:
         return None, (f"an ask in {event_ticker} filled; asks braked "
                       f"{(until - now_ts) / 60:.0f} more min")
+    if quake_month_series(series_of(ticker)):
+        win = quake_event_month(event_ticker)
+        if win is None:
+            return None, f"unparseable quake month ticker {ticker}"
+        v = watch.month_ask_verdict(
+            float(ks), win[0].timestamp(), win[1].timestamp(), now_ts,
+            QUAKE_MONTH_MARGIN_CENTS,
+            before_lead_h=QUAKE_MONTH_ASK_LEAD_H if QUAKE_MONTH_ASKS == "before" else None)
+        if not v.get("ok"):
+            return None, str(v.get("why") or v.get("reason") or "off")
+        return int(v["floor_c"]), ""
     day = quake_event_day(event_ticker)
     if day is None:
         return None, f"unparseable quake ticker {ticker}"
@@ -28934,6 +28990,172 @@ def quake_event_month(event_ticker: str) -> Optional[Tuple[datetime, datetime]]:
     return start, end
 
 
+# FAR-OUT DISASTERS (Jack 2026-12-21: "KXBIGGESTQUAKEMONTH-31JAN27 and similar
+# shaped earthquake markets should quote", then "KXEARTHQUAKEMEX-31DEC27,
+# KXQUAKEMEXMONTH-31JAN27 too" and "also autoquote far-out hurricanes like
+# KXHURCROSSMEX-31DEC27-C1, KXHURCROSSMEX-31DEC27-C3" -- the three series the
+# family watch had sent as "a weather series no family takes"). A regional
+# quake market (Mexico's strongest quake of a month; an M7.0+ in Mexico in a
+# year) or a hurricane market of a season still ahead settles on nothing that
+# can happen yet: its window has not opened, so no feed can move it and no
+# quake or storm can pick a resting order off. While that holds it quotes in
+# the normal book on safe-join (the weather family's rule for KXHURCAT, KXGTEMP
+# and Coachella): no fair, behind the other makers, never alone, with the band
+# and the breakers. It joins by NAME and by the window its own ticker carries:
+#   - quake, month (FAROUT_QUAKE_MONTH_RE, KXQUAKE<region>MONTH): the DDMONYY
+#     segment must be its month's last day; out FAROUT_QUAKE_LEAD_H before
+#     00:00Z on the month's first day (Kalshi counts the month in ET, so the
+#     window opens 05:00Z: 29 h of room at the default);
+#   - quake, year (FAROUT_QUAKE_YEAR_RE, KXEARTHQUAKE<region>): the segment
+#     must be 31DECyy; out the same lead before 00:00Z on January 1 of yy;
+#   - hurricane (FAROUT_HURRICANE_RE, KXHUR<...>, never KXHURCAT's per-storm
+#     names): a DDMONYY deadline on or after FAROUT_HURRICANE_UNTIL (MM-DD) of
+#     its year; out at 00:00Z that day -- May 1, two weeks before the East
+#     Pacific season opens and a month before the Atlantic's.
+# Past that instant the market is no longer admitted and the gate (farout_gate)
+# cancels what rests; a position taken before it rides (the bot quotes nothing
+# there, so no unwind rests either). Inside the window a quake market needs a
+# fair off the feed (as KXBIGGESTQUAKE has) and a hurricane market an NHC read:
+# neither exists for these, so they are dark there and the family watch says so
+# again. A ticker that does not carry the window (no date, another day) is not
+# admitted at all (fails closed). A series a hand list or the enroller file
+# admits, or one the quake gate runs, keeps its own rules. No shape lead until
+# Jack opts the family in (NEW_FAMILY_PATHS). IMM_FAROUT_DISASTER=0 admits
+# none; an empty pattern drops that kind.
+FAROUT_ENABLE = os.environ.get("IMM_FAROUT_DISASTER", "1") == "1"
+FAROUT_QUAKE_LEAD_H = _env_float("IMM_FAROUT_QUAKE_LEAD_H", 24.0)
+FAROUT_HURRICANE_UNTIL = os.environ.get("IMM_FAROUT_HURRICANE_UNTIL", "05-01").strip()
+# ...and a far-out QUAKE series stands aside while there is a realtime
+# pick-off risk (Jack 2026-12-21: "If there's not a realtime pickoff risk (eg
+# earthquake today) then ok to quote both sides"): a quake of M >=
+# FAROUT_QUAKE_PAUSE_MAG anywhere in the world inside the last
+# FAROUT_QUAKE_PAUSE_H hours (its aftershocks are what a far-out ask sells
+# cheap), or a quake feed that cannot say (stale, or not running: fails
+# CLOSED). The watch is the worldwide one the quake gate runs; it has no
+# regions, so a big quake anywhere pauses every far-out quake series.
+# IMM_FAROUT_QUAKE_PAUSE_MAG=0 turns the pause off. Hurricanes have no such
+# read: nothing forms before FAROUT_HURRICANE_UNTIL.
+FAROUT_QUAKE_PAUSE_MAG = _env_float("IMM_FAROUT_QUAKE_PAUSE_MAG", 6.5)
+FAROUT_QUAKE_PAUSE_H = _env_float("IMM_FAROUT_QUAKE_PAUSE_H", 24.0)
+FAROUT_PATH = "far-out disaster (quake / hurricane before its window)"
+
+
+def _farout_re(env: str, default: str) -> "re.Pattern":
+    """A far-out name pattern from the env; one that does not compile matches
+    nothing (fails closed)."""
+    try:
+        return re.compile(os.environ.get(env, default).strip())
+    except re.error:
+        return re.compile(r"(?!)")
+
+
+# (kind, window, series name pattern -- matched whole)
+_FAROUT_KINDS: Tuple[Tuple[str, str, "re.Pattern"], ...] = (
+    ("quake", "month", _farout_re("IMM_FAROUT_QUAKE_MONTH_RE", r"KXQUAKE[A-Z]{2,12}MONTH")),
+    ("quake", "year", _farout_re("IMM_FAROUT_QUAKE_YEAR_RE", r"KXEARTHQUAKE[A-Z]{2,16}")),
+    ("hurricane", "year", _farout_re("IMM_FAROUT_HURRICANE_RE",
+                                     r"KXHUR(?!CAT)[A-Z0-9]{1,20}")),
+)
+
+
+def farout_kind(series: str) -> Optional[Tuple[str, str]]:
+    """('quake' | 'hurricane', 'month' | 'year') for a far-out disaster series
+    name while the family is on (FAR-OUT DISASTERS), else None. Never a series
+    a hand list or the enroller file admits, nor one the quake gate runs."""
+    if not FAROUT_ENABLE or not series:
+        return None
+    if series in ALLOW_SERIES or series in EXTRA_ALLOW_SERIES or quake_gated(series):
+        return None
+    for kind, window, rx in _FAROUT_KINDS:
+        if rx.pattern and rx.fullmatch(series):
+            return kind, window
+    return None
+
+
+def _farout_hurricane_until(year: int) -> Optional[datetime]:
+    """00:00Z on FAROUT_HURRICANE_UNTIL (MM-DD) of `year`; None when the knob
+    does not read as a date (fails closed)."""
+    try:
+        mm, dd = FAROUT_HURRICANE_UNTIL.split("-")
+        return datetime(year, int(mm), int(dd), tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def farout_until(ticker: str) -> Optional[datetime]:
+    """The instant a far-out disaster market stops quoting (see FAR-OUT
+    DISASTERS), read from its own ticker: 'KXQUAKEMEXMONTH-31JAN27-4.8' ->
+    2026-12-31 00:00Z at the default lead, 'KXHURCROSSMEX-31DEC27-C1-YES' ->
+    2027-05-01 00:00Z. None when the series is not in the family or the ticker
+    does not carry the window (fails closed)."""
+    kw = farout_kind(series_of(ticker))
+    if kw is None:
+        return None
+    day = quake_event_day(ticker)
+    if day is None:
+        return None
+    kind, window = kw
+    if kind == "hurricane":
+        until = _farout_hurricane_until(day.year)
+        return until if (until is not None and day >= until) else None
+    if window == "month":
+        win = quake_event_month(ticker)
+        if win is None:
+            return None
+        start = win[0]
+    else:
+        if (day.month, day.day) != (12, 31):
+            return None
+        start = day.replace(month=1, day=1)
+    if not (math.isfinite(FAROUT_QUAKE_LEAD_H) and FAROUT_QUAKE_LEAD_H >= 0):
+        return None
+    return start - timedelta(hours=FAROUT_QUAKE_LEAD_H)
+
+
+def farout_admit(series: str, ticker: str, now_ts: Optional[float] = None) -> bool:
+    """The far-out disaster admission path: a market of the family while its
+    window is still far out (now before farout_until). Its series takes
+    safe-join on first sight."""
+    until = farout_until(ticker)
+    if until is None:
+        return False
+    if (time.time() if now_ts is None else now_ts) >= until.timestamp():
+        return False
+    prior = SERIES_OVERRIDES.get(series)
+    if prior is None or not prior.safe_join:
+        SERIES_OVERRIDES[series] = replace(prior or SeriesOverride(), safe_join=True)
+        log(f"[IMM] far-out {farout_kind(series)[0]} {series}: joins the weather "
+            f"family on its name (safe-join) until its window opens")
+    return True
+
+
+def farout_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
+    """('', inputs) while a far-out disaster market may quote, else (why,
+    guard-skip inputs): its ticker does not carry the window, or the window is
+    no longer far out. ('', {}) for any other series. Fails CLOSED."""
+    kw = farout_kind(series_of(ticker))
+    if kw is None:
+        return "", {}
+    until = farout_until(ticker)
+    if until is None:
+        return (f"{ticker} carries no {kw[0]} window the far-out rule reads",
+                {"reason": "farout_shape", "kind": kw[0]})
+    if now_ts >= until.timestamp():
+        return (f"its {kw[0]} window is no longer far out (out since "
+                f"{until:%Y-%m-%d %H:%M}Z)",
+                {"reason": "farout_window", "kind": kw[0], "until": until.isoformat()})
+    if kw[0] == "quake" and FAROUT_QUAKE_PAUSE_MAG > 0:
+        watch = _quake_state.get("watch")
+        qv = ({"ok": False, "reason": "no_feed", "why": "quake feed not running"}
+              if watch is None else
+              watch.quiet_verdict(FAROUT_QUAKE_PAUSE_MAG, FAROUT_QUAKE_PAUSE_H, now_ts))
+        if not qv.get("ok"):
+            return (f"a realtime pick-off risk: {qv.get('why')}",
+                    {"reason": "farout_quake_risk", "kind": kw[0],
+                     "until": until.isoformat(), "quake": qv})
+    return "", {"kind": kw[0], "until": until.isoformat()}
+
+
 def quake_month_gate(ticker: str, now_ts: float,
                      close_time: Optional[datetime] = None) -> dict:
     """quake_gate for a monthly strike (QuakeWatch.month_verdict over the
@@ -28959,8 +29181,19 @@ def quake_month_gate(ticker: str, now_ts: float,
         return {"action": "stand",
                 "why": (f"close {close_time.isoformat()} is not on the month's "
                         f"last day {last}"), "reason": "close_day"}
-    return watch.month_verdict(k, start.timestamp(), end.timestamp(), now_ts,
-                               QUAKE_MONTH_MARGIN_CENTS)
+    v = watch.month_verdict(k, start.timestamp(), end.timestamp(), now_ts,
+                            QUAKE_MONTH_MARGIN_CENTS)
+    if quake_ask_strike(ticker):
+        # the month's asks (QUAKE_MONTH_ASKS): the ask side's own verdict
+        # (None = no ask), as a daily far strike carries it
+        floor, why = quake_ask_floor(ticker, now_ts)
+        v = dict(v, ask_floor_c=floor, ask_why=why)
+        if v.get("action") == "stand" and v.get("reason") == "fair_floor" \
+                and floor is not None:
+            # the fair leaves no BID but the ask may rest: quote with a cap
+            # under 1c, which quake_cap_quotes drops
+            v = dict(v, action="quote", reason="ask_only", cap_c=0)
+    return v
 
 
 def quake_month_fair_c(ticker: str, now_ts: float) -> Optional[float]:
@@ -28968,7 +29201,8 @@ def quake_month_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     it, else None: FAIR LEAD's view (QUAKE_MONTH_LEAD) -- every stand-aside
     leads nothing."""
     v = quake_month_gate(ticker, now_ts)
-    if v.get("action") not in ("quote", "hold") or v.get("fair") is None:
+    if v.get("action") not in ("quote", "hold") or v.get("fair") is None \
+            or v.get("reason") == "ask_only":       # (no bid there: no bid lead)
         return None
     return float(v["fair"])
 
@@ -42962,6 +43196,7 @@ class IncentiveMarketMaker:
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
         self._fs_stood: Set[str] = set()          # first-snow guard stand-asides
+        self._fo_stood: Set[str] = set()          # far-out disaster stand-asides
         self._pd_stood: Set[str] = set()          # weekday-precipitation gate stand-asides
         self._pd_side: Dict[str, str] = {}        # ...and its one-side markets (EDGE SIDE): side out
         # EARN ONLY (EARN_ONLY_MODE): each market's last-logged dropped set,
@@ -44188,7 +44423,7 @@ class IncentiveMarketMaker:
             self.pnl.on_fill(tkr, side, action, count, px_cents)
             self.state.fills_today += count
             self.state.own_last_fill_px[tkr] = px_cents       # (MARK_EXTERNAL)
-            if QUAKE_ASK_STRIKES and quake_gated(series_of(tkr)) \
+            if quake_asks_on() and quake_gated(series_of(tkr)) \
                     and self.pnl.pos.get(tkr, 0.0) < pos_before - 1e-9:
                 # one of our quake asks sold YES: brake the event's asks
                 # (the WS fill usually got here first)
@@ -49268,7 +49503,7 @@ class IncentiveMarketMaker:
                 mine["rem"] = max(0.0, rem - n)        # the view books the fill
             elif gap is not None:
                 rem, side, px = float(gap[0]), str(gap[1]), float(gap[2])
-            if maker and QUAKE_ASK_STRIKES and quake_gated(series_of(t)):
+            if maker and quake_asks_on() and quake_gated(series_of(t)):
                 # a fill on one of our far-strike quake asks: brake every ask
                 # in the event at once (QUAKE_ASK_FILL_BRAKE_MIN)
                 q_side = mine["side"] if mine is not None else str(gap[1]) \
@@ -51290,8 +51525,10 @@ class IncentiveMarketMaker:
             return None
         action, ev = parsed
         kept = watch.update_emsc(ev, now_ts)
-        if kept and QUAKE_ASK_STRIKES and \
-                ev["mag"] >= min(QUAKE_ASK_STRIKES) - uqf.ASK_PULL_BELOW_MAG - 1e-9:
+        lows = list(QUAKE_ASK_STRIKES) + (
+            [uqf.KS_MONTH[0]] if QUAKE_MONTH_ENABLE and QUAKE_MONTH_ASKS != "off" else [])
+        if kept and lows and \
+                ev["mag"] >= min(lows) - uqf.ASK_PULL_BELOW_MAG - 1e-9:
             log(f"{self.tag} quake EMSC {action or 'event'} M{ev['mag']:g} "
                 f"{ev['id']} ({ev['place']}) -- far-strike asks re-checked")
             self._quake_ask_sweep(time.time())
@@ -57258,6 +57495,10 @@ class IncentiveMarketMaker:
                 # first-snow guard: nothing while its station's snow guard is not holding
                 _fw, _fi = first_snow_gate(meta.ticker, _now.timestamp())
                 out = [] if _fw else out
+            if farout_kind(meta.series) is not None:
+                # far-out disasters: nothing once its window is no longer far out
+                _ow, _oi = farout_gate(meta.ticker, _now.timestamp())
+                out = [] if _ow else out
             if precip_days_series(meta.series):
                 # weekday-precipitation gate: the same, PRECIP_DAYS_RUNG_TOL_CENTS clear
                 # (SIZED TOUCH, as the quote loop reads it)
@@ -61395,6 +61636,20 @@ class IncentiveMarketMaker:
             if t in self._fs_stood:
                 self._fs_stood.discard(t)
                 log(f"{self.tag} first-snow resume {t}")
+            # FAR-OUT DISASTERS (Jack 2026-12-21): a regional quake or hurricane
+            # market stands aside (cancel) once its window is no longer far out
+            if farout_kind(meta.series) is not None:
+                fo_why, fo_in = farout_gate(t, now_ts)
+                if fo_why:
+                    if t not in self._fo_stood:
+                        self._fo_stood.add(t)
+                        log(f"{self.tag} far-out stand-aside {t}: {fo_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "farout_window", lambda: fo_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._fo_stood:
+                self._fo_stood.discard(t)
+                log(f"{self.tag} far-out resume {t}")
             # WEEKDAY-PRECIPITATION GATE (Jack 2026-11-29, see PRECIP_DAYS_ENABLE):
             # stand aside (cancel) without a fresh fair, in a weekday's window
             # until it is counted, or when the touch fights the fair; otherwise
@@ -66178,7 +66433,7 @@ class IncentiveMarketMaker:
                     return
                 watch = uqf.QuakeWatch()
                 _quake_state["watch"] = watch
-                if QUAKE_EMSC_ENABLE and QUAKE_ASK_STRIKES:
+                if QUAKE_EMSC_ENABLE and quake_asks_on():
                     # EMSC's push feed, the asks' third trigger (2026-10-11)
                     threading.Thread(target=self._quake_emsc_loop, args=(watch,),
                                      daemon=True, name="quake-emsc").start()
@@ -66245,7 +66500,7 @@ class IncentiveMarketMaker:
                             uqf.write_status(QUAKE_STATUS_FILE, watch)
                         except Exception:
                             pass      # observability only
-                    if QUAKE_ASK_STRIKES:
+                    if quake_asks_on():
                         # THE PULL (QUAKE_ASK_STRIKES): every second, right
                         # after any fresh read -- asks whose verdict turned
                         # off are cancelled from here, not by the cycle
@@ -67306,16 +67561,35 @@ class IncentiveMarketMaker:
                     f"pulled on GFZ / USGS"
                     + (" / EMSC realtime" if QUAKE_EMSC_ENABLE else ""))
             if QUAKE_MONTH_ENABLE:
-                log(f"quake month: {','.join(sorted(QUAKE_MONTH_SERIES))} BID-ONLY off "
+                _qma = ("no ask" if QUAKE_MONTH_ASKS == "off" else
+                        f"asks >= fair + {QUAKE_MONTH_MARGIN_CENTS:g}c, <= "
+                        f"{QUAKE_ASK_MAX_CONTRACTS} contracts a strike, only with no "
+                        f"qualifying quake in the last 24h (pulled every second"
+                        + (f"; only until {QUAKE_MONTH_ASK_LEAD_H:g}h before the month opens"
+                           if QUAKE_MONTH_ASKS == "before" else "") + ")")
+                log(f"quake month: {','.join(sorted(QUAKE_MONTH_SERIES))} off "
                     f"the monthly table (ComCat 1976-2026 monthly maxima), bids <= "
                     f"fair - {QUAKE_MONTH_MARGIN_CENTS:g}c, size x{QUAKE_MONTH_SIZE_MULT:g}, "
-                    f"fair lead {'on' if QUAKE_MONTH_LEAD else 'off'}, no ask; stands "
+                    f"fair lead {'on' if QUAKE_MONTH_LEAD else 'off'}, {_qma}; stands "
                     f"aside once the month's maximum reaches the strike or the "
                     f"ComCat catalog behind that maximum is stale")
             else:
                 log("quake month: OFF (IMM_QUAKE_MONTH_ENABLE=0)")
         else:
             log("quake gate: OFF -- KXBIGGESTQUAKE not enrolled")
+        if FAROUT_ENABLE:
+            log(f"far-out disasters: regional quake and hurricane series join the "
+                f"normal book on safe-join while their window is still ahead "
+                f"({', '.join(f'{k} {w} {rx.pattern}' for k, w, rx in _FAROUT_KINDS if rx.pattern)}); "
+                f"quakes out {FAROUT_QUAKE_LEAD_H:g}h before the window's first day "
+                f"(00:00Z)"
+                + (f" and for {FAROUT_QUAKE_PAUSE_H:g}h after any M{FAROUT_QUAKE_PAUSE_MAG:g}+ "
+                   f"quake worldwide (or while the quake feed is stale)"
+                   if FAROUT_QUAKE_PAUSE_MAG > 0 else "")
+                + f", hurricanes out {FAROUT_HURRICANE_UNTIL} of the season's year; "
+                f"no fair, no lead")
+        else:
+            log("far-out disasters: OFF (IMM_FAROUT_DISASTER=0)")
         if VERCEL_ENABLE:
             load_vercel_blend()           # the startup line names the weights in force
             log(f"vercel gate: {','.join(sorted(VERCEL_SERIES))} PRE-D only, "
