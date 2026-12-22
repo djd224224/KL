@@ -11924,6 +11924,15 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestSeriesDarkHours` (5).
 
+## 2026-12-21 — The planned reboot stops the launcher before it asks for the handover (Jack: "Fix the reboot script")
+
+- **What happened:** the first live reboot (12/22 01:58Z) asked the bot to hand over with its launcher up. The launcher relaunched it; that copy took `restart_handoff.json` and went down with the box. The bot that came back found no handoff and cancelled the 2,214 orders still resting, then rebuilt.
+- **Now** (`imm_planned_reboot.ps1`, `Invoke-HandoverAndReboot`): the task is held (`restart_in_progress.json`), the launcher chain is stopped, then the bot is asked. Before the restart no other bot may be up and the handoff file must still be there. The script stays up holding the task until the box goes down.
+- **An abort after the launcher is stopped brings the bot back** (`Restore-Bot`): no bot up, the task is started; a bot still up is left trading and the watchdog starts the task after it exits. A box still up 480 s after the shutdown call (`-ShutdownWaitSecs`) is such an abort.
+- **Also:** loading `restart_imm.ps1` replaced the script's `$task` and `$HandoffWaitSecs`, so the boot trigger's delay was never read (the 180 s default happened to match) and a custom wait was ignored. `-BootBudgetSecs` is 700 (was 420): on 12/21 the bot reached its adoption step 755-882 s after the handoff.
+- **Not proven live:** the next real reboot is the check. Read `run-logs/planned-reboot/reboot.log`, then the bot log's `startup: adopted N resting imm- order(s)`.
+- **Tests:** test_imm_planned_reboot `TestTheHandover` (11), on simulated processes; two of them fail on the old order.
+
 ## 2026-12-17 — The account-value guard leaves out cash taken out by transfer (Jack: "withdrawals should not trigger halts, only PnL impact from trading")
 
 - **Before:** the guard compared cash + positions with the anchor, so a withdrawal of $2,000 read as a $2,000 drop and would have cancelled every order until the roll. So did cash moved from the main account to a numbered subaccount: the balance read covers the main account alone.
