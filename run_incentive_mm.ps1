@@ -809,6 +809,26 @@ if ($Probe) {
     # 12/31 end; each one's own bar: end it on any night worse than -$15.
     # BACK OUT: drop the series from IMM_ASTEST_MLB_SERIES, then restart_imm.ps1 -Task (or a
     # market_stop.json hand stop on its markets, no restart).
+    # THE DOJ FILES NAMES MOVE TO NIGHTS ONLY (Jack 2026-12-21: "Should move to nights only and fix
+    # root issue"). KXDOJEPSTEINLIST ("Who will be named in new DOJ Epstein files?", one event of
+    # 22 names that closes 2027-07-01) was auto-enrolled into the Politics auto family at 00:04Z
+    # 12/20 and quoted ALL DAY for two days, because the info-risk gate read it "open: no one
+    # person or office decides it". It settles on records the Department of Justice makes public
+    # when it chooses: the gate's new class "a release of records" (imm_info_risk.py, this commit)
+    # holds it by day, with KXDOJEPSTEINFILES, KXEPSTEINLIST and KXUAPFILES. Here it joins the
+    # nights family: 00-07 ET only, at the family's x6. Jack's 12/10 rule allows a one-office
+    # market at night and in cheap books only, and NIGHT_OPEN lets a member stand outside the day
+    # gate. Its two days by day (MEASURED fills, MODELLED rewards): 12/20 rewards $29.19, trading
+    # $0, about $508 resting; one 8.8-contract fill on 12/21. The 12/20 ideas scan's night block,
+    # MODELLED at x6 before the shared event cap: +$39.82 a window; series that joined since 11/28
+    # earned x0.19 of their block's rewards (ea8ff68), so expect about $7 a night, less under the
+    # 900-contract event cap its 22 names share. THIN: one event of tape. Its program pays $442 a
+    # day until 2026-12-27 00:01Z, so five windows are left from the night of 12/22 ET; with no
+    # program a member is not quoted. A release can land at any hour, the window included: the
+    # stops are the family's $100/night halt, the burst breaker, the caps (300 a market, 900 an
+    # event) and its own bar, end it on any night worse than -$15.
+    # BACK OUT: drop KXDOJEPSTEINLIST from IMM_ASTEST_MLB_SERIES, then restart_imm.ps1 -Task (or a
+    # market_stop.json hand stop on its markets, no restart). The gate still holds it by day.
     # KXTRUMPVH STOPPED (Jack 2026-12-17: "Stop KXTRUMPVH", after asking "should KXARPOTUS and
     # KXTRUMPVH stop quoting?"). The VoteHub weekly approval read (one market a week, enrolled x3
     # on 10/31) joins IMM_BLOCKLIST: no new orders, resting quotes cancelled next cycle, NOT
@@ -823,7 +843,7 @@ if ($Probe) {
     # Its x3 override, its politics / join-ahead list entries and its read-day cutoff stay in the
     # code, inert while this holds.
     # BACK OUT: drop ',KXTRUMPVH' from IMM_BLOCKLIST here, then restart_imm.ps1 -Task.
-    $ProbeEnv ="set IMM_SCAN_TOP_N=0&& set IMM_ASTEST_MLB_SERIES=KXMLBNEXTTEAM,KXUSACOMPANYSTAKE,KXAIMILLENNIUM,KXVOICERANK,KXGTA6UNITS,KXUSHOME,KXNFCI,KXPCEHEAD,KXNVDABOARDTESTIFY,KXMULLINANNOUNCEOUT,KXAGICO,KXHOUSECONTEMPTANY,KXCBDECISIONKOREA,KXDUFFYANNOUNCEOUT,KXNVDACHARGE,KXFAOFPI,KXALBUMSTREAMS,KXTRUMPADMINLEAVE,KXPNPDIR,KXLUTNICKOUT,KXPERFORMROLE007,KXORCLREV,KXADBEEPS,KXAVGOEPS,KXAAAGASMAXM,KXSURFCOMPETITION,KXOAIPERSONALAGENT,KXNCAAFCOACHOUT,KXGPT,KXCBDECISIONBRAZIL,KXHEADLINE,KXAAAGASMINM,KXRIVNA,KXLOCALLAW,KXCOSTREV,KXCRMREV,KXAVGOREV,KXDASH,KXTRUMPPARDON,KXUSLEI,KXCAHSR,KXMETAEARN,KXRGTIEARN,KXNVDADCREV,KXNFLCOACHOUT,KXADBEREV,KXRKLBEARN&& set IMM_FORCE_EVENTS=&&set IMM_BLOCKLIST=KXCRYPTOSTRUCTURE,KXAAAGASW,KXDIESELW,KXTRUMPVH&& set IMM_LEVELS=0:20&& set IMM_TEMP_LEVELS=0:20&& set IMM_MAX_POSITION=150&& set IMM_MAX_TOTAL_RESTING=12000&& set IMM_MAX_EVENT=1000&& set IMM_LADDER_MODE=atref&& set IMM_MAX_MARKETS=1000&& set IMM_COLLATERAL_BUDGET=3000000&& set IMM_ORDER_TTL_SECS=1800&& set IMM_ORDER_REFRESH_SECS=1500&& set KALSHI_RATE_LIMIT_MS=25&& set IMM_MAX_PLACEMENTS_PER_CYCLE=1500&& set IMM_HOUR_SIZE_MULT=0-9:2.0&& set IMM_HOUR_SIZE_MULT_NEXT=0-8:3.0&& set IMM_HOUR_SIZE_MULT_FROM=2026-10-05&& set IMM_EARNINGS_SIZE_MULT_NEXT=3.0&& set IMM_EARNINGS_SIZE_MULT_FROM=2026-10-11&& set IMM_SAT_SIZE_MULT=1.5&& set IMM_BENCH_COOLDOWN=3600&& set IMM_MAX_CANDIDATE_BOOKS=10000&& set IMM_DAILY_LOSS_LIMIT=8000&& set IMM_NET_LOSS_LIMIT=0&& set IMM_WS=on&& set IMM_SWEEP_BREAKER=on&& set IMM_SWEEP_HOLD_SECS=600&& set IMM_SWEEP_HOLDOUT=0&& set IMM_TAPE_TRIGGER=ab&& set IMM_TAPE_AB_FRAC=1&& set IMM_WS_CANDIDATES=on&& set IMM_WS_FAST_MIN_GAP_C=10&& set IMM_CA_UNWIND=0&& set IMM_CA_FAMILY_UNWIND=0&& set IMM_LS_TRIAL_CA=off&& set IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00&& set IMM_NATNOM_FLOOR_ADJ_C=-1.5&& set IMM_RAIN_MONTHLY_SIZE_MULT=2&& set IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=2&& set IMM_ASTEST_MLB_UNTIL=2026-12-31T05:00:00+00:00&& set IMM_ASTEST_MLB_SIZE_MULT=6&&"
+    $ProbeEnv ="set IMM_SCAN_TOP_N=0&& set IMM_ASTEST_MLB_SERIES=KXMLBNEXTTEAM,KXUSACOMPANYSTAKE,KXAIMILLENNIUM,KXVOICERANK,KXGTA6UNITS,KXUSHOME,KXNFCI,KXPCEHEAD,KXNVDABOARDTESTIFY,KXMULLINANNOUNCEOUT,KXAGICO,KXHOUSECONTEMPTANY,KXCBDECISIONKOREA,KXDUFFYANNOUNCEOUT,KXNVDACHARGE,KXFAOFPI,KXALBUMSTREAMS,KXTRUMPADMINLEAVE,KXPNPDIR,KXLUTNICKOUT,KXPERFORMROLE007,KXORCLREV,KXADBEEPS,KXAVGOEPS,KXAAAGASMAXM,KXSURFCOMPETITION,KXOAIPERSONALAGENT,KXNCAAFCOACHOUT,KXGPT,KXCBDECISIONBRAZIL,KXHEADLINE,KXAAAGASMINM,KXRIVNA,KXLOCALLAW,KXCOSTREV,KXCRMREV,KXAVGOREV,KXDASH,KXTRUMPPARDON,KXUSLEI,KXCAHSR,KXMETAEARN,KXRGTIEARN,KXNVDADCREV,KXNFLCOACHOUT,KXADBEREV,KXRKLBEARN,KXDOJEPSTEINLIST&& set IMM_FORCE_EVENTS=&&set IMM_BLOCKLIST=KXCRYPTOSTRUCTURE,KXAAAGASW,KXDIESELW,KXTRUMPVH&& set IMM_LEVELS=0:20&& set IMM_TEMP_LEVELS=0:20&& set IMM_MAX_POSITION=150&& set IMM_MAX_TOTAL_RESTING=12000&& set IMM_MAX_EVENT=1000&& set IMM_LADDER_MODE=atref&& set IMM_MAX_MARKETS=1000&& set IMM_COLLATERAL_BUDGET=3000000&& set IMM_ORDER_TTL_SECS=1800&& set IMM_ORDER_REFRESH_SECS=1500&& set KALSHI_RATE_LIMIT_MS=25&& set IMM_MAX_PLACEMENTS_PER_CYCLE=1500&& set IMM_HOUR_SIZE_MULT=0-9:2.0&& set IMM_HOUR_SIZE_MULT_NEXT=0-8:3.0&& set IMM_HOUR_SIZE_MULT_FROM=2026-10-05&& set IMM_EARNINGS_SIZE_MULT_NEXT=3.0&& set IMM_EARNINGS_SIZE_MULT_FROM=2026-10-11&& set IMM_SAT_SIZE_MULT=1.5&& set IMM_BENCH_COOLDOWN=3600&& set IMM_MAX_CANDIDATE_BOOKS=10000&& set IMM_DAILY_LOSS_LIMIT=8000&& set IMM_NET_LOSS_LIMIT=0&& set IMM_WS=on&& set IMM_SWEEP_BREAKER=on&& set IMM_SWEEP_HOLD_SECS=600&& set IMM_SWEEP_HOLDOUT=0&& set IMM_TAPE_TRIGGER=ab&& set IMM_TAPE_AB_FRAC=1&& set IMM_WS_CANDIDATES=on&& set IMM_WS_FAST_MIN_GAP_C=10&& set IMM_CA_UNWIND=0&& set IMM_CA_FAMILY_UNWIND=0&& set IMM_LS_TRIAL_CA=off&& set IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00&& set IMM_NATNOM_FLOOR_ADJ_C=-1.5&& set IMM_RAIN_MONTHLY_SIZE_MULT=2&& set IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=2&& set IMM_ASTEST_MLB_UNTIL=2026-12-31T05:00:00+00:00&& set IMM_ASTEST_MLB_SIZE_MULT=6&&"
 }
 
 # SIZE OVERRIDES BY TEXT (Jack 2026-11-08: "allow sizing adjustments too", for

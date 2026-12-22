@@ -6,7 +6,8 @@ ONE OFFICE DECIDES, AT A TIME OF ITS OWN CHOOSING -- a run or a drop-out, an
 endorsement, a pick for a post, an executive act, a court's ruling, a
 regulator's approval, a company's launch, a player's next team, an
 appearance, one named member's own vote (Jack 2026-12-11: "who will vote for
-the farm bill ... is determined by 1 person so should be off") -- is known first by whoever decides it and lands as one jump the
+the farm bill ... is determined by 1 person so should be off"), a release of
+records an office holds (Jack 2026-12-21, the DOJ's Epstein files) -- is known first by whoever decides it and lands as one jump the
 bot cannot see coming. It is HELD out of automatic admission and goes on
 Jack's weekly list; his keep puts one back. Everything else stays open to the
 families that admit it: a number someone publishes (a statistic, a price, a
@@ -179,6 +180,27 @@ _HOLD_CLASSES: Tuple[Tuple[str, str, str], ...] = (
      r"\b(the voice|american idol|survivor|the bachelor\w*|big brother|dancing with the stars|"
      r"(?:is\s+)?eliminated|elimination)\b",
      "2026-11-08 wave review"),
+    # A RELEASE OF RECORDS (Jack 2026-12-21, of KXDOJEPSTEINLIST, auto-enrolled
+    # 12/19 and quoted all day: "Should move to nights only and fix root
+    # issue"): files, records or documents an office holds and makes public
+    # when it chooses -- "Will the Justice Department release more Epstein
+    # files?" (KXDOJEPSTEINFILES), "Who will be named in Epstein files released
+    # in 2026?" (KXEPSTEINLIST), "named ... in records ... publicly released by
+    # the U.S. Department of Justice" (KXDOJEPSTEINLIST), "When will Trump
+    # release more UFO files?" (KXUAPFILES). The office knows the day and what
+    # is in them, and every name moves in the one jump. All four read "open:
+    # no one person or office decides it" before this class. Last in the
+    # list, so no verdict another class already gave changes its label. A
+    # release at a set date stays open (the "scheduled" exemption below); a
+    # report, data or minutes someone publishes are not records it holds back.
+    ("a release of records",
+     r"\b(?:(?:releas(?:e|es|ed|ing)|declassif\w+|unseal\w*|disclos(?:e|es|ed|ing))\s+"
+     r"(?:(?:more|new|any|the|all|additional|further|its|their|his|her|previously\s+"
+     r"unreleased)\s+)*(?:[\w'.-]+\s+){0,3}?"
+     r"(?:files?|records?|documents?|tapes?|transcripts?|footage|memos?|emails?|logs?)\b|"
+     r"(?:files|records|documents|tapes|transcripts|footage|memos|emails|logs)\b"
+     r"[^.?!]{0,80}?\b(?:(?:publicly\s+)?released|made\s+public|declassified|unsealed)\b)",
+     "2026-12-21 a release of records (KXDOJEPSTEINLIST)"),
 )
 HOLD_CLASSES = tuple((label, re.compile(p, re.I), src) for label, p, src in _HOLD_CLASSES)
 # classes whose words are names in a strike label (a show, a company, an album)
@@ -188,8 +210,11 @@ _NAME_CLASSES = frozenset({"pre-taped or judged TV", "a company's or an artist's
 # a public process uses the same verbs ("nominee", "announced as the winner").
 _LEGISLATURE_RE = re.compile(
     # the Politics family's process words (2026-11-06), kept on Jack's 11/30
-    # "Yes keep quoting" of five bills under the 3h pause
-    r"\b(bills?|laws?|legislation|legislatures?|(?-i:Acts?)|enact\w*|repeal\w*|"
+    # "Yes keep quoting" of five bills under the 3h pause. "Bill" before a
+    # capitalised word is a first name, not a bill (Bill Gates, Bill Clinton:
+    # KXDOJEPSTEINLIST 2026-12-21, which the Politics family took on that word)
+    r"\b((?!(?-i:Bill)\s+(?-i:[A-Z][a-z]))bills?|laws?|legislation|legislatures?|"
+    r"(?-i:Acts?)|enact\w*|repeal\w*|"
     r"codif\w*|statehood|compact|filibuster|cloture|constitutional amendment|"
     r"amend(?:s|ed|ing)? the constitution|ratif\w*|"
     r"judges? (?:are |is |were |was )?confirmed|passe[sd]? (?:the\s+)?(?:house|senate))\b", re.I)
@@ -297,7 +322,8 @@ _PLAYER_PLAYS_IN_RE = re.compile(
 _ATHLETE_STRIKE_KEYS = ("athlete", "player", "competitor", "fighter", "golfer", "driver")
 _NUMERIC_STRIKES =frozenset({"greater", "greater_or_equal", "less", "less_or_equal", "between"})
 _WHO_STRIKE_KEYS = ("person", "company", "entity", "candidate", "nominee", "name", "player",
-                    "team", "artist", "song", "album")
+                    "team", "artist", "song", "album",
+                    "subject")       # KXDOJEPSTEINLIST 2026-12-21: {"Subject": a person}
 # a WINDOWED mention (Jack 2026-10-13: "dont include things like KXTRUMPSAY /
 # -COMPANY / -MONTH ... that run a week or month with no broadcast to stop
 # before"): one person says it, any day in the window

@@ -562,6 +562,129 @@ class TestClassify(unittest.TestCase):
                                         custom={"Player": "Jane Doe"})])[1],
                             "a player plays or sits")
 
+    def test_a_release_of_records_is_held(self):
+        # Jack 2026-12-21 on KXDOJEPSTEINLIST, auto-enrolled 12/19 and quoted
+        # all day: "Should move to nights only and fix root issue" -- Kalshi's
+        # own terms for the four series that read "open: no one person or
+        # office decides it" before the class
+        names = mk("Who will be named in new DOJ Epstein files?",
+                   "If Melania Trump is named in any context in records directly regarding "
+                   "Jeffrey Epstein publicly released by the U.S. Department of Justice after "
+                   "Issuance and before Jul 1, 2027 (ET), then the market resolves to Yes.",
+                   sub="Melania Trump", strike="custom", custom={"Subject": "Melania Trump"},
+                   early="This market will close and expire early if the event occurs.")
+        ev = {"title": "Who will be named in new DOJ Epstein files?",
+              "sub_title": "Before Jul 1, 2027"}
+        self.assertEqual(verdict("Politics", "Names in DOJ Epstein files", [names], [ev],
+                                 ticker="KXDOJEPSTEINLIST"),
+                         ("hold", "a release of records"))
+        v = ir.classify({"title": "Names in DOJ Epstein files", "category": "Politics"},
+                        [names], [ev], "KXDOJEPSTEINLIST")
+        self.assertEqual((v["word"], v["source"]),
+                         ("records directly regarding Jeffrey Epstein publicly released",
+                          "2026-12-21 a release of records (KXDOJEPSTEINLIST)"))
+        same = (
+            ("KXDOJEPSTEINFILES", "Will the Justice Department release more Epstein files?", mk(
+                "Will the Justice Department release more Epstein files before Oct 1, 2027?",
+                "If the Department of Justice (DOJ) has released more Epstein files to the "
+                "public after Issuance and before Oct 1, 2027 (ET), then the market resolves "
+                "to Yes.", sub="Before Oct 1, 2027", strike="custom",
+                custom={"Deadline": "2027-10-01T00:00:00-04:00"},
+                early="This market will close and expire early if the document is released "
+                      "to the public.")),
+            ("KXEPSTEINLIST", "Epstein list", mk(
+                "Who will be named in Epstein documents released in 2026?",
+                "If Rupert Murdoch is named in any context in any documents held by the "
+                "federal government directly regarding Jeffrey Epstein released before Jan 1, "
+                "2027 (ET), then the market resolves to Yes.", sub="Rupert Murdoch",
+                strike="custom", custom={"Subject": "Rupert Murdoch"},
+                early="This market will close and expire early if the event occurs.")),
+            ("KXUAPFILES", "UAP files", mk(
+                "Will the federal government release new UFO files before Mar 1, 2027?",
+                "If the federal government has released, after Issuance and before Mar 1, 2027 "
+                "(ET), previously unreleased documents, audio files, or video files regarding "
+                "Unidentified Aerial Phenomena, then the market resolves to Yes.",
+                sub="Before Mar 1, 2027",
+                early="This market will close and expire early if the event occurs.")),
+            # the same act in other words: declassified, unsealed, a tape, a memo
+            ("KXJFKFILES", "JFK files", mk(
+                "Will the CIA declassify the remaining JFK records before 2028?",
+                "If the CIA declassifies the remaining JFK records before Jan 1, 2028, then "
+                "the market resolves to Yes.")),
+            ("KXGRANDJURY", "Grand jury transcripts", mk(
+                "Will the grand jury transcripts be unsealed before Mar 1, 2027?",
+                "If the transcripts are unsealed before Mar 1, 2027, then the market resolves "
+                "to Yes.")),
+        )
+        for ticker, title, m in same:
+            with self.subTest(ticker=ticker):
+                self.assertEqual(verdict("Politics", title, [m], ticker=ticker),
+                                 ("hold", "a release of records"))
+
+    def test_what_the_release_class_leaves_open(self):
+        opens = (
+            # a release at a set date is decided at a set time, not when the
+            # office chooses
+            ("Politics", "JFK files", mk(
+                "Will the National Archives release the JFK files on Mar 18, 2027?",
+                "If the National Archives releases the JFK files on Mar 18, 2027, then the "
+                "market resolves to Yes."), "scheduled"),
+            # a number in a report someone publishes is a measure, whatever the
+            # rules say of the release
+            ("Economics", "CPI", mk(
+                "Will CPI rise more than 0.3% in January?",
+                "If the CPI in the data released by the Bureau of Labor Statistics is above "
+                "0.3%, then the market resolves to Yes.", strike="greater"), "measure"),
+            # a report, data or minutes are not records an office holds back
+            ("Economics", "Jobs report", mk(
+                "Will the jobs report be released late?",
+                "If the Employment Situation report is released by the Bureau of Labor "
+                "Statistics after its scheduled date and before Mar 1, 2027, then the market "
+                "resolves to Yes."), "event"),
+            # a bill that names files, with no release in the question
+            ("Politics", "Epstein Files Transparency Act", mk(
+                "Will the Epstein Files Transparency Act become law before 2028?",
+                "If the bill becomes law before Jan 1, 2028, then the market resolves to "
+                "Yes."), "legislature"),
+            # a sports record, a court filing: the nouns with no release
+            ("Sports", "Home run record", mk(
+                "Will the single-season home run record fall this season?",
+                "If any player sets a new single-season record before Nov 1, 2027, then the "
+                "market resolves to Yes."), "competition"),
+        )
+        for cat, title, m, kind in opens:
+            with self.subTest(title=title):
+                self.assertEqual(verdict(cat, title, [m]), ("open", kind))
+
+    def test_the_release_class_changes_no_other_class(self):
+        # last in the list: a verdict another class gives keeps its label
+        self.assertEqual(ir.HOLD_CLASSES[-1][0], "a release of records")
+        pardon = mk("Will Trump pardon X and release the files before 2028?",
+                    "If X is pardoned before Jan 1, 2028, then the market resolves to Yes.")
+        self.assertEqual(verdict("Politics", "Pardons", [pardon]), ("hold", "an executive act"))
+
+    def test_a_first_name_bill_is_no_bill_and_a_subject_strike_is_a_who(self):
+        # KXDOJEPSTEINLIST 2026-12-21: "If Bill Gates is named ..." read as a
+        # bill, and its {"Subject": name} strike as no "who" market
+        self.assertIsNone(ir._LEGISLATURE_RE.search("If Bill Gates is named in any context"))
+        self.assertIsNone(ir._LEGISLATURE_RE.search("Will Bill Clinton testify?"))
+        for text in ("Will the bill become law?", "Senate Bill 542 (2025)", "two bills",
+                     "Will the Farm Bill pass the House?", "Will Bill Cassidy vote for the bill?"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(ir._LEGISLATURE_RE.search(text))
+        # a soft hold (an appearance) is not reopened by the first name
+        meet = mk("Will Bill Gates meet with Trump before 2028?",
+                  "If Bill Gates meets with Donald Trump after issuance and before Jan 1, 2028, "
+                  "then the market resolves to Yes.",
+                  early="This market will close and expire early if the event occurs.")
+        self.assertEqual(verdict("Politics", "Gates meets Trump", [meet])[0], "hold")
+        # the Politics "who" rule reads a Subject strike
+        ms = [mk("Who will be on the list?",
+                 "If Pete Buttigieg is on the list after issuance and before Jan 1, 2028, the "
+                 "market resolves to Yes.", custom={"Subject": "Pete Buttigieg"},
+                 early="This market will close and expire early if the event occurs.")]
+        self.assertEqual(verdict("Politics", "The list", ms), ("hold", "a pick"))
+
     def test_the_verdict_carries_its_word_and_source(self):
         v = ir.classify({"title": "Will X run?", "category": "Elections"}, [RUN], [], "KXRUN")
         self.assertEqual((v["word"], v["source"], v["v"], v["rules"]),
