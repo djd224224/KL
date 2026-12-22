@@ -3993,6 +3993,7 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         self.assertIn(imm.FAROUT_PATH, [n for n, _ok in imm.ADMISSION_PATHS])
         self.assertIn(imm.FAROUT_PATH, imm.NEW_FAMILY_PATHS)      # no lead until opted in
         with mock.patch.dict(imm.SERIES_OVERRIDES), \
+                mock.patch.object(imm, "FAROUT_QUAKE_PAUSE_MAG", 0.0), \
                 mock.patch.object(imm.time, "time", return_value=now):
             for t in mine:
                 imm.SERIES_OVERRIDES.pop(imm.series_of(t), None)
@@ -4041,6 +4042,7 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
                  ("KXHURCROSSMEX-31DEC27-C1-YES", Z(2027, 5, 1)),
                  ("KXHURCROSSMEX-31DEC28-C3-YES", Z(2028, 5, 1)))
         with mock.patch.dict(imm.SERIES_OVERRIDES), \
+                mock.patch.object(imm, "FAROUT_QUAKE_PAUSE_MAG", 0.0), \
                 mock.patch.object(imm, "FAROUT_QUAKE_LEAD_H", 24.0), \
                 mock.patch.object(imm, "FAROUT_HURRICANE_UNTIL", "05-01"):
             for t, until in cases:
@@ -4071,6 +4073,57 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
             with mock.patch.object(imm, "FAROUT_HURRICANE_UNTIL", "soon"):
                 self.assertIsNone(imm.farout_until(h))
                 self.assertFalse(imm.farout_admit("KXHURCROSSMEX", h, Z(2026, 12, 22).timestamp()))
+
+    def test_a_far_out_quake_series_stands_aside_after_an_earthquake_today(self):
+        # Jack 2026-12-21: "If there's not a realtime pickoff risk (eg earthquake
+        # today) then ok to quote both sides": a far-out QUAKE series is out for
+        # FAROUT_QUAKE_PAUSE_H after an M >= FAROUT_QUAKE_PAUSE_MAG quake anywhere,
+        # and while the quake feed cannot say. Hurricanes have no such read.
+        import usgs_quake_fair as uqf
+        now = datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc).timestamp()
+        tq, ty, th = ("KXQUAKEMEXMONTH-31JAN27-5.5", "KXEARTHQUAKEMEX-31DEC27-70",
+                      "KXHURCROSSMEX-31DEC27-C1-YES")
+
+        def watch(*quakes):
+            w = uqf.QuakeWatch()
+            w.update_usgs(now - 30, [], now)
+            w.update_gfz([], now)
+            w.update_as_catalog([{"id": f"us{i}", "mag": m, "mag_type": "mww", "net": "us",
+                                  "time": now - h * 3600.0, "place": "x"}
+                                 for i, (m, h) in enumerate(quakes)], now)
+            return w
+
+        self.addCleanup(imm._quake_state.__setitem__, "watch", imm._quake_state.get("watch"))
+        self.assertEqual((imm.FAROUT_QUAKE_PAUSE_MAG, imm.FAROUT_QUAKE_PAUSE_H), (6.5, 24.0))
+        ok = ("", {"kind": "quake", "until": "2026-12-31T00:00:00+00:00"})
+        with mock.patch.dict(imm.SERIES_OVERRIDES):
+            imm._quake_state["watch"] = watch()                   # a quiet world
+            self.assertEqual(imm.farout_gate(tq, now), ok)
+            self.assertEqual(imm.farout_gate(ty, now), ok)
+            imm._quake_state["watch"] = watch((6.5, 20))          # an M6.5 20 h ago
+            for t in (tq, ty):
+                why, inputs = imm.farout_gate(t, now)
+                self.assertIn("a realtime pick-off risk: M6.5", why, t)
+                self.assertEqual((inputs["reason"], inputs["quake"]["mag"]),
+                                 ("farout_quake_risk", 6.5), t)
+            self.assertEqual(imm.farout_gate(th, now)[0], "")     # not a hurricane's risk
+            # the market stays admitted (the gate cancels and stands aside)
+            with mock.patch.object(imm.time, "time", return_value=now):
+                self.assertTrue(IncentiveMarketMaker._allowed(tq))
+            imm._quake_state["watch"] = watch((6.4, 20), (7.9, 25))   # smaller; a day old
+            self.assertEqual(imm.farout_gate(tq, now), ok)
+            # a feed that cannot say fails closed: stale, or not running
+            self.assertIn("USGS feed stale", imm.farout_gate(
+                tq, now + uqf.USGS_STALE_SECS + uqf.USGS_GEN_STALE_SECS + 60)[0])
+            imm._quake_state["watch"] = None
+            self.assertIn("quake feed not running", imm.farout_gate(tq, now)[0])
+            self.assertEqual(imm.farout_gate(th, now)[0], "")
+            with mock.patch.object(imm, "FAROUT_QUAKE_PAUSE_MAG", 0.0):   # the pause off
+                self.assertEqual(imm.farout_gate(tq, now), ok)
+            # past the window the window's own reason comes first
+            self.assertEqual(imm.farout_gate(
+                tq, datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp())[1]["reason"],
+                "farout_window")
 
     def test_far_out_leaves_a_hand_listed_or_enrolled_series_alone(self):
         # a series a hand list or the enroller file admits keeps its own rules:
@@ -28069,8 +28122,21 @@ class TestQuakeMonth(unittest.TestCase):
     def tearDown(self):
         imm.SERIES_HOUR_MULTS = self._saved_hour_mults
         imm._quake_state["watch"] = None
+        imm._quake_state["ask_brake"] = {}
 
-    def _bot(self):
+    def _asks(self, bot):
+        return [(oid, o["yes_price"], int(o["remaining_count"]))
+                for oid, o in bot.state.sim_orders.items()
+                if o["ticker"] == self.T and o["book_side"] == "ask"]
+
+    def _cat(self, mag, hours_ago, now):
+        return {"id": "us5", "mag": mag, "mag_type": "mww", "net": "us",
+                "time": now - hours_ago * 3600.0, "place": "x"}
+
+    def _bot(self, near=False):
+        """The 12/03 shell (50,000 at 3c a side); near=True: another maker's
+        book around the fair instead, 2,000 at 58c bid / 72c ask (the 7.0
+        fair is 64-67c by the month's length: bid cap 61-64, ask floor 66-69)."""
         client = FakeClient()
         client.programs.append(
             {"market_ticker": self.T, "incentive_type": "liquidity",
@@ -28081,10 +28147,13 @@ class TestQuakeMonth(unittest.TestCase):
         client.markets[self.T] = {
             "ticker": self.T, "event_ticker": self.EV, "status": "active",
             "close_time": self.close.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "yes_bid_dollars": "0.0300", "yes_ask_dollars": "0.9700",
+            "yes_bid_dollars": "0.5800" if near else "0.0300",
+            "yes_ask_dollars": "0.7200" if near else "0.9700",
             "volume_fp": "0.00"}
         wall = [["0.03", "50000"]]
-        client.books[self.T] = {"orderbook_fp": {"yes_dollars": wall, "no_dollars": wall}}
+        client.books[self.T] = {"orderbook_fp": {
+            "yes_dollars": [["0.58", "2000"]] if near else wall,
+            "no_dollars": [["0.28", "2000"]] if near else wall}}
         return IncentiveMarketMaker(client=client, live=False)
 
     def _orders(self, bot):
@@ -28109,10 +28178,22 @@ class TestQuakeMonth(unittest.TestCase):
             self.assertTrue(imm.quake_gated("KXBIGGESTQUAKE"))
         with mock.patch.object(imm, "QUAKE_ENABLE", False):
             self.assertFalse(imm.quake_gated(S) or imm.series_bid_only(S))
-        # never a far-strike ask on the month, whatever the daily's ask strikes
-        with mock.patch.object(imm, "QUAKE_ASK_STRIKES", frozenset({6.6, 7.0})):
+        # the month's asks (2026-12-21): every monthly strike may carry one,
+        # whatever the daily's far strikes; IMM_QUAKE_MONTH_ASKS=0 = bids only
+        for knob in ("QUAKE_MONTH_ASKS", "QUAKE_MONTH_ASK_LEAD_H"):
+            self.assertIn(knob, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.QUAKE_MONTH_ASKS, imm.QUAKE_MONTH_ASK_LEAD_H), ("always", 24.0))
+        with mock.patch.object(imm, "QUAKE_ASK_STRIKES", frozenset()):
+            self.assertTrue(imm.quake_ask_strike(self.T) and imm.quake_asks_on())
+            self.assertFalse(imm.quake_ask_strike("KXBIGGESTQUAKE-27SEP26-7.0"))
+            self.assertFalse(imm.quake_ask_strike(f"{self.EV}-x"))
+            with mock.patch.object(imm, "QUAKE_MONTH_ASKS", "off"):
+                self.assertFalse(imm.quake_ask_strike(self.T) or imm.quake_asks_on())
+        with mock.patch.object(imm, "QUAKE_ASK_STRIKES", frozenset({6.6, 7.0})), \
+                mock.patch.object(imm, "QUAKE_MONTH_ASKS", "off"):
             self.assertFalse(imm.quake_ask_strike(self.T))
             self.assertTrue(imm.quake_ask_strike("KXBIGGESTQUAKE-27SEP26-7.0"))
+            self.assertTrue(imm.quake_asks_on())
 
     def test_the_event_names_its_month_by_the_last_day(self):
         utc = timezone.utc
@@ -28133,7 +28214,7 @@ class TestQuakeMonth(unittest.TestCase):
         v = imm.quake_gate(self.T, now, self.close)
         self.assertEqual(v["action"], "quote")
         self.assertEqual(v["cap_c"], int(v["fair"] - 2.0 + 1e-9))
-        self.assertTrue(imm.series_bid_only(imm.series_of(self.T)))      # still no ask
+        self.assertTrue(imm.series_bid_only(imm.series_of(self.T)))      # (still no ask pad)
 
     def test_the_gate_prices_the_month_and_fails_closed(self):
         import math
@@ -28187,7 +28268,127 @@ class TestQuakeMonth(unittest.TestCase):
             self.assertFalse(imm.in_fair_lead_series(S))
         self.assertFalse(imm.in_fair_lead_series("KXBIGGESTQUAKE"))
 
-    def test_a_cycle_rests_the_bid_lead_and_no_ask(self):
+    def test_a_quiet_world_rests_a_floored_ask_beside_the_bids(self):
+        # Jack 2026-12-21: "If there's not a realtime pickoff risk (eg earthquake
+        # today) then ok to quote both sides"
+        import math
+        now = time.time()
+        v = imm.quake_gate(self.T, now, self.close)
+        floor = math.ceil(v["fair"] + imm.QUAKE_MONTH_MARGIN_CENTS)
+        self.assertEqual((v["action"], v["ask_floor_c"], v["ask_why"]), ("quote", floor, ""))
+        self.assertEqual(imm.quake_probe_caps(self.T, now, self.close), (v["cap_c"], floor))
+        bot = self._bot(near=True)
+        bot.run_cycle()
+        asks = self._asks(bot)
+        self.assertTrue(asks, self._orders(bot))
+        self.assertEqual({px for _o, px, _n in asks}, {72})       # joins the 72c ask
+        self.assertGreaterEqual(72, floor)
+        self.assertLess(max(px for _o, px, _n in asks), imm.PAD_ASK_CENTS)     # no ask pad
+        self.assertLessEqual(sum(n for _o, _p, n in asks), imm.QUAKE_ASK_MAX_CONTRACTS)
+        for oid, _p, _n in asks:                                  # the short expiry
+            self.assertLessEqual(bot.state.sim_orders[oid]["expire_at"],
+                                 time.time() + imm.QUAKE_ASK_TTL_SECS + 2)
+        self.assertEqual(bot._quake_ask_state.get(self.T), "on")
+        bids = [x for x in self._orders(bot) if x[0] == "bid"]
+        self.assertTrue(bids)
+        self.assertTrue(all(px <= v["cap_c"] for _s, px, _n in bids), bids)
+        self.assertFalse([x for x in self._orders(bot) if x[0] == "ask" and x[2] == 200])
+        # an ask the floor would move behind the other maker's is not left under it:
+        # the same book 4c lower (asks 68c, under a 69c floor in a 31-day month)
+        _clean_persist()
+        bot = self._bot(near=True)
+        bot.client.books[self.T]["orderbook_fp"]["no_dollars"] = [["0.40", "2000"]]
+        bot.client.markets[self.T]["yes_ask_dollars"] = "0.6000"
+        bot.run_cycle()
+        self.assertTrue(all(px >= floor for _o, px, _n in self._asks(bot)), self._asks(bot))
+        # the shell book rests no ask at all (97c is outside every band)
+        _clean_persist()
+        bot = self._bot()
+        bot.run_cycle()
+        self.assertEqual(self._asks(bot), [])
+        self.assertIn(("bid", 16, 200), self._orders(bot))        # the bid lead as before
+
+    def test_an_earthquake_today_pulls_the_ask_and_keeps_the_bids(self):
+        bot = self._bot(near=True)
+        bot.run_cycle()
+        self.assertTrue(self._asks(bot))
+        now = time.time()
+        # an M6.3 ten hours ago (within 0.8 of 7.0), off the live feed by now
+        self.watch.update_as_catalog([self._cat(6.3, 10, now)], now)
+        floor, why = imm.quake_ask_floor(self.T, now)
+        self.assertIsNone(floor)
+        self.assertIn("10.0 h ago, inside 24 h", why)
+        self.assertGreaterEqual(bot._quake_ask_sweep(time.time()), 1)   # THE PULL
+        self.assertEqual(self._asks(bot), [])
+        self.assertTrue([x for x in self._orders(bot) if x[0] == "bid"])
+        self.assertEqual(bot._quake_ask_sweep(time.time()), 0)
+        bot.run_cycle()                                           # the bids quote on
+        self.assertEqual(self._asks(bot), [])
+        self.assertEqual(bot._quake_ask_state.get(self.T), "off")
+        self.assertTrue([x for x in self._orders(bot) if x[0] == "bid"])
+        self.assertNotIn(self.T, bot._quake_held)                 # (a catalog quake holds nothing)
+        # ...and none can slip out between the cycle and the wire
+        self.assertFalse(bot.place_order(imm.Quote(self.T, "ask", 97, 20), time.time()))
+        # a day after the quake the ask is back
+        self.watch.update_as_catalog([self._cat(6.3, 25, now)], time.time())
+        bot.run_cycle()
+        self.assertTrue(self._asks(bot))
+        self.assertEqual(bot._quake_ask_state.get(self.T), "on")
+
+    def test_an_emsc_push_pulls_the_months_ask_with_no_daily_far_strike(self):
+        from test_usgs_quake_fair import emsc_msg
+        bot = self._bot(near=True)
+        bot.run_cycle()
+        self.assertTrue(self._asks(bot))
+        now = time.time()
+        with mock.patch.object(imm, "QUAKE_ASK_STRIKES", frozenset()):
+            bot._quake_emsc_note(self.watch, emsc_msg("e0", 5.0, now - 30), now)
+            self.assertTrue(self._asks(bot))                      # under 6.6 - 0.8: no re-check
+            bot._quake_emsc_note(self.watch, emsc_msg("e1", 6.4, now - 30), now)
+        self.assertEqual(self._asks(bot), [])
+
+    def test_an_ask_fill_brakes_the_months_event(self):
+        now = time.time()
+        self.assertIsNotNone(imm.quake_ask_floor(self.T, now)[0])
+        self.assertTrue(imm.quake_ask_brake(self.EV, now))
+        floor, why = imm.quake_ask_floor(f"{self.EV}-7.4", now)
+        self.assertIsNone(floor)
+        self.assertIn("asks braked", why)
+        imm._quake_state["ask_brake"] = {}
+        self.assertIsNotNone(imm.quake_ask_floor(f"{self.EV}-7.4", now)[0])
+
+    def test_before_mode_keeps_the_asks_to_the_days_ahead_of_the_month(self):
+        now = time.time()
+        cur_last = self.start - timedelta(days=1)
+        cur = (f"KXBIGGESTQUAKEMONTH-{cur_last.day:02d}{_MON3[cur_last.month - 1]}"
+               f"{cur_last.year % 100:02d}-8.2")
+        with mock.patch.object(imm, "QUAKE_MONTH_ASKS", "before"), \
+                mock.patch.object(imm, "QUAKE_MONTH_ASK_LEAD_H", 0.0):
+            self.assertIsNotNone(imm.quake_ask_floor(self.T, now)[0])
+            floor, why = imm.quake_ask_floor(cur, now)            # this month has begun
+            self.assertIsNone(floor)
+            self.assertIn("asks before the month only", why)
+        with mock.patch.object(imm, "QUAKE_MONTH_ASKS", "before"), \
+                mock.patch.object(imm, "QUAKE_MONTH_ASK_LEAD_H", 24.0 * 40):
+            self.assertIsNone(imm.quake_ask_floor(self.T, now)[0])
+        # always (the default): this month's far strike may carry one too
+        self.assertIsNotNone(imm.quake_ask_floor(cur, now)[0])
+
+    def test_a_strike_with_no_bid_left_quotes_its_ask_alone(self):
+        now = time.time()
+        t = f"{self.EV}-8.4"                                      # fair ~1.3c: no bid 2c under
+        v = imm.quake_gate(t, now, self.close)
+        self.assertEqual((v["action"], v["reason"], v["cap_c"]), ("quote", "ask_only", 0))
+        self.assertEqual(v["ask_floor_c"], 4)
+        self.assertIsNone(imm.quake_month_fair_c(t, now))         # no bid lead where no bid
+        self.assertEqual(imm.quake_probe_caps(t, now, self.close), (0, 4))
+        with mock.patch.object(imm, "QUAKE_MONTH_ASKS", "off"):
+            v = imm.quake_gate(t, now, self.close)
+            self.assertEqual((v["action"], v["reason"]), ("stand", "fair_floor"))
+            self.assertNotIn("ask_floor_c", v)
+
+    @mock.patch.object(imm, "QUAKE_MONTH_ASKS", "off")
+    def test_with_the_asks_off_a_cycle_rests_the_bid_lead_and_no_ask(self):
         bot = self._bot()
         bot.run_cycle()
         o = self._orders(bot)

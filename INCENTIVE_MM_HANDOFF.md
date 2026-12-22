@@ -11976,3 +11976,29 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Risk taken:** the 5c margin was the table's era spread; 2016-2026 alone reads 0-6 points under the table at 7.0-7.6, so a bid 2c under the fair can be above that decade's rate.
 - **Off:** `IMM_QUAKE_MONTH_MARGIN_CENTS=5` (task-level restart).
 - **Tests:** test_incentive_mm `TestQuakeMonth.test_the_month_bids_two_cents_under_its_fair`.
+
+## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
+
+- **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:
+  - floor = ceil(fair + `QUAKE_MONTH_MARGIN_CENTS`), 2c;
+  - at most `QUAKE_ASK_MAX_CONTRACTS` (100) a strike, its own short included;
+  - a `QUAKE_ASK_TTL_SECS` (600 s) exchange expiry, renewed;
+  - one ask fill brakes every ask in the event for `QUAKE_ASK_FILL_BRAKE_MIN`;
+  - THE PULL every second from the quake refresher and on each EMSC push (both now run for the month even with no daily far strike);
+  - the verdict again at the moment an order is placed.
+- **When no ask may rest (`usgs_quake_fair.QuakeWatch.month_ask_verdict`; any resting one is pulled):**
+  - a quake of M >= K - 0.8 anywhere with an origin inside the last 24 h (`IMM_QUAKE_MONTH_ASK_QUIET_H`), on USGS, GFZ, EMSC or the ComCat catalog: "an earthquake today";
+  - USGS or GFZ stale;
+  - such a detection inside its 30 min cool-off or awaiting NEIC;
+  - the month's maximum so far within 0.4 of K, or unknown (catalog stale);
+  - no aftershock sources (catalog over `AS_STALE_SECS` old).
+- **The floor's fair is raise-only:** the higher of the table, the daily aftershock model over the window (`p_yes_month_as`: background `lam_month_bg` + the sources' expected count), and the table raised by a great quake's own tail (M >= `IMM_QUAKE_MONTH_ASK_GREAT_MAG`, 8.0). Quiet months are exactly the table. A model: on the 12/22 catalog an M8.3 two days before the month adds 2 points at 7.0, an M8.8 adds 6.
+- **Unchanged:** bids (cap = fair - 2c, FAIR LEAD on the bid side). No ask pad, no ask lead, no FAIR CLOSE. A strike whose fair leaves no bid (8.2-8.4) quotes its ask alone (`ask_only`).
+- **Far-out quake series (KXQUAKE<region>MONTH, KXEARTHQUAKE<region>) pause on the same risk** (`farout_gate`, `QuakeWatch.quiet_verdict`): out for `IMM_FAROUT_QUAKE_PAUSE_H` (24) hours after any M >= `IMM_FAROUT_QUAKE_PAUSE_MAG` (6.5) quake worldwide, and while the quake feed is stale or not running (fails closed). The watch has no regions: a big quake anywhere pauses all of them. Guard skip `farout_window` with `reason: farout_quake_risk` in its inputs. Hurricanes have no such read.
+- **What it does on the 12/22 02:25Z January books (a model):** ask floors 96 / 84 / 69 / 51 / 38 / 27 / 16 / 9 / 5 for 6.6-8.2. Only 7.4 (joins 3,563 at 38c) and 8.2 (the 9c ask is over its 5c floor) are inside the 1,000-contract walk; the other maker's asks sit 1-4c under our floor on the rest. With the 2c bid margin, 6.6's bid joins too.
+- **Risk taken, not fixed:**
+  - Inside the month an ask can be lifted in the seconds between a quake and the first feed that shows it (EMSC, then GFZ, then USGS). The cap is 100 contracts a strike; one quake can cross several strikes at once (asks at 96-38c on 6.6-7.4 = about $160 if every one is lifted at 100).
+  - `IMM_QUAKE_MONTH_ASKS=before` keeps asks to the days before the month opens (out `IMM_QUAKE_MONTH_ASK_LEAD_H`, 24 h, ahead), where no quake can settle the market.
+  - A quake under M8 in the past weeks is not in the floor: its tail is worth at most ~1 point, inside the margin.
+- **Off:** `IMM_QUAKE_MONTH_ASKS=0` (bids only, as before); `IMM_FAROUT_QUAKE_PAUSE_MAG=0` (no far-out pause). Task-level restart.
+- **Tests:** test_usgs_quake_fair `TestMonthAsks` (10); test_incentive_mm `TestQuakeMonth` (7 new or changed), `TestSportsAndVenueAllowlist.test_a_far_out_quake_series_stands_aside_after_an_earthquake_today`.
