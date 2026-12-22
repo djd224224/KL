@@ -1007,8 +1007,13 @@ POLITICS_AUTO_WHY = ("Kalshi Politics category, decided by a public legislative 
                      "process -> politics auto family")
 POLITICS_AUTO_MIN_DAYS = 14
 POLITICS_AUTO_MAX_EVENTS = 3
+# "Bill" before a capitalised word is a first name, not a bill: on 2026-12-19
+# the family took KXDOJEPSTEINLIST ("Who will be named in new DOJ Epstein
+# files?") on "If Bill Gates is named ..." and quoted it all day for two days
+# (Jack 2026-12-21: "Should move to nights only and fix root issue").
 _POLITICS_PROCESS_RE = re.compile(
-    r"\b(bills?|laws?|legislation|legislatures?|(?-i:Acts?)|enact\w*|repeal\w*|"
+    r"\b((?!(?-i:Bill)\s+(?-i:[A-Z][a-z]))bills?|laws?|legislation|legislatures?|"
+    r"(?-i:Acts?)|enact\w*|repeal\w*|"
     r"codif\w*|statehood|compact|filibuster|cloture|constitutional amendment|"
     r"amend(?:s|ed|ing)? the constitution|ratif\w*|"
     r"judges? (?:are |is |were |was )?confirmed|confirm\w* by the (?:u\.s\. )?senate|"
@@ -1033,7 +1038,8 @@ _POLITICS_INSIDER_RE = re.compile(
     r"confirm(?:ed|ation)? as|senate confirms? (?:\S+ ){1,4}as|to the position of|"
     r"bills signed|signs? (?:above|at least|more than|over|fewer than|below|exactly) \d+ bills|"
     r"special (?:legislative )?sessions?)\b", re.I)
-_POLITICS_WHO_STRIKES = ("person", "company", "entity", "candidate", "nominee", "name")
+_POLITICS_WHO_STRIKES = ("person", "company", "entity", "candidate", "nominee", "name",
+                         "subject")  # KXDOJEPSTEINLIST 2026-12-21: {"Subject": a person}
 
 
 def politics_auto_why_not(client, series: str, tickers, se: dict,

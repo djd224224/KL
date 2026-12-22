@@ -40920,6 +40920,42 @@ class TestPoliticsAutoFamily(unittest.TestCase):
             self.assertIn("carved out", ieo.politics_auto_why_not(
                 _Client(None), "KXFOO", ["KXFOO-27-A"], se)[0])
 
+    def test_a_first_name_bill_is_no_bill_and_a_subject_strike_is_a_who_market(self):
+        # KXDOJEPSTEINLIST (Jack 2026-12-21: "Should move to nights only and fix
+        # root issue"): the family took it on 12/19 on "If Bill Gates is named
+        # ...", and its {"Subject": name} strike was read as no "who" market
+        import imm_earnings_overrides as ieo
+        far = (datetime.now(timezone.utc) + timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        class _Client:
+            def __init__(self, cs, rules):
+                self.cs, self.rules = cs, rules
+
+            def get(self, path, params=None):
+                if path == "/markets":
+                    return {"markets": [{"ticker": "KXDOJ-27-BGAT", "event_ticker": "KXDOJ-27",
+                                         "rules_primary": self.rules, "close_time": far,
+                                         "custom_strike": self.cs}]}
+                if path.startswith("/events/"):
+                    return {"event": {"title": "Who will be named in new DOJ Epstein files?"}}
+                raise AssertionError(path)
+        se = {"category": "Politics", "title": "Names in DOJ Epstein files"}
+        named = ("If Bill Gates is named in any context in records directly regarding Jeffrey "
+                 "Epstein publicly released by the U.S. Department of Justice after Issuance "
+                 "and before Jul 1, 2027 (ET), then the market resolves to Yes.")
+        why, word = ieo.politics_auto_why_not(_Client(None, named), "KXDOJ", ["KXDOJ-27-BGAT"], se)
+        self.assertIn("no public legislative process", why)
+        self.assertEqual(word, "")
+        why, word = ieo.politics_auto_why_not(_Client({"Subject": "Bill Gates"}, named), "KXDOJ",
+                                              ["KXDOJ-27-BGAT"], se)
+        self.assertIn('"who" market', why)
+        self.assertEqual(word, "")
+        for text in ("If Bill Gates is named", "Will Bill Clinton testify?"):
+            self.assertIsNone(ieo._POLITICS_PROCESS_RE.search(text), text)
+        for text in ("Will the bill become law?", "Senate Bill 542 (2025)", "two bills",
+                     "Will the Farm Bill pass the House?", "Will Bill Cassidy vote for the bill?"):
+            self.assertIsNotNone(ieo._POLITICS_PROCESS_RE.search(text), text)
+
     def test_an_impeachment_stays_out(self):
         # Jack 2026-11-06, after KXIMPEACH: "Yes, drop it" -- impeachment is
         # no process word, and refuses a series even beside one ("resolution
