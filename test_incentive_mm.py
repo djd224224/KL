@@ -28126,6 +28126,15 @@ class TestQuakeMonth(unittest.TestCase):
                     "KXBIGGESTQUAKEMONTH-31SEP26", "KXBIGGESTQUAKEMONTH"):
             self.assertIsNone(imm.quake_event_month(bad), bad)
 
+    def test_the_month_bids_two_cents_under_its_fair(self):
+        # Jack 2026-12-21: "Ok for quotes to be 2c within fair" (it was 5c)
+        self.assertEqual(imm.QUAKE_MONTH_MARGIN_CENTS, 2.0)
+        now = time.time()
+        v = imm.quake_gate(self.T, now, self.close)
+        self.assertEqual(v["action"], "quote")
+        self.assertEqual(v["cap_c"], int(v["fair"] - 2.0 + 1e-9))
+        self.assertTrue(imm.series_bid_only(imm.series_of(self.T)))      # still no ask
+
     def test_the_gate_prices_the_month_and_fails_closed(self):
         import math
         now = time.time()
@@ -34962,7 +34971,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # +1 2026-12-09: the crypto touch near-spot holdout (CRYPTO_TOUCH_NEAR)
         # +1 2026-12-09: the crypto open family's fair gate (CRYPTO_OPEN_FAIR)
         # +1 2026-12-14: the Pyth hit family's gate (HIT_FAMILY)
-        self.assertEqual(len(conts), 74)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # +1 2026-12-21: a far-out disaster market past its window (FAR-OUT DISASTERS)
+        self.assertEqual(len(conts), 75)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 

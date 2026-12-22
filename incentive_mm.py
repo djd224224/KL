@@ -28299,8 +28299,13 @@ QUAKE_SIZE_MULT = _env_float("IMM_QUAKE_SIZE_MULT", 4.0)
 #   - BID-ONLY, as the daily: a quake only makes YES worth more, and asks
 #     are what a quake picks off. No ask rung, no ask lead, no FAIR CLOSE (a
 #     close is an ask), never a far-strike ask (quake_ask_strike).
-#   - Bids at most QUAKE_MONTH_MARGIN_CENTS under the fair (5c: the era spread
-#     of the table is ~5 points).
+#   - Bids at most QUAKE_MONTH_MARGIN_CENTS under the fair. 2c since 2026-12-21
+#     (Jack: "Ok for quotes to be 2c within fair", once KXBIGGESTQUAKEMONTH-
+#     31JAN27's bids 5c under the fair sat behind another maker's 2,000-19,000
+#     contract walls within 2c of it, past the 1,000-contract walk, earning
+#     nothing). It was 5c from 12/03, the table's era spread (2016-2026 alone
+#     reads 0-6 points under it at 7.0-7.6): at 2c a bid can sit above that
+#     decade's rate. IMM_QUAKE_MONTH_MARGIN_CENTS=5 restores it.
 #   - FAIR LEAD (QUAKE_MONTH_LEAD) off that fair: one target/5 rung (200) at
 #     the cheapest price ahead of the shell that takes 95% of the side, at
 #     least FAIR_LEAD_MARGIN_C inside the fair -- ~7 ticks over a 5c wall, so
@@ -28314,7 +28319,7 @@ QUAKE_SIZE_MULT = _env_float("IMM_QUAKE_SIZE_MULT", 4.0)
 QUAKE_MONTH_ENABLE = _QUAKE_MONTH_LIVE
 QUAKE_MONTH_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_QUAKE_MONTH_SERIES", _DEFAULT_QUAKE_MONTH_SERIES).split(",") if s.strip())
-QUAKE_MONTH_MARGIN_CENTS = _env_float("IMM_QUAKE_MONTH_MARGIN_CENTS", 5.0)
+QUAKE_MONTH_MARGIN_CENTS = _env_float("IMM_QUAKE_MONTH_MARGIN_CENTS", 2.0)
 QUAKE_MONTH_SIZE_MULT = _env_float("IMM_QUAKE_MONTH_SIZE_MULT", 1.0)
 QUAKE_MONTH_LEAD = os.environ.get("IMM_QUAKE_MONTH_LEAD", "1") == "1"
 # HOLD RENEWAL (Jack 2026-09-28, "yes" to renewing held bids): a hold leaves

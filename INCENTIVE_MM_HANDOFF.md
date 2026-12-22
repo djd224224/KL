@@ -11967,3 +11967,12 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not changed:** KXBIGGESTQUAKEMONTH. It was already admitted and placed bids on 12/21; another maker's 2,000-19,000 contract walls sit within 2c of the monthly fair, so bids 5c under the fair are past the 1,000-contract walk and earn nothing. Margin and size there are Jack's call.
 - **Off:** `IMM_FAROUT_DISASTER=0`; an empty `IMM_FAROUT_QUAKE_MONTH_RE` / `IMM_FAROUT_QUAKE_YEAR_RE` / `IMM_FAROUT_HURRICANE_RE` drops that kind (task-level restart).
 - **Tests:** test_incentive_mm `TestSportsAndVenueAllowlist.test_far_out_*` (3).
+
+## 2026-12-21 — The monthly quake bids 2c under its fair, not 5c (Jack: "Ok for quotes to be 2c within fair")
+
+- **Why:** KXBIGGESTQUAKEMONTH-31JAN27 placed bids 12/21 16:03Z-23:13Z and then rested nothing. Another maker holds 2,000-19,000 contracts a side within 2c of the monthly fair on every strike, so bids 5c under the fair sat past the 1,000-contract walk and earned zero.
+- **Change:** `QUAKE_MONTH_MARGIN_CENTS` 5 -> 2 (`IMM_QUAKE_MONTH_MARGIN_CENTS`). Still YES bids only, no ask. The monthly FAIR LEAD's margin follows it (never under `FAIR_LEAD_MARGIN_C`).
+- **What it does on the 12/22 01:10Z books (a model: the fair is the table's):** only 6.6 reaches the touch (cap 91 = the 91c wall). 6.8-7.6 still sit 2-4c behind walls placed at or above the fair, and 7.8 one tick behind 19,000 at 12c.
+- **Risk taken:** the 5c margin was the table's era spread; 2016-2026 alone reads 0-6 points under the table at 7.0-7.6, so a bid 2c under the fair can be above that decade's rate.
+- **Off:** `IMM_QUAKE_MONTH_MARGIN_CENTS=5` (task-level restart).
+- **Tests:** test_incentive_mm `TestQuakeMonth.test_the_month_bids_two_cents_under_its_fair`.
