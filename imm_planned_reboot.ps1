@@ -25,15 +25,33 @@
 #   4. No HALT / UNWIND_ONLY switch is set, and the bot is actually running.
 #   5. The handoff completes: the bot exits and leaves restart_handoff.json. If it will not
 #      hand over, this does NOT reboot -- a hard shutdown would have the exit cancel the book.
-# It also checks the handoff can still be adopted in time: the relaunch has to start within
+# It also checks the handoff can still be adopted in time: the relaunch has to adopt it within
 # IMM_RESTART_HANDOFF_MAX_AGE_SECS (1200 s) of the handoff, and the boot trigger's own delay
-# plus boot time eats into that. -BootBudgetSecs (420) is what it assumes boot takes.
+# plus boot time eats into that. -BootBudgetSecs (700) is what it assumes the shutdown, the boot
+# and the bot's own startup take: on 12/21 the bot reached its adoption step 755-882 s after the
+# handoff, the trigger's wait included (420 s was a guess).
+#
+# THE LAUNCHER GOES FIRST (Jack 2026-12-21: "Fix the reboot script"). The first live reboot
+# (12/22 01:58Z) asked the bot to hand over with its launcher still up. The launcher relaunched
+# the bot ~30 s after the exit; that copy took restart_handoff.json and adopted the 2,579
+# orders, and went down with the box having handed nothing over. The bot that came back after the
+# boot found no handoff and cancelled the 2,214 orders still resting. So, as restart_imm.ps1
+# -Task does:
+#   - the task is HELD (restart_in_progress.json: the 15-minute watchdog and the health alert
+#     leave it alone) and the launcher chain is stopped BEFORE the bot is asked; the bot trades
+#     on until it hands over;
+#   - right before the restart no other bot may be up and the handoff file must still be there;
+#   - this script stays up, holding the task, until the restart takes it down. A box still up
+#     -ShutdownWaitSecs after the shutdown call is an abort.
+# AN ABORT AFTER THE LAUNCHER IS STOPPED BRINGS THE BOT BACK (Restore-Bot): with no bot up the
+# task is started again (a handoff file is adopted as in any restart); a bot still up is left
+# trading, and the watchdog starts the task once it exits. An abort before that touched nothing.
 #
 #   .\imm_planned_reboot.ps1 -DryRun     # check every guard, touch nothing (do this first)
 #   .\imm_planned_reboot.ps1             # the real thing: handoff, then restart the box
 #
 # Registered as a one-off task by register_imm_planned_reboot.ps1. Every run appends to
-# run-logs\planned-reboot\reboot.log. ABORT leaves the bot exactly as it was.
+# run-logs\planned-reboot\reboot.log. -LibraryOnly loads the functions and returns (the tests).
 [CmdletBinding()]
 param(
     [switch]$DryRun,
@@ -41,8 +59,10 @@ param(
     [string]$WindowEnd = "00:00",
     [int]$MaxProbeAgeHours = 72,
     [int]$HandoffWaitSecs = 600,
-    [int]$BootBudgetSecs = 420,
-    [switch]$SkipWindow          # for a run Jack asks for outside the window; logged loudly
+    [int]$BootBudgetSecs = 700,
+    [int]$ShutdownWaitSecs = 480,
+    [switch]$SkipWindow,         # for a run Jack asks for outside the window; logged loudly
+    [switch]$LibraryOnly
 )
 $ErrorActionPreference = "Stop"
 $Repo = "C:\Users\jackd\Documents\KL"
@@ -90,11 +110,121 @@ function Say([string]$m) {
     Write-Host $line
     Add-LogLine $LogPath $line
 }
+$script:Held = $false             # this run wrote the restart hold
+$script:LauncherStopped = $false  # the launcher chain was stopped: an abort must bring the bot back
 function Abort([string]$why) {
     Say "ABORT: $why"
-    Say "the bot is untouched; nothing was restarted"
+    if ($script:LauncherStopped) { Restore-Bot }
+    else { Say "the bot is untouched; nothing was restarted" }
+    if ($script:Held) { Clear-RestartHold }
     exit 2
 }
+
+function Restore-Bot {
+    # AN ABORT AFTER THE LAUNCHER IS STOPPED BRINGS THE BOT BACK (above). Never a second bot: the
+    # task is started only on a read that worked and shows neither a launcher nor a bot.
+    $chain = @()
+    for ($try = 1; $try -le 4; $try++) {
+        $chain = @(Get-ImmChain)
+        if (-not $script:ProcReadFailed) { break }
+        Start-Sleep -Seconds 2
+    }
+    if ($script:ProcReadFailed) {
+        Say ("! could not read the processes, so '$TaskName' was NOT started here: the watchdog " +
+             "starts it within 15 minutes if no bot is up")
+        return
+    }
+    $bots = @($chain | Where-Object { $_.Rank -eq 3 } | ForEach-Object { [int]$_.ProcessId })
+    if (@($chain | Where-Object { $_.Rank -eq 0 }).Count -gt 0) {
+        Say "the launcher is still up; the bot is left to it"
+        return
+    }
+    if ($bots.Count -gt 0) {
+        Say ("the bot (pid $($bots -join ',')) is still up and trades on WITHOUT its launcher; the " +
+             "watchdog starts '$TaskName' within 15 minutes of its exit")
+        return
+    }
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue   # a leftover wrapper's
+    Start-Sleep -Seconds 2
+    Start-ScheduledTask -TaskName $TaskName
+    Say "no bot was up: '$TaskName' started again"
+}
+
+function Invoke-BoxRestart {
+    shutdown.exe /r /t 5 /c "KL planned reboot: the IMM's book is handed over and adopted on the way back"
+}
+
+function Invoke-HandoverAndReboot {
+    # Everything that touches the bot or the box, in THE LAUNCHER GOES FIRST's order
+    $handoff = Join-Path $StatusDir "restart_handoff.json"
+    $RestartHoldSlackSecs = $RestartHoldSlackSecs + $ShutdownWaitSecs     # the hold covers that wait too
+    $script:Held = [bool](Set-RestartHold)
+    if (-not $script:Held) {
+        Say "! could not write the restart hold; the watchdog may start the task before the box is down"
+    }
+    Say "stopping the launcher chain first, so nothing relaunches the bot; it trades on until it hands over"
+    $gone = Stop-SupervisorChain
+    if ($null -eq $script:LauncherLeft) {
+        $script:LauncherStopped = $true          # its kill may have landed
+        Abort "the process reads failed, so the launcher is not known to be stopped"
+    }
+    if (@($script:LauncherLeft).Count -gt 0) {
+        Abort ("this shell cannot stop the launcher (pid " +
+               ((@($script:LauncherLeft) | ForEach-Object { $_.ProcessId }) -join ',') +
+               "): $($script:LauncherKillError). Run it from an ELEVATED PowerShell, or through " +
+               "register_imm_planned_reboot.ps1")
+    }
+    $script:LauncherStopped = $true
+    if (-not $gone) { Say "! the launcher is stopped but its shim or wrapper is still listed; going on" }
+
+    # read again: the launcher may have relaunched the bot since guard 4
+    $bots = @(Get-BotProcs | ForEach-Object { [int]$_.ProcessId })
+    if ($script:ProcReadFailed) { Abort "could not read the processes after the launcher's stop" }
+    if ($bots.Count -gt 0) {
+        Say "asking the bot to hand its book over (it keeps its ~orders resting)..."
+        # THE ASKED BOT (2026-12-16): Invoke-BotHandoff waits on the pids it is given; called bare
+        # it had none, logged "no bot pid to ask" and returned at once, so the live run of 12/16
+        # 00:20Z aborted the reboot a second after finding pid 35788
+        $ok = Invoke-BotHandoff -Pids $bots
+        if (-not $ok) { Abort "the bot did not hand over and exit within $HandoffWaitSecs s" }
+        Say "the bot handed over and exited"
+    } elseif (Test-Path $handoff) {
+        Say "no bot is up and its handoff waits: it had just exited, before the launcher's relaunch"
+    }
+    if (-not (Test-Path $handoff)) {
+        Abort "no restart_handoff.json: the exit did not keep the book, so a reboot now would leave nothing to adopt"
+    }
+    Say "handoff file written $( (Get-Item $handoff).LastWriteTimeUtc.ToString('u') )"
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $late = @(Get-BotProcs | ForEach-Object { [int]$_.ProcessId })
+    if ($late.Count -gt 0) {
+        Abort "another bot (pid $($late -join ',')) is up and takes the handed-over book: a reboot now would lose it"
+    }
+    if (-not (Test-Path $handoff)) {
+        Abort "restart_handoff.json is gone again: another bot took the handed-over book"
+    }
+    Say "RESTARTING THE BOX NOW -- the bot's task starts it again after the boot and it adopts the book"
+    Invoke-BoxRestart
+    Say "shutdown /r issued; holding the task until the box goes down"
+    $deadline = (Get-Date).AddSeconds($ShutdownWaitSecs)
+    while ((Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
+    Abort "the box is still up $ShutdownWaitSecs s after shutdown /r"
+}
+
+function Import-RestartLibrary {
+    # restart_imm.ps1's functions (Invoke-BotHandoff, Stop-SupervisorChain, the hold), dot-sourced
+    # by the caller: . Import-RestartLibrary. ITS PARAMETERS LAND HERE TOO (found 12/21): it
+    # declares $Task and $HandoffWaitSecs, so it replaced the task object ($task) with a switch
+    # -- the boot trigger's delay was never read -- and any -HandoffWaitSecs with its own 600.
+    $wait = $HandoffWaitSecs
+    . (Join-Path $PSScriptRoot "restart_imm.ps1") -LibraryOnly
+    $HandoffWaitSecs = $wait
+    # the dot-source re-points $LogPath at restart-imm.log: 12/15's live run logged its handoff and
+    # ABORT there and reboot.log stopped at "clock:" (2026-12-16). Every line of a run stays here.
+    $LogPath = Join-Path $LogDir "reboot.log"
+}
+
+if ($LibraryOnly) { . Import-RestartLibrary; return }
 
 Say "=== imm_planned_reboot $(if ($DryRun) { '(DRY RUN)' } else { '(LIVE)' }) ==="
 
@@ -103,6 +233,9 @@ $task = Get-ScheduledTask -TaskName 'KL incentive_mm' -ErrorAction SilentlyConti
 if (-not $task) { Abort "no 'KL incentive_mm' task" }
 $kinds = @($task.Triggers | ForEach-Object { $_.CimClass.CimClassName })
 $logonType = $task.Principal.LogonType
+$bootDelay = 180
+$bt = $task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' } | Select-Object -First 1
+if ("$($bt.Delay)" -match '^PT(?:(\d+)M)?(?:(\d+)S)?$') { $bootDelay = 60 * [int]$Matches[1] + [int]$Matches[2] }
 Say "task: triggers $($kinds -join ', '); logontype $logonType"
 if ($kinds -notcontains 'MSFT_TaskBootTrigger') {
     Abort ("'KL incentive_mm' has NO boot trigger, so the box would come back with nothing " +
@@ -148,10 +281,7 @@ foreach ($sw in @('HALT', 'UNWIND_ONLY')) {
         Abort "$sw is set: sort that out before restarting the box"
     }
 }
-. (Join-Path $Repo "restart_imm.ps1") -LibraryOnly      # Invoke-BotHandoff, Stop-SupervisorChain
-# the dot-source re-points $LogPath at restart-imm.log: 12/15's live run logged its handoff and
-# ABORT there and reboot.log stopped at "clock:" (2026-12-16). Every line of a run stays here.
-$LogPath = Join-Path $LogDir "reboot.log"
+. Import-RestartLibrary
 $bots = @(Get-BotProcs)
 if ($bots.Count -eq 0) {
     # A BOT THIS SHELL CANNOT SEE IS NEVER "NO BOT" (restart_imm.ps1, 2026-12-16)
@@ -164,9 +294,6 @@ Say "bot pids: $(($bots | ForEach-Object { $_.ProcessId }) -join ', ')"
 # ---- the adoption budget -------------------------------------------------------------------
 $maxAge = 1200
 if ($env:IMM_RESTART_HANDOFF_MAX_AGE_SECS) { $maxAge = [int]$env:IMM_RESTART_HANDOFF_MAX_AGE_SECS }
-$bootDelay = 180
-$bt = $task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' } | Select-Object -First 1
-if ($bt.Delay -match 'PT(\d+)M') { $bootDelay = [int]$Matches[1] * 60 }
 $need = $bootDelay + $BootBudgetSecs
 Say "adoption budget: handoff valid $maxAge s; boot trigger delay $bootDelay s + boot $BootBudgetSecs s = $need s"
 if ($need -ge $maxAge) {
@@ -176,27 +303,13 @@ if ($need -ge $maxAge) {
 }
 
 if ($DryRun) {
+    if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Say "note: this shell is not elevated; a live run from it could not stop the launcher and would abort"
+    }
     Say "DRY RUN: every guard holds. A live run would hand the book over and restart the box."
     exit 0
 }
 
-# ---- hand the book over, then restart -------------------------------------------------------
-Say "asking the bot to hand its book over (it keeps its ~orders resting)..."
-# THE ASKED BOT (2026-12-16): Invoke-BotHandoff waits on the pids it is given; called bare it
-# had none, logged "no bot pid to ask" and returned at once, so the live run of 12/16 00:20Z
-# aborted the reboot ("did not hand over ... within 600 s") a second after finding pid 35788
-$ok = Invoke-BotHandoff -Pids @($bots | ForEach-Object { [int]$_.ProcessId })
-if (-not $ok) { Abort "the bot did not hand over and exit within $HandoffWaitSecs s" }
-Say "the bot handed over and exited"
-$handoff = Join-Path $Repo "run-logs\incentive-mm\restart_handoff.json"
-if (-not (Test-Path $handoff)) {
-    Abort "no restart_handoff.json: the exit did not keep the book, so a reboot now would leave nothing to adopt"
-}
-Say "handoff file written $( (Get-Item $handoff).LastWriteTimeUtc.ToString('u') )"
-Say "stopping the launcher chain so nothing relaunches python before the reboot..."
-[void](Stop-SupervisorChain)
-try { Stop-ScheduledTask -TaskName 'KL incentive_mm' -ErrorAction SilentlyContinue } catch { }
-Say "RESTARTING THE BOX NOW -- the boot trigger brings the bot back ~$bootDelay s after boot and it adopts the book"
-shutdown.exe /r /t 5 /c "KL planned reboot: clears the 80-day token leak; the IMM's book is handed over and adopted on the way back"
-Say "shutdown /r issued"
-exit 0
+# ---- stop the launcher, hand the book over, then restart ------------------------------------
+Invoke-HandoverAndReboot
