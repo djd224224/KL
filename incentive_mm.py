@@ -17723,6 +17723,8 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("snow monthly", lambda s, t: bool(snow_monthly_series(s))),
     ("snow days", lambda s, t: bool(snow_days_series(s))),
     ("first snow (weather)", lambda s, t: first_snow_admit(s)),
+    ("far-out disaster (quake / hurricane before its window)",
+     lambda s, t: farout_admit(s, t)),
     ("precipitation days", lambda s, t: bool(precip_days_series(s))),
     ("big sky", lambda s, t: bool(bigsky_series(s))),
     ("temperature threshold", lambda s, t: bool(temp_threshold_series(s))),
@@ -17796,6 +17798,8 @@ NEW_FAMILY_PATHS = frozenset({
     # amount family, 2026-12-17: his "Leads shouldn't auto apply to new families"
     # holds for one he asked for the day it starts quoting)
     "precipitation amount (precip_amount_fair.json)",
+    # FAR-OUT DISASTERS, 2026-12-21: the same -- he asked for it the day it starts
+    "far-out disaster (quake / hurricane before its window)",
 })
 LEAD_NEW_FAMILIES = os.environ.get("IMM_LEAD_NEW_FAMILIES", "off").strip().lower() == "on"
 LEAD_NEW_FAMILY_OK: Tuple[str, ...] = tuple(
@@ -28932,6 +28936,151 @@ def quake_event_month(event_ticker: str) -> Optional[Tuple[datetime, datetime]]:
     if (end - timedelta(days=1)).date() != day.date():
         return None
     return start, end
+
+
+# FAR-OUT DISASTERS (Jack 2026-12-21: "KXBIGGESTQUAKEMONTH-31JAN27 and similar
+# shaped earthquake markets should quote", then "KXEARTHQUAKEMEX-31DEC27,
+# KXQUAKEMEXMONTH-31JAN27 too" and "also autoquote far-out hurricanes like
+# KXHURCROSSMEX-31DEC27-C1, KXHURCROSSMEX-31DEC27-C3" -- the three series the
+# family watch had sent as "a weather series no family takes"). A regional
+# quake market (Mexico's strongest quake of a month; an M7.0+ in Mexico in a
+# year) or a hurricane market of a season still ahead settles on nothing that
+# can happen yet: its window has not opened, so no feed can move it and no
+# quake or storm can pick a resting order off. While that holds it quotes in
+# the normal book on safe-join (the weather family's rule for KXHURCAT, KXGTEMP
+# and Coachella): no fair, behind the other makers, never alone, with the band
+# and the breakers. It joins by NAME and by the window its own ticker carries:
+#   - quake, month (FAROUT_QUAKE_MONTH_RE, KXQUAKE<region>MONTH): the DDMONYY
+#     segment must be its month's last day; out FAROUT_QUAKE_LEAD_H before
+#     00:00Z on the month's first day (Kalshi counts the month in ET, so the
+#     window opens 05:00Z: 29 h of room at the default);
+#   - quake, year (FAROUT_QUAKE_YEAR_RE, KXEARTHQUAKE<region>): the segment
+#     must be 31DECyy; out the same lead before 00:00Z on January 1 of yy;
+#   - hurricane (FAROUT_HURRICANE_RE, KXHUR<...>, never KXHURCAT's per-storm
+#     names): a DDMONYY deadline on or after FAROUT_HURRICANE_UNTIL (MM-DD) of
+#     its year; out at 00:00Z that day -- May 1, two weeks before the East
+#     Pacific season opens and a month before the Atlantic's.
+# Past that instant the market is no longer admitted and the gate (farout_gate)
+# cancels what rests; a position taken before it rides (the bot quotes nothing
+# there, so no unwind rests either). Inside the window a quake market needs a
+# fair off the feed (as KXBIGGESTQUAKE has) and a hurricane market an NHC read:
+# neither exists for these, so they are dark there and the family watch says so
+# again. A ticker that does not carry the window (no date, another day) is not
+# admitted at all (fails closed). A series a hand list or the enroller file
+# admits, or one the quake gate runs, keeps its own rules. No shape lead until
+# Jack opts the family in (NEW_FAMILY_PATHS). IMM_FAROUT_DISASTER=0 admits
+# none; an empty pattern drops that kind.
+FAROUT_ENABLE = os.environ.get("IMM_FAROUT_DISASTER", "1") == "1"
+FAROUT_QUAKE_LEAD_H = _env_float("IMM_FAROUT_QUAKE_LEAD_H", 24.0)
+FAROUT_HURRICANE_UNTIL = os.environ.get("IMM_FAROUT_HURRICANE_UNTIL", "05-01").strip()
+FAROUT_PATH = "far-out disaster (quake / hurricane before its window)"
+
+
+def _farout_re(env: str, default: str) -> "re.Pattern":
+    """A far-out name pattern from the env; one that does not compile matches
+    nothing (fails closed)."""
+    try:
+        return re.compile(os.environ.get(env, default).strip())
+    except re.error:
+        return re.compile(r"(?!)")
+
+
+# (kind, window, series name pattern -- matched whole)
+_FAROUT_KINDS: Tuple[Tuple[str, str, "re.Pattern"], ...] = (
+    ("quake", "month", _farout_re("IMM_FAROUT_QUAKE_MONTH_RE", r"KXQUAKE[A-Z]{2,12}MONTH")),
+    ("quake", "year", _farout_re("IMM_FAROUT_QUAKE_YEAR_RE", r"KXEARTHQUAKE[A-Z]{2,16}")),
+    ("hurricane", "year", _farout_re("IMM_FAROUT_HURRICANE_RE",
+                                     r"KXHUR(?!CAT)[A-Z0-9]{1,20}")),
+)
+
+
+def farout_kind(series: str) -> Optional[Tuple[str, str]]:
+    """('quake' | 'hurricane', 'month' | 'year') for a far-out disaster series
+    name while the family is on (FAR-OUT DISASTERS), else None. Never a series
+    a hand list or the enroller file admits, nor one the quake gate runs."""
+    if not FAROUT_ENABLE or not series:
+        return None
+    if series in ALLOW_SERIES or series in EXTRA_ALLOW_SERIES or quake_gated(series):
+        return None
+    for kind, window, rx in _FAROUT_KINDS:
+        if rx.pattern and rx.fullmatch(series):
+            return kind, window
+    return None
+
+
+def _farout_hurricane_until(year: int) -> Optional[datetime]:
+    """00:00Z on FAROUT_HURRICANE_UNTIL (MM-DD) of `year`; None when the knob
+    does not read as a date (fails closed)."""
+    try:
+        mm, dd = FAROUT_HURRICANE_UNTIL.split("-")
+        return datetime(year, int(mm), int(dd), tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def farout_until(ticker: str) -> Optional[datetime]:
+    """The instant a far-out disaster market stops quoting (see FAR-OUT
+    DISASTERS), read from its own ticker: 'KXQUAKEMEXMONTH-31JAN27-4.8' ->
+    2026-12-31 00:00Z at the default lead, 'KXHURCROSSMEX-31DEC27-C1-YES' ->
+    2027-05-01 00:00Z. None when the series is not in the family or the ticker
+    does not carry the window (fails closed)."""
+    kw = farout_kind(series_of(ticker))
+    if kw is None:
+        return None
+    day = quake_event_day(ticker)
+    if day is None:
+        return None
+    kind, window = kw
+    if kind == "hurricane":
+        until = _farout_hurricane_until(day.year)
+        return until if (until is not None and day >= until) else None
+    if window == "month":
+        win = quake_event_month(ticker)
+        if win is None:
+            return None
+        start = win[0]
+    else:
+        if (day.month, day.day) != (12, 31):
+            return None
+        start = day.replace(month=1, day=1)
+    if not (math.isfinite(FAROUT_QUAKE_LEAD_H) and FAROUT_QUAKE_LEAD_H >= 0):
+        return None
+    return start - timedelta(hours=FAROUT_QUAKE_LEAD_H)
+
+
+def farout_admit(series: str, ticker: str, now_ts: Optional[float] = None) -> bool:
+    """The far-out disaster admission path: a market of the family while its
+    window is still far out (now before farout_until). Its series takes
+    safe-join on first sight."""
+    until = farout_until(ticker)
+    if until is None:
+        return False
+    if (time.time() if now_ts is None else now_ts) >= until.timestamp():
+        return False
+    prior = SERIES_OVERRIDES.get(series)
+    if prior is None or not prior.safe_join:
+        SERIES_OVERRIDES[series] = replace(prior or SeriesOverride(), safe_join=True)
+        log(f"[IMM] far-out {farout_kind(series)[0]} {series}: joins the weather "
+            f"family on its name (safe-join) until its window opens")
+    return True
+
+
+def farout_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
+    """('', inputs) while a far-out disaster market may quote, else (why,
+    guard-skip inputs): its ticker does not carry the window, or the window is
+    no longer far out. ('', {}) for any other series. Fails CLOSED."""
+    kw = farout_kind(series_of(ticker))
+    if kw is None:
+        return "", {}
+    until = farout_until(ticker)
+    if until is None:
+        return (f"{ticker} carries no {kw[0]} window the far-out rule reads",
+                {"reason": "farout_shape", "kind": kw[0]})
+    if now_ts >= until.timestamp():
+        return (f"its {kw[0]} window is no longer far out (out since "
+                f"{until:%Y-%m-%d %H:%M}Z)",
+                {"reason": "farout_window", "kind": kw[0], "until": until.isoformat()})
+    return "", {"kind": kw[0], "until": until.isoformat()}
 
 
 def quake_month_gate(ticker: str, now_ts: float,
@@ -42962,6 +43111,7 @@ class IncentiveMarketMaker:
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
         self._fs_stood: Set[str] = set()          # first-snow guard stand-asides
+        self._fo_stood: Set[str] = set()          # far-out disaster stand-asides
         self._pd_stood: Set[str] = set()          # weekday-precipitation gate stand-asides
         self._pd_side: Dict[str, str] = {}        # ...and its one-side markets (EDGE SIDE): side out
         # EARN ONLY (EARN_ONLY_MODE): each market's last-logged dropped set,
@@ -57258,6 +57408,10 @@ class IncentiveMarketMaker:
                 # first-snow guard: nothing while its station's snow guard is not holding
                 _fw, _fi = first_snow_gate(meta.ticker, _now.timestamp())
                 out = [] if _fw else out
+            if farout_kind(meta.series) is not None:
+                # far-out disasters: nothing once its window is no longer far out
+                _ow, _oi = farout_gate(meta.ticker, _now.timestamp())
+                out = [] if _ow else out
             if precip_days_series(meta.series):
                 # weekday-precipitation gate: the same, PRECIP_DAYS_RUNG_TOL_CENTS clear
                 # (SIZED TOUCH, as the quote loop reads it)
@@ -61395,6 +61549,20 @@ class IncentiveMarketMaker:
             if t in self._fs_stood:
                 self._fs_stood.discard(t)
                 log(f"{self.tag} first-snow resume {t}")
+            # FAR-OUT DISASTERS (Jack 2026-12-21): a regional quake or hurricane
+            # market stands aside (cancel) once its window is no longer far out
+            if farout_kind(meta.series) is not None:
+                fo_why, fo_in = farout_gate(t, now_ts)
+                if fo_why:
+                    if t not in self._fo_stood:
+                        self._fo_stood.add(t)
+                        log(f"{self.tag} far-out stand-aside {t}: {fo_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "farout_window", lambda: fo_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._fo_stood:
+                self._fo_stood.discard(t)
+                log(f"{self.tag} far-out resume {t}")
             # WEEKDAY-PRECIPITATION GATE (Jack 2026-11-29, see PRECIP_DAYS_ENABLE):
             # stand aside (cancel) without a fresh fair, in a weekday's window
             # until it is counted, or when the touch fights the fair; otherwise
@@ -67316,6 +67484,15 @@ class IncentiveMarketMaker:
                 log("quake month: OFF (IMM_QUAKE_MONTH_ENABLE=0)")
         else:
             log("quake gate: OFF -- KXBIGGESTQUAKE not enrolled")
+        if FAROUT_ENABLE:
+            log(f"far-out disasters: regional quake and hurricane series join the "
+                f"normal book on safe-join while their window is still ahead "
+                f"({', '.join(f'{k} {w} {rx.pattern}' for k, w, rx in _FAROUT_KINDS if rx.pattern)}); "
+                f"quakes out {FAROUT_QUAKE_LEAD_H:g}h before the window's first day "
+                f"(00:00Z), hurricanes out {FAROUT_HURRICANE_UNTIL} of the season's year; "
+                f"no fair, no lead")
+        else:
+            log("far-out disasters: OFF (IMM_FAROUT_DISASTER=0)")
         if VERCEL_ENABLE:
             load_vercel_blend()           # the startup line names the weights in force
             log(f"vercel gate: {','.join(sorted(VERCEL_SERIES))} PRE-D only, "

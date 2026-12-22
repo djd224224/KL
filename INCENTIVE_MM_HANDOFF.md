@@ -11949,3 +11949,21 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Not covered:** cash moved to the perps (margin) account. No list of those moves is read here, and the main account holds no perps (`perps_equity` $0.00 in the 12/17 morning snapshot). Such a move would still read as a drop.
 - **Off:** `IMM_ACCOUNT_DROP_TRANSFERS=0` (a transfer out counts as a drop again; task-level restart).
 - **Tests:** test_incentive_mm `TestAccountGuardTransfers` (17); test_imm_risk_controls `test_the_account_row_leaves_out_cash_taken_out_by_transfer`.
+
+
+## FAR-OUT DISASTERS: regional quake and hurricane series quote before their window opens (Jack 2026-12-21)
+
+**Jack 2026-12-21:** "KXBIGGESTQUAKEMONTH-31JAN27 and similar shaped earthquake markets should quote....i thought they did already", then "KXEARTHQUAKEMEX-31DEC27, KXQUAKEMEXMONTH-31JAN27 too" and "also autoquote far-out hurricanes like KXHURCROSSMEX-31DEC27-C1, KXHURCROSSMEX-31DEC27-C3". The family watch had listed all three new series as "a weather series no family takes".
+
+- **What was wrong:** nothing admitted KXQUAKEMEXMONTH, KXEARTHQUAKEMEX or KXHURCROSSMEX. The quake gate covers only the worldwide daily and monthly series (it prices off a worldwide table), and the weather hand list names KXHURCAT alone.
+- **The rule (`farout_kind` / `farout_until` / `farout_admit` / `farout_gate`):** a series joins by name while the window its own ticker carries is still ahead. Nothing can settle it yet, so it quotes in the normal book on safe-join, with no fair and no lead, like KXHURCAT and KXGTEMP.
+  - Quake, month: `KXQUAKE<region>MONTH`, ticker date = its month's last day. Out 24 h (`IMM_FAROUT_QUAKE_LEAD_H`) before 00:00Z on the month's first day.
+  - Quake, year: `KXEARTHQUAKE<region>`, ticker date 31DECyy. Out the same lead before 00:00Z on January 1.
+  - Hurricane: `KXHUR<...>` (never KXHURCAT's per-storm names), a ticker date on or after May 1 of its year. Out at 00:00Z on May 1 (`IMM_FAROUT_HURRICANE_UNTIL`, MM-DD).
+- **Past that instant:** the market is no longer admitted and the gate cancels what rests (`far-out stand-aside <t>`, guard skip `farout_window`). A position taken before it rides; nothing rests to unwind it. The family watch lists the series as not allowed again.
+- **Fails closed:** a ticker without the window (no date, another day) is not admitted. A series a hand list, the enroller file or the quake gate already runs keeps its own rules.
+- **Size and leads:** x1, the bot's ordinary caps. The path is in `NEW_FAMILY_PATHS`: no shape lead until Jack opts it in.
+- **Not built:** a Mexico quake fair (a table for the INEGI + territorial-sea area and a live read) and any in-season hurricane read. Without them these markets are dark once their window opens.
+- **Not changed:** KXBIGGESTQUAKEMONTH. It was already admitted and placed bids on 12/21; another maker's 2,000-19,000 contract walls sit within 2c of the monthly fair, so bids 5c under the fair are past the 1,000-contract walk and earn nothing. Margin and size there are Jack's call.
+- **Off:** `IMM_FAROUT_DISASTER=0`; an empty `IMM_FAROUT_QUAKE_MONTH_RE` / `IMM_FAROUT_QUAKE_YEAR_RE` / `IMM_FAROUT_HURRICANE_RE` drops that kind (task-level restart).
+- **Tests:** test_incentive_mm `TestSportsAndVenueAllowlist.test_far_out_*` (3).

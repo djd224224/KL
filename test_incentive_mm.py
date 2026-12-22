@@ -3979,6 +3979,117 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         # a series the guard does not cover is never stood aside by it
         self.assertEqual(imm.first_snow_gate("KXRAINCOACHELLA-2027-W1", now), ("", {}))
 
+    def test_far_out_quakes_and_hurricanes_join_the_weather_family_by_name(self):
+        # Jack 2026-12-21: "KXBIGGESTQUAKEMONTH-31JAN27 and similar shaped
+        # earthquake markets should quote", "KXEARTHQUAKEMEX-31DEC27,
+        # KXQUAKEMEXMONTH-31JAN27 too", "also autoquote far-out hurricanes like
+        # KXHURCROSSMEX-31DEC27-C1, KXHURCROSSMEX-31DEC27-C3": each joins on its
+        # name while its window is still ahead, safe-join, no hand list
+        a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
+        now = datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc).timestamp()
+        mine = ("KXQUAKEMEXMONTH-31JAN27-4.8", "KXQUAKEMEXMONTH-31JAN27-6.0",
+                "KXEARTHQUAKEMEX-31DEC27-70", "KXHURCROSSMEX-31DEC27-C1-YES",
+                "KXHURCROSSMEX-31DEC27-C3-YES")
+        self.assertIn(imm.FAROUT_PATH, [n for n, _ok in imm.ADMISSION_PATHS])
+        self.assertIn(imm.FAROUT_PATH, imm.NEW_FAMILY_PATHS)      # no lead until opted in
+        with mock.patch.dict(imm.SERIES_OVERRIDES), \
+                mock.patch.object(imm.time, "time", return_value=now):
+            for t in mine:
+                imm.SERIES_OVERRIDES.pop(imm.series_of(t), None)
+                self.assertFalse(b(t), t)
+                self.assertTrue(a(t), t)
+                self.assertTrue(imm.series_override(imm.series_of(t)).safe_join, t)
+                self.assertEqual(IncentiveMarketMaker.admission_paths(t), [imm.FAROUT_PATH], t)
+                self.assertNotIn(imm.series_of(t), imm.ALLOW_SERIES)
+                self.assertEqual(imm.farout_gate(t, now)[0], "", t)
+            # siblings no one has listed yet join on sight
+            for t in ("KXQUAKEJPNMONTH-28FEB27-6.5", "KXEARTHQUAKECALIFORNIA-31DEC27-65",
+                      "KXHURNO-31DEC27", "KXHURCROSSUSA-30NOV27-C4-YES"):
+                self.assertTrue(a(t), t)
+                self.assertTrue(imm.series_override(imm.series_of(t)).safe_join, t)
+            # the quake gate's own series, the per-storm hurricane series and the
+            # other weather names are not this family's: their own rules stay
+            for t in ("KXBIGGESTQUAKEMONTH-31JAN27-7.0", "KXBIGGESTQUAKE-22DEC26-5.2",
+                      "KXHURCAT-26ISAIAS-T3", "KXGTEMP-2027-P0", "KXTORNADO-27JAN-T50",
+                      "KXEARTHQUAKEM-27JAN-7", "KXEARTHQUAKEM7-27JUN"):
+                self.assertIsNone(imm.farout_kind(imm.series_of(t)), t)
+                self.assertNotIn(imm.FAROUT_PATH, IncentiveMarketMaker.admission_paths(t), t)
+                self.assertEqual(imm.farout_gate(t, now), ("", {}), t)
+            # the name without the window is not admitted, and the gate holds it out
+            for t in ("KXHURCTOT-27-T8", "KXQUAKEMEXMONTH-30JAN27-4.8",
+                      "KXEARTHQUAKEMEX-30JUN27-70", "KXHURCROSSMEX-31MAR27-C1-YES",
+                      "KXHURCROSSMEX-2027-C1"):
+                self.assertFalse(a(t), t)
+                why, inputs = imm.farout_gate(t, now)
+                self.assertIn("carries no", why, t)
+                self.assertEqual(inputs["reason"], "farout_shape", t)
+            # IMM_FAROUT_DISASTER=0 admits none
+            with mock.patch.object(imm, "FAROUT_ENABLE", False):
+                for t in mine:
+                    self.assertFalse(a(t), t)
+                    self.assertEqual(imm.farout_gate(t, now), ("", {}), t)
+
+    def test_far_out_disasters_stop_before_their_window_opens(self):
+        # a quake market is out FAROUT_QUAKE_LEAD_H (24) before 00:00Z on its
+        # window's first day; a hurricane market at 00:00Z on May 1 of its
+        # season's year. Past that: not admitted, and the gate cancels.
+        Z = lambda *x: datetime(*x, tzinfo=timezone.utc)
+        cases = (("KXQUAKEMEXMONTH-31JAN27-4.8", Z(2026, 12, 31)),
+                 ("KXQUAKEMEXMONTH-28FEB27-4.8", Z(2027, 1, 31)),
+                 ("KXQUAKEMEXMONTH-29FEB28-4.8", Z(2028, 1, 31)),
+                 ("KXEARTHQUAKEMEX-31DEC27-70", Z(2026, 12, 31)),
+                 ("KXHURCROSSMEX-31DEC27-C1-YES", Z(2027, 5, 1)),
+                 ("KXHURCROSSMEX-31DEC28-C3-YES", Z(2028, 5, 1)))
+        with mock.patch.dict(imm.SERIES_OVERRIDES), \
+                mock.patch.object(imm, "FAROUT_QUAKE_LEAD_H", 24.0), \
+                mock.patch.object(imm, "FAROUT_HURRICANE_UNTIL", "05-01"):
+            for t, until in cases:
+                s = imm.series_of(t)
+                self.assertEqual(imm.farout_until(t), until, t)
+                before, at = until.timestamp() - 1, until.timestamp()
+                self.assertTrue(imm.farout_admit(s, t, before), t)
+                self.assertEqual(imm.farout_gate(t, before),
+                                 ("", {"kind": imm.farout_kind(s)[0], "until": until.isoformat()}))
+                self.assertFalse(imm.farout_admit(s, t, at), t)
+                why, inputs = imm.farout_gate(t, at)
+                self.assertIn("no longer far out", why, t)
+                self.assertEqual(inputs["reason"], "farout_window", t)
+                with mock.patch.object(imm.time, "time", return_value=at):
+                    self.assertFalse(IncentiveMarketMaker._allowed(t), t)
+                with mock.patch.object(imm.time, "time", return_value=before):
+                    self.assertTrue(IncentiveMarketMaker._allowed(t), t)
+            # the knobs: a longer quake lead, a later hurricane date; ones that do
+            # not read fail closed
+            t = "KXQUAKEMEXMONTH-31JAN27-4.8"
+            with mock.patch.object(imm, "FAROUT_QUAKE_LEAD_H", 72.0):
+                self.assertEqual(imm.farout_until(t), Z(2026, 12, 29))
+            with mock.patch.object(imm, "FAROUT_QUAKE_LEAD_H", float("nan")):
+                self.assertIsNone(imm.farout_until(t))
+            h = "KXHURCROSSMEX-31DEC27-C1-YES"
+            with mock.patch.object(imm, "FAROUT_HURRICANE_UNTIL", "04-15"):
+                self.assertEqual(imm.farout_until(h), Z(2027, 4, 15))
+            with mock.patch.object(imm, "FAROUT_HURRICANE_UNTIL", "soon"):
+                self.assertIsNone(imm.farout_until(h))
+                self.assertFalse(imm.farout_admit("KXHURCROSSMEX", h, Z(2026, 12, 22).timestamp()))
+
+    def test_far_out_leaves_a_hand_listed_or_enrolled_series_alone(self):
+        # a series a hand list or the enroller file admits keeps its own rules:
+        # the far-out gate never stands it aside
+        now = datetime(2027, 6, 1, tzinfo=timezone.utc).timestamp()
+        t = "KXHURCROSSMEX-31DEC27-C1-YES"
+        self.assertIn("no longer far out", imm.farout_gate(t, now)[0])
+        with mock.patch.object(imm, "EXTRA_ALLOW_SERIES", {"KXHURCROSSMEX"}):
+            self.assertIsNone(imm.farout_kind("KXHURCROSSMEX"))
+            self.assertEqual(imm.farout_gate(t, now), ("", {}))
+        with mock.patch.object(imm, "ALLOW_SERIES", imm.ALLOW_SERIES | {"KXHURCROSSMEX"}):
+            self.assertEqual(imm.farout_gate(t, now), ("", {}))
+        # a pattern emptied in the env drops that kind
+        kinds = tuple((k, w, imm.re.compile("") if k == "hurricane" else rx)
+                      for k, w, rx in imm._FAROUT_KINDS)
+        with mock.patch.object(imm, "_FAROUT_KINDS", kinds):
+            self.assertIsNone(imm.farout_kind("KXHURCROSSMEX"))
+            self.assertEqual(imm.farout_kind("KXQUAKEMEXMONTH"), ("quake", "month"))
+
     def test_controls_rests_at_three_times_the_election_family_size(self):
         # Jack 2026-11-24: "Yes, x3" for CONTROLS-2028 under the $1 bar --
         # size_mult 6 in place of the family x2, on the election guard set;
