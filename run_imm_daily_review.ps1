@@ -302,6 +302,23 @@ if ($pe.ExitCode -eq 3 -and -not $pe.TimedOut) {
     Send-Alert "IMM review ${Day}: pilot ends exit=$($pe.ExitCode)" "imm_pilot_ends.py exit=$($pe.ExitCode) timedout=$($pe.TimedOut)`n`n$peOut`n`nLog: $LogPath"
 }
 
+# 1d. PRECIPITATION PULL TEST (Jack 2026-12-23, R-261222-03): its stop rule. Once the 10c half's
+# rewards per $1k resting ran 25%+ under the 20c half's on 3 days running, this writes
+# precip_pull_test_off.txt and the bot pulls at 20c everywhere, no restart
+# (imm_precip_pull_report.py; the review itself stays read-only). Exit 3 = it ended the test:
+# Jack gets an email. Test runs and hand-named days dry-run it, as the passes above. Nothing to
+# do before 12/24 or once the test is over.
+$ppArgs = "imm_precip_pull_report.py --enforce --day $Day"
+if ($NoEmail -or $SkipClaude -or $DayGiven -or ($CodeDir -ne $Repo)) { $ppArgs += " --dry" }
+$pp = Invoke-Proc $Python $ppArgs 5
+$ppOut = ($pp.Out + $pp.Err).Trim()
+Log "precip pull test exit=$($pp.ExitCode) timedout=$($pp.TimedOut): $($ppOut -replace '\s+', ' ')"
+if ($pp.ExitCode -eq 3 -and -not $pp.TimedOut) {
+    Send-Alert "IMM precipitation pull test ended by its stop rule (review $Day)" "$ppOut`n`nNothing for you to do: the bot reads the file by itself, no restart.`n`nLog: $LogPath"
+} elseif ($pp.ExitCode -ne 0 -or $pp.TimedOut) {
+    Send-Alert "IMM review ${Day}: precip pull test exit=$($pp.ExitCode)" "imm_precip_pull_report.py exit=$($pp.ExitCode) timedout=$($pp.TimedOut)`n`n$ppOut`n`nLog: $LogPath"
+}
+
 # 2. the analysis
 $Findings = Join-Path $Dir "findings.json"
 $Review = Join-Path $Dir "review.md"

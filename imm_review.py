@@ -1987,7 +1987,8 @@ TEST_STOP_RULES = {
 SAT_OUT_TOP = 12                  # the sat-out-on-price series listed
 # The live A/Bs with a preregistered read (kind "ab": the toxic-fill pause and
 # halving, Jack 2026-12-15 "Yes, build it") come from their own scorer
-# (imm_tox_ab_report.review_rows), not section 1b's books, each row with its
+# (imm_tox_ab_report.review_rows), as does the precipitation pull's split test
+# (imm_precip_pull_report), not from section 1b's books, each row with its
 # record and stop rule. Until its read day an A/B runs as written: the review's
 # call on it is keep or end (tests_checks), never a change mid-run.
 AB_KIND = "ab"
@@ -2084,6 +2085,12 @@ def sec_tests(day: date, ev: dict) -> dict:
         rows.extend(imm_tox_ab_report.review_rows(STATUS_DIR, day))
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         ab_error = f"{type(ex).__name__}: {ex}"
+    pull_error = None
+    try:
+        import imm_precip_pull_report
+        rows.extend(imm_precip_pull_report.review_rows(STATUS_DIR, day))
+    except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
+        pull_error = f"{type(ex).__name__}: {ex}"
     try:
         sat = sat_out_on_price(day)
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
@@ -2091,6 +2098,8 @@ def sec_tests(day: date, ev: dict) -> dict:
     out = {"tests": rows, "sat_out": sat}
     if ab_error:
         out["ab_error"] = ab_error
+    if pull_error:
+        out["pull_error"] = pull_error
     return out
 
 
@@ -2126,6 +2135,8 @@ def _ev_tests(ev: dict, a) -> None:
         a("| none running | | | | | | |")
     if te.get("ab_error"):
         a(f"\nThe toxic-fill A/B rows FAILED: {te['ab_error']} -- a finding of kind review.")
+    if te.get("pull_error"):
+        a(f"\nThe precipitation pull test's row FAILED: {te['pull_error']} -- a finding of kind review.")
     so = te.get("sat_out") or {}
     a("\n### Sat out on price while a program paid (where a 1-2c rung could be the next test)")
     if so.get("error"):
