@@ -13199,20 +13199,26 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
     "KXMASHAM-26DEC18": (
         2.0, datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    # THE DISEASE COUNTS AT x2 (2026-12-23; Jack: "2x", told KXMPOXCOUNT-28JAN01
+    # rested H5N1's x1 ladder -- 20 a side x the hour and depth multiples,
+    # 60-112 a side overnight on 12/23 -- then "2x for the family not just
+    # mpox"): Ebola, H5N1, mpox, TB and cyclosporiasis, screwworm's size
+    # (SMALL_BOOKS_X2_SERIES). On the size_mult wire that doubles their rungs,
+    # position caps (150 -> 300) and event caps (1,000 -> 2,000).
     "KXEBOLACOUNTRY-JAN28": (
-        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
+        2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
     "KXH5N1COUNT-28JAN01": (
-        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
     # US mpox / TB / cyclosporiasis cases in 2027 (2026-12-22)
     "KXMPOXCOUNT-28JAN01": (
-        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
     "KXTBCOUNT-28JAN01": (
-        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
     "KXCYCLOCOUNT-28JAN01": (
-        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
 }
 if NAMED_EVENTS_ENABLE:
@@ -36425,11 +36431,15 @@ SIZE_TEST_EXCLUDE = SIZE_TEST_EXCLUDE | VERCEL_SERIES | {"KXRT"}
 # guard set stays, rungs, caps and skew knees scale; the other graduates stay
 # x1. IMM_SMALL_BOOKS_SIZE_MULT=1 reverts, IMM_SMALL_BOOKS_X2_SERIES replaces
 # the list (env => task-level restart).
+# + KXFLDENGUE (2026-12-23; Jack: "Yes", to "Should Florida dengue go to 2x as
+# well?", after "2x for the family not just mpox" put the disease-count named
+# events at x2 -- NAMED_EVENTS): Florida's locally acquired dengue cases, a
+# scan graduate like screwworm, rested 60 a side overnight at x1 on 12/23.
 SMALL_BOOKS_SIZE_MULT = _env_float("IMM_SMALL_BOOKS_SIZE_MULT", 2.0)
 SMALL_BOOKS_X2_SERIES: Tuple[str, ...] = tuple(s.strip() for s in os.environ.get(
     "IMM_SMALL_BOOKS_X2_SERIES",
     "KXORBOFHARVEST,KXKYCOAL,KXMSCOTTON,KXNECOF,KXRIQUAHOG,KXSCREWWORMCOUNT,"
-    "KXKYBOURBONBARRELS,KXCAFAIRPLAN").split(",") if s.strip())
+    "KXKYBOURBONBARRELS,KXCAFAIRPLAN,KXFLDENGUE").split(",") if s.strip())
 FAMILY_X2_1022: Tuple[Tuple[float, Tuple[str, ...]], ...] = (
     (SMALL_BOOKS_SIZE_MULT, SMALL_BOOKS_X2_SERIES),
 )
