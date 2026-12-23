@@ -322,6 +322,20 @@ class TestTheCopies(unittest.TestCase):
         box.ticks(st, 40)
         self.assertEqual((box.disk[BOT], box.code), (b"old", b"old"))
 
+    def test_code_the_bot_would_not_load_is_not_what_it_runs(self):
+        """STAY ON BAD CODE (Jack 2026-12-23): the bot quotes on beside new code that does not
+        load. Were it to stop for another reason, the launcher would start it on that code."""
+        box, st = watched()
+        box.land(incentive_mm=b"crash")
+        box.exit_at = None                                      # it does not leave
+        self.assertEqual({rc for rc, _ in box.ticks(st, 60)}, {g.OK})
+        self.assertEqual((box.disk[BOT], box.code, box.mails), (b"crash", b"old", []))
+        self.assertEqual(st["good"]["files"][BOT], w.digest(b"old"))
+        box.stop(30)
+        box.ticks(st, 40)
+        self.assertEqual((box.disk[BOT], box.code), (b"old", b"old"))
+        self.assertEqual([m[0] for m in box.mails], [BACK])
+
     def test_a_module_loaded_later_is_added(self):
         box, st = watched()
         live = box.live()

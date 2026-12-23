@@ -21407,8 +21407,9 @@ EXIT_ON_CODE_CHANGE = os.environ.get("IMM_EXIT_ON_CODE_CHANGE", "1") == "1"
 # partial per restart, and 9/26 had 17 restarts. Now a planned code-change
 # exit HANDS THE BOOK OVER:
 #   1. PREFLIGHT: the new source is imported in a child python first. If that
-#      fails the exit cancels everything exactly as before -- a broken deploy
-#      must never leave unmanaged orders behind it.
+#      fails there is no exit (STAY ON BAD CODE below, 2026-12-23). An
+#      operator's restart, or that switch off, exits and cancels everything
+#      as before -- a broken deploy must never leave unmanaged orders behind it.
 #   2. Orders on markets where a few unmanaged minutes are the risk this bot
 #      otherwise manages cycle by cycle are cancelled anyway: live-event
 #      depth-gated series (TRUMPMENTION, the no-cutoff mention class), events
@@ -21496,6 +21497,22 @@ WS_TRADE_SEEN_KEEP_SECS = 3600.0
 RESTART_KEEP_WAVE_UNWIND = os.environ.get("IMM_RESTART_KEEP_WAVE_UNWIND", "1") == "1"
 RESTART_KEEP_MIN_CUTOFF_SECS = _env_int("IMM_RESTART_KEEP_MIN_CUTOFF_SECS", 1800)
 RESTART_PREFLIGHT_TIMEOUT_SECS = _env_int("IMM_RESTART_PREFLIGHT_TIMEOUT_SECS", 120)
+# STAY ON BAD CODE (Jack 2026-12-23: "Yes", to "Keep quoting if bad code still gets through";
+# 12/22: "quoting time is really important"). New code on disk that failed the preflight used to
+# take the bot down anyway: it cancelled the whole book, exited, and the launcher relaunched it
+# into the same broken code until someone repaired it (or imm_code_watch.py put the old files
+# back, 12+ min). kl_ship refuses such code since 08a7e33, but the GitHub sync does not go through
+# kl_ship. Now the code-change exit waits for code that loads: the bot stays on the code it runs,
+# emails, and checks again once the files change (after the same 60 s settle) or after
+# BAD_CODE_RETRY_SECS, doubling to BAD_CODE_RETRY_MAX_SECS -- never every cycle, because nothing
+# re-prices while a check runs (2 s when compiled, up to the preflight's timeout). Every changed
+# file is imported, not this one alone. The catch: an urgent fix that does not load is not live
+# until it is repaired, and the email says so. Not covered: a bot that stops for another reason
+# meanwhile comes back on the bad code, and imm_code_watch.py goes back to the old files.
+# IMM_STAY_ON_BAD_CODE=0 exits and cancels as before.
+STAY_ON_BAD_CODE = os.environ.get("IMM_STAY_ON_BAD_CODE", "1") == "1"
+BAD_CODE_RETRY_SECS = _env_int("IMM_BAD_CODE_RETRY_SECS", 600)
+BAD_CODE_RETRY_MAX_SECS = _env_int("IMM_BAD_CODE_RETRY_MAX_SECS", 3600)
 RESTART_HANDOFF_FILE = "restart_handoff.json"
 
 
@@ -21584,6 +21601,7 @@ EXIT_ON_MODULE_CHANGE = os.environ.get("IMM_EXIT_ON_MODULE_CHANGE", "1") == "1"
 _REPO_DIR = os.path.normcase(os.path.dirname(_SOURCE_PATH))
 _MODULE_MTIMES: Dict[str, float] = {}      # path -> the mtime of the code this run loaded
 _CODE_CHANGED: List[str] = []              # the files the last due exit found changed
+_CODE_CHANGED_MTIMES: Dict[str, float] = {}    # ...and their mtimes on disk (STAY ON BAD CODE)
 BOT_MODULES_FILE = "bot_modules.json"
 # only the live bot writes it (main() --live); never an importer or a test
 _BOT_MODULES_WRITE = False
@@ -22095,6 +22113,7 @@ _CONFIG_CODE_KNOBS = (
     "HOURLY_PROGRAM_MAX_HOURS",
     "RESTART_KEEP_ORDERS", "RESTART_HANDOFF_MAX_AGE_SECS", "RESTART_KEEP_WAVE_UNWIND",
     "RESTART_KEEP_MIN_CUTOFF_SECS", "RESTART_REQUEST_MAX_AGE_SECS",
+    "STAY_ON_BAD_CODE", "BAD_CODE_RETRY_SECS", "BAD_CODE_RETRY_MAX_SECS",   # (2026-12-23)
     "PLACE_RATE_PER_SEC", "ORDER_REFRESH_JITTER_SECS",
     "FLOOR_PROJECTION_REALIZED", "NEAR_CLIFF_ROOM_PRIORITY",
     "REQUOTE_INTERLEAVE", "FORCE_EVENTS",
@@ -22381,6 +22400,24 @@ def _build_config() -> Tuple[Dict[str, str], str]:
 _HOURLY_TEMP_RE = re.compile(r"^KXTEMP[A-Z]+H-")
 
 
+def changed_code(current_mtime: Optional[float] = None,
+                 module_mtimes: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """The source files on disk that are not the code this run loaded: {name: mtime on disk}."""
+    if current_mtime is None:
+        try:
+            current_mtime = os.path.getmtime(_SOURCE_PATH)
+        except OSError:
+            return {}
+    changed: Dict[str, float] = {}
+    if current_mtime != _SOURCE_MTIME:
+        changed[os.path.basename(_SOURCE_PATH)] = current_mtime
+    if EXIT_ON_MODULE_CHANGE:
+        for p, mt in note_repo_modules(module_mtimes).items():
+            if mt != _MODULE_MTIMES.get(p, mt):
+                changed[os.path.basename(p)] = mt
+    return changed
+
+
 def code_change_exit_due(selected, now_utc: datetime,
                          current_mtime: Optional[float] = None,
                          now_ts: Optional[float] = None,
@@ -22390,21 +22427,11 @@ def code_change_exit_due(selected, now_utc: datetime,
     restart in. `selected` is the live selection (ticker -> meta; only the tickers are
     read) — hourly-temp membership is judged on the same ^KXTEMP<CITY>H- shape
     restart_imm.ps1 keys on. The current_mtime/now_ts/module_mtimes params exist for
-    tests. When it returns True, _CODE_CHANGED names the changed files."""
+    tests. When it returns True, _CODE_CHANGED names the changed files (and
+    _CODE_CHANGED_MTIMES holds their mtimes)."""
     if not EXIT_ON_CODE_CHANGE:
         return False
-    if current_mtime is None:
-        try:
-            current_mtime = os.path.getmtime(_SOURCE_PATH)
-        except OSError:
-            return False
-    changed: Dict[str, float] = {}
-    if current_mtime != _SOURCE_MTIME:
-        changed[os.path.basename(_SOURCE_PATH)] = current_mtime
-    if EXIT_ON_MODULE_CHANGE:
-        for p, mt in note_repo_modules(module_mtimes).items():
-            if mt != _MODULE_MTIMES.get(p, mt):
-                changed[os.path.basename(p)] = mt
+    changed = changed_code(current_mtime, module_mtimes)
     if not changed:
         return False
     # the newest changed file settles: a landing writes its files one after another
@@ -22415,6 +22442,8 @@ def code_change_exit_due(selected, now_utc: datetime,
             and any(_HOURLY_TEMP_RE.match(str(t)) for t in (selected or ())):
         return False
     _CODE_CHANGED[:] = sorted(changed)
+    _CODE_CHANGED_MTIMES.clear()
+    _CODE_CHANGED_MTIMES.update(changed)
     return True
 
 ALERT_EMAIL_FROM = os.environ.get("ALERT_EMAIL_FROM", "")
@@ -43444,6 +43473,8 @@ class IncentiveMarketMaker:
         # True once a code-change exit has written the handoff file, so the
         # shutdown path leaves the book resting for the relaunch
         self._handoff_keep = False
+        # STAY ON BAD CODE: {"files": {name: mtime}, "wait": s, "next": ts} while it does not load
+        self._bad_code: Optional[Dict[str, Any]] = None
         self._handoff_kept = 0
         # per-period credit tickers the persisted file held at startup: what
         # _keeps_accrual protects until the first successful feed read
@@ -65554,28 +65585,69 @@ class IncentiveMarketMaker:
     # ---- planned-restart order handoff (RESTART_KEEP_ORDERS, 2026-09-27) ----
 
     @staticmethod
-    def _restart_preflight() -> Tuple[bool, str]:
-        """Import the ON-DISK source in a child python (same interpreter, same
-        environment, the source's own directory). (True, "ok") when it
-        imports; else (False, why). The handoff never proceeds without it."""
+    def _restart_preflight(modules: Iterable[str] = ()) -> Tuple[bool, str]:
+        """Import the ON-DISK source, then `modules`, in a child python (same
+        interpreter, same environment, the source's own directory). (True,
+        "ok") when they import; else (False, why, with the file and line). The
+        handoff never proceeds without it."""
         import subprocess
         mod = os.path.splitext(os.path.basename(_SOURCE_PATH))[0]
+        done = "THE NEW CODE LOADS"     # a sys.exit(0) at import never gets here
         try:
             # UTF-8 both ways: a cp1252 console pipe must not turn one exotic
             # glyph in an import-time log line into a failed preflight
             out = subprocess.run(
-                [sys.executable, "-c", f"import {mod}"],
+                [sys.executable, "-c",
+                 f"import {', '.join([mod, *modules])}; print({done!r})"],
                 cwd=os.path.dirname(_SOURCE_PATH) or ".",
                 env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=RESTART_PREFLIGHT_TIMEOUT_SECS)
         except Exception as e:
             return False, f"{type(e).__name__}: {str(e)[:160]}"
-        if out.returncode != 0:
+        if out.returncode != 0 or done not in (out.stdout or ""):
             tail = (out.stderr or out.stdout or "").strip().splitlines()
+            at = re.findall(r'File "([^"]+)", line (\d+)', out.stderr or "")
             return False, (f"exit {out.returncode}: "
-                           f"{tail[-1][:160] if tail else 'no output'}")
+                           f"{tail[-1][:160] if tail else 'no output'}"
+                           + (f" ({os.path.basename(at[-1][0])} line {at[-1][1]})" if at else ""))
         return True, "ok"
+
+    def _new_code_loads(self) -> bool:
+        """STAY ON BAD CODE: may the code-change exit that is due go ahead? True when every
+        changed file imports (or the switch is off). While one does not, the bot stays on the
+        code it runs: this logs and emails it, and returns False without another check until the
+        files change or the wait is over."""
+        if not STAY_ON_BAD_CODE:
+            return True
+        files = dict(_CODE_CHANGED_MTIMES)
+        bad = self._bad_code if self._bad_code and self._bad_code["files"] == files else None
+        if bad and time.time() < bad["next"]:
+            return False
+        own = os.path.basename(_SOURCE_PATH)
+        ok, why = self._restart_preflight([f[:-3] for f in sorted(files) if f != own])
+        if changed_code() != files:
+            return False            # more of it landed during the check: that settles first
+        if ok:
+            self._bad_code = None
+            return True
+        wait = min(bad["wait"] * 2, BAD_CODE_RETRY_MAX_SECS) if bad else BAD_CODE_RETRY_SECS
+        self._bad_code = {"files": files, "wait": wait, "next": time.time() + wait}
+        names = ", ".join(sorted(files))
+        again = datetime.fromtimestamp(self._bad_code["next"], ET).strftime("%H:%M ET")
+        # kl_ship.STAYED_MARK reads the first words of this line: its landing watch stops there
+        self.alerter.alert(
+            "bad_code", f"NEW CODE DOES NOT LOAD ({names}): {why}. No restart: the bot stays on "
+            f"the code it runs; next check {again}, or once the files change",
+            key="|".join(f"{n}:{mt}" for n, mt in sorted(files.items())),
+            subject="new code does not load; the bot stays on the code it runs",
+            body=f"new bot code landed and it does not load, so the bot did not restart. It keeps "
+                 f"quoting on the code it already runs.\n\nChanged files: {names}\nError: {why}\n\n"
+                 f"If that code was an urgent fix, the fix is NOT live until someone repairs it.\n\n"
+                 f"The bot checks again at about {again}, or soon after the files change, and "
+                 f"restarts by itself once they load. If it stops for another reason before then, "
+                 f"the code watch puts the last good code back after about 12 minutes.")
+        return False
 
     def _restart_keep_ok(self, ticker: str, now_ts: float,
                          book_side: Optional[str] = None) -> bool:
@@ -65615,17 +65687,18 @@ class IncentiveMarketMaker:
             return False
         return True
 
-    def _prepare_restart_handoff(self) -> bool:
+    def _prepare_restart_handoff(self, checked: bool = False) -> bool:
         """Planned code-change exit: leave the book resting for the relaunch
         instead of cancelling it. Cancels the orders _restart_keep_ok refuses,
         writes the handoff file and arms _handoff_keep (read by
         shutdown_cancel). Returns True when armed; any failure returns False
-        and the exit cancels everything as before."""
+        and the exit cancels everything as before. `checked`: _new_code_loads
+        has just run the preflight."""
         if not (RESTART_KEEP_ORDERS and self.live):
             return False
         if halt_present() or self.state.halted_until > time.time():
             return False                    # a halted bot hands over nothing
-        ok, why = self._restart_preflight()
+        ok, why = (True, "ok") if checked else self._restart_preflight()
         if not ok:
             log(f"{self.tag} restart handoff SKIPPED: the new source failed "
                 f"its import preflight ({why}); cancelling the book as before")
@@ -69660,14 +69733,15 @@ class IncentiveMarketMaker:
                 if not once and not stopping["flag"] and self._restart_requested():
                     break
                 if (not once and not stopping["flag"]
-                        and code_change_exit_due(self.state.selected, now_utc)):
+                        and code_change_exit_due(self.state.selected, now_utc)
+                        and self._new_code_loads()):
                     log(f"{self.tag} source file changed on disk (synced "
                         f"deploy: {', '.join(_CODE_CHANGED)}); clean exit at the "
                         f"safe window — launcher relaunches on the new code")
                     # hand the resting book to the relaunch instead of
                     # cancelling it (RESTART_KEEP_ORDERS); persist first so
                     # the new process sees every order id and floor clock
-                    if self._prepare_restart_handoff():
+                    if self._prepare_restart_handoff(checked=STAY_ON_BAD_CODE):
                         self._save_persist()
                     break
                 if once or stopping["flag"]:
