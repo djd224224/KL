@@ -43374,15 +43374,18 @@ class TestFamilyX2Oct22(unittest.TestCase):
 
     EIGHT = ("KXORBOFHARVEST", "KXKYCOAL", "KXMSCOTTON", "KXNECOF", "KXRIQUAHOG",
              "KXSCREWWORMCOUNT", "KXKYBOURBONBARRELS", "KXCAFAIRPLAN")
+    # + Florida dengue, 2026-12-23 (Jack: "Yes", to "Should Florida dengue go
+    # to 2x as well?", with the disease-count named events)
+    NINE = EIGHT + ("KXFLDENGUE",)
 
     def test_code_defaults(self):
         self.assertEqual(imm.SMALL_BOOKS_SIZE_MULT, 2.0)
-        self.assertEqual(sorted(imm.SMALL_BOOKS_X2_SERIES), sorted(self.EIGHT))
-        for s in self.EIGHT:
+        self.assertEqual(sorted(imm.SMALL_BOOKS_X2_SERIES), sorted(self.NINE))
+        for s in self.NINE:
             self.assertTrue(imm.scan_graduate_series(s), s)
 
     def test_each_doubles_with_its_caps_and_keeps_the_guard_set(self):
-        for s in self.EIGHT:
+        for s in self.NINE:
             self.assertEqual(imm.applied_mention_mult(s), 2.0, s)
             self.assertEqual(imm.series_max_position(s),
                              2.0 * imm.MAX_POSITION_CONTRACTS, s)
@@ -67485,11 +67488,12 @@ class TestNamedEvents(unittest.TestCase):
         with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
             self.assertEqual(f("KXMASHAM", EV, base, close_time=close), base)
 
-    def test_ebola_and_h5n1_quote_x1_to_two_days_before_2027_ends(self):
+    def test_ebola_and_h5n1_quote_to_two_days_before_2027_ends(self):
         """Jack 2026-12-02: "quote KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01"
-        -- two Public Health series on no allowlist; x1; out at 00:00 ET
-        12/30/2027. Ebola on 1-99c ("Yes, widen to 1-99c": Thailand's 4.5c
-        mid sat under the 5c floor), H5N1 on the global 5-90c."""
+        -- two Public Health series on no allowlist; x1 (x2 since 2026-12-23:
+        "2x for the family not just mpox"); out at 00:00 ET 12/30/2027. Ebola
+        on 1-99c ("Yes, widen to 1-99c": Thailand's 4.5c mid sat under the 5c
+        floor), H5N1 on the global 5-90c."""
         B = IncentiveMarketMaker
         utc = timezone.utc
         stop = datetime(2027, 12, 30, 5, 0, tzinfo=utc)
@@ -67508,7 +67512,7 @@ class TestNamedEvents(unittest.TestCase):
                 self.assertFalse(B._allowed(other))
                 with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
                     self.assertFalse(B._allowed(T))
-            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 1.0)
+            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 2.0)
             self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)), band)
             close = datetime(2028, 1, 1, 4, 59, tzinfo=utc)
             f = imm.apply_series_cutoff_adjustments
@@ -67540,7 +67544,8 @@ class TestNamedEvents(unittest.TestCase):
                 self.assertFalse(B._allowed(f"{ser}-27JAN01-{strike}"))
                 with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
                     self.assertFalse(B._allowed(T))
-            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 1.0)
+            # x2 since 2026-12-23 (Jack: "2x for the family not just mpox")
+            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 2.0)
             self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)),
                              (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
             f = imm.apply_series_cutoff_adjustments
@@ -67552,6 +67557,35 @@ class TestNamedEvents(unittest.TestCase):
                                  {EV: {"until": datetime.fromtimestamp(time.time() + 3600, utc)
                                        .isoformat(timespec="seconds")}}):
                 self.assertIsNotNone(imm.named_event_news_out(T))
+
+    def test_the_disease_counts_rest_twice_the_x1_size(self):
+        """Jack 2026-12-23: "2x" (told KXMPOXCOUNT-28JAN01 rested H5N1's x1
+        ladder, 60-112 a side overnight), then "2x for the family not just
+        mpox": the Ebola, H5N1, mpox, TB and cyclosporiasis named events rest
+        twice an x1 series' rungs at every hour, screwworm's, with twice its
+        position and event caps; Florida dengue too ("Yes", the same day)."""
+        utc = timezone.utc
+        fam = ("KXEBOLACOUNTRY", "KXH5N1COUNT", "KXMPOXCOUNT", "KXTBCOUNT",
+               "KXCYCLOCOUNT")
+        x1 = "KXZZNOTASERIES"                                    # no override: x1
+        self.assertNotIn(x1, imm.SERIES_OVERRIDES)
+        wed = datetime(2026, 12, 23, 16, 0, tzinfo=utc)          # Wed 11:00 ET
+        for t in (wed, wed.replace(hour=8), wed.replace(hour=1)):  # 03:00, 20:00 ET
+            with mock.patch.object(imm, "series_levels", lambda s: [(0, 20)]):
+                base = imm.hour_scaled_levels(x1, t)[0][1]
+                worm = imm.hour_scaled_levels("KXSCREWWORMCOUNT", t)
+                for s in fam + ("KXFLDENGUE",):      # Florida dengue: SMALL_BOOKS_X2
+                    lv = imm.hour_scaled_levels(s, t)
+                    self.assertEqual(lv, [(0, 2 * base)], (s, t))
+                    self.assertEqual(lv, worm, (s, t))
+        for s in fam:
+            ev = imm.named_event_of(f"{s}-28JAN01" if s != "KXEBOLACOUNTRY"
+                                    else "KXEBOLACOUNTRY-JAN28")
+            self.assertIsNotNone(ev, s)
+            self.assertEqual(imm.series_max_position(s, wed),
+                             2 * imm.series_max_position(x1, wed), s)
+            self.assertEqual(imm.event_cap_static(ev),
+                             2 * imm.event_cap_static(f"{x1}-28JAN01"), s)
 
     def test_the_weekly_is_1x_in_weekday_hours_8_to_20_et(self):
         """Jack 2026-11-30: "KX30YMORTW-26DEC03 should cutdown size to 1x

@@ -11910,6 +11910,16 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestEstimateFairGate` (6).
 
+## 2026-12-23 — The disease counts quote at x2 (Jack: "2x", then "2x for the family not just mpox", then "Yes" to Florida dengue)
+
+- **What:** the five disease-count NAMED_EVENTS rows are x2 (were x1), screwworm's size (SMALL_BOOKS_X2_SERIES): KXEBOLACOUNTRY-JAN28, KXH5N1COUNT-28JAN01, KXMPOXCOUNT-28JAN01, KXTBCOUNT-28JAN01, KXCYCLOCOUNT-28JAN01. On the size_mult wire that doubles their rungs (20 -> 40 a side before the hour and depth multiples: 40 from 09 to 18 ET, 60 in the evening, 120 overnight), their position caps (150 -> 300 a strike) and their event caps (1,000 -> 2,000). Bands, stops and the news stand-down are unchanged. KXFLDENGUE (Florida's locally acquired dengue cases in 2027, a scan graduate like screwworm) joins SMALL_BOOKS_X2_SERIES, the same x2 on the same wire: it rested 60 a side overnight at x1 on 12/23 (imm_why A250: ~$0.36/day modelled), and keeps the graduates' 3 strikes an event.
+- **Why:** Jack was told mpox rested H5N1's x1 ladder: 90 a side on six strikes overnight (60 on A30, 112 on A35's ask), about $450 of bids and $105 of asks if all filled, ~$1.83/day modelled on A10; H5N1 on 12/04 rested medians of 30 / 38 / 75 day / evening / night, Ebola 20 / 30 / 49.
+- **What it changes now:** mpox is the only one resting. On 12/23 every TB and cyclosporiasis strike sat under the $1 floor or out of the 5-90c band (TB A8000 projected $0.06/day at x1, $0.12 at x2), and Ebola JAN28 and H5N1 had no live program (their next period gets the x2).
+- **Scope:** the wire is per series. The other open events of these series are not named: KXMPOXCOUNT-27JAN01 was neither selected nor quoted on 12/23; KXEBOLACOUNTRY-27 is dark on the market stop file to 1/1 (Jack 12/07: "Leave it dark"). Every other scan graduate stays x1.
+- **Back:** a row's multiple to 1.0, or `IMM_NAMED_EVENTS=0` (every named event); dengue: take it off `SMALL_BOOKS_X2_SERIES`.
+
+**Tests:** test_incentive_mm `TestNamedEvents.test_the_disease_counts_rest_twice_the_x1_size` (new, dengue included), `test_mpox_tb_and_cyclosporiasis_2027_quote_as_h5n1_does` and `test_ebola_and_h5n1_quote_to_two_days_before_2027_ends` (renamed from `..._quote_x1_...`; x2), `TestFamilyX2Oct22` (nine series).
+
 ## 2026-12-22 — Mpox, TB and cyclosporiasis cases in 2027 quote as H5N1 does (Jack: "these should quote like the screwworm/ebola markets i was quoting for 2027")
 
 - **What:** KXMPOXCOUNT-28JAN01, KXTBCOUNT-28JAN01 and KXCYCLOCOUNT-28JAN01 are NAMED_EVENTS rows, the same as KXH5N1COUNT-28JAN01: x1, the global 5-90c band, every strike (no per-event cap), out at 00:00 ET 12/30/2027. They are on `NAMED_EVENT_NEWS_EVENTS` too, so a 15c news move in any open market of the series stands the event down for 24 h.
