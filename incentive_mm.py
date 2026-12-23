@@ -21915,6 +21915,7 @@ _CONFIG_CODE_KNOBS = (
     "SNOW_DAY_FAIR_SERIES", "SNOW_DAY_FAIR_PRICE_MIN",       # KXSNOWNYE (2026-11-27)
     "SNOW_DAY_FAIR_PRICE_MAX", "SNOW_DAY_LEAD",            # every snow day (2026-11-27)
     "WX_DAY_SIZE_MULT", "WX_DAY_FAIR_FROM_DAYS",           # rain + snow days (2026-12-01)
+    "WX_DAY_CUTOFF_BEFORE_MIN",                            # ...out a day before (2026-12-23)
     "WX_DAY_FILL_CAP",                                     # their filled net 2,500 an event
     "WX_DAY_EVENT_PER_MARKET",                             # their resting room 240 a market
     "INDEX_TOUCH_TTL_SECS", "INDEX_TOUCH_REFRESH_SECS",    # S&P / Nasdaq high-low (2026-12-02)
@@ -26888,8 +26889,9 @@ _rain_wknd_state: dict = {"mtime": 0.0, "markets": {}, "events": {},
 # station over a named day or a span of up to 3 days -- lands in its file's
 # "day_series" and joins here as KXRAINELECTION did by hand: allowed, the
 # weekend override, the gate and its fair, the fair lead and the move breaker
-# while the weekend family has them, out of the size test, and its cutoff at
-# 00:00 ET of its window's first day as the writer read it from the rules.
+# while the weekend family has them, out of the size test, and its cutoff a day
+# before 00:00 ET of its window's first day (WX_DAY_CUTOFF_BEFORE_MIN) as the
+# writer read it from the rules.
 # IMM_RAIN_DAY_AUTO=0 keeps only the named RAIN_DAY_SERIES.
 # SNOW DAYS (Jack 2026-11-20: "KXSNOWTHANKSGIVING should quote"; 11/14:
 # "rain/snow markets generally should have fair value calculations and
@@ -26972,6 +26974,20 @@ def rain_wknd_series(series: str) -> bool:
 # ~21:3xZ (Jack: "increase rain/snow from 3x to 4x"; x3 ran from ~14:13Z,
 # 2bd714d): 80 a side by day, 240 at 0-8 ET, 120 in the evening.
 WX_DAY_SIZE_MULT = _env_float("IMM_WX_DAY_SIZE_MULT", 4.0)
+# OUT A DAY BEFORE THE DAY (Jack 2026-12-23: "Quote until 1 day before the
+# event", on "When does rain/snow stop quoting relative to the start date of
+# Christmas, new years?" -- it was 00:00 ET at the start of the day itself). Every day
+# series the writer finds, rain or snow, stops this many minutes before 00:00
+# ET of its first day: 1440 = 00:00 ET one day before, so Christmas (12/25) is
+# out at 00:00 ET 12/24 and New Year's Eve (12/31) at 00:00 ET 12/30. The
+# stop is the override's early stop (cutoff_before_event_min), so the
+# selection, the orphan restore and the quote-gaps mirror all read it. The
+# weekend family (RAINWKND_CUTOFF 0: "KXRAINWKND-26SEP12 stops quoting on
+# 9/12", Jack 2026-09-10) and the named election-day rain keep theirs. With
+# it a rain day no longer quotes on the one day RAIN_DAY_DAILY_DAYS made it a
+# daily. IMM_WX_DAY_CUTOFF_BEFORE_MIN=0 at the bot's next start: the day's
+# own midnight, as before.
+WX_DAY_CUTOFF_BEFORE_MIN = _env_int("IMM_WX_DAY_CUTOFF_BEFORE_MIN", 1440)
 # THE FAIR FROM 14 DAYS (Jack 2026-12-01: "when 14 or more days, dont use
 # fair just rest on book. when less than 14 days out, use fair as gate"). On
 # 12/01, 24 and 30 days out, the snow fair was the station's climatology
@@ -27114,9 +27130,11 @@ def _load_rain_day_meta() -> None:
             if isinstance(v, dict)} if RAIN_DAY_AUTO else {}
     for s in sorted(set(auto) - set(_rain_wknd_state["day_series"])):
         if s not in SERIES_OVERRIDES and "KXRAINWKND" in SERIES_OVERRIDES:
-            # (DAY SERIES x2: its own copy at WX_DAY_SIZE_MULT)
-            SERIES_OVERRIDES[s] = replace(SERIES_OVERRIDES["KXRAINWKND"],
-                                          size_mult=WX_DAY_SIZE_MULT)
+            # (DAY SERIES x2: its own copy at WX_DAY_SIZE_MULT, out
+            # WX_DAY_CUTOFF_BEFORE_MIN before its first day)
+            SERIES_OVERRIDES[s] = replace(
+                SERIES_OVERRIDES["KXRAINWKND"], size_mult=WX_DAY_SIZE_MULT,
+                cutoff_before_event_min=WX_DAY_CUTOFF_BEFORE_MIN)
         log(f"[IMM] {'snow' if auto[s].get('kind') == 'snow' else 'rain'} day {s}: "
             f"joins the weekend family on its contract (e.g. {auto[s].get('sample')})")
         # (SNOW FAIR BY SERIES: its own band over the kit's)
