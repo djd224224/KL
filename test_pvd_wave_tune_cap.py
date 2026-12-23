@@ -53,6 +53,7 @@ class CapTests(unittest.TestCase):
     def run_tune(self, extra=("--cap-usd", "500"), env=None):
         mod = load()
         mod.LIST, mod.LOCK = self.lst, os.path.join(self.d, "scan.lock")
+        mod.CORR_STATUS = os.path.join(self.d, "corr_groups.json")
         mod.read_touches = lambda ts_: (dict(self.touch), 0)
 
         def dash(url):
@@ -683,6 +684,116 @@ class CapTests(unittest.TestCase):
         L, out = self.run_tune(extra=x)
         self.assertEqual(L[R1]["usd_cap"]["lvl"], 715)
         self.assertIn("flip -> step by the need", out)
+
+    # -- THE CANDIDATE UNWIND (Jack 2026-12-23): the bot buys a person back across the states; its bids
+    # step to $1 while they unwind --
+    def _unw(self, keys=("person:2028:JDV",), age_min=1, mark=True):
+        at = datetime.now(timezone.utc) - timedelta(minutes=age_min)
+        json.dump({"generated_at": at.isoformat(), "groups": {
+            k: dict({"net_signed": -8710.0}, **({"unwinding": True} if mark else {})) for k in keys}},
+            open(os.path.join(self.d, "corr_groups.json"), "w"))
+
+    def test_unwind_a_market_being_bought_back_steps_as_the_bot_marks_it(self):
+        # R1 short 300, its bid alone resting at full size (1,000 x 40c), pacing $0.80
+        self.pos, self.row = {R1: -300}, {R1: {"ustate": "unwinding"}}
+        self.rest[R1] = {"bid": [1300, 520.0], "ask": [0, 0.0]}
+        first = open(self.lst).read()
+        for case, setup, steps in (("no file", None, False), ("not marked", dict(mark=False), False),
+                                   ("another person", dict(keys=("person:2028:RDES", "rain:2026-12")), False),
+                                   ("stale", dict(age_min=45), False), ("marked", {}, True)):
+            with self.subTest(case=case):
+                open(self.lst, "w").write(first)
+                if setup is not None:
+                    self._unw(**setup)
+                if not steps:
+                    self.proj[R1] = 0.80
+                    L, out = self.run_tune(extra=self._need())
+                    self.assertNotIn("usd_cap", L[R1])                # not even its 30-min clock
+                    self.assertNotIn("buying back JDV", out)
+                    continue
+                L, out = self._need_step(0.80)
+                self.assertEqual(L[R1]["usd_cap"]["lvl"], 1634)      # 980 x 1.00 / 0.60, both sides counted
+                self.assertEqual(L[R1]["bid_size"], 1667)
+                self.assertIn("the bot is buying back JDV: its unwinding markets step too", out)
+        self.row = {R1: {"ustate": "unwinding, nothing resting"}}     # nothing up: nothing to read
+        open(self.lst, "w").write(first)
+        L, _ = self.run_tune(extra=self._need())
+        self.assertNotIn("usd_cap", L[R1])
+
+    def test_unwind_an_old_clock_starts_again_when_it_starts_and_ends(self):
+        # R1's clock is hours old, its pace ($0.14) read while only its 300-lot close rested: the first
+        # run under the mark must not step on it (980 x 1.20 / 0.14 = the full $2,500)
+        self.pos, self.row = {R1: -300}, {R1: {"ustate": "unwinding", "period_est": 0.0}}
+        self.rest[R1] = {"bid": [1000, 400.0], "ask": [1000, 580.0]}
+        old = "2026-12-02T06:00:00Z"
+        json.dump({"markets": {R1: entry(usd_cap={"period": PS, "since": old, "lvl_at": old, "own": True}),
+                               R2: entry()}}, open(self.lst, "w"))
+        self.proj[R1] = 0.14
+        self._unw()
+        L, _ = self.run_tune(extra=self._need())
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.assertIs(L[R1]["usd_cap"]["unw"], True)
+        self.assertNotEqual(L[R1]["usd_cap"]["lvl_at"], old)
+        self.proj[R1] = 0.90                                       # 30 min on, its pace at the full size
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._need())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1307)            # 980 x 1.20 / 0.90
+        self._back(L, R1, "lvl_at")                                # it ends: the clock once more
+        back = L[R1]["usd_cap"]["lvl_at"]
+        os.remove(os.path.join(self.d, "corr_groups.json"))
+        self.pos, self.row = {}, {}
+        L, _ = self.run_tune(extra=self._need())
+        self.assertNotIn("unw", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1307)
+        self.assertNotEqual(L[R1]["usd_cap"]["lvl_at"], back)
+
+    def test_unwind_a_level_set_on_the_asks_starts_again_on_the_bid(self):
+        # R1 rested its ask alone at $1,071; the bot now rests its bid alone (300 x 40c = $120)
+        def flip():
+            L = {R1: entry(bid_size=300, ask_size=1847, usd_cap={
+                "period": PS, "since": "2026-12-02T06:00:00Z", "own": True, "lvl": 1071.0, "steps": 1,
+                "lvl_at": "2026-12-02T07:00:00Z", "one": {"side": "ask", "since": "2026-12-02T06:00:00Z"}}),
+                R2: entry()}
+            json.dump({"markets": L}, open(self.lst, "w"))
+            self.rest[R1] = {"bid": [300, 120.0], "ask": [0, 0.0]}
+            self.proj[R1] = 0.40
+            L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-aim", "1.20"))
+            self.assertEqual(L[R1]["usd_cap"]["one"]["seen"], "bid")
+            self._one_back(L)
+            return self.run_tune(extra=self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-aim", "1.20"))[0]
+        L = flip()                                                     # no mark: the level moves over whole
+        self.assertEqual(L[R1]["usd_cap"]["one"]["side"], "bid")
+        self.assertEqual((L[R1]["usd_cap"]["lvl"], L[R1]["bid_size"]), (1071.0, 2677))
+        self._unw()
+        L = flip()
+        self.assertEqual(L[R1]["usd_cap"]["one"]["side"], "bid")
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 120.0)
+        self.assertEqual(L[R1]["bid_size"], 300)
+        self._back(L, R1, "lvl_at")                                    # 31 min on: straight to its need
+        L, _ = self.run_tune(extra=self._os("--cap-usd-step-own", "0.01", "--cap-usd-step-aim", "1.20"))
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 600)                 # 120 x 1.00 / 0.20
+        self.assertEqual(L[R1]["bid_size"], 1500)
+
+    def test_unwind_who_is_marked(self):
+        mod = load()
+        p = os.path.join(self.d, "corr_groups.json")
+        self.assertEqual(mod.person_unwinding(p), frozenset())
+        self._unw(("person:2028:RDES", "rain:2026-12"))
+        k = mod.person_unwinding(p)
+        self.assertEqual(k, {"person:2028:RDES"})
+        for t, want in (("KXRPRESPRIMARY-28FL-RDES", True), ("KXPRESSTATEPERSON-FL-28-RDES", True),
+                        ("KXPRESNOMR-28-RDES", True), ("KXRPRESPRIMARY-32FL-RDES", False),
+                        ("KXRPRESPRIMARY-28FL-JDV", False), ("KXSENATENOM-FLR-28-RDES", False),
+                        ("KXRPRESPRIMARY", False)):
+            self.assertIs(bool(mod.person_unwound(t, k)), want, t)
+            self.assertFalse(mod.person_unwound(t, frozenset()), t)
+        open(p, "w").write("{not json")
+        self.assertEqual(mod.person_unwinding(p), frozenset())
+        # the series are the bot's own (_CORR_PERSON), read from its source: no bot import here
+        import re
+        with open(os.path.join(HERE, "incentive_mm.py"), encoding="utf-8") as fh:
+            src = re.search(r"_CORR_PERSON = frozenset\(\{(.*?)\}\)", fh.read(), re.S).group(1)
+        self.assertEqual(mod.PERSON_SERIES, frozenset(re.findall(r'"(\w+)"', src)))
 
     # -- ONE SIDE (--cap-usd-step-own-one-side, Jack 2026-12-18/19: a one-sided strike uses the full
     # $2,500 on the side it can quote) --
