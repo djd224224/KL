@@ -21,6 +21,8 @@ read that fails is never taken as "nothing up".
 TIME LIMITS. MEASURED (ship log, the 4 restarts that recorded it): first status 4.3-7.2 min after
 the start. LIMIT_MIN is 12; while the new run is still placing orders it gets HARD_LIMIT_MIN.
 
+The restart the bot makes by itself, when only its python code changes, is imm_code_watch.py's.
+
 NOT COVERED: a box that is off, Kalshi down, a HALT file. The watchdog (every 15 min) still starts
 a Ready task with no bot up if this process dies.
 
@@ -125,12 +127,20 @@ class Ops:
         except subprocess.TimeoutExpired:
             return -1
 
+    def task_state(self):
+        try:
+            m = re.search(r"^STATE=(.*)$", self._ps("'STATE=' + (Get-ScheduledTask -TaskName $TaskName).State"), re.M)
+        except (OSError, subprocess.SubprocessError):
+            m = None
+        return m.group(1).strip() if m else ""
+
     def task_running(self):
         """The task reads Running: its launcher is up, whether or not this shell can read it yet."""
-        try:
-            return "STATE=Running" in self._ps("'STATE=' + (Get-ScheduledTask -TaskName $TaskName).State")
-        except (OSError, subprocess.SubprocessError):
-            return False
+        return self.task_state() == "Running"
+
+    def task_paused(self):
+        """Somebody Disabled the task: the bot is off on purpose."""
+        return self.task_state() == "Disabled"
 
     def start_task(self):
         """'' once the task reads Running, else why not."""
@@ -210,6 +220,13 @@ class Ops:
         return "the bot has not finished its first cycle"
 
 
+def guard_lock(status_dir, wait_s=5):
+    """Held by whichever of this guard and imm_code_watch.py is at work, so that the two never
+    restart the bot against each other; None while the other has it."""
+    lk = kl_ship.FileLock(os.path.join(status_dir, "restart-guard.lock"))
+    return lk if lk.acquire(wait_s) else None
+
+
 def ranks(chain):
     return {r for r, _ in chain or []}
 
@@ -217,11 +234,12 @@ def ranks(chain):
 def ensure_up(ops, starts):
     """Starts the bot when nothing of its chain is up, seen twice. Returns the starts made so far.
     A task that reads Running is up: for its first half minute the launcher cannot be read from a
-    normal shell (2026-12-22 22:51 ET: a second start was asked for; Windows refused it)."""
+    normal shell (2026-12-22 22:51 ET: a second start was asked for; Windows refused it).
+    A Disabled task is a pause, never started here."""
     if starts >= MAX_STARTS or ops.chain() != []:
         return starts
     ops.sleep(5)
-    if ops.chain() != [] or ops.task_running():
+    if ops.chain() != [] or ops.task_running() or ops.task_paused():
         return starts
     ops.say("nothing of the bot is up: starting the task")
     why = ops.start_task()
@@ -366,7 +384,14 @@ def main(argv=None, ops=None):
         if why:
             ops.say(f"REFUSED, nothing touched: {why}")
             return REFUSED
-    rc = run(ops, back)
+    mine = guard_lock(ops.status_dir, 60)     # one look of the watch's is over by then
+    if not mine:
+        ops.say("REFUSED, nothing touched: imm_code_watch.py is putting old code back")
+        return REFUSED
+    try:
+        rc = run(ops, back)
+    finally:
+        mine.release()
     ops.say(f"guard ended with {rc}")
     return rc
 

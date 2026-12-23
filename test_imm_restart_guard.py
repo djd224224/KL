@@ -31,6 +31,7 @@ class Box(g.Ops):
         self.trickle = 0              # orders keep being placed until this long after the start
         self.two = False
         self.running = False          # the task reads Running
+        self.paused = False           # the task reads Disabled
         self.__dict__.update(kw)
 
     def now(self):
@@ -89,6 +90,9 @@ class Box(g.Ops):
 
     def task_running(self):
         return self.running
+
+    def task_paused(self):
+        return self.paused
 
     def start_task(self):
         self.calls.append("start_task")
@@ -173,6 +177,21 @@ class TestGuard(unittest.TestCase):
         box.task_running = lambda: states.pop(0)
         self.assertEqual((g.ensure_up(box, 0), box.calls), (1, ["start_task"]))
 
+    def test_a_disabled_task_is_a_pause(self):
+        box = Box(pids=[], paused=True)
+        self.assertEqual((g.ensure_up(box, 0), box.calls), (0, []))
+
+    def test_the_guard_waits_for_the_code_watch_and_then_refuses(self):
+        box = Box()
+        other = g.guard_lock(box.status_dir)                 # imm_code_watch.py is at work
+        clock = mock.Mock(side_effect=[0, 59, 61])
+        with mock.patch.object(g.kl_ship.time, "monotonic", clock):
+            self.assertEqual((g.main(["run"], box), box.calls), (g.REFUSED, []))
+        other.release()
+        self.assertEqual((g.main(["run"], box), box.calls), (g.OK, [("restart", True, False)]))
+        self.assertTrue(other.acquire(0))                    # given back when it ended
+        other.release()
+
     def test_no_way_back_means_no_restart(self):
         box = Box()
 
@@ -237,7 +256,9 @@ class TestTheRealReads(unittest.TestCase):
         real = ops._ps
         ops._ps = lambda code, timeout=120: real("$StartWaitSecs = 2; " + code, timeout)
         self.assertIn("its state is unreadable", ops.start_task())
-        self.assertFalse(ops.task_running())
+        self.assertFalse(ops.task_running() or ops.task_paused())
+        ops._ps = lambda code, timeout=120: "STATE=Disabled"
+        self.assertEqual((ops.task_running(), ops.task_paused()), (False, True))
 
     def test_the_running_code_is_read_from_mains_own_history(self):
         d = tempfile.mkdtemp()
