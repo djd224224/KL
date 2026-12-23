@@ -2,7 +2,8 @@
 """LOW-RISK MODE for the IMM (Jack 2026-12-18: "Build a low-risk mode on IMM, that
 lowers my overall risk for when I'm away from internet for multiple days"; the same
 day: "keep the daily reset", "Don't half size. I want lower tolerance risk limits, but
-dont want to decrease overall quoting").
+dont want to decrease overall quoting"; 2026-12-22, before three days away: "set alarm 2
+to 3k, and just sit the bot out for 1 hr on both alarms").
 
     python imm_low_risk.py on        # turn it on (the running bot picks it up next cycle)
     python imm_low_risk.py status    # is it on, where it stands
@@ -13,9 +14,15 @@ off. No restart either way. It stays on until it is turned off, so a late return
 changes nothing. A switch file that cannot be read counts as ON at the defaults.
 
 Orders rest at their full size. While it is on the bot:
-  1. cancels everything until the 5am CT roll once today's trading P&L plus estimated
-     rewards is at -NET_STOP ($2,000) for STOP_MINUTES (30) in a row. The usual daily
-     halt is -$8,000 of trading P&L, and it stays behind this one.
+  1. cancels everything and SITS OUT for OUT_MINUTES (60) once today's trading P&L plus
+     estimated rewards is at -NET_STOP ($3,000) for STOP_MINUTES (30) in a row. After
+     the hour it quotes again and the stop measures a fresh $3,000 from the net it
+     comes back at (never from above 0). The usual daily halt is -$8,000 of trading
+     P&L until the 5am CT roll, and it stays behind this one. --out-minutes 0 = out
+     until the roll, as it was built on 12/18.
+  1b. the ACCOUNT-VALUE guard (the bot's own $2,000 drop on the whole account) sits
+     out the same OUT_MINUTES instead of halting until the roll, then takes a fresh
+     anchor. Only while this mode is on: off, that guard halts until the roll.
   2. quotes only the closing side of an event that has added EVENT_USD ($150) since the
      roll: the cash its fills put in, less the cash its closes took back. No order is
      made smaller for it, so one fill can carry an event past the line.
@@ -24,7 +31,7 @@ Orders rest at their full size. While it is on the bot:
      before it was turned on. Off by default: series with no reward credit yet earned
      35% of the credits of the next 7 days (10/20 to 12/06), so it costs quoting.
 
-Both limits start again at every roll. It does not sell what the bot already holds, and
+The event limits and the stop's line start again at every roll. It does not sell what the bot already holds, and
 it covers the IMM alone.
 
 THE NUMBERS are in INCENTIVE_MM_HANDOFF.md (2026-12-18). With full-size orders and a daily
@@ -48,8 +55,12 @@ SWITCH_FILE = "low_risk_mode.json"
 STATUS_FILE = "status_incentive_mm.json"
 
 EVENT_USD = 150.0
-NET_STOP = 2000.0
+NET_STOP = 3000.0                # Jack 2026-12-22: "set alarm 2 to 3k" (2,000 as built)
 STOP_MINUTES = 30.0
+# a stop, and the account-value guard while the mode is on, sit out this long and
+# then start afresh (Jack 2026-12-22: "just sit the bot out for 1 hr on both
+# alarms"); 0 = out until the 5am CT roll
+OUT_MINUTES = 60.0
 # the stop counts at most this much of the bot's own reward estimate a day: an
 # estimate gone wrong cannot hide a loss (the 60 days to 12/17 averaged ~$1,500)
 REWARD_CREDIT_PER_DAY = 1500.0
@@ -62,6 +73,7 @@ class Settings:
     event_usd: float = EVENT_USD
     net_stop: float = NET_STOP
     new_series: bool = True          # False: a series new since the start adds nothing
+    out_minutes: float = OUT_MINUTES  # a stop's sit-out; 0 = until the roll
     note: str = ""                   # why a value or the whole file was not used
 
 
@@ -102,7 +114,8 @@ def read_switch(path: str) -> Optional[Settings]:
         return Settings(since=_iso(mtime), note=f"the switch file cannot be read ({e}): defaults")
     bad = []
     out = {}
-    for key, lo, hi, dflt in (("event_usd", 0.0, 1e6, EVENT_USD), ("net_stop", 100.0, 1e6, NET_STOP)):
+    for key, lo, hi, dflt in (("event_usd", 0.0, 1e6, EVENT_USD), ("net_stop", 100.0, 1e6, NET_STOP),
+                              ("out_minutes", 0.0, 1440.0, OUT_MINUTES)):
         if key not in js:
             out[key] = dflt
             continue
@@ -129,7 +142,11 @@ def new_session(st: Settings, now_ts: float, known_series: Optional[Iterable[str
             "known": None if known_series is None else sorted(set(known_series)),
             "day": day, "added": {}, "pnl": 0.0, "rew": 0.0,
             "low_since": 0.0, "low_reads": 0, "tripped": 0.0, "trip_net": 0.0,
-            "halt": 0.0}                 # the halted_until the stop itself set
+            "halt": 0.0,                 # the halted_until the stop itself set
+            # a sit-out behind it: `ref` is the net the stop measures from (0 until
+            # the first), `rebase` says the next trusted read sets it, `outs` counts
+            # today's
+            "ref": 0.0, "rebase": 0, "outs": 0}
 
 
 def load_session(js) -> dict:
@@ -141,7 +158,9 @@ def load_session(js) -> dict:
         s["added"] = {str(k): float(v) for k, v in (js.get("added") or {}).items()}
         for k in ("pnl", "rew", "low_since", "tripped", "trip_net", "halt"):
             s[k] = float(js.get(k) or 0.0)
-        s["low_reads"] = int(js.get("low_reads") or 0)
+        s["ref"] = min(0.0, float(js.get("ref") or 0.0))
+        for k in ("low_reads", "rebase", "outs"):
+            s[k] = int(js.get(k) or 0)
         return s
     except (KeyError, TypeError, ValueError):
         return {}
@@ -152,7 +171,7 @@ def roll(s: dict, day: str) -> bool:
     if s["day"] == day:
         return False
     s.update(day=day, added={}, pnl=0.0, rew=0.0, low_since=0.0, low_reads=0,
-             tripped=0.0, trip_net=0.0, halt=0.0)
+             tripped=0.0, trip_net=0.0, halt=0.0, ref=0.0, rebase=0, outs=0)
     return True
 
 
@@ -210,19 +229,36 @@ def cut_quotes(quotes: list, only_close: Callable[[str], bool],
     return [out[i] for i in sorted(out)], cut
 
 
+def out_until(st: Optional[Settings], now_ts: float, roll_ts: float) -> float:
+    """When a stop that trips now ends: OUT_MINUTES on, never past the roll; the roll
+    itself with the mode off or out_minutes 0."""
+    if st is None or st.out_minutes <= 0:
+        return roll_ts
+    return min(roll_ts, now_ts + 60.0 * st.out_minutes)
+
+
 def judge_stop(s: dict, pnl_today: Optional[float], rew_today: float, now_ts: float,
-               net_stop: float, closed: bool) -> bool:
+               net_stop: float, closed: bool, rebase: bool = False) -> bool:
     """One full cycle's look at today's stop; True when it trips now. `pnl_today` is the
     bot's P&L since the roll (realized + marks), None while its marks cannot be trusted.
     While Kalshi is closed nothing is judged: the marks of a closed book dip and come
     back (12/17: $1,729). A cycle that gets here is quoting, so a stop still on the
-    session was lifted by hand: it is judged afresh."""
+    session has ended (its sit-out ran out, or it was lifted by hand): it is judged
+    afresh. `rebase` (a sit-out, out_minutes > 0): afresh also means from the net the
+    bot comes back at -- the first trusted read with Kalshi open sets `ref` (never
+    above 0), and the stop trips `net_stop` under it. Without it the line stays at
+    -net_stop of the day, as built on 12/18."""
+    if s["tripped"] and rebase:
+        s["rebase"] = 1
     s["tripped"] = s["halt"] = 0.0
     if pnl_today is not None:
         s["pnl"] = float(pnl_today)
         s["rew"] = min(max(0.0, float(rew_today or 0.0)), REWARD_CREDIT_PER_DAY)
     net = s["pnl"] + s["rew"]
-    if pnl_today is None or closed or net > -net_stop:
+    if s["rebase"] and pnl_today is not None and not closed:
+        s["ref"], s["rebase"] = min(0.0, net), 0
+        s["low_since"], s["low_reads"] = 0.0, 0
+    if pnl_today is None or closed or s["rebase"] or net > s["ref"] - net_stop:
         s["low_since"], s["low_reads"] = 0.0, 0
         return False
     s["low_reads"] += 1
@@ -231,6 +267,7 @@ def judge_stop(s: dict, pnl_today: Optional[float], rew_today: float, now_ts: fl
     if s["low_reads"] < STOP_MIN_READS or now_ts - s["low_since"] < STOP_MINUTES * 60.0:
         return False
     s["tripped"], s["trip_net"] = now_ts, net
+    s["outs"] += 1
     return True
 
 
@@ -242,11 +279,18 @@ def status_block(st: Optional[Settings], s: dict) -> dict:
             "new_series": st.new_series, "note": st.note, "trading": round(s["pnl"], 2),
             "rewards": round(s["rew"], 2), "net": round(s["pnl"] + s["rew"], 2),
             "events_at_limit": sum(at_limit(s, e, st.event_usd) for e in s["added"]),
-            "tripped_at": _iso(s["tripped"]) if s["tripped"] else None}
+            "tripped_at": _iso(s["tripped"]) if s["tripped"] else None,
+            # the sit-out: when it ends, the net the stop trips at now, today's count
+            "out_until": _iso(s["halt"]) if s["tripped"] and s["halt"] else None,
+            "out_minutes": st.out_minutes, "line": round(s["ref"] - st.net_stop, 2),
+            "sit_outs": s["outs"]}
 
 
 def describe(st: Settings) -> str:
-    return (f"full size; everything cancelled until the 5am CT roll at -${st.net_stop:,.0f} net today "
+    out = (f"for {st.out_minutes:g} minutes (then a fresh ${st.net_stop:,.0f} from where it comes "
+           f"back; the account-value guard sits out the same {st.out_minutes:g} minutes)"
+           if st.out_minutes > 0 else "until the 5am CT roll")
+    return (f"full size; everything cancelled {out} at -${st.net_stop:,.0f} net today "
             f"(trading + est rewards) for {STOP_MINUTES:g} minutes; an event that has added "
             f"${st.event_usd:,.0f} since the roll only closes until the next one"
             + ("" if st.new_series else "; nothing added on new series")
@@ -256,9 +300,14 @@ def describe(st: Settings) -> str:
 def line(st: Settings, s: dict) -> str:
     """The cycle log's low-risk line."""
     b = status_block(st, s)
-    return (f"low-risk mode: net today ${b['net']:+,.0f} of -${st.net_stop:,.0f} (trading "
+    return (f"low-risk mode: net today ${b['net']:+,.0f} of {_usd(b['line'])} (trading "
             f"${b['trading']:+,.0f} + est rewards ${b['rewards']:,.0f}), {b['events_at_limit']} "
-            f"event(s) at ${st.event_usd:,.0f} added")
+            f"event(s) at ${st.event_usd:,.0f} added"
+            + (f", {b['sit_outs']} sit-out(s) today" if b["sit_outs"] else ""))
+
+
+def _usd(v: float) -> str:
+    return f"-${-v:,.0f}" if v < 0 else f"${v:,.0f}"
 
 
 # ---------------------------------------------------------------------------
@@ -291,16 +340,23 @@ def show(dir_: str, now_ts: Optional[float] = None) -> str:
                    else "The bot runs as normal.")
     elif not b.get("on") or b.get("since") != st.since:
         out.append("The bot has not picked it up yet; it does at its next cycle.")
+    elif b.get("tripped_at") and b.get("out_until") and (b.get("out_minutes") or 0) > 0:
+        out.append(f"SITTING OUT since {b['tripped_at']} (net ${b['net']:+,.0f}) until {b['out_until']}: "
+                   f"it quotes again by itself then, and the stop measures a fresh "
+                   f"${b['net_stop']:,.0f} from the net it comes back at.")
     elif b.get("tripped_at"):
         out.append(f"STOPPED for today at {b['tripped_at']} (net ${b['net']:+,.0f}): it quotes again by "
                    f"itself after 5am CT.")
     else:
-        out.append(f"The bot has it on: net today ${b['net']:+,.0f} of -${b['net_stop']:,.0f} (trading "
+        ln = b.get("line", -b["net_stop"])
+        out.append(f"The bot has it on: net today ${b['net']:+,.0f} of {_usd(ln)} (trading "
                    f"${b['trading']:+,.0f} + est rewards ${b['rewards']:,.0f}), {b['events_at_limit']} "
-                   f"event(s) at their limit.")
-        if b["net"] <= -b["net_stop"]:
-            out.append(f"That is past today's limit: if it stays there {STOP_MINUTES:g} minutes the bot "
-                       f"stops until 5am CT.")
+                   f"event(s) at their limit"
+                   + (f", {b['sit_outs']} sit-out(s) today." if b.get("sit_outs") else "."))
+        if b["net"] <= ln:
+            out.append(f"That is past the limit: if it stays there {STOP_MINUTES:g} minutes the bot "
+                       + (f"sits out {st.out_minutes:g} minutes." if st.out_minutes > 0
+                          else "stops until 5am CT."))
     return "\n".join(out)
 
 
@@ -310,14 +366,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--event-usd", type=float, default=None,
                     help=f"dollars an event may add a day (default {EVENT_USD:g})")
     ap.add_argument("--net-stop", type=float, default=None,
-                    help=f"net loss today that stops the bot until 5am CT (default {NET_STOP:g})")
+                    help=f"net loss today that stops the bot (default {NET_STOP:g})")
+    ap.add_argument("--out-minutes", type=float, default=None,
+                    help=f"minutes a stop, or the account-value guard, sits the bot out; 0 = until "
+                         f"5am CT (default {OUT_MINUTES:g})")
     ap.add_argument("--no-new-series", action="store_true", help="add nothing on a series new since it was turned on")
     ap.add_argument("--wait", type=float, default=0.0, help="minutes to wait for the bot to confirm")
     ap.add_argument("--dir", default=os.path.join(HERE, "run-logs", "incentive-mm"))
     a = ap.parse_args(argv)
     path = os.path.join(a.dir, SWITCH_FILE)
     if a.do == "on":
-        for v, lo, hi, what in ((a.event_usd, 0.0, 1e6, "--event-usd"), (a.net_stop, 100.0, 1e6, "--net-stop")):
+        for v, lo, hi, what in ((a.event_usd, 0.0, 1e6, "--event-usd"), (a.net_stop, 100.0, 1e6, "--net-stop"),
+                                (a.out_minutes, 0.0, 1440.0, "--out-minutes")):
             if v is not None and _num(v, lo, hi) is None:
                 print(f"{what} must be between {lo:g} and {hi:g}")
                 return 2
@@ -325,6 +385,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         js = {"since": cur.since if cur and _epoch(cur.since) else _iso(time.time()),
               "event_usd": a.event_usd if a.event_usd is not None else cur.event_usd if cur else EVENT_USD,
               "net_stop": a.net_stop if a.net_stop is not None else cur.net_stop if cur else NET_STOP,
+              "out_minutes": (a.out_minutes if a.out_minutes is not None
+                              else cur.out_minutes if cur else OUT_MINUTES),
               "new_series": not a.no_new_series and (cur is None or cur.new_series)}
         os.makedirs(a.dir, exist_ok=True)
         with open(path + ".tmp", "w", encoding="utf-8") as f:

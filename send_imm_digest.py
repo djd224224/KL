@@ -361,8 +361,9 @@ def health_line(status: dict, ss: dict, dash_note: str = "") -> str:
         problems.append(f"HEARTBEAT STALE ({status.get('updated_at', '?')})")
     low = status.get("low_risk") if isinstance(status.get("low_risk"), dict) else {}
     if low.get("tripped_at"):
-        problems.append(f"LOW-RISK STOP since {low['tripped_at']}: nothing quoted until "
-                        f"the 5am CT roll")
+        # a sit-out ends at out_until (2026-12-22); the roll with --out-minutes 0
+        _to = (low.get("out_until") if _f(low.get("out_minutes")) > 0 else None) or "the 5am CT roll"
+        problems.append(f"LOW-RISK STOP since {low['tripped_at']}: nothing quoted until {_to}")
     elif _f(status.get("halted_until")) > time.time():
         problems.append("DAILY-LOSS HALT active")
     if low.get("on") and not low.get("tripped_at"):

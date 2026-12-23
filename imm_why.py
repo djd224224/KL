@@ -426,8 +426,11 @@ def explain(t: str, ctx: dict) -> dict:
     _step(steps, "bot", f"running ({st.get('mode')}), status {age:.0f} min old")
     if float(st.get("halted_until") or 0) > now_ts:
         if (st.get("low_risk") or {}).get("tripped_at"):
+            # a sit-out ends at out_until (2026-12-22); the roll with --out-minutes 0
+            _lr = st["low_risk"]
+            _to = (_lr.get("out_until") if (_lr.get("out_minutes") or 0) > 0 else None) or "5am CT"
             return bind("halted", f"low-risk mode's stop holds the whole bot since "
-                        f"{st['low_risk']['tripped_at']}", "none: it lifts at 5am CT by itself "
+                        f"{_lr['tripped_at']}", f"none: it lifts at {_to} by itself "
                         "(python imm_low_risk.py off lifts it now)")
         hu = datetime.fromtimestamp(float(st["halted_until"]), timezone.utc)
         return bind("halted", f"the whole bot is halted to {hu:%Y-%m-%d %H:%M}Z",
