@@ -11926,6 +11926,15 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestEstimateFairGate` (6).
 
+## 2026-12-23 — Mpox at x3, so it rests double its x1 size (Jack: "Yes", to "Want me to put mpox at 3x so it rests double what it did before?")
+
+- **What:** the KXMPOXCOUNT-28JAN01 NAMED_EVENTS row is x3 (was x2 from the entry below). Rungs 20 -> 60 a side before the hour and depth multiples: 60 from 09 to 18 ET, 90 in the evening, 180 overnight. Position cap 450 a strike, event cap 3,000. Band, stop and the news stand-down are unchanged. TB, cyclosporiasis, H5N1, Ebola JAN28 and Florida dengue stay x2.
+- **Why:** x2 landed at 10:51Z 12/23 and mpox rested only ~1.33x its x1 size: A10 90 / 112 -> 120 / 150, A20 90 -> 120, every other strike 120 (dengue, never yield-eligible, went 60 -> 120, the full x2). At x1 mpox's strikes rode the yield size mode's x1.5, and `yield_size_eligible` is False for any series whose `applied_mention_mult` is not 1.0, so x2 REPLACED that x1.5 instead of stacking on it. x3 = 2 x (x1 x 1.5).
+- **Lesson:** before quoting Nx on an x1 series, check whether its markets ride the yield mode's x1.5: doubling what such a series rests takes x3.
+- **Back:** the row's multiple to 2.0 (or 1.0), or `IMM_NAMED_EVENTS=0` (every named event).
+
+**Tests:** test_incentive_mm `TestNamedEvents.test_mpox_rests_double_its_x1_size_with_the_yield_mode` (new: not yield-eligible at x3, eligible at x1, 3x an x1 series' rungs at every hour = 2x the x1 size with the yield x1.5, 3x the position and event caps), `test_mpox_tb_and_cyclosporiasis_2027_quote_as_h5n1_does` (mpox x3), `test_the_disease_counts_rest_twice_the_x1_size` (mpox out of the x2 list).
+
 ## 2026-12-23 — The disease counts quote at x2 (Jack: "2x", then "2x for the family not just mpox", then "Yes" to Florida dengue)
 
 - **What:** the five disease-count NAMED_EVENTS rows are x2 (were x1), screwworm's size (SMALL_BOOKS_X2_SERIES): KXEBOLACOUNTRY-JAN28, KXH5N1COUNT-28JAN01, KXMPOXCOUNT-28JAN01, KXTBCOUNT-28JAN01, KXCYCLOCOUNT-28JAN01. On the size_mult wire that doubles their rungs (20 -> 40 a side before the hour and depth multiples: 40 from 09 to 18 ET, 60 in the evening, 120 overnight), their position caps (150 -> 300 a strike) and their event caps (1,000 -> 2,000). Bands, stops and the news stand-down are unchanged. KXFLDENGUE (Florida's locally acquired dengue cases in 2027, a scan graduate like screwworm) joins SMALL_BOOKS_X2_SERIES, the same x2 on the same wire: it rested 60 a side overnight at x1 on 12/23 (imm_why A250: ~$0.36/day modelled), and keeps the graduates' 3 strikes an event.

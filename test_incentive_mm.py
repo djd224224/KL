@@ -67931,8 +67931,10 @@ class TestNamedEvents(unittest.TestCase):
                 self.assertFalse(B._allowed(f"{ser}-27JAN01-{strike}"))
                 with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
                     self.assertFalse(B._allowed(T))
-            # x2 since 2026-12-23 (Jack: "2x for the family not just mpox")
-            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 2.0)
+            # x2 since 2026-12-23 (Jack: "2x for the family not just mpox"),
+            # mpox x3 the same day (Jack: "Yes", to doubling what it rested)
+            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult,
+                             3.0 if ser == "KXMPOXCOUNT" else 2.0)
             self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)),
                              (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
             f = imm.apply_series_cutoff_adjustments
@@ -67950,10 +67952,10 @@ class TestNamedEvents(unittest.TestCase):
         ladder, 60-112 a side overnight), then "2x for the family not just
         mpox": the Ebola, H5N1, mpox, TB and cyclosporiasis named events rest
         twice an x1 series' rungs at every hour, screwworm's, with twice its
-        position and event caps; Florida dengue too ("Yes", the same day)."""
+        position and event caps; Florida dengue too ("Yes", the same day).
+        Mpox went on to x3 the same day: the next test."""
         utc = timezone.utc
-        fam = ("KXEBOLACOUNTRY", "KXH5N1COUNT", "KXMPOXCOUNT", "KXTBCOUNT",
-               "KXCYCLOCOUNT")
+        fam = ("KXEBOLACOUNTRY", "KXH5N1COUNT", "KXTBCOUNT", "KXCYCLOCOUNT")
         x1 = "KXZZNOTASERIES"                                    # no override: x1
         self.assertNotIn(x1, imm.SERIES_OVERRIDES)
         wed = datetime(2026, 12, 23, 16, 0, tzinfo=utc)          # Wed 11:00 ET
@@ -67973,6 +67975,38 @@ class TestNamedEvents(unittest.TestCase):
                              2 * imm.series_max_position(x1, wed), s)
             self.assertEqual(imm.event_cap_static(ev),
                              2 * imm.event_cap_static(f"{x1}-28JAN01"), s)
+
+    def test_mpox_rests_double_its_x1_size_with_the_yield_mode(self):
+        """Jack 2026-12-23: "Yes", to "Want me to put mpox at 3x so it rests
+        double what it did before?". At x1 KXMPOXCOUNT rode the yield size
+        mode's x1.5, which no series with a family multiple takes, so x2 gave
+        it only ~1.33x (90 -> 120 a side overnight). x3 rests 2 x (x1 x 1.5) at
+        every hour, with three times an x1 series' position and event caps."""
+        utc = timezone.utc
+        S = "KXMPOXCOUNT"
+        x1 = "KXZZNOTASERIES"                                    # no override: x1
+        self.assertNotIn(x1, imm.SERIES_OVERRIDES)
+        self.assertEqual(imm.SERIES_OVERRIDES[S].size_mult, 3.0)
+        # x1, it took the yield mode; with its multiple it does not
+        self.assertFalse(imm.yield_size_eligible(S))
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {S: imm.replace(
+                imm.SERIES_OVERRIDES[S], size_mult=1.0)}):
+            self.assertTrue(imm.yield_size_eligible(S))
+        wed = datetime(2026, 12, 23, 16, 0, tzinfo=utc)          # Wed 11:00 ET
+        for t in (wed, wed.replace(hour=8), wed.replace(hour=1)):  # 03:00, 20:00 ET
+            with mock.patch.object(imm, "series_levels", lambda s: [(0, 20)]):
+                base = imm.hour_scaled_levels(x1, t)[0][1]
+                lv = imm.hour_scaled_levels(S, t)
+                self.assertEqual(lv, [(0, 3 * base)], t)
+                # the yield mode's code default (x1.5; this module runs it at 1.0)
+                self.assertEqual(_YIELD_CODE_DEFAULT[0], 1.5)
+                self.assertEqual(lv[0][1], 2 * base * _YIELD_CODE_DEFAULT[0], t)
+        ev = imm.named_event_of("KXMPOXCOUNT-28JAN01-A40")
+        self.assertEqual(ev, "KXMPOXCOUNT-28JAN01")
+        self.assertEqual(imm.series_max_position(S, wed),
+                         3 * imm.series_max_position(x1, wed))
+        self.assertEqual(imm.event_cap_static(ev),
+                         3 * imm.event_cap_static(f"{x1}-28JAN01"))
 
     def test_the_weekly_is_1x_in_weekday_hours_8_to_20_et(self):
         """Jack 2026-11-30: "KX30YMORTW-26DEC03 should cutdown size to 1x
