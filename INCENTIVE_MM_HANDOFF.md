@@ -11903,6 +11903,15 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestEstimateFairGate` (6).
 
+## 2026-12-22 — Mpox, TB and cyclosporiasis cases in 2027 quote as H5N1 does (Jack: "these should quote like the screwworm/ebola markets i was quoting for 2027")
+
+- **What:** KXMPOXCOUNT-28JAN01, KXTBCOUNT-28JAN01 and KXCYCLOCOUNT-28JAN01 are NAMED_EVENTS rows, the same as KXH5N1COUNT-28JAN01: x1, the global 5-90c band, every strike (no per-event cap), out at 00:00 ET 12/30/2027. They are on `NAMED_EVENT_NEWS_EVENTS` too, so a 15c news move in any open market of the series stands the event down for 24 h.
+- **The markets:** US mpox clade Ib, tuberculosis and cyclosporiasis cases reported in 2027 (CDC NNDSS weekly data, WHO), "above N" strikes: 7 / 5 / 21 (TB and cyclosporiasis untraded on 12/22). Programs 12/22 19:00Z to 12/27 05:00Z at $115 / $160 / $80 a strike a period. Before this no family took them (imm_unquoted's verdict on each: "a one-off with no sign the answer comes out slowly in public").
+- **Risk read (2026 events' hourly candles, May to December, the hours with a book 20c wide or less: 5,814 of mpox's 7,955):** 10c+ hourly mid moves per 1,000 market-hours were 2.45 six to eight months before the window's end (Ebola's May outbreak news, screwworm's first US case 6/07), 0.30 at three to five months, 0.47 in the last two. Mpox never moved 10c in an hour; TB 5 times, cyclosporiasis 12 (its July-August outbreak season). The bot's own quoting on this shape: screwworm 2026 14 fills, -$31 at today's mids against ~$102 of modelled rewards (9/28-12/06); Ebola JAN28 1 fill, -$0.07 against ~$41; H5N1 0 fills against ~$34.
+- **Back:** take the rows out of `NAMED_EVENTS`, or `IMM_NAMED_EVENTS=0` (every named event); `IMM_NAMED_EVENT_NEWS_EVENTS` sets the news list (restart).
+
+**Tests:** test_incentive_mm `TestNamedEvents.test_mpox_tb_and_cyclosporiasis_2027_quote_as_h5n1_does` (new), `TestNamedEventNewsStandDown.test_the_events_and_the_switches` (the five events).
+
 ## 2026-12-21 — A QUOTE trial's 3-strike cap stops at a market wave (Jack: "Yes", to fixing it)
 
 - **The bug:** a series the family watch puts on a QUOTE trial quotes at most 3 strikes an event, and that cap also cut strikes a market wave had listed. KXUSDARSCCL went on trial at 05:20Z 12/20, before w1219-arsccl listed it, and 9 of the wave's 24 strikes quoted until the trial was stopped by hand at 06:14Z.
