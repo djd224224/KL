@@ -152,10 +152,12 @@ class _FakeClient:
 
 
 class TestTheEnd(unittest.TestCase):
-    def test_the_trial_runs_to_12_31_et(self):
-        # Jack 2026-12-14 "yes do it", to "Extend the trial to 12/31 with the same
-        # 1-2c rungs, $50 a market and $300 stop": 12/31 24:00 ET
-        self.assertEqual(F.UNTIL, "2027-01-01T05:00:00Z")
+    def test_the_trial_runs_to_1_31_et(self):
+        # Jack 2026-12-23 "Yes", to "Should I extend the trial from 12/31 to 1/31?":
+        # 1/31 24:00 ET (12/31 before, Jack 2026-12-14)
+        self.assertEqual(F.UNTIL, "2027-02-01T05:00:00Z")
+        # January's rungs stop a week before their month ends, inside it
+        self.assertEqual(F.month_stop("KXMCDFT-05FEB27-T80"), datetime(2027, 1, 25, 5, 0, tzinfo=timezone.utc))
         self.assertEqual((imm.CA_TRIAL_MAX_USD, imm.CA_TRIAL_STOP_USD), (100.0, 300.0))
 
     def test_every_rung_stops_a_week_before_its_month_ends(self):

@@ -6,7 +6,8 @@ extreme_mid (mid outside the bot's 5-90c band) on $1,494/day of programs. A
 1-2c rung on the longshot side of 60 of them modelled ~$249/day; November's
 favourite-buying sweeps in those hours put break-even at ~5% of the pool
 (the model: ~30%). Both MODELLED. The trial measured it for one program period
-(to 12/16), then ran on to 12/31 (Jack 2026-12-14): every program period ending by then.
+(to 12/16), then ran on to 12/31 (Jack 2026-12-14) and to 1/31 (Jack 2026-12-23): every
+program period ending by then.
 
 Every 15 min (task "KL ca-ft-trial") this writes the bot's trial list,
 run-logs/incentive-mm/ca_cheap_trial.json (incentive_mm CA_TRIAL_FILE), in
@@ -95,11 +96,12 @@ import imm_quote_gaps as qg                      # noqa: E402  (the batch book r
 OUT_DIR = os.path.join(HERE, "run-logs", "ca-ft-trial")
 LOCK = os.path.join(OUT_DIR, "lister.lock")
 HISTORY = os.path.join(OUT_DIR, "list_history.jsonl")
-UNTIL = "2027-01-01T05:00:00Z"      # the trial's end: 12/31 24:00 ET (Jack 2026-12-14: "yes do it",
-                                   # to "Extend the trial to 12/31 with the same 1-2c rungs, $50 a
-                                   # market and $300 stop"; it first ran one period, to 12/16 05:00Z)
+UNTIL = "2027-02-01T05:00:00Z"      # the trial's end: 1/31 24:00 ET (Jack 2026-12-23: "Yes", to
+                                   # "Should I extend the trial from 12/31 to 1/31?", at $100 a
+                                   # market, the $300 stop and THE MONTH-END STOP; it first ran one
+                                   # period, to 12/16 05:00Z, then to 12/31, Jack 2026-12-14)
 KEYS = ("side", "px", "size", "stop")
-LS_UNTIL = "2027-01-01T05:00:00Z"   # THE LONGSHOT TRIAL's end, the foot traffic trial's (Jack
+LS_UNTIL = "2027-01-01T05:00:00Z"   # THE LONGSHOT TRIAL's own end, 12/31 24:00 ET (Jack
                                    # 2026-12-14: "Yes, build it"; register_ls_trial.ps1's task)
 MONTH_STOP_DAYS = float(os.environ.get("IMM_CA_TRIAL_MONTH_STOP_DAYS", "7"))   # THE MONTH-END STOP
                                    # (the foot traffic trial's; 0 = off: to the program end)

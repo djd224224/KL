@@ -91,8 +91,8 @@ HISTORY = os.path.join(HERE, "run-logs", "cheap-scan", "list_history.jsonl")
 # it at up to 5c, $50 a market, with the $300 trial stop?"): this same email over
 # the trial's own list (incentive_mm CA_TRIAL_FILE, written by ca_ft_trial.py), its
 # own list history, store and sent-marker; no new-series section. Task "KL imm
-# ca-trial-report" (register_ca_ft_trial.ps1), 08:45 local through 01/01 (the trial ran
-# one period to 12/16, then to 12/31: Jack 2026-12-14). Its end is the list's own
+# ca-trial-report" (register_ca_ft_trial.ps1), 08:45 local through 02/01 (the trial ran
+# one period to 12/16, then to 12/31, then to 1/31: Jack 2026-12-14, 12-23). Its end is the list's own
 # "stop" (ca_ft_trial.py --until), read by trial_end(), never a date written here.
 TRIAL_STORE = os.path.join(imm.STATUS_DIR, "ca_trial_report.json")
 TRIAL_HISTORY = os.path.join(HERE, "run-logs", "ca-ft-trial", "list_history.jsonl")

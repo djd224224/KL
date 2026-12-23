@@ -12097,6 +12097,13 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Foot traffic longshot trial (R-261216-16):** $100 a market, was $50 (`CA_TRIAL_MAX_USD`; the trial's $300 stop unchanged), and every rung stops 7 days before the month its market measures ends (`ca_ft_trial.MONTH_STOP_DAYS`, 00:00 ET, held or not). The bot's own 9/24 rule (out 5 days before) stands behind it. On 432 settled markets the trades that would have hit a 1-2c longshot rung cost it $34 a day 14 to 7 days out, $100 a day 7 to 5 days out, $125 a day in the last 5. Off: `IMM_CA_TRIAL_MAX_USD=50`; `IMM_CA_TRIAL_MONTH_STOP_DAYS=0` (the lister's env, no restart).
 - **Tests:** test_incentive_mm `TestHomeFairBlend`, `TestFootTrafficTrial` and the snow-day, pilot-stop and precipitation-pull cases; test_ca_ft_trial; test_imm_limits_audit; test_send_cheap_report.
 
+## 2026-12-23 — Foot traffic trial runs on to 1/31 (Jack: "Yes", to "Should I extend the trial from 12/31 to 1/31?")
+
+- **`ca_ft_trial.UNTIL` = 2027-02-01T05:00:00Z**, same rules: 1-2c only, $100 a market, the trial's $300 stop, the $1 minimum, and each rung off 7 days before its measured month ends (January's: 1/25 00:00 ET). The two tasks end with it (`register_ca_ft_trial.ps1`, re-run after landing): the lister 2/1 01:00, the email 2/1.
+- **Needs Kalshi's renewal:** the liquidity program's filed terms run to 1/1/2027 unless Kalshi files again, and on 12/23 no listed program ended after 12/30. The lister lists a market only on a live program, so without one the list stays empty and nothing rests.
+- **Not moved:** the longshot trial (`LS_UNTIL`, 12/31). The comments in incentive_mm.py and run_incentive_mm.ps1 that say 12/31 are left for their next edit: changing either file restarts the bot.
+- **Back:** `UNTIL` to 2027-01-01T05:00:00Z, or an empty list / `IMM_CA_CHEAP_TRIAL=off`.
+
 ## 2026-12-23 — Foot traffic trial: a rung that cannot earn Kalshi's $1 minimum by its stop leaves the list (Jack: "Yes", to "Should I pull any foot traffic rung that can't reach $1 before its stop?")
 
 - **Why:** Kalshi pays nothing on a market whose program period earns under $1. The month-end stop above cut December's periods to 2 of their 7 days, and the $1.10 bar tested new rungs only: 33 of the 38 listed rungs could not reach $1, with $2,620 at risk.
