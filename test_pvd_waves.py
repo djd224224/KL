@@ -111,6 +111,31 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(env["IMM_DAILY_LOSS_LIMIT"], "5000")   # only *_SIZE_MULT lines count
         self.assertEqual(pw.launcher_env(), {"IMM_DAILY_LOSS_LIMIT": "5000", "IMM_SWEEP_BREAKER": "on"})
 
+    def test_guards_are_read_however_far_back_the_bot_started(self):
+        # 2026-12-22: the startup lines stood 170 MB from the log's end, past the 80 MB window, and
+        # 9 guards that were on FAILed the gate (Jack: "Yes all 3")
+        run = f"{STAMP} === incentive_mm_v1.2 run=aaaa mode=LIVE config=bbbb ==="
+        filler = [f"{STAMP} [IMM] filler line {i} " + "x" * 60 for i in range(400)]
+        cycle = GOOD_START[-1]
+        for block in (150, 4096, 16_000_000):       # lines split across blocks, and one whole read
+            with mock.patch.object(pw, "LOG_BLOCK", block), mock.patch.object(pw, "LOG_WINDOW", 5000):
+                write_bot([run] + GOOD_START[:-1] + filler + [cycle])
+                cs = pw.guard_checks()
+                self.assertFalse([c for c in cs if c[0] == pw.FAIL], (block, cs))
+                self.assertEqual(pw.bot_lines([pw.RUN_MARK])[pw.RUN_MARK], run)
+
+    def test_a_guard_line_of_an_earlier_run_does_not_count(self):
+        run = [f"{STAMP} === incentive_mm_v1.2 run={r} mode=LIVE config=cc ===" for r in ("old", "new")]
+        no_clamp = [ln for ln in GOOD_START[:-1] if "close clamp" not in ln]
+        for block in (150, 16_000_000):
+            with mock.patch.object(pw, "LOG_BLOCK", block):
+                write_bot([run[0]] + GOOD_START + [run[1]] + no_clamp)
+                cs = pw.guard_checks()
+                self.assertEqual(statuses(cs, "close clamp"), [pw.FAIL], block)
+                self.assertEqual(statuses(cs, "join wait"), [pw.PASS], block)
+                # the last cycle line is the old run's: a bot just restarted still reads as cycling
+                self.assertEqual(statuses(cs, "bot cycling"), [pw.PASS], block)
+
     def test_a_healthy_bot_passes(self):
         cs = pw.guard_checks()
         self.assertFalse([c for c in cs if c[0] == pw.FAIL], cs)
