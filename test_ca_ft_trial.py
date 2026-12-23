@@ -55,10 +55,10 @@ class TestDecide(unittest.TestCase):
           "start": datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
           "end": datetime(2026, 12, 13, 5, 0, tzinfo=timezone.utc)}
 
-    def d(self, ob=LONG, listed=None, own=(), foreign=(), held=0.0, a=None):
+    def d(self, ob=LONG, listed=None, own=(), foreign=(), held=0.0, a=None, banked=None):
         mid = F.book_mid(ob, list(own))
         return F.decide(T, listed or {}, self.PR, ob, list(own), [], set(foreign), held, mid,
-                        self.NOW, a or args(), 0.01)
+                        self.NOW, a or args(), 0.01, banked=banked)
 
     def test_the_band(self):
         self.assertEqual(F.book_mid(LONG, []), 98.0)
@@ -118,6 +118,28 @@ class TestDecide(unittest.TestCase):
         same, why = self.d(ob=alone, listed=listed, own=own)
         self.assertIsNotNone(same)
         self.assertNotIn("band", why)
+
+    def test_a_listed_rung_must_reach_the_1_dollar_minimum(self):
+        # Jack 2026-12-23: "Yes", to pulling any foot traffic rung that can't reach $1
+        # before its stop
+        self.assertEqual(F.FLOOR_USD, imm.PAYOUT_FLOOR_DOLLARS)
+        e, _ = self.d()
+        listed = {T: dict(e)}
+        rungs = [{"side": "no", "px": 2, "size": n, "share": 0.02, "usd_day": proj * 24 / 61, "proj": proj,
+                  "risk": n * 0.02} for n, proj in ((1000, 0.55), (2500, 0.70))]       # 61 h to the stop
+
+        def at(banked, **kw):
+            with mock.patch.object(cs, "rung_cands", lambda *a, **k: [dict(c) for c in rungs]),                     mock.patch.object(cs, "pick_rung", lambda cands, max_usd: cands[0]),                     mock.patch.object(F, "FLOOR_USD", kw.pop("floor", 1.0)):
+                got, why = self.d(listed=listed, banked=banked, **kw)
+            return got and got["size"], why
+        self.assertEqual(at(0.46)[0], 1000)                    # $0.46 + $0.55: there
+        self.assertEqual(at(0.40)[0], 2500)                    # the larger rung gets there
+        self.assertEqual(at(0.25), (None, "cannot reach $1 by its stop ($0.95, $0.25 of it so far)"))
+        self.assertEqual(at(1.72)[0], 1000)                    # past it already: every cent more pays
+        self.assertEqual(at(None)[0], 1000)                    # unknown: never dropped blind
+        self.assertEqual(at(0.0, floor=0.0)[0], 1000)          # off
+        # held: as listed (the trial's $300 stop counts the listed markets only)
+        self.assertEqual(at(0.0, held=-300.0), (e["size"], "held: kept as listed to its stop"))
 
 
 class _FakeClient:
@@ -377,6 +399,7 @@ class TestRun(unittest.TestCase):
                           "start": self.now - timedelta(days=4), "end": end} for t in (T, T2)}
         self.own = {}
         self.stops = {}
+        self.banked = {}
         self.held = {"KXSOMEWHERE-27-A": (10.0, 50.0)}
 
         def rd(path, params=None):
@@ -393,6 +416,7 @@ class TestRun(unittest.TestCase):
             mock.patch.object(F, "active_programs", lambda c, keep, now: dict(self.progs)),
             mock.patch.object(cs, "own_orders", lambda c: (dict(self.own), {}, set())),
             mock.patch.object(cs, "held_positions", lambda path=None: dict(self.held)),
+            mock.patch.object(cs, "period_banked", lambda path=None: dict(self.banked)),
             mock.patch.object(cs, "rd", rd),
             mock.patch.object(F.time, "sleep", lambda s: None),
             mock.patch.object(F, "month_stop", lambda t: self.stops.get(t)),
@@ -459,6 +483,23 @@ class TestRun(unittest.TestCase):
         F.run(args())
         self.assertEqual(self.listed(), {})
 
+    def test_a_rung_short_of_the_1_dollar_minimum_leaves(self):
+        F.run(args())
+        self.assertEqual(sorted(self.listed()), [T])
+        start = self.progs[T]["start"]
+        self.stops[T] = self.now + timedelta(minutes=3)            # no time left to earn
+        self.banked[T] = (start - timedelta(days=7), 0.2)          # last period's $: unknown, kept
+        F.run(args())
+        self.assertEqual(sorted(self.listed()), [T])
+        self.banked[T] = (start, 1.5)                              # the $1 is made: it stays
+        F.run(args())
+        self.assertEqual(sorted(self.listed()), [T])
+        self.banked[T] = (start, 0.2)
+        F.run(args())
+        self.assertEqual(self.listed(), {})
+        with open(os.path.join(self.dir, "lister.log"), encoding="utf-8") as fh:
+            self.assertIn("cannot reach $1 by its stop", fh.read())
+
     def test_held_stays_and_the_trial_ends(self):
         F.run(args())
         self.held[T] = (-1000.0, 98.0)
@@ -517,6 +558,12 @@ class TestRun(unittest.TestCase):
             log = fh.read()
         self.assertIn("ca_ft_trial --trial ls: 1 listed", log)
         self.assertIn("'decided': 1", log)
+        # THE $1 MINIMUM is the foot traffic trial's alone: minutes from its stop, still listed
+        self.banked[T] = (self.progs[T]["start"], 0.0)
+        self.progs[T]["end"] = self.now + timedelta(minutes=3)
+        with mock.patch.object(cs, "rd", rd), mock.patch.object(imm, "ls_trial_path", lambda: self.path):
+            self.assertEqual(F.run(args(trial="ls", decided=True)), 0)
+        self.assertEqual(sorted(self.listed()), [T])
 
     def test_dry_writes_nothing(self):
         self.assertEqual(F.run(args(write=False)), 0)

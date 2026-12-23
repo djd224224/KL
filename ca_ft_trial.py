@@ -31,11 +31,18 @@ trial's markets hold $300 at cost, and keeps the trial out of its events' caps.
   432 settled foot traffic markets (October and November together) the trades that would
   have hit a 1-2c longshot rung cost it $34 a day 14 to 7 days out, $100 a day 7 to 5 days
   out and $125 a day in the last 5, and every one of them lost.
+  THE $1 MINIMUM (Jack 2026-12-23: "Yes", to pulling any foot traffic rung that can't reach
+  $1 before its stop): Kalshi pays nothing on a market whose program period earns under $1.
+  A listed rung whose $ so far this period plus its modelled $ to its stop come to less than
+  FLOOR_USD moves to the smallest rung within --max-usd that gets there, or leaves the list.
+  The first list under the month-end stop had 33 of its 38 rungs there, $2,620 at risk. Not
+  while the bot holds a position: the trial's $300 stop counts the listed markets only.
   A LISTED market stays to its stop while the bot holds a position
   there (as listed). Unheld, it is re-priced each run, and leaves when its
-  mid comes back inside the band (normal quoting takes over) or no 1-2c rung
-  earns. A failed read keeps it as it is. Past its stop it leaves the list (a
-  held position rides to settlement). From --until on the list is empty.
+  mid comes back inside the band (normal quoting takes over), no 1-2c rung
+  earns, or none reaches THE $1 MINIMUM. A failed read keeps it as it is. Past
+  its stop it leaves the list (a held position rides to settlement). From --until
+  on the list is empty.
 
 Writes only when a rung changes; each write appends the whole list to
 run-logs/ca-ft-trial/list_history.jsonl (the trial email's spans:
@@ -96,6 +103,8 @@ LS_UNTIL = "2027-01-01T05:00:00Z"   # THE LONGSHOT TRIAL's end, the foot traffic
                                    # 2026-12-14: "Yes, build it"; register_ls_trial.ps1's task)
 MONTH_STOP_DAYS = float(os.environ.get("IMM_CA_TRIAL_MONTH_STOP_DAYS", "7"))   # THE MONTH-END STOP
                                    # (the foot traffic trial's; 0 = off: to the program end)
+FLOOR_USD = float(os.environ.get("IMM_CA_TRIAL_FLOOR_USD", imm.PAYOUT_FLOOR_DOLLARS))   # THE $1
+                                   # MINIMUM (the foot traffic trial's; 0 = off)
 DECIDED_CLOSE_DAYS = 7.0            # THE DECIDED GUARD: a market closing this soon is the clock's
 DECIDED_MOVE_C = 5.0                # ...and one that moved this much in 24 h, news's
 BATCH_BOOKS = os.environ.get("IMM_TRIAL_BATCH_BOOKS", "1") != "0"   # read_books: 100 a call
@@ -240,18 +249,13 @@ def out_of_band(mid) -> bool:
     return mid is not None and not (imm.MID_BAND_LO <= mid <= imm.MID_BAND_HI)
 
 
-def pick(t, pr, ob, own, own_exact, max_usd, hrs, step):
-    """The 1-2c rung (no sub-penny) the bot would rest and score, within
-    `max_usd`: cheap_scan's candidates, its LESS AT STAKE pick."""
-    cands = [c for c in cs.rung_cands(t, pr, ob, own, own_exact, max_usd, hrs, step=step)
-             if c["px"] >= 1]
-    return cs.pick_rung(cands, max_usd)
-
-
-def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, market=None):
+def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, market=None,
+           banked=None):
     """(entry or None, why): what the list holds for `t` after this run. With
     `a.decided` (THE LONGSHOT TRIAL), a market THE DECIDED GUARD calls decided
-    (decided_why on its `market` record) is off the list, held or not."""
+    (decided_why on its `market` record) is off the list, held or not. `banked`:
+    the $ earned there so far this period, for THE $1 MINIMUM (None: unknown, no
+    test)."""
     hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
     old = listed.get(t)
     if getattr(a, "decided", False):
@@ -275,11 +279,20 @@ def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, 
         # (a listed market whose own rung is the whole cheap side reads no mid
         # without it: it stays, re-priced, rather than flapping off and on)
         return None, f"back in band (mid {mid:.1f}c)"
-    p = pick(t, pr, ob, own, own_exact, a.max_usd, hrs, step)
+    # the 1-2c rungs (no sub-penny) the bot would rest and score, within max_usd:
+    # cheap_scan's candidates, its LESS AT STAKE pick
+    cands = [c for c in cs.rung_cands(t, pr, ob, own, own_exact, a.max_usd, hrs, step=step)
+             if c["px"] >= 1]
+    p = cs.pick_rung(cands, a.max_usd)
     if p is None:
         return None, "no 1-2c rung earns"
     if old is None and p["proj"] < a.bar:
         return None, f"under bar (${p['proj']:.2f} by its end)"
+    if old is not None and banked is not None and banked + p["proj"] < FLOOR_USD:   # THE $1 MINIMUM
+        best = banked + max(c["proj"] for c in cands)
+        p, _ = cs.floor_rung(cands, banked, hrs, FLOOR_USD, FLOOR_USD)
+        if p is None:
+            return None, f"cannot reach ${FLOOR_USD:g} by its stop (${best:.2f}, ${banked:.2f} of it so far)"
     stamp = now.strftime("%Y-%m-%dT%H:%MZ")
     e = {"side": p["side"], "px": int(p["px"]), "size": int(p["size"]), "stop": cs.zs(pr["end"]),
          "period_start": cs.zs(pr["start"]), "event": t.rsplit("-", 1)[0],
@@ -365,6 +378,8 @@ def run(a) -> int:
                     why[t] = f"inside its month's last {MONTH_STOP_DAYS:g} days"
                 elif ms is not None:
                     progs[t] = dict(progs[t], end=min(progs[t]["end"], ms), month_stop=ms)
+        # THE $1 MINIMUM reads each market's $ so far this period (the foot traffic trial only)
+        banked = cs.period_banked() if prof is PROFILES["ca"] and FLOOR_USD > 0 else {}
         held = cs.held_positions()
         if not held and listed:
             log("! the bot's positions (imm_state.json) unread: nothing written")
@@ -399,7 +414,7 @@ def run(a) -> int:
             mid = book_mid(ob, own.get(t, []))
             e, w = decide(t, listed, progs[t], ob, own.get(t, []), own_exact.get(t, []), foreign,
                           (held.get(t) or (0.0, None))[0], mid, now, a, imm.market_price_step(mk[t]),
-                          market=mk[t])
+                          market=mk[t], banked=cs.banked_for(banked, t, progs[t]["start"]))
             why[t] = w
             if e is not None:
                 L[t] = e

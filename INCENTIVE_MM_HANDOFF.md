@@ -12089,6 +12089,15 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Foot traffic longshot trial (R-261216-16):** $100 a market, was $50 (`CA_TRIAL_MAX_USD`; the trial's $300 stop unchanged), and every rung stops 7 days before the month its market measures ends (`ca_ft_trial.MONTH_STOP_DAYS`, 00:00 ET, held or not). The bot's own 9/24 rule (out 5 days before) stands behind it. On 432 settled markets the trades that would have hit a 1-2c longshot rung cost it $34 a day 14 to 7 days out, $100 a day 7 to 5 days out, $125 a day in the last 5. Off: `IMM_CA_TRIAL_MAX_USD=50`; `IMM_CA_TRIAL_MONTH_STOP_DAYS=0` (the lister's env, no restart).
 - **Tests:** test_incentive_mm `TestHomeFairBlend`, `TestFootTrafficTrial` and the snow-day, pilot-stop and precipitation-pull cases; test_ca_ft_trial; test_imm_limits_audit; test_send_cheap_report.
 
+## 2026-12-23 — Foot traffic trial: a rung that cannot earn Kalshi's $1 minimum by its stop leaves the list (Jack: "Yes", to "Should I pull any foot traffic rung that can't reach $1 before its stop?")
+
+- **Why:** Kalshi pays nothing on a market whose program period earns under $1. The month-end stop above cut December's periods to 2 of their 7 days, and the $1.10 bar tested new rungs only: 33 of the 38 listed rungs could not reach $1, with $2,620 at risk.
+- **The rule (`ca_ft_trial.FLOOR_USD`, in `decide`):** for a listed, unheld rung, the $ the bot's state has for this period (`cheap_scan.period_banked`) plus the modelled $ to its stop must reach $1 (`imm.PAYOUT_FLOOR_DOLLARS`, so it follows Kalshi's minimum when that drops). Else the smallest rung within $100 that does; else off the list, and it comes back only on the $1.10 bar.
+- **Not touched:** a rung whose period $ is unknown (never dropped blind); a held one (the trial's $300 stop counts the listed markets only); the longshot trial.
+- **Dry run 17:58Z on the live books:** 41 rungs, $3,245 if every one fills, to 9 rungs, $715.
+- **Off:** `IMM_CA_TRIAL_FLOOR_USD=0` in the launcher env (the lister reads it at its next 15-minute run). No bot restart either way: the bot hot-loads the list.
+- **Tests:** test_ca_ft_trial `test_a_listed_rung_must_reach_the_1_dollar_minimum`, `test_a_rung_short_of_the_1_dollar_minimum_leaves`; test_send_cheap_report (the trial email says the rule).
+
 ## 2026-12-23 — A candidate we are far net short is bought back in every state (Jack, on DeSantis: "shouldn't I be placing orders in the direction that unwinds the 7.5k at risk and beyond?", "Yes", then on the bids' cap: "no use the same caps as normal, like the lower of 40% or 3c")
 
 - **Before:** each state was judged alone. Net short 8,710 DeSantis YES over 32 states (-$6,980 if he sweeps, on a $7,500 limit), yet 17 flat states rested $8,155 of asks that added to it.

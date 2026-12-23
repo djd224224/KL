@@ -351,7 +351,8 @@ class TestTrialEmail(_Live):
         self.assertIn("the trial lists each program period ending by 12/31 (its list is empty from "
                       "01/01 05:00Z).", page)
         self.assertIn(f"at most ${imm.CA_TRIAL_MAX_USD:g} a market, each program period ending by the "
-                      "trial's end (12/31). Each rung stops 7 days before the month its market measures ends. "
+                      "trial's end (12/31). Each rung stops 7 days before the month its market measures ends, "
+                      "and leaves sooner if it cannot earn Kalshi's $1 minimum by then. "
                       "The bot stops every trial rung", rep.words()["intro"])
         with open(imm.ca_trial_path(), "w", encoding="utf-8") as fh:     # no stop: said so, no date
             json.dump({"markets": {}}, fh)

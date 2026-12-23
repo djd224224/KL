@@ -146,7 +146,8 @@ def words():
                           "otherwise sits out (mid outside 5-90c), for the liquidity rewards, at most "
                           f"${imm.CA_TRIAL_MAX_USD:g} a market, each program period ending by the trial's end"
                           + (f" ({last:%m/%d})" if last else "")
-                          + ". Each rung stops 7 days before the month its market measures ends. "
+                          + ". Each rung stops 7 days before the month its market measures ends, and "
+                          "leaves sooner if it cannot earn Kalshi's $1 minimum by then. "
                           "The bot stops every trial rung once the trial's markets hold $300 at cost."),
                 "list": ("run-logs\\incentive-mm\\ca_cheap_trial.json, rewritten every 15 min by ca_ft_trial.py "
                          "(task KL ca-ft-trial); IMM_CA_CHEAP_TRIAL=off or an empty list stops it, "
