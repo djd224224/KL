@@ -978,11 +978,19 @@ def get_nws_current_observation(city_name):
 
 # Iterate through cities and fetch data
 # def get_weatherunderground_forecast(lat, lon):
-def get_weatherunderground_forecast(city, coords):
-    """Fetch WU 5-day forecast for (lat, lon). Returns float (today/tomorrow
-    high) or 'N/A' after exhausting retries. Has 10s timeout and 3 retries
-    with exponential backoff to tolerate the ~01 CT WU maintenance window
-    that was causing 100% of those runs' WU fields to be NaN."""
+def get_weatherunderground_forecast(city, coords, target_date):
+    """Fetch WU 5-day forecast for (lat, lon). Returns float (the high of
+    target_date, 'YYYY-MM-DD', the market day) or 'N/A' after exhausting
+    retries. Has 10s timeout and 3 retries with exponential backoff to
+    tolerate the ~01 CT WU maintenance window that was causing 100% of those
+    runs' WU fields to be NaN.
+
+    The entry is matched on validTimeLocal, as low_temp_trading.py does, not
+    by index (Jack 2026-12-22: "Yes on both"): WU's list still starts with
+    YESTERDAY, its high null, for some hours after local midnight. The 04:02
+    CT run is 02:02-03:02 in Los Angeles, San Francisco, Seattle, Las Vegas,
+    San Diego, Phoenix and Denver, so index 0 was that null and those seven
+    cities traded on the NWS forecast alone."""
     API_KEY = "a828c2a178844147a8c2a17884a147a5"  # Weather Underground API Key
     lat, lon = coords
     URL = (f"https://api.weather.com/v3/wx/forecast/daily/5day"
@@ -1003,17 +1011,21 @@ def get_weatherunderground_forecast(city, coords):
                     _last_body = response.text[:200] if response.text else ""
                     time.sleep(1.5 * (_attempt + 1))
                     continue
-                if "temperatureMax" in data and isinstance(data["temperatureMax"], list):
-                    try:
-                        today_high = data["temperatureMax"][variable]
-                        if today_high is not None:
-                            return today_high
-                        _last_err = "temperatureMax[variable] is null"
-                    except IndexError:
-                        _last_err = f"temperatureMax array too short (len={len(data['temperatureMax'])}, want idx={variable})"
-                    _last_body = str(data.get("temperatureMax"))[:200]
+                highs = data.get("temperatureMax")
+                valid = data.get("validTimeLocal")
+                if isinstance(highs, list) and isinstance(valid, list):
+                    idx = next((i for i, vt in enumerate(valid)
+                                if isinstance(vt, str) and vt.startswith(target_date)), None)
+                    if idx is None:
+                        _last_err = f"target date {target_date} not in validTimeLocal"
+                        _last_body = str(valid[:3])[:200]
+                        break
+                    if idx < len(highs) and highs[idx] is not None:
+                        return highs[idx]
+                    _last_err = f"temperatureMax[{idx}] is null"
+                    _last_body = str(highs)[:200]
                 else:
-                    _last_err = "temperatureMax missing from response"
+                    _last_err = "temperatureMax / validTimeLocal missing from response"
                     _last_body = str(list(data.keys()))[:200]
                 # Data-shape failures don't benefit from retry — break out
                 break
@@ -1054,13 +1066,15 @@ run_date = datetime.now(central_tz).strftime('%Y-%m-%d %H:%M:%S')
 forecast_data = []
 
 for city, coords in cities.items():
+    # the market day this run trades
+    _market_day = (datetime.now(pytz.timezone('US/Central')) + timedelta(days=variable)).strftime('%Y-%m-%d')
     nws_temp = get_nws_forecast(*coords)
     # AccuWeather removed — API key expired (401 on all cities since March 2026)
-    weatherundergroud_temp = get_weatherunderground_forecast(city, coords)
+    weatherundergroud_temp = get_weatherunderground_forecast(city, coords, _market_day)
 
     forecast_data.append({
         "City": city,
-        "Forecast Date": (datetime.now(pytz.timezone('US/Central')) + timedelta(days=variable)).strftime('%Y-%m-%d'),
+        "Forecast Date": _market_day,
         "Run Date": run_date,
         "Weather Underground": weatherundergroud_temp,
         "NWS": nws_temp
@@ -2259,7 +2273,10 @@ MARKET_CASH_CAP_DOLLARS = float(os.environ.get("MARKET_CASH_CAP_DOLLARS", "175")
 
 # RAIN-DAY SIZING (Jack 2026-12-02: "Scale up to 1.25x on rainy day forecasts
 # in cities, scale down to 0.75x on dry forecast days in cities and report
-# results in 2 weeks"). A market whose run's NWS short forecast mentions rain
+# results in 2 weeks"); dry cut to 0.5x from the 2026-12-23 runs (Jack
+# 2026-12-22: "Also cut dry to .5 while keeping wet at 1.25"; Dec 2-21 dry
+# fills lost $163, -4.7c a contract).
+# A market whose run's NWS short forecast mentions rain
 # ('Is Wet': _WET_WORDS, per city and market day, the flag the sigma model
 # already uses) trades x WET_SIZE_MULT; every other market x DRY_SIZE_MULT.
 # The market's whole size scales -- every rung, its position cap and its
@@ -2271,7 +2288,7 @@ MARKET_CASH_CAP_DOLLARS = float(os.environ.get("MARKET_CASH_CAP_DOLLARS", "175")
 # (wx_size_mult). Repo variables KXHIGH_WET_SIZE_MULT / KXHIGH_DRY_SIZE_MULT
 # change it without a deploy; both 1.0 turns it off.
 WET_SIZE_MULT = float(os.environ.get("WET_SIZE_MULT", "1.25"))
-DRY_SIZE_MULT = float(os.environ.get("DRY_SIZE_MULT", "0.75"))
+DRY_SIZE_MULT = float(os.environ.get("DRY_SIZE_MULT", "0.5"))
 
 
 def wx_size_mult(is_wet):

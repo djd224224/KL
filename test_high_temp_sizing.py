@@ -174,9 +174,10 @@ def rain(env=None):
 
 class TestRainDaySizing(unittest.TestCase):
     """RAIN-DAY SIZING (Jack 2026-12-02: "Scale up to 1.25x on rainy day
-    forecasts in cities, scale down to 0.75x on dry forecast days in cities"):
-    a market whose run's NWS forecast mentions rain ('Is Wet') trades x1.25 --
-    rungs, position cap and cash cap -- and every other market x0.75."""
+    forecasts in cities, scale down to 0.75x on dry forecast days in cities";
+    2026-12-22: "Also cut dry to .5 while keeping wet at 1.25"): a market whose
+    run's NWS forecast mentions rain ('Is Wet') trades x1.25 -- rungs, position
+    cap and cash cap -- and every other market x0.5."""
 
     def src(self):
         with open(SRC, encoding="utf-8") as f:
@@ -187,18 +188,18 @@ class TestRainDaySizing(unittest.TestCase):
         start = s.index("for index, row in combined_table.iterrows():\n  ticker = row['market_ticker']")
         return s[start:s.index('print(f"TOTAL ORDERS PLACED: {orders_placed}")', start)]
 
-    def test_wet_x125_dry_x075_by_default_and_both_1_is_off(self):
+    def test_wet_x125_dry_x05_by_default_and_both_1_is_off(self):
         g = rain()
-        self.assertEqual((g["WET_SIZE_MULT"], g["DRY_SIZE_MULT"]), (1.25, 0.75))
+        self.assertEqual((g["WET_SIZE_MULT"], g["DRY_SIZE_MULT"]), (1.25, 0.5))
         self.assertEqual(g["wx_size_mult"](True), 1.25)
-        self.assertEqual(g["wx_size_mult"](False), 0.75)
+        self.assertEqual(g["wx_size_mult"](False), 0.5)
         off = rain({"WET_SIZE_MULT": "1.0", "DRY_SIZE_MULT": "1.0"})["wx_size_mult"]
         self.assertEqual((off(True), off(False)), (1.0, 1.0))
         self.assertEqual(rain({"DRY_SIZE_MULT": "-1"})["wx_size_mult"](False), 0.0)   # never negative
 
     def test_the_numbers_it_trades(self):
         # base 25 a rung, a 225 morning cap, the $175 cash cap
-        for mult, rung, cap, cash in ((1.25, 31, 281, 218.75), (0.75, 19, 169, 131.25)):
+        for mult, rung, cap, cash in ((1.25, 31, 281, 218.75), (0.5, 12, 112, 87.5)):
             self.assertEqual(max(1, int(round(25 * 1.0 * 1.0 * 1.0 * 1.0 * mult))), rung)
             self.assertEqual(int(round(225 * mult)), cap)
             self.assertAlmostEqual(175.0 * mult, cash)
@@ -232,7 +233,7 @@ class TestRainDaySizing(unittest.TestCase):
         with open(wf, encoding="utf-8") as f:
             y = f.read()
         self.assertIn("WET_SIZE_MULT: ${{ vars.KXHIGH_WET_SIZE_MULT || '1.25' }}", y)
-        self.assertIn("DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.75' }}", y)
+        self.assertIn("DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.5' }}", y)
 
 
 if __name__ == "__main__":

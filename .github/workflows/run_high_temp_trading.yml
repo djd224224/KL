@@ -124,12 +124,13 @@ jobs:
         # KXHIGH_MARKET_CASH_CAP_DOLLARS overrides it without a deploy.
         MARKET_CASH_CAP_DOLLARS: ${{ vars.KXHIGH_MARKET_CASH_CAP_DOLLARS || '175' }}
         # Rain-day sizing (Jack 2026-12-02: "Scale up to 1.25x on rainy day
-        # forecasts in cities, scale down to 0.75x on dry forecast days"): a
-        # market whose run's NWS forecast mentions rain trades x1.25 (rungs,
-        # position cap, cash cap), every other market x0.75. Repo variables
+        # forecasts in cities, scale down to 0.75x on dry forecast days"; dry
+        # 0.75 -> 0.5, Jack 2026-12-22: "Also cut dry to .5 while keeping wet
+        # at 1.25"): a market whose run's NWS forecast mentions rain trades
+        # x1.25 (rungs, position cap, cash cap), every other market x0.5. Repo variables
         # KXHIGH_WET_SIZE_MULT / KXHIGH_DRY_SIZE_MULT override; both 1.0 = off.
         WET_SIZE_MULT: ${{ vars.KXHIGH_WET_SIZE_MULT || '1.25' }}
-        DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.75' }}
+        DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.5' }}
         # Day-of cutoffs pinned to UTC (Jack 2026-12-02: "pin the cutoffs to
         # UTC now"): 14:05 UTC East + Louisville, 15:05 UTC the rest, all
         # year (09:05 / 10:05 CDT, 08:05 / 09:05 CST). Repo variable
