@@ -63,6 +63,7 @@ Every row carries `run_id` and `config_hash`.
 | `fair_hold_*.jsonl` | per pull | the orders pulled at once when a live-fair underlying stood aside whole (2026-11-15) |
 | `ws_cand_*.jsonl` | per candidate-breaker trip or held fill | one name's big fill pulling that name's side in every state (2026-11-15) |
 | `natnom_floor_*.jsonl` | when a market's re-price changes | state-primary rungs moved to the national nominee price (2026-11-16) |
+| `psp_fair_*.jsonl` | when a market's re-price changes | presidential state winner rungs moved to their fair (2026-12-22) |
 | `ws_group_*.jsonl` | per cross-event group-breaker trip or held fill | the group breaker's trips across events (2026-10-19) |
 | `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16) |
 | `comp_hedge_*.jsonl` | per lock job and its orders | the complement hedge's locks (2026-10-29) |
@@ -860,6 +861,18 @@ contracts).
 **Readers:** none of its rows. The review's data-health table checks a missing
 day against the bot log's "candidate breaker (on|dry):" lines (R-261126-06).
 `IMM_CAND_BREAKER=off` stops it; `dry` logs without pulling.
+
+### psp_fair (2026-12-22)
+
+Written by the presidential state fair (`_psp_note`; Jack 2026-12-22: "cross
+check again candidate likelihood to win the state primary, and the party
+likelihood to win the state to determine fair value"). A KXPRESSTATEPERSON YES
+bid rests at most `lo`, a YES ask at least `hi`. One row when what it re-prices
+on a market changes: `ts`, `mode`, `ticker`, `lo` / `hi` (YES cents; null = that
+side adds nothing), `why` (when either is null), `party`, `src` (primary /
+nominee / party -> [YES bid, YES ask]), `from` / `to` (the rungs before / after:
+side, price, contracts), `own_pos`. `IMM_PSP_FAIR=off` stops it; `dry` logs
+without re-pricing.
 
 ### natnom_floor (2026-11-16)
 
