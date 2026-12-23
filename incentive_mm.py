@@ -13211,8 +13211,14 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
         2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
     # US mpox / TB / cyclosporiasis cases in 2027 (2026-12-22)
+    # MPOX AT x3 (2026-12-23; Jack: "Yes", to "Want me to put mpox at 3x so it
+    # rests double what it did before?"): at x1 its strikes rode the yield size
+    # mode's x1.5 (yield_size_eligible), which no series with a family multiple
+    # takes, so x2 REPLACED that x1.5 -- 90 -> 120 a side overnight, ~1.33x.
+    # x3 = 2 x (x1 x 1.5): 180 a side overnight, 60 by day; position cap 450,
+    # event cap 3,000.
     "KXMPOXCOUNT-28JAN01": (
-        2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        3.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
     "KXTBCOUNT-28JAN01": (
         2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
