@@ -69,8 +69,8 @@ temporary worktree, runs the union of their test modules on the merged commit, a
 fast-forwards live main to it: one landing and one restart for all of them. A change whose merge
 conflicts, whose own modules fail there, or whose files are hand-edited in the live tree is held
 (exit 2, the reason printed); the rest land. One alone on top of main lands as its own sha, not
-re-tested. Every other landing waits while a batch holds the landing lock, so main can't move
-under it. Without --tests a bot change waits and races as before.
+re-tested (only load-checked). Every other landing waits while a batch holds the landing lock,
+so main can't move under it. Without --tests a bot change waits and races as before.
 
 THE BATCH PLAN (Jack 2026-12-12: "Do this task here: Fix kl_ship window batches running out of
 time"). The batch starts as early as the queue's tests need -- each module's longest of its last
@@ -89,6 +89,18 @@ TEST_S_DEFAULT). The guess priced 14 never-batched modules of the 12/15 toxic-fi
 holds: it waited 3 windows and was refused. A module is only timed when a batch runs it, so it never would
 have been. The time rides on the change's queue entry; a batch's own runs replace it. A module
 that fails or times out there refuses the land (exit 2), as a failure on the batch holds it.
+
+THE LOAD CHECK (Jack 2026-12-23: "Yes", to refusing code that fails its load check). Every landing
+that touches the bot first starts the bot's code, without running it: a child python in a worktree
+on that commit sets the launcher's env, imports incentive_mm and then each bot module the change
+touches. Until then a change that landed alone was never run at all by this tool, and the bot,
+which made the same check on its way out, cancelled its whole book and relaunched into the broken
+code until someone repaired it. Code that does not load is refused (exit 2) before it waits for
+the window or joins the queue, with the error and its line. The window batch checks the merged
+code once more (its tests reuse what that compiled); when that fails, change by change, so only
+the one that breaks it is held. Up to a minute when nothing is compiled yet. It is not a test: a
+change that loads can still be wrong. `land SHA --now REASON --no-load-check` lands without it,
+for a fix the check itself stands in the way of.
 
 THE SCAN. The repo is PUBLIC (github.com, origin). Before any push the range GitHub
 lacks is scanned: added lines for private-key blocks, cloud/API token shapes, long
@@ -127,6 +139,7 @@ Every land / push / watch writes one row to run-logs/ship/ship_log.jsonl."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -435,8 +448,9 @@ def change_files(repo: str, sha: str) -> Dict:
     touched = set(c["added"] + c["modified"] + c["deleted"])
     live = live_bot(repo)
     loaded = live_modules(live)
-    c["restart"] = restart_of(touched, bot_modules(repo, sha) | bot_modules(repo, head) | loaded,
-                              bool(live and live["module_watch"]), loaded)
+    mods = bot_modules(repo, sha) | bot_modules(repo, head) | loaded
+    c["bot_files"] = sorted(touched & ({BOT_SOURCE} | set(LAUNCHER_FILES) | mods))
+    c["restart"] = restart_of(touched, mods, bool(live and live["module_watch"]), loaded)
     return c
 
 
@@ -618,13 +632,65 @@ def check(repo: str, sha: str, allow_delete: bool = False, out: Out = print) -> 
     return EXIT_OK
 
 
+# THE LOAD CHECK (Jack 2026-12-23; the docstring's section). The last line is its proof: a module
+# that ends the process quietly (sys.exit at import) did not load either.
+LOAD_CHECK_CODE = """
+import importlib, sys
+names, sys.argv[1:] = sys.argv[1:], []
+try:
+    import imm_launcher_env as le
+except ModuleNotFoundError:
+    le = None
+if le:
+    le.apply(le.launcher_env())
+import incentive_mm
+for name in names:
+    importlib.import_module(name)
+print("THE BOT LOADS")
+"""
+LOAD_CHECK_TIMEOUT_S = 300    # measured 12/23: 46 s with nothing compiled on a busy box, 2 s after
+
+
+def run_load_check(wt: str, files: Iterable[str]) -> str:
+    """Does the bot's code in the worktree `wt` load, with its launcher's env? `files`: the bot
+    files the change touches (each module among them is imported too). "" when it does, else the
+    error and its line."""
+    mods = [f[:-3] for f in files if f.endswith(".py") and "/" not in f and f != BOT_SOURCE
+            and os.path.isfile(os.path.join(wt, f))]
+    try:
+        r = subprocess.run([sys.executable, "-c", LOAD_CHECK_CODE, *mods], cwd=wt,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=LOAD_CHECK_TIMEOUT_S, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    except subprocess.TimeoutExpired:
+        return f"it had not loaded after {LOAD_CHECK_TIMEOUT_S} s"
+    if r.returncode == 0 and "THE BOT LOADS" in (r.stdout or ""):
+        return ""
+    lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+    at = re.findall(r'File "([^"]+)", line ([0-9]+)', r.stderr or "")
+    return ((lines[-1][:300] if lines else f"it ended with exit code {r.returncode} and no error")
+            + (f" ({os.path.basename(at[-1][0])} line {at[-1][1]})" if at else ""))
+
+
+def load_problem(repo: str, sha: str, files: Iterable[str],
+                 load_check: Callable[[str, Iterable[str]], str], out: Out) -> List[str]:
+    """THE LOAD CHECK on one commit, in a worktree of its own: [] or what to refuse it with."""
+    out(f"load check: does the bot's code load on {sha[:7]}? (up to a minute)")
+    with sha_worktree(repo, sha) as wt:
+        why = load_check(wt, files)
+    if why:
+        return [f"the bot's code does not load on {sha[:7]}: {why}. Fix it, test again, land again"]
+    out("  it loads")
+    return []
+
+
 def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
          allow_delete: bool = False, restart: bool = True,
          clock: Callable[[], datetime] = now_utc, sleep: Callable[[float], None] = time.sleep,
          restart_runner: Optional[Callable[[str, bool, Out], int]] = None,
          ship_dir: Optional[str] = None, out: Out = print, tests=None,
          test_runner: Optional[Callable[[str, str], int]] = None, time_modules: bool = True,
-         time_runner: Optional[Callable[[str, str], int]] = None) -> int:
+         time_runner: Optional[Callable[[str, str], int]] = None,
+         load_check: Optional[Callable[[str, Iterable[str]], str]] = run_load_check) -> int:
     ship_dir = ship_dir or SHIP_DIR
     p = plan_landing(repo, sha, allow_delete)
     tests = parse_tests(tests)
@@ -636,6 +702,8 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                    "refused": problems, "waited_s": round(waited)}, ship_dir)
         return EXIT_REFUSED
 
+    if load_check is None and not now:
+        return refused(["--no-load-check goes with --now REASON: it is for a fix that cannot wait"])
     # THE WINDOW BATCH: a bot change with its test modules waits in the window's queue; main
     # having moved since it was tested is fine there (the batch merges and re-tests)
     if tests and not now and p["sha"]:
@@ -656,10 +724,17 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
             return _land_queued(repo, p, ch, tests, clock=clock, sleep=sleep, ship_dir=ship_dir,
                                 out=out, test_runner=runner, restart=restart,
                                 restart_runner=restart_runner, refused=refused,
-                                time_runner=(time_runner or runner) if time_modules else None)
+                                time_runner=(time_runner or runner) if time_modules else None,
+                                load_check=load_check)
     if p["problems"]:
         return refused(p["problems"])
     print_plan(p, out)
+    if p["restart"] != "none" and load_check is None:
+        out("--no-load-check: NOT checked that the bot's code loads")
+    elif p["restart"] != "none":
+        bad = load_problem(repo, p["sha"], p["bot_files"], load_check, out)
+        if bad:
+            return refused(bad)
     waited = 0.0
     if p["restart"] != "none" and now:
         out(f"--now: landing outside the window ({reason or 'no reason given'})")
@@ -688,7 +763,8 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                 out('tip: land a bot change with --tests "MODULES" to join the window\'s batch')
             return refused(p["problems"], waited)
         return _fast_forward(repo, p, waited=waited, now=now, reason=reason, restart=restart,
-                             restart_runner=restart_runner, clock=clock, ship_dir=ship_dir, out=out)
+                             restart_runner=restart_runner, clock=clock, ship_dir=ship_dir, out=out,
+                             extra={"load_check": False} if load_check is None else None)
     finally:
         lk.release()
 
@@ -755,6 +831,8 @@ def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, 
 #   exits 2 with the reason, and the rest land. A failing module's output tail is in the ship
 #   folder as batch_test_MODULE.txt.
 # - A change that alone sits on top of live main lands as its own sha, not re-tested.
+# - THE LOAD CHECK (12/23): each change's own code before it queues, then the merged code (change
+#   by change when that does not load, so only the one that breaks it is held).
 # - THE BATCH PLAN (12/12): it starts as early as its queue's tests need (BATCH_EARLIEST_MIN at
 #   the earliest, BATCH_START_MIN at the latest), planned on each module's measured time; and it
 #   takes the changes oldest first while their tests fit before minute 54 -- the rest wait for
@@ -772,7 +850,8 @@ def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, 
 BATCH_START_MIN = 45          # the latest the batch starts; earlier when its queue's tests need it
 BATCH_EARLIEST_MIN = 25       # ... but never before this minute
 BATCH_MARGIN = 1.25           # each module's planned time = its longest recent run x this
-BATCH_OVERHEAD_S = 60.0       # the batch's worktree, merges and landing checks
+BATCH_OVERHEAD_S = 60.0       # the batch's worktree, merges and landing checks (the load check
+                              # compiles what its first test of the bot would have)
 TEST_TIMES_FILE = "test_times.json"     # {module: [seconds of its last batch runs]}
 TEST_TIMES_KEEP = 5
 TEST_S_DEFAULT = 60.0         # a module no batch has run yet
@@ -1087,8 +1166,8 @@ def run_test_module(wt: str, module: str, log_dir: Optional[str] = None) -> int:
 
 
 def _time_worktree(repo: str, sha: str) -> str:
-    """A fresh folder for the pre-queue timing's worktree, beside the batch's (the tests find the
-    same files beside them). Timing worktrees a killed kl_ship left a day ago are removed."""
+    """A fresh folder for a worktree on one commit (sha_worktree), beside the batch's (the tests
+    find the same files beside them). Those worktrees a killed kl_ship left a day ago are removed."""
     d = os.path.join(repo, ".claude", "worktrees")
     os.makedirs(d, exist_ok=True)
     for name in os.listdir(d):
@@ -1106,6 +1185,24 @@ def _time_worktree(repo: str, sha: str) -> str:
     return os.path.join(d, f"{TIME_WORKTREE_PREFIX}{sha[:7]}-{os.getpid()}")
 
 
+@contextlib.contextmanager
+def sha_worktree(repo: str, sha: str):
+    """A fresh worktree on `sha`, gone afterwards (the load check's and the pre-queue timing's)."""
+    wt = _time_worktree(repo, sha)
+
+    def remove() -> None:
+        git(repo, "worktree", "remove", "--force", wt, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        git(repo, "worktree", "prune", check=False)
+    if os.path.lexists(wt):
+        remove()
+    git(repo, "worktree", "add", "--detach", "--quiet", wt, sha)
+    try:
+        yield wt
+    finally:
+        remove()
+
+
 def time_new_modules(repo: str, sha: str, tests: Sequence[str], times: Dict[str, List[float]], *,
                      clock: Callable[[], datetime], runner: Callable[[str, str], int],
                      out: Out) -> Tuple[Dict[str, float], List[str]]:
@@ -1118,15 +1215,9 @@ def time_new_modules(repo: str, sha: str, tests: Sequence[str], times: Dict[str,
     failed: List[str] = []
     if not new:
         return secs, failed
-    wt = _time_worktree(repo, sha)
-    if os.path.lexists(wt):
-        git(repo, "worktree", "remove", "--force", wt, check=False)
-        shutil.rmtree(wt, ignore_errors=True)
-        git(repo, "worktree", "prune", check=False)
     out(f"timing {len(new)} module(s) no batch has run yet (the plan can only guess them), "
         f"on {sha[:7]}'s own code, one at a time:")
-    git(repo, "worktree", "add", "--detach", "--quiet", wt, sha)
-    try:
+    with sha_worktree(repo, sha) as wt:
         for m in new:
             t1 = clock()
             rc = runner(wt, m)
@@ -1134,10 +1225,6 @@ def time_new_modules(repo: str, sha: str, tests: Sequence[str], times: Dict[str,
             if rc != 0:
                 failed.append(f"{m} (exit {rc}{', timed out' if rc == 124 else ''})")
             out(f"  {m}: {secs[m]:.0f} s" + ("" if rc == 0 else f", FAILED (exit {rc})"))
-    finally:
-        git(repo, "worktree", "remove", "--force", wt, check=False)
-        shutil.rmtree(wt, ignore_errors=True)
-        git(repo, "worktree", "prune", check=False)
     guess = plan_secs(tests, times)
     timed = plan_secs(tests, plan_times([{"secs": secs}], times))
     out(f"  its own {len(tests)} module(s) plan at ~{timed / 60:.0f} min "
@@ -1160,16 +1247,24 @@ def _batch_worktree(repo: str) -> str:
 
 
 def build_batch(repo: str, entries: List[Dict], *, clock: Callable[[], datetime],
-                deadline: datetime, test_runner: Callable[[str, str], int], out: Out) -> Dict:
+                deadline: datetime, test_runner: Callable[[str, str], int], out: Out,
+                load_check: Callable[[str, Iterable[str]], str] = run_load_check) -> Dict:
     """Merge `entries` ({"sha", "tests"}) onto live main in order in a temporary worktree and
     test the result. {"sha": the commit to land or None, "base", "included": [entries],
     "held": {sha: why}, "late": out of time, "tested": [modules]}. Live main is not touched.
     A failing module holds the latest-queued change that lists it, and the rest is tested
-    again (a module two changes list fails for one of them, mostly the newer)."""
+    again (a module two changes list fails for one of them, mostly the newer). THE LOAD CHECK
+    runs once on the merged code; when that does not load, the merges are made again with the
+    check after each, and a change that breaks it is held."""
     base = rev(repo, "HEAD")
     held: Dict[str, str] = {}
     res: Dict = {"sha": None, "base": base, "included": [], "held": held, "late": False, "tested": []}
+    files = {e["sha"]: change_files(repo, e["sha"])["bot_files"] for e in entries}
     wt = _batch_worktree(repo)
+
+    def loads(es: List[Dict]) -> str:
+        return load_check(wt, sorted({f for e in es for f in files[e["sha"]]}))
+    check_each = False                  # the merged code did not load: which change breaks it
     git(repo, "worktree", "add", "--detach", "--quiet", wt, base)
     try:
         while True:
@@ -1178,24 +1273,40 @@ def build_batch(repo: str, entries: List[Dict], *, clock: Callable[[], datetime]
             for e in entries:
                 if e["sha"] in held:
                     continue
+                before = rev(wt, "HEAD")
                 if not included and is_ancestor(repo, base, e["sha"]):
                     r = git(wt, "merge", "--ff-only", "--quiet", e["sha"], check=False)
                 else:
                     r = git(wt, "merge", "--no-ff", "--no-edit", "--quiet", "-m",
                             f"kl_ship window batch: merge {e['sha'][:7]}", e["sha"], check=False)
+                onto = f"live main {base[:7]}" + "".join(f" + {x['sha'][:7]}" for x in included)
                 if r.returncode != 0:
                     git(wt, "merge", "--abort", check=False)
                     git(wt, "reset", "--hard", "--quiet", "HEAD", check=False)
-                    onto = f"live main {base[:7]}" + "".join(f" + {x['sha'][:7]}" for x in included)
                     held[e["sha"]] = (f"its merge onto {onto} conflicts: merge main into the change, "
                                       f"test again, land again")
+                    continue
+                why = loads(included + [e]) if check_each else ""
+                if why:
+                    git(wt, "reset", "--hard", "--quiet", before)
+                    held[e["sha"]] = (f"the bot's code does not load with it merged onto {onto}: {why}. "
+                                      f"Merge main into the change, fix it, test again, land again")
+                    out(f"window batch: holding {e['sha'][:7]}: the bot's code does not load with it")
                     continue
                 included.append(e)
             res["included"], res["tested"] = included, []
             if not included:
                 return res
             sha = rev(wt, "HEAD")
-            if len(included) == 1 and sha == included[0]["sha"]:
+            alone = len(included) == 1 and sha == included[0]["sha"]
+            # alone on main it is the commit its own check saw before it queued ("load_checked")
+            if not check_each and not (alone and included[0].get("load_checked")):
+                why = loads(included)
+                if why:
+                    out(f"window batch: {sha[:7]} does not load ({why}): merging again, a check each")
+                    check_each = True
+                    continue
+            if alone:
                 res["sha"] = sha                    # one change on top of main: its own tested sha
                 return res
             mods: List[str] = []
@@ -1234,8 +1345,8 @@ def build_batch(repo: str, entries: List[Dict], *, clock: Callable[[], datetime]
 
 
 def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callable[[float], None],
-                     ship_dir: str, out: Out, test_runner: Callable[[str, str], int],
-                     restart_runner) -> None:
+                     ship_dir: str, out: Out, test_runner: Callable[[str, str], int], restart_runner,
+                     load_check: Callable[[str, Iterable[str]], str] = run_load_check) -> None:
     """The batch for this hour's window, by the process holding the batch lock: every queued
     change whose kl_ship still waits, merged, tested, landed as one at minute 50. Writes each
     change's outcome to the queue for its waiting process."""
@@ -1316,7 +1427,7 @@ def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callabl
             pre[e["sha"]] = "; ".join(bad) + ": commit or undo that edit, then land again"
     rest = [e for e in entries if e["sha"] not in pre]
     res = (build_batch(repo, rest, clock=clock, deadline=window_end(t0), test_runner=timed_runner,
-                       out=out) if rest else
+                       out=out, load_check=load_check) if rest else
            {"sha": None, "base": head, "included": [], "held": {}, "late": False, "tested": []})
     held = {**pre, **res["held"]}
     if held:
@@ -1374,8 +1485,8 @@ def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callabl
 
 
 def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep, ship_dir: str,
-                 out: Out, test_runner, restart: bool, restart_runner, refused,
-                 time_runner=None) -> int:
+                 out: Out, test_runner, restart: bool, restart_runner, refused, time_runner=None,
+                 load_check: Callable[[str, Iterable[str]], str] = run_load_check) -> int:
     """A bot change with --tests: queue it for the window's batch and wait for its outcome,
     building the batch itself when it is the first waiting process to take the batch lock."""
     full = p["sha"]
@@ -1389,6 +1500,9 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
     ws = wave_skill_line(wave_skill_check(repo, ch["base"], full,
                                           ch["added"] + ch["modified"] + ch["deleted"]))
     try:
+        bad = load_problem(repo, full, ch["bot_files"], load_check, out)
+        if bad:
+            return refused(bad, (clock() - t0).total_seconds())
         # TIMING NEW MODULES (Jack 2026-12-15: "a"): the modules no batch has run, on its own code
         secs: Dict[str, float] = {}
         if time_runner is not None:
@@ -1402,7 +1516,7 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
 
         def put(q: Dict) -> None:
             q["entries"] = [x for x in q["entries"] if x["sha"] != full]
-            e = {"sha": full, "tests": tests, "restart": restart,
+            e = {"sha": full, "tests": tests, "restart": restart, "load_checked": True,
                  "at": t_q.isoformat(timespec="seconds")}
             if secs:
                 e["secs"] = secs
@@ -1453,7 +1567,8 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
                                 f"own now, if the window has the time (else next hour)")
                         try:
                             run_window_batch(repo, clock=clock, sleep=sleep, ship_dir=ship_dir, out=out,
-                                             test_runner=test_runner, restart_runner=restart_runner)
+                                             test_runner=test_runner, restart_runner=restart_runner,
+                                             load_check=load_check)
                         finally:
                             bl.release()
                         continue
@@ -1791,6 +1906,32 @@ def find_restart(repo: str, status_dir: str, sha: str, since: datetime,
     return None
 
 
+# the bot's own line when code on disk fails its load check and it stays on the code it runs
+# (incentive_mm.py, STAY_ON_BAD_CODE)
+STAYED_MARK = "NEW CODE DOES NOT LOAD"
+LOG_TAIL_BYTES = 4_000_000
+
+
+def stayed_on_old_code(status_dir: str, since: datetime, until: datetime) -> str:
+    """The bot's last line at/after `since` saying it did not take the code on disk, or ""."""
+    found = ""
+    day = since.astimezone(timezone.utc).date()
+    while day <= until.astimezone(timezone.utc).date():
+        try:
+            with open(os.path.join(status_dir, f"incentive-mm-{day.isoformat()}.log"), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - LOG_TAIL_BYTES))
+                for raw in f:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    m = _BOT_TS_RE.match(line) if STAYED_MARK in line else None
+                    if m and datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(
+                            tzinfo=timezone.utc) >= since:
+                        found = line
+        except OSError:
+            pass
+        day += timedelta(days=1)
+    return found
+
+
 def bot_log_since(status_dir: str, start: datetime, prelude: bool = True,
                   before_h: float = 3.0, until: Optional[datetime] = None
                   ) -> Tuple[Dict[str, List[str]], Dict[str, int], set]:
@@ -1963,9 +2104,15 @@ def watch(repo: str, sha: str, *, since: Optional[datetime] = None, minutes: flo
         out(f"waiting for the bot to start on {full[:7]} (since {since:%H:%M:%S}Z, up to {minutes:g} min)")
         while True:
             rec = find_restart(repo, sd, full, since, until=clock())
-            if rec or clock() >= deadline:
+            stayed = "" if rec else stayed_on_old_code(sd, since, clock())
+            if rec or stayed or clock() >= deadline:
                 break
             sleep(20.0)
+        if stayed:
+            out(f"PROBLEM: the bot did not take {full[:7]}: it keeps quoting on the code it ran "
+                f"before: {stayed[:600]}")
+            write_row({"step": "watch", "ok": False, "sha": full, "stayed": stayed[:600]}, ship_dir)
+            return EXIT_FAILED
         if not rec:
             out(f"TIMEOUT: no bot start on {full[:7]} or later since {since:%Y-%m-%d %H:%M}Z")
             write_row({"step": "watch", "ok": False, "sha": full, "timeout": True}, ship_dir)
@@ -2028,6 +2175,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     la.add_argument("sha")
     la.add_argument("--now", metavar="REASON", help="skip the landing window, and say why")
     la.add_argument("--allow-delete", action="store_true")
+    la.add_argument("--no-load-check", action="store_true",
+                    help="with --now: land without checking that the bot's code loads")
     la.add_argument("--no-restart", action="store_true")
     la.add_argument("--tests", metavar="MODULES",
                     help="a bot change's test modules (space or comma separated): it joins the "
@@ -2060,7 +2209,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if a.cmd == "land":
             return land(repo, a.sha, now=a.now is not None, reason=a.now or "",
                         allow_delete=a.allow_delete, restart=not a.no_restart, ship_dir=ship_dir,
-                        tests=a.tests)
+                        tests=a.tests, load_check=None if a.no_load_check else run_load_check)
         if a.cmd == "queue":
             return show_queue(ship_dir)
         if a.cmd == "scan":

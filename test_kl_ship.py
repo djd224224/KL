@@ -117,9 +117,15 @@ class Base(unittest.TestCase):
         self.repo = Repo(self.tmp, self.autocrlf)
         self.ship = os.path.join(self.tmp, "ship")
         self.lines = []
+        self.checked = []                   # (commit, bot files) of each load check
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def loads_ok(self, wt, files):
+        """THE LOAD CHECK's stand-in; LoadCheckTests and BatchLoadCheckTests run the real one."""
+        self.checked.append((sh(wt, "rev-parse", "HEAD"), sorted(files)))
+        return ""
 
     def out(self, s):
         self.lines.append(s)
@@ -394,10 +400,11 @@ class CrlfPlanTests(Base):
         self.assertEqual(kl_ship.plan_landing(self.repo.live, sha)["problems"], [])
 
 
-class LandTests(Base):
+class LandBase(Base):
     def land(self, sha, clock=None, **kw):
         clock = clock or Clock(datetime(2026, 12, 6, 23, 51, tzinfo=timezone.utc))
         kw.setdefault("restart_runner", self.runner)
+        kw.setdefault("load_check", self.loads_ok)
         return kl_ship.land(self.repo.live, sha, clock=clock.now, sleep=clock.sleep,
                             ship_dir=self.ship, out=self.out, **kw)
 
@@ -413,6 +420,8 @@ class LandTests(Base):
     def rows(self):
         return kl_ship.read_rows(self.ship)
 
+
+class LandTests(LandBase):
     def test_tool_change_lands_at_once_and_keeps_other_dirt(self):
         sha = self.repo.change({"tool.py": "Z = 4\n"})
         write(self.repo.live, "notes.md", "edited by hand\n")
@@ -584,6 +593,115 @@ class LandTests(Base):
         self.assertEqual(self.repo.head() == sha, False)
 
 
+class LoadCheckTests(LandBase):
+    """THE LOAD CHECK (Jack 2026-12-23), the real one: a child python loads the fake repo's bot."""
+    OUTSIDE = datetime(2026, 12, 6, 23, 10, tzinfo=timezone.utc)
+
+    def land(self, sha, clock=None, **kw):
+        self.clock = clock or Clock(self.OUTSIDE)
+        kw.setdefault("load_check", kl_ship.run_load_check)
+        return super().land(sha, self.clock, **kw)
+
+    def refuses(self, sha, *words, **kw):
+        before = self.repo.head()
+        self.assertEqual(self.land(sha, **kw), kl_ship.EXIT_REFUSED, self.text())
+        self.assertEqual(self.repo.head(), before)
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(self.clock.slept, 0)           # said at once, not after the window's wait
+        row = self.rows()[-1]
+        self.assertFalse(row["ok"])
+        self.assertIn("does not load", row["refused"][0])
+        for w in words:
+            self.assertIn(w, row["refused"][0])
+        self.assertNotIn("kl-ship-time", sh(self.repo.live, "worktree", "list"))
+
+    def test_a_syntax_error_is_refused_with_its_line(self):
+        self.refuses(self.repo.change({"incentive_mm.py": "X = 1\nY = (2\n"}),
+                     "SyntaxError", "incentive_mm.py line 2")
+
+    def test_an_error_while_loading_is_refused_with_its_line(self):
+        self.refuses(self.repo.change({"incentive_mm.py": "import os\nX = NOT_DEFINED\n"}),
+                     "NameError", "NOT_DEFINED", "incentive_mm.py line 2")
+
+    def test_now_is_checked_too(self):
+        self.refuses(self.repo.change({"incentive_mm.py": "X = NOT_DEFINED\n"}), "NameError",
+                     now=True, reason="a fix")
+
+    def test_a_changed_module_the_bot_only_imports_later_is_checked(self):
+        # imm_lazy is imported inside a function: importing incentive_mm alone passes
+        self.refuses(self.repo.change({"imm_lazy.py": "def g(:\n    return 1\n"}),
+                     "SyntaxError", "imm_lazy.py line 1")
+
+    def test_a_deleted_module_the_bot_still_imports_is_refused(self):
+        self.refuses(self.repo.change(deletes=("imm_helper.py",)), "ModuleNotFoundError",
+                     "imm_helper", allow_delete=True)
+
+    def test_a_deleted_module_nothing_imports_any_more_lands(self):
+        sha = self.repo.change({"incentive_mm.py": "import os\n"}, deletes=("imm_helper.py",))
+        self.assertEqual(self.land(sha, allow_delete=True), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), sha)
+
+    def test_a_module_that_ends_the_process_quietly_did_not_load(self):
+        self.refuses(self.repo.change({"incentive_mm.py": "import sys\nsys.exit(0)\n"}),
+                     "exit code 0")
+
+    def test_code_that_never_finishes_loading_is_refused(self):
+        sha = self.repo.change({"incentive_mm.py": "import time\ntime.sleep(60)\n"})
+        with mock.patch.object(kl_ship, "LOAD_CHECK_TIMEOUT_S", 2):
+            self.refuses(sha, "had not loaded after 2 s")
+
+    def test_the_launchers_env_is_the_bots(self):
+        # the live reader on the change's own launcher: a value the bot cannot read is refused
+        with open(os.path.join(os.path.dirname(os.path.abspath(kl_ship.__file__)),
+                               "imm_launcher_env.py"), encoding="utf-8") as f:
+            reader = f.read()
+        base = {"imm_launcher_env.py": reader,
+                "incentive_mm.py": "import os\nX = float(os.environ['IMM_TEST_LOAD_X'])\n"}
+        self.refuses(self.repo.change({**base, "run_incentive_mm.ps1":
+                                       '$env:IMM_TEST_LOAD_X = "1.2.3"\n'}), "ValueError", "1.2.3")
+        sha = self.repo.change({**base, "run_incentive_mm.ps1": '$env:IMM_TEST_LOAD_X = "1.2"\n'})
+        self.assertEqual(self.land(sha), kl_ship.EXIT_OK, self.text())
+
+    def test_code_that_loads_lands_and_the_change_is_what_was_checked(self):
+        sha = self.repo.change({"incentive_mm.py": "import imm_helper\nX = imm_helper.Y + 1\n"})
+        self.assertEqual(self.land(sha), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), sha)
+        self.assertGreater(self.clock.slept, 0)
+        self.assertIn("it loads", self.text())
+        self.assertNotIn("load_check", self.rows()[-1])
+
+    def test_a_change_the_bot_does_not_load_is_not_checked(self):
+        sha = self.repo.change({"tool.py": "def broken(:\n"})
+        self.assertEqual(self.land(sha, load_check=self.loads_ok), kl_ship.EXIT_OK)
+        self.assertEqual(self.checked, [])
+        self.assertNotIn("load check", self.text())
+
+    def test_every_kind_of_bot_change_is_checked_once(self):
+        for f, txt in (("imm_helper.py", "Y = 3\n"), ("run_incentive_mm.ps1", "$env:IMM_X = '2'\n"),
+                       ("incentive_mm.py", "X = 2\n")):
+            self.checked = []
+            sha = self.repo.change({f: txt})
+            self.assertEqual(self.land(sha, load_check=self.loads_ok), kl_ship.EXIT_OK)
+            self.assertEqual(self.checked, [(sha, [f])])
+
+    def test_the_way_past_it_needs_now_and_is_logged(self):
+        sha = self.repo.change({"incentive_mm.py": "X = NOT_DEFINED\n"})
+        self.assertEqual(self.land(sha, load_check=None), kl_ship.EXIT_REFUSED)
+        self.assertIn("--no-load-check goes with --now", self.rows()[-1]["refused"][0])
+        self.assertEqual(self.land(sha, load_check=None, now=True, reason="the check is broken"),
+                         kl_ship.EXIT_OK)
+        self.assertEqual(self.repo.head(), sha)
+        self.assertIs(self.rows()[-1]["load_check"], False)
+        self.assertIn("NOT checked", self.text())
+
+    def test_the_command_line(self):
+        with mock.patch.object(kl_ship, "land", return_value=0) as land:
+            kl_ship.main(["--repo", self.repo.live, "land", "abc"])
+            self.assertIs(land.call_args.kwargs["load_check"], kl_ship.run_load_check)
+            kl_ship.main(["--repo", self.repo.live, "land", "abc", "--now", "why", "--no-load-check"])
+            self.assertIsNone(land.call_args.kwargs["load_check"])
+
+
 class WaveSkillTests(Base):
     """Jack 2026-12-09: warn when a landing changes wave code but not the market-wave
     skill. A warning only: the landing goes ahead."""
@@ -600,7 +718,8 @@ class WaveSkillTests(Base):
         self.lines = []
         clock = Clock(self.OUTSIDE)
         rc = kl_ship.land(self.repo.live, sha, clock=clock.now, sleep=clock.sleep,
-                          restart_runner=lambda r, t, o: 0, ship_dir=self.ship, out=self.out)
+                          restart_runner=lambda r, t, o: 0, ship_dir=self.ship, out=self.out,
+                          load_check=self.loads_ok)
         return rc, list(self.lines)
 
     def warned(self, lines):
@@ -791,7 +910,7 @@ class PushTests(Base):
     def land_now(self, files):
         sha = self.repo.change(files)
         rc = kl_ship.land(self.repo.live, sha, now=True, reason="test", ship_dir=self.ship,
-                          out=self.out, restart_runner=lambda *a: 0)
+                          out=self.out, restart_runner=lambda *a: 0, load_check=self.loads_ok)
         self.assertEqual(rc, kl_ship.EXIT_OK)
         return sha
 
@@ -925,6 +1044,22 @@ class WatchTests(Base):
         clock = Clock(datetime(2026, 12, 6, 23, 59, tzinfo=timezone.utc))
         self.assertEqual(self.watch(clock, minutes=5), kl_ship.EXIT_TIMEOUT)
         self.assertFalse(kl_ship.read_rows(self.ship)[-1]["ok"])
+
+    def test_a_bot_that_stayed_on_its_old_code_is_said_at_once(self):
+        # incentive_mm's STAY_ON_BAD_CODE: no start will come, so the watch does not wait for one
+        self.log(["2026-12-06 23:20:00Z [IMM] ! NEW CODE DOES NOT LOAD (imm_old.py): an older one",
+                  "2026-12-06 23:53:10Z [IMM] ! NEW CODE DOES NOT LOAD (incentive_mm.py): NameError"])
+        clock = Clock(datetime(2026, 12, 6, 23, 53, tzinfo=timezone.utc))
+        self.assertEqual(self.watch(clock), kl_ship.EXIT_FAILED)
+        self.assertLess(clock.slept, 60)
+        self.assertIn("keeps quoting on the code it ran before", self.text())
+        self.assertIn("(incentive_mm.py): NameError", self.text())
+        self.assertIn("(incentive_mm.py)", kl_ship.read_rows(self.ship)[-1]["stayed"])
+
+    def test_an_older_stay_line_is_not_this_landings(self):
+        self.log(["2026-12-06 23:20:00Z [IMM] ! NEW CODE DOES NOT LOAD (imm_old.py): an older one"])
+        clock = Clock(datetime(2026, 12, 6, 23, 53, tzinfo=timezone.utc))
+        self.assertEqual(self.watch(clock, minutes=5), kl_ship.EXIT_TIMEOUT)
 
     def test_new_warning_kind_is_listed_not_failed(self):
         self.history(self.sha[:7], self.start)
@@ -1067,7 +1202,7 @@ class FileLockTests(unittest.TestCase):
         self.assertFalse(kl_ship.FileLock(self.path).held_elsewhere())
 
 
-class BatchTests(Base):
+class BatchBase(Base):
     """THE WINDOW BATCH. One land() runs in this process; other sessions' waiting kl_ships
     are queue entries whose wait lock this test holds."""
 
@@ -1107,6 +1242,7 @@ class BatchTests(Base):
         kw.setdefault("restart_runner", self.runner)
         kw.setdefault("test_runner", self.fake_tests)
         kw.setdefault("time_modules", False)            # the timing tests turn it on
+        kw.setdefault("load_check", self.loads_ok)
         return kl_ship.land(self.repo.live, sha, clock=self.clock.now, sleep=self.clock.sleep,
                             ship_dir=self.ship, out=self.out, tests=tests, **kw)
 
@@ -1133,6 +1269,8 @@ class BatchTests(Base):
     def contains(self, sha):
         return kl_ship.is_ancestor(self.repo.live, sha, self.repo.head())
 
+
+class BatchTests(BatchBase):
     # ------------------------------------------------------------ the batch lands as one
 
     def test_two_bot_changes_land_as_one_tested_batch(self):
@@ -1646,6 +1784,77 @@ class BatchTests(Base):
         sha = self.repo.change({"incentive_mm.py": "X = 2\n"})
         self.assertEqual(kl_ship.check(self.repo.live, sha, out=self.out), kl_ship.EXIT_OK)
         self.assertIn('--tests "MODULES"', self.text())
+
+
+class BatchLoadCheckTests(BatchBase):
+    """THE LOAD CHECK in the window's batch (Jack 2026-12-23)."""
+    REAL = staticmethod(kl_ship.run_load_check)
+
+    def counted(self, wt, files):
+        self.loads_ok(wt, files)
+        return kl_ship.run_load_check(wt, files)
+
+    def test_a_change_that_does_not_load_never_queues(self):
+        a = self.repo.change({"incentive_mm.py": "X = NOT_DEFINED\n"})
+        self.assertEqual(self.land(a, load_check=self.REAL), kl_ship.EXIT_REFUSED)
+        self.assertIn("NameError", self.rows()[-1]["refused"][0])
+        self.assertEqual(self.queue()["entries"], [])
+        self.assertEqual(self.clock.slept, 0)
+
+    def test_the_merged_code_is_checked_once(self):
+        b = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b)
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.checked, [(a, ["imm_helper.py"]),
+                                        (self.repo.head(), ["imm_helper.py", "imm_lazy.py"])])
+
+    def test_alone_on_main_it_is_not_checked_again(self):
+        a = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.checked, [(a, ["incentive_mm.py"])])
+
+    def test_alone_on_main_but_queued_by_an_older_kl_ship_it_is_checked(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        res = kl_ship.build_batch(self.repo.live, [{"sha": a, "tests": ["test_a"]}],
+                                  clock=self.clock.now, deadline=self.clock.t + timedelta(hours=1),
+                                  test_runner=self.fake_tests, out=self.out, load_check=self.loads_ok)
+        self.assertEqual(res["sha"], a)
+        self.assertEqual(self.checked, [(a, ["imm_helper.py"])])
+
+    def test_two_changes_that_load_alone_but_not_together(self):
+        # b takes Y away, a starts to use it: git merges them cleanly
+        b = self.repo.change({"imm_helper.py": "W = 2\n"})
+        a = self.repo.change({"incentive_mm.py": "import imm_helper\nX = imm_helper.Y\n"})
+        c = self.repo.change({"imm_lazy.py": "def g():\n    return 3\n"})
+        self.other_waiter(b)
+        self.other_waiter(c)
+        self.assertEqual(self.land(a, load_check=self.counted), kl_ship.EXIT_REFUSED, self.text())
+        self.assertTrue(self.contains(b) and self.contains(c))
+        self.assertFalse(self.contains(a))
+        why = self.queue()["outcomes"][a]["why"]
+        self.assertIn("does not load with it merged", why)
+        self.assertIn("AttributeError", why)
+        self.assertIn("incentive_mm.py line 2", why)
+        self.assertTrue(self.queue()["outcomes"][b]["ok"] and self.queue()["outcomes"][c]["ok"])
+        self.assertEqual([m for m, _ in self.ran], ["test_b"])     # no test ran on the broken merge
+        # a's own, the whole, then one after each merge: b, c, a
+        self.assertEqual(len(self.checked), 5)
+        self.assertNotIn("kl-ship", sh(self.repo.live, "worktree", "list"))
+
+    def test_the_one_in_the_middle_is_held_and_the_rest_land(self):
+        b = self.repo.change({"imm_helper.py": "W = 2\n"})
+        a = self.repo.change({"incentive_mm.py": "import imm_helper\nX = imm_helper.Y\n"})
+        c = self.repo.change({"imm_lazy.py": "def g():\n    return 3\n"})
+        entries = [{"sha": x, "tests": ["test_b"]} for x in (b, a, c)]
+        res = kl_ship.build_batch(self.repo.live, entries, clock=self.clock.now,
+                                  deadline=self.clock.t + timedelta(hours=1),
+                                  test_runner=self.fake_tests, out=self.out, load_check=self.REAL)
+        self.assertEqual(list(res["held"]), [a])
+        self.assertEqual([e["sha"] for e in res["included"]], [b, c])
+        self.assertTrue(kl_ship.is_ancestor(self.repo.live, b, res["sha"]))
+        self.assertTrue(kl_ship.is_ancestor(self.repo.live, c, res["sha"]))
+        self.assertFalse(kl_ship.is_ancestor(self.repo.live, a, res["sha"]))
 
 
 if __name__ == "__main__":
