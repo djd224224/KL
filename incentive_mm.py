@@ -41117,15 +41117,22 @@ def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[fl
 # $103,364 (3 states no bid) and Warnock (RWAR) $93,058 (2 no bid); Buttigieg and Beshear
 # had been over until their giants were listed at $1.5k.
 #
+# RAISED TO $150,000 (Jack 2026-12-22: "can raise to 150k", of the $100k), the evening
+# a person's primary and state-winner bids began to count together (CAND_LINK_SERIES).
+# Largest name at 02:25Z 12/23: Harris / Shapiro at $70.6k; largest since 12/13: $96.6k
+# (Buttigieg 12/17; the risk daemon's reads, past flat). The wave tune's name room goes
+# with it ($145k). The risk daemon's limit 5 stays at $100k / $125k: its lines are Jack's.
+#
 # Knobs:
 #   * IMM_NAME_BID_CAP: "on" (default), "dry" (logged, nothing cut), "off".
-#   * IMM_NAME_BID_CAP_USD: the cap, default 100000 (1500 from 11/16 to 11/17,
+#   * IMM_NAME_BID_CAP_USD: the cap, default 150000 (1500 from 11/16 to 11/17,
 #     5000 from 11/17 to 11/18, 13000 from 11/18 to 11/19, 20000 from 11/19 to 11/27,
-#     50000 from 11/27 to 12/04, 75000 on 12/04 until the 2028 wave's $1.5k listings).
+#     50000 from 11/27 to 12/04, 75000 on 12/04 until the 2028 wave's $1.5k listings,
+#     100000 from 12/04 to 12/22).
 NAME_BID_CAP_MODE = os.environ.get("IMM_NAME_BID_CAP", "on").strip().lower()
 if NAME_BID_CAP_MODE not in ("on", "dry", "off"):
     NAME_BID_CAP_MODE = "on"
-NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 100000.0))
+NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 150000.0))
 
 
 def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],

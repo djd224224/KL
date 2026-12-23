@@ -61800,7 +61800,7 @@ class TestNameBidCap(unittest.TestCase):
         # 2026-12-04: "increase from $75k to $100k" (KHAR $103k, RWAR $93k wanted)
         if "IMM_NAME_BID_CAP_USD" in os.environ:
             self.skipTest("IMM_NAME_BID_CAP_USD set in this environment")
-        self.assertEqual(imm.NAME_BID_CAP_USD, 100000.0)
+        self.assertEqual(imm.NAME_BID_CAP_USD, 150000.0)       # "can raise to 150k" (12/22)
         self.assertEqual(imm.NAME_BID_CAP_MODE, "on")
 
     def test_the_cap_keeps_the_best_states_and_trims_the_boundary(self):
