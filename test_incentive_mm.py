@@ -313,6 +313,9 @@ def setUpModule():
     # turns both on
     imm.HOME_NEAR_SIZE_MULT = 1.0
     imm.HOME_NEAR_FOLLOW_BOOK = False
+    # ...and THE HOME FAIR LEANS TO THE BOOK (2026-12-23): the same fixtures'
+    # caps are the model's; TestHomeFairBlend turns it on
+    imm.HOME_FAIR_BLEND = 0.0
     # ...and THE NEW MONTH'S FIRST HOURS (2026-12-11): the fixture's h is 2 and
     # no program start is on file, so every near-month test would stand aside --
     # off here; TestHomeNewMonthHold turns it on (its file in the sandbox)
@@ -33669,6 +33672,92 @@ class TestHomeNearMonths(unittest.TestCase):
         self.assertEqual({px for s, px in q if s == "ask"}, {90, 91, 92}, lines[-30:])
         self.assertIn(self.T, bot._home_edges)
 
+
+class TestHomeFairBlend(unittest.TestCase):
+    """THE HOME FAIR LEANS TO THE BOOK (Jack 2026-12-23: "Do all", to "Blend the
+    Zillow home fair toward the market and stop it leading"): a near month's
+    check reads the middle of the model's fair and the book's mid."""
+
+    T, EV, CLOSE = TestZillowHomeGate.T, TestZillowHomeGate.EV, TestZillowHomeGate.CLOSE
+    _snap, _bot = TestZillowHomeGate._snap, TestZillowHomeGate._bot
+    tearDown = TestZillowHomeGate.tearDown
+    _quotes = TestHomeFarSize._quotes
+
+    def setUp(self):
+        TestZillowHomeGate.setUp(self)
+        imm._home_blend_mid.clear()
+        self.addCleanup(imm._home_blend_mid.clear)
+        for p in (mock.patch.object(imm, "HOME_FAIR_BLEND", 0.5),
+                  mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True),
+                  TestHomeNearMonths._near()):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_defaults_and_the_lead_is_off(self):
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn('_env_float("IMM_HOME_FAIR_BLEND", 0.5)', src)
+        self.assertIn('os.environ.get("IMM_HOME_LEADS", "0") == "1"', src)
+        for k in ("HOME_FAIR_BLEND", "HOME_BLEND_MID_TTL_SECS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_the_check_reads_the_middle_of_model_and_mid(self):
+        now = time.time()
+        self._snap(p=0.30)
+        why, inputs, caps = imm.home_gate(self.T, now, 50, 60)     # mid 55, blend 42.5
+        self.assertEqual((why, caps), ("", (57, 28)))
+        self.assertEqual((inputs["fair"], inputs["model"], inputs["mid"]), (42.5, 30.0, 55.0))
+        # past it still: the bid touch 70 over (30 + 75) / 2 + 15
+        why, inputs, caps = imm.home_gate(self.T, now, 70, 80)
+        self.assertIn("vs fair 52c (the model's 30c leaned to the mid) (tol 15c, bid side", why)
+        self.assertEqual(caps, (1, 38))
+        # no two-sided mid: the model alone, and no "model" beside it
+        for b, a in ((None, 60), (50, None), (None, None)):
+            why, inputs, _caps = imm.home_gate(self.T, now, b, a)
+            self.assertEqual(inputs["fair"], 30.0, (b, a))
+            self.assertNotIn("model", inputs)
+        # off: the model alone, as before
+        with mock.patch.object(imm, "HOME_FAIR_BLEND", 0.0):
+            why, inputs, caps = imm.home_gate(self.T, now, 50, 60)
+        self.assertEqual((inputs["fair"], caps), (30.0, (1, 15)))
+
+    def test_decided_the_holds_and_far_months_read_the_model(self):
+        now = time.time()
+        self._snap(p=0.30, release_age=60)
+        self.assertEqual(imm.home_gate(self.T, now, 50, 60)[1]["reason"], "release_hold")
+        self._snap(p=0.30)
+        imm._home_state["snap"]["markets"][self.T]["decided"] = True
+        why, inputs, _caps = imm.home_gate(self.T, now, 50, 60)
+        self.assertEqual((inputs["reason"], inputs["fair"]), ("decided", 30.0))
+        self._snap(p=0.30)
+        with mock.patch.object(imm, "home_far_month", lambda *a, **k: True), \
+                mock.patch.object(imm, "HOME_FAR_FOLLOW_BOOK", True):
+            why, inputs, caps = imm.home_gate(self.T, now, 50, 60)
+        self.assertEqual((caps, inputs["fair"]), ((99, 1), 30.0))
+        self.assertEqual(imm._home_blend_mid, {})
+
+    def test_a_caller_with_no_book_reads_the_last_mid(self):
+        now = time.time()
+        self._snap(p=0.30)
+        self.assertEqual(imm.home_fair_c(self.T, now), 30.0)            # none recorded
+        imm.home_gate(self.T, now, 50, 60)
+        self.assertEqual(imm.home_fair_c(self.T, now + 60), 42.5)
+        self.assertEqual(imm.home_fair_c(self.T, now + 181), 30.0)      # too old
+        imm.home_gate(self.T, now, 50, None)                            # the mid is gone
+        self.assertEqual(imm.home_fair_c(self.T, now + 1), 30.0)
+
+    def test_the_quote_loop_joins_the_side_the_model_kept_off(self):
+        def run(blend):
+            _clean_persist()
+            self._snap(p=0.30)                 # the fixture book 50x90
+            bot = self._bot()
+            with mock.patch.object(imm, "HOME_FAIR_BLEND", blend):
+                bot.run_cycle()
+            return {px for s, px in self._quotes(bot) if s == "bid"}
+        self.assertFalse(run(0.0) - {1})
+        self.assertEqual(run(0.5), {48, 49, 50})
+
+
 class TestHomeClosePastCheck(unittest.TestCase):
     """THE CLOSE PAST THE CHECK (Jack 2026-12-12: "1. do this", of "why do
     some zillow markets have open fills but arent quoting to offset/unwind?
@@ -54712,6 +54801,102 @@ class TestOpportunisticAsTestMlbNights(unittest.TestCase):
             bot.run_cycle()
             self.assertEqual(quotes(bot, self.T), [])
             self.assertEqual(bot._guard_now[self.T]["guard"], "astest_fill_pause")
+
+    # THE NIGHTS' $100 STOP READS TONIGHT'S FILLS (Jack 2026-12-23: "Do all", R-261222-02)
+
+    KEY = imm.ASTEST_MLB_HALT_KEY
+
+    def _tripped(self, bot):
+        return bot.state.twk_halt_day.get(self.KEY) == imm._halt_day_key(datetime.now(timezone.utc))
+
+    def test_a_carried_positions_loss_does_not_stop_the_night(self):
+        self.assertTrue(imm.TWK_HALT_NEW_ONLY)
+        self.assertEqual(imm.TWK_NEW_ONLY_KEYS, {self.KEY})
+        for k in ("TWK_HALT_NEW_ONLY", "TWK_NEW_ONLY_KEYS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        quotes = TestOpportunisticAsTestBillboardVoteHub._quotes
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.object(imm, "series_in_blackout", lambda s, n: False),                 mock.patch.object(imm, "STATUS_DIR", d):
+            for on in (True, False):
+                with mock.patch.object(imm, "TWK_HALT_NEW_ONLY", on):
+                    _clean_persist()
+                    bot = self._bot()
+                    bot.run_cycle()
+                    bot.pnl.realized[self.T] = -(imm.ASTEST_MLB_DAILY_LOSS + 1)
+                    bot.run_cycle()
+                    self.assertEqual(self._tripped(bot), not on)
+                    self.assertEqual(quotes(bot, self.T) == [], not on)
+                    # the book's own measure is kept beside it, for the switch and the carry
+                    self.assertAlmostEqual(bot.state.twk_pnl_today_last[self.KEY], -101.0)
+
+    def test_tonights_fills_stop_it_at_the_same_limit(self):
+        quotes = TestOpportunisticAsTestBillboardVoteHub._quotes
+        d = tempfile.mkdtemp()                         # its own fills sink: other tests fill this market
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.object(imm, "series_in_blackout", lambda s, n: False),                 mock.patch.object(imm, "STATUS_DIR", d):
+            bot = self._bot()
+            bot.run_cycle()                                        # marked at 50
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 240.0, 90.0
+            bot.client.positions[self.T] = 240.0
+            bot._twk_note_fill({"trade_id": "a"}, self.T, 0.0, 90.0)       # 240 x -40c = -$96
+            bot._twk_note_fill({"trade_id": "a"}, self.T, 0.0, 90.0)       # the same fill once
+            bot.run_cycle()
+            self.assertFalse(self._tripped(bot))
+            bot.pnl.pos[self.T] = bot.client.positions[self.T] = 260.0
+            bot._twk_note_fill({"trade_id": "b"}, self.T, 240.0, 90.0)     # -$104
+            bot.run_cycle()
+        self.assertTrue(self._tripped(bot))
+        self.assertEqual(quotes(bot, self.T), [])
+        msg = [m for c, m in bot.alerter.today if c == "twk_halt"]
+        self.assertEqual(len(msg), 1)
+        self.assertIn("P&L today $-104.00 <= -$100 on today's own fills ($-104.00 with the positions "
+                      "carried in); cancelled", msg[0])
+
+    def test_a_restart_reads_the_nights_fills_and_settlements_back(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        now = utc(2026, 12, 22, 10, 24)                            # 05:24 ET, the roll day of 12/21
+        roll = utc(2026, 12, 21, 11, 0).timestamp()
+        row = lambda i, ts, t, b, a_, px: json.dumps(
+            {"fill_id": i, "ts": ts, "ticker": t, "pos_before": b, "pos_after": a_, "yes_price_cents": px})
+        T2 = self.EV + "-NYM"
+        with open(os.path.join(d, "fills_2026-12-21.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join([row("old", roll - 1, self.T, 0, 500, 90), "{not json",
+                               row("n1", roll + 9 * 3600, self.T, 500, 600, 60)]) + "\n")
+        with open(os.path.join(d, "fills_2026-12-22.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join([row("n2", roll + 20 * 3600, T2, 0, -50, 30),
+                               row("x", roll + 20 * 3600, "KXGOOD-68-A", 0, 900, 90)]) + "\n")
+        with open(os.path.join(d, "settlements_2026-12-22.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ticker": T2, "settle_price_cents": 100.0}) + "\n")
+        bot = self._bot()
+        bot.state.last_mark[self.T] = 50.0
+        with mock.patch.object(imm, "STATUS_DIR", d):
+            # 100 bought at 60, marked 50: -$10; 50 sold at 30, settled YES: -$35
+            self.assertAlmostEqual(bot._twk_own_fills_pnl(self.KEY, now), -45.0)
+            self.assertIsNone(bot._twk_own_fills_pnl("KXEOWEEK", now))     # every other budget as before
+            # past the 5am-CT roll the night starts over
+            self.assertEqual(bot._twk_own_fills_pnl(self.KEY, utc(2026, 12, 22, 11, 0)), 0.0)
+            with mock.patch.object(imm._p5d, "new_fill_pnl", side_effect=ValueError("x")):
+                self.assertIsNone(bot._twk_own_fills_pnl(self.KEY, now))   # fails to the book's measure
+
+    def test_a_market_settled_tonight_keeps_what_its_fill_lost(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = mock.patch.object(imm, "STATUS_DIR", d)
+        p.start()
+        self.addCleanup(p.stop)
+        bot = self._bot()
+        now = datetime.now(timezone.utc)
+        self.assertEqual(bot._twk_own_fills_pnl(self.KEY, now), 0.0)
+        bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 100.0, 60.0
+        bot._twk_note_fill({"trade_id": "s"}, self.T, 0.0, 60.0)
+        bot.state.last_mark[self.T] = 55.0
+        self.assertAlmostEqual(bot._twk_own_fills_pnl(self.KEY, now), -5.0)
+        bot.client.markets[self.T] = {"ticker": self.T, "result": "no", "status": "finalized"}
+        bot._settle_or_drop(self.T)
+        self.assertNotIn(self.T, bot.state.last_mark)
+        self.assertAlmostEqual(bot._twk_own_fills_pnl(self.KEY, now), -60.0)
 
 
 class TestAlbumStreamsPreRelease(unittest.TestCase):

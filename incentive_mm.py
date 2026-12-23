@@ -18789,6 +18789,17 @@ ASTEST_MLB_BURST_CONTRACTS = _env_float("IMM_ASTEST_MLB_BURST_CONTRACTS",
 ASTEST_MLB_BURST_WINDOW_MIN = _env_float("IMM_ASTEST_MLB_BURST_WINDOW_MIN", 15.0)
 ASTEST_MLB_BURST_PAUSE_MIN = _env_float("IMM_ASTEST_MLB_BURST_PAUSE_MIN", 30.0)
 ASTEST_MLB_HALT_KEY = "ASTEST:MLB"
+# THE NIGHTS' $100 STOP READS TONIGHT'S FILLS (Jack 2026-12-23: "Do all", to "Stop the
+# nights pilot's $100 halt counting re-marks on carried positions", review R-261222-02).
+# A pilot budget's P&L today was the change in its whole book since the 5am-CT roll, so a
+# mark moving on contracts bought on earlier nights spent it: at 10:24Z on 12/22 it read
+# -$100.08 and cancelled 193 orders on 111 markets. A budget named here is judged on the
+# roll day's OWN fills instead, n x (mark - price) each, as P5 judges a new series
+# (_twk_own_fills_pnl; a market settled today at what Kalshi paid). The limit, the cancel
+# and the stand-aside to the roll are unchanged, and so is every other pilot budget.
+# IMM_TWK_HALT_NEW_ONLY=0 = the whole book again (env => restart_imm.ps1 -Task).
+TWK_HALT_NEW_ONLY = os.environ.get("IMM_TWK_HALT_NEW_ONLY", "1") == "1"
+TWK_NEW_ONLY_KEYS = frozenset({ASTEST_MLB_HALT_KEY})
 ASTEST_MLB_FAMILY_KEY = "*MLB"
 # the picks in force (load_astest_picks): series -> its picked event, and the
 # series set the family hooks read
@@ -21966,6 +21977,7 @@ _CONFIG_CODE_KNOBS = (
     "ASTEST_MLB_SIZE_MULT",
     "ASTEST_MLB_MAX_POSITION", "ASTEST_MLB_EVENT_CAP", "ASTEST_MLB_DAILY_LOSS",
     "ASTEST_EVENT_CAP_SERIES",                      # a member's own event cap (2026-12-21)
+    "TWK_HALT_NEW_ONLY", "TWK_NEW_ONLY_KEYS",       # the nights' stop on tonight's fills (2026-12-23)
     "ASTEST_MLB_FILL_PAUSE_MIN", "ASTEST_MLB_BURST_CONTRACTS",
     "ASTEST_MLB_BURST_WINDOW_MIN", "ASTEST_MLB_BURST_PAUSE_MIN",
     # ...and its first-week streams before release (2026-12-02)
@@ -22083,6 +22095,7 @@ _CONFIG_CODE_KNOBS = (
     "HOME_PRE_RELEASE_MODE",
     "HOME_QUOTE_THROUGH_DAY",     # home cutoff = end of the 3rd of next month (2026-11-25)
     "HOME_NEAR_SIZE_MULT", "HOME_NEAR_FOLLOW_BOOK", "HOME_NEAR_BOOK_TOL_CENTS",  # (2026-11-26)
+    "HOME_FAIR_BLEND", "HOME_BLEND_MID_TTL_SECS",   # the fair leans to the book (2026-12-23)
     "HOME_NEW_MONTH_HOLD_H",      # THE NEW MONTH'S FIRST HOURS (2026-12-11)
     "HOME_CLOSE_PAST_CHECK",      # THE CLOSE PAST THE CHECK (2026-12-12)
     "HOME_AUTO", "HOME_AUTO_PATTERN",
@@ -33476,6 +33489,21 @@ HOME_FAR_FOLLOW_BOOK = os.environ.get("IMM_HOME_FAR_FOLLOW_BOOK", "1") == "1"
 # IMM_HOME_NEAR_FOLLOW_BOOK=0: the band + JOIN THE REFERENCE again.
 HOME_NEAR_FOLLOW_BOOK = os.environ.get("IMM_HOME_NEAR_FOLLOW_BOOK", "1") == "1"
 HOME_NEAR_BOOK_TOL_CENTS = _env_int("IMM_HOME_NEAR_BOOK_TOL_CENTS", 15)
+# THE HOME FAIR LEANS TO THE BOOK (Jack 2026-12-23: "Do all", to "Blend the
+# Zillow home fair toward the market and stop it leading", review R-261217-03).
+# On the 167 markets settled by 12/17 (16 events) the book's mid beat the
+# model's fair, so a near month's check -- and a fair close or lead -- reads
+# fair + HOME_FAIR_BLEND x (mid - fair), mid the external two-sided mid; the WS
+# fast cancel, which has no cycle book, the mid the cycle last recorded (within
+# HOME_BLEND_MID_TTL_SECS). A one-sided or empty book: the model fair. "Decided"
+# and the stand-asides read the model as before, and a far month follows the
+# book with no model in it already. The lead half was off already (HOME_LEADS).
+# At 0.5 the check measures half the gap, so a book up to ~2 x the tolerance
+# from the model is joined. IMM_HOME_FAIR_BLEND=0: the model fair alone
+# (env => restart_imm.ps1 -Task).
+HOME_FAIR_BLEND = min(1.0, max(0.0, _env_float("IMM_HOME_FAIR_BLEND", 0.5)))
+HOME_BLEND_MID_TTL_SECS = _env_float("IMM_HOME_BLEND_MID_TTL_SECS", 180.0)
+_home_blend_mid: Dict[str, Tuple[float, float]] = {}      # ticker -> (mid, ts)
 # THE NEW MONTH'S FIRST HOURS (Jack 2026-12-11, after 31DEC26's first
 # morning: "the latest month shouldnt quote until the prior month's numbers are
 # out" -- built and landed as a stand-aside until that file -- then "if it's the
@@ -33921,8 +33949,32 @@ def home_join_ref_caps(caps: Tuple[Optional[int], Optional[int]], fair: float,
     return (bid_cap, ask_floor), "; ".join(why)
 
 
+def home_blend_c(ticker: str, fair_c: float, now_ts: float,
+                 book: Optional[Tuple[Optional[float], Optional[float]]] = None
+                 ) -> Tuple[float, Optional[float]]:
+    """THE HOME FAIR LEANS TO THE BOOK: (`ticker`'s blended fair, the mid it
+    read), YES cents. `book` = (ext_bid, ext_ask), its two-sided mid recorded
+    as the market's last; with no book given, the last one recorded within
+    HOME_BLEND_MID_TTL_SECS. No mid, or the blend off: (fair_c, None)."""
+    if HOME_FAIR_BLEND <= 0:
+        return fair_c, None
+    if book is not None:
+        mid = vercel_blend_mid(*book)
+        if mid is None:
+            _home_blend_mid.pop(ticker, None)
+        else:
+            _home_blend_mid[ticker] = (mid, now_ts)
+    else:
+        last = _home_blend_mid.get(ticker)
+        mid = (last[0] if last is not None
+               and now_ts - last[1] <= HOME_BLEND_MID_TTL_SECS else None)
+    if mid is None:
+        return fair_c, None
+    return fair_c + HOME_FAIR_BLEND * (mid - fair_c), mid
+
+
 def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
-              ext_ask: Optional[float]
+              ext_ask: Optional[float], last_mid: bool = False
               ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
     """('', inputs, (bid_cap, ask_floor)) when a home-value market may quote
     -- bids at most bid_cap, asks at least ask_floor, None = that side not at
@@ -33931,7 +33983,10 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     that side at its 1c / 99c edge, the other at its usual cap
     (HOME_ONE_SIDE_BREACH; off, both edges alone) (inputs["edges_only"]).
     A near month (HOME_NEAR_FOLLOW_BOOK) caps at fair + / - its own
-    HOME_NEAR_BOOK_TOL_CENTS instead (inputs["near_follow"])."""
+    HOME_NEAR_BOOK_TOL_CENTS instead (inputs["near_follow"]). The fair the caps
+    and the breach read leans to the book's mid (HOME_FAIR_BLEND;
+    inputs["model"] = the model's own); `last_mid`: a caller with no book, the
+    mid last recorded."""
     snap = _home_state.get("snap")
     if snap is None or snap.get("checked_ts") is None:
         return "no zillow read yet", {"reason": "no_read"}, None
@@ -33986,6 +34041,11 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     # FOLLOW THE BOOK; the quote loop adds the cross-month bound)
     if HOME_FAR_FOLLOW_BOOK and home_far_month(ticker, now_ts):
         return "", dict(inputs, follow_book=True, bid_cap=99, ask_floor=1), (99, 1)
+    # from here the fair leans to the book (THE HOME FAIR LEANS TO THE BOOK)
+    model = fair
+    fair, mid = home_blend_c(ticker, model, now_ts, None if last_mid else (ext_bid, ext_ask))
+    if mid is not None:
+        inputs = dict(inputs, fair=round(fair, 2), model=round(model, 2), mid=mid)
     # a near month follows the book inside the fair check: bids up to fair +
     # tol, asks down to fair - tol (THE NEAR MONTHS FOLLOW THE BOOK, INSIDE A
     # FAIR CHECK); the breach below reads the same tol
@@ -34010,8 +34070,9 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
             ask_floor if ask_floor <= 99 else None)
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair, tol)
     if bid_bad or ask_bad:
-        why = (f"book {ext_bid}x{ext_ask} vs fair {fair:.0f}c (tol "
-               f"{tol}c, {'bid' if bid_bad else 'ask'} side; "
+        why = (f"book {ext_bid}x{ext_ask} vs fair {fair:.0f}c"
+               + (f" (the model's {model:.0f}c leaned to the mid)" if mid is not None else "")
+               + f" (tol {tol}c, {'bid' if bid_bad else 'ask'} side; "
                f"mu ${e.get('mu') or 0:,})")
         band_in = dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad)
         if edges != (None, None):
@@ -34106,7 +34167,7 @@ def home_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     HOME_FAIR_TOL_CENTS clear of it -- else None: FAIR LEAD's view of the
     family (the gate's book test apart; see HOME LEADS). None on a far month
     following the book (no model-priced close there either)."""
-    why, inputs, _caps = home_gate(ticker, now_ts, None, None)
+    why, inputs, _caps = home_gate(ticker, now_ts, None, None, last_mid=True)
     return None if (why or inputs.get("follow_book")) else float(inputs["fair"])
 
 
@@ -44951,6 +45012,7 @@ class IncentiveMarketMaker:
         # P5: a new series' own fills, for its loss halt -- first, so a failed row
         # never hides one from it (never raises)
         self._p5_note_fill(f, tkr, pos_before, px_cents)
+        self._twk_note_fill(f, tkr, pos_before, px_cents)
         try:
             oid = str(f.get("order_id") or "")
             book_side = our_px = rem = left = coid = placed = src = None
@@ -57308,6 +57370,76 @@ class IncentiveMarketMaker:
                     f"(logged once)")
         return desired
 
+    def _twk_add_fill(self, fid, tkr: str, pos_before: float, pos_after: float,
+                      px: float) -> None:
+        key = pilot_budget_key(tkr) if tkr else None
+        if key not in TWK_NEW_ONLY_KEYS or (fid and str(fid) in self._twk_own_ids):
+            return
+        if fid:
+            self._twk_own_ids.add(str(fid))
+        if abs(pos_after - pos_before) > 1e-9:
+            self._twk_own_fills.setdefault(key, []).append((tkr, pos_after - pos_before, px))
+
+    def _twk_note_fill(self, f: dict, tkr: str, pos_before: float, px_cents: float) -> None:
+        """A fill as _log_fill sinks it, kept for a budget in TWK_NEW_ONLY_KEYS (before the
+        roll day's first measure it is read back from the sink instead)."""
+        try:
+            if getattr(self, "_twk_own_day", ""):
+                self._twk_add_fill(f.get("trade_id") or f.get("fill_id"), tkr, float(pos_before),
+                                   float(self.pnl.pos.get(tkr, 0.0)), float(px_cents))
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def _twk_load_own_fills(self, now_utc: datetime) -> None:
+        """The roll day's fills and settlement prices of the TWK_NEW_ONLY_KEYS budgets, from
+        the sinks (a restart, or the first measure of a new roll day)."""
+        start = self._p5_roll_start(now_utc)
+        for d in sorted({start.strftime("%Y-%m-%d"), now_utc.strftime("%Y-%m-%d")}):
+            for sink in ("fills", "settlements"):
+                try:
+                    with open(os.path.join(STATUS_DIR, f"{sink}_{d}.jsonl"), encoding="utf-8") as fh:
+                        for ln in fh:
+                            try:
+                                r = json.loads(ln)
+                            except ValueError:
+                                continue
+                            t = str(r.get("ticker") or "")
+                            if sink == "fills":
+                                if float(r.get("ts") or 0.0) >= start.timestamp():
+                                    self._twk_add_fill(
+                                        r.get("fill_id"), t, float(r.get("pos_before") or 0.0),
+                                        float(r.get("pos_after") or 0.0),
+                                        float(r.get("yes_price_cents") or 0.0))
+                            elif (r.get("settle_price_cents") is not None
+                                  and pilot_budget_key(t) in TWK_NEW_ONLY_KEYS):
+                                self._twk_settled[t] = float(r["settle_price_cents"])
+                except OSError:
+                    continue
+
+    def _twk_own_fills_pnl(self, key: str, now_utc: datetime) -> Optional[float]:
+        """THE NIGHTS' $100 STOP READS TONIGHT'S FILLS: `key`'s P&L on the roll day's own
+        fills, or None where the book's measure stands (a budget not in TWK_NEW_ONLY_KEYS,
+        the switch off, or this measure failed)."""
+        if not TWK_HALT_NEW_ONLY or key not in TWK_NEW_ONLY_KEYS or _p5d is None:
+            return None
+        try:
+            roll = _halt_day_key(now_utc)
+            if getattr(self, "_twk_own_day", "") != roll:
+                self._twk_own_day = ""
+                self._twk_own_fills: Dict[str, List[Tuple[str, float, float]]] = {}
+                self._twk_own_ids: Set[str] = set()
+                self._twk_settled: Dict[str, float] = {}     # ticker -> what Kalshi paid (c)
+                self._twk_load_own_fills(now_utc)
+                self._twk_own_day = roll
+            return _p5d.new_fill_pnl(self._twk_own_fills.get(key, []),
+                                     {**self.state.last_mark, **self._twk_settled})
+        except Exception as e:                       # noqa: BLE001
+            if not getattr(self, "_twk_own_err_logged", False):
+                self._twk_own_err_logged = True
+                log(f"{self.tag} ! {key}: its own fills' P&L failed ({e!r}); its stop reads the "
+                    f"whole book (logged once)")
+            return None
+
     def _twk_pnl(self, key: str) -> float:
         """One pilot budget's realized + mark-to-market (pilot_halt_key: a
         Trump weekly series, or the NFL head-to-head family) over its tickers
@@ -58522,6 +58654,8 @@ class IncentiveMarketMaker:
                 f"(market {status or '?'}); own {own:+.0f} kept, retry next cycle")
             return
         if px is not None:
+            if getattr(self, "_twk_own_day", "") and pilot_budget_key(t) in TWK_NEW_ONLY_KEYS:
+                self._twk_settled[t] = float(px)     # its mark goes below; tonight's fills keep it
             self.pnl.on_fill(t, "yes", "sell" if own > 0 else "buy", abs(own), px)
             log(f"{self.tag} {t}: settled {result.upper()}; booked {own:+.0f} @ {px:g}c "
                 f"(market realized ${self.pnl.realized.get(t, 0.0):+.2f})")
@@ -64417,6 +64551,10 @@ class IncentiveMarketMaker:
                 tw_today = (tw_total - self.state.twk_pnl_baseline[tw_s]
                             + self.state.twk_pnl_carry.get(tw_s, 0.0))
                 self.state.twk_pnl_today_last[tw_s] = tw_today
+                # (the nights pilot: judged on tonight's fills, TWK_HALT_NEW_ONLY)
+                tw_book, tw_own = tw_today, self._twk_own_fills_pnl(tw_s, now_utc)
+                if tw_own is not None:
+                    tw_today = tw_own
                 if tw_today <= -tw_limit \
                         and self.state.twk_halt_day.get(tw_s) != _roll_day:
                     self.state.twk_halt_day[tw_s] = _roll_day
@@ -64430,7 +64568,10 @@ class IncentiveMarketMaker:
                     self.alerter.alert(
                         "twk_halt",
                         f"pilot {tw_s} P&L today ${tw_today:+.2f} <= "
-                        f"-${tw_limit:.0f}; cancelled {n_cx} orders on "
+                        f"-${tw_limit:.0f}"
+                        + (f" on today's own fills (${tw_book:+.2f} with the positions carried in)"
+                           if tw_own is not None else "")
+                        + f"; cancelled {n_cx} orders on "
                         f"{len(halted_ids)} market(s) and stood {tw_s} aside "
                         f"until the {SUMMARY_HOUR_CT}am CT roll (positions ride)",
                         key=f"twk_halt:{tw_s}")
@@ -68720,6 +68861,8 @@ class IncentiveMarketMaker:
                    f"{HOME_FAIR_TOL_CENTS}c"
                    + (f" or AT the side's reference when that sits {HOME_JOIN_REF_CENTS:g}c+ "
                       f"on the model's side (never ahead of it)" if HOME_JOIN_REF else ""))
+                + (f", the fair {HOME_FAIR_BLEND:.0%} of the way from the model to the "
+                   f"book's mid" if HOME_FAIR_BLEND > 0 else "")
                 + ", a touch fighting the fair by more "
                 + ("sends that side to its 1c / 99c edge (the other keeps its cap)"
                    if HOME_ONE_SIDE_BREACH else "rests the 1c / 99c edges alone")
