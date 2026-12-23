@@ -10,8 +10,11 @@ the restart with at least QUOTING_SHARE of the quotes it had before. A task that
 not enough.
   nothing of the bot's chain up   -> starts the task; if it will not run, starts the launcher
                                      itself (the task's own command, from this session)
-  up, but not quoting in time     -> puts the --restore files back as they were at --good (the
-                                     last commit that quoted), restarts again, watches again
+  up, but not quoting in time     -> puts back the code that was running before (or the --restore
+                                     files as they were at --good), restarts and watches again
+THE CODE THAT WAS RUNNING is read, not told: main's own history says which commit was live when the
+running launcher started and when the running python did; every bot file that differs from it today
+goes back. kl_ship runs a launcher landing's restart through this file.
 Every start first reads, twice, that no process of the bot's chain is up: never two bots. A process
 read that fails is never taken as "nothing up".
 
@@ -21,11 +24,11 @@ the start. LIMIT_MIN is 12; while the new run is still placing orders it gets HA
 NOT COVERED: a box that is off, Kalshi down, a HALT file. The watchdog (every 15 min) still starts
 a Ready task with no bot up if this process dies.
 
-USE    python imm_restart_guard.py check --good <sha>          reads everything, restarts nothing
-       python imm_restart_guard.py run   --good <sha> [--at HH:MM]
-Exit: 0 quoting on the new launcher; 3 refused before anything was touched; 4 quoting, on the OLD
-launcher; 1 NOT quoting. Files put back are left as uncommitted changes: commit the revert, or the
-next restart takes the new launcher again.
+USE    python imm_restart_guard.py check [--good <sha>]        reads everything, restarts nothing
+       python imm_restart_guard.py run   [--good <sha>] [--at HH:MM]
+Exit: 0 quoting on the new code; 3 refused before anything was touched; 4 quoting, on the OLD code;
+5 the launcher could not be stopped from this shell, the bot trades on; 6 NOT quoting. Files put back
+are left as uncommitted changes: commit the revert (kl_ship refuses to land over them until then).
 Log: run-logs/incentive-mm/restart-guard.log
 """
 from __future__ import annotations
@@ -39,6 +42,10 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
+import psutil
+
+import kl_ship
+
 REPO = os.path.dirname(os.path.abspath(__file__))
 STATUS_DIR = os.path.join(REPO, "run-logs", "incentive-mm")
 TASK = "KL incentive_mm"
@@ -50,7 +57,7 @@ POLL_S = 20.0
 RESTART_MAX_S = 25 * 60       # restart_imm's own bounds add up to about 13 min
 NEEDS_ELEVATION = 5           # restart_imm.ps1 $ExitNeedsElevation: nothing was touched
 MAX_STARTS = 3
-OK, REFUSED, OLD, DOWN = 0, 3, 4, 1
+OK, REFUSED, OLD, DOWN = 0, 3, 4, 6
 
 
 class Ops:
@@ -142,6 +149,27 @@ class Ops:
             raise ValueError(f"{path} at {sha}: {p.stderr.decode(errors='replace').strip() or 'empty'}")
         return p.stdout
 
+    def _git(self, *args):
+        p = subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True, timeout=60)
+        if p.returncode or p.stderr.strip():        # "log only goes back to ..." is a warning, exit 0
+            raise ValueError(f"git {' '.join(args)}: {p.stderr.strip() or p.returncode}")
+        return p.stdout.strip()
+
+    def running_code(self):
+        """{path: sha} of each bot file whose running version is not the one on main now."""
+        pid = {r: p for r, p in self.chain() or []}
+        live = kl_ship.live_bot(self.repo)
+        if not {0, 3} <= set(pid) or not live or live["pid"] != pid[3]:
+            raise ValueError("the running code could not be read")
+        sha = {}
+        for rank in (0, 3):
+            t = datetime.fromtimestamp(psutil.Process(pid[rank]).create_time())
+            sha[rank] = self._git("rev-parse", f"main@{{{t:%Y-%m-%d %H:%M:%S}}}")
+        files = [(f, sha[0]) for f in kl_ship.LAUNCHER_FILES]
+        files += [(f, sha[3]) for f in [kl_ship.BOT_SOURCE, *live["modules"]]]
+        changed = {s: self._git("diff", "--name-only", s, "main").splitlines() for s in set(sha.values())}
+        return {f: s for f, s in files if f in changed[s]}
+
     def parses(self, path):
         """'' when PowerShell can parse the file, else its first error."""
         out = self._ps(f"$e = $null; [void][Management.Automation.Language.Parser]::ParseFile('{path}', "
@@ -156,16 +184,23 @@ class Ops:
             f.write(data)
         os.replace(full + ".guard-tmp", full)
 
-    def busy(self):
-        """Why now is not the time: another restart or landing under way. '' when clear."""
+    def landing_lock(self):
+        """kl_ship's landing lock, held from now on, or None while a landing has it."""
+        lk = kl_ship.FileLock(os.path.join(self.repo, "run-logs", "ship", kl_ship.BATCH_LOCK))
+        return lk if lk.acquire(0) else None
+
+    def unsettled(self):
+        """Why a restart now would hit a bot in the middle of its own; '' when it is settled."""
         if os.path.exists(os.path.join(self.status_dir, "restart_in_progress.json")):
             return "another restart holds the task"
-        p = subprocess.run([sys.executable, os.path.join(self.repo, "kl_ship.py"), "queue"],
-                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-        m = re.search(r"queued for the window's batch: (\d+)", p.stdout)
-        if not m:
-            return "the ship queue could not be read"
-        return "" if m.group(1) == "0" else f"{m.group(1)} change(s) queued to land"
+        pid = {r: p for r, p in self.chain() or []}
+        s = self.status()
+        try:
+            if {0, 3} <= set(pid) and s and s["at"] > psutil.Process(pid[3]).create_time():
+                return ""
+        except psutil.Error:
+            pass
+        return "the bot has not finished its first cycle"
 
 
 def ranks(chain):
@@ -215,18 +250,26 @@ def wait_quoting(ops, since, need):
         ops.sleep(POLL_S)
 
 
-def preflight(ops, good, restore):
-    """(problems, quotes now, {path: old bytes}); writes nothing but a scratch copy to parse."""
+def preflight(ops, back):
+    """(problems, quotes now, {path: old bytes}); writes nothing but a scratch copy to parse.
+    `back` is {path: sha}, or None for the code that is running now."""
     bad, old = [], {}
+    if back is None:
+        try:
+            back = ops.running_code()
+            if not back:
+                bad.append("the running code is already what is on main: no restart is needed")
+        except (ValueError, OSError, psutil.Error, subprocess.SubprocessError) as e:
+            bad, back = [f"no way back: {e}"], {}
     chain = ops.chain()
     if chain is None or not {0, 3} <= ranks(chain):
         bad.append(f"the bot's launcher and python are not both readable and up: {chain}")
     s = ops.status()
     if not s or ops.now() - s["at"] > 600 or s["quotes"] <= 0:
         bad.append(f"the bot is not quoting now, so there is nothing to compare with: {s}")
-    for path in restore:
+    for path, sha in back.items():
         try:
-            old[path] = ops.old_file(good, path)
+            old[path] = ops.old_file(sha, path)
         except (ValueError, OSError, subprocess.SubprocessError) as e:
             bad.append(f"no way back: {e}")
             continue
@@ -240,25 +283,25 @@ def preflight(ops, good, restore):
     return bad, (s or {}).get("quotes", 0), old
 
 
-def run(ops, good, restore=RESTORE):
-    bad, quotes, old = preflight(ops, good, restore)
+def run(ops, back=None):
+    bad, quotes, old = preflight(ops, back)
     if bad:
         for b in bad:
             ops.say(f"REFUSED, nothing touched: {b}")
         return REFUSED
     need = max(1, int(quotes * QUOTING_SHARE))
     before = {p for r, p in ops.chain() or [] if r == 0}
-    ops.say(f"restarting: {quotes} quotes now, {need} needed after; way back = {', '.join(restore)} at {good}")
+    files = ", ".join(old)
+    ops.say(f"restarting: {quotes} quotes now, {need} needed after; way back = {files}")
     rc = ops.restart()
     ops.say(f"restart_imm.ps1 ended with {rc}")
     since = ops.now()
     if wait_quoting(ops, since, need):
-        after = {p for r, p in ops.chain() or [] if r == 0}
-        if rc == NEEDS_ELEVATION or after & before:
+        if rc == NEEDS_ELEVATION or before & {p for r, p in ops.chain() or [] if r == 0}:
             ops.say("the bot trades on under its OLD launcher: the launcher change is not live")
-            return OLD
+            return NEEDS_ELEVATION
         return OK
-    ops.say(f"GOING BACK to {good}: {', '.join(restore)}")
+    ops.say(f"GOING BACK: {files}")
     for path, data in old.items():
         ops.write(path, data)
     # a bot that never finished a cycle has no book to hand over: do not wait 10 minutes for it
@@ -266,50 +309,54 @@ def run(ops, good, restore=RESTORE):
     rc = ops.restart(handoff=bool(s and s["at"] > since), now=True)
     ops.say(f"restart_imm.ps1 ended with {rc}")
     if wait_quoting(ops, ops.now(), need):
-        ops.say(f"quoting on the OLD launcher. Commit the revert of {', '.join(restore)}: until then the "
-                "next restart of the task takes whatever is on disk")
+        ops.say(f"quoting on the OLD code. Put back on disk, not committed: {files}")
         return OLD
-    ops.say("! STILL NOT QUOTING on the old launcher")
+    ops.say("! STILL NOT QUOTING on the old code")
     return DOWN
 
 
-def wait_until(ops, at, stop_after_min=14):
-    """Sleeps to HH:MM local time, then until nothing else is landing; '' or why it gave up."""
+def wait_until(ops, at, give_up_min=14):
+    """Sleeps to HH:MM local time, then until no landing is under way and the bot is settled.
+    ('' or why it gave up, the landing lock). The lock is held to the end, so nothing lands while
+    the bot restarts; a change queued for the NEXT window does not hold it (2026-12-22 21:50 ET:
+    the queue's length was read as a landing under way, and the restart was given up)."""
     h, m = map(int, at.split(":"))
     t = datetime.fromtimestamp(ops.now())
     target = t.replace(hour=h, minute=m, second=0, microsecond=0)
     if target > t:
         ops.sleep((target - t).total_seconds())
-    end = max(target.timestamp(), ops.now()) + stop_after_min * 60
+    end, lock = max(target.timestamp(), ops.now()) + give_up_min * 60, None
     while True:
-        why = ops.busy()
+        lock = lock or ops.landing_lock()
+        why = ops.unsettled() if lock else "a landing is under way"
         if not why:
-            return ""
+            return "", lock
         if ops.now() >= end:
-            return why
-        ops.sleep(30)
+            return why, lock
+        ops.sleep(5)
 
 
 def main(argv=None, ops=None):
     ap = argparse.ArgumentParser(description="a launcher restart that puts the old bot back by itself")
     ap.add_argument("what", choices=("check", "run"))
-    ap.add_argument("--good", required=True, help="the last commit whose launcher quoted")
-    ap.add_argument("--restore", nargs="+", default=list(RESTORE))
+    ap.add_argument("--good", help="go back to this commit (default: the code that is running now)")
+    ap.add_argument("--restore", nargs="+", default=list(RESTORE), help="the files, with --good")
     ap.add_argument("--at", help="HH:MM local time to restart at")
     a = ap.parse_args(argv)
     ops = ops or Ops()
+    back = {f: a.good for f in a.restore} if a.good else None
     if a.what == "check":
-        bad, quotes, old = preflight(ops, a.good, a.restore)
+        bad, quotes, old = preflight(ops, back)
         print(f"quotes now: {quotes}; way back: {({k: len(v) for k, v in old.items()})} bytes; "
-              f"chain: {ops.chain()}; other landings: {ops.busy() or 'none'}")
+              f"chain: {ops.chain()}; the bot: {ops.unsettled() or 'settled'}")
         print("\n".join(f"PROBLEM: {b}" for b in bad) or "ready")
         return REFUSED if bad else OK
     if a.at:
-        why = wait_until(ops, a.at)
+        why, lock = wait_until(ops, a.at)     # noqa: F841 -- the lock lives as long as this name
         if why:
             ops.say(f"REFUSED, nothing touched: {why}")
             return REFUSED
-    rc = run(ops, a.good, tuple(a.restore))
+    rc = run(ops, back)
     ops.say(f"guard ended with {rc}")
     return rc
 

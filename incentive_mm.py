@@ -13149,6 +13149,17 @@ FORCE_EVENTS = frozenset(
 # Ebola's band is 1-99c from 2026-12-02 (Jack: "Yes, widen to 1-99c", after
 # 19 of 20 countries quoted and Thailand, a 1/8c book with a 4.5c mid, sat
 # out under the global 5c floor); H5N1 keeps the global 5-90c.
+# KXMPOXCOUNT-28JAN01, KXTBCOUNT-28JAN01 and KXCYCLOCOUNT-28JAN01 (Jack
+# 2026-12-22: "these should quote like the screwworm/ebola markets i was quoting
+# for 2027"): US mpox clade Ib, tuberculosis and cyclosporiasis cases reported
+# in 2027, 7 / 5 / 21 "above N" strikes (TB and cyclosporiasis untraded on
+# 12/22). Programs 12/22 19:00Z to 12/27 05:00Z: $115 / $160 / $80 a strike a
+# period. Rows as H5N1's: x1, the global 5-90c (no band was asked: the 1-4c
+# tail strikes sit out, where a sold YES can lose 96-99c a contract), out at
+# 00:00 ET 12/30/2027, and the 24-hour news stand-down below. On the 2026
+# events' hourly candles (May-December, hours with a book 20c wide or less),
+# mpox never moved 10c in an hour; TB 5 times and cyclosporiasis 12,
+# cyclosporiasis's in the July-August outbreak season.
 # IMM_NAMED_EVENTS=0 takes them all out (an env change = task-level restart).
 NAMED_EVENTS_ENABLE = os.environ.get("IMM_NAMED_EVENTS", "1") == "1"
 NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
@@ -13163,6 +13174,16 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
     "KXEBOLACOUNTRY-JAN28": (
         1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
     "KXH5N1COUNT-28JAN01": (
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    # US mpox / TB / cyclosporiasis cases in 2027 (2026-12-22)
+    "KXMPOXCOUNT-28JAN01": (
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    "KXTBCOUNT-28JAN01": (
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    "KXCYCLOCOUNT-28JAN01": (
         1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
 }
@@ -17452,7 +17473,9 @@ NAMED_EVENT_NEWS_MOVE_C = _env_float("IMM_NAMED_EVENT_NEWS_MOVE_C", 15.0)
 NAMED_EVENT_NEWS_EVENTS = frozenset(
     e.strip().upper() for e in os.environ.get(
         "IMM_NAMED_EVENT_NEWS_EVENTS",
-        "KXEBOLACOUNTRY-JAN28,KXH5N1COUNT-28JAN01").split(",") if e.strip())
+        "KXEBOLACOUNTRY-JAN28,KXH5N1COUNT-28JAN01,"
+        # the 2027 mpox / TB / cyclosporiasis counts (2026-12-22)
+        "KXMPOXCOUNT-28JAN01,KXTBCOUNT-28JAN01,KXCYCLOCOUNT-28JAN01").split(",") if e.strip())
 NAMED_EVENT_NEWS_FILE = "named_event_news.json"   # in STATUS_DIR: the watch writes it
 NAMED_EVENT_NEWS_OUT: Dict[str, dict] = {}
 _named_event_news_state: Dict[str, Optional[float]] = {"mtime": None}

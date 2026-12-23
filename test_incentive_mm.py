@@ -41681,7 +41681,8 @@ class TestNamedEventNewsStandDown(unittest.TestCase):
 
     def test_the_events_and_the_switches(self):
         self.assertEqual(imm.named_event_news_events(),
-                         ["KXEBOLACOUNTRY-JAN28", "KXH5N1COUNT-28JAN01"])
+                         ["KXCYCLOCOUNT-28JAN01", "KXEBOLACOUNTRY-JAN28", "KXH5N1COUNT-28JAN01",
+                          "KXMPOXCOUNT-28JAN01", "KXTBCOUNT-28JAN01"])
         # 15c, not the 10c it was built at (Jack 2026-12-02: "Yes, use 15c")
         self.assertEqual((imm.NAMED_EVENT_NEWS_PAUSE_H, imm.NAMED_EVENT_NEWS_MOVE_C), (24.0, 15.0))
         # past their stop (00:00 ET 12/30/2027) the review reads neither
@@ -67426,6 +67427,41 @@ class TestNamedEvents(unittest.TestCase):
             self.assertEqual(f(ser, EV, None, close_time=close), stop)
             self.assertEqual(imm.named_event_stop(EV).astimezone(imm.ET).strftime(
                 "%Y-%m-%d %H:%M"), "2027-12-30 00:00")
+
+    def test_mpox_tb_and_cyclosporiasis_2027_quote_as_h5n1_does(self):
+        """Jack 2026-12-22: "these should quote like the screwworm/ebola markets i
+        was quoting for 2027 KXMPOXCOUNT-28JAN01, KXTBCOUNT-28JAN01,
+        KXCYCLOCOUNT-28JAN01": x1, the global 5-90c, out at 00:00 ET 12/30/2027,
+        the 24-hour news stand-down; their 2026 events stay on no list."""
+        B = IncentiveMarketMaker
+        utc = timezone.utc
+        stop = datetime(2027, 12, 30, 5, 0, tzinfo=utc)
+        close = datetime(2028, 1, 1, 14, 59, tzinfo=utc)
+        for ser, strike in (("KXMPOXCOUNT", "A40"), ("KXTBCOUNT", "A9000"),
+                            ("KXCYCLOCOUNT", "A8000")):
+            EV = f"{ser}-28JAN01"
+            T = f"{EV}-{strike}"
+            with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+                for t in (T, EV):
+                    self.assertEqual(imm.named_event_of(t), EV, t)
+                    self.assertFalse(B._blocked(t), t)
+                    self.assertTrue(B._allowed(t), t)
+                self.assertIsNone(imm.named_event_of(f"{ser}-27JAN01-{strike}"))
+                self.assertFalse(B._allowed(f"{ser}-27JAN01-{strike}"))
+                with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+                    self.assertFalse(B._allowed(T))
+            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 1.0)
+            self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)),
+                             (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+            f = imm.apply_series_cutoff_adjustments
+            self.assertEqual(f(ser, EV, imm.trade_cutoff_utc(EV, None, close), close_time=close), stop)
+            self.assertEqual(f(ser, EV, None, close_time=close), stop)
+            self.assertIn(EV, imm.NAMED_EVENT_NEWS_EVENTS)
+            # a running news stand-down takes the event out
+            with mock.patch.dict(imm.NAMED_EVENT_NEWS_OUT,
+                                 {EV: {"until": datetime.fromtimestamp(time.time() + 3600, utc)
+                                       .isoformat(timespec="seconds")}}):
+                self.assertIsNotNone(imm.named_event_news_out(T))
 
     def test_the_weekly_is_1x_in_weekday_hours_8_to_20_et(self):
         """Jack 2026-11-30: "KX30YMORTW-26DEC03 should cutdown size to 1x
