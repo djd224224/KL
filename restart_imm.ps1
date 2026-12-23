@@ -139,6 +139,21 @@
 # -NoHandoff takes the same first step. (2) The sweep after the task's stop never asks a bot to
 # hand over while a launcher it has just killed is still listed. kl_ship reads the exit code and
 # says the launcher change is not live, with the command.
+#
+# THE KILL ASKS FOR NO MORE THAN IT NEEDS (Jack 2026-12-22: "Why always need elevated command? How
+# to not need it anymore", then "Yes"). Since 12/18 every -Task from a normal shell ended in the
+# refusal above and an elevated run by hand (5 refusals to 12/22). Every kill here is now
+# [Diagnostics.Process]::Kill() (Invoke-ProcessKill): it opens the process to TERMINATE it and for
+# nothing else, which the live chain grants this user's normal shell (MEASURED 12/22 on all four
+# of its processes, handles opened and closed; on a throwaway process given that same access
+# Stop-Process was refused and Kill() ended it). The refusal stays for a chain that has not granted
+# even that (IMM_CHAIN_ACCESS=0, or one whose bot has not started yet): exit 5, the elevated command.
+# The start needs no elevation either (MEASURED 12/22: a normal shell started 'KL imm boot-probe',
+# S4U and Limited like the bot's task; it ran in session 0 and ended with 0).
+# A START THAT DID NOT START IS NOT A RESTART (same day). -Task logged "started" whatever
+# Start-ScheduledTask did, silent under SilentlyContinue, with the old chain already stopped. It now
+# reads the task until it says Running; one that has not in $StartWaitSecs is exit 1 and one line:
+# the bot is DOWN, and the elevated command that starts it.
 
 param(
     [switch]$Task,
@@ -176,6 +191,8 @@ $HeartbeatFreshSecs = 180
 # refuses, and the exit code of that refusal (kl_ship.py RESTART_NEEDS_ELEVATION is the same number)
 $LauncherKillTries = 3
 $ExitNeedsElevation = 5
+# A START THAT DID NOT START IS NOT A RESTART: how long the task gets to read Running
+$StartWaitSecs = 30
 New-Item -ItemType Directory -Force $StatusDir | Out-Null
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
@@ -463,16 +480,20 @@ function Invoke-BotHandoff {
 }
 
 $script:LauncherLeft = @()        # launchers Stop-SupervisorChain could not stop; $null = not known
-$script:LauncherKillError = ''    # what Stop-Process said about the last one it could not stop
+$script:LauncherKillError = ''    # what the kill said about the last one it could not stop
 $script:LauncherKills = 0         # kill passes the launcher got
 
+function Invoke-ProcessKill([int]$Id) {
+    # THE KILL ASKS FOR NO MORE THAN IT NEEDS (above): never Stop-Process here
+    [Diagnostics.Process]::GetProcessById($Id).Kill()
+}
+
 function Stop-ChainProcess([int]$Id) {
-    # Stop-Process on one chain process; '' when it raised nothing, else its error on one line.
-    # Under this script's SilentlyContinue a refused kill says nothing (12/17: "Access is
-    # denied" on every process of the chain, unseen). No decision is taken on the text: a
-    # process is gone when a process read no longer lists it.
-    try { Stop-Process -Id $Id -Force -ErrorAction Stop; return '' }
-    catch { return ("$($_.Exception.Message)" -replace '\s+', ' ').Trim() }
+    # The kill of one chain process; '' when it raised nothing, else its error on one line (a
+    # refused kill was silent on 12/17: "Access is denied" on every process of the chain, unseen).
+    # No decision is taken on the text: a process is gone when a process read no longer lists it.
+    try { Invoke-ProcessKill $Id; return '' }
+    catch { return ("$($_.Exception.GetBaseException().Message)" -replace '\s+', ' ').Trim() }
 }
 
 function Stop-SupervisorChain {
@@ -540,8 +561,8 @@ function Get-LauncherRefusal {
     # $Left; $TaskStopped says which side of the task's stop it was found on
     param($Left, [bool]$TaskStopped)
     $who = (@($Left) | ForEach-Object { "$($_.Name) (pid $($_.ProcessId))" }) -join ', '
-    $said = 'Stop-Process raised no error'
-    if ($script:LauncherKillError) { $said = "Stop-Process said: $($script:LauncherKillError)" }
+    $said = 'the kill raised no error'
+    if ($script:LauncherKillError) { $said = "the kill said: $($script:LauncherKillError)" }
     $touched = ("nothing else was touched: '$TaskName' was not stopped, no bot was asked to " +
                 "hand over, nothing of the chain but the launcher was sent a kill")
     if ($TaskStopped) {
@@ -552,6 +573,22 @@ function Get-LauncherRefusal {
             "kill ($said). So $touched. A bot that exits under that launcher is relaunched on its " +
             "OLD env: the launcher change is not live. Run this from an ELEVATED PowerShell: " +
             (Get-ElevatedCommand))
+}
+
+function Start-TaskChecked {
+    # A START THAT DID NOT START IS NOT A RESTART (above). '' once the task reads Running, else why
+    # not. Asked once: a second start could only add a second chain.
+    $said = 'Start-ScheduledTask raised no error'
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
+    catch { $said = 'Start-ScheduledTask said: ' + ("$($_.Exception.Message)" -replace '\s+', ' ').Trim() }
+    $state = ''
+    for ($t = 0; $t -lt $StartWaitSecs; $t += 2) {
+        $state = [string](Get-ScheduledTask -TaskName $TaskName).State
+        if ($state -eq 'Running') { return '' }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $state) { $state = 'unreadable' }
+    return "its state is $state after $StartWaitSecs s; $said"
 }
 
 function Set-RestartHold {
@@ -684,7 +721,7 @@ function Invoke-TaskBounce {
         }
         foreach ($p in @(Get-ImmChain | Where-Object { $_.Rank -eq 3 })) {
             Write-RLog "  killing surviving $($p.Name) (pid $($p.ProcessId))"
-            Stop-Process -Id $p.ProcessId -Force
+            [void](Stop-ChainProcess ([int]$p.ProcessId))
         }
         Start-Sleep -Seconds 2
     }
@@ -705,7 +742,17 @@ function Invoke-TaskBounce {
                     "); NOT starting '$TaskName' -- it would duplicate the bot")
         exit 1
     }
-    Start-ScheduledTask -TaskName $TaskName
+    $why = Start-TaskChecked
+    if ($why) {
+        $book = ''
+        if (Test-Path (Join-Path $StatusDir 'restart_handoff.json')) {
+            $book = ' Its book waits in restart_handoff.json for the next bot.'
+        }
+        Write-RLog ("! THE BOT IS DOWN: '$TaskName' did not start ($why). The old chain is stopped " +
+                    "and nothing is trading.$book Run this from an ELEVATED PowerShell: " +
+                    "Start-ScheduledTask -TaskName '$TaskName'")
+        exit 1
+    }
     Write-RLog "task restart: '$TaskName' started (fresh launcher env + code)"
 }
 
@@ -802,13 +849,13 @@ function Invoke-Restart {
         $killed = @()
         foreach ($p in $procs) {
             Write-RLog "killing incentive_mm python (pid $($p.ProcessId)); launcher relaunches in ~30s with fresh code"
-            Stop-Process -Id $p.ProcessId -Force
+            [void](Stop-ChainProcess ([int]$p.ProcessId))
             $killed += [int]$p.ProcessId
         }
         if ($killed.Count -gt 0) {
-            # A KILL THAT DID NOT KILL IS NOT A RESTART (2026-12-16): an S4U bot refuses a
-            # stop from a normal shell, and Stop-Process says nothing here. A python that is
-            # slow to go gets 10 s before the kill is called failed.
+            # A KILL THAT DID NOT KILL IS NOT A RESTART (2026-12-16): a chain that has not
+            # granted this user the stop refuses it, and nothing is said here. A python that
+            # is slow to go gets 10 s before the kill is called failed.
             $left = @()
             for ($look = 1; $look -le 5; $look++) {
                 Start-Sleep -Seconds 2

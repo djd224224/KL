@@ -39,7 +39,7 @@ $global:Events = New-Object System.Collections.ArrayList
 $global:SpawnOnTick = $null     # a bot the launcher starts at the next sleep, if it is alive
 $global:StopSpawns = $null      # a bot that appears when the task is stopped (the watchdog)
 $global:HandsOver = $true       # a bot hands over when asked
-$global:Unkillable = @()        # pids Stop-Process cannot end
+$global:Unkillable = @()        # pids the kill cannot end
 $global:SlowDeath = @{}         # pid -> sleeps after its kill before it leaves the list
 $global:Dying = @{}
 $global:OtherHold = $false      # a second restart writes its own hold when the task stops
@@ -69,6 +69,10 @@ $global:ChainFails = $false     # every chain read after the task stops fails
 $global:ChainFailsAlways = $false   # every chain read fails, from the first
 $global:StopEndsWrapper = $false    # the task's stop ends its own wscript wrapper (as it does live)
 $global:TaskStopped = $false
+$global:TaskState = 'Running'
+$global:StartSays = ''          # the task's start is refused with this error
+$global:StartIsSlow = 0         # state reads after the start before it says Running
+$global:StartDoesNothing = $false   # the start raises nothing and the task stays Ready
 $global:HandoverAfter = 0       # sleeps before the bot hands over once asked
 $global:RelaunchAs = $null      # the launcher's relaunch: a fresh bot python right after a handover
 $global:RelaunchPid = 0
@@ -97,26 +101,29 @@ function Get-BotProcs {
     if ($global:EmptyReads -gt 0) { $global:EmptyReads--; Ev "read-empty"; return @() }
     @($global:Procs | Where-Object { $_.Rank -eq 3 })
 }
-function Stop-Process {
-    # the real cmdlet's shape: a kill it is refused is an error (silent under the script's
-    # SilentlyContinue, raised under -ErrorAction Stop) and the process stays
-    [CmdletBinding()]
-    param([int]$Id, [switch]$Force)
+function Invoke-ProcessKill([int]$Id) {
+    # the real one's shape: a kill it is refused is raised, and the process stays
     Note-Hold 'kill'
     Ev "kill $Id"
-    if ($global:Unkillable -contains $Id) {
-        Write-Error "Cannot stop process `"sim ($Id)`" because of the following error: Access is denied"
-        return
-    }
+    if ($global:Unkillable -contains $Id) { throw (New-Object ComponentModel.Win32Exception 5) }
     if ($global:SlowDeath.ContainsKey($Id)) { $global:Dying[$Id] = $global:SlowDeath[$Id]; return }
     foreach ($x in @($global:Procs | Where-Object { $_.ProcessId -eq $Id })) { $global:Procs.Remove($x) }
 }
-function Get-ScheduledTask { param($TaskName) [pscustomobject]@{ TaskName = $TaskName } }
+function Get-ScheduledTask {
+    param($TaskName)
+    if ($global:TaskState -eq 'Starting') {
+        if ($global:StartIsSlow -gt 0) { $global:StartIsSlow-- } else { $global:TaskState = 'Running' }
+    }
+    $shown = $global:TaskState
+    if ($shown -eq 'Starting') { $shown = 'Ready' }
+    [pscustomobject]@{ TaskName = $TaskName; State = $shown }
+}
 function Stop-ScheduledTask {
     param($TaskName)
     Note-Hold 'stop-task'
     Ev "stop-task"
     $global:TaskStopped = $true
+    $global:TaskState = 'Ready'
     if ($global:OtherHold) {
         [System.IO.File]::WriteAllText($HoldPath, '{"pid": 99999, "since": 1, "until": 2, "by": "restart_imm.ps1"}')
     }
@@ -130,9 +137,12 @@ function Stop-ScheduledTask {
     $global:StopSpawns = $null
 }
 function Start-ScheduledTask {
+    [CmdletBinding()]
     param($TaskName)
     Note-Hold 'start-task'
     Ev "start-task"
+    if ($global:StartSays) { Write-Error $global:StartSays; return }
+    if (-not $global:StartDoesNothing) { $global:TaskState = 'Starting' }
 }
 function Start-Sleep {
     param([int]$Seconds)
@@ -204,7 +214,7 @@ switch ($Scenario) {
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
     }
     'launcher_survives' {
-        # 2026-12-17 17:50:26Z, kl_ship's -Task from a normal shell: Stop-Process is refused
+        # 2026-12-17 17:50:26Z, kl_ship's -Task from a normal shell: the kill is refused
         # on every process of the S4U chain; the launcher would relaunch a bot that exits
         $global:Unkillable = @(100, 110, 300)
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
@@ -261,6 +271,21 @@ switch ($Scenario) {
         $global:HandsOver = $false
         $HandoffWaitSecs = 1
         $global:Unkillable = @(200)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'start_refused' {
+        # the old chain is stopped and this shell may not start the task
+        $global:StartSays = 'Access is denied.'
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
+    'start_does_nothing' {
+        $global:StartDoesNothing = $true
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+    }
+    'start_slow' {
+        $global:StartIsSlow = 4
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
         [void]$global:Procs.Add((P 200 'python.exe' 3))
     }
@@ -532,7 +557,7 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertEqual(len(said), 1, log)                        # one clear line
         line = said[0]
         self.assertIn("NOT RESTARTED: this shell cannot stop the launcher powershell.exe (pid 100)", line)
-        self.assertIn("Access is denied", line)                    # Stop-Process's own words
+        self.assertIn("the kill said: Access is denied", line)     # its own words
         self.assertIn("'KL test task (simulated)' was not stopped, no bot was asked to hand over", line)
         self.assertIn("the launcher change is not live", line)
         self.assertRegex(line, r'Run this from an ELEVATED PowerShell: powershell -NoProfile '
@@ -604,40 +629,94 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertIn("ELEVATED PowerShell", log)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
 
+    # A START THAT DID NOT START IS NOT A RESTART (2026-12-22): "started" was logged whatever
+    # Start-ScheduledTask did, with the old chain already stopped.
+
+    def test_a_refused_start_says_the_bot_is_down_and_how_to_start_it(self):
+        rc, events, log, holds, p = self.run_refused("start_refused")
+        self.assertEqual(rc, 1, p.stdout + p.stderr)
+        self.assertEqual(events.count("start-task"), 1)            # never a second start
+        self.assertNotIn("started (fresh launcher env + code)", log)
+        said = [ln for ln in log.splitlines() if "! " in ln]
+        self.assertEqual(len(said), 1, log)
+        self.assertIn("THE BOT IS DOWN: 'KL test task (simulated)' did not start (its state is Ready "
+                      "after 30 s; Start-ScheduledTask said: Access is denied.)", said[0])
+        self.assertIn("Its book waits in restart_handoff.json", said[0])
+        self.assertTrue(said[0].endswith("Run this from an ELEVATED PowerShell: Start-ScheduledTask "
+                                         "-TaskName 'KL test task (simulated)'"), said[0])
+        self.assertIn(said[0].split("Z ", 1)[1], p.stdout)         # kl_ship prints the script's tail
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
+
+    def test_a_start_that_raises_nothing_but_never_runs_is_a_failure_too(self):
+        rc, events, log, holds, p = self.run_refused("start_does_nothing")
+        self.assertEqual(rc, 1, p.stdout + p.stderr)
+        self.assertIn("its state is Ready after 30 s; Start-ScheduledTask raised no error", log)
+        self.assertNotIn("Its book waits", log)                    # no bot was up: none was handed over
+        self.assertNotIn("started (fresh launcher env + code)", log)
+
+    def test_a_task_slow_to_read_running_is_started(self):
+        r = self.run_case("start_slow")
+        self.assertEqual(r["events"].count("start-task"), 1)
+        self.assertIn("'KL test task (simulated)' started (fresh launcher env + code)", r["log"])
+        self.assertNotIn("THE BOT IS DOWN", r["log"])
+        self.assertFalse(r["hold_after"])
+
 
 @unittest.skipUnless(shutil.which("powershell") and os.name == "nt", "needs Windows PowerShell")
 class TestTheKillOnARealProcess(unittest.TestCase):
-    """WHY THE KILL FAILED (MEASURED 2026-12-17). From a normal shell the S4U chain opens for
-    TERMINATE, QUERY_LIMITED_INFORMATION and SYNCHRONIZE and for nothing else, and Windows
-    PowerShell 5.1's Stop-Process is refused there ("Access is denied") though a bare terminate
-    is allowed. A throwaway process this test starts is given that access for its own user, and
-    the script's own kill is run on it: the refusal must come back as an error, never as
-    silence, and the process must still be there."""
+    """THE KILL ASKS FOR NO MORE THAN IT NEEDS (2026-12-22). From a normal shell the S4U chain
+    opens for TERMINATE, QUERY_LIMITED_INFORMATION and SYNCHRONIZE and for nothing else (MEASURED
+    2026-12-17 and 12/22), and Windows PowerShell 5.1's Stop-Process is refused there ("Access is
+    denied") though a bare terminate is allowed. A throwaway process this test starts is given an
+    access for its own user, and the script's own kill is run on it."""
 
-    def setUp(self):
+    # the live chain's shape for this shell: terminate 0x1, query-limited 0x1000, synchronize
+    CHAIN_ACCESS = 0x1 | 0x1000 | 0x100000
+
+    def child_with(self, access):
         import imm_proc_access as pa
-        self.pa = pa
-        self.child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-        self.addCleanup(self.child.wait)
-        self.addCleanup(self.child.kill)           # Popen's own handle keeps every right
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)                # Popen's own handle keeps every right
         time.sleep(0.3)
         buf, sid = pa.user_sid()
-        # the live chain's shape for this shell: terminate 0x1, query-limited 0x1000, synchronize
-        self.assertIsNone(pa._set_dacl_entry(self.child.pid, sid, 0x1 | 0x1000 | 0x100000,
-                                             pa.SET_ACCESS, keep_old=False))
+        self.assertIsNone(pa._set_dacl_entry(child.pid, sid, access, pa.SET_ACCESS, keep_old=False))
+        return child
 
-    def test_stop_process_is_refused_where_only_terminate_is_allowed_and_says_so(self):
-        cmd = (f". '{SCRIPT}' -LibraryOnly; $e = Stop-ChainProcess {self.child.pid}; "
-               "'ERR=' + $e")
-        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+    def run_ps(self, code):
+        # the script's own functions, under its SilentlyContinue; what `code` returns
+        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                            f". '{SCRIPT}' -LibraryOnly; $e = {code}; 'ERR=' + $e"],
                            capture_output=True, text=True, timeout=120)
         out = [ln for ln in p.stdout.splitlines() if ln.startswith("ERR=")]
-        self.assertTrue(out, p.stdout + p.stderr)
+        self.assertEqual(len(out), 1, p.stdout + p.stderr)
         time.sleep(1.0)
-        self.assertIsNone(self.child.poll(), "Stop-Process ended a process it may only terminate: "
-                          "the 12/17 refusal no longer reproduces here -- " + out[-1])
-        self.assertIn("Access is denied", out[-1])
-        self.assertNotIn("\n", out[-1])
+        return out[0][4:]
+
+    def test_the_kill_ends_a_process_that_allows_only_terminate(self):
+        child = self.child_with(self.CHAIN_ACCESS)
+        self.assertEqual(self.run_ps(f"Stop-ChainProcess {child.pid}"), "")
+        self.assertIsNotNone(child.poll(), "still running after its kill")
+
+    def test_stop_process_is_still_refused_there(self):
+        # the control: why the script must never go back to it
+        child = self.child_with(self.CHAIN_ACCESS)
+        said = self.run_ps("$(try { Stop-Process -Id %d -Force -ErrorAction Stop; '' } "
+                           "catch { $_.Exception.Message })" % child.pid)
+        self.assertIsNone(child.poll(), "Stop-Process ended a process it may only terminate: "
+                          "the 12/17 refusal no longer reproduces here -- " + said)
+        self.assertIn("Access is denied", said)
+
+    def test_a_kill_that_is_refused_says_so_on_one_line(self):
+        child = self.child_with(0x1000 | 0x100000)      # no terminate: the elevated command's case
+        self.assertEqual(self.run_ps(f"Stop-ChainProcess {child.pid}"), "Access is denied")
+        self.assertIsNone(child.poll())
+
+    def test_no_kill_in_the_script_is_a_stop_process(self):
+        with open(SCRIPT, encoding="utf-8-sig") as f:
+            code = [ln.split("#", 1)[0] for ln in f.read().splitlines()]
+        self.assertEqual([ln for ln in code if "Stop-Process" in ln], [])
+        self.assertEqual(sum(".Kill()" in ln for ln in code), 1)
 
 
 @unittest.skipUnless(shutil.which("powershell"), "needs Windows PowerShell")
