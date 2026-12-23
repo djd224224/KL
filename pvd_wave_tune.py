@@ -167,6 +167,14 @@ after --since, series in --series), idempotently:
                      (the 2028 wave: KXRPRESPRIMARY -- R primaries at $0.75-1 reached $1 on their
                      own 14 of 15). The pace-off judges it as any market, except in the 30 min
                      after a step. Unset, or PVD_CAP_STEP_OWN=0: the steps undone on the next run.
+                     ANY PACE UNDER $1 (Jack 2026-12-23: "Change the general rule. Size should
+                     step up on any markets. Not just .75 to 1"): every wave runs X = 0.01, one
+                     side counted alone (below). The pace-off then waits for the step (STEP BEFORE
+                     OFF): a market under its line is not judged while a step is still due -- its
+                     level under the most, its clock or last step under two step clocks (60 min)
+                     old -- and is judged at the most, or once it could not step. Why: 12/23
+                     08:17Z, 85 Republican primaries quoting at $0.01-0.75 rested ~$330 each and
+                     never grew. BACK OUT: `setarg NAME cap-usd-step-own 0.75`.
                      Why: 12/04 19:12Z, 6 of the 2028 wave's 30 markets pacing under $1 had never
                      been cut -- listing ~$1k at their own size -- so neither step reached them.
                      TAKEOVER (Jack 2026-12-05: "Yes but also for republican primaries and any
@@ -198,8 +206,9 @@ after --since, series in --series), idempotently:
                      holds a position (its other side is its close). A market pacing $1+ when it is first
                      counted alone keeps the size that side lists. The side not resting keeps its own
                      size; if it comes back, the bot's market $ cap ($2,500, both sides) bounds the two.
-                     Off by default, on per wave (an election primary's one resting side is a name
-                     bet); PVD_CAP_STEP_ONE_SIDE=0 = off everywhere.
+                     Off by default, on per wave; on the election waves too since 2026-12-23 (their
+                     one resting side is a name bet, held by the bot's per-person group caps; Jack:
+                     "any markets"); PVD_CAP_STEP_ONE_SIDE=0 = off everywhere.
   --cap-usd-near-max-series SERIES:USD[,...]
                      CLOSE TO $1 (Jack 2026-12-19: "Any still quoting but close (.8 pacing or more) can
                      go higher up to 8k"): a market of these series pacing from --cap-usd-near (0.80) to
@@ -228,7 +237,7 @@ after --since, series in --series), idempotently:
                      a live paced cut, a hard market with steps left, or a market released in the
                      last 30 min -- its pace is the cut's (12/04: VT-RWAR read $0.73 at its $1k cut
                      while averaging $1.12 for the week) -- nor in the 30 min after the own-size
-                     step sized it up.
+                     step sized it up, nor while that step is still due (STEP BEFORE OFF, above).
                      Every wave runs it (P4, 2026-12-04: pvd_waves.py adds --pace-off
                      PVD_PACE_OFF_DEFAULT, $0.75, to a wave that names none; `setarg NAME
                      pace-off 0` keeps one wave out).
@@ -1883,9 +1892,18 @@ def main() -> int:
                         elif uc_.get("own"):
                             # (OWN-SIZE STEP) judged as any market, except in the 30 min after a step: the
                             # dashboard's 15-min mean still reads the re-placed orders
+                            # STEP BEFORE OFF (Jack 2026-12-23: "Size should step up on any markets. Not
+                            # just .75 to 1"): nor while a step is still due -- a level under the most it
+                            # steps to, its pace in the step's band, its clock or last step under two step
+                            # clocks old. Past that it cannot step (resting under half its level, no name
+                            # room): judged. With the band from $0.75 no pace under the line is in it
                             try:
-                                capheld_ = (bool(uc_.get("steps"))
-                                            and (now - ts(uc_["lvl_at"])).total_seconds() < 1800)
+                                lage_ = (now - ts(uc_["lvl_at"])).total_seconds()
+                                capheld_ = bool(uc_.get("steps")) and lage_ < 1800
+                                if (not capheld_ and proj_ is not None and a.cap_usd_step > 0
+                                        and 0 < a.cap_usd_step_own <= proj_):
+                                    capheld_ = (float(uc_.get("lvl") or 0) < smax(t) - 0.5
+                                                and lage_ < 120.0 * a.cap_usd_step_min)
                             except (TypeError, ValueError, KeyError):
                                 capheld_ = False
                         elif uc_.get("hard"):

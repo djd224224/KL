@@ -319,6 +319,76 @@ class PaceOffTests(unittest.TestCase):
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))       # judged: off for the period
         self.assertEqual(L[R1]["pace_off"]["pre"], {"bid_size": 18000, "ask_size": 0})
 
+    # ---- STEP BEFORE OFF (Jack 2026-12-23: "Change the general rule. Size should step up on any
+    # markets. Not just .75 to 1"): with the own-size step from $0.01 a slow market steps first
+
+    OWN_ANY = ("--cap-usd", "1000", "--cap-usd-step", "500", "--cap-usd-step-own", "0.01",
+               "--pace-off", "0.75", "--pace-off-gap-min", "0")
+
+    def _age(self, minutes, **kw):
+        cur = json.load(open(self.lst))
+        t_ = iso(datetime.now(timezone.utc) - timedelta(minutes=minutes))
+        cur["markets"][R1]["usd_cap"].update({"since": t_, "lvl_at": t_, **kw})
+        json.dump(cur, open(self.lst, "w"))
+
+    def test_a_slow_market_steps_to_the_most_before_the_pace_off_judges_it(self):
+        self.proj[R1] = 0.31                                                    # 30 h in, under both lines
+        self.rest = {R1: {"bid": [4500, 180.0], "ask": [0, 0.0]}}               # $180 at 4c
+        for _ in range(3):                                                      # reads enough to turn it off
+            L, out = self.run_tune(extra=self.OWN_ANY)
+        self.assertNotIn("pace_off", L[R1])
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.assertIn("1 under the line not judged while the $ cap holds them", out)
+        for want in (680, 1180, 1680, 2180, 2500):
+            self._age(31)
+            L, _ = self.run_tune(extra=self.OWN_ANY)
+            self.assertEqual(L[R1]["usd_cap"]["lvl"], want)
+            self.assertNotIn("pace_off", L[R1])
+            self.rest[R1] = {"bid": [L[R1]["bid_size"], L[R1]["bid_size"] * 0.04], "ask": [0, 0.0]}
+        for _ in range(2):                                                      # 30 min at the most: not yet
+            L, _ = self.run_tune(extra=self.OWN_ANY)
+        self.assertNotIn("pace_off", L[R1])
+        self._age(31)
+        for _ in range(2):                                                      # nothing left to step: judged
+            L, _ = self.run_tune(extra=self.OWN_ANY)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertIn("pace_off", L[R1])
+
+    def test_a_market_that_cannot_step_is_judged_after_two_clocks(self):
+        self.proj[R1] = 0.31
+        self.rest = {R1: {"bid": [500, 20.0], "ask": [0, 0.0]}}                 # under half its $180: no step
+        self.run_tune(extra=self.OWN_ANY)
+        self._age(45)
+        for _ in range(2):
+            L, _ = self.run_tune(extra=self.OWN_ANY)
+        self.assertNotIn("pace_off", L[R1])
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self._age(61)
+        for _ in range(2):
+            L, _ = self.run_tune(extra=self.OWN_ANY)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+
+    def test_a_pace_out_of_the_steps_band_is_judged_as_before(self):
+        # the band from $0.75 (the 12/04 rule): $0.31 is the pace-off's, its clock and level or not
+        self.rest = {R1: {"bid": [4500, 180.0], "ask": [0, 0.0]}}
+        own75 = tuple("0.75" if x == "0.01" else x for x in self.OWN_ANY)
+        self.proj[R1] = 0.80
+        self.run_tune(extra=own75)
+        self._age(31, lvl=720.0, steps=1)
+        self.proj[R1] = 0.31
+        for _ in range(2):
+            L, _ = self.run_tune(extra=own75)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+
+    def test_a_market_already_off_stays_off_under_the_wider_band(self):
+        for _ in range(2):
+            L, _ = self.run_tune()
+        self.assertIn("pace_off", L[R1])
+        self.rest = {R1: {"bid": [4500, 180.0], "ask": [0, 0.0]}}
+        for _ in range(2):
+            L, _ = self.run_tune(extra=self.OWN_ANY)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+
     # ---- WHAT IT DID (P4, 2026-12-04: "it reports what it did instead of asking")
     def test_each_new_off_is_recorded_once(self):
         log = os.path.join(self.d, "w", "pace_off.jsonl")

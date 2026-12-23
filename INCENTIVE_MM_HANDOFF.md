@@ -12023,6 +12023,16 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `IMM_CAND_LINK_SERIES=off`; `IMM_PSP_BID_MIN_C=1`. Restart.
 - **Tests:** test_incentive_mm `TestCandidateBreaker` (2 new), `TestNameBidCap` (1 new), `TestPresidentialStateFair` (changed).
 
+## 2026-12-23 — Any wave market pacing under $1 steps up (Jack: "Change the general rule. Size should step up on any markets. Not just .75 to 1")
+
+- **Before:** the election waves' own-size step (`--cap-usd-step-own 0.75`) took only markets pacing $0.75 to $1. On 12/23 08:17Z, 85 Republican primaries quoting at $0.01-0.75 rested ~$330 each and never grew; the pace-off would have switched them off at hour 19.
+- **Now:** every wave runs `--cap-usd-step-own 0.01 --cap-usd-step-own-one-side` (registry, `pvd_waves.py setarg`): +$500 every 30 min to $2,500, until the market paces $1. A market that rests one side (the national bid ceiling holds the other) is counted on that side. w1111-w28's `--cap-usd-step-own-only` is dropped; w1111-pol gets the step.
+- **STEP BEFORE OFF (`pvd_wave_tune.py`):** the pace-off does not judge a market while a step is still due (level under the most, pace in the step's band, clock or last step under two step clocks old). At the most, or once it could not step, it is judged as before. With the band from 0.75 nothing changes.
+- **Unchanged:** markets unwinding, resting nothing, resting under half their level or already off for the period; the $2,500 market cap, the $7,500 per-person group cap, the name bid cap, the paced cut to $1,000 at $1.30+.
+- **Dry run (a model: pace in proportion to the $ resting):** w1111-elec2028 864 -> 950 of 1,189 at $1+, +$53k resting.
+- **Off:** `python pvd_waves.py setarg NAME cap-usd-step-own 0.75` per wave (and `cap-usd-step-own-one-side --unset`). No restart: the tune runs every 15 min.
+- **Tests:** test_pvd_wave_tune_pace_off (4 new).
+
 ## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
 
 - **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:
