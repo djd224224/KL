@@ -21882,6 +21882,7 @@ _CONFIG_CODE_KNOBS = (
     "PRECIP_DAYS_TOUCH_MIN_CT", "PRECIP_DAYS_EDGE_SIDE",   # sized touch + edge side (2026-11-30)
     "PRECIP_DAYS_FAIR_DAYS",                               # book mode until 14 days out (2026-12-01)
     "PRECIP_DAYS_BOOK_BAND_CENTS",                         # book mode's 20c fair band (2026-12-15)
+    "PRECIP_DAYS_PULL_C_ARM", "PRECIP_DAYS_PULL_UNTIL",    # ...10c on half the cities (2026-12-23)
     "PRECIP_DAYS_AUTO", "PRECIP_DAYS_ASIDE_LEAD_MIN",      # auto-enroll + each contract's window (2026-12-01)
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
@@ -25869,6 +25870,20 @@ PRECIP_DAYS_FAIR_DAYS = max(0, _env_int("IMM_PRECIP_DAYS_FAIR_DAYS", 14))
 # for -$183. Thin: one Chicago weekend-nights fill (205 sold at 20c on a 44c fair) is half
 # the 20c saving, and the fair has never settled an event. 0 = the old book mode.
 PRECIP_DAYS_BOOK_BAND_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_BOOK_BAND_CENTS", 20))
+# THE PULL'S SPLIT TEST (Jack 2026-12-23: "Do all", to "Split-test a 10c pull on the
+# precipitation ladders ... run it 28 days, not 7, and pick the winner on 4-hour mark-out
+# per contract, not on share against the fair", review R-261222-03): a fixed half of the
+# cities, by a hash of the city code (precip_pull_tight: the same half on every series and
+# after every restart), reads book mode's band at PRECIP_DAYS_PULL_C_ARM cents instead of
+# PRECIP_DAYS_BOOK_BAND_CENTS. The other half, the fair gate and the weekday window do not
+# move. It ends by itself at 00:00 ET of PRECIP_DAYS_PULL_UNTIL (28 full days from 12/24);
+# imm_precip_pull_report.py scores it for the morning review and holds the stop rule (the
+# 10c half's rewards per $1k resting 25%+ under the other half's, 3 days running). End it
+# early: precip_pull_test_off.txt in STATUS_DIR (OFF FILES, no restart), or
+# IMM_PRECIP_DAYS_PULL_C_ARM=0 (env => restart_imm.ps1 -Task).
+PRECIP_DAYS_PULL_C_ARM = max(0, _env_int("IMM_PRECIP_DAYS_PULL_C_ARM", 10))
+PRECIP_DAYS_PULL_UNTIL = os.environ.get("IMM_PRECIP_DAYS_PULL_UNTIL", "2027-01-21").strip()
+PRECIP_DAYS_PULL_OFF_FILE = "precip_pull_test_off.txt"
 # AUTO-ENROLL (Jack 2026-12-01: "this should be governed by the same rules. why wouldnt it be autoincluded", on KXPRECIPNIGHTSWEEKENDS: the same PRECIPDAYSSCALAR contract
 # on Friday-Sunday evenings, 5-10 PM local -- a fixed series list had no place for it).
 # precip_days_fair.py discovers every Climate and Weather series whose open markets
@@ -25985,6 +26000,35 @@ def precip_days_aside(e: dict, now_ts: float) -> str:
     return ""
 
 
+def precip_pull_tight(ticker: str) -> bool:
+    """`ticker`'s city is in the half THE PULL'S SPLIT TEST gives the tighter
+    band: the first byte of sha256('precip-pull:' + city code) is odd."""
+    city = ticker.rsplit("-", 1)[-1]
+    return hashlib.sha256(("precip-pull:" + city).encode()).digest()[0] % 2 == 1
+
+
+def precip_pull_running(now_ts: float) -> bool:
+    """THE PULL'S SPLIT TEST is on: an arm set, before its end date (one that
+    does not read: over), no off file."""
+    if PRECIP_DAYS_PULL_C_ARM <= 0:
+        return False
+    try:
+        end = ET.localize(datetime.strptime(PRECIP_DAYS_PULL_UNTIL, "%Y-%m-%d")).timestamp()
+    except ValueError:
+        return False
+    return now_ts < end and not off_file_present(PRECIP_DAYS_PULL_OFF_FILE,
+                                                 "the precipitation pull's split test")
+
+
+def precip_days_band_c(ticker: str, now_ts: float) -> int:
+    """Book mode's fair band for `ticker` in cents: PRECIP_DAYS_BOOK_BAND_CENTS,
+    or the split test's on its half of the cities; 0 = no band anywhere."""
+    if (PRECIP_DAYS_BOOK_BAND_CENTS > 0 and precip_pull_tight(ticker)
+            and precip_pull_running(now_ts)):
+        return PRECIP_DAYS_PULL_C_ARM
+    return PRECIP_DAYS_BOOK_BAND_CENTS
+
+
 def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                      ext_ask: Optional[float]
                      ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
@@ -26006,16 +26050,16 @@ def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
             return why, {"reason": "window", "mode": "book"}, None
         out = {"mode": "book", "days_left": precip_days_days_left(ticker, now_ts)}
         caps: Tuple[Optional[int], Optional[int]] = (99, 1)
-        # BOOK MODE'S FAIR BAND (PRECIP_DAYS_BOOK_BAND_CENTS): only off a fresh fair
-        if (PRECIP_DAYS_BOOK_BAND_CENTS > 0 and e is not None and e.get("p") is not None
+        # BOOK MODE'S FAIR BAND (precip_days_band_c): only off a fresh fair
+        band = precip_days_band_c(ticker, now_ts)
+        if (band > 0 and e is not None and e.get("p") is not None
                 and now_ts - float(e["ts"]) <= PRECIP_DAYS_TTL_MIN * 60):
             fair = float(e["p"]) * 100.0
-            out.update(fair=round(fair, 2), tol=PRECIP_DAYS_BOOK_BAND_CENTS)
-            bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair,
-                                                PRECIP_DAYS_BOOK_BAND_CENTS)
+            out.update(fair=round(fair, 2), tol=band)
+            bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair, band)
             if bid_bad and ask_bad:         # (no side to keep: a crossed sized touch)
                 return (f"book {ext_bid}x{ext_ask} past the {fair:.0f}c fair by more than "
-                        f"{PRECIP_DAYS_BOOK_BAND_CENTS}c on both sides (book mode's band)",
+                        f"{band}c on both sides (book mode's band)",
                         dict(out, reason="band", bid_bad=True, ask_bad=True), None)
             if bid_bad or ask_bad:
                 caps = (None, 1) if bid_bad else (99, None)
@@ -68658,6 +68702,9 @@ class IncentiveMarketMaker:
                 f"(no fair, the rungs on the book; the weekday window still stands aside"
                 + (f"; a side whose touch is past a fresh fair by more than "
                    f"{PRECIP_DAYS_BOOK_BAND_CENTS}c comes off (2026-12-15)"
+                   + (f", by more than {PRECIP_DAYS_PULL_C_ARM}c on half the cities until "
+                      f"{PRECIP_DAYS_PULL_UNTIL} (the split test)"
+                      if precip_pull_running(time.time()) else "")
                    if PRECIP_DAYS_BOOK_BAND_CENTS > 0 else "; no fair band")
                 + f") until {PRECIP_DAYS_FAIR_DAYS} days before the window's last day")
         if HOME_ENABLE and (HOME_SERIES or HOME_AUTO):

@@ -66472,6 +66472,56 @@ class TestPrecipDaysBookBand(unittest.TestCase):
         self.assertIn("both sides", why)
         self.assertEqual((inp["reason"], caps), ("band", None))
 
+    # THE PULL'S SPLIT TEST (Jack 2026-12-23: "Do all": 10c on half the cities for 28 days)
+
+    def _split(self, arm=10, until="2027-01-21", off=False):
+        for name, val in (("PRECIP_DAYS_PULL_C_ARM", arm), ("PRECIP_DAYS_PULL_UNTIL", until),
+                          ("off_file_present", lambda name, what: off)):
+            p = mock.patch.object(imm, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_split_is_a_fixed_half_of_the_cities(self):
+        tight = lambda c: imm.precip_pull_tight("KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-" + c)
+        self.assertEqual([c for c in (
+            "ATL AUS BAL BOS CAE CHI CLE CLT CVG DC DEN DFW DTW EWR HOU IND KC LAX LV MIA MSP NASH NOLA "
+            "NYC PDX PHL PHX PIT SAN SEA STP TPA WPB").split() if tight(c)],
+            "ATL AUS BAL CAE DC DEN EWR HOU LAX NASH NOLA PHL PHX SEA STP".split())
+        # a city keeps its half on the other series
+        for c in ("BOS", "NOLA"):
+            self.assertEqual(tight(c), imm.precip_pull_tight("KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-" + c))
+        for k in ("PRECIP_DAYS_PULL_C_ARM", "PRECIP_DAYS_PULL_UNTIL"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_the_tight_half_pulls_at_10c(self):
+        self._split()
+        self.T = "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-NOLA"
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 51.0, 53.0)
+        self.assertEqual((why, caps, inp["tol"], inp["side_out"]), ("", (None, 1), 10, "bid"))
+        self.assertEqual(imm.precip_days_gate(self.T, self.now, 50.0, 53.0)[2], (99, 1))    # exactly 10c
+        self.assertEqual(imm.precip_days_gate(self.T, self.now, 27.0, 29.0)[2], (99, None))
+        self.assertIn("more than 10c on both sides",
+                      imm.precip_days_gate(self.T, self.now, 70.0, 10.0)[0])
+        # the other half stays at 20c
+        self.T = type(self).T
+        self._write(p=0.40)
+        why, inp, caps = imm.precip_days_gate(self.T, self.now, 51.0, 53.0)
+        self.assertEqual((caps, inp["tol"]), ((99, 1), 20))
+
+    def test_the_split_ends_by_date_by_file_and_by_its_knob(self):
+        t = "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-NOLA"
+        end = self._et(2027, 1, 21, 0)
+        self._split()
+        self.assertEqual((imm.precip_days_band_c(t, end - 1), imm.precip_days_band_c(t, end)), (10, 20))
+        for kw in ({"off": True}, {"arm": 0}, {"until": ""}, {"until": "soon"}):
+            with self.subTest(kw):
+                self._split(**kw)
+                self.assertEqual(imm.precip_days_band_c(t, self.now), 20)
+        self._split()
+        with mock.patch.object(imm, "PRECIP_DAYS_BOOK_BAND_CENTS", 0):      # no band: none for either half
+            self.assertEqual(imm.precip_days_band_c(t, self.now), 0)
+
 
 class TestPrecipDaysAutoEnroll(unittest.TestCase):
     """Jack 2026-12-01: "this should be governed by the same rules. why wouldnt it be autoincluded" (KXPRECIPNIGHTSWEEKENDS: the same PRECIPDAYSSCALAR contract, Fridays
