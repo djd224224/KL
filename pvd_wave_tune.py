@@ -222,6 +222,13 @@ after --since, series in --series), idempotently:
                      when the need does not fit the name room. $X is over $1 for the estimate's
                      noise and under --bank-usd. pvd_waves.py gives every wave with --cap-usd-step
                      $1.20 (PVD_STEP_AIM_DEFAULT). Off: `setarg NAME cap-usd-step-aim 0`.
+                     THE CANDIDATE UNWIND (Jack 2026-12-23: "Yes", to buying DeSantis back in every
+                     state, sized to pace $1.20, until the short is gone): a market
+                     of a person the bot marks "unwinding" in corr_groups.json steps while it unwinds
+                     (its bid rests at full size, not only its close), and one whose level was set on
+                     its asks starts again from what its bid lists. Its step clock starts
+                     again when the unwind starts or ends (its pace was at another size). No mark in the file (or one over
+                     30 min old) = as before.
   --cap-usd-near-max-series SERIES:USD[,...]
                      CLOSE TO $1 (Jack 2026-12-19: "Any still quoting but close (.8 pacing or more) can
                      go higher up to 8k"): a market of these series pacing from --cap-usd-near (0.80) to
@@ -380,6 +387,36 @@ def one_side(prev, seen, now, stamp):
             return prev
         return None if seen == "two" else {"side": seen, "since": prev["at"]}
     return dict(keep, seen=seen, at=stamp)
+
+
+PERSON_SERIES = frozenset({"KXDPRESPRIMARY", "KXRPRESPRIMARY", "KXDPRESDELEGATE", "KXRPRESDELEGATE", "KXPRESNOMD",
+                           "KXPRESNOMR", "KXPRESPERSON", "KXPRESSTATEPERSON"})     # the bot's _CORR_PERSON
+CORR_STATUS = os.path.join(HERE, "run-logs", "incentive-mm", "corr_groups.json")
+CORR_STATUS_MAX_S = 1800.0          # (the bot writes it every 5 min and on a change)
+
+
+def person_unwinding(path=None, now=None):
+    """{"person:2028:RDES", ...}: the people the bot is buying back (THE CANDIDATE UNWIND, Jack
+    2026-12-23), as it marks them in corr_groups.json; empty when that file is missing, unreadable or
+    over CORR_STATUS_MAX_S old."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        with open(path or CORR_STATUS, encoding="utf-8") as fh:
+            d = json.load(fh)
+        if (now - ts(d["generated_at"])).total_seconds() > CORR_STATUS_MAX_S:
+            return frozenset()
+        return frozenset(k for k, g in (d.get("groups") or {}).items()
+                         if k.startswith("person:") and isinstance(g, dict) and g.get("unwinding"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return frozenset()
+
+
+def person_unwound(t, keys):
+    """Is market `t` one of those people's (`keys`, person_unwinding)?"""
+    p = t.split("-")
+    if not keys or p[0] not in PERSON_SERIES or len(p) not in (3, 4):
+        return False
+    return f"person:20{p[len(p) - 2][:2]}:{p[-1]}" in keys
 
 
 def side_n(e, k):
@@ -909,6 +946,7 @@ def main() -> int:
         n_fair = n_fair_none = 0
         n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = n_ucap_hard = 0
         n_step = n_step_room = n_stepped = 0
+        p_unw = person_unwinding(now=now)     # (THE CANDIDATE UNWIND) the people the bot is buying back
         n_alone = 0                           # (ONE SIDE) markets whose level is counted on the one side they rest
         n_pstep = n_plvl = n_pstep_room = 0    # (FLIP -> STEP) paced cuts stepped / held above --cap-usd / held by the name room
         n_own = n_ostep = n_ostep_room = 0     # (OWN-SIZE STEP) records held / stepped this run / held by the name room
@@ -1479,7 +1517,8 @@ def main() -> int:
                 po_off_ = bool(po_prev) and po_prev.get("period") == pk_ and isinstance(po_prev.get("pre"), dict)
                 earn_ = (x_ is not None and x_.get("est_src") == "bot" and bool(x_.get("active"))
                          and float(x_.get("rest_ct") or 0) > 0
-                         and x_.get("ustate") not in ("unwinding", "unwinding, nothing resting"))
+                         and (x_.get("ustate") not in ("unwinding", "unwinding, nothing resting")
+                              or (person_unwound(t, p_unw) and x_.get("ustate") == "unwinding")))
                 if own_prev_ and (not own_on_ or (uc_prev.get("lvl") is None and proj_ is not None
                                                   and proj_ >= a.cap_usd_step_under)):
                     # the step off (or the series skipped), or paced to $1 before a first step: the clock
@@ -1732,6 +1771,14 @@ def main() -> int:
                                 except (TypeError, ValueError):
                                     olv_ = None
                             rec_.setdefault("lvl_at", since_)
+                            unw_ = person_unwound(t, p_unw)
+                            if unw_:
+                                rec_["unw"] = True
+                            if own_prev_ and unw_ != bool(uc_prev.get("unw")):
+                                # (THE CANDIDATE UNWIND) it starts or ends here: the bid goes from its close
+                                # to its full size (or the asks come and go), so the pace read so far is of
+                                # another size -- no step until --cap-usd-step-min at the new one
+                                rec_["lvl_at"] = stamp
                             if one_on_ and olv_ is not None and olv_ > smax(t) and (alone_ or not one_):
                                 # (ONE SIDE) a level set over both sides to fill one (by hand, 12/19): the most
                                 olv_ = rec_["lvl"] = float(smax(t))
@@ -1744,6 +1791,14 @@ def main() -> int:
                                 now_ = now_ * (c_b if alone_ == "bid" else c_a) / 100.0
                                 if 0 < now_ < olv_:
                                     olv_ = rec_["lvl"] = round(now_, 2)
+                            elif (alone_ and olv_ is not None and person_unwound(t, p_unw)
+                                    and ((uc_prev or {}).get("one") or {}).get("side") not in (None, alone_)):
+                                # (THE CANDIDATE UNWIND) its asks went and its bid rests alone: the level
+                                # was set on the asks, so it starts again from what the bid lists now
+                                now_ = (n_b * c_b if alone_ == "bid" else n_a * c_a) / 100.0
+                                if 0 < now_ < olv_:
+                                    olv_ = rec_["lvl"] = round(now_, 2)
+                                    rec_["lvl_at"] = stamp
                             tgt_ = olv_ if olv_ is not None else usd_
                             if alone_:
                                 tgt_ = min(tgt_, float(smax(t)))
@@ -2088,6 +2143,8 @@ def main() -> int:
                        + f"{n_otake - n_rtake} taken from a cut that no longer binds"
                        + (f", {n_rtake} taken from a release" if n_rtake else "")
                        + (f", {n_alone} counted on the one side they rest" if a.cap_usd_step_own_one_side else "")
+                       + (f"; the bot is buying back {', '.join(sorted(k_.split(':')[-1] for k_ in p_unw))}: its "
+                          f"unwinding markets step too" if p_unw else "")
                        if a.cap_usd_step_own > 0 and a.cap_usd_step > 0 else "")
                     + (f"; limit steps to the series' own cap{smax_txt}: limit over ${a.limit_base:,.0f} on {n_lim} "
                        f"({n_lstep} stepped)" if smax_by else "")

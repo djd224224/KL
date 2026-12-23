@@ -12078,6 +12078,21 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `python pvd_waves.py setarg NAME cap-usd-step-aim 0` for one wave, `PVD_STEP_AIM_DEFAULT=0` for all. No restart: the tune runs every 15 min.
 - **Tests:** test_pvd_wave_tune_cap `test_need_*` (9), test_pvd_waves `test_every_stepping_wave_steps_by_the_need`.
 
+## 2026-12-23 — A candidate we are far net short is bought back in every state (Jack, on DeSantis: "shouldn't I be placing orders in the direction that unwinds the 7.5k at risk and beyond?", "Yes", then on the bids' cap: "no use the same caps as normal, like the lower of 40% or 3c")
+
+- **Before:** each state was judged alone. Net short 8,710 DeSantis YES over 32 states (-$6,980 if he sweeps, on a $7,500 limit), yet 17 flat states rested $8,155 of asks that added to it.
+- **Now (`incentive_mm.py`, "THE CANDIDATE UNWIND", `person_unwind_next`):** once a person's group (`person:<cycle>:<CODE>`) is net short with half its cap to lose if that person wins, and until the net short is gone:
+  - no YES ask rests on that name in any state (a long's close too: it would add to the net short);
+  - its YES bids rest under the same national nominee bid ceiling as ever (the lower of x1.4 and +3c over the national ask), a state's own buy-back keeping its price up to that state's short;
+  - a state we are long bids on like a flat one (no wave unwind, no inventory skew).
+- **The tune (`pvd_wave_tune.py`, `person_unwinding`):** `corr_groups.json` marks the group `"unwinding": true`; a marked person's markets step to $1.20 while they unwind, a level set on the asks starts again from what the bid lists, and the 30-min step clock restarts when the unwind starts or ends. No mark, or one over 30 min old = as before.
+- **The dark check (`pvd_waves.py`)** names a marked person's quiet market instead of "unexplained".
+- **What it does on the 12/23 13:25Z books:** the ceiling is 15c and most DeSantis books stand at 16-20c. The 31 short states bid the market for the 200-300 each owes, as they already did (9,160 contracts in all); past that a 15c bid sits behind 13,000-62,000 contracts and EARN ONLY rests none. 15 flat states and Ohio (long 450) rest nothing until the short is gone; their asks paced about $10 for the week together, each under $1. The 9 books under 15c go on earning.
+- **Not taken:** a wider ceiling (x1.75 / +8c), built and dropped before it landed on Jack's word.
+- **Unchanged:** the $7,500 per-person cap, the $2,500 market cap, the candidate breaker, the 5,000-contract order group, the national flow stand-down, the name bid cap. Every other name.
+- **Off:** `IMM_PERSON_UNWIND=off` (or `dry`: logged only), launcher restart. `IMM_PERSON_UNWIND_FRAC` (0.5).
+- **Tests:** test_incentive_mm `TestCorrGroups` (6 new), `TestNationalNomineeBidCeilingLowerOf.test_the_candidate_unwind_keeps_the_same_ceiling`, `TestPostVoteDeadBooks.test_wave_unwind_full_size_in_the_cycle` (extended); test_pvd_wave_tune_cap `test_unwind_*` (4); test_pvd_waves `test_a_candidate_the_bot_buys_back_is_its_own_reason`.
+
 ## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
 
 - **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:
