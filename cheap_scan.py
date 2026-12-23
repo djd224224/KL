@@ -48,6 +48,7 @@ new far-dated program series for you to approve?" -> "Add it"):
 
     python cheap_scan.py --discover               # before the 08:30 email
     python cheap_scan.py --approve KXFOO [--write]  # quote it (--write: list now)
+    python cheap_scan.py --approve KXFOO --cap-usd 630  # ... at most $630 if every rung fills
     python cheap_scan.py --reject KXFOO --why "answer lands in March"
 
 --discover scores every liquidity-program market OUTSIDE the list's series
@@ -57,7 +58,11 @@ orders of yours there, the bot not earning more -- and writes the series with
 at least one such market to run-logs/cheap-scan/discover.json; the daily email
 (send_cheap_report.py) shows them, NEW the first day a series pays. It never
 lists anything: whether the answer is really 6M+ away is Jack's call.
---approve puts a series in scope for the hourly scan (exact series ticker);
+--approve puts a series in scope for the hourly scan (exact series ticker).
+--cap-usd goes with it (Jack 2026-12-23, KXFRPRES1RDEPT1ST: approved at $630 if
+every rung fills, and a day later the same scan read $1,443): the scan lists the
+series' rungs up to that total, the ones listed this period first, then the most
+modelled reward per $ at risk. Approve again without it to lift the cap;
 --reject keeps it out of the email (and off the list, if it was on it). The
 decisions live in run-logs/cheap-scan/series.json; REJECTED_1108 holds the
 11/08 review's far-dated payers that are not truly far.
@@ -218,7 +223,7 @@ def pat_match(series: str, pats):
 
 def load_series_state(strict: bool = False):
     """(state, ok): run-logs/cheap-scan/series.json -- {"approved": {series:
-    {at, note}}, "rejected": {series: {at, why}}, "seen": {series: {first_seen,
+    {at, note[, cap_usd]}}, "rejected": {series: {at, why}}, "seen": {series: {first_seen,
     last_seen, ...}}}. A missing file is an empty state (ok). An unreadable one
     raises when strict, else reads as empty with ok False (nothing may be
     saved over it)."""
@@ -603,6 +608,8 @@ def main(argv=None) -> int:
     ap.add_argument("--approve", help="comma-separated series tickers to put in scope (with --write: list now)")
     ap.add_argument("--reject", help="comma-separated series tickers to keep out of the email and off the list")
     ap.add_argument("--why", default="", help="the reason, kept with an --approve / --reject")
+    ap.add_argument("--cap-usd", type=float,
+                    help="with --approve: the most the series' rungs may risk together (none: no cap)")
     a = ap.parse_args(argv)
     os.makedirs(OUT_DIR, exist_ok=True)
     if a.approve or a.reject:
@@ -622,6 +629,28 @@ def main(argv=None) -> int:
             os.remove(lock)
         except OSError:
             pass
+
+
+def cap_series(rows, st) -> int:
+    """THE SERIES CAP (--approve KXFOO --cap-usd N): the series' LIST rows past N dollars at
+    risk together read "over the series cap" instead. Kept first: a market already listed for
+    this program period (no hourly churn), then the most modelled reward per $ at risk. Returns
+    how many rows it took off."""
+    n = 0
+    for s, e in (st.get("approved") or {}).items():
+        cap = e.get("cap_usd") if isinstance(e, dict) else None
+        if cap is None:
+            continue
+        left = float(cap)
+        mine = [r for r in rows if r["verdict"] == "LIST" and series_of(r["ticker"]) == s]
+        for r in sorted(mine, key=lambda r: (not r["same_period"],
+                                             -r["pick"]["usd_day"] / max(r["pick"]["risk"], 0.01))):
+            if r["pick"]["risk"] <= left + 1e-6:
+                left -= r["pick"]["risk"]
+            else:
+                r["verdict"] = "over the series cap"
+                n += 1
+    return n
 
 
 def scan(a) -> int:
@@ -707,6 +736,7 @@ def scan(a) -> int:
             if cap is not None:
                 apply_floor(r, t, pick, cands, banked_for(banked, t, pr["start"]), hrs, a, why)
         rows.append(r)
+    why["over the series cap"] = cap_series(rows, st)
     take = [r for r in rows if r["verdict"] == "LIST"]
     kept = {t: e for t, e in listed_now.items() if t in unread and keep(t)
             and ts(e.get("stop") or "1970-01-01T00:00:00Z") > now and t not in {r["ticker"] for r in take}}
@@ -1040,6 +1070,9 @@ def decide(a) -> int:
     if a.approve and a.reject:
         log("! --approve and --reject together: one at a time")
         return 1
+    if a.cap_usd is not None and not (a.approve and a.cap_usd > 0):
+        log("! --cap-usd goes with --approve, above 0")
+        return 1
     try:
         st, _ = load_series_state(strict=True)
     except (OSError, ValueError) as e:
@@ -1049,9 +1082,12 @@ def decide(a) -> int:
     for s in names:
         if a.approve:
             st["approved"][s] = {"at": zs(now), "note": a.why}
+            if a.cap_usd is not None:
+                st["approved"][s]["cap_usd"] = a.cap_usd
             st["rejected"].pop(s, None)
             p = pat_match(s, REJECTED_1108)
             log(f"approved {s} for the cheap-side books"
+                + (f", ${a.cap_usd:,.0f} at most if every rung fills" if a.cap_usd is not None else "")
                 + (f" (over the 11/08 review: {REJECTED_1108[p]})" if p else ""))
         else:
             st["rejected"][s] = {"at": zs(now), "why": a.why}
