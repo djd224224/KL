@@ -12078,6 +12078,17 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `python pvd_waves.py setarg NAME cap-usd-step-aim 0` for one wave, `PVD_STEP_AIM_DEFAULT=0` for all. No restart: the tune runs every 15 min.
 - **Tests:** test_pvd_wave_tune_cap `test_need_*` (9), test_pvd_waves `test_every_stepping_wave_steps_by_the_need`.
 
+## 2026-12-23 — Five approved review plans, one bot landing (Jack: "Do all but for the carbon arc longshots, add a caveat to only quote 1 week before end of the month to limit pickoffs")
+
+All five are code defaults in `incentive_mm.py`, armed; each off switch below is a launcher env (then `restart_imm.ps1 -Task` through `imm_restart_guard.py`).
+
+- **Zillow home fair (R-261217-03):** near months read half the model and half the market's own mid (`HOME_FAIR_BLEND` 0.5, a mid at most `HOME_BLEND_MID_TTL_SECS` 180 s old, our own orders left out). So the fair check measures half the gap from book to model: a book up to ~30c from the model is joined, where 15c was the end. Far months follow the book as before; the home fair does not lead (off since 11/16). Off: `IMM_HOME_FAIR_BLEND=0`.
+- **Snow-day count books (R-261206-02):** the net filled cap goes from 2,500 to 2,000 contracts an event, its cities summed (`SNOW_DAYS_FILL_CAP`). Back: `IMM_SNOW_DAYS_FILL_CAP=2500` (0 = none).
+- **Nights pilot (R-261222-02):** its $100 stop reads the roll day's OWN fills (n x (mark - price), a settled market at what Kalshi paid), not the re-mark of positions carried in. The limit, the cancel and the stand-aside to the roll are unchanged, and so is every other pilot budget. The dashboard's number is still the whole book. Off: `IMM_TWK_HALT_NEW_ONLY=0`.
+- **Precipitation-day ladders (R-261222-03, a randomized test 12/24-1/20):** 15 of the 33 cities (`precip_pull_tight`, a hash of the city code) pull at 10c from the fair instead of 20c (`PRECIP_DAYS_PULL_C_ARM`). Winner on day 28 by the 4-hour mark-out a contract; ended early if the 10c half's rewards per $1k resting run 25% or more below the 20c half's on 3 straight days (`imm_precip_pull_report.py --enforce` writes `run-logs/incentive-mm/precip_pull_test_off.txt`, read hot). Off: that file, or `IMM_PRECIP_DAYS_PULL_C_ARM=0`.
+- **Foot traffic longshot trial (R-261216-16):** $100 a market, was $50 (`CA_TRIAL_MAX_USD`; the trial's $300 stop unchanged), and every rung stops 7 days before the month its market measures ends (`ca_ft_trial.MONTH_STOP_DAYS`, 00:00 ET, held or not). The bot's own 9/24 rule (out 5 days before) stands behind it. On 432 settled markets the trades that would have hit a 1-2c longshot rung cost it $34 a day 14 to 7 days out, $100 a day 7 to 5 days out, $125 a day in the last 5. Off: `IMM_CA_TRIAL_MAX_USD=50`; `IMM_CA_TRIAL_MONTH_STOP_DAYS=0` (the lister's env, no restart).
+- **Tests:** test_incentive_mm `TestHomeFairBlend`, `TestFootTrafficTrial` and the snow-day, pilot-stop and precipitation-pull cases; test_ca_ft_trial; test_imm_limits_audit; test_send_cheap_report.
+
 ## 2026-12-23 — A candidate we are far net short is bought back in every state (Jack, on DeSantis: "shouldn't I be placing orders in the direction that unwinds the 7.5k at risk and beyond?", "Yes", then on the bids' cap: "no use the same caps as normal, like the lower of 40% or 3c")
 
 - **Before:** each state was judged alone. Net short 8,710 DeSantis YES over 32 states (-$6,980 if he sweeps, on a $7,500 limit), yet 17 flat states rested $8,155 of asks that added to it.

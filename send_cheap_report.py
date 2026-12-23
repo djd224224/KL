@@ -143,11 +143,11 @@ def words():
         return {"title": "Foot traffic longshot trial", "markets": "foot traffic trial markets",
                 "marker": "imm_ca_trial_report_sent_", "tag": "IMM-CA-TRIAL", "log": "foot traffic trial email",
                 "intro": ("One 1-2c rung on the longshot side of Carbon Arc foot traffic markets the bot "
-                          "otherwise sits out (mid outside 5-90c), for the liquidity rewards, at most $50 a "
-                          "market, each program period ending by the trial's end"
+                          "otherwise sits out (mid outside 5-90c), for the liquidity rewards, at most "
+                          f"${imm.CA_TRIAL_MAX_USD:g} a market, each program period ending by the trial's end"
                           + (f" ({last:%m/%d})" if last else "")
-                          + ". The bot stops every trial rung once "
-                          "the trial's markets hold $300 at cost."),
+                          + ". Each rung stops 7 days before the month its market measures ends. "
+                          "The bot stops every trial rung once the trial's markets hold $300 at cost."),
                 "list": ("run-logs\\incentive-mm\\ca_cheap_trial.json, rewritten every 15 min by ca_ft_trial.py "
                          "(task KL ca-ft-trial); IMM_CA_CHEAP_TRIAL=off or an empty list stops it, "
                          "IMM_CA_TRIAL_STOP_USD the trial stop.")}

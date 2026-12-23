@@ -347,7 +347,7 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_CHEAP_MAX_SIZE": "200000",          # CHEAP_MAX_SIZE: max(1, x)
     "IMM_CHEAP_MAX_USD": "200.0",            # CHEAP_MAX_USD
     "IMM_CA_CHEAP_TRIAL": "on",              # CA_TRIAL_MODE: "off" ignores the trial's file
-    "IMM_CA_TRIAL_MAX_USD": "50.0",          # CA_TRIAL_MAX_USD
+    "IMM_CA_TRIAL_MAX_USD": "100.0",         # CA_TRIAL_MAX_USD
     "IMM_LS_TRIAL": "on",                    # LS_TRIAL_MODE: "off" ignores the longshot trial's file
     "IMM_LS_TRIAL_MAX_USD": "50.0",          # LS_TRIAL_MAX_USD
     "IMM_CRYPTO_EVENT_FAIR": "1",            # CRYPTO_EVENT_FAIR: == "1"
@@ -440,7 +440,7 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "cheap_max_size": max(1, _i(raw("IMM_CHEAP_MAX_SIZE"), 200000)),
         "cheap_max_usd": _f(raw("IMM_CHEAP_MAX_USD"), 200.0),
         "ca_trial_mode": (raw("IMM_CA_CHEAP_TRIAL") or "on").strip().lower(),
-        "ca_trial_max_usd": _f(raw("IMM_CA_TRIAL_MAX_USD"), 50.0),
+        "ca_trial_max_usd": _f(raw("IMM_CA_TRIAL_MAX_USD"), 100.0),
         "ls_trial_mode": (raw("IMM_LS_TRIAL") or "on").strip().lower(),
         "ls_trial_max_usd": _f(raw("IMM_LS_TRIAL_MAX_USD"), 50.0),
         "crypto_event_fair": (raw("IMM_CRYPTO_EVENT_FAIR") or "") == "1",
@@ -1364,6 +1364,8 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
         # WAVES UNWIND ONLY (_waves_switch_covers)
         if uow and w_live:
             newer = k["exempt_new"] and w["wave_added"] is not None and w["wave_added"] > uow_since
+            # (THE CANDIDATE UNWIND, 2026-12-23, is not restated: the bot leaves out a LONG on a
+            # person it is buying back, so with this switch up such a bid can read as a breach)
             covered = (not newer) or (k["waves_held"] and abs(pos) >= k["wave_unwind_min"])
             if covered:
                 # WAVE UNWIND AT FULL SIZE: the reducing side may rest its full size

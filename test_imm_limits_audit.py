@@ -417,15 +417,15 @@ class TestEvaluate(unittest.TestCase):
 
     def test_trial_entry_bounds(self):
         # THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only"): a whole cent
-        # and $50 a market at most; "off" ignores the file
+        # and $100 a market at most (since 2026-12-23); "off" ignores the file
         doc = {"markets": {
-            "KX-1": {"stop": AHEAD, "side": "no", "px": 2, "size": 2500},      # $50: in
-            "KX-2": {"stop": AHEAD, "side": "no", "px": 1, "size": 5001},      # $50.01: out
+            "KX-1": {"stop": AHEAD, "side": "no", "px": 2, "size": 5000},      # $100: in
+            "KX-2": {"stop": AHEAD, "side": "no", "px": 1, "size": 10001},     # $100.01: out
             "KX-3": {"stop": AHEAD, "side": "no", "px": 0.5, "size": 100},     # sub-penny: out
             "KX-4": {"stop": AHEAD, "side": "yes", "px": 3, "size": 10}}}      # past 2c: out
         c, bad = A.load_cheap(doc, knobs(), trial=True)
         self.assertEqual((sorted(c), sorted(bad)), (["KX-1"], ["KX-2", "KX-3", "KX-4"]))
-        self.assertEqual(c["KX-1"]["size"], 2500)
+        self.assertEqual(c["KX-1"]["size"], 5000)
         self.assertEqual(A.load_cheap(doc, knobs(ca_trial_mode="off"), trial=True), ({}, {}))
         # the cheap-side list's own bounds are unchanged for the same rows
         c, _ = A.load_cheap(doc, knobs())
@@ -437,23 +437,23 @@ class TestEvaluate(unittest.TestCase):
         d = tempfile.mkdtemp()
         try:
             with open(os.path.join(d, A.CA_TRIAL_FILE), "w", encoding="utf-8") as fh:
-                json.dump({"markets": {"KX-T": {"stop": AHEAD, "side": "no", "px": 2, "size": 2500},
+                json.dump({"markets": {"KX-T": {"stop": AHEAD, "side": "no", "px": 2, "size": 5000},
                                        "KX-C": {"stop": AHEAD, "side": "no", "px": 1, "size": 100},
-                                       "KX-B": {"stop": AHEAD, "side": "no", "px": 1, "size": 9000}}}, fh)
+                                       "KX-B": {"stop": AHEAD, "side": "no", "px": 1, "size": 12000}}}, fh)
             with open(os.path.join(d, A.CHEAP_FILE), "w", encoding="utf-8") as fh:
                 json.dump({"markets": {"KX-C": {"stop": AHEAD, "side": "yes", "px": 1, "size": 10}}}, fh)
             k = knobs(market_stop_file=os.path.join(d, "ms.json"),
                       crypto_stop_file=os.path.join(d, "cs.json"))
             c = A.read_config(d, k, datetime.now(timezone.utc))
-            self.assertEqual(c["cheap"]["KX-T"]["size"], 2500)
+            self.assertEqual(c["cheap"]["KX-T"]["size"], 5000)
             self.assertEqual(c["cheap"]["KX-C"]["side"], "yes")       # the cheap-side list's entry
-            self.assertIn("KX-B", c["cheap_bad"])                     # $90: past the trial's $50
+            self.assertIn("KX-B", c["cheap_bad"])                     # $120: past the trial's $100
             # a NO bid (a YES ask) past the 2c rung's price is a breach (its price, and
-            # its $50 at 3c); at 98c it is not
-            b, _, _ = self.ev(c, [order("KX-T", "ask", 97, 2500)])
+            # its $100 at 3c); at 98c it is not
+            b, _, _ = self.ev(c, [order("KX-T", "ask", 97, 5000)])
             self.assertEqual(sorted(x["key"] for x in b),
                              ["cheap_book|KX-T|ask", "cheap_book|KX-T|ask_size"])
-            b, _, _ = self.ev(c, [order("KX-T", "ask", 98, 2500)])
+            b, _, _ = self.ev(c, [order("KX-T", "ask", 98, 5000)])
             self.assertEqual(b, [])
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -2028,7 +2028,7 @@ class TestBotSourceDrift(unittest.TestCase):
                   'CHEAP_MAX_SIZE = max(1, _env_int("IMM_CHEAP_MAX_SIZE", 200000))',
                   'CHEAP_MAX_USD = _env_float("IMM_CHEAP_MAX_USD", 200.0)',
                   'CA_TRIAL_MODE = os.environ.get("IMM_CA_CHEAP_TRIAL", "on").strip().lower()',
-                  'CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 50.0)',
+                  'CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 100.0)',
                   'LS_TRIAL_MODE = os.environ.get("IMM_LS_TRIAL", "on").strip().lower()',
                   'LS_TRIAL_MAX_USD = _env_float("IMM_LS_TRIAL_MAX_USD", 50.0)',
                   'CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"',
@@ -2121,7 +2121,7 @@ class TestBotSourceDrift(unittest.TestCase):
                 'n = self.cancel_all_bot_orders()',
                 'self._unwind_only and not (self._unwind_waves and listed))',
                 'return wa is not None and float(wa) > float(self._unwind_waves_only_since or 0.0)',
-                'abs(self.pnl.pos.get(t, 0.0)) >= WAVE_UNWIND_MIN_CONTRACTS',
+                'return UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS',
                 # a list stop caps every listed market's cutoff, passed or not
                 '_pvd = (PVD_MARKETS.get((market or {}).get("ticker") or "")',
                 'cutoff = min(cutoff, _pvd["stop"])',

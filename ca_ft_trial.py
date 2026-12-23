@@ -21,10 +21,17 @@ trial's markets hold $300 at cost, and keeps the trial out of its events' caps.
   rests nothing there (it sits out); no order of yours rests there; its mid
   (the book without the bot's orders) is outside the bot's fresh band
   (incentive_mm MID_BAND_LO..MID_BAND_HI, 5-90c); and a 1-2c rung within
-  --max-usd ($50) projects --bar ($1.10) by its program end (cheap_scan's
+  --max-usd (the bot's IMM_CA_TRIAL_MAX_USD, $100; $50 to 12/23) projects --bar
+  ($1.10) by its stop (cheap_scan's
   rung_cands and pick_rung: the bot's own cheap_side_quote; the smallest $
   earning 75% of the best).
-  A LISTED market stays to its program end while the bot holds a position
+  THE MONTH-END STOP (Jack 2026-12-23, with the $100: "add a caveat to only quote 1 week
+  before end of the month to limit pickoffs"): a rung stops MONTH_STOP_DAYS (7) before the
+  month its market measures ends, or at its program end if that is sooner, held or not. On
+  432 settled foot traffic markets (October and November together) the trades that would
+  have hit a 1-2c longshot rung cost it $34 a day 14 to 7 days out, $100 a day 7 to 5 days
+  out and $125 a day in the last 5, and every one of them lost.
+  A LISTED market stays to its stop while the bot holds a position
   there (as listed). Unheld, it is re-priced each run, and leaves when its
   mid comes back inside the band (normal quoting takes over) or no 1-2c rung
   earns. A failed read keeps it as it is. Past its stop it leaves the list (a
@@ -67,7 +74,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -87,6 +94,8 @@ UNTIL = "2027-01-01T05:00:00Z"      # the trial's end: 12/31 24:00 ET (Jack 2026
 KEYS = ("side", "px", "size", "stop")
 LS_UNTIL = "2027-01-01T05:00:00Z"   # THE LONGSHOT TRIAL's end, the foot traffic trial's (Jack
                                    # 2026-12-14: "Yes, build it"; register_ls_trial.ps1's task)
+MONTH_STOP_DAYS = float(os.environ.get("IMM_CA_TRIAL_MONTH_STOP_DAYS", "7"))   # THE MONTH-END STOP
+                                   # (the foot traffic trial's; 0 = off: to the program end)
 DECIDED_CLOSE_DAYS = 7.0            # THE DECIDED GUARD: a market closing this soon is the clock's
 DECIDED_MOVE_C = 5.0                # ...and one that moved this much in 24 h, news's
 BATCH_BOOKS = os.environ.get("IMM_TRIAL_BATCH_BOOKS", "1") != "0"   # read_books: 100 a call
@@ -208,6 +217,13 @@ def active_programs(client, keep, now):
     return out
 
 
+def month_stop(t):
+    """THE MONTH-END STOP: MONTH_STOP_DAYS before the month `t` measures ends (00:00 ET on
+    the 1st of its ticker's month), or None (off, or no date in the ticker)."""
+    me = imm.ca_month_end_utc(t) if MONTH_STOP_DAYS > 0 else None
+    return None if me is None else me - timedelta(days=MONTH_STOP_DAYS)
+
+
 def book_mid(ob, own):
     """The mid of the book without the bot's own orders, in YES cents; None
     when a side is empty (the bot screens that one_sided, not on the band)."""
@@ -243,6 +259,8 @@ def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, 
         if dw:
             return None, f"decided ({dw})"
     if old is not None and abs(held) >= 1:
+        if pr.get("month_stop") and cs.ts(old["stop"]) > pr["month_stop"]:
+            return dict(old, stop=cs.zs(pr["month_stop"])), "held: kept, to its month-end stop"
         return old, "held: kept as listed to its stop"
     if old is None:
         if t in foreign:
@@ -339,6 +357,14 @@ def run(a) -> int:
         except Exception as e:  # noqa: BLE001  (the list stays as it is)
             log(f"! programs / resting orders unread ({e!r}): nothing written")
             return 1
+        if prof is PROFILES["ca"]:                    # THE MONTH-END STOP
+            for t in list(progs):
+                ms = month_stop(t)
+                if ms is not None and ms <= now:
+                    progs.pop(t)
+                    why[t] = f"inside its month's last {MONTH_STOP_DAYS:g} days"
+                elif ms is not None:
+                    progs[t] = dict(progs[t], end=min(progs[t]["end"], ms), month_stop=ms)
         held = cs.held_positions()
         if not held and listed:
             log("! the bot's positions (imm_state.json) unread: nothing written")
@@ -428,14 +454,17 @@ def main(argv=None) -> int:
                     help="ca: the foot traffic trial (default); ls: the longshot trial")
     ap.add_argument("--until", default=None,
                     help="the trial's end: programs ending later are not listed (default: its own)")
-    ap.add_argument("--max-usd", type=float, default=50.0, help="size x px a market, at most")
-    ap.add_argument("--bar", type=float, default=1.10, help="$ a new rung must project by its program end")
+    ap.add_argument("--max-usd", type=float, default=None,
+                    help="size x px a market, at most (default: the bot's own cap for the trial)")
+    ap.add_argument("--bar", type=float, default=1.10, help="$ a new rung must project by its stop")
     a = ap.parse_args(argv)
     # the module's paths are the foot traffic trial's; another trial points them at its own
     prof = use(a.trial) if a.trial != "ca" else PROFILES["ca"]
     a.until = a.until or prof["until"]
     a.decided = prof["decided"]
     cap = imm.trial_max_usd(a.trial)
+    if a.max_usd is None:
+        a.max_usd = cap
     if a.max_usd > cap + 1e-9:
         log(f"! --max-usd {a.max_usd:g} is past the bot's {a.trial.upper()}_TRIAL_MAX_USD {cap:g}: "
             f"capped (the bot would skip the market)")

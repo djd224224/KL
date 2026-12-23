@@ -134,7 +134,30 @@ class TestTheEnd(unittest.TestCase):
         # Jack 2026-12-14 "yes do it", to "Extend the trial to 12/31 with the same
         # 1-2c rungs, $50 a market and $300 stop": 12/31 24:00 ET
         self.assertEqual(F.UNTIL, "2027-01-01T05:00:00Z")
-        self.assertEqual((imm.CA_TRIAL_MAX_USD, imm.CA_TRIAL_STOP_USD), (50.0, 300.0))
+        self.assertEqual((imm.CA_TRIAL_MAX_USD, imm.CA_TRIAL_STOP_USD), (100.0, 300.0))
+
+    def test_every_rung_stops_a_week_before_its_month_ends(self):
+        # Jack 2026-12-23: "add a caveat to only quote 1 week before end of the month to
+        # limit pickoffs"
+        self.assertEqual(F.MONTH_STOP_DAYS, 7.0)
+        self.assertEqual(F.month_stop(T), datetime(2026, 12, 25, 5, 0, tzinfo=timezone.utc))
+        self.assertEqual(F.month_stop("KXMCDFT-06NOV26-T80"),            # 7 x 24 h before 11/1
+                         datetime(2026, 10, 25, 4, 0, tzinfo=timezone.utc))
+        self.assertIsNone(F.month_stop("KXMCDFT-SOON-T80"))
+        with mock.patch.object(F, "MONTH_STOP_DAYS", 0.0):
+            self.assertIsNone(F.month_stop(T))
+
+    def test_the_cap_is_the_bots(self):
+        seen = {}
+        d = tempfile.mkdtemp(prefix="ca_trial_main_")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(F.use, "ca")
+        with mock.patch.object(F, "run", lambda a: seen.setdefault(a.trial, a.max_usd) and 0), \
+                mock.patch.object(F, "HERE", d):
+            F.main(["--trial", "ls"])
+            F.use("ca")                                  # its folders, under the scratch HERE
+            F.main([])
+        self.assertEqual(seen, {"ca": 100.0, "ls": 50.0})
 
     def test_the_tasks_outlast_the_end(self):
         # register_ca_ft_trial.ps1: the lister runs to the trial's end, and the email
@@ -353,6 +376,7 @@ class TestRun(unittest.TestCase):
         self.progs = {t: {"pd": 24.33, "target": 1000.0, "df": 0.5,
                           "start": self.now - timedelta(days=4), "end": end} for t in (T, T2)}
         self.own = {}
+        self.stops = {}
         self.held = {"KXSOMEWHERE-27-A": (10.0, 50.0)}
 
         def rd(path, params=None):
@@ -371,6 +395,7 @@ class TestRun(unittest.TestCase):
             mock.patch.object(cs, "held_positions", lambda path=None: dict(self.held)),
             mock.patch.object(cs, "rd", rd),
             mock.patch.object(F.time, "sleep", lambda s: None),
+            mock.patch.object(F, "month_stop", lambda t: self.stops.get(t)),
             mock.patch.object(imm.IncentiveMarketMaker, "_blocked", staticmethod(lambda t: False)),
         ]
         for p in self.patches:
@@ -410,6 +435,29 @@ class TestRun(unittest.TestCase):
         self.assertEqual(F.run(args()), 0)
         self.assertEqual(self.listed(), {})
         self.assertEqual(len(self.history()), 2)
+
+    def test_the_month_end_stop(self):
+        F.run(args())
+        self.assertEqual(self.listed()[T]["stop"], cs.zs(self.progs[T]["end"]))
+        # a stop before the program end: the list says so, held or not
+        self.stops[T] = self.now + timedelta(days=1)
+        F.run(args())
+        self.assertEqual(self.listed()[T]["stop"], cs.zs(self.stops[T]))
+        self.held[T] = (-1000.0, 98.0)
+        self.stops[T] = self.now + timedelta(hours=12)
+        F.run(args())
+        self.assertEqual(self.listed()[T]["stop"], cs.zs(self.stops[T]))
+        # a later one never lengthens a held rung
+        self.stops[T] = self.now + timedelta(days=9)
+        F.run(args())
+        self.assertEqual(self.listed()[T]["stop"], cs.zs(self.now + timedelta(hours=12)))
+        # past it: off, held or not (the position rides to settlement), and nothing new lists
+        self.stops[T] = self.now - timedelta(minutes=1)
+        F.run(args())
+        self.assertEqual(self.listed(), {})
+        self.held.pop(T)
+        F.run(args())
+        self.assertEqual(self.listed(), {})
 
     def test_held_stays_and_the_trial_ends(self):
         F.run(args())

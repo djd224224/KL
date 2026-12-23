@@ -14485,7 +14485,11 @@ CHEAP_UNWIND_AT_MARKET = frozenset(
 # modelled ~$249/day, and November's sweeps in those hours put break-even at
 # ~5% of the pool (the model: ~30%; MODELLED both). One program period (to
 # 12/16 05:00Z; Jack 2026-12-14 ran it on to 12/31, ca_ft_trial.UNTIL), 1-2c
-# only, $50 a market. Its own list, CA_TRIAL_FILE
+# only, $50 a market; $100 since Jack 2026-12-23 ("Do all but for the carbon arc
+# longshots, add a caveat to only quote 1 week before end of the month to limit
+# pickoffs", R-261216-16): its lister stops each rung 7 days before the measured
+# month ends (ca_ft_trial.MONTH_STOP_DAYS). IMM_CA_TRIAL_MAX_USD=50 goes back.
+# Its own list, CA_TRIAL_FILE
 # (written every 15 min by ca_ft_trial.py; the cheap-side list's entry shape),
 # so cheap_scan's hourly rewrite and its email never touch it. Each market
 # rests the cheap-side book's ONE rung (cheap_side_quote; the $100 stop, the
@@ -14499,7 +14503,7 @@ CHEAP_UNWIND_AT_MARKET = frozenset(
 # rungs, rests nothing); IMM_CA_TRIAL_STOP_USD=0 runs with no trial stop.
 CA_TRIAL_FILE = "ca_cheap_trial.json"           # in STATUS_DIR
 CA_TRIAL_MODE = os.environ.get("IMM_CA_CHEAP_TRIAL", "on").strip().lower()
-CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 50.0)       # size x px a market
+CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 100.0)      # size x px a market
 CA_TRIAL_STOP_USD = _env_float("IMM_CA_TRIAL_STOP_USD", 300.0)    # held at cost, all trial markets
 CA_TRIAL_CATS = frozenset(
     c.strip().lower() for c in os.environ.get("IMM_CA_TRIAL_CATS", "foot traffic").split(",")
@@ -22034,6 +22038,7 @@ _CONFIG_CODE_KNOBS = (
     "ASTEST_MLB_MAX_POSITION", "ASTEST_MLB_EVENT_CAP", "ASTEST_MLB_DAILY_LOSS",
     "ASTEST_EVENT_CAP_SERIES",                      # a member's own event cap (2026-12-21)
     "TWK_HALT_NEW_ONLY", "TWK_NEW_ONLY_KEYS",       # the nights' stop on tonight's fills (2026-12-23)
+    "CA_TRIAL_MAX_USD",                             # foot traffic trial: $100 a market (50 to 12/23)
     "ASTEST_MLB_FILL_PAUSE_MIN", "ASTEST_MLB_BURST_CONTRACTS",
     "ASTEST_MLB_BURST_WINDOW_MIN", "ASTEST_MLB_BURST_PAUSE_MIN",
     # ...and its first-week streams before release (2026-12-02)

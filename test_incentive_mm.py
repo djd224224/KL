@@ -60463,8 +60463,8 @@ class TestLongshotTrial(unittest.TestCase):
 class TestFootTrafficTrial(unittest.TestCase):
     """THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only", to "Build it
     at up to 5c, $50 a market, with the $300 trial stop?"): CA_TRIAL_FILE lists
-    cheap-side rungs on Carbon Arc foot traffic markets -- a whole cent 1-2c, $50 a
-    market -- the trial stop at $300 held, and the trial leaves its events' caps
+    cheap-side rungs on Carbon Arc foot traffic markets -- a whole cent 1-2c, $100 a
+    market (since 2026-12-23) -- the trial stop at $300 held, and the trial leaves its events' caps
     to the normally quoted strikes beside it."""
     T, T2 = "KXGOOD-99DEC31-A", "KXGOOD-99DEC31-B"
 
@@ -60500,17 +60500,18 @@ class TestFootTrafficTrial(unittest.TestCase):
     def test_load_bounds_precedence_and_off(self):
         lines = []
         with mock.patch.object(imm, "log", lines.append):
-            self._write({self.T: {"side": "yes", "px": 2, "size": 2500},               # $50: in
-                         "KXGOOD-99DEC31-C": {"side": "yes", "px": 2, "size": 2501},   # past $50
+            self._write({self.T: {"side": "yes", "px": 2, "size": 5000},               # $100: in
+                         "KXGOOD-99DEC31-C": {"side": "yes", "px": 2, "size": 5001},   # past $100
                          "KXGOOD-99DEC31-D": {"side": "yes", "px": 0.5, "size": 100},  # sub-penny
                          "KXGOOD-99DEC31-E": {"side": "yes", "px": 3, "size": 100},    # past 2c
                          "KXWIDE-99DEC31-F": {"side": "yes", "px": 1, "size": 100}})   # not foot traffic
         e = imm.cheap_entry(self.T)
         self.assertTrue(e["trial"])
-        self.assertEqual((e["cheap"], e["size"], e["max_pos"]), ({"side": "yes", "px": 2}, 2500, 2500.0))
+        self.assertEqual((e["cheap"], e["size"], e["max_pos"]), ({"side": "yes", "px": 2}, 5000, 5000.0))
+        self.assertIn("CA_TRIAL_MAX_USD", imm._CONFIG_CODE_KNOBS)
         self.assertEqual(set(imm.PVD_MARKETS), {self.T})
         self.assertTrue(any("foot traffic trial: 4 market(s) skipped" in x for x in lines), lines)
-        self.assertTrue(any("foot traffic trial (on): 1 market(s), 1 YES bid / 0 NO bid at 1-2c, $50 "
+        self.assertTrue(any("foot traffic trial (on): 1 market(s), 1 YES bid / 0 NO bid at 1-2c, $100 "
                             "if every rung fills; the trial stop at $300 held" in x for x in lines), lines)
         self.assertFalse(any("cheap-side books (" in x for x in lines), lines)
         # its event keeps its own cap and is not forced; the market itself is forced
