@@ -1,11 +1,16 @@
 """imm_restart_guard.py against a simulated box: nothing here touches the bot, its task or its files."""
 import os
+import subprocess
 import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
-import imm_restart_guard as g
+import imm_test_sandbox  # never the live run-logs, however the tests run
+imm_test_sandbox.install()
+
+import imm_restart_guard as g  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NEW, OLD_BYTES = b"new launcher", b"old launcher"
@@ -39,8 +44,14 @@ class Box(g.Ops):
     def parses(self, path):
         return ""
 
-    def busy(self):
+    def landing_lock(self):
+        return "lock"
+
+    def unsettled(self):
         return ""
+
+    def running_code(self):
+        return {"run_incentive_mm.ps1": "a93f835"}
 
     def old_file(self, sha, path):
         return OLD_BYTES
@@ -93,7 +104,7 @@ class Box(g.Ops):
 class TestGuard(unittest.TestCase):
     def go(self, **kw):
         box = Box(**kw)
-        rc = g.run(box, "a93f835")
+        rc = g.run(box)
         self.assertFalse(box.two, "a second bot was started")
         return rc, box
 
@@ -138,7 +149,7 @@ class TestGuard(unittest.TestCase):
 
     def test_a_refused_restart_leaves_the_old_bot_and_says_so(self):
         rc, box = self.go(rcs=[g.NEEDS_ELEVATION])
-        self.assertEqual((rc, box.calls), (g.OLD, [("restart", True, False)]))
+        self.assertEqual((rc, box.calls), (g.NEEDS_ELEVATION, [("restart", True, False)]))
 
     def test_an_unreadable_process_list_never_starts_a_bot(self):
         box = Box(pids=[], unread=1)
@@ -156,26 +167,40 @@ class TestGuard(unittest.TestCase):
         def gone(sha, path):
             raise ValueError("no such commit")
         box.old_file = gone
-        self.assertEqual(g.run(box, "nope"), g.REFUSED)
+        self.assertEqual(g.run(box), g.REFUSED)
         box = Box()
         box.parses = lambda path: "Missing closing '}'"
-        self.assertEqual(g.run(box, "a93f835"), g.REFUSED)
+        self.assertEqual(g.run(box), g.REFUSED)
         self.assertEqual(box.calls, [])
+
+    def test_running_code_that_cannot_be_read_means_no_restart(self):
+        box = Box()
+
+        def unread():
+            raise ValueError("the running code could not be read")
+        box.running_code = unread
+        self.assertEqual((g.run(box), box.calls), (g.REFUSED, []))
+        box.running_code = dict                  # another landing has restarted it on main's code
+        self.assertEqual((g.run(box), box.calls), (g.REFUSED, []))
 
     def test_a_bot_that_is_not_quoting_beforehand_is_not_restarted(self):
         box = Box()
         box.status = lambda: {"at": box.t - 3600, "quotes": 2700}
-        self.assertEqual(g.run(box, "a93f835"), g.REFUSED)
+        self.assertEqual(g.run(box), g.REFUSED)
         self.assertEqual(box.calls, [])
 
-    def test_another_landing_is_waited_for_and_then_given_up_on(self):
+    def test_a_landing_and_a_first_cycle_are_waited_for_and_then_given_up_on(self):
         box = Box()
         hhmm = time.strftime("%H:%M", time.localtime(box.t))
-        said = ["1 change(s) queued to land", ""]
-        box.busy = lambda: said.pop(0)
-        self.assertEqual(g.wait_until(box, hhmm), "")
-        box.busy = lambda: "1 change(s) queued to land"
-        self.assertIn("queued", g.wait_until(box, hhmm))
+        locks, said = [None, None, "lock"], ["first cycle", "first cycle", ""]
+        box.landing_lock = lambda: locks.pop(0)              # asked for no more once it is held
+        box.unsettled = lambda: said.pop(0)
+        self.assertEqual(g.wait_until(box, hhmm), ("", "lock"))
+        self.assertEqual((locks, said), ([], []))
+        t = box.t
+        box.landing_lock = lambda: None
+        self.assertEqual(g.wait_until(box, hhmm), ("a landing is under way", None))
+        self.assertLess(box.t - t, 20 * 60)
         self.assertEqual(box.calls, [])
 
 
@@ -200,6 +225,66 @@ class TestTheRealReads(unittest.TestCase):
         real = ops._ps
         ops._ps = lambda code, timeout=120: real("$StartWaitSecs = 2; " + code, timeout)
         self.assertIn("its state is unreadable", ops.start_task())
+
+    def test_the_running_code_is_read_from_mains_own_history(self):
+        d = tempfile.mkdtemp()
+
+        def git(*args):
+            subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                           check=True, capture_output=True)
+
+        def commit(files):
+            for name, text in files.items():
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            git("add", "-A")
+            git("commit", "-q", "-m", "x")
+            time.sleep(2.1)                       # the history is read to the second
+            return time.time() - 1
+        git("init", "-q", "-b", "main")
+        names = [*g.kl_ship.LAUNCHER_FILES, "incentive_mm.py", "m1.py", "m2.py", "tool.py"]
+        t_launcher = commit({n: "1\n" for n in names})
+        t_python = commit({"run_incentive_mm.ps1": "2\n", "m1.py": "2\n"})
+        commit({"m2.py": "3\n", "tool.py": "3\n"})
+        ops = g.Ops(repo=d, status_dir=d)
+        ops.chain = lambda: [(0, 11), (3, 33)]
+        born = {11: t_launcher, 33: t_python}
+        live = {"pid": 33, "modules": ["m1.py", "m2.py"]}
+        with mock.patch.object(g.kl_ship, "live_bot", lambda repo: live), \
+                mock.patch.object(g.psutil, "Process", lambda pid: mock.Mock(create_time=lambda: born[pid])):
+            back = ops.running_code()
+            # the launcher's change came after the launcher started, m2's after the python did;
+            # m1's is what the python runs, and tool.py is not the bot's
+            self.assertEqual(sorted(back), ["m2.py", "run_incentive_mm.ps1"])
+            self.assertEqual([ops.old_file(s, f).strip() for f, s in sorted(back.items())], [b"1", b"1"])
+            born[11] = t_launcher - 86400         # older than the history: unknown, not a guess
+            with self.assertRaises(ValueError):
+                ops.running_code()
+
+    def test_the_landing_lock_is_kl_ships_own(self):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "run-logs", "ship"))
+        ops = g.Ops(repo=d, status_dir=d)
+        batch = g.kl_ship.FileLock(os.path.join(d, "run-logs", "ship", g.kl_ship.BATCH_LOCK))
+        self.assertTrue(batch.acquire(0))                    # a window batch is being landed
+        self.assertIsNone(ops.landing_lock())
+        batch.release()
+        mine = ops.landing_lock()
+        self.assertIsNotNone(mine)
+        self.assertFalse(batch.acquire(0))                   # nothing lands during the restart
+        mine.release()
+
+    def test_a_bot_in_its_first_cycle_is_not_settled(self):
+        d = tempfile.mkdtemp()
+        ops = g.Ops(repo=d, status_dir=d)
+        ops.chain = lambda: [(0, 11), (3, 33)]
+        ops.status = lambda: {"at": 1000.0, "quotes": 2700}
+        for born, said in ((900.0, ""), (1100.0, "first cycle")):
+            with mock.patch.object(g.psutil, "Process", lambda pid: mock.Mock(create_time=lambda: born)):
+                self.assertIn(said, ops.unsettled())
+                self.assertEqual(bool(said), bool(ops.unsettled()))
+        ops.chain = lambda: [(0, 11)]                        # the launcher between two pythons
+        self.assertIn("first cycle", ops.unsettled())
 
     def test_status_reads_the_quotes(self):
         d = tempfile.mkdtemp()
