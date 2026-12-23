@@ -4,6 +4,7 @@ registry entry names "events" lists only those Kalshi events' markets, every per
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
@@ -40,6 +41,35 @@ class NamedEvents(unittest.TestCase):
                                     src.index("        e = L.get(t)\n        hs = stopped.get(t)"))
         self.assertLess(i_series, i_ev)
         self.assertLess(i_ev, i_listed)
+
+
+class AnotherWavesSeries(unittest.TestCase):
+    """2026-12-22: KXPRESSTATE (w1111-elec2028) is a prefix of KXPRESSTATEPERSON, its own wave."""
+
+    def test_a_longer_name_another_wave_lists_is_not_taken(self):
+        pref = ("KXDPRESPRIMARY", "KXPRESSTATE")
+        with mock.patch.object(ps, "OTHER_SERIES", frozenset({"KXPRESSTATEPERSON"})):
+            self.assertTrue(ps.by_prefix("KXPRESSTATE", pref))
+            self.assertFalse(ps.by_prefix("KXPRESSTATEPERSON", pref))
+            self.assertTrue(ps.by_prefix("KXPRESSTATEPERSON2", pref))     # by exact name only
+            self.assertFalse(ps.by_prefix("KXSENATENOM", pref))
+        with mock.patch.object(ps, "OTHER_SERIES", frozenset()):          # none named: by prefix, as before
+            self.assertTrue(ps.by_prefix("KXPRESSTATEPERSON", pref))
+
+    def test_its_live_entries_are_not_charged_to_this_wave(self):
+        now = datetime(2026, 12, 23, 21, 0, tzinfo=timezone.utc)
+        e = {"added": "scan 2026-12-23T20:15Z (new)", "stop": "2026-12-27T05:00:00Z", "coll_usd": 100}
+        L = {"KXPRESSTATE-WI-28-D": dict(e), "KXPRESSTATEPERSON-WI-28-JOSS": dict(e, coll_usd=700)}
+        with mock.patch.object(ps, "OWN_SERIES", ("KXPRESSTATE",)), mock.patch.object(ps, "market_cap_of", lambda t: 0):
+            with mock.patch.object(ps, "OTHER_SERIES", frozenset({"KXPRESSTATEPERSON"})):
+                self.assertEqual(ps.own_live_collateral(L, now, {}), 100)
+            with mock.patch.object(ps, "OTHER_SERIES", frozenset()):
+                self.assertEqual(ps.own_live_collateral(L, now, {}), 800)
+
+    def test_the_candidate_loop_reads_it(self):
+        src = open(ps.__file__, encoding="utf-8").read()
+        self.assertIn("member = (by_prefix(s, SERIES_PREFIXES) if SERIES_PREFIXES", src)
+        self.assertNotIn("s.startswith(x) for x in SERIES_PREFIXES", src)
 
 
 if __name__ == "__main__":

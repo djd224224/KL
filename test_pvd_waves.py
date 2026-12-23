@@ -1305,6 +1305,27 @@ class EventsTests(unittest.TestCase):
         finally:
             del os.environ["PVD_SCAN_EVENTS"]
 
+    def test_another_waves_longer_series_name_is_left_to_it(self):
+        # 2026-12-22: w1111-elec2028's KXPRESSTATE is a prefix of w1223-presperson's KXPRESSTATEPERSON
+        elec = {"series": ["KXDPRESPRIMARY", "KXPRESSTATE"], "near": [], "since": "2026-11-09T16:40:00Z",
+                "scan_size": 200, "budget": 2000000, "tune": [], "enabled": True}
+        pers = dict(elec, series=["KXPRESSTATEPERSON"], budget=100000)
+        off = dict(elec, series=["KXDPRESPRIMARYX"], enabled=False)       # a stopped wave keeps its series too
+        with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+            json.dump({"waves": {"e": elec, "p": pers, "o": off}}, fh)
+        for grp in ("main", "near"):
+            self.assertEqual(pw.scan_cmd(elec, False, group=grp)[1]["PVD_SCAN_OTHER_SERIES"],
+                             "KXDPRESPRIMARYX,KXPRESSTATEPERSON")
+        os.environ["PVD_SCAN_OTHER_SERIES"] = "KXPRESSTATEPERSON"         # never inherited
+        try:
+            self.assertEqual(pw.scan_cmd(pers, False)[1]["PVD_SCAN_OTHER_SERIES"], "")
+        finally:
+            del os.environ["PVD_SCAN_OTHER_SERIES"]
+        e = {"added": "scan 2026-12-23T20:15Z (new)", "stop": "2099-01-01T00:00:00Z", "coll_usd": 10}
+        L = {"KXPRESSTATE-WI-28-D": dict(e), "KXPRESSTATEPERSON-WI-28-JOSS": dict(e, coll_usd=70)}
+        self.assertEqual(pw.scan_budget_room(elec, L=L)["live_own"], 10)
+        self.assertEqual(pw.scan_budget_room(pers, L=L)["live_own"], 70)
+
 
 class KeepOffTests(unittest.TestCase):
     """Jack 2026-12-04, "i thought every new wave is fresh" -> "Yes, do both": a 0 in the

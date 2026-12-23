@@ -222,6 +222,22 @@ EVENTS = {s.strip().upper() for s in os.environ.get("PVD_SCAN_EVENTS", "").split
 def in_events(t: str) -> bool:
     """A market of one of the wave's named events (EVENTS), or any market with none named."""
     return not EVENTS or any(t.startswith(e + "-") for e in EVENTS)
+
+
+# A SERIES ANOTHER WAVE NAMES IS THAT WAVE'S (2026-12-22, Jack: "All presidential elections winner
+# (person) should quote as part of market wave"): --series and OWN_SERIES match by PREFIX, while the
+# tune, the page and the multiples go by the exact name. w1111-elec2028's KXPRESSTATE would have
+# listed KXPRESSTATEPERSON's 140 markets ahead of their own wave (it runs first), judged at its own
+# tiers (x60 at 5-7.5c) and charged to its budget, and no tune would have touched them.
+# PVD_SCAN_OTHER_SERIES (pvd_waves.py scan_cmd: every series the registry's OTHER waves name, on or
+# off, that one of this wave's names is a prefix of) is never this scan's, by exact name.
+OTHER_SERIES = frozenset(s.strip() for s in os.environ.get("PVD_SCAN_OTHER_SERIES", "").split(",") if s.strip())
+
+
+def by_prefix(series: str, prefixes) -> bool:
+    """A series one of these --series / OWN_SERIES names takes: by prefix, never one another
+    registry wave names (OTHER_SERIES)."""
+    return series not in OTHER_SERIES and series.startswith(tuple(prefixes))
 MAX_MULT = float(os.environ.get("PVD_SCAN_MAX_MULT", "1") or 1) if MULT_FILE else 1.0
 MULT_BASE = int(float(os.environ.get("PVD_SCAN_MULT_BASE", "0") or 0))
 # ...AND PAST IT, UP TO $X A MARKET, FOR A NAMED SERIES (Jack 2026-12-04, on the 150 KXDPRESPRIMARY
@@ -747,7 +763,7 @@ def scan(write: bool) -> int:
     for t, pr in progs.items():
         s = t.split("-")[0]
         if s not in series_ok:
-            member = (any(s.startswith(x) for x in SERIES_PREFIXES) if SERIES_PREFIXES
+            member = (by_prefix(s, SERIES_PREFIXES) if SERIES_PREFIXES
                       else imm.election_series(s))
             series_ok[s] = member and not imm.series_blocklisted(s)
             # ...nor a series the bot blocks by NAME PATTERN (".*CPI.*" ...): listed, it would
@@ -1063,7 +1079,7 @@ def own_live_collateral(L: dict, now, past) -> float:
     if not pref:
         return 0.0
     return sum(entry_coll(e, t) for t, e in L.items()
-               if t.split("-")[0].startswith(pref) and str(e.get("added", "")).startswith("scan 20")
+               if by_prefix(t.split("-")[0], pref) and str(e.get("added", "")).startswith("scan 20")
                and ts(e["stop"]) > now and t not in past)
 
 

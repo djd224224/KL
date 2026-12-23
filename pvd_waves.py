@@ -298,6 +298,16 @@ def all_series(w: dict) -> list:
     return list(w.get("series") or []) + [s for s in (w.get("near") or []) if s not in (w.get("series") or [])]
 
 
+def other_series(w: dict, reg: dict = None) -> list:
+    """The series the registry's OTHER waves name, on or off, that a name of this wave's is a
+    prefix of: theirs, never this wave's (KXPRESSTATE's wave does not take KXPRESSTATEPERSON;
+    pvd_scan.py A SERIES ANOTHER WAVE NAMES IS THAT WAVE'S)."""
+    mine = all_series(w)
+    waves = ((load() if reg is None else reg).get("waves") or {}).values()
+    return sorted({s for o in waves for s in all_series(o)
+                   if s not in mine and mine and s.startswith(tuple(mine))})
+
+
 # PACE OFF ON EVERY WAVE (P4; Jack 2026-12-03, "build P2, 4, 6": "The wave pacer's rule (off
 # after two reads under $0.75) runs for every family paced against the $1 floor, and it reports
 # what it did instead of asking"). His 12/03 "Standing rule" ran on w1111-elec2028 alone (its
@@ -395,6 +405,8 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # log line and the relight alerts' "(budget $N)"
     env["PVD_SCAN_BUDGET"] = env["PVD_SCAN_OWN_BUDGET"] = str(int(float(w["budget"])))
     env["PVD_SCAN_OWN_SERIES"] = ",".join(all_series(w))
+    # ...the names above match by prefix: a longer name another wave lists is that wave's (2026-12-22)
+    env["PVD_SCAN_OTHER_SERIES"] = ",".join(other_series(w))
     # CHEAP SIDES AT THE WAVE'S SIZE (Jack 2026-11-11: "should quote larger size if <=5c,
     # otherwise if still under the $1.1 bar then yes dont quote it"): the scan judges a
     # market under the bar again with its cheap sides at this group's --cheap-tiers (the
@@ -1911,7 +1923,7 @@ def scan_budget_room(w: dict, L: "dict | None" = None, now: "datetime | None" = 
                 L = json.load(fh).get("markets") or {}
         except (OSError, ValueError):
             L = {}
-    mine = tuple(all_series(w))
+    mine, theirs = tuple(all_series(w)), set(other_series(w))
     nts = now.timestamp()
     live_all = live_own = 0.0
     for t, e in L.items():
@@ -1927,7 +1939,7 @@ def scan_budget_room(w: dict, L: "dict | None" = None, now: "datetime | None" = 
         if caps[ser] > 0:
             c = min(c, caps[ser])
         live_all += c
-        if mine and t.split("-")[0].startswith(mine):
+        if mine and ser not in theirs and ser.startswith(mine):
             live_own += c
     wb = float(w.get("budget") or 0)
     own = wb - live_own
