@@ -233,6 +233,19 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("| daily-loss halt ($ of P&L today) | 5000 |", txt)
         self.assertIn("| switch HALT | off |", txt)
 
+    def test_every_stepping_wave_steps_by_the_need(self):
+        """Jack 2026-12-23: "Don't step up by just 500, step up the amount needed up to 2.5"."""
+        w = {"series": ["KXGOOD"], "near": [], "since": "2026-11-09T00:00:00Z", "port": 8790, "dir": "pvd-watch-w",
+             "tune": ["--cap-usd", "1000", "--cap-usd-step", "500"], "added": None}
+        val = lambda cmd: [cmd[i + 1] for i, x in enumerate(cmd) if x == "--cap-usd-step-aim"]
+        self.assertEqual(val(pw.tune_cmd("w", w, False)), ["1.2"])
+        self.assertEqual(val(pw.tune_cmd("w", dict(w, tune=["--cap-usd", "1000"]), False)), [])  # it never steps
+        for own in ("1.1", "0"):
+            self.assertEqual(val(pw.tune_cmd("w", dict(w, tune=w["tune"] + ["--cap-usd-step-aim", own]), False)), [own])
+        self.assertNotIn("--cap-usd-step-aim", w["tune"])                       # the registry is not written
+        with mock.patch.object(pw, "STEP_AIM_DEFAULT", 0.0):
+            self.assertEqual(val(pw.tune_cmd("w", w, False)), [])
+
     def test_every_wave_paces_off_under_the_default(self):
         """P4 (Jack 2026-12-03, "build P2, 4, 6"): "The wave pacer's rule (off after two reads
         under $0.75) runs for every family paced against the $1 floor, and it reports what it

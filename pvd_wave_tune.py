@@ -209,6 +209,19 @@ after --since, series in --series), idempotently:
                      Off by default, on per wave; on the election waves too since 2026-12-23 (their
                      one resting side is a name bet, held by the bot's per-person group caps; Jack:
                      "any markets"); PVD_CAP_STEP_ONE_SIDE=0 = off everywhere.
+  --cap-usd-step-aim X
+                     STEP BY THE NEED (Jack 2026-12-23: "Don't step up by just 500, step up the
+                     amount needed up to 2.5"): every step above (a hard market's, the flip ->
+                     step, the own-size step) goes straight to the $ level the market needs to end
+                     its period at $X, in place of +--cap-usd-step: its level x ($X - what it has
+                     accrued) / (its pace - what it has accrued), the rate taken in proportion to the
+                     $ resting, to at most --cap-usd-step-need-max ($2,500) and its own ceiling. Still
+                     one step per --cap-usd-step-min, so a market other makers dilute steps again
+                     by what it then needs. +--cap-usd-step as before: past $2,500 (the series with
+                     a higher ceiling; from under it too, when that reaches further), when it accrues nothing at its size (no need to read), and
+                     when the need does not fit the name room. $X is over $1 for the estimate's
+                     noise and under --bank-usd. pvd_waves.py gives every wave with --cap-usd-step
+                     $1.20 (PVD_STEP_AIM_DEFAULT). Off: `setarg NAME cap-usd-step-aim 0`.
   --cap-usd-near-max-series SERIES:USD[,...]
                      CLOSE TO $1 (Jack 2026-12-19: "Any still quoting but close (.8 pacing or more) can
                      go higher up to 8k"): a market of these series pacing from --cap-usd-near (0.80) to
@@ -473,6 +486,11 @@ def main() -> int:
                          "under --cap-usd-release, steps its level up $X (Jack 2026-12-04: \"can go up to "
                          "$2.5k if needed\"; flip -> step: \"Yes, all three\"); 0 = off")
     ap.add_argument("--cap-usd-step-max", type=float, default=2500.0)
+    ap.add_argument("--cap-usd-step-aim", type=float, default=0.0,
+                    help="$X: a step goes straight to the $ level the market needs to end its period at $X, up to "
+                         "--cap-usd-step-need-max, not +--cap-usd-step (Jack 2026-12-23: \"step up the amount needed "
+                         "up to 2.5\"); 0 = off")
+    ap.add_argument("--cap-usd-step-need-max", type=float, default=2500.0)
     ap.add_argument("--cap-usd-step-max-series", default="",
                     help="SERIES:USD[,...]: the bot's own market $ cap on a series (incentive_mm.MARKET_USD_CAP_SERIES; "
                          "Jack 2026-12-18: $5,000 a strike on the FX and Treasury after-events ladders, $3,000 on crypto "
@@ -708,6 +726,30 @@ def main() -> int:
     near_by, near_top = series_usd("--cap-usd-near-max-series", a.cap_usd_near_max_series), {}
     if near_by and os.environ.get("PVD_CAP_NEAR", "1").strip().lower() in ("0", "off", "false", "no"):
         near_by, own_why = {}, own_why + "; close to $1: off (PVD_CAP_NEAR=0)"
+
+    def step_to(t_: str, cur_: float, proj__, row_) -> float:
+        """The $ level market `t_` steps to from `cur_`: what it needs to end its period at
+        --cap-usd-step-aim (STEP BY THE NEED), else cur_ + --cap-usd-step; never past smax."""
+        plain_ = min(smax(t_), cur_ + a.cap_usd_step)
+        most_ = min(smax(t_), a.cap_usd_step_need_max)
+        if a.cap_usd_step_aim <= 0 or cur_ <= 0 or cur_ >= most_ - 0.5 or proj__ is None or proj__ >= a.cap_usd_step_aim:
+            return plain_
+        try:
+            est_ = max(0.0, float((row_ or {}).get("period_est") or 0))
+        except (TypeError, ValueError):
+            est_ = 0.0
+        ahead_ = proj__ - est_                      # what it still accrues at the size it rests now
+        if ahead_ < 0.005:
+            return plain_
+        to_ = float(math.ceil(cur_ * (a.cap_usd_step_aim - est_) / ahead_))
+        if to_ > most_:                             # past what one step may reach: never less than +$X was
+            to_ = max(most_, min(to_, plain_))
+        if name_rest.get((t_.split("-")[0], t_.split("-")[-1]), 0.0) + (to_ - cur_) > a.cap_usd_step_name_room:
+            return min(to_, plain_)
+        return to_
+
+    step_txt = (f"by the need (to pace ${a.cap_usd_step_aim:.2f}, at most ${a.cap_usd_step_need_max:,.0f}; "
+                f"${a.cap_usd_step:g} past it)" if a.cap_usd_step_aim > 0 else f"${a.cap_usd_step:g}")
 
     def smax(t_: str) -> float:
         """The most a market's $ level steps to: --cap-usd-step-max, or its series' own cap where that is
@@ -1621,7 +1663,7 @@ def main() -> int:
                                 lage_ = 0.0
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
-                            new_lvl_ = min(smax(t), tgt_ + a.cap_usd_step)
+                            new_lvl_ = step_to(t, tgt_, proj_, x_)
                             if (lage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None and proj_ < a.cap_usd_step_under
                                     and (x_ or {}).get("est_src") == "bot" and rest_usd is not None
                                     and rnow_ >= 0.5 * tgt_ and new_lvl_ > tgt_ + 0.5):
@@ -1650,7 +1692,7 @@ def main() -> int:
                             tgt_ = min(usd_, plv_)
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
-                            new_lvl_ = min(smax(t), plv_ + a.cap_usd_step)
+                            new_lvl_ = step_to(t, plv_, proj_, x_)
                             if (held_ and plage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None
                                     and proj_ < a.cap_usd_release and (x_ or {}).get("est_src") == "bot"
                                     and rest_usd is not None and rnow_ >= 0.5 * tgt_ and new_lvl_ > plv_ + 0.5
@@ -1712,7 +1754,7 @@ def main() -> int:
                                 oage_ = 0.0
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
-                            new_lvl_ = min(smax(t), tgt_ + a.cap_usd_step)
+                            new_lvl_ = step_to(t, tgt_, proj_, x_)
                             if olv_ is None and ltop(t) > a.limit_base and usd_ > limit_of(t, um_prev) + 0.5:
                                 new_lvl_ = tgt_     # it lists more than it may rest: its limit steps (LIMIT STEPS)
                             if (own_prev_ and earn_ and not po_off_ and oage_ >= 60.0 * a.cap_usd_step_min
@@ -2031,14 +2073,14 @@ def main() -> int:
                     + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}"
                     + (f"; {len(ucap_at)} market(s)/series on their own cap" if ucap_at else "")
                     + (f", HARD by the listing ({n_ucap_hard} judged)" if ucap_at and a.cap_usd_file_hard else "")
-                    + (f"; step up ${a.cap_usd_step:g} under ${a.cap_usd_step_under:.2f} to ${a.cap_usd_step_max:,.0f}: "
+                    + (f"; step up {step_txt} under ${a.cap_usd_step_under:.2f} to ${a.cap_usd_step_max:,.0f}: "
                        f"{n_step} stepped, {n_stepped} above the file, {n_step_room} held by the name room"
                        if ucap_at and a.cap_usd_file_hard and a.cap_usd_step > 0 else "")
-                    + (f"; flip -> step ${a.cap_usd_step:g} under ${a.cap_usd_release:.2f} to "
+                    + (f"; flip -> step {step_txt} under ${a.cap_usd_release:.2f} to "
                        f"${a.cap_usd_step_max:,.0f}: {n_pstep} stepped, {n_plvl} cut(s) above ${a.cap_usd:g}, "
                        f"{n_pstep_room} held by the name room"
                        if a.cap_usd_step > 0 else "")
-                    + (f"; own-size step ${a.cap_usd_step:g} from ${a.cap_usd_step_own:.2f} to under "
+                    + (f"; own-size step {step_txt} from ${a.cap_usd_step_own:.2f} to under "
                        f"${a.cap_usd_step_under:.2f} (to ${a.cap_usd_step_max:,.0f}{smax_txt}"
                        + (f", not {', '.join(sorted(own_skip))}" if own_skip else "")
                        + (f", only {', '.join(sorted(own_only))}" if own_only else "")

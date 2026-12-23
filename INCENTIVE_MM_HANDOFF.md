@@ -12033,6 +12033,16 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `python pvd_waves.py setarg NAME cap-usd-step-own 0.75` per wave (and `cap-usd-step-own-one-side --unset`). No restart: the tune runs every 15 min.
 - **Tests:** test_pvd_wave_tune_pace_off (4 new).
 
+## 2026-12-23 — A wave market steps straight to the size it needs (Jack: "Don't step up by just 500, step up the amount needed up to 2.5")
+
+- **Before:** every $ step on a wave (a hard-file market's, the flip -> step, the own-size step) added $500 ($750 on crypto) every 30 min, so a market $2,000 short took two hours.
+- **Now (`pvd_wave_tune.py` `step_to`, `--cap-usd-step-aim`):** one step goes to the $ level the market needs to end its period at $1.20: level x (1.20 - accrued) / (pace - accrued), at most `--cap-usd-step-need-max` ($2,500) and its own ceiling. The rate is taken in proportion to the $ resting (a model); a market still short 30 min later steps again by what it then needs. $1.20 is $1 plus the estimate's noise, under the $1.30 bank line.
+- **The old +$500 / +$750 still runs:** past $2,500 (FX, Treasury, crypto, S&P, whose ceilings are higher), when a market accrues nothing at its size, and when the need does not fit the $145k name room. A step is never shorter than the old one unless the need is smaller.
+- **Every wave with `--cap-usd-step` gets it** from `pvd_waves.py` (`STEP_AIM_DEFAULT`, `PVD_STEP_AIM_DEFAULT`); the registry is not written.
+- **Unchanged:** which markets step, the 30-min clock, the $2,500 market cap, the $7,500 per-person cap, the name bid cap, the paced cut.
+- **Off:** `python pvd_waves.py setarg NAME cap-usd-step-aim 0` for one wave, `PVD_STEP_AIM_DEFAULT=0` for all. No restart: the tune runs every 15 min.
+- **Tests:** test_pvd_wave_tune_cap `test_need_*` (9), test_pvd_waves `test_every_stepping_wave_steps_by_the_need`.
+
 ## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
 
 - **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:

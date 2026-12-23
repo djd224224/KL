@@ -589,6 +589,101 @@ class CapTests(unittest.TestCase):
         self.assertEqual(L[R1]["bid_size"], 2551)
         self.assertNotIn("usd_cap", L[R2])
 
+    # -- STEP BY THE NEED (--cap-usd-step-aim, Jack 2026-12-23: "Don't step up by just 500, step up the
+    # amount needed up to 2.5"). The stub's rows have accrued $0.20.
+    def _need(self, *more):
+        return self._own("--cap-usd-step-own", "0.01", "--cap-usd-step-aim", "1.20", *more)
+
+    def _need_step(self, proj, *more, **row):
+        self.proj[R1] = proj
+        if row:
+            self.row[R1] = row
+        L, _ = self.run_tune(extra=self._need(*more))
+        self.assertNotIn("lvl", L[R1]["usd_cap"])                              # its 30-min clock first
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        return self.run_tune(extra=self._need(*more))
+
+    def test_need_one_step_to_what_1_20_takes(self):
+        # $980 accrues 0.80 - 0.20 = $0.60 more; $1.00 more takes 980 / 0.60 = $1,633.3
+        L, out = self._need_step(0.80)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1634)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1667, 1667))
+        self.assertIn("own-size step by the need (to pace $1.20, at most $2,500; $500 past it) from $0.01", out)
+        self.proj[R1] = 1.21                                                    # there: it stays
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._need())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1634)
+
+    def test_need_a_small_need_is_a_small_step(self):
+        L, _ = self._need_step(0.99, period_est=0.0)                            # 980 x 1.2 / 0.99
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1188)
+
+    def test_need_a_slow_market_goes_to_2500_in_one_step(self):
+        L, _ = self._need_step(0.31)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 2500)
+        self.assertEqual(L[R1]["usd_cap"]["steps"], 1)
+
+    def test_need_diluted_after_its_step_it_steps_again_by_what_it_then_needs(self):
+        L, _ = self._need_step(0.80)
+        n_ = L[R1]["bid_size"]
+        self.rest[R1] = {"bid": [n_, n_ * 0.40], "ask": [n_, n_ * 0.58]}
+        self.proj[R1] = 0.95
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._need())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 2179)                         # 1634 x 1.00 / 0.75
+
+    def test_need_nothing_accruing_at_its_size_steps_by_500(self):
+        L, _ = self._need_step(0.20)                                            # all of it accrued already
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)
+
+    def test_need_over_the_name_room_falls_back_to_500_then_holds(self):
+        # R1 rests $400 of bids: +$1,520 to $2,500 is past $1,000 of room, +$500 is not
+        L, _ = self._need_step(0.31, "--cap-usd-step-name-room", "1000")
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)
+
+    def test_need_past_2500_a_series_own_ceiling_steps_by_500(self):
+        top = ("--cap-usd-step-max-series", R1.split("-")[0] + ":3500")
+        L, _ = self._need_step(0.31, *top)
+        for want in (2500, 3000, 3500, 3500):
+            self.assertEqual(L[R1]["usd_cap"]["lvl"], want)
+            n_ = L[R1]["bid_size"]
+            self.rest[R1] = {"bid": [n_, n_ * 0.40], "ask": [n_, n_ * 0.58]}
+            self._back(L, R1, "lvl_at")
+            L, _ = self.run_tune(extra=self._need(*top))
+
+    def test_need_a_step_is_never_shorter_than_before_when_the_need_is_past_2500(self):
+        # a crypto strike's file $2,250 and steps of $750 to $7,500: far under $1 it goes to $3,000 as
+        # before, not to $2,500
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 2250}, open(f, "w"))
+        x = ("--cap-usd", "500", "--cap-usd-file", f, "--cap-usd-file-hard", "--cap-usd-step", "750",
+             "--cap-usd-step-max", "7500", "--cap-usd-step-aim", "1.20")
+        first = json.load(open(self.lst))
+        first["markets"][R1]["size"] = 3000                                  # $2,940 at its own size: cut to $2,250
+        self.rest[R1] = {"bid": [2295, 918.0], "ask": [2295, 1331.1]}
+        for proj, want in ((0.31, 3000), (0.99, 2849), (1.05, None)):        # 2,250 x 1.00 / 0.79 = $2,848.1
+            with self.subTest(proj=proj):
+                json.dump(first, open(self.lst, "w"))
+                self.proj[R1] = proj
+                L, _ = self.run_tune(extra=x)
+                self.assertEqual(L[R1]["bid_size"], 2295)
+                self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+                L, _ = self.run_tune(extra=x)
+                self.assertEqual(L[R1]["usd_cap"].get("lvl"), want)
+
+    def test_need_a_paced_cut_steps_by_it_too(self):
+        # R1 paces $3 resting $980: cut to $500; then $0.70 at the cut: 500 x 1.00 / 0.50 = $1,000 (it lists $980)
+        x = ("--cap-usd", "500", "--cap-usd-step", "500", "--cap-usd-step-aim", "1.20")
+        self.proj[R1] = 3.0
+        L, _ = self.run_tune(extra=x)
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.rest[R1] = {"bid": [510, 204.0], "ask": [510, 295.8]}
+        self.proj[R1] = 0.90                                                    # 500 x 1.00 / 0.70 = $714.3
+        self._back(L, R1, "since")
+        L, out = self.run_tune(extra=x)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 715)
+        self.assertIn("flip -> step by the need", out)
+
     # -- ONE SIDE (--cap-usd-step-own-one-side, Jack 2026-12-18/19: a one-sided strike uses the full
     # $2,500 on the side it can quote) --
     def _os(self, *more):

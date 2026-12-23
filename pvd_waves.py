@@ -318,12 +318,19 @@ def other_series(w: dict, reg: dict = None) -> list:
 # PVD_PACE_OFF_DEFAULT=0 is the old opt-in; PVD_PACE_OFF=0 stops every off. Each off is
 # recorded (pace_off.jsonl in the wave's dir) and counted on the tune's line.
 PACE_OFF_DEFAULT = float(os.environ.get("PVD_PACE_OFF_DEFAULT", "0.75") or 0)
+# STEP BY THE NEED ON EVERY WAVE (Jack 2026-12-23: "Don't step up by just 500, step up the amount
+# needed up to 2.5"): a wave whose markets step ($ level, --cap-usd-step) steps each one straight
+# to the $ it needs to pace this, at most $2,500 (pvd_wave_tune.py --cap-usd-step-aim). A wave's
+# own --cap-usd-step-aim wins; 0, or PVD_STEP_AIM_DEFAULT=0 for all, is +--cap-usd-step again.
+STEP_AIM_DEFAULT = float(os.environ.get("PVD_STEP_AIM_DEFAULT", "1.20") or 0)
 
 
 def tune_cmd(name: str, w: dict, write: bool, group: str = "main") -> list:
     series, args = (w["near"], w.get("near_tune") or PRESETS["near"]) if group == "near" else (w["series"], w["tune"])
     if group != "near" and PACE_OFF_DEFAULT > 0 and "--pace-off" not in args:
         args = list(args) + ["--pace-off", f"{PACE_OFF_DEFAULT:g}"]
+    if STEP_AIM_DEFAULT > 0 and "--cap-usd-step" in args and "--cap-usd-step-aim" not in args:
+        args = list(args) + ["--cap-usd-step-aim", f"{STEP_AIM_DEFAULT:g}"]
     cmd = [PY, os.path.join(HERE, "pvd_wave_tune.py"), "--series", ",".join(series),
            "--since", w["since"], *args,
            "--bank-url", f"http://127.0.0.1:{w['port']}/data",
