@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Unit tests for incentive_mm.py — run: python -m unittest test_incentive_mm"""
 
+import ast
 import collections
 import contextlib
 import csv
 import glob
+import inspect
 import json
 import math
 import os
+import shutil
 import tempfile
+import textwrap
 import time
 import types
 import dataclasses
@@ -23068,6 +23072,228 @@ class TestEveryModuleItLoaded(unittest.TestCase):
         import inspect
         src = inspect.getsource(imm.main)
         self.assertLess(src.index("note_repo_modules()"), src.index("argparse.ArgumentParser"))
+
+
+class TestStayOnBadCode(unittest.TestCase):
+    """STAY ON BAD CODE (Jack 2026-12-23: "Yes", to "Keep quoting if bad code still gets
+    through"). New code that did not import used to take the bot down anyway: the book was
+    cancelled and the launcher relaunched it into the same broken code. Real files in a scratch
+    folder, imported by the real child python; the main loop's own `if` statement runs them."""
+
+    T = "KXGOOD-99DEC31-A"
+
+    @classmethod
+    def setUpClass(cls):
+        """The code-change `if` of the shipped run(), as a function: True when it leaves."""
+        tree = ast.parse(textwrap.dedent(inspect.getsource(IncentiveMarketMaker.run)))
+        ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+               and "code_change_exit_due" in ast.dump(n.test)]
+        assert len(ifs) == 1, len(ifs)
+        wrap = ast.parse("def leaves(self, now_utc, once=False, stopping={'flag': False}):\n"
+                         "    while True:\n        pass\n        return False\n    return True\n")
+        wrap.body[0].body[0].body[0] = ifs[0]
+        env = {}
+        exec(compile(ast.fix_missing_locations(wrap), imm.__file__, "exec"), vars(imm), env)
+        cls.leaves = staticmethod(env["leaves"])
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm_stay_")
+        self.own, self.fair = (os.path.join(self.dir, n) for n in ("incentive_mm.py", "a_fair.py"))
+        self.t = time.time()
+        self.land(incentive_mm="import a_fair\n", a_fair="X = 1\n", ago=9000)
+        self.lines, self.sent = [], []
+        for p in (mock.patch.object(imm, "_SOURCE_PATH", self.own),
+                  mock.patch.object(imm, "_SOURCE_MTIME", os.path.getmtime(self.own)),
+                  mock.patch.object(imm, "repo_module_paths", lambda: [self.fair]),
+                  mock.patch.dict(imm._MODULE_MTIMES, {self.fair: os.path.getmtime(self.fair)},
+                                  clear=True),
+                  mock.patch.object(imm, "log", self.lines.append),
+                  mock.patch.object(imm.time, "time", lambda: self.t)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.clean()
+        self.addCleanup(self.clean)
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.bot = self.a_bot()
+
+    def clean(self):
+        _clean_persist()
+        for p in (imm.restart_handoff_path(), imm.restart_request_path()):
+            if os.path.exists(p):
+                os.remove(p)
+
+    def land(self, ago=61, **files):
+        """Files on disk, `ago` seconds old (over the 60 s settle)."""
+        for name, text in files.items():
+            path = os.path.join(self.dir, name + ".py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.utime(path, (self.t - ago, self.t - ago))
+
+    def a_bot(self):
+        now = datetime.now(timezone.utc)
+        bot = IncentiveMarketMaker(client=_HandoffClient([{
+            "order_id": "o0", "ticker": self.T, "status": "resting", "client_order_id": "imm-abc-o0",
+            "book_side": "bid", "yes_price": 40, "remaining_count": 20,
+            "created_time": now.strftime("%Y-%m-%dT%H:%M:%SZ")}]), live=True)
+        bot.state.selected[self.T] = MarketMeta(
+            ticker=self.T, event_ticker="KXGOOD-99DEC31", series="KXGOOD", dollars_per_day=10.0,
+            program_end=now + timedelta(days=3), target_size=1000.0, discount_factor=0.5,
+            cutoff=now + timedelta(days=2), close_time=now + timedelta(days=4))
+        bot.alerter.enabled = True
+        bot.alerter.send_message = lambda body, subject="", **kw: (
+            self.sent.append((subject, body)) or True)
+        bot._restart_preflight = mock.Mock(wraps=bot._restart_preflight)
+        return bot
+
+    def step(self, secs=0):
+        """One pass of the loop's `if`, `secs` later: did the bot leave?"""
+        self.t += secs
+        return self.leaves(self.bot, datetime.fromtimestamp(self.t, timezone.utc))
+
+    def checks(self):
+        return self.bot._restart_preflight.call_count
+
+    def stayed(self):
+        self.assertFalse(getattr(self.bot.client, "cancelled", []))
+        self.assertFalse(os.path.exists(imm.restart_handoff_path()))
+
+    def test_defaults(self):
+        self.assertTrue(imm.STAY_ON_BAD_CODE)
+        self.assertEqual((imm.BAD_CODE_RETRY_SECS, imm.BAD_CODE_RETRY_MAX_SECS), (600, 3600))
+        # a check blocks the loop: it must end well before the hang watchdog looks
+        self.assertLess(imm.RESTART_PREFLIGHT_TIMEOUT_SECS, imm.CYCLE_HANG_DUMP_SECS)
+
+    def test_no_change_checks_nothing(self):
+        self.assertFalse(self.step())
+        self.assertEqual((self.checks(), self.sent), (0, []))
+
+    def test_code_that_does_not_load_leaves_the_bot_and_its_book_alone(self):
+        import kl_ship
+        self.land(incentive_mm="import a_fair\nX = = 1\n")
+        self.assertFalse(self.step())
+        self.stayed()
+        line = [ln for ln in self.lines if kl_ship.STAYED_MARK in ln]     # its watch stops on it
+        self.assertEqual(len(line), 1, self.lines)
+        self.assertIn("(incentive_mm.py): exit 1: SyntaxError", line[0])
+        self.assertIn("(incentive_mm.py line 2)", line[0])
+        (subject, body), = self.sent
+        self.assertEqual(subject, "IMM bad_code alert: new code does not load; the bot stays on "
+                                  "the code it runs")
+        for part in ("quoting on the code it already runs.\n\nChanged files: incentive_mm.py\n"
+                     "Error: exit 1: SyntaxError", "the fix is NOT live"):
+            self.assertIn(part, body)
+        self.assertNotIn("source file changed on disk", "".join(self.lines))
+
+    def test_it_checks_again_after_a_wait_that_doubles_and_not_every_cycle(self):
+        self.land(incentive_mm="1 / 0\n")
+        self.assertFalse(self.step())
+        for wait in (600, 1200, 2400, 3600, 3600):
+            n = self.checks()
+            for _ in range(5):
+                self.assertFalse(self.step(wait / 5 - 1))
+            self.assertEqual(self.checks(), n, wait)
+            self.assertFalse(self.step(5))
+            self.assertEqual(self.checks(), n + 1, wait)
+        # 3 h 10 of it: one email. The same files again after 6 h: a reminder
+        self.assertEqual(len(self.sent), 1)
+        for _ in range(3):
+            self.step(3600)
+        self.assertEqual(len(self.sent), 2)
+        self.stayed()
+
+    def test_a_check_that_failed_for_another_reason_passes_at_the_next(self):
+        # a box too busy to import it in time: the code itself is good
+        self.land(incentive_mm="import a_fair\nX = 2\n")
+        real, self.bot._restart_preflight = self.bot._restart_preflight, mock.Mock(
+            return_value=(False, "TimeoutExpired: ... timed out after 120 seconds"))
+        self.assertFalse(self.step())
+        self.stayed()
+        self.bot._restart_preflight = real
+        self.assertFalse(self.step(599))
+        self.assertTrue(self.step(1))
+        self.assertTrue(os.path.exists(imm.restart_handoff_path()))
+
+    def test_a_repair_restarts_it_with_its_book_after_the_settle(self):
+        self.land(incentive_mm="1 / 0\n")
+        self.assertFalse(self.step())
+        self.t += 100
+        self.land(incentive_mm="import a_fair\nX = 2\n", ago=30)
+        self.assertFalse(self.step())
+        self.assertEqual(self.checks(), 1)              # still being written, for all it knows
+        self.assertTrue(self.step(31))
+        self.assertEqual(self.checks(), 2)              # the handoff does not import it again
+        self.assertIsNone(self.bot._bad_code)
+        self.assertIn("source file changed on disk", "".join(self.lines))
+        self.bot.shutdown_cancel()
+        self.assertFalse(getattr(self.bot.client, "cancelled", []))
+        with open(imm.restart_handoff_path(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["order_ids"], ["o0"])
+
+    def test_a_second_bad_change_is_checked_and_emailed_at_once(self):
+        self.land(incentive_mm="1 / 0\n")
+        self.step()
+        self.t += 100
+        self.land(a_fair="import no_such_module_xyz\n")
+        self.assertFalse(self.step())
+        self.assertEqual((self.checks(), len(self.sent)), (2, 2))
+        self.assertIn("a_fair.py, incentive_mm.py", self.sent[1][1])
+        self.assertEqual(self.bot._bad_code["wait"], 600)       # its waits start over
+
+    def test_a_changed_module_the_bot_imports_later_is_imported_too(self):
+        # incentive_mm.py itself loads: only a_fair, imported inside a function, does not
+        self.land(incentive_mm="def f():\n    import a_fair\n")
+        self.assertTrue(self.step())
+        self.clean()
+        self.bot = self.a_bot()
+        self.land(a_fair="from os import no_such_name\n")
+        self.assertFalse(self.step())
+        self.stayed()
+        self.assertIn("ImportError", self.sent[-1][1])
+        self.assertIn("(a_fair.py line 1)", self.sent[-1][1])
+
+    def test_files_that_change_during_the_check_settle_first(self):
+        for ok in (True, False):
+            self.land(incentive_mm="X = 2\n")
+
+            def during(mods, ok=ok):
+                self.land(a_fair="X = 3\n", ago=0)
+                return ok, "ok" if ok else "exit 1: half a landing"
+            self.bot._restart_preflight = mock.Mock(side_effect=during)
+            self.assertFalse(self.step(100))
+            self.assertEqual(self.checks(), 1)
+            self.stayed()
+            self.assertEqual((self.sent, self.bot._bad_code), ([], None))
+
+    def test_code_that_ends_the_process_quietly_does_not_load(self):
+        self.land(incentive_mm="raise SystemExit(0)\n")
+        self.assertFalse(self.step())
+        self.stayed()
+
+    def test_a_halted_or_dry_bot_stays_up_too(self):
+        self.land(incentive_mm="1 / 0\n")
+        self.bot.state.halted_until = self.t + 3600
+        self.assertFalse(self.step())
+        self.bot = self.a_bot()
+        self.bot.live = False
+        self.assertFalse(self.step())
+
+    def test_the_switch_off_leaves_and_cancels_as_before(self):
+        self.land(incentive_mm="1 / 0\n")
+        with mock.patch.object(imm, "STAY_ON_BAD_CODE", False):
+            self.assertTrue(self.step())
+        self.assertEqual((self.checks(), self.sent), (1, []))
+        self.assertIn("restart handoff SKIPPED", "".join(self.lines))
+        self.bot.shutdown_cancel()
+        self.assertEqual(self.bot.client.cancelled, ["o0"])
+
+    def test_an_operators_restart_leaves_on_bad_code_as_before(self):
+        self.land(incentive_mm="1 / 0\n")
+        with open(imm.restart_request_path(), "w", encoding="utf-8") as f:
+            json.dump({"ts": self.t, "by": "restart_imm.ps1"}, f)
+        with mock.patch.object(imm, "_PROCESS_START_TS", self.t - 3600):
+            self.assertTrue(self.bot._restart_requested())
+        self.assertFalse(os.path.exists(imm.restart_handoff_path()))
 
 
 class TestBotModulesFile(unittest.TestCase):

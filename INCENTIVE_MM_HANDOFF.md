@@ -358,7 +358,23 @@ an anchor:
   the new code (`code_change_exit_due`; `IMM_EXIT_ON_CODE_CHANGE=0`
   disables). Code deploys therefore self-apply once this version is
   running; the dispatch/ps1 remain for launcher-env changes and manual
-  bounces.
+  bounces. Since 12/16 the same goes for every repo module the bot has loaded.
+- **It stays on the code it runs when the new code does not load** (Jack 2026-12-23: "Yes", to
+  "Keep quoting if bad code still gets through"; `STAY_ON_BAD_CODE`, `_new_code_loads`). Before
+  the code-change exit it imports `incentive_mm` and every changed module in a child python.
+  Until then a failure cancelled the whole book and relaunched the bot into the broken code.
+  - Now it keeps quoting, logs `NEW CODE DOES NOT LOAD (files): error (file line N)` and emails
+    (again every 6 h for the same files, at once for others). An urgent fix that does not load is
+    NOT live until it is repaired; the email says so.
+  - It checks again 60 s after the files last change, or after 10 min, doubling to an hour
+    (`IMM_BAD_CODE_RETRY_SECS`, `IMM_BAD_CODE_RETRY_MAX_SECS`). Nothing re-prices during a check
+    (2 s when compiled, 120 s at most: `IMM_RESTART_PREFLIGHT_TIMEOUT_SECS`).
+  - `kl_ship.py` refuses such code before it lands (08a7e33); this covers what arrives another
+    way, the GitHub sync above all. Its landing watch stops on that log line.
+  - Not covered: a bot that stops for another reason meanwhile comes back on the bad code, and
+    `imm_code_watch.py` puts the last good code back. An operator's `restart_imm.ps1` on code
+    that does not load still cancels the book and leaves, as before.
+  - Off: `IMM_STAY_ON_BAD_CODE=0` (exit and cancel, as before; a launcher env change).
 
 ## Go-live checklist (when Jack says go)
 
