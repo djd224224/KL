@@ -30,6 +30,7 @@ class Box(g.Ops):
         self.unread = 0               # chain reads that fail
         self.trickle = 0              # orders keep being placed until this long after the start
         self.two = False
+        self.running = False          # the task reads Running
         self.__dict__.update(kw)
 
     def now(self):
@@ -85,6 +86,9 @@ class Box(g.Ops):
             if rc == 0:
                 self.up()
         return rc
+
+    def task_running(self):
+        return self.running
 
     def start_task(self):
         self.calls.append("start_task")
@@ -161,6 +165,14 @@ class TestGuard(unittest.TestCase):
         self.assertEqual(g.ensure_up(box, 0), 0)
         self.assertEqual(box.calls, [])
 
+    def test_a_running_task_is_not_started_again_nor_doubled_by_the_launcher(self):
+        box = Box(pids=[], running=True)            # its launcher is up, not readable yet
+        self.assertEqual((g.ensure_up(box, 0), box.calls), (0, []))
+        box = Box(pids=[], task_why="its state is Queued")      # it runs a moment after the check
+        states = [False, True]
+        box.task_running = lambda: states.pop(0)
+        self.assertEqual((g.ensure_up(box, 0), box.calls), (1, ["start_task"]))
+
     def test_no_way_back_means_no_restart(self):
         box = Box()
 
@@ -225,6 +237,7 @@ class TestTheRealReads(unittest.TestCase):
         real = ops._ps
         ops._ps = lambda code, timeout=120: real("$StartWaitSecs = 2; " + code, timeout)
         self.assertIn("its state is unreadable", ops.start_task())
+        self.assertFalse(ops.task_running())
 
     def test_the_running_code_is_read_from_mains_own_history(self):
         d = tempfile.mkdtemp()

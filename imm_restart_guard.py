@@ -125,6 +125,13 @@ class Ops:
         except subprocess.TimeoutExpired:
             return -1
 
+    def task_running(self):
+        """The task reads Running: its launcher is up, whether or not this shell can read it yet."""
+        try:
+            return "STATE=Running" in self._ps("'STATE=' + (Get-ScheduledTask -TaskName $TaskName).State")
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def start_task(self):
         """'' once the task reads Running, else why not."""
         try:
@@ -208,17 +215,20 @@ def ranks(chain):
 
 
 def ensure_up(ops, starts):
-    """Starts the bot when nothing of its chain is up, seen twice. Returns the starts made so far."""
+    """Starts the bot when nothing of its chain is up, seen twice. Returns the starts made so far.
+    A task that reads Running is up: for its first half minute the launcher cannot be read from a
+    normal shell (2026-12-22 22:51 ET: a second start was asked for; Windows refused it)."""
     if starts >= MAX_STARTS or ops.chain() != []:
         return starts
     ops.sleep(5)
-    if ops.chain() != []:
+    if ops.chain() != [] or ops.task_running():
         return starts
     ops.say("nothing of the bot is up: starting the task")
     why = ops.start_task()
     if why:
         ops.say(f"the task did not start ({why})")
-        if ops.chain() == []:
+        ops.sleep(60)
+        if ops.chain() == [] and not ops.task_running():
             ops.say("starting the launcher directly, without the task")
             ops.start_direct()
             ops.sleep(20)
