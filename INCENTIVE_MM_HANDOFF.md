@@ -11926,6 +11926,14 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_incentive_mm `TestEstimateFairGate` (6).
 
+## 2026-12-23 — Holiday rain and snow stop a day before the day (Jack: "Quote until 1 day before the event")
+
+- **What:** every rain or snow DAY series the weekend writer finds (KXRAIN / KXSNOW XMASEVE, CHRISTMAS, NYE, and any later one) is out at 00:00 ET one day before its day: Christmas at 00:00 ET 12/24, New Year's Eve at 00:00 ET 12/30. It was 00:00 ET of the day itself. `WX_DAY_CUTOFF_BEFORE_MIN` (1,440) is the override's early stop, so the selection, the orphan restore and the quote-gaps mirror read the same stop.
+- **Not changed:** the weekend rain (out at 00:00 ET Saturday, Jack 9/10: "KXRAINWKND-26SEP12 stops quoting on 9/12") and the named election-day rain. A position held at the stop rides to settlement, as before.
+- **Follows from it:** `RAIN_DAY_DAILY_DAYS` made a rain day a daily (no 0-9 ET x3, half size from 19:00 ET) on the day before its day only; that day is no longer quoted, so these series keep the long-dated windows to their stop.
+- **Back:** `IMM_WX_DAY_CUTOFF_BEFORE_MIN=0` at the bot's next start.
+- **Tests:** `TestWxDayStopADayBefore` (the six open events through the real loader, both cutoff producers, the switch, the weekend and election day unchanged).
+
 ## 2026-12-23 — Mpox at x3, so it rests double its x1 size (Jack: "Yes", to "Want me to put mpox at 3x so it rests double what it did before?")
 
 - **What:** the KXMPOXCOUNT-28JAN01 NAMED_EVENTS row is x3 (was x2 from the entry below). Rungs 20 -> 60 a side before the hour and depth multiples: 60 from 09 to 18 ET, 90 in the evening, 180 overnight. Position cap 450 a strike, event cap 3,000. Band, stop and the news stand-down are unchanged. TB, cyclosporiasis, H5N1, Ebola JAN28 and Florida dengue stay x2.

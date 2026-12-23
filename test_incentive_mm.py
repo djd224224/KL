@@ -45754,14 +45754,16 @@ class TestRainDayFamily(unittest.TestCase):
             self.assertTrue(imm.rain_day_series(s))
             # the weekend kit at DAY SERIES x2 (Jack 2026-12-01)
             self.assertEqual(imm.SERIES_OVERRIDES[s], imm.replace(
-                imm.SERIES_OVERRIDES["KXRAINWKND"], size_mult=imm.WX_DAY_SIZE_MULT))
+                imm.SERIES_OVERRIDES["KXRAINWKND"], size_mult=imm.WX_DAY_SIZE_MULT,
+                cutoff_before_event_min=imm.WX_DAY_CUTOFF_BEFORE_MIN))
             self.assertTrue(imm.IncentiveMarketMaker._allowed(f"{s}-26NOV26-NYC"))
             self.assertTrue(imm.rain_wknd_series(s))
             self.assertTrue(imm.in_fair_lead_series(s))
             self.assertTrue(imm.move_breaker_on(s))
             self.assertIsNone(imm.size_test_arm(s))
             self.assertEqual(imm.fair_model_label(s), "the rain-day fair")
-            # its cutoff day is the writer's, read from its rules
+            # its day is the writer's, read from its rules (out a day before it:
+            # TestWxDayStopADayBefore)
             self.assertEqual(imm.parse_event_date(f"{s}-26NOV26"),
                              datetime(2026, 11, 26, 5, tzinfo=timezone.utc))
             # IMM_RAIN_DAY_AUTO=0: only the named series
@@ -45793,12 +45795,14 @@ class TestRainDayFamily(unittest.TestCase):
             self.assertTrue(imm.snow_day_series(s) and imm.rain_day_series(s))
             self.assertFalse(imm.snow_day_series("KXRAINWKND"))
             self.assertEqual(imm.SERIES_OVERRIDES[s], imm.replace(
-                imm.SERIES_OVERRIDES["KXRAINWKND"], size_mult=imm.WX_DAY_SIZE_MULT))
+                imm.SERIES_OVERRIDES["KXRAINWKND"], size_mult=imm.WX_DAY_SIZE_MULT,
+                cutoff_before_event_min=imm.WX_DAY_CUTOFF_BEFORE_MIN))
             self.assertTrue(imm.IncentiveMarketMaker._allowed(t))
             self.assertTrue(imm.move_breaker_on(s))
             self.assertIsNone(imm.size_test_arm(s))
             self.assertEqual(imm.fair_model_label(s), "the snow-day fair")
-            # out at 00:00 ET of Thanksgiving, the writer's day
+            # Thanksgiving, the writer's day (out a day before it:
+            # TestWxDayStopADayBefore)
             self.assertEqual(imm.parse_event_date(f"{s}-26NOV26"),
                              datetime(2026, 11, 26, 5, tzinfo=timezone.utc))
             # fail closed on the writer's fair, a 10c band through it capped
@@ -45853,15 +45857,16 @@ class TestRainDayFamily(unittest.TestCase):
                 imm.load_rain_wknd()
             self.assertTrue(any(f"snow day {s}: leads off its snow fair, 1-99c" in x
                                 for x in lines), lines)
-            # its band, DAY SERIES x2 and the kit's cutoff; Thanksgiving keeps
-            # the kit's band, at x2
+            # its band, DAY SERIES x2 and the day series' stop; Thanksgiving
+            # keeps the kit's band, at x2
             ov, kit = imm.SERIES_OVERRIDES[s], imm.SERIES_OVERRIDES["KXRAINWKND"]
             self.assertEqual((ov.price_min_cents, ov.price_max_cents), (1, 99))
             self.assertEqual((ov.size_mult, ov.cutoff_before_event_min),
-                             (imm.WX_DAY_SIZE_MULT, kit.cutoff_before_event_min))
+                             (imm.WX_DAY_SIZE_MULT, imm.WX_DAY_CUTOFF_BEFORE_MIN))
             self.assertEqual(imm.member_price_band(s, False), (1, 99))
-            self.assertEqual(imm.SERIES_OVERRIDES["KXSNOWTHANKSGIVING"],
-                             imm.replace(kit, size_mult=imm.WX_DAY_SIZE_MULT))
+            self.assertEqual(imm.SERIES_OVERRIDES["KXSNOWTHANKSGIVING"], imm.replace(
+                kit, size_mult=imm.WX_DAY_SIZE_MULT,
+                cutoff_before_event_min=imm.WX_DAY_CUTOFF_BEFORE_MIN))
             self.assertEqual(imm.series_price_max("KXSNOWTHANKSGIVING"), 90)
             # leads off the snow fair, with FAIR CLOSE; so does Thanksgiving
             # (SNOW_DAY_LEAD) -- inside 14 days of 12/31 (THE FAIR FROM 14 DAYS)
@@ -45888,6 +45893,94 @@ class TestRainDayFamily(unittest.TestCase):
                     mock.patch.object(imm, "SNOW_DAY_LEAD", False):
                 self.assertFalse(imm.in_fair_lead_series(s))
                 self.assertIsNone(imm.fair_model_c(t, s, near))
+
+
+class TestWxDayStopADayBefore(unittest.TestCase):
+    """Jack 2026-12-23: "Quote until 1 day before the event", on "When does
+    rain/snow stop quoting relative to the start date of Christmas, new
+    years?" (it was 00:00 ET at the start of the day itself)."""
+
+    # event -> (the writer's day, kind, its stop: 00:00 ET one day before)
+    EVENTS = {
+        "KXRAINXMASEVE-24DEC26": ("2026-12-24", None, utc(2026, 12, 23, 5)),
+        "KXSNOWXMASEVE-24DEC26": ("2026-12-24", "snow", utc(2026, 12, 23, 5)),
+        "KXRAINCHRISTMAS-25DEC26": ("2026-12-25", None, utc(2026, 12, 24, 5)),
+        "KXSNOWCHRISTMAS-25DEC26": ("2026-12-25", "snow", utc(2026, 12, 24, 5)),
+        "KXRAINNYE-31DEC26": ("2026-12-31", None, utc(2026, 12, 30, 5)),
+        "KXSNOWNYE-31DEC26": ("2026-12-31", "snow", utc(2026, 12, 30, 5)),
+    }
+
+    def _load(self):
+        """The six events through the real loader, on fresh overrides."""
+        day, evs = {}, {}
+        for ev, (d, kind, _stop) in self.EVENTS.items():
+            row, e = {"sample": f"{ev}-STL"}, {"sat": d, "days": 1}
+            if kind:
+                row["kind"] = e["kind"] = kind
+            day[ev.split("-")[0]], evs[ev] = row, e
+        path = os.path.join(tempfile.mkdtemp(), "rain_wknd_fair.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {}, "day_series": day, "open_events": evs}, f)
+        for p in (mock.patch.object(imm, "RAIN_WKND_FILE", path),
+                  mock.patch.object(imm, "log", lambda *a, **k: None),
+                  mock.patch.dict(imm.SERIES_OVERRIDES),
+                  mock.patch.dict(imm._rain_wknd_state, {
+                      "mtime": 0.0, "day_series": {}, "open_events": {}, "markets": {}})):
+            p.start()
+            self.addCleanup(p.stop)
+        for s in day:
+            imm.SERIES_OVERRIDES.pop(s, None)
+        imm.load_rain_wknd()
+
+    @staticmethod
+    def _stop(ev, close):
+        why = []
+        c, src = imm.trade_cutoff_source(ev, None, close)
+        c = imm.apply_series_cutoff_adjustments(ev.split("-")[0], ev, c,
+                                                close_time=close, moved_by=why)
+        return c, imm.cutoff_source_after(src, why, c)
+
+    def test_every_holiday_rain_and_snow_day_is_out_a_day_before_it(self):
+        self.assertEqual(imm.WX_DAY_CUTOFF_BEFORE_MIN, 1440)
+        self.assertIn("WX_DAY_CUTOFF_BEFORE_MIN", imm._CONFIG_CODE_KNOBS)
+        self._load()
+        for ev, (d, _kind, stop) in self.EVENTS.items():
+            first = datetime.fromisoformat(d)
+            close = imm.ET.localize(first + timedelta(days=1)).astimezone(timezone.utc)
+            c, src = self._stop(ev, close)
+            self.assertEqual(c, stop, ev)
+            local = c.astimezone(imm.ET)
+            self.assertEqual((local.hour, local.minute), (0, 0), ev)
+            self.assertEqual((first.date() - local.date()).days, 1, ev)
+            # a deliberate stop, so FALLBACK CUTOFFS does not stand it down
+            self.assertEqual(imm.cutoff_src_kind(src), "stop", ev)
+
+    def test_an_orphan_held_position_takes_the_same_stop(self):
+        # _held_meta, the second producer (the 2026-07-29 rain early-stop bug)
+        self._load()
+        bot = imm.IncentiveMarketMaker.__new__(imm.IncentiveMarketMaker)
+        bot._note_shard = lambda *a, **k: None
+        with mock.patch.object(imm, "note_market_event", lambda *a, **k: False):
+            meta = bot._held_meta({
+                "ticker": "KXRAINCHRISTMAS-25DEC26-TPA",
+                "event_ticker": "KXRAINCHRISTMAS-25DEC26",
+                "close_time": "2026-12-26T05:00:00Z",
+                "expected_expiration_time": "2026-12-26T15:00:00Z"})
+        self.assertEqual(meta.cutoff, utc(2026, 12, 24, 5))
+
+    def test_the_switch_puts_the_days_own_midnight_back(self):
+        with mock.patch.object(imm, "WX_DAY_CUTOFF_BEFORE_MIN", 0):
+            self._load()
+        self.assertEqual(self._stop("KXRAINCHRISTMAS-25DEC26", utc(2026, 12, 26, 5))[0],
+                         utc(2026, 12, 25, 5))
+
+    def test_the_weekend_and_election_day_rain_keep_their_stop(self):
+        # "KXRAINWKND-26SEP12 stops quoting on 9/12" (Jack 2026-09-10)
+        self._load()
+        self.assertEqual(self._stop("KXRAINWKND-26DEC26", utc(2026, 12, 28, 5))[0],
+                         utc(2026, 12, 26, 5))
+        self.assertEqual(self._stop("KXRAINELECTION-03NOV26", utc(2026, 11, 4, 5))[0],
+                         utc(2026, 11, 3, 5))
 
 
 class TestWxDayRules1201(unittest.TestCase):

@@ -85,8 +85,8 @@ family's contract on snow: a series named for snow that no bot family claims
 joins the AUTO DAY SERIES when its markets are one per city, "total new
 snowfall", "strictly greater than 0 inches" and a trace counting YES, over a
 named day or a span of up to MAX_SPAN_DAYS. Its "day_series" row and its
-event carry kind "snow", so the bot quotes it with the rain-day kit (out at
-00:00 ET of the window's first day, the 10c fair band, fail closed). Its
+event carry kind "snow", so the bot quotes it with the rain-day kit (out a day
+before 00:00 ET of the window's first day, the 10c fair band, fail closed). Its
 fair is SNOW MODEL below, not the rain one: the NBE's 12-hour snow
 probabilities (psn) and PoPs (p12), the coldest NBE temperature inside the
 window and the station's trace-or-more base rate, fit on three winters of
