@@ -79,7 +79,7 @@ class TestSeriesScope(_TempPaths):
 
 class TestDecide(_TempPaths):
     def _args(self, **kw):
-        a = dict(series=cs.TRULY_FAR, approve=None, reject=None, why="", write=False)
+        a = dict(series=cs.TRULY_FAR, approve=None, reject=None, why="", write=False, cap_usd=None)
         a.update(kw)
         return SimpleNamespace(**a)
 
@@ -100,6 +100,32 @@ class TestDecide(_TempPaths):
         with open(os.path.join(self.dir, "list_history.jsonl"), encoding="utf-8") as fh:
             hist = [json.loads(x) for x in fh]
         self.assertEqual(sorted(hist[-1]["markets"]), ["KXSTATE51-29-CA"])   # the email's span closes
+
+    def test_an_approval_carries_its_dollar_cap(self):
+        self.assertEqual(cs.decide(self._args(approve="KXFOO", why="Jack", cap_usd=630.0)), 0)
+        st, _ = cs.load_series_state(strict=True)
+        self.assertEqual(st["approved"]["KXFOO"]["cap_usd"], 630.0)
+        self.assertEqual(cs.decide(self._args(approve="KXFOO")), 0)          # again without: lifted
+        st, _ = cs.load_series_state(strict=True)
+        self.assertNotIn("cap_usd", st["approved"]["KXFOO"])
+        self.assertEqual(cs.decide(self._args(approve="KXFOO", cap_usd=0.0)), 1)
+        self.assertEqual(cs.decide(self._args(reject="KXFOO", cap_usd=5.0)), 1)
+
+    def test_the_series_cap_keeps_the_best_rungs_that_fit(self):
+        """Jack 2026-12-23 approved KXFRPRES1RDEPT1ST at $630; the scan then read $1,443."""
+        def row(t, risk, usd_day, same=False, verdict="LIST"):
+            return {"ticker": t, "verdict": verdict, "same_period": same,
+                    "pick": {"risk": risk, "usd_day": usd_day} if verdict == "LIST" else None}
+        rows = [row("KXFOO-27-A", 75, 1.0), row("KXFOO-27-B", 40, 5.0), row("KXFOO-27-C", 75, 0.5, same=True),
+                row("KXFOO-27-D", 30, 0.3), row("KXFOO-27-E", 0, 0, verdict="none"),
+                row("KXFOOBAR-27-A", 500, 1.0), row("KXBAR-27-A", 500, 1.0)]
+        st = {"approved": {"KXFOO": {"cap_usd": 150.0}, "KXBAR": {"at": "x"}}}
+        self.assertEqual(cs.cap_series(rows, st), 1)
+        # C is listed already, B pays the most a $, A does not fit, D still does
+        self.assertEqual([r["ticker"] for r in rows if r["verdict"] == "LIST"],
+                         ["KXFOO-27-B", "KXFOO-27-C", "KXFOO-27-D", "KXFOOBAR-27-A", "KXBAR-27-A"])
+        self.assertEqual(rows[0]["verdict"], "over the series cap")
+        self.assertEqual(cs.cap_series(rows, {"approved": {}}), 0)
 
     def test_a_corrupt_state_is_not_overwritten(self):
         with open(cs.SERIES_FILE, "w") as fh:
