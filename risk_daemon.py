@@ -323,7 +323,8 @@ _CORR_SEATS_ABOVE_BELOW = {"KXDSENATESEATS": 1, "KXRSENATESEATS": -1,
                            "KXDHOUSESEATS": 1, "KXRHOUSESEATS": -1}
 _CORR_PARTY_COMBO_RE = re.compile(r"KX[A-Z]+PARTYCOMBO")
 _CORR_PERSON = frozenset({"KXDPRESPRIMARY", "KXRPRESPRIMARY", "KXDPRESDELEGATE",
-                          "KXRPRESDELEGATE", "KXPRESNOMD", "KXPRESNOMR", "KXPRESPERSON"})
+                          "KXRPRESDELEGATE", "KXPRESNOMD", "KXPRESNOMR", "KXPRESPERSON",
+                          "KXPRESSTATEPERSON"})
 _CORR_SNOW_DAY_NAMED = frozenset({"KXSNOWNYE", "KXSNOWCHRISTMAS", "KXSNOWTHANKSGIVING"})
 _CORR_PRECIP_DAYS = frozenset({"KXPRECIPDAYSWEEKDAYS"})
 _CORR_PARTY_SEG = {"D": 1, "DEM": 1, "R": -1, "REP": -1}
@@ -442,6 +443,11 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
             return ((f"party:{y}", _CORR_PARTY_SEG[p[2]]),)
         return ()
     if s in _CORR_PERSON:
+        if len(p) == 4:                  # KXPRESSTATEPERSON-WI-28-JOSS
+            if len(p[1]) == 2 and p[1].isalpha() and len(p[2]) == 2 and p[2].isdigit() \
+                    and p[3].isalnum():
+                return ((f"person:20{p[2]}:{p[3]}", 1),)
+            return ()
         m = _CORR_YY_RE.match(p[1])
         if len(p) == 3 and m and p[2].isalnum():
             return ((f"person:20{m.group(1)}:{p[2]}", 1),)
@@ -556,8 +562,11 @@ _CAND_EVENT_RE = re.compile(r"^\d*([A-Z]{2})$")
 
 def cand_key_of(ticker: str) -> Optional[Tuple[str, str]]:
     """(series, name code) of a candidate market of a per-state series
-    (incentive_mm.cand_key_of, copied): SERIES-<digits><state>-<NAME>."""
+    (incentive_mm.cand_key_of, copied): SERIES-<digits><state>-<NAME> or
+    SERIES-<state>-<yy>-<NAME>."""
     parts = str(ticker or "").split("-")
+    if len(parts) == 4 and len(parts[1]) == 2 and len(parts[2]) == 2 and parts[2].isdigit():
+        parts = [parts[0], parts[1], parts[3]]      # SERIES-<state>-<yy>-<NAME>
     if len(parts) != 3:
         return None
     s, ev, name = parts

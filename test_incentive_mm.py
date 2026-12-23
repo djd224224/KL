@@ -28787,6 +28787,14 @@ class TestVercelPreDGate(unittest.TestCase):
         self.assertEqual(r(t=f"{self.EV}-T30"), "decided")    # nothing reaches 30
         self.assertEqual(r(ts=now + imm.VERCEL_FAIR_TTL_MIN * 60 + 10), "stale")
         self.assertEqual(r(c=self.CLOSE + timedelta(days=1)), "close_day")
+        # KXOSSPEND-24DEC26: closes a week after D, expected to settle on D+1 (Jack 2026-12-22)
+        late, d1 = self.CLOSE + timedelta(days=7), datetime(2068, 12, 6, 15, tzinfo=timezone.utc)
+        x = lambda c, e: imm.vercel_gate_reason(self.T, now, 49, 51, c, e)[1].get("reason")
+        self.assertIsNone(x(late, d1))
+        self.assertIsNone(imm.vercel_gate(self.T, now, 49, 51, late, d1)[1].get("reason"))
+        self.assertEqual(x(late, None), "close_day")
+        self.assertEqual(x(late, d1 + timedelta(days=1)), "close_day")   # not D's contract
+        self.assertEqual(x(self.CLOSE - timedelta(days=2), d1), "close_day")   # closes before D+1
         d0 = datetime(2068, 12, 5, tzinfo=timezone.utc).timestamp()
         self.assertEqual(r(ts=d0 - 30 * 60), "pre_d_over")
         self.assertEqual(r(t="KXOPENVREQ-05DEC68-X20"), "ticker")
@@ -29427,6 +29435,8 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(g("KXRPRESPRIMARY-28AL-RDES"), (("person:2028:RDES", 1),))
         self.assertEqual(g("KXDPRESDELEGATE-28US100-WMOO"), (("person:2028:WMOO", 1),))
         self.assertEqual(g("KXPRESNOMD-28-WMOO"), (("person:2028:WMOO", 1),))
+        self.assertEqual(g("KXPRESSTATEPERSON-WI-28-WMOO"), (("person:2028:WMOO", 1),))
+        self.assertEqual(g("KXPRESSTATEPERSON-WI-28"), ())
         self.assertEqual(g("KXPRESNOMR-28-RDES"), (("person:2028:RDES", 1),))
         self.assertEqual(g("KXPRESPERSON-28-CHOL"), (("person:2028:CHOL", 1),))
 
@@ -51685,7 +51695,10 @@ class TestCandidateBreaker(unittest.TestCase):
         self.assertEqual(f(self.AK), (self.S, "MKEL"))
         self.assertEqual(f("KXRPRESPRIMARY-28NH-RDES"), ("KXRPRESPRIMARY", "RDES"))
         self.assertEqual(f("KXDPRESPRIMARY-28DC-WMOO"), ("KXDPRESPRIMARY", "WMOO"))
+        # the presidential state winner's shape (2026-12-22)
+        self.assertEqual(f("KXPRESSTATEPERSON-WI-28-JOSS"), ("KXPRESSTATEPERSON", "JOSS"))
         for t in (self.AZS, "KXPRESSTATE-CO-28-R", "KXHOUSERACE-IN04-28-D",
+                  "KXPRESSTATEPERSON-XX-28-JOSS", "KXPRESSTATEPERSON-WI-28-D",
                   "KXGOLDEVENT-26NOV1517-T390000", "KXDPRESPRIMARY-28XX-MKEL",
                   "KXDPRESPRIMARY-28AK-AO", "KXDPRESPRIMARY-28AK", "", None):
             self.assertIsNone(f(t), t)
@@ -60708,6 +60721,237 @@ class TestCheapRungPassesTheTwinCheck(unittest.TestCase):
         self.assertIn("the cheap rung is within its bounds again", notes[2])
 
 
+class TestPresidentialStateFair(unittest.TestCase):
+    """THE PRESIDENTIAL STATE FAIR (Jack 2026-12-22: "cross check again
+    candidate likelihood to win the state primary, and the party likelihood to
+    win the state to determine fair value"): a KXPRESSTATEPERSON bid rests at
+    most the lower, an ask at least the higher, of the state primary's and the
+    national nominee market's prices x the party's price in the state."""
+
+    T = "KXPRESSTATEPERSON-WI-28-JOSS"
+    EV = "KXPRESSTATEPERSON-WI-28"
+    PRIM, NAT, PTY = "KXDPRESPRIMARY-28WI-JOSS", "KXPRESNOMD-28-JOS", "KXPRESSTATE-WI-28-D"
+    # the 12/23 01:20Z prices: primary 19/20c, nominee 23/24c, Democrats in WI 64/67c
+    PX = {PRIM: (19.0, 20.0), NAT: (23.0, 24.0), PTY: (64.0, 67.0)}
+
+    def _ref(self):
+        def ev(t, name):
+            return {"markets": [{"ticker": t, "yes_sub_title": name}]}
+        return imm.psp_reference(
+            [ev(self.T, "Jon Ossoff"), ev("KXPRESSTATEPERSON-IA-28-JVAN", "J.D. Vance"),
+             ev("KXPRESSTATEPERSON-IA-28-BOTH", "Both Parties")],
+            {"D": [ev(self.PRIM, "Jon Ossoff")],
+             "R": [ev("KXRPRESPRIMARY-28IA-JVAN", "J.D. Vance")]},
+            {"D": {"event": {"markets": [
+                {"ticker": self.NAT, "yes_sub_title": "Jon Ossoff"},
+                {"ticker": "KXPRESNOMD-28-BOTH", "yes_sub_title": "Both Parties"}]}},
+             "R": {"event": {"markets": [
+                 {"ticker": "KXPRESNOMR-28-JVAN", "yes_sub_title": "J.D. Vance"},
+                 {"ticker": "KXPRESNOMR-28-BOTH", "yes_sub_title": "Both Parties"}]}}})
+
+    def test_the_band_is_the_two_checks_times_the_party(self):
+        ref = self._ref()
+        b = imm.psp_band(self.T, ref, self.PX)
+        # low: 19c primary bid x 64c; high: 24c nominee ask x 67c
+        self.assertEqual((b["lo"], b["hi"], b["why"], b["party"]), (12.16, 16.08, "", "D"))
+        # the national codes differ (JOS): matched by name
+        self.assertEqual(imm.psp_sources(ref), sorted([
+            self.PRIM, self.NAT, self.PTY, "KXPRESSTATE-IA-28-D", "KXDPRESPRIMARY-28IA-JOSS",
+            "KXPRESNOMR-28-JVAN", "KXPRESSTATE-IA-28-R", "KXPRESSTATE-WI-28-R",
+            "KXRPRESPRIMARY-28IA-JVAN", "KXRPRESPRIMARY-28WI-JVAN"]))
+        # no primary market in the state: the national price alone
+        b = imm.psp_band(self.T, ref, {k: v for k, v in self.PX.items() if k != self.PRIM})
+        self.assertEqual((b["lo"], b["hi"]), (14.72, 16.08))
+        # a primary with no bid: no bid; one with no ask is taken at 100c
+        b = imm.psp_band(self.T, ref, dict(self.PX, **{self.PRIM: (None, None)}))
+        self.assertEqual((b["lo"], b["hi"]), (0.0, 67.0))
+
+    def test_no_party_or_national_price_rests_nothing_new(self):
+        ref = self._ref()
+        for miss in (self.PTY, self.NAT):
+            b = imm.psp_band(self.T, ref, {k: v for k, v in self.PX.items() if k != miss})
+            self.assertEqual((b["lo"], b["hi"]), (None, None), miss)
+            self.assertTrue(b["why"])
+        b = imm.psp_band(self.T, ref, dict(self.PX, **{self.NAT: (23.0, None)}))
+        self.assertEqual((b["lo"], b["hi"]), (12.16, None))
+        # a name in both parties' events, an unknown name, another year or series
+        for t in ("KXPRESSTATEPERSON-IA-28-BOTH", "KXPRESSTATEPERSON-WI-28-ZZZZ",
+                  "KXPRESSTATEPERSON-WI-32-JOSS", "KXPRESSTATE-WI-28-D"):
+            b = imm.psp_band(t, ref, self.PX)
+            self.assertEqual((b["lo"], b["hi"]), (None, None), t)
+
+    def test_the_rungs_rest_inside_the_band_and_closes_reach_across(self):
+        q = imm.Quote
+        rungs = [q(self.T, "bid", 15, 400), q(self.T, "bid", 11, 200),
+                 q(self.T, "ask", 13, 300), q(self.T, "ask", 21, 100)]
+        f = lambda lo, hi, pos=0.0, qs=rungs: sorted(
+            (x.book_side, x.price_cents, x.count) for x in imm.psp_clamp_quotes(qs, lo, hi, pos))
+        self.assertEqual(f(12.16, 16.08), [("ask", 17, 300), ("ask", 21, 100),
+                                           ("bid", 11, 200), ("bid", 12, 400)])
+        # short 150: 150 of the bid may pay up to the high end (15c is inside); the rest adds
+        self.assertEqual(f(12.16, 16.08, -150.4), [
+            ("ask", 17, 300), ("ask", 21, 100), ("bid", 11, 200), ("bid", 12, 250),
+            ("bid", 15, 150)])
+        # long 100: 100 of the ask may sell down to the low end
+        self.assertEqual(f(12.16, 16.08, 100), [
+            ("ask", 13, 100), ("ask", 17, 200), ("ask", 21, 100), ("bid", 11, 200),
+            ("bid", 12, 400)])
+        self.assertEqual(f(14.0, 16.0, 100)[0], ("ask", 14, 100))
+        # no fair: only what closes the position rests
+        self.assertEqual(f(None, None), [])
+        self.assertEqual(f(None, None, 350), [("ask", 13, 300), ("ask", 21, 50)])
+        # two rungs landing on one price merge; a pad past the band drops; under 1c nothing
+        self.assertEqual(f(9.0, 50.0), [("ask", 50, 400), ("bid", 9, 600)])
+        pads = [q(self.T, "bid", 1, 5000, is_pad=True), q(self.T, "ask", 99, 5000, is_pad=True)]
+        self.assertEqual(f(0.7, 50.0, 0.0, pads), [("ask", 99, 5000)])
+        self.assertEqual(f(0.7, 50.0)[:2], [("ask", 50, 400)])
+        # a sub-penny rung keeps the 0.1c grid
+        s = imm.psp_clamp_quotes([q(self.T, "bid", 7, 50, price_exact=7.4)], 6.27, 9.0)[0]
+        self.assertEqual((s.price_cents, s.price_exact), (6, 6.2))
+
+    def _bot(self, live=False, px=None, fail=False, books=None):
+        test, reads = self, []
+        prices = dict(self.PX if px is None else px)
+
+        class _C(FakeClient):
+            def __init__(c):
+                super().__init__()
+                c.fail = fail
+                st, en = c.programs[0]["start_date"], c.programs[0]["end_date"]
+                c.programs = [{"market_ticker": test.T, "incentive_type": "liquidity",
+                               "period_reward": 7000000, "target_size_fp": "1000.00",
+                               "discount_factor_bps": 5000, "paid_out": False,
+                               "start_date": st, "end_date": en}]
+                c.markets = {test.T: {
+                    "ticker": test.T, "event_ticker": test.EV, "status": "active",
+                    "close_time": (datetime.now(timezone.utc) + timedelta(days=30)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
+                    "yes_bid_dollars": "0.1500", "yes_ask_dollars": "0.1600",
+                    "volume_fp": "3000.00"}}
+                c.books = {test.T: {"orderbook_fp": {
+                    "yes_dollars": [["0.14", "2000"], ["0.15", "1500"]],
+                    "no_dollars": [["0.83", "2000"], ["0.84", "1500"]]}}}
+
+            def get(c, path, params=None):
+                p = params or {}
+                ser = p.get("series_ticker")
+                tk = str(p.get("tickers") or "").split(",")
+                if path == "/events" and ser in ("KXPRESSTATEPERSON", "KXDPRESPRIMARY",
+                                                 "KXRPRESPRIMARY"):
+                    reads.append(ser)
+                    if c.fail:
+                        raise RuntimeError("read failed")
+                    mk = {"KXPRESSTATEPERSON": [test.T], "KXDPRESPRIMARY": [test.PRIM]}.get(ser, [])
+                    return {"events": [{"markets": [
+                        {"ticker": t, "yes_sub_title": "Jon Ossoff"} for t in mk]}], "cursor": ""}
+                if path in ("/events/KXPRESNOMD-28", "/events/KXPRESNOMR-28"):
+                    t, n = (test.NAT, "Jon Ossoff") if "NOMD" in path else (
+                        "KXPRESNOMR-28-JVAN", "J.D. Vance")
+                    return {"event": {"markets": [{"ticker": t, "yes_sub_title": n}]}}
+                if path == "/markets" and test.NAT in tk:
+                    reads.append("prices")
+                    if c.fail:
+                        raise RuntimeError("read failed")
+                    return {"markets": [
+                        {"ticker": t, "status": "active",
+                         "yes_bid_dollars": f"{(prices[t][0] or 0) / 100:.4f}",
+                         "yes_ask_dollars": f"{(prices[t][1] or 0) / 100:.4f}",
+                         "yes_bid_size_fp": "500.00", "yes_ask_size_fp": "500.00"}
+                        for t in tk if t in prices]}
+                if books and path.endswith("/orderbook") and path.split("/")[2] in books:
+                    reads.append(path)
+                    return {"orderbook_fp": books[path.split("/")[2]]}
+                return super().get(path, params)
+
+        c = _C()
+        return IncentiveMarketMaker(client=c, live=live), c, reads
+
+    def _cycle(self, mode, **kw):
+        _clean_persist()
+        lines = []
+        with mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "PSP_FAIR_MODE", mode), \
+                mock.patch.object(imm, "LONE_REF_GUARD_MODE", "off"), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
+                mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"), \
+                mock.patch.object(imm, "log", lines.append):
+            bot, client, reads = self._bot(**kw)
+            bot.run_cycle()
+            bot.state.universe_at = time.time()
+            bot.run_cycle()
+            bot.run_cycle()
+        rungs = {o["book_side"]: o["yes_price"] for o in bot.state.sim_orders.values()
+                 if imm.PAD_BID_CENTS < o["yes_price"] < imm.PAD_ASK_CENTS}
+        return bot, rungs, lines, reads
+
+    def test_a_cycle_rests_inside_the_band(self):
+        # off: joins the 15x16 book; on: bid <= 12.16c, ask >= 16.08c
+        _b, rungs, _l, reads = self._cycle("off")
+        self.assertEqual((rungs, reads), ({"bid": 15, "ask": 16}, []))
+        _b, rungs, lines, _r = self._cycle("dry")
+        self.assertEqual(rungs, {"bid": 15, "ask": 16})
+        self.assertTrue(any("presidential state fair (dry)" in s for s in lines), lines)
+        bot, rungs, lines, reads = self._cycle("on")
+        self.assertEqual(rungs, {"bid": 12, "ask": 17}, [ln for ln in lines if "earn" in ln.lower()])
+        self.assertTrue(any("bid <= 12.16c, ask >= 16.08c; primary 19/20; nominee 23/24; "
+                            "party 64/67" in s for s in lines),
+                        [s for s in lines if "presidential" in s])
+        # the national flow stand-down takes the national market to this name's states
+        self.assertEqual(imm.natflow_targets(self.NAT, bot._natnom_names, bot._natnom_px,
+                                             bot._natnom_ask), [("KXPRESSTATEPERSON", "JOSS")])
+        self.assertLessEqual(reads.count("prices"), 2, reads)
+
+    def test_a_failed_or_stale_read_rests_nothing(self):
+        bot, rungs, lines, _r = self._cycle("on", fail=True)
+        self.assertEqual(rungs, {})
+        self.assertEqual(sum("read failed" in s for s in lines), 1, lines)
+        # a read past PSP_STALE_SECS, the next one failing
+        _clean_persist()
+        bot, client, _r = self._bot()
+        m = types.SimpleNamespace(series=imm.PSP_SERIES, ticker=self.T)
+        q = [imm.Quote(self.T, "bid", 15, 400)]
+        now = time.time()
+        with mock.patch.object(imm, "PSP_FAIR_MODE", "on"), mock.patch.object(imm, "log"):
+            self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q, now)], [12])
+            client.fail = True
+            at = now + imm.PSP_STALE_SECS
+            self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q, at - 5)], [12])
+            self.assertEqual(bot._psp_fair(self.T, m, q, at + 5), [])
+            # another series' rungs are never touched
+            other = types.SimpleNamespace(series="KXPRESSTATE", ticker=self.PTY)
+            self.assertIs(bot._psp_fair(self.PTY, other, q, at + 5), q)
+
+    def test_our_own_order_never_sets_the_fair(self):
+        _clean_persist()
+        # ours is the whole 19c primary bid and the whole 24c nominee ask
+        bot, _c, reads = self._bot(live=True, books={
+            self.PRIM: {"yes_dollars": [["0.12", "900"], ["0.19", "500"]],
+                        "no_dollars": [["0.80", "500"]]},
+            self.NAT: {"yes_dollars": [["0.23", "500"]],
+                       "no_dollars": [["0.70", "50"], ["0.76", "500"]]}})
+        bot._resting_view = {
+            self.PRIM: [{"order_id": "a", "side": "bid", "px": 19.0, "rem": 500.0}],
+            self.NAT: [{"order_id": "b", "side": "ask", "px": 24.0, "rem": 500.0}],
+            self.PTY: [{"order_id": "c", "side": "bid", "px": 64.0, "rem": 200.0}]}
+        with mock.patch.object(imm, "PSP_FAIR_MODE", "on"), mock.patch.object(imm, "log"):
+            bot._psp_refresh(time.time(), force=True)
+            self.assertEqual(bot._psp_px, {self.PRIM: (12.0, 20.0), self.NAT: (23.0, 30.0),
+                                           self.PTY: (64.0, 67.0)})
+            self.assertEqual(sum(r.endswith("/orderbook") for r in reads), 2)
+            # past the books' allowance the side has no price
+            with mock.patch.object(imm, "PSP_OWN_BOOKS_MAX", 0):
+                bot._psp_refresh(time.time() + 16, force=True)
+            self.assertEqual(bot._psp_px[self.PRIM], (None, 20.0))
+
+    def test_it_carries_the_other_primaries_protections(self):
+        self.assertEqual(imm.cand_key_of(self.T), ("KXPRESSTATEPERSON", "JOSS"))
+        self.assertEqual(imm.corr_groups(self.T), (("person:2028:JOSS", 1),))
+        self.assertEqual(imm.corr_groups(self.PRIM), imm.corr_groups(self.T))
+        self.assertEqual(imm.breaker_group_of(self.T), imm.breaker_group_of(self.PRIM))
+        self.assertEqual(imm.parse_og_series(imm.ORDER_GROUP_SERIES_DEFAULT)[imm.PSP_SERIES], 5000)
+
+
 class TestNationalNomineeFloor(unittest.TestCase):
     """Jack 2026-11-16: "Yes, build it", to "Add a national-price floor on
     state-primary asks?", after a taker bought DeSantis YES at 13c in 30
@@ -68829,7 +69073,8 @@ class TestOrderGroupSeries(unittest.TestCase):
     # -- the knob ----------------------------------------------------------------
 
     def test_the_default_lists_the_two_primaries_at_5000(self):
-        self.assertEqual(imm.parse_og_series(imm.ORDER_GROUP_SERIES_DEFAULT), self.SER)
+        self.assertEqual(imm.parse_og_series(imm.ORDER_GROUP_SERIES_DEFAULT),
+                         dict(self.SER, KXPRESSTATEPERSON=5000))
 
     def test_the_knob_is_read_strictly(self):
         p = imm.parse_og_series

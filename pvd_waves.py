@@ -1733,6 +1733,12 @@ START_MARK = "[IMM] account balance $"
 CYCLE_MARK = "mkts quoted"
 
 
+RUN_MARK = "=== incentive_mm"       # the first line a bot run logs; its guard lines follow it
+LOG_BLOCK = 16_000_000              # bytes read at a time, from the end
+LOG_WINDOW = 80_000_000             # how far back a LOOP_MARKS line is looked for past the start
+LOG_FILES = 3                       # newest logs read: a run can outlive its file
+
+
 def _tail_lines(path: str, max_bytes: int = 80_000_000) -> list:
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
@@ -1743,21 +1749,58 @@ def _tail_lines(path: str, max_bytes: int = 80_000_000) -> list:
     return data.decode("utf-8", "replace").splitlines()
 
 
+def _tail_blocks(path: str, block: int):
+    """The file's whole lines as byte blocks of about `block` bytes, the LAST block first."""
+    with open(path, "rb") as fh:
+        end = fh.seek(0, os.SEEK_END)
+        carry = b""
+        while end > 0:
+            start = max(0, end - block)
+            fh.seek(start)
+            data = fh.read(end - start) + carry
+            end, carry = start, b""
+            if start > 0:                       # the first line may begin in the block before
+                nl = data.find(b"\n")
+                if nl < 0:
+                    carry = data
+                    continue
+                carry, data = data[:nl + 1], data[nl + 1:]
+            yield data
+
+
 def bot_lines(markers) -> dict:
-    """{marker: the LAST bot-log line containing it}, newest two day logs."""
-    logs = sorted(glob.glob(os.path.join(INC, "incentive-mm-20*.log")), key=os.path.getmtime, reverse=True)[:2]
+    """{marker: the LAST bot-log line containing it}, read backwards from the end of the newest logs
+    to the running bot's own start line ("=== incentive_mm"), however far back that is (Jack
+    2026-12-22: "Yes all 3", to "make the wave safety check read the full log"): the log grows ~270 MB
+    a day, and on 12/22 the startup lines stood 170 MB from its end, past the 80 MB this used to read,
+    so 9 guards that were on read as missing and FAILed the gate. A guard's line from BEFORE that
+    start is another run's and is not read; the lines every cycle repeats (LOOP_MARKS) are, within
+    LOG_WINDOW of the end, so a bot that has just restarted still reads as cycling."""
+    logs = sorted(glob.glob(os.path.join(INC, "incentive-mm-20*.log")), key=os.path.getmtime,
+                  reverse=True)[:LOG_FILES]
     found: dict = {}
+    want = {m: m.encode("utf-8") for m in markers}
+    run_mark, seen, past_start = RUN_MARK.encode("utf-8"), 0, False
     for p in logs:
         try:
-            lines = _tail_lines(p)
+            for data in _tail_blocks(p, LOG_BLOCK):
+                at = -1 if past_start else data.rfind(run_mark)
+                for m, mb in want.items():
+                    if m in found or (past_start and m not in LOOP_MARKS):
+                        continue
+                    i = data.rfind(mb)
+                    if i < 0:
+                        continue
+                    a, b = data.rfind(b"\n", 0, i) + 1, data.find(b"\n", i)
+                    if at >= 0 and m not in LOOP_MARKS and b >= 0 and b < at:
+                        continue                # before the running bot's start: another run's line
+                    found[m] = data[a:b if b >= 0 else len(data)].decode("utf-8", "replace").rstrip("\r")
+                seen += len(data)
+                past_start = past_start or at >= 0
+                if len(found) == len(want) or (past_start and seen >= LOG_WINDOW):
+                    return found
         except OSError:
             continue
-        for ln in reversed(lines):
-            for m in markers:
-                if m not in found and m in ln:
-                    found[m] = ln
-            if len(found) == len(markers):
-                return found
     return found
 
 
@@ -1890,6 +1933,8 @@ READ_LOW_MIN = 15.0               # reads within this long of a restart run low
 UNIVERSE_MARK = "] universe: "
 TRUNC_MARK = "RESTING_READ_TRUNCATED"
 PLACE_CAP_MARK = "placement cap "
+# lines the bot's loop repeats, whichever run wrote the last one
+LOOP_MARKS = (START_MARK, CYCLE_MARK, UNIVERSE_MARK, TRUNC_MARK, PLACE_CAP_MARK, RUN_MARK)
 
 
 def scan_market_cap(t: str = "") -> float:

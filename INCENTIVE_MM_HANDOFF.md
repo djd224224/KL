@@ -11986,6 +11986,19 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **Off:** `IMM_QUAKE_MONTH_MARGIN_CENTS=5` (task-level restart).
 - **Tests:** test_incentive_mm `TestQuakeMonth.test_the_month_bids_two_cents_under_its_fair`.
 
+## 2026-12-22 — Presidential winner by state and person: a fair and the primaries' protections; KXOSSPEND quotes again (Jack: "Yes all 3")
+
+- **THE PRESIDENTIAL STATE FAIR** (`PSP_FAIR_MODE`, `psp_reference` / `psp_band` / `psp_clamp_quotes`, `_psp_refresh` / `_psp_fair`; Jack: "should cross check again candidate likelihood to win the state primary, and the party likelihood to win the state to determine fair value"). KXPRESSTATEPERSON-WI-28-JOSS pays when the person wins the state as the party's nominee.
+  - Two estimates: state primary x party wins the state (Jack's rule); national nominee x party wins the state (what the contract asks for, and the primaries' own national check).
+  - An adding bid rests at most the lower at the sources' bids, an adding ask at least the higher at their asks; a close may go to the other end up to the position. Runs right after the national nominee floor, before the price grid snap and EARN ONLY.
+  - Read every 60 s in 2 requests (174 markets); names every 6 h. Fails closed: no party or national price, or a read over 300 s old, rests nothing new.
+  - Our own orders are netted out of a source when they are its whole touch.
+  - Not modelled: the two chances are multiplied as if independent.
+- **The primaries' protections now take its 4-part ticker:** `cand_key_of` (candidate breaker, name bid cap, national flow stand-down), `corr_groups` (`person:2028:<CODE>`), and one order group per side for the series at 5,000 contracts. `risk_daemon.py`'s copies match (parity tests).
+- **Off:** `IMM_PSP_FAIR=off` (or `dry`); `IMM_ORDER_GROUP_SERIES` without the series. Task-level restart.
+- **KXOSSPEND's day check** (`vercel_gate_reason`): since KXOSSPEND-24DEC26 the contract closes a week after the measured day D, with its expected expiration on D+1. A later close now passes when the expected expiration is on D+1; any other mismatch still stands aside. The new rules name the first published "open weights" share of spend: our chart read is within 0.05 points of all 24 settled days (11/02 - 12/18).
+- **Tests:** test_incentive_mm `TestPresidentialStateFair` (7), `TestVercelPreDGate.test_reasons_fail_closed`, the candidate, correlated and order group cases; test_risk_daemon's parity tickers.
+
 ## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
 
 - **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:
