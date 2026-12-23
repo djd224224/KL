@@ -20214,8 +20214,10 @@ def mirror_skips_refresher(name: str) -> bool:
 # risk for when I'm away from internet for multiple days"): on while this file exists,
 # written by `python imm_low_risk.py on` / removed by `off`, hot-loaded every cycle, no
 # restart. imm_low_risk has the rules: full size ("Don't half size", the same day), a stop
-# at -$2,000 net today and $150 added an event a day, both until the 5am CT roll ("keep
-# the daily reset"), and no takes.
+# at -$3,000 net that sits the bot out an hour and then measures afresh, the account-value
+# guard sitting out the same hour (Jack 2026-12-22: "set alarm 2 to 3k, and just sit the
+# bot out for 1 hr on both alarms"), $150 added an event a day until the 5am CT roll
+# ("keep the daily reset"), and no takes.
 LOW_RISK_FILE = os.path.join(STATUS_DIR, "low_risk_mode.json")
 # FAMILY CEILINGS (hand-written) and SIZE STEPS (imm_size_steps.py), P4 2026-12-04
 SIZE_CEILINGS_FILE = os.environ.get("IMM_SIZE_CEILINGS_FILE",
@@ -22666,7 +22668,8 @@ def balance_halt_email(drop: float, anchor: float, value: float, cash: float,
                        n_cancelled: int, halted_until: float, imm_pnl_today: float,
                        live: bool, own_since: Optional[float] = None,
                        explained: float = 0.0,
-                       out: Optional[float] = None) -> Tuple[str, str]:
+                       out: Optional[float] = None,
+                       sit_out_min: float = 0.0) -> Tuple[str, str]:
     """(subject, plain-text body) of the account-value halt email (Jack
     2026-10-03: "i also need a clear email alert if halts due to balance
     guard"). Its own subject line, never the generic "balance_floor alert"
@@ -22676,7 +22679,9 @@ def balance_halt_email(drop: float, anchor: float, value: float, cash: float,
     last trade and the part of the drop it excused, shown when measured.
     `out` (ACCOUNT_DROP_TRANSFERS): the dollars taken out of the account by
     transfer since the anchor, which the guard leaves out of the drop; None
-    = not measured, and then a withdrawal is still a possible cause."""
+    = not measured, and then a withdrawal is still a possible cause.
+    `sit_out_min` (LOW-RISK MODE): the halt is that many minutes, not the rest of
+    the day."""
     until = datetime.fromtimestamp(halted_until, timezone.utc).astimezone(ET)
     until_s = until.strftime("%a %b %d, %I:%M %p ET").replace(" 0", " ")
     positions = value - cash
@@ -22724,7 +22729,9 @@ def balance_halt_email(drop: float, anchor: float, value: float, cash: float,
         "",
         "WHAT THE BOT DID",
         f"  - cancelled {n_cancelled:,} resting IMM orders; positions are NOT closed (they ride)",
-        f"  - quotes nothing until {until_s} (the {SUMMARY_HOUR_CT}am CT roll), then resumes",
+        f"  - quotes nothing until {until_s} ("
+        + (f"LOW-RISK MODE: a {sit_out_min:g}-minute sit-out" if sit_out_min > 0
+           else f"the {SUMMARY_HOUR_CT}am CT roll") + "), then resumes",
         "    on its own against a fresh anchor",
         "",
         "TO RESUME SOONER (deliberately)",
@@ -50641,13 +50648,17 @@ class IncentiveMarketMaker:
             log(f"{self.tag} ! LOW-RISK MODE refresh failed ({e!r}); "
                 f"{'on' if self._low_risk is not None else 'off'} as last read")
 
-    def _low_risk_say(self, kind: str, msg: str, s: dict) -> None:
+    def _low_risk_say(self, kind: str, msg: str, s: dict, n: int = 0) -> None:
         """The mode's alert (log + email) and its sink row: a day's results are read
-        against the hours it was on."""
-        self.alerter.alert("low_risk", msg, key=f"low_risk:{kind}:{s.get('since')}:{s.get('day')}")
+        against the hours it was on. `n`: which of the day's sit-outs this is, so each
+        one alerts."""
+        self.alerter.alert("low_risk", msg, key=f"low_risk:{kind}:{s.get('since')}:{s.get('day')}"
+                           + (f":{n}" if n > 1 else ""))
         self._sink("low_risk", {"ts": datetime.now(timezone.utc).isoformat(), "kind": kind,
                                 "since": s.get("since"), "pnl": s.get("pnl"),
-                                "rewards": s.get("rew"), "events": len(s.get("added") or {})})
+                                "rewards": s.get("rew"), "events": len(s.get("added") or {}),
+                                "until": s.get("halt") or None, "ref": s.get("ref"),
+                                "outs": s.get("outs")})
 
     def _low_risk_series(self) -> Set[str]:
         """Every series the bot has quoted, traded or held before now."""
@@ -50687,16 +50698,27 @@ class IncentiveMarketMaker:
                 pnl_today = None
             closed = (self._xp_closure(now_ts)[0] is not None
                       or (bool(self._xp) and -1 in (self._xp_status or set())))
-            if not imm_low_risk.judge_stop(s, pnl_today, rew_today, now_ts, st.net_stop, closed):
+            if not imm_low_risk.judge_stop(s, pnl_today, rew_today, now_ts, st.net_stop, closed,
+                                           rebase=st.out_minutes > 0):
                 log(f"{self.tag} {imm_low_risk.line(st, s)}")
                 return False
-            self.state.halted_until = s["halt"] = _next_roll_utc(now_utc).timestamp()
+            # a sit-out (Jack 2026-12-22: "just sit the bot out for 1 hr on both alarms"),
+            # the roll with --out-minutes 0
+            roll_ts = _next_roll_utc(now_utc).timestamp()
+            self.state.halted_until = s["halt"] = imm_low_risk.out_until(st, now_ts, roll_ts)
             n = self.cancel_all_bot_orders()
+            line_ = s["ref"] - st.net_stop
             self._low_risk_say(
                 "stop", f"LOW-RISK STOP: net today ${s['trip_net']:+,.0f} (trading ${s['pnl']:+,.0f} "
-                f"plus est rewards ${s['rew']:,.0f}), past -${st.net_stop:,.0f} for "
-                f"{imm_low_risk.STOP_MINUTES:g} minutes; cancelled {n} orders, halted until the "
-                f"{SUMMARY_HOUR_CT}am CT roll; positions ride", s)
+                f"plus est rewards ${s['rew']:,.0f}), past -${-line_:,.0f} for "
+                f"{imm_low_risk.STOP_MINUTES:g} minutes; cancelled {n} orders, "
+                + (f"halted until the {SUMMARY_HOUR_CT}am CT roll" if s["halt"] >= roll_ts - 1.0 else
+                   f"sitting out {st.out_minutes:g} minutes, until "
+                   f"{datetime.fromtimestamp(s['halt'], timezone.utc):%H:%M}Z (sit-out {s['outs']} "
+                   f"today): it then quotes again and the stop measures a fresh "
+                   f"${st.net_stop:,.0f} from the net it comes back at; the "
+                   f"${DAILY_LOSS_LIMIT:,.0f} P&L halt stands behind it")
+                + "; positions ride", s, n=s["outs"])
             self._save_persist()
             return True
         except Exception as e:                       # noqa: BLE001
@@ -59600,8 +59622,18 @@ class IncentiveMarketMaker:
         past = " and ".join(
             ([f"the ${out:.0f} taken out by transfer"] if out >= 0.005 else [])
             + ([f"the ${explained:.0f} the IMM's own book explains"] if explained > 0 else []))
-        # until the roll that re-anchors account_value_day_start (_next_roll_utc)
-        self.state.halted_until = _next_roll_utc(now_utc).timestamp()
+        # until the roll that re-anchors account_value_day_start (_next_roll_utc) --
+        # or, while LOW-RISK MODE is on, its sit-out (Jack 2026-12-22: "just sit the
+        # bot out for 1 hr on both alarms"), after which the guard takes a fresh
+        # anchor (below) as it does at the roll
+        roll_ts = _next_roll_utc(now_utc).timestamp()
+        self.state.halted_until = imm_low_risk.out_until(
+            self._low_risk if self.state.low_risk else None, now_utc.timestamp(), roll_ts)
+        sit_out = (self._low_risk.out_minutes
+                   if self.state.halted_until < roll_ts - 1.0 else 0.0)
+        until_s = (f"the {SUMMARY_HOUR_CT}am CT roll" if not sit_out else
+                   f"{datetime.fromtimestamp(self.state.halted_until, timezone.utc):%H:%M}Z "
+                   f"(LOW-RISK MODE: a {sit_out:g}-minute sit-out, then a fresh anchor)")
         n = self.cancel_all_bot_orders()
         self._save_persist()
         # logged + kept for the daily summary; the EMAIL is the dedicated one below
@@ -59611,18 +59643,31 @@ class IncentiveMarketMaker:
             f"cash ${cash:.0f} + positions ${value - cash:.0f}) "
             + (f"-- ${drop - out - explained:.0f} past {past} " if past else "")
             + f">= ${ACCOUNT_DROP_HALT:.0f}; cancelled {n} IMM orders and halted "
-            f"until the {SUMMARY_HOUR_CT}am CT roll. NOTE: the account is shared — the cause may be "
+            f"until {until_s}. NOTE: the account is shared — the cause may be "
             + ("another bot or manual trading (cash taken out by transfer since the "
                "anchor is left out). " if armed else
                "another bot, manual trading, or a withdrawal. ")
-            + "--clear-halt to resume deliberately.", key="balance_floor", urgent=False)
+            + "--clear-halt to resume deliberately.",
+            key="balance_floor" + (f":{self.state.halted_until:.0f}" if sit_out else ""),
+            urgent=False)
         if self.alerter.enabled:
             subject, body = balance_halt_email(
                 drop, anchor, value, cash, n, self.state.halted_until,
                 self.state.pnl_today_last, self.live, own_since=own, explained=explained,
-                out=out if armed else None)
+                out=out if armed else None, sit_out_min=sit_out)
             if self.alerter.send_message(body, subject=subject):
                 log(f"{self.tag} balance-guard halt email sent: {subject}")
+        if sit_out:
+            # the fresh anchor: taken on first sight after the sit-out, with the own
+            # book's baseline and the transfers' clock, exactly as after the roll
+            self.state.account_value_day_start = 0.0
+            self.state.acct_own_unreal0 = None
+            self.state.acct_own_real0 = 0.0
+            self.state.acct_own_told = False
+            self._acct_anchor_at = 0.0
+            self.state.acct_anchor_ts = 0.0
+            self.state.acct_out_wd = self.state.acct_out_mv = self.state.acct_out_told = 0.0
+            self._save_persist()
         return True
 
     def _apply_event_live_clear(self) -> None:
