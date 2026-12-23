@@ -135,8 +135,8 @@ after --since, series in --series), idempotently:
                      level was last set, steps its level up $X -- from what it lists now -- to
                      at most --cap-usd-step-max ($2,500). A step holds while the name's resting
                      bids (the series' markets ending in the same name, on Kalshi) plus the
-                     step would pass --cap-usd-step-name-room ($95,000: $5k under the bot's
-                     $100k name bid cap, which rests nothing on the worst reward per $). A stepped
+                     step would pass --cap-usd-step-name-room ($145,000: $5k under the bot's
+                     $150k name bid cap, which rests nothing on the worst reward per $). A stepped
                      market is listed AT its level: cut down to it, or sized up to it. Its
                      level ("lvl" in usd_cap) carries into the next period, where the clock
                      starts again. Steps only go up. Unset: levels dropped, the file's cap.
@@ -480,9 +480,9 @@ def main() -> int:
                     help="the $ the bot rests on a market whose limit has not stepped (its IMM_MARKET_USD_CAP)")
     ap.add_argument("--cap-usd-step-under", type=float, default=1.00)
     ap.add_argument("--cap-usd-step-min", type=float, default=30.0)
-    ap.add_argument("--cap-usd-step-name-room", type=float, default=95000.0,
+    ap.add_argument("--cap-usd-step-name-room", type=float, default=145000.0,
                     help="a step holds while the name's resting bids plus the step would pass this "
-                         "($5k under the bot's IMM_NAME_BID_CAP_USD, $100k since 2026-12-04)")
+                         "($5k under the bot's IMM_NAME_BID_CAP_USD, $150k since 2026-12-22)")
     ap.add_argument("--cap-usd-step-own", type=float, default=0.0,
                     help="$X: with --cap-usd-step on, a market no cap holds that paces from $X to under "
                          "--cap-usd-step-under at its own size steps up too (Jack 2026-12-04: \"Yes, extend "

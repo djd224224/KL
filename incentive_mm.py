@@ -7451,6 +7451,34 @@ _CAND_STATE_CODES = frozenset((
     "WI WY DC PR GU VI AS MP DA").split())
 _CAND_EVENT_RE = re.compile(r"^\d*([A-Z]{2})$")
 
+# ONE PERSON, BOTH MARKETS (Jack 2026-12-22, of the presidential person wave:
+# "confirming the names risk protection cuts across primaries and state
+# election?"). The correlated groups (person:2028:<CODE>) and the national flow
+# stand-down did; the candidate breaker and the name bid cap were keyed to one
+# series, so a fill on JOSS in a state primary left JOSS's KXPRESSTATEPERSON
+# bids up, and each series had its own $100k of bids on the same person. Now
+# the name code is one person across CAND_LINK_SERIES:
+#   * a candidate-breaker trip in one of them holds and pulls that name's side
+#     in all of them (cand_links);
+#   * the name bid cap counts their bids together, in one NAME_BID_CAP_USD.
+# A code is one person there: 12/23 02:1xZ, 25 Democratic, 23 Republican and 14
+# state-winner codes, none in both primaries, all 14 of them a primary's.
+# Largest name then: Harris, $70.5k of primary bids, and ten state markets at
+# the $2,500 market cap add $25k at most, so the shared cap cut nothing.
+#    IMM_CAND_LINK_SERIES: the series, comma separated; "off" = each its own.
+CAND_LINK_SERIES = frozenset(
+    x for x in (p.strip().upper() for p in os.environ.get(
+        "IMM_CAND_LINK_SERIES",
+        "KXDPRESPRIMARY,KXRPRESPRIMARY,KXPRESSTATEPERSON").split(",")) if x and x != "OFF")
+
+
+def cand_links(ck: Tuple[str, str]) -> List[Tuple[str, str]]:
+    """ONE PERSON, BOTH MARKETS: the (series, name) keys of `ck`'s person
+    (cand_key_of), its own first, then every other CAND_LINK_SERIES series."""
+    if ck[0] not in CAND_LINK_SERIES:
+        return [ck]
+    return [ck] + [(s, ck[1]) for s in sorted(CAND_LINK_SERIES) if s != ck[0]]
+
 
 def cand_key_of(ticker: str) -> Optional[Tuple[str, str]]:
     """(series, name code) of a CANDIDATE market of a per-state series (see
@@ -22194,7 +22222,7 @@ _CONFIG_CODE_KNOBS = (
     # ...and its bid ceiling on state-primary bids (2026-11-19)
     "NATNOM_BID_CEIL_MODE", "NATNOM_BID_CEIL_C", "NATNOM_BID_CEIL_FRAC",
     # the presidential state fair (2026-12-22)
-    "PSP_FAIR_MODE", "PSP_TTL_SECS", "PSP_STALE_SECS",
+    "PSP_FAIR_MODE", "PSP_TTL_SECS", "PSP_STALE_SECS", "PSP_BID_MIN_C",
     # the name bid cap across a per-state series' states (2026-11-16)
     "NAME_BID_CAP_MODE", "NAME_BID_CAP_USD",
     # heightened bait mode, dry (2026-11-13)
@@ -22266,6 +22294,7 @@ _CONFIG_CODE_KNOBS = (
     "CAND_BREAKER", "CAND_MIN_CT", "CAND_HOLD_SECS", "PULL_BATCH",
     # ...its hold by the tripping fill's cash cost (2026-12-08)
     "CAND_HOLD_BY_COST", "CAND_HOLD_USD", "CAND_HOLD_MAX_SECS",
+    "CAND_LINK_SERIES",   # one person's names across series (2026-12-22)
     "PULL_TOKENS_PER_SEC", "PULL_BURST_TOKENS", "PULL_MAX_SECS",
     "CYCLE_CANCEL_BATCH",
     # fair hold pull + wave series groups (2026-11-15)
@@ -40867,6 +40896,7 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 # primaries.
 #    IMM_PSP_FAIR=on (default) / dry (logged, nothing re-priced) / off (restart)
 #    IMM_PSP_TTL_S=60, IMM_PSP_STALE_S=300
+#    IMM_PSP_BID_MIN_C=0.1 (1 = no bid when the fair's is under 1c)
 PSP_FAIR_MODE = os.environ.get("IMM_PSP_FAIR", "on").strip().lower()
 if PSP_FAIR_MODE not in ("on", "dry", "off"):
     PSP_FAIR_MODE = "on"
@@ -40877,6 +40907,9 @@ PSP_PRIMARY = {"D": "KXDPRESPRIMARY", "R": "KXRPRESPRIMARY"}    # KXDPRESPRIMARY
 PSP_NATIONAL = {"D": "KXPRESNOMD-28", "R": "KXPRESNOMR-28"}
 PSP_TTL_SECS = max(15.0, _env_float("IMM_PSP_TTL_S", 60.0))
 PSP_STALE_SECS = max(60.0, _env_float("IMM_PSP_STALE_S", 300.0))
+# (YES cents) the lowest bid the fair re-prices to, on the 0.1c grid; 1 = a
+# fair bid under 1c rests nothing, as on 12/22 before Jack's "under 1c is fine"
+PSP_BID_MIN_C = _env_float("IMM_PSP_BID_MIN_C", 0.1)
 PSP_NAMES_TTL_SECS = 6 * 3600.0
 PSP_OWN_BOOKS_MAX = 20            # source books read a pass where our order is the whole touch
 _PSP_TICKER_RE = re.compile(r"^KXPRESSTATEPERSON-([A-Z]{2})-(\d{2})-([A-Z]+)$")
@@ -40971,11 +41004,24 @@ def psp_band(ticker: str, ref: dict, px: Dict[str, Tuple[Optional[float], Option
     return out
 
 
+def psp_bid_at(q: "Quote", bound: float) -> Optional["Quote"]:
+    """A YES bid over the fair's bound, re-priced at it (pvd_clamp_at); under 1c
+    on the market's 0.1c grid, down to PSP_BID_MIN_C (Jack 2026-12-22: "under 1c
+    is fine"), None below that."""
+    out = pvd_clamp_at(q, bound)
+    if out is not None or q.book_side != "bid":
+        return out
+    new = math.floor(float(bound) * 10 + 1e-6) / 10.0
+    if not max(PSP_BID_MIN_C, 0.1) - 1e-9 <= new < 1.0:
+        return None
+    return replace(q, price_cents=0, price_exact=round(new, 2))
+
+
 def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[float],
                      own_pos: float = 0.0) -> List["Quote"]:
     """THE PRESIDENTIAL STATE FAIR on one market's rungs: a YES bid rests at
     most `lo` and a YES ask at least `hi`, re-priced at the bound
-    (pvd_clamp_at); None = that side adds nothing. The contracts that close
+    (psp_bid_at, pvd_clamp_at); None = that side adds nothing. The contracts that close
     `own_pos` (best price first) may go to the band's other end instead, and
     keep their price where that end is unknown. Rungs landing on one price
     merge; a pad past its bound drops."""
@@ -41012,7 +41058,7 @@ def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[fl
                 c = replace(q, count=k)
                 add(c if far is None else pvd_clamp_at(c, far))
             if bound is not None and int(q.count) > k:
-                add(pvd_clamp_at(replace(q, count=int(q.count) - k), bound))
+                add(psp_bid_at(replace(q, count=int(q.count) - k), bound))
     return out
 
 
@@ -41094,15 +41140,22 @@ def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[fl
 # $103,364 (3 states no bid) and Warnock (RWAR) $93,058 (2 no bid); Buttigieg and Beshear
 # had been over until their giants were listed at $1.5k.
 #
+# RAISED TO $150,000 (Jack 2026-12-22: "can raise to 150k", of the $100k), the evening
+# a person's primary and state-winner bids began to count together (CAND_LINK_SERIES).
+# Largest name at 02:25Z 12/23: Harris / Shapiro at $70.6k; largest since 12/13: $96.6k
+# (Buttigieg 12/17; the risk daemon's reads, past flat). The wave tune's name room goes
+# with it ($145k). The risk daemon's limit 5 stays at $100k / $125k: its lines are Jack's.
+#
 # Knobs:
 #   * IMM_NAME_BID_CAP: "on" (default), "dry" (logged, nothing cut), "off".
-#   * IMM_NAME_BID_CAP_USD: the cap, default 100000 (1500 from 11/16 to 11/17,
+#   * IMM_NAME_BID_CAP_USD: the cap, default 150000 (1500 from 11/16 to 11/17,
 #     5000 from 11/17 to 11/18, 13000 from 11/18 to 11/19, 20000 from 11/19 to 11/27,
-#     50000 from 11/27 to 12/04, 75000 on 12/04 until the 2028 wave's $1.5k listings).
+#     50000 from 11/27 to 12/04, 75000 on 12/04 until the 2028 wave's $1.5k listings,
+#     100000 from 12/04 to 12/22).
 NAME_BID_CAP_MODE = os.environ.get("IMM_NAME_BID_CAP", "on").strip().lower()
 if NAME_BID_CAP_MODE not in ("on", "dry", "off"):
     NAME_BID_CAP_MODE = "on"
-NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 100000.0))
+NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 150000.0))
 
 
 def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
@@ -41123,10 +41176,13 @@ def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
     escaped the cap, and so did any short market quoting more than its short.
     A trim never cuts into the part left out.
 
+    ONE PERSON, BOTH MARKETS (2026-12-22): a name's bids in every
+    CAND_LINK_SERIES series count together, in one cap.
+
     Returns (quotes, report). In the quotes, the YES bids of every
     (series, name) whose bids cost over `cap_usd` are cut to fit; every other
     quote is kept as is, in order. The report is keyed by (series, name) for
-    each capped name:
+    each capped name ("A+B" for a person bid in both series):
     {usd, kept_usd, states, kept, trimmed, off, cut_ct}."""
     def px(q: "Quote") -> float:
         return float(q.price_exact if q.price_exact is not None else q.price_cents)
@@ -41140,7 +41196,11 @@ def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
             continue
         k = cand_key_of(q.ticker)
         if k is not None:
+            if k[0] in CAND_LINK_SERIES:
+                k = ("", k[1])                      # one person: named below
             groups.setdefault(k, {}).setdefault(q.ticker, []).append(i)
+    groups = {(k if k[0] else ("+".join(sorted({series_of(t) for t in by_t})), k[1])): by_t
+              for k, by_t in groups.items()}
     # each rung's contracts left out: its market's buy-back, best price first
     free_n: Dict[int, int] = {}
     for by_t in groups.values():
@@ -47937,7 +47997,8 @@ class IncentiveMarketMaker:
         """The CANDIDATE BREAKER (CAND_BREAKER) on one of our maker fills,
         from _sweep_note_fill: a fill of CAND_MIN_CT+ on a candidate market of
         a per-state series (cand_key_of) holds that name's `side` in every
-        state of the series for cand_hold_secs (10 min per $50 of the fill's
+        state of the series, and of the person's other series (cand_links,
+        2026-12-22), for cand_hold_secs (10 min per $50 of the fill's
         cash cost, 10 min to 1 h; CAND_HOLD_BY_COST) and pulls those orders at
         once (on), or logs that it would (dry). A fill inside a trip's window
         is a `held_fill` line: it never re-trips or lengthens the hold."""
@@ -47966,12 +48027,19 @@ class IncentiveMarketMaker:
         cost = cand_fill_cost(side, px, n)
         hold_s = cand_hold_secs(side, px, n)
         until = now_ts + hold_s
-        self._cand_win[key] = until
+        links = cand_links(ck)
+        for s_l, n_l in links:
+            k_l = (s_l, n_l, side)
+            self._cand_win[k_l] = max(self._cand_win.get(k_l, 0.0), until)
+            if live:
+                self._cand_hold[k_l] = max(self._cand_hold.get(k_l, 0.0), until)
         st["trips"] += 1
         if live:
-            self._cand_hold[key] = until
             st["trips_live"] += 1
-        pull = self._cand_pull_list(ck, side, oid)
+        # the hit series' orders first, then the person's other series
+        pull = sorted(self._cand_pull_list(links, side, oid),
+                      key=lambda to: series_of(to[0]) != s)
+        across = [s] + sorted({series_of(tk) for tk, _o in pull} - {s})
         others = sorted({self._event_of(tk) for tk, _o in pull} - {ev})
         mode = "on" if live else "dry"
         self._sink("ws_cand", {
@@ -47980,25 +48048,27 @@ class IncentiveMarketMaker:
             "order_id": oid, "px": px, "count": n, "fill_ts": fts,
             "trade_id": trade_id, "hold_s": round(hold_s, 1),
             "cost_usd": round(cost, 2), "by_cost": CAND_HOLD_BY_COST,
-            "states": len(others),
+            "states": len(others), "linked": [k[0] for k in links[1:]],
             "pull": [[tk, o["order_id"], o["px"], o["rem"]] for tk, o in pull]})
         log(f"{self.tag} candidate breaker ({mode}): {t} {side.upper()} @ "
             f"{px:g}c hit ({n:g}, ${cost:,.0f} cash cost) -> "
             f"{'holding' if live else 'would hold'} "
-            f"{name} {side.upper()}s across {s} {hold_s / 60:.0f} min: "
+            f"{name} {side.upper()}s across {' + '.join(across)} {hold_s / 60:.0f} min: "
             f"{len(pull)} order(s) in {len(others)} other state(s)")
         if not live:
             return
         self._ws_pull(pull, "cand_breaker", now_ts, st, "cand")
 
-    def _cand_pull_list(self, ck: Tuple[str, str], side: str,
+    def _cand_pull_list(self, ck, side: str,
                         skip_oid: str = "") -> List[Tuple[str, dict]]:
-        """That name's `side` in every state of its series (ck = cand_key_of):
-        the cycle's resting view, plus what was placed since, which only the
-        ledger holds yet; `skip_oid` (the order just filled) left out."""
+        """That name's `side` in every state of its series (ck = cand_key_of,
+        or a list of them: cand_links): the cycle's resting view, plus what was
+        placed since, which only the ledger holds yet; `skip_oid` (the order
+        just filled) left out."""
+        cks = {ck} if isinstance(ck, tuple) else set(ck)
         pull: List[Tuple[str, dict]] = []
         for tk, lst in self._resting_view.items():
-            if cand_key_of(tk) != ck:
+            if cand_key_of(tk) not in cks:
                 continue
             pull.extend((tk, o) for o in lst
                         if o["side"] == side and o["rem"] > 0
@@ -48009,7 +48079,7 @@ class IncentiveMarketMaker:
             l_rem = float(led.get("remaining_count") or 0.0)
             if l_oid in in_view or l_oid in self._cycle_cancelled or l_rem <= 0 \
                     or str(led.get("book_side") or "") != side or not l_t \
-                    or cand_key_of(l_t) != ck \
+                    or cand_key_of(l_t) not in cks \
                     or any(o["order_id"] == l_oid
                            for o in self._resting_view.get(l_t, ())):
                 continue
@@ -65242,7 +65312,10 @@ class IncentiveMarketMaker:
                 self._cand_st, mode=CAND_BREAKER, min_ct=CAND_MIN_CT,
                 hold_min=CAND_HOLD_SECS / 60, hold_by_cost=CAND_HOLD_BY_COST,
                 hold_usd=CAND_HOLD_USD, hold_max_min=CAND_HOLD_MAX_SECS / 60,
-                held_now=sum(1 for u in self._cand_hold.values() if u > now))
+                linked=sorted(CAND_LINK_SERIES),
+                # one person's side once, whatever its series (cand_links)
+                held_now=len({(k[1] if k[0] in CAND_LINK_SERIES else k[:2], k[2])
+                              for k, u in self._cand_hold.items() if u > now}))
             # exchange-side order groups (2026-12-12)
             out["order_groups"] = dict(
                 self._og_st, on=ORDER_GROUPS, limit=ORDER_GROUP_LIMIT,
@@ -68660,7 +68733,10 @@ class IncentiveMarketMaker:
             + ("" if CAND_BREAKER == "off" else
                f" -- a maker fill of {CAND_MIN_CT:g}+ on a name in a per-state "
                f"series (KXDPRESPRIMARY-28AK-MKEL) holds that name's side in "
-               f"every state {CAND_HOLD_SECS / 60:g} min"
+               f"every state"
+               + (" (one person across " + " + ".join(sorted(CAND_LINK_SERIES))
+                  + ", 2026-12-22)" if len(CAND_LINK_SERIES) > 1 else "")
+               + f" {CAND_HOLD_SECS / 60:g} min"
                + (f" per ${CAND_HOLD_USD:g} of the fill's cash cost (that "
                   f"at least), up to {CAND_HOLD_MAX_SECS / 60:g} min (2026-12-08)"
                   if CAND_HOLD_BY_COST and CAND_HOLD_USD > 0 else "")
@@ -69155,12 +69231,16 @@ class IncentiveMarketMaker:
             + (f" -- a {PSP_SERIES} YES bid rests at most the lower, a YES ask at least the "
                f"higher, of the person's state primary and national nominee prices x their "
                f"party's price in the state (read every {PSP_TTL_SECS:g}s, nothing new rests "
-               f"on a read over {PSP_STALE_SECS:g}s old); a close may go to the other end"
+               f"on a read over {PSP_STALE_SECS:g}s old); a close may go to the other end; "
+               f"a fair bid under 1c rests down to {PSP_BID_MIN_C:g}c"
                + ("" if PSP_FAIR_MODE == "on" else " (dry: logged, nothing re-priced)")
                if PSP_FAIR_MODE in ("on", "dry") else " (IMM_PSP_FAIR=off)"))
         log(f"name bid cap (2026-11-16): {NAME_BID_CAP_MODE}"
             + (f" -- a candidate's YES bids across a per-state series' states (KXDPRESPRIMARY-"
-               f"28AK-MKEL shape) cost at most ${NAME_BID_CAP_USD:,.0f}; over it the states "
+               f"28AK-MKEL shape"
+               + ("; one person's bids in " + " + ".join(sorted(CAND_LINK_SERIES))
+                  + " count together" if len(CAND_LINK_SERIES) > 1 else "")
+               + f") cost at most ${NAME_BID_CAP_USD:,.0f}; over it the states "
                f"with the best modeled reward per $ keep theirs, the boundary state is "
                f"trimmed from its deepest rung, the rest rest no bid; a short-YES market's "
                f"bids left out up to its short, past flat they count (2026-12-05); asks "
