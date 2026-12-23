@@ -61,7 +61,7 @@ each a warning email since Jack's 12/11 rule):
   2 resting order cost / (cash + Kalshi position value)        16x / 20x
   3 maker fill cost in any 5 minutes                          $10k / $30k
   4 the IMM's heartbeat older than 10 min with IMM orders resting      10 min (TRIP only)
-  5 resting YES bids per name, past flat (below)              $100k / $125k
+  5 resting YES bids per name, past flat (below)              $155k / $175k
   6 resting $ per event                                       $75k / $100k
       KXFRENCHPRES-27 (at market by design)                   $200k / $250k
       the raised-cap ladder series (LADDER_CAP_SERIES, below) $200k / $250k
@@ -92,7 +92,9 @@ the worst read $134,261 against the $125,000 line, while the bot's cap held its 
 The positions are Kalshi's (the daemon's own read), else the bot's own (imm_state.json
 own_pos); with neither, the gross count stands. The gross figure stays in the line's src
 block (imm_sink_gross, kalshi_account_gross), and src.positions says which positions
-netted it.
+netted it. The lines moved from $100k / $125k to $155k / $175k on 12/23 (Jack: "Do all"): the
+bot's cap is $150k a name since 12/22 (IMM_NAME_BID_CAP_USD), so the old trip sat inside what
+the cap allows; a warning now means a name is past the cap.
 
 SOURCES.
   The IMM's own sinks (no key needed): orders_<UTC day>.jsonl and fills_<UTC day>.jsonl in
@@ -237,9 +239,10 @@ LIMITS: Dict[str, Dict[str, Any]] = {
         "basis": "the bot's orders rest unattended until Kalshi's 30-min expiry: the email says so in ~10 min"},
     "5_name_bids": {
         "measure": "resting YES bid cost per name (cand_key_of)",
-        "warn": 100000.0, "trip": 125000.0, "action": TRIP_EMAIL,
+        "warn": 155000.0, "trip": 175000.0, "action": TRIP_EMAIL,
         "needs_key": False,
-        "basis": "30 days: largest name p99 $83.7k, max $101.0k (the bot's $100k cap binding)"},
+        "basis": "30 days: largest name p99 $83.7k, max $101.0k (the bot's cap then $100k); "
+                 "the cap is $150k since 12/22, so warn and trip sit just past it"},
     "6_event_resting": {
         "measure": "resting cost per event, both sides",
         "warn": 75000.0, "trip": 100000.0,

@@ -657,7 +657,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(D.lines_for(L, "KXUSDCADEVENT-23DEC261100"), (200000.0, 250000.0))
         self.assertEqual(D.lines_for(L, "KXGOLDEVENT-26NOV1517"), (75000.0, 100000.0))
         self.assertEqual(D.lines_for(L, "KXEURUSD-26DEC2117"), (75000.0, 100000.0))     # not the event ladder
-        self.assertEqual(D.lines_for(D.LIMITS["5_name_bids"], "WMOO"), (100000.0, 125000.0))
+        self.assertEqual(D.lines_for(D.LIMITS["5_name_bids"], "WMOO"), (155000.0, 175000.0))
 
     def test_the_ladder_list_is_the_bots_own_raised_cap_list(self):
         """The list goes stale the day a cap is raised on a series it does not name (the 12/19
@@ -679,7 +679,7 @@ class DaemonTests(unittest.TestCase):
 
     def test_a_warn_email_on_a_fresh_crossing_at_most_once_per_et_day_per_key(self):
         b = self.box
-        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])   # $110k
+        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 320000)])   # $160k
         d = b.daemon()
         self.assertIn("WARN email", d.read()["limits"]["5_name_bids"]["would"])
         b.now += 300
@@ -689,7 +689,7 @@ class DaemonTests(unittest.TestCase):
         # the next ET day, still over (a new order, the first expired): no email day after day
         b.now = datetime(2026, 12, 10, 0, 5, tzinfo=ET).timestamp()
         b.heartbeat(b.now - 5)
-        b.sink("orders", [place(b.now - 60, "n2", "KXDPRESPRIMARY-28AK-WMOO", "bid", 50, 220000)])
+        b.sink("orders", [place(b.now - 60, "n2", "KXDPRESPRIMARY-28AK-WMOO", "bid", 50, 320000)])
         line = d.read()
         self.assertEqual((line["limits"]["5_name_bids"]["state"], line["limits"]["5_name_bids"]["would"]),
                          ("warn", None))
@@ -697,14 +697,14 @@ class DaemonTests(unittest.TestCase):
         b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=100)])
         b.now += 300
         self.assertEqual(d.read()["limits"]["5_name_bids"]["state"], "ok")
-        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=220000)])
+        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=320000)])
         b.now += 300
         self.assertIn("WARN email", d.read()["limits"]["5_name_bids"]["would"])
         # and again the same ET day: under, over -> not twice a day
         b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=100)])
         b.now += 300
         d.read()
-        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=220000)])
+        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=320000)])
         b.now += 300
         self.assertIsNone(d.read()["limits"]["5_name_bids"]["would"])
 
@@ -741,7 +741,7 @@ class DaemonTests(unittest.TestCase):
 
     def test_the_first_read_on_the_rule_counts_what_mailed_today_as_over(self):
         b = self.box
-        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])
+        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 320000)])
         d = b.daemon()
         d.state["limits"] = {"5_name_bids": {"warned": {"WMOO": "2026-12-09"}}}    # an older state
         self.assertIsNone(d.read()["limits"]["5_name_bids"]["would"])
@@ -771,7 +771,7 @@ class DaemonTests(unittest.TestCase):
     def test_a_failed_send_is_queued_and_retried_and_the_off_switch_drops(self):
         b = self.box
         b.send_rc = 1
-        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])
+        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 320000)])
         d = b.daemon()
         line = D.run_once(d)
         self.assertEqual((line["email"]["sent"], line["email"]["queued"], line["email"]["why"]), (False, 1, "SMTP down"))
@@ -913,7 +913,7 @@ class DaemonTests(unittest.TestCase):
         k = FakeKalshi()
         k.resp["/portfolio/orders"] = {"orders": [
             k_order("KXFOO-26DEC-T1", "bid", 50, 6_400_000),                                  # $3.2M
-            k_order("KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 230000, coid="crypto-1"),          # $115k
+            k_order("KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 320000, coid="crypto-1"),          # $160k
             k_order("KXFOO-26DEC-T2", "ask", 90, 10, coid="imm-a-2"),
             {"order_id": "bad", "ticker": "KXFOO-26DEC-T3", "side": "no", "action": "sell",
              "price_dollars": "0.5", "remaining_count_fp": "5"}]}
@@ -927,11 +927,11 @@ class DaemonTests(unittest.TestCase):
                          ("ok", 0.0, 110000.0, False))
         m2 = lim["2_resting_ratio"]
         # a warn at the 12/19 levels (28x / 34x); the 12/11 levels (16x / 20x) warned at $1.8M here
-        self.assertEqual((m2["state"], m2["value"], m2["unparsed"]), ("warn", 30.136, 1))
+        self.assertEqual((m2["state"], m2["value"], m2["unparsed"]), ("warn", 30.545, 1))
         self.assertEqual((lim["3_fill_burst_5m"]["state"], lim["3_fill_burst_5m"]["src"]["kalshi_account"]),
                          ("warn", 16000.0))
         self.assertEqual((lim["4_dead_bot"]["orders_resting"], lim["4_dead_bot"]["orders_src"]), (2, "kalshi"))
-        self.assertEqual((lim["5_name_bids"]["state"], lim["5_name_bids"]["value"]), ("warn", 115000.0))
+        self.assertEqual((lim["5_name_bids"]["state"], lim["5_name_bids"]["value"]), ("warn", 160000.0))
         self.assertEqual(lim["8_venue"]["state"], "ok")
         self.assertEqual(lim["2_resting_ratio"]["would"],
                          "re-read to confirm the WARN (the balance lag: 2 reads >= 240 s apart)")
@@ -970,23 +970,23 @@ class DaemonTests(unittest.TestCase):
         b.heartbeat(b.now - 5)
         k = FakeKalshi()
         k.resp["/portfolio/orders"] = {"orders": [
-            k_order("KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 230000)]}                         # $115k gross
+            k_order("KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 320000)]}                         # $160k gross
         k.resp["/portfolio/positions"] = {"market_positions": [
             {"ticker": "KXDPRESPRIMARY-28AL-WMOO", "position": -100000}]}
         d = b.daemon(getter=k, key="ok")
         m = d.read()["limits"]["5_name_bids"]
-        self.assertEqual((m["state"], m["key"], m["value"]), ("ok", "WMOO", 65000.0))   # 130k past flat x 50c
+        self.assertEqual((m["state"], m["key"], m["value"]), ("ok", "WMOO", 110000.0))  # 220k past flat x 50c
         self.assertEqual((m["src"]["positions"], m["src"]["kalshi_account_gross"], m["src"]["kalshi_account"]),
-                         ("kalshi_account", [["WMOO", 115000.0]], [["WMOO", 65000.0]]))
+                         ("kalshi_account", [["WMOO", 160000.0]], [["WMOO", 110000.0]]))
         # flat or long: every bid counts, as before
         k.resp["/portfolio/positions"] = {"market_positions": [
             {"ticker": "KXDPRESPRIMARY-28AL-WMOO", "position": 5000}]}
         b.now += 300
         m = d.read()["limits"]["5_name_bids"]
-        self.assertEqual((m["state"], m["value"]), ("warn", 115000.0))
+        self.assertEqual((m["state"], m["value"]), ("warn", 160000.0))
         # the positions unread: the bot's own (imm_state own_pos), else the gross
         k.fail = {"/portfolio/positions"}
-        b.state({"KXDPRESPRIMARY-28AL-WMOO": -230000}, {})
+        b.state({"KXDPRESPRIMARY-28AL-WMOO": -320000}, {})
         b.now += 300
         m = d.read()["limits"]["5_name_bids"]
         self.assertEqual((m["src"]["positions"], m["value"]), ("imm_state", None))     # all a buy-back
@@ -994,7 +994,7 @@ class DaemonTests(unittest.TestCase):
         os.remove(os.path.join(b.imm, "imm_state.json"))
         b.now += 300
         m = d.read()["limits"]["5_name_bids"]
-        self.assertEqual((m["src"]["positions"], m["value"], m["state"]), ("none: gross", 115000.0, "warn"))
+        self.assertEqual((m["src"]["positions"], m["value"], m["state"]), ("none: gross", 160000.0, "warn"))
         self.assertNotIn("kalshi_account_gross", m["src"])
 
     def test_limit5_net_on_the_sink_book_and_best_price_first(self):
@@ -1128,7 +1128,7 @@ class IndependenceTests(unittest.TestCase):
         self.assertEqual((L["3_fill_burst_5m"]["warn"], L["3_fill_burst_5m"]["trip"],
                           L["3_fill_burst_5m"]["window_s"]), (10000.0, 30000.0, 300.0))
         self.assertEqual((L["4_dead_bot"]["warn"], L["4_dead_bot"]["trip"]), (None, 600.0))
-        self.assertEqual((L["5_name_bids"]["warn"], L["5_name_bids"]["trip"]), (100000.0, 125000.0))
+        self.assertEqual((L["5_name_bids"]["warn"], L["5_name_bids"]["trip"]), (155000.0, 175000.0))
         self.assertEqual((L["6_event_resting"]["warn"], L["6_event_resting"]["trip"],
                           L["6_event_resting"]["by_key"]), (75000.0, 100000.0,
                                                             {"KXFRENCHPRES-27": [200000.0, 250000.0]}))
