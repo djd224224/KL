@@ -150,6 +150,12 @@ RESTART_SCRIPT = "restart_imm.ps1"
 # THE LAUNCHER IT COULD NOT STOP (2026-12-17): restart_imm.ps1's $ExitNeedsElevation -- its -Task
 # run could not stop the task's launcher from this shell and touched nothing
 RESTART_NEEDS_ELEVATION = 5
+# A LAUNCHER RESTART HAS A WAY BACK (Jack 2026-12-22: "always have a backup option if the plan
+# doesnt work as planned ... e.g. return to the old bot code"): it runs through imm_restart_guard.py,
+# which puts the code that was running back when the bot does not quote on the new one. Its exits:
+GUARD_SCRIPT = "imm_restart_guard.py"
+GUARD_REFUSED, GUARD_WENT_BACK, GUARD_DOWN = 3, 4, 6
+GUARD_MAX_S = 2 * 3600        # two restarts and two waits, each at its longest, are about 65 min
 BOT_MODULES_FILE = "bot_modules.json"   # THE BOT SAYS WHAT IT LOADED (incentive_mm.py writes it)
 REMOTE, BRANCH = "origin", "main"
 
@@ -541,6 +547,16 @@ def run_restart_script(repo: str, task: bool, out: Out) -> int:
     if not os.path.isfile(script):
         out(f"no {RESTART_SCRIPT} in {repo}: restart the bot by hand")
         return 1
+    guard = os.path.join(repo, GUARD_SCRIPT)
+    if task and os.path.isfile(guard):
+        out(f"restarting through {GUARD_SCRIPT} (it puts the running code back if the bot does not "
+            f"quote on the new one)")
+        r = _run([sys.executable, guard, "run"], cwd=repo, timeout=GUARD_MAX_S)
+        for ln in (r.stdout or "").strip().splitlines()[-8:]:
+            out(f"  {ln}")
+        if r.returncode != GUARD_REFUSED:
+            return r.returncode
+        out("the guard refused before touching anything: restarting without it")
     args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
     if task:
         args.append("-Task")
@@ -566,6 +582,13 @@ def restart_problem(repo: str, task: bool, rc: int) -> str:
                 "touched nothing -- the task was not stopped and no bot was asked to hand over; "
                 "the bot runs on under the launcher's OLD env. Run this from an ELEVATED "
                 f"PowerShell: {elevated_restart_command(repo)}")
+    if task and rc == GUARD_WENT_BACK:
+        return ("the landing is on main but NOT LIVE: the bot did not quote on it, so "
+                f"{GUARD_SCRIPT} put the code that ran before back on disk and the bot quotes on that. "
+                "The files put back are uncommitted: commit the revert, then find out why")
+    if task and rc == GUARD_DOWN:
+        return ("THE BOT IS NOT QUOTING: not on this landing, and not on the code that ran before it, "
+                f"which {GUARD_SCRIPT} put back. Read run-logs/incentive-mm/restart-guard.log now")
     return f"{RESTART_SCRIPT} exited {rc}"
 
 

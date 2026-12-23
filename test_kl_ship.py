@@ -508,6 +508,45 @@ class LandTests(Base):
         self.assertIn(f"next: the elevated restart above, then python kl_ship.py watch {sha[:7]}", text)
         self.assertNotIn(f"next: python kl_ship.py watch {sha[:7]}", text)
 
+    # A LAUNCHER RESTART HAS A WAY BACK (2026-12-22): imm_restart_guard.py runs it
+
+    def run_script(self, task, guard_rc, guard=True):
+        for name in [kl_ship.RESTART_SCRIPT] + ([kl_ship.GUARD_SCRIPT] if guard else []):
+            with open(os.path.join(self.repo.live, name), "w") as f:
+                f.write("x")
+        ran = []
+
+        def fake(args, cwd=None, timeout=0):
+            ran.append(os.path.basename(args[1]) if args[0] == sys.executable else "restart_imm")
+            rc = guard_rc if ran[-1] == kl_ship.GUARD_SCRIPT else 0
+            return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
+        with mock.patch.object(kl_ship, "_run", fake):
+            return kl_ship.run_restart_script(self.repo.live, task, self.out), ran
+
+    def test_a_launcher_restart_goes_through_the_guard_and_the_code_restart_does_not(self):
+        self.assertEqual(self.run_script(True, 0), (0, [kl_ship.GUARD_SCRIPT]))
+        self.assertEqual(self.run_script(True, kl_ship.GUARD_WENT_BACK), (4, [kl_ship.GUARD_SCRIPT]))
+        self.assertEqual(self.run_script(False, 0), (0, ["restart_imm"]))
+
+    def test_a_guard_that_refuses_or_is_missing_leaves_the_plain_restart(self):
+        self.assertEqual(self.run_script(True, kl_ship.GUARD_REFUSED),
+                         (0, [kl_ship.GUARD_SCRIPT, "restart_imm"]))
+        os.remove(os.path.join(self.repo.live, kl_ship.GUARD_SCRIPT))
+        self.assertEqual(self.run_script(True, 0, guard=False), (0, ["restart_imm"]))
+
+    def test_a_landing_the_guard_took_back_is_not_called_live(self):
+        for rc, said in ((kl_ship.GUARD_WENT_BACK, "NOT LIVE"), (kl_ship.GUARD_DOWN, "NOT QUOTING")):
+            self.runner_rc = rc
+            sha = self.repo.change({"run_incentive_mm.ps1": f"$env:IMM_X = '{rc}'\n"})
+            self.assertEqual(self.land(sha), kl_ship.EXIT_FAILED)
+            self.assertIn(said, self.rows()[-1]["problems"][0])
+
+    def test_the_guards_exit_codes_are_the_ones_it_uses(self):
+        import imm_restart_guard as g
+        self.assertEqual((g.REFUSED, g.OLD, g.DOWN, g.NEEDS_ELEVATION),
+                         (kl_ship.GUARD_REFUSED, kl_ship.GUARD_WENT_BACK, kl_ship.GUARD_DOWN,
+                          kl_ship.RESTART_NEEDS_ELEVATION))
+
     def test_exit_5_from_the_python_restart_is_an_ordinary_failure(self):
         self.runner_rc = kl_ship.RESTART_NEEDS_ELEVATION
         sha = self.repo.change({"imm_helper.py": "Y = 3\n"})
