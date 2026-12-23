@@ -3145,6 +3145,12 @@ GUARD_WHY = {
 }
 
 
+# THE CANDIDATE UNWIND (2026-12-23): the bot is net short this person across the states, so no ask
+# rests on the name, and where the book stands over the national bid ceiling its bid cannot earn
+PERSON_UNWIND_WHY = ("the bot is buying this candidate back across the states: no asks, and its bid is "
+                     "held under the national price's ceiling")
+
+
 def latest_guard(tickers, now: datetime) -> dict:
     """{ticker: the guard standing it aside now, or None once cleared} from the
     bot's guard_skips sinks (today's, then yesterday's for the rest)."""
@@ -3286,6 +3292,8 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
         if holds is None:
             holds = {**fair_holds(nts), **active_holds(_st, nts)}
     legacy = legacy_series()
+    from pvd_wave_tune import person_unwinding, person_unwound
+    bought_back = person_unwinding(os.path.join(INC, "corr_groups.json"), now)
     aged = {}
     for t, e in live.items():
         # judged from the latest of its period start, its listing and its stamp: a market a
@@ -3367,6 +3375,8 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
                 why, kind = hold_why(hold), HOLD_KIND
             elif g:
                 why, kind = GUARD_WHY.get(g, f"the bot's {g} guard"), "bot"
+            elif person_unwound(t, bought_back):
+                why, kind = PERSON_UNWIND_WHY, "bot"
             elif dec and dec != "selected":
                 why, kind = SELECTION_WHY.get(dec, f"selection: {dec}"), "bot"
             elif dec == "selected":

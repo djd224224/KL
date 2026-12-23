@@ -30057,6 +30057,123 @@ class TestCorrGroups(unittest.TestCase):
         self.assertGreater(self._size(bot, "ask"), 0)
         self.assertLessEqual(self._size(bot, "ask"), 10)
 
+    # -- THE CANDIDATE UNWIND (PERSON_UNWIND_MODE, 2026-12-23) -----------------
+    def _run_person(self, held, cap=400.0, mode="on", active=(), own=None, cycles=1, ready=True,
+                    then=None):
+        """Cycles with the test market and the held one in one person's group; `then` = the held
+        position before the last cycle."""
+        real, lines = imm.corr_groups, []
+
+        def fake(t):
+            if t.startswith(("KXGOOD-99DEC31-", "KXHELDG-99DEC31-")):
+                return (("person:2099:TST", 1),)
+            return real(t)
+        with mock.patch.object(imm, "corr_groups", fake), \
+                mock.patch.dict(imm.CORR_KINDS, {"person": (100.0, cap)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}), \
+                mock.patch.object(imm, "CORR_GROUPS_MODE", "on"), \
+                mock.patch.object(imm, "PERSON_UNWIND_MODE", mode), \
+                mock.patch.object(imm, "PERSON_UNWIND_FRAC", 0.5), \
+                mock.patch.object(imm, "log", lines.append):
+            bot = self._bot(held)
+            bot._person_unwind = frozenset(active)
+            bot._corr_marks_ready = ready
+            if own:
+                bot.pnl.pos[self.G], bot.pnl.avg[self.G] = own, 50.0
+                bot.client.positions[self.G] = own
+            for i in range(cycles):
+                if then is not None and i == cycles - 1:
+                    bot.pnl.pos[self.HELD] = then
+                    bot.client.positions[self.HELD] = then
+                bot.run_cycle()
+        return bot, lines
+
+    def _asks(self, bot):       # pads too: no ask of any kind
+        return [o for o in bot.state.sim_orders.values()
+                if o.get("ticker") == self.G and o["book_side"] == "ask"]
+
+    def test_a_person_far_net_short_rests_no_asks_and_bids_on(self):
+        # short 600 at 50c elsewhere: $300 lost if that person wins, over half the $400 cap
+        # (and under the cap: the group itself holds nothing back)
+        bot, lines = self._run_person(-600.0)
+        self.assertEqual(bot._person_unwind, frozenset({"person:2099:TST"}))
+        self.assertEqual(bot._corr_blocked, set())
+        self.assertEqual(self._asks(bot), [])
+        self.assertGreater(self._size(bot, "bid"), 0)
+        self.assertTrue(any("candidate unwind person:2099:TST: net short 600 in 1 market(s), $300 lost if "
+                            "TST rises, at or over $200 (50% of its $400 cap)" in x
+                            and "its bids keep the normal national ceiling" in x for x in lines), lines)
+        with open(os.path.join(imm.STATUS_DIR, imm.CORR_STATUS_FILE), encoding="utf-8") as f:
+            self.assertIs(json.load(f)["groups"]["person:2099:TST"]["unwinding"], True)
+
+    def test_a_smaller_short_dry_and_off_leave_both_sides(self):
+        for kw in (dict(held=-300.0), dict(held=-600.0, mode="dry"), dict(held=-600.0, mode="off"),
+                   dict(held=600.0)):                        # $150 lost; a long is no short
+            bot, lines = self._run_person(**kw)
+            self.assertGreater(self._size(bot, "ask"), 0, kw)
+            self.assertGreater(self._size(bot, "bid"), 0, kw)
+            self.assertEqual(any("candidate unwind (dry) person:2099:TST" in x for x in lines),
+                             kw.get("mode") == "dry", kw)
+            self.assertFalse(any("candidate unwind person" in x for x in lines), kw)
+
+    def test_it_stays_on_under_its_start_line_and_ends_when_the_short_is_gone(self):
+        # still short 100 ($50, far under the $200 line): on; net flat: both sides again
+        bot, _l = self._run_person(-600.0, cycles=2, then=-100.0)
+        self.assertEqual(bot._person_unwind, frozenset({"person:2099:TST"}))
+        self.assertEqual(self._asks(bot), [])
+        bot, lines = self._run_person(-600.0, cycles=2, then=0.0)
+        self.assertEqual(bot._person_unwind, frozenset())
+        self.assertGreater(self._size(bot, "ask"), 0)
+        self.assertTrue(any("candidate unwind person:2099:TST: ended" in x for x in lines), lines)
+        # never started: the same small short changes nothing
+        bot, _l = self._run_person(-100.0)
+        self.assertGreater(self._size(bot, "ask"), 0)
+
+    def test_a_long_in_one_state_rests_no_ask_either_and_keeps_its_bid(self):
+        # long 20 here, short 600 elsewhere: its close would add to the net short
+        bot, _l = self._run_person(-600.0, own=20.0)
+        self.assertEqual(self._asks(bot), [])
+        self.assertGreater(self._size(bot, "bid"), 0)
+
+    def test_it_outlives_a_restart(self):
+        # restored from the state file, on before the run's first marks are read
+        bot, _l = self._run_person(-600.0)
+        saved = json.loads(json.dumps(bot._guard_holds_payload()))
+        self.assertEqual(saved["person_unwind"], ["person:2099:TST"])
+        _clean_persist()
+        new = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.assertEqual(new._person_unwind, frozenset())
+        new._restore_guard_holds(dict(saved, person_unwind=["person:2099:TST", "rain:2099-12", 7]))
+        self.assertEqual(new._person_unwind, frozenset({"person:2099:TST"}))
+        new2 = IncentiveMarketMaker(client=FakeClient(), live=False)
+        new2._restore_guard_holds({"person_unwind": "junk"})
+        self.assertEqual(new2._person_unwind, frozenset())
+        bot, _l = self._run_person(-100.0, active=["person:2099:TST"], ready=False)
+        self.assertEqual(self._asks(bot), [])
+
+    def test_person_unwind_next(self):
+        k, j = "person:2028:RDES", "person:2028:JSHA"
+        st = lambda up, net: {"up": up, "down": 0.0, "net": net, "n": 1}
+        nx = imm.person_unwind_next
+        with mock.patch.dict(imm.CORR_KINDS, {"person": (100.0, 7500.0)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            # DeSantis on 12/23: -$6,980 if he wins, short 8,710
+            self.assertEqual(nx((), {k: st(-6979.57, -8709.8), j: st(4187.0, 4427.0)}, 0.5), {k})
+            self.assertEqual(nx((), {k: st(-3749.0, -4700.0)}, 0.5), frozenset())
+            self.assertEqual(nx((), {k: st(-3750.0, -4700.0)}, 0.5), {k})
+            self.assertEqual(nx({k}, {k: st(-80.0, -100.0)}, 0.5), {k})
+            self.assertEqual(nx({k}, {k: st(-0.6, -0.8)}, 0.5), frozenset())     # under one contract
+            self.assertEqual(nx({k}, {k: st(400.0, 500.0)}, 0.5), frozenset())
+            self.assertEqual(nx({k}, {}, 0.5), frozenset())
+            self.assertEqual(nx((), {k: st(-6979.0, -8709.0)}, 0.0), frozenset())  # 0 = none starts
+            self.assertEqual(nx((), {"party:2028": st(-4900.0, -9000.0)}, 0.5), frozenset())
+            with mock.patch.object(imm, "CORR_GROUP_CAPS", {k: 0.0}):
+                self.assertEqual(nx({k}, {k: st(-6979.0, -8709.0)}, 0.5), frozenset())
+        self.assertEqual(imm.person_key_of("KXRPRESPRIMARY-28FL-RDES"), k)
+        self.assertEqual(imm.person_key_of("KXPRESSTATEPERSON-FL-28-RDES"), k)
+        self.assertIsNone(imm.person_key_of("KXPRESSTATE-FL-28-R"))
+        self.assertIsNone(imm.person_key_of("KXRAINNYCM-26DEC-9"))
+
     def test_a_fresh_run_arms_after_its_first_mark_refresh(self):
         # cycle 1 of a run has no marks for held markets it does not quote, so
         # it cuts nothing; its mark refresh arms the gate for cycle 2
@@ -58343,6 +58460,25 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         later = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         newer = {"bid_max": 49, "ask_min": 51, "size": 200, "wave_added": later}
         self.assertEqual(run(300.0, 40.0, entry=newer)[0], [("ask", 51, 300.0)])
+        # THE CANDIDATE UNWIND (2026-12-23): on a person bought back across the states a long
+        # 300 is not unwound (its ask would add to the net short): its bid rests, up to its
+        # long limit; a short 300 rests its bid at the full size, and no ask
+        real_g, key = imm.corr_groups, "person:2099:TST"
+        other = "KXHELDG-99DEC31-P1"
+
+        def person(tk):
+            return ((key, 1),) if tk in (self.T, other) else real_g(tk)
+        with mock.patch.object(imm, "corr_groups", person), \
+                mock.patch.object(imm, "PERSON_UNWIND_MODE", "on"), \
+                mock.patch.object(IncentiveMarketMaker, "_person_unwind", frozenset({key})):
+            roomy = dict(newer, size=100, bid_size=400, ask_size=400)
+            got = run(300.0, 40.0, entry=roomy, usual=(49.0, 51.0))[0]
+            self.assertEqual([x[0] for x in got], ["bid"], got)
+            cheap = ("0.2000", "0.2100", {"yes_dollars": [["0.19", "500"], ["0.20", "600"]],
+                                          "no_dollars": [["0.79", "1200"]]})
+            low = dict(roomy, bid_max=21, ask_min=20)
+            self.assertEqual(run(-300.0, 14.0, book=cheap, entry=low, usual=(20.0, 21.0))[0],
+                             [("bid", 20, 400.0)])
         self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0), ("bid", 49, 50.0)])
         self.assertEqual({s for s, _p, _n in run(40.0, 40.0, entry=newer)[0]}, {"bid", "ask"})
 
@@ -61955,6 +62091,31 @@ class TestNationalNomineeBidCeilingLowerOf(unittest.TestCase):
             self.assertTrue(any(
                 f"1,700 past flat re-priced at 1.96c ({self.NAT}-TMAS ask 1.4c the lower of "
                 f"x1.4 and +3c)" in s for s in lines), lines)
+        finally:
+            for p in reversed(ps):
+                p.stop()
+
+    def test_the_candidate_unwind_keeps_the_same_ceiling(self):
+        # Jack 2026-12-23, of a wider one: "no use the same caps as normal, like the lower of 40%
+        # or 3c". DeSantis' national ask 12c: 15c, bought back or not; only a state's own
+        # buy-back goes past it, up to that state's short
+        q = imm.Quote
+        t = f"{self.SER}-28IN-RDES"
+        meta = types.SimpleNamespace(series=self.SER)
+        ps = self._patch() + [mock.patch.object(imm, "PERSON_UNWIND_MODE", "on")]
+        for p in ps:
+            p.start()
+        try:
+            bot, now = self._bot()
+            bot._natnom_names[self.SER]["RDES"] = "rondesantis"
+            bot._natnom_px[self.SER]["rondesantis"] = (f"{self.NAT}-RDS", 11.0)
+            bot._natnom_ask[self.SER]["rondesantis"] = (f"{self.NAT}-RDS", 12.0)
+            for keys in ((), ("person:2028:RDES",)):
+                bot._person_unwind = frozenset(keys)
+                for pos, want in ((0.0, [(15, 2500)]), (450.0, [(15, 2500)]),
+                                  (-300.0, [(15, 2200), (20, 300)])):
+                    out = bot._natnom_floor(t, meta, [q(t, "bid", 20, 2500)], now, own_pos=pos)
+                    self.assertEqual(sorted((x.price_cents, x.count) for x in out), want, (keys, pos))
         finally:
             for p in reversed(ps):
                 p.stop()

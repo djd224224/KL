@@ -776,6 +776,29 @@ class DarkcheckTests(unittest.TestCase):
         args.update(kw)
         return pw.dark_scan(a, pw.load(), **args)
 
+    def test_a_candidate_the_bot_buys_back_is_its_own_reason(self):
+        # THE CANDIDATE UNWIND (2026-12-23): 16 flat DeSantis states rest nothing while he is bought
+        # back (no asks, the bid under a 15c ceiling in a 20c book): the bot's decision, not a mystery
+        p = os.path.join(INC, "corr_groups.json")
+        L = json.load(open(pw.LIST, encoding="utf-8"))
+        stop, on = self.z(-48), self.z(1)
+        for t in ("KXRPRESPRIMARY-28TX-RDES", "KXRPRESPRIMARY-28TX-JDV"):
+            L["markets"][t] = {"stop": stop, "period_start": self.z(2), "wave_added": on}
+        json.dump(L, open(pw.LIST, "w", encoding="utf-8"))
+        sel = {"KXRPRESPRIMARY-28TX-RDES": "selected", "KXRPRESPRIMARY-28TX-JDV": "selected"}
+        kinds = lambda: {r["ticker"][-4:]: (r["kind"], r["reason"]) for r in self.scan(selection=sel)["dark_rows"]
+                         if r["ticker"] in sel}
+        self.assertEqual({k for k, _w in kinds().values()}, {"unexplained"})
+        try:
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump({"generated_at": self.now.isoformat(),
+                           "groups": {"person:2028:RDES": {"unwinding": True}, "person:2028:JDV": {}}}, fh)
+            got = kinds()
+        finally:
+            os.remove(p)
+        self.assertEqual(got["RDES"], ("bot", pw.PERSON_UNWIND_WHY))
+        self.assertEqual(got["-JDV"][0], "unexplained")
+
     def test_it_sorts_every_listed_market_and_names_the_reason(self):
         res = self.scan()
         self.assertIsNone(res["deferred"])

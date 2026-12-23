@@ -127,7 +127,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import pytz
@@ -4384,6 +4384,36 @@ def _parse_corr_group_caps(spec: str) -> Dict[str, float]:
 
 
 CORR_GROUP_CAPS = _parse_corr_group_caps(os.environ.get("IMM_CORR_GROUP_CAPS", ""))
+# THE CANDIDATE UNWIND (Jack 2026-12-23: "For desantis, shouldn't I be placing orders in the
+# direction that unwinds the 7.5k at risk and beyond?", then "Yes" to "the bot bids the market
+# price on DeSantis in every state and rests no DeSantis asks until the short is gone", then
+# "It still Needs a cap though, based on the national price", and of a wider one (x1.75 / +8c)
+# built for it: "no use the same caps as normal, like the lower of 40% or 3c").
+#   * Why: the bot was net short 8,710 DeSantis YES over 32 state primaries (sold 11/16 at
+#     ~13c; -$6,980 if he sweeps, on a $7,500 cap), while every state was judged alone: in 17
+#     flat states $8,155 of asks ADDED to the short.
+#   * The rule: once a person's group (person:<cycle>:<CODE>) is net SHORT and would lose
+#     PERSON_UNWIND_FRAC of its cap ($3,750 of $7,500) if that person wins, and until the net
+#     short is gone (its signed contracts back at 0: it does not end when the loss merely
+#     falls under the line), in every market of that person:
+#       - no YES ask rests, a long's close included (it would add to the net short);
+#       - its YES bids rest under THE NATIONAL NOMINEE BID CEILING as ever (the lower of x1.4
+#         and +3c over the national ask), a state's own buy-back keeping its price up to that
+#         state's short, as before;
+#       - a state we are LONG bids on like a flat one: no waves' unwind, no inventory skew
+#         on its bid (its position cap, the event's room and the group's room still hold it).
+#   * What else stops a bid: the candidate breaker (a 200+ fill holds the name's bids in every
+#     state 10-60 min), the series' order group (5,000 contracts), the national flow
+#     stand-down, the $2,500 market cap, the name bid cap, the add clamp / off-usual size.
+#   * Past flat both sides come back at the next cycle.
+#   * It outlives a restart (the state file's "person_unwind"), and corr_groups.json marks the
+#     group "unwinding", which pvd_wave_tune reads to size those bids to the $1 floor.
+# Knobs: IMM_PERSON_UNWIND=on (default) / dry (logged, nothing changed) / off;
+# IMM_PERSON_UNWIND_FRAC (0.5). It needs IMM_CORR_GROUPS on or dry (the group's stress).
+PERSON_UNWIND_MODE = os.environ.get("IMM_PERSON_UNWIND", "on").strip().lower()
+if PERSON_UNWIND_MODE not in ("on", "dry", "off"):
+    PERSON_UNWIND_MODE = "on"
+PERSON_UNWIND_FRAC = max(0.0, _env_float("IMM_PERSON_UNWIND_FRAC", 0.5))
 CORR_STATUS_FILE = "corr_groups.json"
 CORR_STATUS_SECS = 300.0
 _CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
@@ -4687,6 +4717,32 @@ def corr_blocked_dirs(key: str, g: Optional[dict]) -> Tuple[int, ...]:
     if cap <= 0 or not g or not _corr_kind_on(key):
         return ()
     return tuple(d for d in (1, -1) if cap + g["up" if d > 0 else "down"] <= 0)
+
+
+def person_key_of(ticker: str) -> Optional[str]:
+    """The person's group a market belongs to ("person:2028:RDES"), or None."""
+    for key, _s in corr_groups(ticker):
+        if corr_kind(key) == "person":
+            return key
+    return None
+
+
+def person_unwind_next(active: Iterable[str], stress: Dict[str, dict],
+                       frac: Optional[float] = None) -> FrozenSet[str]:
+    """THE CANDIDATE UNWIND: the person groups unwinding after this look at `stress`
+    (corr_group_stress), given the ones unwinding before. One starts net short with a loss, if
+    that person wins, of `frac` (PERSON_UNWIND_FRAC) of its cap or more; it ends only once its
+    net short is gone (under one contract), its group has nothing left, or it has no cap."""
+    frac = PERSON_UNWIND_FRAC if frac is None else float(frac)
+    was = set(active)
+    out = set()
+    for key, g in stress.items():
+        cap = corr_cap(key)
+        if corr_kind(key) != "person" or cap <= 0 or not _corr_kind_on(key) or g["net"] > -1.0:
+            continue
+        if key in was or (frac > 0 and -g["up"] >= frac * cap):
+            out.add(key)
+    return frozenset(out)
 
 
 def corr_order_costs(own_pos: float, bid_c: Optional[float], ask_c: Optional[float]
@@ -22254,6 +22310,8 @@ _CONFIG_CODE_KNOBS = (
     "NATNOM_NAMES_TTL_SECS", "NATNOM_FLOOR_SLACK_FRAC",
     # ...and its bid ceiling on state-primary bids (2026-11-19)
     "NATNOM_BID_CEIL_MODE", "NATNOM_BID_CEIL_C", "NATNOM_BID_CEIL_FRAC",
+    # the candidate unwind: a person we are far net short (2026-12-23)
+    "PERSON_UNWIND_MODE", "PERSON_UNWIND_FRAC",
     # the presidential state fair (2026-12-22)
     "PSP_FAIR_MODE", "PSP_TTL_SECS", "PSP_STALE_SECS", "PSP_BID_MIN_C",
     # the name bid cap across a per-state series' states (2026-11-16)
@@ -44644,11 +44702,42 @@ class IncentiveMarketMaker:
         for k, d in sorted(self._corr_blocked - blocked):
             log(f"{self.tag} corr group {k}: {corr_dir_label(k, d)} back under "
                 f"its cap -- that side quotes again")
-        changed = blocked != self._corr_blocked
+        changed = self._person_unwind_note(stress) or blocked != self._corr_blocked
         self._corr_blocked = blocked
         if changed or now_ts - self._corr_status_at >= CORR_STATUS_SECS:
             self._corr_status_at = now_ts
             self._write_corr_status(stress, now_ts)
+
+    # THE CANDIDATE UNWIND (PERSON_UNWIND_MODE): the person groups being bought back
+    _person_unwind: FrozenSet[str] = frozenset()
+
+    def _person_unwind_note(self, stress: Dict[str, dict]) -> bool:
+        """Move THE CANDIDATE UNWIND on by one look at the groups' stress
+        (person_unwind_next), log each person starting and ending; True when the set
+        changed. "off" clears it."""
+        was = self._person_unwind
+        now_ = person_unwind_next(was, stress) if PERSON_UNWIND_MODE != "off" else frozenset()
+        if now_ == was:
+            return False
+        tag = "" if PERSON_UNWIND_MODE == "on" else f" ({PERSON_UNWIND_MODE})"
+        for k in sorted(now_ - was):
+            g, cap = stress[k], corr_cap(k)
+            log(f"{self.tag} candidate unwind{tag} {k}: net short {-g['net']:,.0f} in {g['n']} "
+                f"market(s), ${-g['up']:,.0f} lost if {corr_dir_label(k, 1)}, at or over "
+                f"${PERSON_UNWIND_FRAC * cap:,.0f} ({PERSON_UNWIND_FRAC:.0%} of its ${cap:,.0f} cap) "
+                f"-- until the short is gone no asks on that name; its bids keep the "
+                f"normal national ceiling ({natnom_ceil_rule()})")
+        for k in sorted(was - now_):
+            g = stress.get(k) or {"net": 0.0}
+            log(f"{self.tag} candidate unwind{tag} {k}: ended (net {g['net']:+,.0f}): both sides "
+                f"again")
+        self._person_unwind = now_
+        return True
+
+    def _person_unwinding(self, t: str) -> bool:
+        """Is `t` a market of a person THE CANDIDATE UNWIND (on) is buying back?"""
+        return bool(self._person_unwind) and PERSON_UNWIND_MODE == "on" \
+            and person_key_of(t) in self._person_unwind
 
     def _write_corr_status(self, stress: Dict[str, dict], now_ts: float) -> None:
         """STATUS_DIR/CORR_STATUS_FILE: every group's stress, cap and blocked
@@ -44661,6 +44750,8 @@ class IncentiveMarketMaker:
                 "up_is": corr_dir_label(k, 1), "down_is": corr_dir_label(k, -1),
                 "shock_c": corr_shock_c(k), "cap": corr_cap(k),
                 "blocked": [corr_dir_label(k, d) for d in corr_blocked_dirs(k, g)]}
+            if k in self._person_unwind and PERSON_UNWIND_MODE == "on":
+                groups[k]["unwinding"] = True     # THE CANDIDATE UNWIND (pvd_wave_tune reads it)
         cut = {t: {"bid_cut": round(b, 1), "ask_cut": round(a, 1),
                    "groups": [k for k, _ in corr_groups(t)]}
                for t, (b, a) in sorted(self._corr_cut.items())}
@@ -45955,6 +46046,8 @@ class IncentiveMarketMaker:
                             if home_ladder_walk(int(lv), float(at), now)[0] > 0},
             "cand_hold": {"\t".join(k): round(float(v), 1)
                           for k, v in self._cand_hold.items() if float(v) > now},
+            # THE CANDIDATE UNWIND: a person past its start line stays on until flat
+            "person_unwind": sorted(self._person_unwind),
             "fair_moved_at": {name: {str(k): round(float(v), 1)
                                      for k, v in st["moved_at"].items()
                                      if now - float(v) < FAIR_MOVED_KEEP_SECS}
@@ -46015,6 +46108,12 @@ class IncentiveMarketMaker:
                     n["cand_hold"] = n.get("cand_hold", 0) + 1
             except (TypeError, ValueError):
                 log(f"{self.tag} ! state file: bad cand_hold entry {k!r}: {v!r}")
+        _pu = data.get("person_unwind")
+        if isinstance(_pu, list) and PERSON_UNWIND_MODE != "off":
+            self._person_unwind = frozenset(
+                k for k in _pu if isinstance(k, str) and corr_kind(k) == "person")
+            if self._person_unwind:
+                n["person_unwind"] = len(self._person_unwind)
         for k, v in (data.get("wave_hold") or {}).items():
             try:
                 if float(v) > now and "\t" in k:
@@ -57332,8 +57431,12 @@ class IncentiveMarketMaker:
             return True
         # HELD MARKETS ONLY: a newer wave's market unwinds while it holds 300+
         # (WAVE_UNWIND_MIN_CONTRACTS), quotes while flat or under that
-        return UNWIND_WAVES_HELD and \
-            abs(self.pnl.pos.get(t, 0.0)) >= WAVE_UNWIND_MIN_CONTRACTS
+        # (THE CANDIDATE UNWIND: a long on a person we are far net short stays: its
+        # close would add to the short, so it bids on like a flat market)
+        _p = self.pnl.pos.get(t, 0.0)
+        if _p >= 1 and self._person_unwinding(t):
+            return False
+        return UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS
 
     def _unwinds(self, t: str) -> bool:
         """Does market `t` only unwind this cycle (UNWIND ONLY, and not a
@@ -62792,6 +62895,11 @@ class IncentiveMarketMaker:
                     self._wave_skew_note(t, cap_pos, room_buy, room_sell, skew_b, skew_a,
                                          side_max_bid, side_max_ask, sk_soft, sk_hard)
                 sk_soft = sk_hard = math.inf
+            # THE CANDIDATE UNWIND: a person the bot is far net short across the states --
+            # no ask rests on that name, and its bid is not skewed off for a long here
+            p_unw = self._person_unwinding(t)
+            if p_unw:
+                sk_soft = sk_hard = math.inf
             # THE WINNER KNEE: a KXRT side the ladder study says wins is not
             # pulled at the hard knee (halved past the soft one; the strike's
             # position cap in pos_room_* stops it)
@@ -62843,6 +62951,8 @@ class IncentiveMarketMaker:
                         room_buy = min(room_buy, -own_pos)
                 else:
                     room_buy = room_sell = 0.0
+            if p_unw:
+                room_sell = 0.0             # THE CANDIDATE UNWIND: a long's close too
             # far-strike ask (QUAKE_ASK_STRIKES): QUAKE_ASK_MAX_CONTRACTS at
             # most, less the short its fills already sold
             quake_ask_room = int(max(0.0, QUAKE_ASK_MAX_CONTRACTS - max(0.0, -cap_pos)))
@@ -63781,6 +63891,10 @@ class IncentiveMarketMaker:
             # most the lower of the national YES ask x1.4 and +3c
             # (NATNOM_BID_CEIL_FRAC / NATNOM_BID_CEIL_C, 2026-12-16)
             mq = self._natnom_floor(t, meta, mq, now_ts, own_pos)
+            # THE CANDIDATE UNWIND: whatever path built an ask on that name (a pad, an
+            # offset, an unwind), none rests
+            if p_unw:
+                mq = [q for q in mq if q.book_side != "ask"]
             # THE PRESIDENTIAL STATE FAIR (PSP_FAIR_MODE): a KXPRESSTATEPERSON bid
             # rests at most, an ask at least, the person's chance (state primary,
             # national nominee) x their party's chance in the state
@@ -69361,6 +69475,13 @@ class IncentiveMarketMaker:
                + ("" if NATNOM_BID_CEIL_MODE == "on" else " (dry: logged, nothing re-priced)")
                if NATNOM_BID_CEIL_MODE in ("on", "dry") and NATNOM_EVENTS
                else " (IMM_NATNOM_BID_CEIL=off)"))
+        log(f"candidate unwind (2026-12-23): "
+            + (f"{PERSON_UNWIND_MODE} -- a person net short with {PERSON_UNWIND_FRAC:.0%} of the group's "
+               f"cap to lose if that person wins: until the short is gone no asks on that name, "
+               f"its bids under the normal national ceiling ({natnom_ceil_rule()})"
+               + ("" if PERSON_UNWIND_MODE == "on" else " (dry: logged, nothing changed)")
+               + ("; INERT: IMM_CORR_GROUPS=off" if CORR_GROUPS_MODE == "off" else "")
+               if PERSON_UNWIND_MODE != "off" else "off (IMM_PERSON_UNWIND=off)"))
         log(f"presidential state fair (2026-12-22): {PSP_FAIR_MODE}"
             + (f" -- a {PSP_SERIES} YES bid rests at most the lower, a YES ask at least the "
                f"higher, of the person's state primary and national nominee prices x their "
