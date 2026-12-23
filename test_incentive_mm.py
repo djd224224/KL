@@ -51703,6 +51703,48 @@ class TestCandidateBreaker(unittest.TestCase):
                   "KXDPRESPRIMARY-28AK-AO", "KXDPRESPRIMARY-28AK", "", None):
             self.assertIsNone(f(t), t)
 
+    def test_one_person_across_the_primaries_and_the_state_winner(self):
+        # Jack 2026-12-22: "confirming the names risk protection cuts across
+        # primaries and state election?"
+        wi, wij = "KXPRESSTATEPERSON-WI-28-MKEL", "KXPRESSTATEPERSON-WI-28-JTAL"
+        gone = "KXPRESSTATEPERSON-OH-28-MKEL"
+
+        def o(oid, side):
+            return {"order_id": oid, "side": side, "px": 2.0, "rem": 300.0,
+                    "placed": self.now - 60, "pad": False}
+        self.bot._resting_view = dict({wi: [o("wi-a", "ask"), o("wi-b", "bid")],
+                                       wij: [o("wij-a", "ask")]}, **self.bot._resting_view)
+        self._fill(0, "ak-a1")
+        # the primary's orders first, then the person's state-winner orders
+        self.assertEqual([x[0] for x in self.cancelled], ["ak-a2", "ca-a", "co-a", "wi-a"])
+        for tk in (wi, gone, self.CO):
+            self.assertTrue(self.bot.cand_held(tk, "ask", self.now + 1), tk)
+            self.assertFalse(self.bot.cand_held(tk, "bid", self.now + 1), tk)
+            self.assertFalse(self.bot.cand_held(tk, "ask", self.now + 601), tk)
+        self.assertFalse(self.bot.cand_held(wij, "ask", self.now + 1))
+        self.assertFalse(self.bot.cand_held(self.AZS, "ask", self.now + 1))
+        trip, = self._lines("trip")
+        self.assertEqual((trip["states"], trip["linked"]),
+                         (3, ["KXPRESSTATEPERSON", "KXRPRESPRIMARY"]))
+        # a fill on it inside the hold never re-trips
+        self._fill(60, "wi-a")
+        self.assertEqual((len(self._lines("trip")), len(self._lines("held_fill"))), (1, 1))
+        # the other way: a state-winner fill holds the person's primaries
+        self._fill(700, "wi-b")
+        self.assertEqual({x[0] for x in self.cancelled[4:]}, {"ak-b", "ca-b"})
+        self.assertTrue(self.bot.cand_held(self.CO, "bid", self.now + 701))
+        # and the same person is one correlated group in both
+        self.assertEqual(imm.corr_groups(wi), imm.corr_groups(self.S + "-28WI-MKEL"))
+
+    def test_the_link_switch_keeps_each_series_its_own(self):
+        wi = "KXPRESSTATEPERSON-WI-28-MKEL"
+        with mock.patch.object(imm, "CAND_LINK_SERIES", frozenset()):
+            self._fill(0, "ak-a1")
+            self.assertTrue(self.bot.cand_held(self.CO, "ask", self.now + 1))
+            self.assertFalse(self.bot.cand_held(wi, "ask", self.now + 1))
+            self.assertEqual(imm.cand_links((self.S, "MKEL")), [(self.S, "MKEL")])
+        self.assertEqual(imm.cand_links(("KXFOOPRIM", "MKEL")), [("KXFOOPRIM", "MKEL")])
+
     def test_on_pulls_the_name_in_every_state_and_holds_that_side(self):
         self._fill(0, "ak-a1")
         self.assertEqual(sorted(self.cancelled),
@@ -60800,16 +60842,31 @@ class TestPresidentialStateFair(unittest.TestCase):
         # no fair: only what closes the position rests
         self.assertEqual(f(None, None), [])
         self.assertEqual(f(None, None, 350), [("ask", 13, 300), ("ask", 21, 50)])
-        # two rungs landing on one price merge; a pad past the band drops; under 1c nothing
+        # two rungs landing on one price merge; a pad past the band drops
         self.assertEqual(f(9.0, 50.0), [("ask", 50, 400), ("bid", 9, 600)])
         pads = [q(self.T, "bid", 1, 5000, is_pad=True), q(self.T, "ask", 99, 5000, is_pad=True)]
         self.assertEqual(f(0.7, 50.0, 0.0, pads), [("ask", 99, 5000)])
-        self.assertEqual(f(0.7, 50.0)[:2], [("ask", 50, 400)])
+        # under 1c on the 0.1c grid (Jack 2026-12-22: "under 1c is fine"), to 0.1c
+        g = lambda lo, **kw: [(x.price_cents, x.price_exact, x.count)
+                              for x in imm.psp_clamp_quotes(rungs, lo, 50.0, **kw)
+                              if x.book_side == "bid"]
+        self.assertEqual(g(0.76), [(0, 0.7, 600)])
+        self.assertEqual(g(0.1), [(0, 0.1, 600)])
+        self.assertEqual(g(0.09), [])
+        self.assertEqual(g(0.0), [])
+        self.assertEqual(g(1.04), [(1, None, 600)])
+        with mock.patch.object(imm, "PSP_BID_MIN_C", 1.0):          # the switch back
+            self.assertEqual(g(0.76), [])
+        # ...and the rest of the loop keeps it on this grid
+        kept, _moved = imm.grid_snap_quotes(imm.psp_clamp_quotes(rungs, 0.76, 50.0),
+                                            [(0, 1000, 10), (1000, 9000, 100), (9000, 10000, 10)],
+                                            0.001)
+        self.assertIn((0, 0.7), [(x.price_cents, x.price_exact) for x in kept])
         # a sub-penny rung keeps the 0.1c grid
         s = imm.psp_clamp_quotes([q(self.T, "bid", 7, 50, price_exact=7.4)], 6.27, 9.0)[0]
         self.assertEqual((s.price_cents, s.price_exact), (6, 6.2))
 
-    def _bot(self, live=False, px=None, fail=False, books=None):
+    def _bot(self, live=False, px=None, fail=False, books=None, grid=None):
         test, reads = self, []
         prices = dict(self.PX if px is None else px)
 
@@ -60864,6 +60921,7 @@ class TestPresidentialStateFair(unittest.TestCase):
                 return super().get(path, params)
 
         c = _C()
+        c.markets[self.T].update(grid or {})
         return IncentiveMarketMaker(client=c, live=live), c, reads
 
     def _cycle(self, mode, **kw):
@@ -60901,6 +60959,23 @@ class TestPresidentialStateFair(unittest.TestCase):
         self.assertEqual(imm.natflow_targets(self.NAT, bot._natnom_names, bot._natnom_px,
                                              bot._natnom_ask), [("KXPRESSTATEPERSON", "JOSS")])
         self.assertLessEqual(reads.count("prices"), 2, reads)
+
+    def test_a_fair_bid_under_1c_rests_through_the_whole_cycle(self):
+        # Jack 2026-12-22: "under 1c is fine": 2c x 33c = 0.66c, on a 2c x 20c book
+        # priced in tenths of a cent -- no later step drops the 0.6c bid
+        grid = {"price_level_structure": "tapered_deci_cent", "yes_bid_dollars": "0.0200",
+                "yes_ask_dollars": "0.2000", "price_ranges": [
+                    {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                    {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                    {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]}
+        px = {self.PRIM: (2.0, 3.0), self.NAT: (2.0, 3.0), self.PTY: (33.0, 35.0)}
+        books = {self.T: {"yes_dollars": [["0.0200", "100"]], "no_dollars": [["0.8000", "100"]]}}
+        for floor, want in ((0.1, [0.6]), (1.0, [])):
+            with mock.patch.object(imm, "PSP_BID_MIN_C", floor):
+                bot, _r, lines, _reads = self._cycle("on", px=px, books=books, grid=grid)
+            bids = [o.get("yes_price_exact") for o in bot.state.sim_orders.values()
+                    if o["book_side"] == "bid"]
+            self.assertEqual(bids, want, [ln for ln in lines if self.T in ln][-12:])
 
     def test_a_failed_or_stale_read_rests_nothing(self):
         bot, rungs, lines, _r = self._cycle("on", fail=True)
@@ -61700,6 +61775,21 @@ class TestNameBidCap(unittest.TestCase):
     from its deepest rung, the rest rest no bid. Asks are untouched, and so
     are a short-YES market's bids up to its short (past it they count since
     2026-12-05)."""
+
+    def test_one_persons_bids_count_together_across_the_series(self):
+        # Jack 2026-12-22: the names' protection cuts across the primaries and
+        # the state winners
+        def bid(t, px, n):
+            return imm.Quote(t, "bid", px, n)
+        qs = [bid("KXDPRESPRIMARY-28KY-ABES", 10, 50), bid("KXPRESSTATEPERSON-WI-28-ABES", 5, 100),
+              bid("KXPRESSTATEPERSON-WI-28-JOSS", 5, 100)]
+        value = {qs[0].ticker: 4.0, qs[1].ticker: 1.0, qs[2].ticker: 1.0}
+        out, rep = imm.name_bid_cap(qs, value, set(), 7.0)      # $5 + $5 over $7; JOSS's $5 is his
+        self.assertEqual([(q.ticker, q.count) for q in out],
+                         [(qs[0].ticker, 50), (qs[1].ticker, 40), (qs[2].ticker, 100)])
+        self.assertEqual(list(rep), [("KXDPRESPRIMARY+KXPRESSTATEPERSON", "ABES")])
+        with mock.patch.object(imm, "CAND_LINK_SERIES", frozenset()):
+            self.assertEqual(imm.name_bid_cap(qs, value, set(), 7.0), (qs, {}))
 
     def test_the_default_cap_is_100000(self):
         # Jack 2026-11-17: "raise the name bid cap to $3k", then "raise to $5K"

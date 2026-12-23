@@ -61,11 +61,11 @@ Every row carries `run_id` and `config_hash`.
 | `heightened_*.jsonl` | per pull, trip, clear, fill, strike, actor | better prices shown and pulled around us: bait, measured dry (2026-11-14) |
 | `alone_front_*.jsonl` | per trip | sides left holding the reference alone after the other offers left (2026-11-15) |
 | `fair_hold_*.jsonl` | per pull | the orders pulled at once when a live-fair underlying stood aside whole (2026-11-15) |
-| `ws_cand_*.jsonl` | per candidate-breaker trip or held fill | one name's big fill pulling that name's side in every state (2026-11-15) |
+| `ws_cand_*.jsonl` | per candidate-breaker trip or held fill | one name's big fill pulling that name's side in every state (2026-11-15), and in the person's other series (`linked`, 2026-12-22) |
 | `natnom_floor_*.jsonl` | when a market's re-price changes | state-primary rungs moved to the national nominee price (2026-11-16) |
 | `psp_fair_*.jsonl` | when a market's re-price changes | presidential state winner rungs moved to their fair (2026-12-22) |
 | `ws_group_*.jsonl` | per cross-event group-breaker trip or held fill | the group breaker's trips across events (2026-10-19) |
-| `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16) |
+| `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16); `series` reads A+B when one person's bids in two series count together (2026-12-22) |
 | `comp_hedge_*.jsonl` | per lock job and its orders | the complement hedge's locks (2026-10-29) |
 | `ws_ogroup_*.jsonl` | per order-group create, fill, trigger, delete | Kalshi's own cancel-on-fill groups, by event (or series) x side: what tripped and when (2026-12-12) |
 | `tox_ab_*.jsonl` | per unit opened, extended, closed; one row a start | the two toxic-fill A/Bs: which arm each fill or book move drew, and what the treated arm gave up (2026-12-15) |

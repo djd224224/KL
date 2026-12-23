@@ -11999,6 +11999,14 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 - **KXOSSPEND's day check** (`vercel_gate_reason`): since KXOSSPEND-24DEC26 the contract closes a week after the measured day D, with its expected expiration on D+1. A later close now passes when the expected expiration is on D+1; any other mismatch still stands aside. The new rules name the first published "open weights" share of spend: our chart read is within 0.05 points of all 24 settled days (11/02 - 12/18).
 - **Tests:** test_incentive_mm `TestPresidentialStateFair` (7), `TestVercelPreDGate.test_reasons_fail_closed`, the candidate, correlated and order group cases; test_risk_daemon's parity tickers.
 
+## 2026-12-22 — One person across the primaries and the state winners; fair bids under 1c rest (Jack: "under 1c is fine. confirming the names risk protection cuts across primaries and state election?")
+
+- **It cut across in part.** The person cap (`person:2028:<CODE>`) and the national flow stand-down already covered both. The candidate breaker and the name bid cap were keyed to one series: a fill on a name in a state primary left that name's KXPRESSTATEPERSON quotes up, and each series had its own $100k of bids.
+- **Now `CAND_LINK_SERIES`** (KXDPRESPRIMARY, KXRPRESPRIMARY, KXPRESSTATEPERSON) makes a name code one person (`cand_links`): a breaker trip in one holds and pulls that name's side in all (hit series first; `linked` in ws_cand), and `name_bid_cap` counts their bids in one `NAME_BID_CAP_USD`. No code is two people (25 + 23 + 14 codes, live 12/22).
+- **Under 1c:** the presidential state fair re-prices a bid under 1c on the 0.1c grid down to `PSP_BID_MIN_C` (0.1) instead of dropping it (`psp_bid_at`).
+- **Off:** `IMM_CAND_LINK_SERIES=off`; `IMM_PSP_BID_MIN_C=1`. Restart.
+- **Tests:** test_incentive_mm `TestCandidateBreaker` (2 new), `TestNameBidCap` (1 new), `TestPresidentialStateFair` (changed).
+
 ## 2026-12-21 — Quakes quote both sides while there is no realtime pick-off risk (Jack: "If there's not a realtime pickoff risk (eg earthquake today) then ok to quote both sides")
 
 - **The monthly (KXBIGGESTQUAKEMONTH) now rests YES asks too** (`QUAKE_MONTH_ASKS`, `quake_ask_strike` / `quake_ask_floor` / `quake_month_gate`), through the daily far strikes' whole ask path:
