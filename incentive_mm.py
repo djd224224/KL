@@ -21874,7 +21874,7 @@ _CONFIG_CODE_KNOBS = (
     "SNOW_DAYS_TOL_CENTS", "SNOW_DAYS_RUNG_TOL_CENTS", "SNOW_DAYS_TTL_MIN",
     "SNOW_DAYS_SIZE_MULT", "SNOW_DAYS_IN_SEASON", "SNOW_DAYS_REST_ON_BOOK",
     "SNOW_DAYS_STOP_MONTHS",
-    "SNOW_DAYS_FILL_CAP",                        # filled net 2,500 an event (2026-12-07)
+    "SNOW_DAYS_FILL_CAP",                        # filled net 2,000 an event (12/07 2,500; 12/23)
     # ...the weekday-precipitation counts (2026-11-29); model knobs in precip_days_fair.py
     "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
     "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
@@ -25554,9 +25554,10 @@ SNOW_DAYS_SIZE_MULT = _env_float("IMM_SNOW_DAYS_SIZE_MULT", 2.0)
 # are untouched. Why: no filled-net cap covered this family (the day series'
 # predicate is the weekend writer's), and on 12/06-07 its bids bought 1,200 YES
 # across Cleveland, Pittsburgh and Detroit with nothing sold, at x10 under an
-# event room that follows size. IMM_SNOW_DAYS_FILL_CAP=0 turns it off (an env
-# change: restart_imm.ps1 -Task).
-SNOW_DAYS_FILL_CAP = _env_float("IMM_SNOW_DAYS_FILL_CAP", 2500.0)
+# event room that follows size. 2,500 -> 2,000 (Jack 2026-12-23: "Do all", to "Cap
+# the snow-day count book at 2,000 net contracts"). IMM_SNOW_DAYS_FILL_CAP=2500
+# puts the old cap back, 0 turns it off (an env change: restart_imm.ps1 -Task).
+SNOW_DAYS_FILL_CAP = _env_float("IMM_SNOW_DAYS_FILL_CAP", 2000.0)
 # IN SEASON (2026-12-02): the window's last day is the event date; the writer
 # reads the same switch (env => task-level restart)
 SNOW_DAYS_IN_SEASON = os.environ.get("IMM_SNOW_DAYS_IN_SEASON", "1") == "1"

@@ -45972,18 +45972,19 @@ class TestWxDayFillCap(unittest.TestCase):
                 self.assertEqual(("ask" in sides, "bid" in sides), (ask, bid),
                                  (cap, pos, sides))
 
-    def test_a_snow_day_count_event_stops_at_2500_filled(self):
+    def test_a_snow_day_count_event_stops_at_2000_filled(self):
         # SNOW-DAY COUNT FILL CAP (Jack 2026-12-07: "do 2 but net cap of 2.5k",
-        # R-261206-02): the same cap on a snow-day COUNT event, on its own knob
-        self.assertEqual(imm.SNOW_DAYS_FILL_CAP, 2500.0)
+        # R-261206-02; 2,000 since 2026-12-23): the same cap on a snow-day COUNT
+        # event, on its own knob
+        self.assertEqual(imm.SNOW_DAYS_FILL_CAP, 2000.0)
         self.assertIn("SNOW_DAYS_FILL_CAP", imm._CONFIG_CODE_KNOBS)
         f, ev = imm.wx_day_cap_side, "KXSNOWDAYS-01DEC26-01APR27"
         self.assertTrue(imm.snow_days_series("KXSNOWDAYS"))
         self.assertFalse(imm.wx_day_auto_series("KXSNOWDAYS"))
-        self.assertEqual(imm.wx_fill_cap_of(ev), 2500.0)
-        self.assertEqual(f(ev, 2500.0), 1)
-        self.assertEqual(f(ev, 2499.0), 0)
-        self.assertEqual(f(ev, -2500.0), -1)
+        self.assertEqual(imm.wx_fill_cap_of(ev), 2000.0)
+        self.assertEqual(f(ev, 2000.0), 1)
+        self.assertEqual(f(ev, 1999.0), 0)
+        self.assertEqual(f(ev, -2000.0), -1)
         self.assertEqual(f(ev, 900.0), 0)            # 12/07 09:00 ET: +900, both sides rest
         # its own switch, and the day series' switch leaves it alone
         with mock.patch.object(imm, "SNOW_DAYS_FILL_CAP", 0.0):
