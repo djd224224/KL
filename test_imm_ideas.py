@@ -1113,21 +1113,31 @@ class TestRun(unittest.TestCase):
         self.assertEqual((cal["trading"], cal["fills_day"], cal["size"]), (raw["trading"], raw["fills_day"], raw["size"]))
         self.assertAlmostEqual(cal["net"], cal["prize"] + cal["trading"], places=2)
         self.assertAlmostEqual(cal["total"], cal["prize"] * cal["windows_left"], places=1)
-        # the floor check is before the factor: 80 markets reach the bar on the scan's figure
-        # (48 x 2^0.55 / 80 a day over 35 h = 1.28) and would not on a quarter of it
+        # the floor check is after the factor (R-261223-01): 80 markets reach the bar on the scan's
+        # figure (48 x 2^0.55 / 80 a day over 35 h = 1.28) and do not on a quarter of it; the
+        # figure before the factor stays in the row
         thin = dict(row, x3_bar=80, n=80)
         a, b = (ii.score_block(thin, tape, night, NOW, random.Random(3), size=6.0, real=x) for x in (None, 0.25))
+        self.assertTrue(a["clears"])
+        self.assertFalse(b["clears"])
+        self.assertAlmostEqual(b["window_accrual"], a["window_accrual"] * 0.25, places=2)
+        self.assertEqual((b["prize"], b["prize_raw"], b["under_floor"]), (0.0, a["prize"], True))
+        self.assertFalse(a["under_floor"])
+        # ...and before it with the switch off, as it was
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_FLOOR_AFTER_FACTOR": "0"}):
+            a, b = (ii.score_block(thin, tape, night, NOW, random.Random(3), size=6.0, real=x) for x in (None, 0.25))
         self.assertTrue(a["clears"] and b["clears"])
         self.assertEqual((a["window_accrual"], a["per_market_day"]), (b["window_accrual"], b["per_market_day"]))
-        self.assertLess(a["window_accrual"] * 0.25, ii.BAR_USD)
         self.assertAlmostEqual(b["prize"], a["prize"] * 0.25, places=2)
+        self.assertNotIn("under_floor", b)
         # under the event cap too: the cap first, then the factor
         capped = {"mult": 1.5, "event_cap": 900.0, "markets": 30, "listed": 30, "events": 1}
         c0 = ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0, capped=capped)
         c1 = ii.score_block(row, tape, night, NOW, random.Random(3), size=6.0, capped=capped, real=0.25)
         self.assertEqual(c1["prize_raw"], c0["prize"])
         self.assertAlmostEqual(c1["prize"], c0["prize"] * 0.25, places=2)
-        self.assertEqual((c1["clears"], c1["window_accrual"], c1["trading"]), (c0["clears"], c0["window_accrual"], c0["trading"]))
+        self.assertEqual((c1["clears"], c1["trading"]), (c0["clears"], c0["trading"]))
+        self.assertAlmostEqual(c1["window_accrual"], c0["window_accrual"] * 0.25, places=2)
         # a night with no family size (the pool's x3) is scaled as well; a factor of 1 or none is no factor
         n3 = ii.score_block(row, tape, night, NOW, random.Random(3))
         h3 = ii.score_block(row, tape, night, NOW, random.Random(3), real=0.5)
@@ -1191,6 +1201,161 @@ class TestRun(unittest.TestCase):
         self.assertEqual((bad["bar"]["night_realisation"]["factor"], bad["bar"]["night_realisation"]["why"]),
                          (None, "FAILED: ValueError: boom"))
         self.assertEqual(row(bad, "KXGOOD")["prize"], good0["prize"])
+
+    # ---- THE NIGHT FLOOR AFTER THE FACTOR (R-261223-01, standing approval S1) ----
+
+    def test_the_markets_over_the_floor_are_counted_in_their_own_period(self):
+        night, day = ii.BLOCKS[0], 86400.0
+        row = {"x3": 24.0, "x3_bar": 4, "n": 6, "end": ts(2026, 12, 3, 5)}
+        # 6.00 a market a day, x0.2 = 1.20: 0.35 a night. The nights left in the market's own
+        # period decide, not the block's: three reach the $1.00 (1.05), two do not (0.70)
+        per = 6.0 * 0.2
+        a = NOW - 9 * day
+        long, short = (a, NOW + 3 * day, 10.0), (a, NOW + 2 * day, 10.0)
+        self.assertEqual(ii.markets_over_floor(per, row, night, NOW, [long] * 3 + [short]),
+                         {"clear_floor": 3, "clear_of": 4, "period_days": 12.0})
+        # the best-paid markets the prize counts (4 of the 6), each moved by its own pool
+        pools = [(a, NOW + 5 * day, u) for u in (30.0, 5.0, 1.0, 1.0, 1.0, 1.0)]
+        self.assertEqual(ii.markets_over_floor(per, row, night, NOW, pools),
+                         {"clear_floor": 1, "clear_of": 4, "period_days": 14.0})
+        self.assertEqual(ii.markets_over_floor(per, dict(row, x3_bar=None), night, NOW, [long] * 6)["clear_of"], 6)
+        for none in (None, []):
+            self.assertEqual(ii.markets_over_floor(per, row, night, NOW, none),
+                             {"clear_floor": None, "clear_of": None, "period_days": None})
+        # the floor is payout_floor.py's, never a $1 of its own
+        with mock.patch.object(ii.payout_floor, "floor_of", return_value=0.01) as fl:
+            self.assertEqual(ii.markets_over_floor(per, row, night, NOW, [short] * 4)["clear_floor"], 4)
+        self.assertEqual(fl.call_args, mock.call(a, at=NOW + 2 * day))
+        # under half of the markets: under the floor, though the average one clears; half is not
+        r = dict(row, x3_raw=120.0, floor_real=0.2, x3_floor=120.0)
+        w = ii.window_prize(r, night, NOW, [(a, NOW + 5 * day, u) for u in (97.0, 1.0, 1.0, 1.0)])
+        self.assertEqual((w["clears"], w["clear_floor"], w["clear_of"], w["under_floor"]), (True, 1, 4, True))
+        w = ii.window_prize(r, night, NOW, [(a, NOW + 5 * day, u) for u in (49.0, 49.0, 1.0, 1.0)])
+        self.assertEqual((w["clears"], w["clear_floor"], w["under_floor"]), (True, 2, False))
+        # a day block is not counted
+        self.assertNotIn("under_floor", ii.window_prize(r, ii.BLOCKS[1], NOW, [long] * 4))
+
+    def test_a_markets_current_period_is_the_one_paying_now(self):
+        self.write_programs({"KXA": {"E1": 2}})
+        p = os.path.join(ii.STATUS_DIR, "reward_programs.json")
+        with open(p, encoding="utf-8") as fh:
+            progs = json.load(fh)
+        iso = lambda x: datetime.fromtimestamp(x, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        d = 86400
+        per = [(NOW - 15 * d, NOW - d), (NOW - d, NOW + 6 * d), (NOW + 6 * d, NOW + 20 * d)]
+        progs["KXA-E1-M0"].update(periods=[[iso(a), iso(b), False] for a, b in per], period_rewards=[1400000] * 3)
+        ahead = [[iso(NOW + d), iso(NOW + 15 * d), False]]
+        progs["KXB-E1-M0"] = dict(progs["KXA-E1-M1"], start=ahead[0][0], end=ahead[0][1], periods=ahead)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(progs, fh)
+        recs, err = ii.night_programs({"KXA", "KXB"}, ii.STATUS_DIR)
+        self.assertIsNone(err)
+        got = ii.night_periods(recs, NOW)
+        self.assertEqual(sorted((a, b) for a, b, _u in got["KXA"]), [(NOW - d, NOW + 5 * d), (NOW - d, NOW + 6 * d)])
+        # nothing pays this one now: its next period
+        self.assertEqual([(a, b) for a, b, _u in got["KXB"]], [(NOW + d, NOW + 15 * d)])
+
+    def floor_pool(self):
+        """Two series beside KXGOOD on its quiet tape, both out-earning it before the factor (0.2,
+        joined_family): KXTHIN's 100 markets reach the $1 only on the scan's figure; KXSKEW's
+        average market clears after it too, but one market has nearly all of the pool."""
+        p = os.path.join(ii.CACHE_DIR, "api_unquoted.pkl")
+        with open(p, "rb") as fh:
+            blob = pickle.load(fh)
+        good = next(r for r in blob["val"]["rows"] if r["series"] == "KXGOOD")
+        blob["val"]["rows"] += [dict(good, series="KXTHIN", x3=60.0, x3_bar=100, n=100),
+                                dict(good, series="KXSKEW", x3=96.0)]
+        with open(p, "wb") as fh:
+            pickle.dump(blob, fh)
+        for s in ("KXTHIN", "KXSKEW"):
+            self.tapes[s] = dict(self.tapes["KXGOOD"], series=s)
+        self.joined_family()
+        self.write_programs({"KXGOOD": {"E1": 4}, "KXTHIN": {"E1": 100}, "KXSKEW": {"E1": 4}, "KXNOISY": {"E1": 4}},
+                            start=NOW - 9 * 86400)
+        p = os.path.join(ii.STATUS_DIR, "reward_programs.json")
+        with open(p, encoding="utf-8") as fh:
+            progs = json.load(fh)
+        for i in (1, 2, 3):
+            progs[f"KXSKEW-E1-M{i}"].update(reward=14000, period_rewards=[14000])
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(progs, fh)
+
+    def floor_run(self, **env):
+        with mock.patch.dict(os.environ, env):
+            res = ii.run(date(2026, 11, 27), budget=2000, now=datetime.fromtimestamp(NOW, UTC), fetch=self.fake_fetch,
+                         members={"KXMEMBER"}, write=False)
+        return res, {r["series"]: r for r in res["night_blocks"]}
+
+    def test_a_night_under_the_floor_only_after_the_factor_is_labelled_and_sorted_last(self):
+        self.floor_pool()
+        res, nb = self.floor_run()
+        self.assertEqual(res["bar"]["night_realisation"]["factor"], 0.2)
+        self.assertEqual(res["bar"]["night_floor"], {"after_factor": True, "min_share": 0.5, "error": None})
+        cols = lambda s: tuple(nb[s][k] for k in ("clear_floor", "clear_of", "period_days", "under_floor", "passes"))
+        # the clean one stays, with the period's length beside its count
+        self.assertEqual(cols("KXGOOD"), (4, 4, 14.0, False, True))
+        self.assertAlmostEqual(nb["KXGOOD"]["prize"], nb["KXGOOD"]["prize_raw"] * 0.2, places=2)
+        # over the $1 only before the factor: no rewards, no pass, still shown with the scan's figure
+        self.assertEqual(cols("KXTHIN"), (0, 100, 14.0, True, False))
+        self.assertEqual(nb["KXTHIN"]["prize"], 0.0)
+        self.assertAlmostEqual(nb["KXTHIN"]["prize_raw"], 60.0 * 7 / 24 * 2 ** 0.55, places=2)
+        # the average market clears and three of its four do not: it passes, labelled
+        self.assertEqual(cols("KXSKEW"), (1, 4, 14.0, True, True))
+        # sorted after the clean ones, like a stopped one, whatever it earns
+        self.assertGreater(nb["KXSKEW"]["net"], nb["KXGOOD"]["net"])
+        order = [r["series"] for r in res["night_blocks"]]
+        self.assertLess(order.index("KXGOOD"), order.index("KXSKEW"))
+        self.assertLess(order.index("KXSKEW"), order.index("KXTHIN"))
+        ideas = [(sc["series"], sc["block"]) for sc in res["ideas"]]
+        clean = [i for i, sc in enumerate(res["ideas"]) if not sc["stop"] and not sc.get("under_floor")]
+        self.assertLess(max(clean), ideas.index(("KXSKEW", "00-07")))
+        self.assertIn(("KXGOOD", "00-07"), ideas)
+        self.assertNotIn(("KXTHIN", "00-07"), ideas)
+        text = "\n".join(ii.summary_lines(res))
+        under = sum(1 for r in res["night_blocks"] if r["under_floor"])
+        self.assertIn(f"Night floor after the factor (R-261223-01): {under} of {len(nb)} night blocks are UNDER THE FLOOR",
+                      text)
+        self.assertIn("  UNDER THE FLOOR KXTHIN 00-07 ET: 0 of 100 markets reach the payout floor in the 14-day period; "
+                      f"rewards 0.00 a window, the scan's figure {nb['KXTHIN']['prize_raw']:.2f}", text)
+        self.assertIn("; UNDER THE FLOOR; 1 of 4 markets reach the payout floor in the 14-day period", text)
+        self.assertNotIn("UNDER THE FLOOR KXGOOD", text)
+
+    def test_the_night_floors_kill_switch_restores_the_old_order(self):
+        self.floor_pool()
+        res, nb = self.floor_run(IMM_IDEAS_NIGHT_FLOOR_AFTER_FACTOR="0")
+        self.assertFalse(res["bar"]["night_floor"]["after_factor"])
+        for s in ("KXGOOD", "KXTHIN", "KXSKEW"):
+            self.assertTrue(nb[s]["passes"], s)
+            self.assertAlmostEqual(nb[s]["prize"], nb[s]["prize_raw"] * 0.2, places=2)
+            self.assertEqual([nb[s][k] for k in ("clear_floor", "clear_of", "period_days", "under_floor")], [None] * 4)
+        order = [r["series"] for r in res["night_blocks"] if r["passes"]]
+        self.assertLess(order.index("KXSKEW"), order.index("KXTHIN"))       # by net alone
+        self.assertLess(order.index("KXTHIN"), order.index("KXGOOD"))
+        text = "\n".join(ii.summary_lines(res))
+        self.assertNotIn("UNDER THE FLOOR", text)
+        self.assertNotIn("Night floor after the factor", text)
+
+    def test_a_missing_program_file_leaves_the_night_floor_on_the_average_market(self):
+        self.floor_pool()
+        os.remove(os.path.join(ii.STATUS_DIR, "reward_programs.json"))
+        res, nb = self.floor_run()
+        self.assertEqual(res["bar"]["night_floor"]["error"], "reward_programs.json missing")
+        self.assertEqual([(s, nb[s]["clear_of"], nb[s]["period_days"], nb[s]["under_floor"])
+                          for s in ("KXGOOD", "KXTHIN", "KXSKEW")],
+                         [("KXGOOD", None, None, False), ("KXTHIN", None, None, True), ("KXSKEW", None, None, False)])
+        text = "\n".join(ii.summary_lines(res))
+        self.assertIn("the markets' periods are unknown (reward_programs.json missing): none counted", text)
+        self.assertIn("  UNDER THE FLOOR KXTHIN 00-07 ET: markets not counted;", text)
+
+    def test_most_markets_over_the_floor_under_the_checks_bar_is_said_not_labelled(self):
+        res = {"bar": {"night_floor": {"after_factor": True}},
+               "night_blocks": [{"series": "KXA", "prize": 0.0, "prize_raw": 9.0, "under_floor": False,
+                                 "clear_floor": 8, "clear_of": 8, "period_days": 7.0}]}
+        self.assertEqual(ii.floor_lines(res), [
+            "Night floor after the factor (R-261223-01): 0 of 1 night blocks are UNDER THE FLOOR, 0 of them over it "
+            "on the scan's own figure",
+            "  under the bar KXA 00-07 ET: 8 of 8 markets reach the payout floor in the 7-day period, the average one "
+            "under the check's $1.10; rewards 0.00 a window, the scan's figure 9.00"])
 
 
 class TestPickoffWords(unittest.TestCase):
