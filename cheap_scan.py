@@ -49,6 +49,7 @@ new far-dated program series for you to approve?" -> "Add it"):
     python cheap_scan.py --discover               # before the 08:30 email
     python cheap_scan.py --approve KXFOO [--write]  # quote it (--write: list now)
     python cheap_scan.py --approve KXFOO --cap-usd 630  # ... at most $630 if every rung fills
+    python cheap_scan.py --approve KXFOO --market-usd 200  # ... up to $200 a market, from its next program
     python cheap_scan.py --reject KXFOO --why "answer lands in March"
 
 --discover scores every liquidity-program market OUTSIDE the list's series
@@ -62,7 +63,12 @@ lists anything: whether the answer is really 6M+ away is Jack's call.
 --cap-usd goes with it (Jack 2026-12-23, KXFRPRES1RDEPT1ST: approved at $630 if
 every rung fills, and a day later the same scan read $1,443): the scan lists the
 series' rungs up to that total, the ones listed this period first, then the most
-modelled reward per $ at risk. Approve again without it to lift the cap;
+modelled reward per $ at risk. Approve again without it to lift the cap.
+--market-usd goes with it too (Jack 2026-12-26, KXCPI and KXRONI at $200 a
+market, "starting with their next reward programs"): a program that starts after
+the approval lists each market's best-paying rung up to that, in place of
+--max-usd and its 75% pick; the one already running keeps its size. Approve
+again without it to go back;
 --reject keeps it out of the email (and off the list, if it was on it). The
 decisions live in run-logs/cheap-scan/series.json; REJECTED_1108 holds the
 11/08 review's far-dated payers that are not truly far.
@@ -223,7 +229,7 @@ def pat_match(series: str, pats):
 
 def load_series_state(strict: bool = False):
     """(state, ok): run-logs/cheap-scan/series.json -- {"approved": {series:
-    {at, note[, cap_usd]}}, "rejected": {series: {at, why}}, "seen": {series: {first_seen,
+    {at, note[, cap_usd][, market_usd, market_from]}}, "rejected": {series: {at, why}}, "seen": {series: {first_seen,
     last_seen, ...}}}. A missing file is an empty state (ok). An unreadable one
     raises when strict, else reads as empty with ok False (nothing may be
     saved over it)."""
@@ -409,13 +415,13 @@ def pick_rung(cands, max_usd, frac=None):
                   key=lambda c: (c["risk"], -c["usd_day"]))[0]
 
 
-def best_rung(t, pr, ob, own, own_exact, max_usd, hrs, cap_usd=None, step=None):
+def best_rung(t, pr, ob, own, own_exact, max_usd, hrs, cap_usd=None, step=None, frac=None):
     """(the rung within `max_usd`, what the bot earns there now in $/day); with
     `cap_usd`, also every rung up to it (the $1 floor's top-ups). `step` is the
     market's price step in dollars (imm.market_price_step), None to read it
-    off the book."""
+    off the book; `frac` is pick_rung's."""
     cands = rung_cands(t, pr, ob, own, own_exact, max(max_usd, cap_usd or 0.0), hrs, step=step)
-    pick = pick_rung(cands, max_usd)
+    pick = pick_rung(cands, max_usd, frac)
     if pick is None:
         return (None, None, cands) if cap_usd is not None else (None, None)
     # what the bot earns there now, on its own resting orders (live book)
@@ -610,6 +616,9 @@ def main(argv=None) -> int:
     ap.add_argument("--why", default="", help="the reason, kept with an --approve / --reject")
     ap.add_argument("--cap-usd", type=float,
                     help="with --approve: the most the series' rungs may risk together (none: no cap)")
+    ap.add_argument("--market-usd", type=float,
+                    help="with --approve: the most a market's rung may risk, from the series' next program "
+                         "(none: --max-usd)")
     a = ap.parse_args(argv)
     os.makedirs(OUT_DIR, exist_ok=True)
     if a.approve or a.reject:
@@ -651,6 +660,15 @@ def cap_series(rows, st) -> int:
                 r["verdict"] = "over the series cap"
                 n += 1
     return n
+
+
+def market_usd(t, pr, st, now):
+    """THE SERIES' $ A MARKET (--approve KXFOO --market-usd N): N for a program that started
+    at or after the approval, None (--max-usd) for one already running then, or not started yet."""
+    e = (st.get("approved") or {}).get(series_of(t))
+    if not isinstance(e, dict) or not e.get("market_usd") or not e.get("market_from"):
+        return None
+    return float(e["market_usd"]) if ts(e["market_from"]) <= pr["start"] <= now else None
 
 
 def scan(a) -> int:
@@ -708,8 +726,9 @@ def scan(a) -> int:
         # our own cheap rung, netted out of the book like the rest of our orders
         # (and, for a market listed this period, every rung up to the $1 floor's cap)
         cap = a.floor_max_usd if floor_on and same else None
-        res = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), a.max_usd, hrs, cap_usd=cap,
-                        step=imm.market_price_step(m))
+        big = market_usd(t, pr, st, now)    # (the best rung up to it, not the 75% one)
+        res = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), big or a.max_usd, hrs, cap_usd=cap,
+                        step=imm.market_price_step(m), frac=1.0 if big else None)
         pick, cur, cands = res if cap is not None else (res[0], res[1], [])
         if t in listed_now:
             cur = 0.0                   # what the bot earns there now is this list's rung
@@ -1073,6 +1092,9 @@ def decide(a) -> int:
     if a.cap_usd is not None and not (a.approve and a.cap_usd > 0):
         log("! --cap-usd goes with --approve, above 0")
         return 1
+    if a.market_usd is not None and not (a.approve and 0 < a.market_usd <= imm.CHEAP_MAX_USD):
+        log(f"! --market-usd goes with --approve, above 0 and at most ${imm.CHEAP_MAX_USD:,.0f} (the bot's own limit)")
+        return 1
     try:
         st, _ = load_series_state(strict=True)
     except (OSError, ValueError) as e:
@@ -1084,10 +1106,13 @@ def decide(a) -> int:
             st["approved"][s] = {"at": zs(now), "note": a.why}
             if a.cap_usd is not None:
                 st["approved"][s]["cap_usd"] = a.cap_usd
+            if a.market_usd is not None:
+                st["approved"][s].update(market_usd=a.market_usd, market_from=zs(now))
             st["rejected"].pop(s, None)
             p = pat_match(s, REJECTED_1108)
             log(f"approved {s} for the cheap-side books"
                 + (f", ${a.cap_usd:,.0f} at most if every rung fills" if a.cap_usd is not None else "")
+                + (f", up to ${a.market_usd:,.0f} a market from its next program" if a.market_usd is not None else "")
                 + (f" (over the 11/08 review: {REJECTED_1108[p]})" if p else ""))
         else:
             st["rejected"][s] = {"at": zs(now), "why": a.why}

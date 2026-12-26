@@ -79,7 +79,7 @@ class TestSeriesScope(_TempPaths):
 
 class TestDecide(_TempPaths):
     def _args(self, **kw):
-        a = dict(series=cs.TRULY_FAR, approve=None, reject=None, why="", write=False, cap_usd=None)
+        a = dict(series=cs.TRULY_FAR, approve=None, reject=None, why="", write=False, cap_usd=None, market_usd=None)
         a.update(kw)
         return SimpleNamespace(**a)
 
@@ -110,6 +110,20 @@ class TestDecide(_TempPaths):
         self.assertNotIn("cap_usd", st["approved"]["KXFOO"])
         self.assertEqual(cs.decide(self._args(approve="KXFOO", cap_usd=0.0)), 1)
         self.assertEqual(cs.decide(self._args(reject="KXFOO", cap_usd=5.0)), 1)
+
+    def test_an_approval_carries_its_dollars_a_market(self):
+        self.assertEqual(cs.decide(self._args(approve="KXFOO,KXBAR", why="Jack", market_usd=200.0)), 0)
+        st, _ = cs.load_series_state(strict=True)
+        for s in ("KXFOO", "KXBAR"):
+            self.assertEqual(st["approved"][s]["market_usd"], 200.0)
+            self.assertEqual(st["approved"][s]["market_from"], st["approved"][s]["at"])
+        self.assertEqual(cs.decide(self._args(approve="KXFOO")), 0)          # again without: back to --max-usd
+        st, _ = cs.load_series_state(strict=True)
+        self.assertNotIn("market_usd", st["approved"]["KXFOO"])
+        self.assertIn("market_usd", st["approved"]["KXBAR"])
+        for bad in (0.0, imm.CHEAP_MAX_USD + 1):                             # the bot would refuse the rung
+            self.assertEqual(cs.decide(self._args(approve="KXFOO", market_usd=bad)), 1)
+        self.assertEqual(cs.decide(self._args(reject="KXFOO", market_usd=200.0)), 1)
 
     def test_the_series_cap_keeps_the_best_rungs_that_fit(self):
         """Jack 2026-12-23 approved KXFRPRES1RDEPT1ST at $630; the scan then read $1,443."""
@@ -338,6 +352,56 @@ class TestRenderDiscover(unittest.TestCase):
         lines, n = cs.render_discover(d, now)
         self.assertEqual(n, 0)
         self.assertIn("and that the timing check passes", "\n".join(lines))
+
+
+class TestMarketUsd(_TempPaths):
+    """Jack 2026-12-26: "Yes", to "Should I raise the CPI and El Nino cheap books
+    to $200 a market, starting with their next reward programs?" """
+    T, OTHER = "KXFOO-28-A", "KXBAR-28-A"
+
+    def _scan(self, start, st, write=True):
+        """One --write run on two 1c books whose programs began at `start`; {ticker: listed entry}."""
+        now = datetime.now(timezone.utc)
+        pr = {"pd": 20.0, "start": start, "end": now + timedelta(days=5), "target": 20000.0, "df": 0.5}
+        far = (now + timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mk = [{"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
+               "expected_expiration_time": far, "close_time": far} for t in (self.T, self.OTHER)]
+
+        def rd(path, params=None):
+            return {"markets": mk} if path == "/markets" else _book([(1, 20000)], [(97, 20000)])
+        cs.save_series_state(st)
+        a = SimpleNamespace(series="KXNONE", min_days=182.0, max_usd=100.0, bar=1.10, floor_aim=1.20, floor=1.00,
+                            floor_max_usd=200.0, include_quoted=False, report=None, write=write)
+        with mock.patch.object(cs, "programs", lambda c, keep, n: {t: dict(pr) for t in (self.T, self.OTHER)}),                 mock.patch.object(cs, "rd", rd),                 mock.patch.object(cs, "own_orders", lambda c: ({}, {}, set())),                 mock.patch.object(cs, "period_banked", lambda path=None: {}),                 mock.patch.object(cs, "held_positions", lambda: {}),                 mock.patch.object(cs, "cap_unwinding", lambda: set()),                 mock.patch.object(imm, "_fair_reader_client", lambda: None),                 mock.patch.object(imm.IncentiveMarketMaker, "_blocked", staticmethod(lambda t: False)):
+            self.assertEqual(cs.scan(a), 0)
+        with open(self.list_path, encoding="utf-8") as fh:
+            return json.load(fh)["markets"]
+
+    def test_the_next_program_lists_the_bigger_rung(self):
+        now = datetime.now(timezone.utc)
+        big = {"at": cs.zs(now - timedelta(days=2)), "market_usd": 200.0, "market_from": cs.zs(now - timedelta(days=2))}
+        st = {"approved": {"KXFOO": big, "KXBAR": {"at": big["at"]}}, "rejected": {}, "seen": {}}
+        # the program already running at the approval keeps --max-usd
+        old = self._scan(now - timedelta(days=3), st)
+        self.assertEqual(old[self.T]["risk_usd"], 75.0)
+        self.assertEqual(old[self.T]["size"], old[self.OTHER]["size"])
+        # the next one: the best rung up to $200, on this series alone, and the later hourly runs hold it
+        new = self._scan(now - timedelta(days=1), st)
+        self.assertEqual(new[self.T]["risk_usd"], 200.0)
+        self.assertEqual(new[self.OTHER]["size"], old[self.OTHER]["size"])
+        self.assertEqual(self._scan(now - timedelta(days=1), st)[self.T]["risk_usd"], 200.0)
+
+    def test_which_program_it_covers(self):
+        now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        st = {"approved": {"KXFOO": {"market_usd": 200.0, "market_from": "2026-12-26T18:00:00Z"}, "KXBAR": {}}}
+
+        def usd(t, start):
+            return cs.market_usd(t, {"start": start}, st, now)
+        self.assertEqual(usd(self.T, now - timedelta(days=1)), 200.0)
+        self.assertIsNone(usd(self.T, now - timedelta(days=7)))      # running at the approval
+        self.assertIsNone(usd(self.T, now + timedelta(hours=1)))     # not started yet
+        self.assertIsNone(usd(self.OTHER, now - timedelta(days=1)))
+        self.assertIsNone(usd("KXFOOBAR-28-A", now - timedelta(days=1)))
 
 
 class TestDollarFloor(_TempPaths):
