@@ -3158,6 +3158,20 @@ class IdeasTests(Base):
         self.assertIn("Fills and trading are not scaled (67 series-nights, the joins since 2026-11-06). The rewards "
                       "column is after the factor, the floor check before it.", line)
         self.assertIn("Day blocks are not scaled", line)
+        # R-261223-01: the check after the factor, and the block's own count in its row
+        out = []
+        low = {"series": "KXLOW", "block": "00-07", "clear_floor": 1, "clear_of": 7, "period_days": 14.0,
+               "under_floor": True}
+        rv.render_ideas({"ideas": [dict(low, series="KXHIGHER", clear_floor=5, under_floor=False), low],
+                         "bar": {"night_realisation": real, "night_floor": {"after_factor": True}}}, out.append)
+        line = next(ln for ln in out if "THE NIGHT REALISATION" in ln)
+        self.assertIn("The rewards column is after the factor, and so is the floor check (R-261223-01", line)
+        self.assertNotIn("the floor check before it", line)
+        row = {k: next(ln for ln in out if ln.startswith(f"| {k} |")) for k in ("KXLOW", "KXHIGHER")}
+        self.assertIn("UNDER THE FLOOR: 1 of 7 markets reach the payout floor in the 14-day period", row["KXLOW"])
+        self.assertIn("5 of 7 markets reach the payout floor", row["KXHIGHER"])
+        self.assertNotIn("UNDER THE FLOOR", row["KXHIGHER"])
+        self.assertTrue({"clear_floor", "clear_of", "period_days", "under_floor"} <= set(rv.IDEA_KEEP))
         # nothing measured: the line says why, and claims no factor
         out = []
         rv.render_ideas({"ideas": [], "bar": {"night_realisation": {

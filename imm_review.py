@@ -14756,6 +14756,8 @@ IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "cal
              "news_in_window", "moved_by_ratio",
              # THE NIGHTS FIXES (2026-12-09): a night block priced at the family's size
              "size",
+             # R-261223-01: a night block's markets that reach the payout floor
+             "clear_floor", "clear_of", "period_days", "under_floor",
              "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
 
 
@@ -14899,6 +14901,9 @@ def render_ideas(idx: dict, a) -> None:
             miss = imm_ideas.miss_text(sc).lstrip("; ")
             if miss and last != "veto":
                 tail = f"{tail}; {miss}"
+            flo = imm_ideas.floor_text(sc)        # R-261223-01: how many of a night block's markets get paid
+            if flo:
+                tail = ("UNDER THE FLOOR: " if sc.get("under_floor") else "") + flo + (f"; {tail}" if tail else "")
             ratio = j.get("ratio")
             jx = f"{j.get('in')}/{j.get('rest')}" + (f" ({ratio:g}x)" if ratio is not None else "")
             kept = sc.get("net_kept")
@@ -14939,7 +14944,10 @@ def render_ideas(idx: dict, a) -> None:
         a("...and at what joined series went on to earn (THE NIGHT REALISATION, 12/21): " + nrt[0].lower() + nrt[1:]
           + (f" ({int(_f(nrl.get('nights')))} series-nights, the joins since {(nrl.get('window') or ['?'])[0]})"
              if nrl.get("n") else "")
-          + (". The rewards column is after the factor, the floor check before it. One factor is blunt: when it "
+          + (". The rewards column is after the factor, "
+             + ("and so is the floor check (R-261223-01; IMM_IDEAS_NIGHT_FLOOR_AFTER_FACTOR=0 puts it before)"
+                if (b.get("night_floor") or {}).get("after_factor") else "the floor check before it")
+             + ". One factor is blunt: when it "
              "was built it ran lower on recent joins and on large prizes, so read a night prize as still likelier "
              "over than under. Day blocks are not scaled: nothing joined on a day block to measure"
              if nrl.get("factor") else "") + ".")

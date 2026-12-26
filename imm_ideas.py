@@ -134,9 +134,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-import payout_floor
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import payout_floor
 
 ET = ZoneInfo("America/New_York")
 STATUS_DIR = os.environ.get("IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")

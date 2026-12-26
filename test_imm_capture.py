@@ -281,6 +281,20 @@ class FamilySeriesTests(unittest.TestCase):
         self.assertNotIn("family_series", out)
         self.assertNotIn(self.BLOCK, "\n".join(self.lines(out)))
 
+    def test_a_dear_family_spread_thin_shows_its_costliest(self):
+        # Carbon Arc, AI & tech and Company KPIs cost over $2/day with no series over $1/day
+        for i in range(cp.FAMILY_ALWAYS + 2):
+            self.add(f"KXTHIN{i}", "Thin", 4, 1, 5.0 + i / 10)
+        out = self.out()
+        row = out["families"][0]
+        self.assertGreater(row["cost_day"], cp.FAMILY_ALWAYS_DAY)
+        x, = out["family_series"]
+        self.assertEqual(len(x["series"]), cp.FAMILY_ALWAYS)
+        self.assertTrue(all(0 < s["cost_day"] <= cp.FAMILY_SERIES_MIN_DAY for s in x["series"]), x["series"])
+        self.assertEqual(x["others"]["series"], 2)
+        self.assertGreaterEqual(min(s["cost"] for s in x["series"]) + 0.01, x["others"]["cost"] / 2)
+        self.assertAlmostEqual(sum(s["cost"] for s in x["series"]) + x["others"]["cost"], row["cost"], places=1)
+
 
 def bot_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()       # the bot's own format

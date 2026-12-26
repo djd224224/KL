@@ -54,7 +54,9 @@ EACH FAMILY'S OWN SLOW SERIES (R-261210-13). The series list is cut book-wide, s
 night can fill it and a family whose lag recurs over many small start times had no series
 named. After it, each family's own series over FAMILY_SERIES_MIN_DAY $/day (at most
 FAMILY_SERIES of them) and the rest of the family in one figure, so a family's lines sum to
-its row in the table. IMM_CAPTURE_FAMILY_SERIES=0 turns it off.
+its row in the table. A family over FAMILY_ALWAYS_DAY $/day whose lag is spread so thin that
+no series is over the bar shows its FAMILY_ALWAYS costliest. IMM_CAPTURE_FAMILY_SERIES=0
+turns it off.
 
 Both files are read one top-level entry at a time (iter_top): reward_programs.json
 is ~90 MB and the box runs the bot beside the review; a whole json.load of both
@@ -90,6 +92,8 @@ TOP_NEVER = 8
 FAMILY_SERIES_ENV = "IMM_CAPTURE_FAMILY_SERIES"
 FAMILY_SERIES = 5                    # a family's own series shown, at most (R-261210-13)
 FAMILY_SERIES_MIN_DAY = 1.0          # and only those over this lag cost, $/day
+FAMILY_ALWAYS_DAY = 2.0              # ...but a family over this shows some whatever they cost
+FAMILY_ALWAYS = 3                    # its costliest, this many
 
 
 def iter_top(path: str) -> Iterator[Tuple[str, object]]:
@@ -228,7 +232,8 @@ def _stats(rows: List[dict], days: float) -> dict:
 def _family_series(fam: Dict[str, List[dict]], order: List[str], days: float) -> List[dict]:
     """Each family's own series over FAMILY_SERIES_MIN_DAY $/day by lag cost, at most
     FAMILY_SERIES, and "others" (the rest of its series in one figure): the two sum to the
-    family's row. A family with none over the bar is left out."""
+    family's row. With none over the bar, a family over FAMILY_ALWAYS_DAY shows its
+    FAMILY_ALWAYS costliest and any other is left out."""
     out = []
     for f in order:
         by: Dict[str, List[dict]] = defaultdict(list)
@@ -237,6 +242,8 @@ def _family_series(fam: Dict[str, List[dict]], order: List[str], days: float) ->
         ser = sorted(({"series": s, "family": f, **_stats(xs, days)} for s, xs in by.items()),
                      key=lambda x: -x["cost"])
         top = [x for x in ser if x["cost_day"] > FAMILY_SERIES_MIN_DAY][:FAMILY_SERIES]
+        if not top and sum(x["cost"] for x in ser) / days > FAMILY_ALWAYS_DAY:
+            top = [x for x in ser if x["cost"] > 0][:FAMILY_ALWAYS]
         if not top:
             continue
         for x in top:
@@ -767,7 +774,8 @@ def render(cp: dict, a: Callable[[str], None]) -> None:
     fs = cp.get("family_series") or []
     if fs:
         a(f"Each family's own series over ${FAMILY_SERIES_MIN_DAY:,.0f}/day of lag cost, at most {FAMILY_SERIES} a "
-          f"family, and the rest of the family in one figure (MODELLED; R-261210-13; {FAMILY_SERIES_ENV}=0 turns "
+          f"family (a family over ${FAMILY_ALWAYS_DAY:,.0f}/day with none that slow: its {FAMILY_ALWAYS} costliest), "
+          f"and the rest of the family in one figure (MODELLED; R-261210-13; {FAMILY_SERIES_ENV}=0 turns "
           "it off):")
         for x in fs:
             for s in x["series"]:
