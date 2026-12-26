@@ -24,7 +24,8 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
   waves_unwind  STATUS_DIR/UNWIND_ONLY_WAVES exists: a live wave entry the switch covers
                 closes only. Covered: no wave_added, or one no later than the switch
                 file's mtime; a newer wave's market while |position| >= 300
-                (WAVE_UNWIND_MIN_CONTRACTS).
+                (WAVE_UNWIND_MIN_CONTRACTS), but for the bids of a long on a person the
+                bot is buying back (THE CANDIDATE UNWIND below).
   past_stop     a list entry whose stop has passed: the stop is its cutoff, so closes only.
   skipped_entry a wave-list entry the bot cannot load (no stop anywhere, not an object,
                 or -- with IMM_PVD_NO_LIMITS_OFF=0 -- no limits) falls to the plain path in
@@ -55,6 +56,18 @@ the audit can't see those, so it allows the size wherever the switch covers a li
 (looser there, never a false alarm). The cost line comes from what the RUNNING bot has:
 its config_history row's code:WAVE_UNWIND_FULL_*_C, else the knob in incentive_mm.py's
 source (the launcher's IMM_ value, else its default), else 0 = the rule is not in the bot.
+
+THE CANDIDATE UNWIND (Jack 2026-12-26: "Yes", to "Should I teach the audit about the
+candidate buy-back, so it stops flagging these bids?"). While the bot buys back a person it
+is far net short, a state it is LONG there bids on like a flat one: its close would add to
+the short (incentive_mm._waves_switch_covers, 5f0d6cb). On 12/26 17:12Z that emailed as a
+waves_unwind breach: DeSantis in Ohio, long 450 and bidding ~3,500 while net short 8,710. So
+on a newer wave's market held long, waves_unwind leaves the bids alone while (1) the bot marks
+that person "unwinding" in corr_groups.json, the file under PERSON_UNWIND_MAX_S old (missing,
+unreadable or older = nobody), and (2) the account's own positions still come to a net short
+on that person, so a mark the bot left on hides nothing. The asks stay under closes-only, a
+short is judged as ever, and every other rule reads the market as before. Each run's row
+names the people ("person_unwind") and the longs it left alone (cover "person_unwind_long").
 
 THE KEPT-RUNG BAND. The bot keeps a resting rung while its size is within ATREF_COUNT_TOL
 (0.2) of the size it now wants (diff_orders, atref ladder) and replaces it at its TTL
@@ -290,6 +303,11 @@ PVD_FILE = "post_vote_dead_books.json"       # incentive_mm.PVD_FILE
 CHEAP_FILE = "cheap_side_books.json"         # incentive_mm.CHEAP_FILE
 CA_TRIAL_FILE = "ca_cheap_trial.json"        # incentive_mm.CA_TRIAL_FILE (the foot traffic trial)
 LS_TRIAL_FILE = "longshot_trial.json"        # incentive_mm.LS_TRIAL_FILE (the longshot trial)
+CORR_STATUS_FILE = "corr_groups.json"        # incentive_mm.CORR_STATUS_FILE (THE CANDIDATE UNWIND)
+PERSON_UNWIND_MAX_S = 1800.0                 # (written every 5 min and on a change; pvd_wave_tune's bound)
+# incentive_mm._CORR_PERSON: the series whose markets are one person's
+PERSON_SERIES = frozenset({"KXDPRESPRIMARY", "KXRPRESPRIMARY", "KXDPRESDELEGATE", "KXRPRESDELEGATE",
+                           "KXPRESNOMD", "KXPRESNOMR", "KXPRESPERSON", "KXPRESSTATEPERSON"})
 HALT_FILE = "HALT"
 UNWIND_ONLY_FILE = "UNWIND_ONLY"
 UNWIND_WAVES_FILE = "UNWIND_ONLY_EXCEPT_WAVES"
@@ -862,6 +880,37 @@ def load_stops(doc: Optional[dict], now_ts: float) -> Dict[str, str]:
     return out
 
 
+def person_key_of(ticker: str) -> Optional[str]:
+    """"person:2028:RDES", the person's group a market belongs to, or None
+    (incentive_mm.person_key_of over corr_groups' _CORR_PERSON branch)."""
+    p = str(ticker or "").split("-")
+    if p[0] not in PERSON_SERIES:
+        return None
+    if len(p) == 4:                              # KXPRESSTATEPERSON-WI-28-JOSS
+        if re.fullmatch(r"[A-Za-z]{2}", p[1]) and re.fullmatch(r"\d{2}", p[2]) and p[3].isalnum():
+            return f"person:20{p[2]}:{p[3]}"
+        return None
+    if len(p) == 3 and re.match(r"\d{2}", p[1]) and p[2].isalnum():    # KXRPRESPRIMARY-28OH-RDES
+        return f"person:20{p[1][:2]}:{p[2]}"
+    return None
+
+
+def load_person_unwind(path: str, now_ts: float) -> frozenset:
+    """THE CANDIDATE UNWIND: the people the bot marks "unwinding" in corr_groups.json; none
+    when it is missing, unreadable or over PERSON_UNWIND_MAX_S old (the stricter reading).
+    Never raises."""
+    try:
+        doc = _load_json(path) or {}
+        at = parse_iso_utc(doc.get("generated_at"))
+        if at is None or now_ts - at.timestamp() > PERSON_UNWIND_MAX_S:
+            return frozenset()
+        return frozenset(str(g) for g, e in (doc.get("groups") or {}).items()
+                         if str(g).startswith("person:") and isinstance(e, dict)
+                         and e.get("unwinding") is True)
+    except (FileReadError, AttributeError, TypeError, ValueError):
+        return frozenset()
+
+
 def _cheap_key(e: Any) -> Optional[tuple]:
     return tuple(e.get(x) for x in CHEAP_KEYS) if isinstance(e, dict) else None
 
@@ -964,6 +1013,7 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
               if k["crypto_event_fair"] and CRYPTO_EVENT_RE.match(series_of(t))}
     return {"switches": sw, "waves": waves, "skipped": skipped, "cheap": cheap,
             "cheap_bad": cheap_bad, "stops": stops, "crypto_stops": cstops,
+            "person_unwind": load_person_unwind(os.path.join(sd, CORR_STATUS_FILE), now_ts),
             "cheap_race": os.environ.get("IMM_LIMITS_AUDIT_CHEAP_RACE", "1").strip() != "0"}
 
 
@@ -1357,6 +1407,16 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
     for o in orders:
         by_t[o["ticker"]][o["side"]].append(o)
 
+    # THE CANDIDATE UNWIND: the people the bot marks as being bought back, and that the
+    # account's own positions still have net short
+    unwinding = frozenset(cfg.get("person_unwind") or ())
+    if unwinding:
+        net: Dict[str, float] = defaultdict(float)
+        for t, n in positions.items():
+            net[person_key_of(t) or ""] += float(n)
+        unwinding = frozenset(p for p in unwinding if net[p] <= -1.0)
+    unwind_longs: List[str] = []
+
     breaches: List[dict] = []
     warns: List[dict] = []
     checked = unchecked = 0
@@ -1385,13 +1445,17 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
         # WAVES UNWIND ONLY (_waves_switch_covers)
         if uow and w_live:
             newer = k["exempt_new"] and w["wave_added"] is not None and w["wave_added"] > uow_since
-            # (THE CANDIDATE UNWIND, 2026-12-23, is not restated: the bot leaves out a LONG on a
-            # person it is buying back, so with this switch up such a bid can read as a breach)
             covered = (not newer) or (k["waves_held"] and abs(pos) >= k["wave_unwind_min"])
+            # THE CANDIDATE UNWIND: a newer wave's long on a person being bought back bids on
+            # like a flat market; its asks still only close
+            bids_on = newer and covered and pos >= 1 and person_key_of(t) in unwinding
+            if bids_on and bids:
+                unwind_longs.append(t)
             if covered:
                 # WAVE UNWIND AT FULL SIZE: the reducing side may rest its full size
                 allow, allow_why = unwind_full_allow(w, k, pos, bids, asks, uo and not uo_except)
-                hit += closes_only("waves_unwind", t, bids, asks, pos, tol, band=band, why=(
+                hit += closes_only("waves_unwind", t, bids, asks, pos, tol, band=band,
+                                   sides=("ask",) if bids_on else ("bid", "ask"), why=(
                     f" (held {abs(pos):g} >= {k['wave_unwind_min']:g})" if newer else
                     " (its wave was listed before the switch)"), allow=allow, allow_why=allow_why)
         if t in cfg["skipped"] and t not in cheap:
@@ -1525,7 +1589,7 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
         warns += races
     cover = {"tickers": len(by_t), "listed": checked, "plain_path": unchecked,
              "plain_path_contracts": round(unchecked_n, 2),
-             "orders": len(orders)}
+             "orders": len(orders), "person_unwind_long": unwind_longs}
     return breaches, warns, cover
 
 
@@ -1710,6 +1774,7 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                            "bot_config": (meta or {}).get("run_id"),
                            "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record},
                            "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]},
+                           "person_unwind": [],
                            "usd_basis": {"on": bool(k["usd_basis"] and k["usd_cap"] > 0),
                                          "cap": k["usd_cap"], "series": len(k["usd_cap_series"])}}
     err = None
@@ -1717,6 +1782,7 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     stage = "read"
     try:
         cfg = read_config(sd, k, now)
+        row["person_unwind"] = sorted(cfg["person_unwind"])      # THE CANDIDATE UNWIND
         get = with_deadline(get or kalshi_getter(), args.deadline_secs)
         orders, t1, unparsed = read_orders(get)
         positions, t2 = read_positions(get)
