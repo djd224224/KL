@@ -270,6 +270,22 @@ class FingerprintAndLogTests(Base):
         # a single code in parentheses and lower-case text are left alone
         self.assertIn("(YES)", rv.fingerprint("side (YES) refused"))
         self.assertIn("(dry)", rv.fingerprint("candidate breaker (dry): tripped"))
+
+    def test_a_weather_station_is_not_a_signature(self):
+        # R-261215-08: 63 NEW lines on 12/15, one a station; four lines read as two
+        lines = ["[precip-days] ! readings BOS failed: ReadTimeout: x", "[precip-days] ! readings KATL failed: ReadTimeout: x",
+                 "[snow-days] ! blend KBOS failed (HTTPError: 502)", "[snow-days] ! blend KDEN failed (HTTPError: 502)"]
+        fps = {rv.fingerprint(x) for x in lines}
+        self.assertEqual(fps, {"[precip-days] ! readings <STN> failed: ReadTimeout: x",
+                               "[snow-days] ! blend <STN> failed (HTTPError: N)"})
+        self.assertEqual(rv.fingerprint("! NBE KATL failed"), "! NBE <STN> failed")
+        self.assertEqual(rv.fingerprint("! blend KBOS NBE 12-26 13Z failed"), "! blend <STN> NBE N-N NZ failed")
+        self.assertEqual(rv.fingerprint("! climate report KDCA failed"), "! climate report <STN> failed")
+        self.assertIn("blend NBE", rv.fingerprint("! blend NBE is late"))     # a product, not a station
+        db = rv.fold_signature_keys({f"! readings {s} failed": {"days": {"2026-12-15": n}, "first": "2026-12-15",
+                                                                "last": "2026-12-15"}
+                                     for s, n in (("BOS", 2), ("AUS", 3))})
+        self.assertEqual({k: v["days"] for k, v in db.items()}, {"! readings <STN> failed": {"2026-12-15": 5}})
         # the stored history folds too, so the change mints no NEW and no Gone
         db = {"ALERT [toxic_halt] <T> picked off on N markets in Nmin (DSM, ORD) -- x":
               {"days": {"2026-11-20": 2, "2026-11-21": 1}, "first": "2026-11-20", "last": "2026-11-21", "sev": "ALERT"},
@@ -1915,6 +1931,11 @@ class RegistryTests(Base):
         self.assertEqual(rv.change_kind(["run_incentive_mm.ps1"]), "launcher")
         self.assertEqual(rv.change_kind(["kalshi_lib.py"]), "input")
         self.assertEqual(rv.change_kind(["pvd_scan.py", "test_pvd_scan.py"]), "input")
+        self.assertEqual(rv.change_kind(["imm_info_risk.py", "test_imm_info_risk.py"]), "input")      # R-261215-07:
+        self.assertEqual(rv.change_kind(["ca_ft_trial.py"]), "input")                   # obeyed through a file
+        self.assertIsNone(rv.not_the_imm(["imm_info_risk.py"]))
+        self.assertTrue(all(os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(rv.__file__)), n))
+                            for n in rv.WRITER_FILES))
         self.assertIsNone(rv.change_kind(["email_mod.py"]))
         self.assertIsNone(rv.change_kind(["imm_dashboard.py", "imm_review.py"]))
         self.assertIsNone(rv.change_kind(["README.md", ".claude/skills/x/SKILL.md"]))
@@ -2481,6 +2502,43 @@ class EventSinkTests(Base):
         r = self.sink_rows()["fair_hold"]
         self.assertEqual((r["status"], r["events_logged"]), ("MISSING", 2))
 
+    def test_the_twin_check_reads_its_re_prices(self):
+        # R-261223-08: quiet on a day with no rung past its bound; the banner, a clear and the
+        # exempt cheap rung's line write no row
+        for i in range(1, 15):
+            self.write(f"twin_check_{(DAY - timedelta(days=i)).isoformat()}.jsonl", '{"t": "x"}\n')
+        other = (f"{self.u} 05:02:32Z twin check (2026-11-11): on -- in every mutually exclusive event a bid rests\n"
+                 f"{self.u} 06:00:00Z [IMM] twin check KXA-28-B: clear\n"
+                 f"{self.u} 06:00:01Z [IMM] twin check KXA-28-B bid: cheap rung 2c x500 rests past the bound\n")
+        self.write(f"incentive-mm-{self.u}.log", other)
+        r = self.sink_rows()["twin_check"]
+        self.assertEqual((r["status"], r["events_logged"]), ("quiet", 0))
+        self.write(f"incentive-mm-{self.u}.log", other
+                   + f"{self.u} 06:35:42Z [IMM] twin check KXA-28-B bid: 3.1c -> 3c -- its 10 sibling(s) are bid 99c\n"
+                   + f"{self.u} 06:35:43Z [IMM] twin check (dry) KXA-28-C ask: 86c -> 87c -- KXA-28-B is offered\n")
+        r = self.sink_rows()["twin_check"]
+        self.assertEqual((r["status"], r["events_logged"]), ("MISSING", 2))
+
+    def test_a_day_without_a_bot_start_is_quiet_for_the_sinks_a_start_writes(self):
+        # R-261213-10, R-261224-01: 12/13 and 12/24 had no start in the UTC day
+        for i in range(1, 15):
+            d = (DAY - timedelta(days=i)).isoformat()
+            self.write(f"config_history_{d}.jsonl", "{}\n")
+            self.write(f"floor_state_{d}.jsonl", "x" * 900_000)
+        self.write(f"floor_state_{self.u}.jsonl", "x" * 9_000)
+        start = "{d} 18:51:33Z === incentive_mm_v1.2 run=22ab1b8d mode=LIVE config=6b4cf1b7 ===\n"
+        prev = (DAY - timedelta(days=1)).isoformat()
+        self.write(f"incentive-mm-{prev}.log", start.format(d=prev) + f"{self.u} 01:00:00Z [IMM] cycle ok\n")
+        rows = self.sink_rows()
+        self.assertEqual((rows["config_history"]["status"], rows["config_history"]["events_logged"]), ("quiet", 0))
+        self.assertIn("no bot starts in the bot log", rows["config_history"]["note"])
+        self.assertEqual(rows["floor_state"]["status"], "LOW")                   # the status stands, with the reason
+        self.assertIn("no bot start that day", rows["floor_state"]["note"])
+        self.write(f"incentive-mm-{self.u}.log", start.format(d=self.u))
+        rows = self.sink_rows()
+        self.assertEqual((rows["config_history"]["status"], rows["config_history"]["events_logged"]), ("MISSING", 1))
+        self.assertNotIn("note", rows["floor_state"])
+
     def test_a_sink_without_a_marker_keeps_the_plain_rule(self):
         for i in range(1, 15):
             self.write(f"orders_{(DAY - timedelta(days=i)).isoformat()}.jsonl", "x" * 1000)
@@ -2733,6 +2791,41 @@ class SinceLiveTests(Base):
         self.assertEqual(sr.render_since_live({"rows": [{"flags": []}]}), "")
         self.assertIn(("1 new change(s) losing since live", "amber"),
                       sr.health_checks({"registry": {"since_live": sl}}))
+
+    def test_the_hours_before_a_change_are_not_its_figures(self):
+        # R-261216-13: 4620ce3 read LOSING on 12/16 for two fills 95 minutes before it went live
+        self.archive(DAY, {"KXGR-26X-A": _row(rew=24, pnl=-300, fills=2, cts=1000, rest=4327, pos1=-600, mk1=78,
+                                              fx=[0, 0, 0, 0, 0, 0, -300, 1000]),
+                           "KXRT-A-1": _row(rew=10, pnl=-30, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        fill = lambda i, hh, mm, n, px: {"ts": _ts(DAY, hh, mm), "fill_id": i, "ticker": "KXGR-26X-A",   # noqa: E731
+                                         "our_book_side": "ask", "yes_price_cents": px, "count": n}
+        self.jsonl(f"fills_{DAY.isoformat()}.jsonl", [fill("a", 13, 0, 600, 28.0), fill("b", 20, 0, 400, 78.0)])
+        row = lambda sl: [r for r in sl["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]     # noqa: E731
+        gr = row(self.run_it())
+        self.assertEqual((gr["flags"], gr["net_new"], gr["fills"], gr["cts"]), ([], 24.0, 1, 400.0))
+        self.assertEqual(gr["pre"], {"fills": 1, "cts": 600.0, "new_fills": -300.0, "rew": None})
+        self.assertEqual(gr["mt_c"], 0.0)                     # the fill after it marks at its own price
+        # with the hourly file the hours' rewards leave too, and the usual day counts by its share
+        os.makedirs(os.path.dirname(rv.hourly_path(DAY.isoformat())), exist_ok=True)
+        with open(rv.hourly_path(DAY.isoformat()), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\nKXGR,2,18,10,7,7,1\nKXGR,20,6,10,5,5,1\n"
+                     "KXRT,20,10,10,5,5,1\n")
+        sl = self.run_it()
+        gr = row(sl)
+        self.assertEqual((gr["pre"]["rew"], gr["rew"], gr["net_new"]), (18.0, 6.0, 6.0))
+        rt = [r for r in sl["rows"] if r["keys"] == ["ccc3333"]][0]
+        self.assertAlmostEqual(rt["vs_usual"], -20 - 25 * 15 / 24, places=1)          # live 09:00: 15 of 24 h
+        L = []
+        rv.render_since_live(sl, L.append)
+        self.assertIn("- aaa1111, bbb2222, the hours before it on its live day (not in its row): 1 fills, 600 "
+                      "contracts, -$300.00 at the day's end, rewards +$18.00", "\n".join(L))
+        # the same loss after it went live is its own; off = the whole live day
+        self.jsonl(f"fills_{DAY.isoformat()}.jsonl", [fill("a", 16, 0, 600, 28.0), fill("b", 20, 0, 400, 78.0)])
+        self.assertIn("losing", row(self.run_it())["flags"])
+        self.jsonl(f"fills_{DAY.isoformat()}.jsonl", [fill("a", 13, 0, 600, 28.0), fill("b", 20, 0, 400, 78.0)])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SINCE_LIVE_SPLIT": "0"}):
+            gr = row(self.run_it())
+        self.assertEqual((gr["flags"], gr["net_new"], gr["pre"]), (["losing", "picked off"], -276.0, None))
 
     def test_a_loss_inside_one_tick_is_never_losing(self):
         # R-261130-07: a change read LOSING on one 0.1c mark move on 166,940 contracts at 1c
@@ -3065,6 +3158,20 @@ class IdeasTests(Base):
         self.assertIn("Fills and trading are not scaled (67 series-nights, the joins since 2026-11-06). The rewards "
                       "column is after the factor, the floor check before it.", line)
         self.assertIn("Day blocks are not scaled", line)
+        # R-261223-01: the check after the factor, and the block's own count in its row
+        out = []
+        low = {"series": "KXLOW", "block": "00-07", "clear_floor": 1, "clear_of": 7, "period_days": 14.0,
+               "under_floor": True}
+        rv.render_ideas({"ideas": [dict(low, series="KXHIGHER", clear_floor=5, under_floor=False), low],
+                         "bar": {"night_realisation": real, "night_floor": {"after_factor": True}}}, out.append)
+        line = next(ln for ln in out if "THE NIGHT REALISATION" in ln)
+        self.assertIn("The rewards column is after the factor, and so is the floor check (R-261223-01", line)
+        self.assertNotIn("the floor check before it", line)
+        row = {k: next(ln for ln in out if ln.startswith(f"| {k} |")) for k in ("KXLOW", "KXHIGHER")}
+        self.assertIn("UNDER THE FLOOR: 1 of 7 markets reach the payout floor in the 14-day period", row["KXLOW"])
+        self.assertIn("5 of 7 markets reach the payout floor", row["KXHIGHER"])
+        self.assertNotIn("UNDER THE FLOOR", row["KXHIGHER"])
+        self.assertTrue({"clear_floor", "clear_of", "period_days", "under_floor"} <= set(rv.IDEA_KEEP))
         # nothing measured: the line says why, and claims no factor
         out = []
         rv.render_ideas({"ideas": [], "bar": {"night_realisation": {
@@ -3841,12 +3948,47 @@ class LimitsAuditTests(Base):
                   "under 50c (default)",
                   "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
             self.assertIn(s, md)
-        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 |  | bid 40 rests past the stop |", md)
-        self.assertIn("| cheap_book / KXB-2 / ask | 2 | 11-24 22:00 | 11-24 22:05 | 1,500 before the list's "
+        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 |  |  |  | bid 40 rests past the "
+                      "stop |", md)
+        self.assertIn("| cheap_book / KXB-2 / ask | 2 | 11-24 22:00 | 11-24 22:05 |  |  | 1,500 before the list's "
                       "22:01 ET write (now 1,000) | ask 3 under the floor |", md)
         self.assertEqual(rv._la_bot_cell({"bot_size": 500, "from": "now", "written": None}), "500, the list now")
         self.assertEqual(rv._la_bot_cell({"bot_size": None, "from": "unknown", "written": "2026-11-25T03:01:19Z"}),
                          "? (list written 22:01 ET, nothing before it on file)")
+
+    def test_each_breach_has_its_dollars_and_its_class(self):
+        # R-261217-13: ruling 12/17's breaches took five hand calls
+        self.jsonl(f"config_history_{(DAY - timedelta(days=3)).isoformat()}.jsonl", [
+            {"ts": (DAY - timedelta(days=3)).isoformat() + "T12:00:00+00:00", "config": {
+                "code:MARKET_USD_CAP": "2500.0", "code:MARKET_USD_CAP_SERIES": "{'KXFXEVENT': 6000.0}"}}])
+        rv._BOOK_MEMO.clear()
+
+        def f(rule, t, side, lots, held=0.0, **kw):
+            n = sum(x for x, _p in lots)
+            return {"key": f"{rule}|{t}|{side}", "rule": rule, "ticker": t, "side": side, "resting": n, "pos": held,
+                    "post": held + n, "prices": sorted({p for _n, p in lots}),
+                    "detail": f"{n:g} resting on the {side} (" + ", ".join(f"{x:g}@{p:g}c" for x, p in lots) + ")", **kw}
+        fs = [f("position_cap", "KXA-1", "bid", [(10198.0, 7.7)], bot_size=5400, bot_size_from="now", cap=5400.0),
+              f("position_cap", "KXA-2", "bid", [(20000.0, 7.7)], held=20000.0),             # held + resting $3,080
+              f("position_cap", "KXFXEVENT-3", "ask", [(5000.0, 40.0)]),                    # $3,000 of its own $6,000
+              f("position_cap", "KXA-4", "ask", [(5000.0, 40.0)], basis="usd", cap_usd=2500.0),
+              f("past_stop", "KXA-5", "ask", [(300.0, 95.9), (300.0, 96.1)], held=300.0),
+              f("cheap_book", "KXA-6", "bid_size", [(2400.0, 2.0)], held=100.0)]
+        self.audit_rows([{"ts": _z(_ts(DAY, 21, 5)), "ok": True, "breaches": 6, "findings": fs,
+                          "new_confirmed": ["position_cap|KXA-1|bid"], "alert_rc": 0}])
+        la = rv.sec_limits_audit(DAY, now=rv.et_bounds(DAY)[1] + 600)
+        self.assertEqual({b["key"].split("|")[1]: (b["cls"], b["usd"], b["cap_usd"]) for b in la["breaches"]}, {
+            "KXA-1": ("unit mismatch", 785.25, 2500.0), "KXA-2": ("overage", 1540.0, 2500.0),
+            "KXFXEVENT-3": ("unit mismatch", 3000.0, 6000.0), "KXA-4": ("overage", 3000.0, 2500.0),
+            "KXA-5": ("duplicate lot", 24.0, None), "KXA-6": ("overage", 48.0, None)})
+        self.assertEqual(la["classes"]["unit mismatch"], {"n": 2, "usd": 3785.25})
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        self.assertIn("| $785 ($2,500) | unit mismatch | 5,400, the list now |", md)
+        self.assertIn("overage 3 ($4,588 resting); unit mismatch 2 ($3,785 resting); duplicate lot 1 ($24 resting)", md)
+        self.assertIn("- CONFIRMED position_cap|KXA-1|bid at 11-24 21:05 ET (email exit 0) [unit mismatch; $785 "
+                      "($2,500); bot's size 5,400, the list now; held 0]", md)
 
     def run_record(self, rows, junk=()):
         """limits_audit/runs_<UTC day>.jsonl (R-261206-03), by each row's own UTC day; `junk`
@@ -4183,6 +4325,53 @@ class EmailTests(Base):
         self.assertEqual(by["bot-alert-failsafe"]["n"], 2)
         # a report, as the bare subjects were: "failed" in the subject flags nothing
         self.assertEqual({(b["who"], b["sev"], b["open"]) for b in by.values()}, {("fyi", None, False)})
+
+    def test_the_series_a_flagged_alert_names_are_priced(self):
+        # R-261221-06: "1 new paying family not enrolled: KXNEW $700/day" with nothing to answer it with
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        self.states(runs=[
+            {"ts": datetime.fromtimestamp(s + 7 * h, timezone.utc).isoformat(),
+             "action_lines": ["FEED AUDIT: new paying family", "  KXNEW $700/day", "  KXSHUT-26DEC-A (4 mkts)"]},
+            {"ts": datetime.fromtimestamp(s - h, timezone.utc).isoformat(), "action_lines": ["KXOLDASK $9/day"]}])
+        rows = [_box(s + 7 * h, "IMM overrides ACTION: 1 new paying family not enrolled: KXNEW $700/day (PASS)"),
+                _box(s + 9 * h, "IMM watch: 1 not quoted ~$11/day (KXHELD) | QUOTE 1"),
+                _box(s + 10 * h, "IMM shutdown alert: KXNEVER was mentioned")]
+        with open(os.path.join(rv.CACHE_DIR, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": "x", "val": {
+                "rows": [{"series": "KXNEW", "pool": 700.0, "x1": 12.5, "call": "PASS", "why": "one person decides"}],
+                "blocked": [{"series": "KXSHUT", "pool": 90.0, "x1": 3.0, "open_call": "KEEP OFF",
+                             "open_why": "the tape picks us off"}]}}, fh)
+        with open(os.path.join(rv.CACHE_DIR, "api_gaps.pkl"), "wb") as fh:
+            pickle.dump({"at": "x", "val": {"rows": [
+                {"series": "KXHELD", "event": "KXHELD-1", "est": 7.0, "pool": 40.0, "reason": "past cutoff"},
+                {"series": "KXHELD", "event": "KXHELD-2", "est": 4.0, "pool": 20.0, "reason": "past cutoff"}]}}, fh)
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        by = {x["fp"]: x for x in em["needs"]}
+        self.assertEqual(by["email:overrides-action"]["priced"], [
+            "KXNEW: not enrolled, the scan calls PASS: $12.50/day to us now, on a $700.00/day pool (one person decides)",
+            "KXSHUT: blocked on purpose, $3.00/day to us if opened, on a $90.00/day pool; its numbers say KEEP OFF "
+            "(the tape picks us off)"])
+        self.assertEqual(by["email:family-watch-call"]["priced"], [
+            "KXHELD: enrolled, 2 event(s) unquoted, $11.00/day to us if quoted, on a $60.00/day pool (past cutoff)"])
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        md = "\n".join(L)
+        self.assertIn("What email:overrides-action names is worth (MODELLED, the hourly scans):\n- KXNEW: not", md)
+        self.assertNotIn("KXNEVER", md.split("The box's other alerts")[0])
+        fl = {f["fingerprint"]: f for f in rv.email_flags(DAY, em)}
+        self.assertTrue(any(x.startswith("MODELLED, KXNEW: not enrolled")
+                            for x in fl["email:overrides-action"]["evidence"]))
+        # no scan on file: the flag stands and says so; a scan that breaks the pricing never drops it
+        for n in ("api_unquoted.pkl", "api_gaps.pkl"):
+            os.remove(os.path.join(rv.CACHE_DIR, n))
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        self.assertEqual({x["fp"]: x for x in em["needs"]}["email:family-watch-call"]["priced"],
+                         ["KXHELD: no hourly scan prices it (quoted now, or nothing pays it)"])
+        with mock.patch.object(rv, "price_mail_series", side_effect=ValueError("boom")):
+            em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        self.assertEqual(len(em["needs"]), 2)
+        self.assertIn("could not be priced: ValueError: boom", em["needs"][0]["priced"][0])
 
     def test_the_boxs_alerts_are_judged_by_the_state_behind_them(self):
         s, e = rv.et_bounds(DAY)
@@ -4961,6 +5150,7 @@ class BooksTests(Base):
         self.assertEqual(quiet.get("as-vh"), "off")
         self.assertEqual(quiet.get("scan"), "off")
         self.assertEqual((bk["dark"], bk["unmapped"]), ([], []))
+        self.assertIn("PRECIP_DAYS_PULL_UNTIL", rv.BOOK_KEYS_KNOWN)          # R-261223-04: the pull test's end
         self.assertEqual(bk["cheap_report"], {"rewards": 0.4, "fill_cost": 0.0, "markets": 1})
         self.assertEqual(rv.book_flags(DAY, {"books": bk}), [])
         L = []
@@ -6490,7 +6680,18 @@ class TestClockSweepFlags(Base):
         rv._bomb_rerun_run.return_value = {"at": "t", "modules": {}}
         with mock.patch.object(rv, "sec_changes_commits", return_value=commits):
             self.assertEqual(rv.touched_rerun(DAY, ("test_done",)), {"at": "t", "modules": {}})
+            # R-261223-11: by risk under a time budget (foo_fair-like files first), not the 3 smallest
+            rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_bar", "test_foo"], rv.TOUCHED_NO_CAP, 300.0, True)
+            rv._bomb_rerun_run.reset_mock()
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_TOUCHED_TESTS_SECS": "0"}):
+                rv.touched_rerun(DAY, ("test_done",))
             rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_bar", "test_foo"], 3, 300.0, True)
+            rv._bomb_rerun_run.reset_mock()
+            rv._write_json(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), {"run_id": "r", "bombs": [
+                {"test": "test_foo.X.test_y", "module": "test_foo"}], "red_today": []})
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_TOUCHED_TESTS_SECS": "90"}):
+                rv.touched_rerun(DAY, ("test_done",))
+            rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_foo", "test_bar"], rv.TOUCHED_NO_CAP, 90.0, True)
             rv._bomb_rerun_run.reset_mock()
             with mock.patch.dict(os.environ, {"IMM_REVIEW_RERUN_TOUCHED": "0"}):
                 self.assertEqual(rv.touched_rerun(DAY), {"off": True})
@@ -6784,6 +6985,50 @@ class TaxSplitTests(Base):
         series = {(c["day"], c["series"]) for c in rv.tax_split(self.END, days=2)["candidates"]}
         self.assertEqual(series, {(self.END.isoformat(), "KXSMALL")}
                          | {(self.d(1).isoformat(), s) for s in ("KXP", "KXS", "KXT", "KXRRR")})
+
+    def test_an_incidents_inventory_after_its_fills(self):
+        # R-261222-07: a ruled rain burst's strikes re-marked for weeks after its last fill
+        inc = {"id": "INC-RAIN", "title": "a rain burst", "status": "ruled", "rule": "tighter tolerance",
+               "rule_live": self.d(5).isoformat(),
+               "scope": {"series": ["KXWET"], "from": self.d(6).isoformat(), "to": self.d(5).isoformat(),
+                         "carry_to": self.d(1).isoformat()}}
+        self.registry(inc)
+        self.archive(self.d(5), {"KXWET-1-A": _row(rew=100, pnl=-500)})                   # inside the scope
+        self.archive(self.d(2), {"KXWET-1-A": _row(pnl=-300, cr=-300)})                   # carry only
+        self.archive(self.d(1), {"KXWET-1-A": _row(rew=100, pnl=-400, cr=-60, cs=-40)})   # -300 of it new fills
+        self.archive(self.END, {"KXWET-1-A": _row(pnl=-260, cr=-260)})                    # past carry_to
+        tx = rv.tax_split(self.END)
+        self.assertEqual((tx["tax"], tx["tax_ex"], tx["tax_ex_carry"], tx["carry_usd"]), (7.3, 4.8, 2.8, -400.0))
+        r = tx["incidents"]["rows"][0]
+        self.assertEqual((r["usd"], r["carry_usd"], r["days"]), (-500.0, -400.0, 1))
+        self.assertEqual([(c["day"], c["usd"], c["new"], c["carry"], c["recurs"]) for c in tx["candidates"]],
+                         [(self.END.isoformat(), -260.0, 0.0, -260.0, None),
+                          (self.d(1).isoformat(), -300.0, -300.0, 0.0, "INC-RAIN")])      # the rule did not hold
+        L = []
+        rv._ev_tax_split(tx, L.append)
+        text = "\n".join(L)
+        self.assertIn("1 ruled, 0 open; **2.80** without their inventory's re-marks after those days either (-$400, "
+                      "-$100/day).", text)
+        self.assertIn("tighter tolerance] -$500 (its inventory after: -$400).", text)
+        # an incident whose fills left the window still explains its inventory, and is not counted as a cost
+        tx = rv.tax_split(self.END, days=4)
+        self.assertEqual((tx["incidents"]["n"], tx["incidents"]["rows"][0]["carry_usd"], tx["tax_ex"]), (0, -400.0, 9.6))
+        # the switch reads the tax as before
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_INCIDENT_CARRY": "0"}):
+            off = rv.tax_split(self.END)
+        self.assertNotIn("tax_ex_carry", off)
+        self.assertEqual((off["tax_ex"], off["n_candidates"]), (4.8, 3))
+        # ingest checks it like `to`, and an update can set it alone
+        res = self.findings({"incidents": [
+            {"title": "t", "series": ["B"], "carry_to": "2026-12-05"},
+            {"title": "t", "series": ["B"], "to": "2026-12-05", "carry_to": "2026-12-01"},
+            {"title": "t", "series": ["B"], "to": "2026-12-05", "carry_to": "soon"},
+            {"id": "INC-RAIN", "carry_to": self.END.isoformat()}]})
+        self.assertEqual([x["why"] for x in res["rejected"]], [
+            "carry_to needs a to: it carries the inventory held after the scope's last day",
+            "carry_to 2026-12-01 is before to 2026-12-05", "carry_to 'soon' is not an ET day (YYYY-MM-DD)"])
+        self.assertEqual(res["updated"], ["INC-RAIN"])
+        self.assertEqual(rv.tax_split(self.END)["carry_usd"], -660.0)
 
     def test_ingest_adds_updates_rejects_and_logs_each_change_once(self):
         bad = [{"title": "no scope"},
@@ -7568,6 +7813,49 @@ class TrialRowAndEndingTests(BooksTests):
             rv._BOOK_MEMO.clear()
             self.assertNotIn("ls-trial", [sp["key"] for sp in rv.book_specs(DAY)])
 
+    def dark_books(self, writes, rows):
+        """The trial live with `writes` as its list history and no market of its own in the day."""
+        self.jsonl(os.path.join("..", "ca-ft-trial", "list_history.jsonl"),
+                   [{"at": at, "markets": {t: {"side": "no", "px": 2} for t in mk}} for at, mk in writes])
+        self.archive(DAY, rows)
+        rv._BOOK_MEMO.clear()
+        with mock.patch.object(rv, "program_lives", return_value=self.lives):
+            bk = self.books()
+        self.assertTrue(bk["tie"]["ok"])
+        L = []
+        rv._ev_books({"books": bk}, L.append)
+        fps = [f["fingerprint"] for f in rv.book_flags(DAY, {"books": bk})]
+        return {r["key"]: r for r in bk["strategies"]}["ca-trial"], "book:dark-ca-trial" in fps, "\n".join(L)
+
+    def test_a_trial_whose_lister_listed_nothing_is_not_dark(self):
+        # R-261224-03: the foot traffic trial's own rules emptied its list; it read dark five mornings running
+        r, flagged, md = self.dark_books([("2026-11-23T14:00:00Z", [self.MCD]), ("2026-11-24T05:00:00Z", [])],
+                                         self.rows)
+        self.assertFalse(flagged)
+        self.assertEqual(r["dark_why"], "its lister listed nothing from 11/24 00:00 ET (its own rules), so there "
+                                        "was nothing to rest")
+        self.assertIn("Live with no market of its own on the day, and why (no flag): Foot traffic trial: its "
+                      "lister listed nothing", md)
+        # the same list held all day with nothing rested: a real dark book
+        r, flagged, md = self.dark_books([("2026-11-23T14:00:00Z", [self.MCD])], self.rows)
+        self.assertTrue(flagged)
+        self.assertIsNone(r.get("dark_why"))
+        self.assertNotIn("(no flag)", md)
+        # and held for hours before it emptied: dark too
+        self.assertTrue(self.dark_books([("2026-11-23T14:00:00Z", [self.MCD]), ("2026-11-24T17:00:00Z", [])],
+                                        self.rows)[1])
+
+    def test_a_strategy_whose_markets_earned_under_an_earlier_row_is_not_dark(self):
+        # R-261223-10: the longshot trial's markets are the nights pilot's, which claims them first
+        r, flagged, md = self.dark_books([("2026-11-23T14:00:00Z", ["KXNIGHT-26X-A"])], self.rows)
+        self.assertFalse(flagged)
+        self.assertEqual(r["dark_why"], "claimed by Nights pilot (1 market): its listed tickers earned +$2.00 "
+                                        "MODELLED under that row")
+        # claimed but earning nothing there: nothing rested, so it stays dark
+        r, flagged, _ = self.dark_books([("2026-11-23T14:00:00Z", ["KXNIGHT-26X-A"])],
+                                        dict(self.rows, **{"KXNIGHT-26X-A": _row(rew=0, pnl=-1)}))
+        self.assertTrue(flagged)
+
     def test_the_nights_pilot_ending_flags_too_and_the_row_can_be_off(self):
         self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-26 05:00:00+00:00"}))
         self.write("ca_cheap_trial.json", json.dumps({"stop": "2026-12-31T05:00:00Z", "markets": {}}))
@@ -7590,13 +7878,13 @@ class RunningTestsSectionTests(BooksTests):
         self.jsonl(f"selection_snapshot_{utc}.jsonl", rows)
 
     def test_each_test_and_what_sat_out_on_price(self):
-        def r(ts, t, pool, mid=99.0, dec="extreme_mid", end="2026-11-26T05:00:00+00:00"):
+        def r(ts, t, pool, mid=99.0, dec="extreme_mid", end="2026-11-26T05:00:00+00:00", sp=0.0):
             return {"ts": ts, "ticker": t, "decision": dec, "series": t.split("-")[0], "dollars_per_day": pool,
-                    "mid_cents": mid, "program_end": end}
+                    "mid_cents": mid, "program_end": end, "spread_cents": sp}
         self.snap("2026-11-24", [
             r("2026-11-24T12:00:00+00:00", "KXRT-X-45", 100.0),
             r("2026-11-24T14:00:00+00:00", "KXRT-X-45", 80.0),            # its latest row of the day counts
-            r("2026-11-24T14:00:00+00:00", "KXRT-X-90", 50.0, mid=2.0),
+            r("2026-11-24T14:00:00+00:00", "KXRT-X-90", 50.0, mid=4.0, sp=2.0),
             r("2026-11-24T14:00:00+00:00", "KXCHEAP-29-A", 10.0),        # rests a cheap-side rung
             r("2026-11-24T14:00:00+00:00", "KXEND-1-A", 70.0, end="2026-11-24T13:00:00+00:00"),   # program over
             r("2026-11-24T14:00:00+00:00", "KXSEL-1-A", 70.0, dec="selected"),
@@ -7614,6 +7902,10 @@ class RunningTestsSectionTests(BooksTests):
                          (4, 3, 170.0, 1, 10.0))
         self.assertEqual([(b["series"], b["markets"], b["pool"], b["long"]) for b in so["series"]],
                          [("KXRT", 2, 130.0, 1), ("KXLATE", 1, 30.0, 0), ("KXCHEAP", 1, 10.0, 1)])
+        # R-261221-07: what a rung would cost: the cheap side's median mid (1c on the long market's NO side,
+        # 4c on the other), and only the first has its cheap bid at 2c or under (4c less half of 2c is 3c)
+        self.assertEqual([(b["median_mid_cheap_side"], b["n_touch_1_2c"]) for b in so["series"]],
+                         [(2.5, 1), (1.0, 1), (1.0, 1)])
         ev["tests"] = te
         L = []
         rv._ev_tests(ev, L.append)
@@ -7621,7 +7913,7 @@ class RunningTestsSectionTests(BooksTests):
         self.assertIn("## 1c. Running tests: improve, extend or end, and what to test next", md)
         self.assertIn("| Nights pilot | live |", md)
         self.assertIn("4 markets in 3 series on $170.00/day of listed pool", md)
-        self.assertIn("| KXRT | Fam KXRT | 2 | $130.00 | 1 | 0 ($0.00) |", md)
+        self.assertIn("| KXRT | Fam KXRT | 2 | $130.00 | 1 | 2.5c | 1 | 0 ($0.00) |", md)
         self.assertEqual(rv.EV_SECTIONS[4][0], "1c. Running tests")
 
     def test_no_snapshot_and_a_failed_1b(self):
@@ -7736,6 +8028,78 @@ class SizeStepTests(Base):
         self.assertIn("SAME MONEY as ebda2e2", f["evidence"][2])
         self.assertEqual(fl[1]["evidence"][2], "the lead of its own readout")
         self.assertEqual(rv.registry_flags(DAY, {}), [])
+
+
+class LosersAheadTests(Base):
+    """2d. The programs about to start on series that lately lost money (12/26: monthly rain's
+    January programs were on Kalshi's list and nothing set them beside December's loss)."""
+
+    def collect(self, **env):
+        with mock.patch.dict(os.environ, env):
+            return rv.collect(DAY, bootstrap_days=0, only=["losers_ahead"])
+
+    def seed(self):
+        end = rv.et_bounds(DAY)[1]
+        iso = lambda h: datetime.fromtimestamp(end + h * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def prog(a, b, usd_):
+            return {"periods": [[iso(a), iso(b), False]], "reward": usd_ * 10000}
+        self.write("reward_programs.json", json.dumps({
+            "KXRAINAAAM-26DEC-1": prog(24, 120, 100), "KXRAINAAAM-26DEC-2": prog(25, 120, 50),
+            "KXRAINBBBM-26DEC-1": prog(24, 120, 100),
+            "KXRT-GOOD-90": prog(24, 48, 700),                   # its series made money
+            "KXRAINCCCM-26NOV-1": prog(-24, 12, 900),            # already running at the day's end
+            "KXRAINCCCM-26DEC-1": prog(24 * 9, 24 * 20, 900)}))  # further out than the horizon
+        F = {k: 0 for k in rv.DAY_FIELDS}
+
+        def row(**kw):
+            return [dict(F, **kw)[k] for k in rv.DAY_FIELDS]
+        self.archive(DAY, {"KXRAINAAAM-26NOV-1": row(rew=10, pnl=-90, cr=-20, cs=-10, fills=3, cts=300),
+                           "KXRAINCCCM-26NOV-1": row(rew=0, pnl=-900, fills=9, cts=900),
+                           "KXRT-GOOD-80": row(rew=50, pnl=-20, fills=1, cts=10)})
+        self.archive(DAY - timedelta(days=1), {"KXRAINBBBM-26NOV-1": row(rew=5, pnl=-45, fills=2, cts=100)})
+
+    def test_a_losing_familys_next_programs_are_listed_as_one_batch(self):
+        self.seed()
+        la = self.collect()["losers_ahead"]
+        self.assertNotIn("error", la)
+        self.assertEqual((la["ahead"], la["days"]), (2, 2))
+        r, = la["batches"]                      # -80 and -40: neither city alone is over the bar
+        self.assertEqual((r["series"], r["markets"], r["pool"], r["in_h"]), (2, 3, 250, 24.0))
+        self.assertEqual((r["rew"], r["pnl"], r["new_fills"], r["net"]), (15.0, -135.0, -105.0, -120.0))
+        self.assertEqual((r["fills"], r["cts"]), (5, 400))
+        self.assertEqual(r["worst"], [["KXRAINAAAM", -80.0], ["KXRAINBBBM", -40.0]])
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 2d. Losers with a new program ahead", md)
+        self.assertIn("| 24 h | 2 | 3 | $250 | -$120.00 | +$15.00 | -$135.00 | -$105.00 | 5 | 400 | "
+                      "KXRAINAAAM -$80.00, KXRAINBBBM -$40.00 |", md)
+
+    def test_one_losing_series_lists_a_batch_that_made_money(self):
+        self.seed()
+        with mock.patch.object(rv, "LOSERS_AHEAD_NET", -60.0), \
+                mock.patch.object(rv, "family_of", return_value=("One family", "")):
+            self.archive(DAY, {"KXRAINAAAM-26NOV-1": [dict({k: 0 for k in rv.DAY_FIELDS}, rew=10, pnl=-90)[k]
+                                                      for k in rv.DAY_FIELDS],
+                               "KXRAINBBBM-26NOV-2": [dict({k: 0 for k in rv.DAY_FIELDS}, rew=500)[k]
+                                                      for k in rv.DAY_FIELDS]})
+            la = rv.sec_losers_ahead(DAY)
+        r = next(x for x in la["batches"] if x["series"] == 2)
+        self.assertGreater(r["net"], 0)
+        self.assertEqual(r["worst"], [["KXRAINAAAM", -80.0]])
+
+    def test_nothing_ahead_a_missing_file_and_the_switch(self):
+        self.write("reward_programs.json", json.dumps({}))
+        L = []
+        rv._ev_losers_ahead(self.collect(), L.append)
+        self.assertIn("None of the 0 batches ahead.", L)
+        os.remove(rv.programs_path())
+        self.assertIn("unreadable", self.collect()["losers_ahead"]["error"])
+        ev = self.collect(IMM_REVIEW_LOSERS_AHEAD="0")
+        self.assertNotIn("losers_ahead", ev)
+        L = []
+        rv._ev_losers_ahead(ev, L.append)
+        self.assertIn("IMM_REVIEW_LOSERS_AHEAD=0", "\n".join(L))
 
 
 class ExitValueTests(Base):

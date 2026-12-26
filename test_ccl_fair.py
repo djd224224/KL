@@ -256,7 +256,7 @@ class ThroughTheWatch(unittest.TestCase):
             fx.write_status(p, self.watch().refresh(SAT))
             w = fx.FxEventWatch(self.gj, lambda: ["KXUSDARSCCL"], state_path=p)
             self.assertAlmostEqual(w.ccl.vol["vol_d"], 0.0075, places=6)
-            self.assertEqual(fx.FxEventWatch._load_ccl(os.path.join(d, "none")), {})
+            self.assertEqual(fx.FxEventWatch._load_own(os.path.join(d, "none"), "ccl"), {})
 
     def test_the_cutoff_windows_count_bymas_hours(self):
         a, b = U(2026, 12, 20, 4), U(2026, 12, 30, 20)

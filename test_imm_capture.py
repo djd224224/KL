@@ -187,6 +187,115 @@ class FilesTests(unittest.TestCase):
             self.assertIn(want, "\n".join(lines))
 
 
+class FamilySeriesTests(unittest.TestCase):
+    """R-261210-13: after the book-wide list, each family's own series over $1/day (at most
+    five) and the rest of the family in one figure. The family is the ticker's second part."""
+
+    BLOCK = "Each family's own series over $1/day"
+
+    def setUp(self):
+        self.h0 = int(END // 3600) - 300
+        self.P, self.H = [], {}
+
+    def add(self, series, family, starts, lag, rate):
+        """`starts` periods a day apart, each `lag` hours late at `rate` $ an hour."""
+        for j in range(starts):
+            t, s = f"{series}-{family}-T{len(self.P)}", self.h0 + 24 * j
+            self.P.append({"t": t, "s": s * 3600, "e": (s + 48) * 3600, "pool": 1.0, "first": True})
+            self.H[t] = {s + lag + k: rate for k in range(24)}
+
+    def book(self):
+        """A launch night that fills the book-wide list, and a family of small recurring lags."""
+        for i in range(cp.TOP_SERIES + 1):
+            self.add(f"KXNIGHT{i:02d}", "Launch", 1, 10, 10.0 + i)
+        self.add("KXSLOWA", "Slow", 5, 2, 4.0)                        # $40
+        self.add("KXSLOWB", "Slow", 4, 2, 4.0)                        # $32
+        self.add("KXSLOWC", "Slow", 4, 1, 7.0)                        # $28: $1.00/day, not over it
+        self.add("KXSLOWD", "Slow", 3, 1, 0.5)
+        self.add("KXSLOWA", "Tiny", 2, 1, 1.0)                        # fam_of reads the ticker: one series, two families
+
+    def out(self):
+        rows = cp.measure(self.P, self.H, END, lambda t: t.split("-")[1])
+        for r in rows:
+            r["held"] = {"absent": r["lag"] * 3600.0}
+        return cp.summarize(rows, DAY)
+
+    def lines(self, out):
+        got = []
+        cp.render(out, got.append)
+        return got
+
+    def test_a_family_below_the_book_wide_cut_gets_its_own_rows(self):
+        self.book()
+        out = self.out()
+        self.assertEqual({x["family"] for x in out["series"]}, {"Launch"})
+        fs = {x["family"]: x for x in out["family_series"]}
+        self.assertEqual(list(fs), ["Launch", "Slow"])                # the table's order; Tiny has none over $1/day
+        self.assertEqual([x["series"] for x in fs["Slow"]["series"]], ["KXSLOWA", "KXSLOWB"])
+        self.assertEqual([x["series"] for x in fs["Launch"]["series"]],
+                         [x["series"] for x in out["series"][:cp.FAMILY_SERIES]])
+        got = self.lines(out)
+        i = next(k for k, x in enumerate(got) if x.startswith(self.BLOCK))
+        self.assertTrue(got[i - 1].startswith("- KXNIGHT01 (Launch)"), got[i - 1])     # under the book-wide list
+        self.assertEqual(got[i + 1], got[i - cp.TOP_SERIES])          # a line reads as it does there
+        self.assertIn(": ONE-OFF; held by not a candidate (100%)", got[i + 1])
+        slow = next(x for x in got if x.startswith("- KXSLOWA"))
+        self.assertIn("- KXSLOWA (Slow): 5 periods, median 2 h, max 2 h, cost $40 ($1.43/day); "
+                      "5 start time(s) with a cost, 20% from", slow)
+        self.assertNotIn("ONE-OFF", slow)
+        self.assertIn("  - Slow, its 2 other series: 7 periods, cost $30 ($1.05/day)", got)
+
+    def test_a_familys_lines_sum_to_its_row(self):
+        self.book()
+        out = self.out()
+        fams = {x["family"]: x for x in out["families"]}
+        self.assertEqual(len(out["family_series"]), 2)
+        for x in out["family_series"]:
+            o, row = x["others"], fams[x["family"]]
+            self.assertAlmostEqual(sum(s["cost"] for s in x["series"]) + o["cost"], row["cost"], places=2)
+            self.assertAlmostEqual(sum(s["cost_day"] for s in x["series"]) + o["cost_day"], row["cost_day"], delta=0.03)
+            self.assertEqual(sum(s["n"] for s in x["series"]) + o["n"], row["n"])
+
+    def test_no_remainder_line_when_every_series_is_shown(self):
+        self.add("KXONE", "Solo", 3, 5, 4.0)
+        out = self.out()
+        self.assertEqual(out["family_series"][0]["others"], {"series": 0, "n": 0, "cost": 0, "cost_day": 0.0})
+        self.assertNotIn("other series", "\n".join(self.lines(out)))
+
+    def test_the_switch_leaves_the_section_as_it_was(self):
+        self.book()
+        on = self.out()
+        with mock.patch.dict(os.environ, {cp.FAMILY_SERIES_ENV: "0"}):
+            off = self.out()
+        self.assertEqual(off, {k: v for k, v in on.items() if k != "family_series"})
+        a, b = self.lines(on), self.lines(off)
+        i = next(k for k, x in enumerate(a) if x.startswith(self.BLOCK))
+        n = 1 + sum(len(x["series"]) + 1 for x in on["family_series"])
+        self.assertEqual(a[:i] + a[i + n:], b)
+
+    def test_nothing_over_a_dollar_a_day_adds_nothing(self):
+        self.add("KXSLOWC", "Slow", 4, 1, 7.0)
+        self.add("KXSLOWD", "Slow", 3, 1, 0.5)
+        out = self.out()
+        self.assertGreater(out["families"][0]["cost_day"], cp.FAMILY_SERIES_MIN_DAY)
+        self.assertNotIn("family_series", out)
+        self.assertNotIn(self.BLOCK, "\n".join(self.lines(out)))
+
+    def test_a_dear_family_spread_thin_shows_its_costliest(self):
+        # Carbon Arc, AI & tech and Company KPIs cost over $2/day with no series over $1/day
+        for i in range(cp.FAMILY_ALWAYS + 2):
+            self.add(f"KXTHIN{i}", "Thin", 4, 1, 5.0 + i / 10)
+        out = self.out()
+        row = out["families"][0]
+        self.assertGreater(row["cost_day"], cp.FAMILY_ALWAYS_DAY)
+        x, = out["family_series"]
+        self.assertEqual(len(x["series"]), cp.FAMILY_ALWAYS)
+        self.assertTrue(all(0 < s["cost_day"] <= cp.FAMILY_SERIES_MIN_DAY for s in x["series"]), x["series"])
+        self.assertEqual(x["others"]["series"], 2)
+        self.assertGreaterEqual(min(s["cost"] for s in x["series"]) + 0.01, x["others"]["cost"] / 2)
+        self.assertAlmostEqual(sum(s["cost"] for s in x["series"]) + x["others"]["cost"], row["cost"], places=1)
+
+
 def bot_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()       # the bot's own format
 

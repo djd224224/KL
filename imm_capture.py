@@ -50,6 +50,14 @@ bot names for it: its wave list's, Vercel's, Zillow's ...), a guard holding the 
 the cost); the family and series lines say what mostly held them. The sinks are read byte-wise
 (28 days of selection events run near 2 GB). IMM_REVIEW_CAPTURE_GUARDS=0 turns it off.
 
+EACH FAMILY'S OWN SLOW SERIES (R-261210-13). The series list is cut book-wide, so one launch
+night can fill it and a family whose lag recurs over many small start times had no series
+named. After it, each family's own series over FAMILY_SERIES_MIN_DAY $/day (at most
+FAMILY_SERIES of them) and the rest of the family in one figure, so a family's lines sum to
+its row in the table. A family over FAMILY_ALWAYS_DAY $/day whose lag is spread so thin that
+no series is over the bar shows its FAMILY_ALWAYS costliest. IMM_CAPTURE_FAMILY_SERIES=0
+turns it off.
+
 Both files are read one top-level entry at a time (iter_top): reward_programs.json
 is ~90 MB and the box runs the bot beside the review; a whole json.load of both
 would hold about a gigabyte. IMM_REVIEW_CAPTURE=0 turns the section off.
@@ -81,6 +89,11 @@ EARLY_HOURS = 24
 YOUNG_HOURS = 24
 TOP_SERIES = 12
 TOP_NEVER = 8
+FAMILY_SERIES_ENV = "IMM_CAPTURE_FAMILY_SERIES"
+FAMILY_SERIES = 5                    # a family's own series shown, at most (R-261210-13)
+FAMILY_SERIES_MIN_DAY = 1.0          # and only those over this lag cost, $/day
+FAMILY_ALWAYS_DAY = 2.0              # ...but a family over this shows some whatever they cost
+FAMILY_ALWAYS = 3                    # its costliest, this many
 
 
 def iter_top(path: str) -> Iterator[Tuple[str, object]]:
@@ -216,6 +229,33 @@ def _stats(rows: List[dict], days: float) -> dict:
             "top_share": round(top[1] / cost, 3) if top and cost > 0 else None}
 
 
+def _family_series(fam: Dict[str, List[dict]], order: List[str], days: float) -> List[dict]:
+    """Each family's own series over FAMILY_SERIES_MIN_DAY $/day by lag cost, at most
+    FAMILY_SERIES, and "others" (the rest of its series in one figure): the two sum to the
+    family's row. With none over the bar, a family over FAMILY_ALWAYS_DAY shows its
+    FAMILY_ALWAYS costliest and any other is left out."""
+    out = []
+    for f in order:
+        by: Dict[str, List[dict]] = defaultdict(list)
+        for r in fam[f]:
+            by[r["series"]].append(r)
+        ser = sorted(({"series": s, "family": f, **_stats(xs, days)} for s, xs in by.items()),
+                     key=lambda x: -x["cost"])
+        top = [x for x in ser if x["cost_day"] > FAMILY_SERIES_MIN_DAY][:FAMILY_SERIES]
+        if not top and sum(x["cost"] for x in ser) / days > FAMILY_ALWAYS_DAY:
+            top = [x for x in ser if x["cost"] > 0][:FAMILY_ALWAYS]
+        if not top:
+            continue
+        for x in top:
+            x["held_by"] = _top_reason(by.pop(x["series"]))
+        rest = [r for xs in by.values() for r in xs]
+        cost = sum(r["cost"] for r in rest)
+        out.append({"family": f, "series": top,
+                    "others": {"series": len(by), "n": len(rest), "cost": round(cost, 2),
+                               "cost_day": round(cost / days, 2)}})
+    return out
+
+
 def summarize(rows: List[dict], day: date, days: int = WINDOW_DAYS) -> dict:
     cap = [r for r in rows if r["lag"] is not None]
     never = [r for r in rows if r["lag"] is None and not r["young"]]
@@ -246,6 +286,11 @@ def summarize(rows: List[dict], day: date, days: int = WINDOW_DAYS) -> dict:
                               for f, xs in fam.items()), key=lambda x: -x["cost"])
     out["series"] = sorted(({"series": s, "family": xs[0]["f"], **_stats(xs, days), "held_by": _top_reason(xs)}
                             for s, xs in ser.items()), key=lambda x: -x["cost"])[:TOP_SERIES]
+    # that cut is book-wide: a family of many small recurring lags had no series named (R-261210-13)
+    if os.environ.get(FAMILY_SERIES_ENV, "1") != "0":
+        fs = _family_series(fam, [x["family"] for x in out["families"]], days)
+        if fs:
+            out["family_series"] = fs
     hs = held_summary(cap, days)
     if hs:
         out["held"] = hs
@@ -629,6 +674,16 @@ def _held_cell(x: dict) -> str:
     return f"{_reason(hb['reason'], True)} ({_pct(hb['share'], 1)})" if hb else "-"
 
 
+def _series_line(s: dict, hb_on: bool) -> str:
+    one = s.get("starts") == 1 or (s.get("top_share") or 0) >= 0.8
+    return (f"- {s['series']} ({s['family']}): {s['n']:,} periods, median {_h(s.get('median_h'))}, max "
+            f"{_h(s.get('max_h'))}, cost ${s['cost']:,.0f} (${s['cost_day']:,.2f}/day); "
+            f"{s.get('starts', 0)} start time(s) with a cost, "
+            + (f"{_pct(s['top_share'], 1)} from {s['top_start']}" if s.get("top_share") is not None else "none")
+            + (": ONE-OFF" if one else "")
+            + (f"; held by {_held_cell(s)}" if hb_on and s.get("held_by") else ""))
+
+
 def _render_held(cp: dict, a: Callable[[str], None]) -> None:
     hd = cp.get("held") or {}
     sc = hd.get("scan") or {}
@@ -715,13 +770,20 @@ def render(cp: dict, a: Callable[[str], None]) -> None:
     if ser:
         a(f"The {len(ser)} series whose lag cost most (MODELLED):")
         for s in ser:
-            one = s.get("starts") == 1 or (s.get("top_share") or 0) >= 0.8
-            a(f"- {s['series']} ({s['family']}): {s['n']:,} periods, median {_h(s.get('median_h'))}, max "
-              f"{_h(s.get('max_h'))}, cost ${s['cost']:,.0f} (${s['cost_day']:,.2f}/day); "
-              f"{s.get('starts', 0)} start time(s) with a cost, "
-              + (f"{_pct(s['top_share'], 1)} from {s['top_start']}" if s.get("top_share") is not None else "none")
-              + (": ONE-OFF" if one else "")
-              + (f"; held by {_held_cell(s)}" if hb_on and s.get("held_by") else ""))
+            a(_series_line(s, hb_on))
+    fs = cp.get("family_series") or []
+    if fs:
+        a(f"Each family's own series over ${FAMILY_SERIES_MIN_DAY:,.0f}/day of lag cost, at most {FAMILY_SERIES} a "
+          f"family (a family over ${FAMILY_ALWAYS_DAY:,.0f}/day with none that slow: its {FAMILY_ALWAYS} costliest), "
+          f"and the rest of the family in one figure (MODELLED; R-261210-13; {FAMILY_SERIES_ENV}=0 turns "
+          "it off):")
+        for x in fs:
+            for s in x["series"]:
+                a(_series_line(s, hb_on))
+            o = x["others"]
+            if o["series"]:
+                a(f"  - {x['family']}, its {o['series']:,} other series: {o['n']:,} periods, cost ${o['cost']:,.0f} "
+                  f"(${o['cost_day']:,.2f}/day)")
     nv = cp.get("never") or {}
     if nv.get("n"):
         a(f"- Never earned on: {nv['n']:,} periods, listed pool ${nv['pool']:,.0f} over their periods (the whole "

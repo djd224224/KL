@@ -61,6 +61,7 @@ the day's email headers over IMAP, read-only, from the account the alerts go to
 from __future__ import annotations
 
 import argparse
+import ast
 import calendar
 import csv
 import email
@@ -730,12 +731,15 @@ BOOK_KEYS_KNOWN = {
     # R-261207-04: the Pokemon family's dated x2 step for the December listing (POKE_SIZE_BOOST,
     # ended 2026-12-06 05:00Z): a size knob with an end date, read on the family's own row
     "POKE_SIZE_BOOST_UNTIL": "not a strategy: the Pokemon family's dated x2 step until its end date (its family row)",
+    # R-261223-04: the 10c / 20c precipitation pull test's last day (its row is in section 1c)
+    "PRECIP_DAYS_PULL_UNTIL": "not a strategy: the precipitation pull test's end date (its test row)",
 }
 _BOOK_CFG_EXTRA = frozenset((
     "code:ASTEST_ENABLE", "code:ASTEST_MLB_SERIES", "code:ASTEST_VH_SERIES", "code:ASTEST_BB_SERIES",
     "code:ASTEST_GAS_STATES", "code:ASTEST_MLB_SIZE_MULT", "code:ASTEST_VH_SIZE_MULT", "code:ASTEST_BB_SIZE_MULT",
     "code:NAMED_EVENTS", "code:NAMED_EVENTS_ENABLE", "code:SCAN_TOP_N", "code:SCAN_DAILY_OPENINGS",
-    "code:GRADUATE_AUTO", "IMM_SCAN_TOP_N"))
+    "code:GRADUATE_AUTO", "IMM_SCAN_TOP_N",
+    "code:MARKET_USD_CAP", "code:MARKET_USD_CAP_SERIES"))            # section 6b's $ caps
 BOOK_SINCE_MAX_DAYS = 120         # the furthest back "since launch" partitions the archive
 BOOK_FAMILY_DAYS = 30             # the families' long window
 BOOK_SCAN_DAYS = 7                # the open-scan tier's markets are read for this many days back
@@ -1035,6 +1039,56 @@ def trial_markets(day: date, tb: Optional[dict] = None) -> set:
         else:
             break
     return start | seen
+
+
+DARK_LIST_MIN_S = 1800.0       # a trial's list held for less of the ET day than this listed nothing
+
+
+def trial_listed(day: date, tb: dict) -> Tuple[float, Optional[float]]:
+    """(seconds of the ET day the trial's list held a market, when it last emptied: at or
+    before the day's end with nothing listed after, else None)."""
+    s, e = et_bounds(day)
+    held, prev, mk, emptied = 0.0, s, set(), None
+    for ts, m in tb.get("writes") or []:
+        if ts >= e:
+            break
+        if mk and ts > s:
+            held += ts - max(prev, s)
+        if mk and not m:
+            emptied = ts
+        elif m:
+            emptied = None
+        prev, mk = max(ts, s), m
+    if mk:
+        held += e - max(prev, s)
+    return held, emptied
+
+
+def dark_why(r: dict, sp: dict, day: date, mrows: Dict[str, dict], specs: List[dict]) -> Optional[str]:
+    """Why a live strategy has no market in the day's table, when its own list says so
+    (R-261223-10, R-261224-03: both trials read dark every morning from 12/21 to 12/25, and none
+    was a fault), else None: a real dark book, which book_flags raises. A trial whose lister
+    listed nothing, or a strategy whose own tickers earned under an earlier row's name."""
+    if r.get("key") in ("ca-trial", "ls-trial"):
+        tb = trial_book(r["key"][:2])
+        held, emptied = trial_listed(day, tb)
+        if tb.get("writes") and held < DARK_LIST_MIN_S:
+            return ("its lister listed nothing" + (f" from {et_str(emptied, '%m/%d %H:%M')} ET" if emptied else "")
+                    + " (its own rules), so there was nothing to rest")
+    names = {x["key"]: x.get("label") or x["key"] for x in specs}
+    by: Dict[str, int] = defaultdict(int)
+    rew = 0.0
+    for t in sp.get("markets") or ():
+        v = mrows.get(t)
+        k = book_of(t, specs) if v else None
+        if k is not None and k != r.get("key") and _f(v.get("rew")) > 0:
+            by[names.get(k, k)] += 1
+            rew += _f(v.get("rew"))
+    if not by:
+        return None
+    return ("claimed by " + ", ".join(f"{n} ({c} market{'s' if c != 1 else ''})" for n, c in
+                                      sorted(by.items(), key=lambda x: -x[1]))
+            + f": its listed tickers earned {usd(rew)} MODELLED under that row")
 
 
 def _until_words(u: float) -> str:
@@ -1788,7 +1842,16 @@ def sec_books(day: date) -> dict:
                 r["split"] = nights_split(day, mrows, specs)
             except Exception as ex:          # noqa: BLE001 -- a report line, never the section
                 r["split"] = {"error": f"{type(ex).__name__}: {ex}"}
-    dark = [r["key"] for r in live if r.get("status") == "live" and not (r.get("day") or {}).get("markets")]
+    dark = []
+    for r in live:
+        if r.get("status") != "live" or (r.get("day") or {}).get("markets"):
+            continue
+        try:
+            r["dark_why"] = dark_why(r, spk.get(r["key"]) or {}, day, mrows, specs)
+        except Exception as ex:              # noqa: BLE001 -- the flag stands, with the reason unread
+            r["dark_err"] = f"{type(ex).__name__}: {ex}"
+        if not r.get("dark_why"):
+            dark.append(r["key"])
     return {"day": iso, "strategies": live, "quiet": [r for r in rows if r.get("quiet")], "families": frows,
             "tie": tie, "time_of_day": tod, "cheap_report": cheap_check, "trial_report": trial_check, "dark": dark,
             "unmapped": unmapped_book_keys(day), "windows": {"d7_from": d7[0] if d7 else None,
@@ -1854,7 +1917,8 @@ def book_flags(day: date, ev: dict) -> List[dict]:
                          f"{r.get('label') or k} is live by its config but rested nothing all day",
                          "No market of it has a row in the day archive (a row needs only an order resting at "
                          "some point). Say why: its window, its floor or admission rules, a stop, or a fault.",
-                         [f"{r.get('label') or k}: {r.get('how') or ''}"]))
+                         [f"{r.get('label') or k}: {r.get('how') or ''}"]
+                         + ([f"its own list went unread ({r['dark_err']})"] if r.get("dark_err") else [])))
     return out
 
 
@@ -1891,6 +1955,10 @@ def _ev_books(ev: dict, a) -> None:
         a(f"| {r['label']} | {r.get('status') or '?'} | {_cell(r.get('how') or '', 70)} | {d.get('markets', 0)} | "
           f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {tick} | {usd(w.get('net'))} "
           f"({w.get('days', 0)}d) | {since} |")
+    nm = [r for r in bk.get("strategies") or [] if r.get("dark_why")]
+    if nm:
+        a("\nLive with no market of its own on the day, and why (no flag): "
+          + "; ".join(f"{r['label']}: {r['dark_why']}" for r in nm) + ".")
     ch = next((r for r in bk.get("strategies") or [] if r.get("key") == "cheap" and r.get("day")), None)
     if ch:
         d = ch["day"]
@@ -2000,8 +2068,10 @@ def sat_out_on_price(day: date) -> dict:
     selection snapshot's extreme_mid rows (the mid outside the bot's 5-90c
     band), each market at its latest such row of the day whose program had not
     ended, by series: markets, the listed pool $/day (the program's own $/day,
-    not our share), how many sit long (mid 50c+, a NO rung is the cheap side)
-    and how many already rest a cheap-side or trial rung."""
+    not our share), how many sit long (mid 50c+, a NO rung is the cheap side),
+    how many already rest a cheap-side or trial rung, and what a rung would pay
+    (R-261221-07): the median mid of the cheap side, and how many have their
+    cheap-side bid at 2c or under (that mid less half the row's spread)."""
     s, e = et_bounds(day)
     last: Dict[str, dict] = {}
     pat = b'"extreme_mid"'
@@ -2030,7 +2100,8 @@ def sat_out_on_price(day: date) -> dict:
                     continue
                 if t not in last or ts >= last[t]["_ts"]:
                     last[t] = {"_ts": ts, "series": r.get("series") or series_of(t),
-                               "pool": _f(r.get("dollars_per_day")), "mid": _f(r.get("mid_cents"), 50.0)}
+                               "pool": _f(r.get("dollars_per_day")), "mid": _f(r.get("mid_cents"), 50.0),
+                               "spread": _f(r.get("spread_cents"))}
     if not files:
         return {"error": "no selection snapshot for the day"}
     books = _load_json(os.path.join(STATUS_DIR, "cheap_side_books.json"), {}) or {}
@@ -2039,7 +2110,11 @@ def sat_out_on_price(day: date) -> dict:
     by: Dict[str, dict] = {}
     for t, r in last.items():
         b = by.setdefault(r["series"], {"series": r["series"], "family": family_of(r["series"])[0], "markets": 0,
-                                        "pool": 0.0, "long": 0, "covered": 0, "pool_covered": 0.0})
+                                        "pool": 0.0, "long": 0, "covered": 0, "pool_covered": 0.0,
+                                        "n_touch_1_2c": 0, "_mids": []})
+        cheap = min(r["mid"], 100.0 - r["mid"])
+        b["_mids"].append(cheap)
+        b["n_touch_1_2c"] += 1 if 0 < cheap - r["spread"] / 2.0 <= 2.0 else 0
         b["markets"] += 1
         b["pool"] += r["pool"]
         b["long"] += 1 if r["mid"] >= 50 else 0
@@ -2049,6 +2124,7 @@ def sat_out_on_price(day: date) -> dict:
     rows = sorted(by.values(), key=lambda b: -(b["pool"] - b["pool_covered"]))
     for b in rows:
         b["pool"], b["pool_covered"] = round(b["pool"], 2), round(b["pool_covered"], 2)
+        b["median_mid_cheap_side"] = round(statistics.median(b.pop("_mids")), 2)
     tot = sum(b["pool"] for b in rows)
     cov = sum(b["pool_covered"] for b in rows)
     return {"markets": len(last), "n_series": len(rows), "pool": round(tot, 2), "pool_covered": round(cov, 2),
@@ -2148,12 +2224,15 @@ def _ev_tests(ev: dict, a) -> None:
       f"program's own $/day, an upper bound: not our share), {so.get('covered', 0)} of them already resting a "
       f"cheap-side or trial rung ({usd(so.get('pool_covered'), False)}/day). The foot traffic trial's own record "
       "(its row above) is the measured realisation to scale these by; a series a live feed settles, a one-person "
-      "decision or a near-term resolution needs the farming checks of step 5b first.")
+      "decision or a near-term resolution needs the farming checks of step 5b first. The cheap side's mid is what a "
+      "rung there would cost: size it on that, not on the pool.")
     a("")
-    a("| Series | Family | Markets | Pool $/day listed | Long (a NO rung) | With a rung |")
-    a("|---|---|---:|---:|---:|---:|")
+    a("| Series | Family | Markets | Pool $/day listed | Long (a NO rung) | Cheap side, median mid | "
+      "Cheap bid at 1-2c | With a rung |")
+    a("|---|---|---:|---:|---:|---:|---:|---:|")
     for b in so.get("series") or []:
         a(f"| {b['series']} | {b['family']} | {b['markets']} | {usd(b['pool'], False)} | {b['long']} | "
+          f"{b['median_mid_cheap_side']:g}c | {b['n_touch_1_2c']} | "
           f"{b['covered']} ({usd(b['pool_covered'], False)}) |")
 
 
@@ -2487,6 +2566,99 @@ def _ev_exit_value(ev: dict, a) -> None:
     # 2c the exit book's collateral against its residual upside (R-261214-09)
     import imm_exit_value
     imm_exit_value.render(ev.get("exit_value"), a)
+
+
+# ---------------------------------------------------------------------------
+# 2d. Losers with a new program ahead (2026-12-26; standing approval S1, Jack 2026-12-15)
+# ---------------------------------------------------------------------------
+# Monthly rain lost through December and its January programs (279 markets, 40 cities) were on
+# Kalshi's list the day before they began, but nothing here set the two side by side: a session
+# found it by hand that morning. Each BATCH is the markets of one family whose programs start and
+# end on the same ET days (a family's cities are a series each, so no one series shows the loss),
+# read against what those series earned over the last LOSERS_AHEAD_DAYS days. A batch is listed
+# when it, or one series in it, netted LOSERS_AHEAD_NET or worse. IMM_REVIEW_LOSERS_AHEAD=0
+# turns it off.
+LOSERS_AHEAD_DAYS = 35            # the record read: a monthly program and its last days
+LOSERS_AHEAD_NEXT = 8.0           # programs starting within this many days of the day's end
+LOSERS_AHEAD_NET = -100.0         # rewards plus trading over the record, $
+LOSERS_AHEAD_SHOW = 12
+
+
+def sec_losers_ahead(day: date) -> dict:
+    """2d. Reward programs about to start on series that lately lost money: {"batches": [{family,
+    start, end, series, markets, pool, rew, pnl, new_fills, net, fills, cts, worst}], ...}, the
+    worst first. Rewards MODELLED, trading MEASURED at the last trade, the pool Kalshi's."""
+    import imm_program_life as pl
+    e_day = et_bounds(day)[1]
+    ahead: Dict[Tuple[str, str, str], dict] = {}
+
+    def on_record(t: str, rec: dict) -> None:
+        for a, b, usd_ in program_periods(rec):
+            if e_day <= a < e_day + LOSERS_AHEAD_NEXT * 86400.0:
+                s = series_of(t)
+                k = (family_of(s)[0], pl.et(a)[:5], pl.et(b)[:5])
+                x = ahead.setdefault(k, {"at": a, "pool": 0.0, "markets": set(), "series": set()})
+                x["at"] = min(x["at"], a)
+                x["pool"] += usd_
+                x["markets"].add(t)
+                x["series"].add(s)
+    try:
+        stream_programs(programs_path(), on_record)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    rec: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    n = 0
+    for i in range(LOSERS_AHEAD_DAYS):
+        blob = load_archive((day - timedelta(days=i)).isoformat())
+        if not blob:
+            continue
+        n += 1
+        for t, v in market_rows(blob):
+            r = rec[series_of(t)]
+            for k in ("rew", "pnl", "cr", "cs", "fills", "cts"):
+                r[k] += _f(v.get(k))
+    net = lambda s: rec[s]["rew"] + rec[s]["pnl"] if s in rec else 0.0
+    rows = []
+    for (fam, a, b), x in ahead.items():
+        tot = {k: sum(rec[s][k] for s in x["series"] if s in rec) for k in ("rew", "pnl", "cr", "cs", "fills", "cts")}
+        worst = sorted(((s, net(s)) for s in x["series"] if net(s) < 0), key=lambda w: w[1])[:3]
+        if tot["rew"] + tot["pnl"] > LOSERS_AHEAD_NET and not (worst and worst[0][1] <= LOSERS_AHEAD_NET):
+            continue
+        rows.append({"family": fam, "start": a, "end": b, "in_h": round((x["at"] - e_day) / 3600.0, 1),
+                     "series": len(x["series"]), "markets": len(x["markets"]), "pool": round(x["pool"]),
+                     "rew": round(tot["rew"], 2), "pnl": round(tot["pnl"], 2),
+                     "new_fills": round(tot["pnl"] - tot["cr"] - tot["cs"], 2),
+                     "net": round(tot["rew"] + tot["pnl"], 2), "fills": int(tot["fills"]), "cts": round(tot["cts"]),
+                     "worst": [[s, round(v, 2)] for s, v in worst]})
+    rows.sort(key=lambda r: r["net"])
+    return {"batches": rows, "ahead": len(ahead), "days": n}
+
+
+def _ev_losers_ahead(ev: dict, a) -> None:
+    la = ev.get("losers_ahead")
+    a("## 2d. Losers with a new program ahead")
+    if la is None:
+        a("Not collected (IMM_REVIEW_LOSERS_AHEAD=0).")
+        return
+    if la.get("error"):
+        a(f"Failed: {la['error']}")
+        return
+    a(f"Kalshi's programs that start within {LOSERS_AHEAD_NEXT:g} days of the day's end, one batch a family x start x "
+      f"end day, against their series' last {la.get('days')} days: rewards MODELLED, trading MEASURED at the last "
+      f"trade, the pool Kalshi's. Listed: a batch, or a series in it, at {usd(LOSERS_AHEAD_NET)} or worse.")
+    rows = la.get("batches") or []
+    if not rows:
+        a(f"None of the {la.get('ahead')} batches ahead.")
+        return
+    a("| family | program (ET) | starts in | series | markets | pool | net | rewards | trading | new fills | fills | "
+      "contracts | worst series |")
+    a("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    for r in rows[:LOSERS_AHEAD_SHOW]:
+        a(f"| {r['family']} | {r['start']} to {r['end']} | {r['in_h']:g} h | {r['series']} | {r['markets']} | "
+          f"${r['pool']:,.0f} | {usd(r['net'])} | {usd(r['rew'])} | {usd(r['pnl'])} | {usd(r['new_fills'])} | "
+          f"{r['fills']} | {r['cts']:,} | " + ", ".join(f"{s} {usd(v)}" for s, v in r["worst"]) + " |")
+    if len(rows) > LOSERS_AHEAD_SHOW:
+        a(f"... and {len(rows) - LOSERS_AHEAD_SHOW} more.")
 
 
 # ---------------------------------------------------------------------------
@@ -3877,6 +4049,13 @@ _FP_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 _FP_FOLDED_ID = re.compile(r"<ID>(?:-[0-9a-fN]+){4}(?![\w<])")
 
 
+# WEATHER STATIONS (R-261215-08): the snow and precipitation readers name the station they
+# failed on ("blend KBOS failed", "readings BOS failed"), one signature a station: 63 of
+# 12/15's NEW lines were a handful of sentences. An audit of the 695 stored signatures
+# found no other token with more than five variants once these and NBE's read <STN>.
+_FP_STATION = re.compile(r"\b(blend|climate report|readings|NBE) (?!NB[A-Z]\b)[A-Z]{3,4}\b")
+
+
 def _mask_ids(text: str) -> str:
     """`text` with every order id (a UUID) read as <ID>."""
     return _FP_UUID.sub("<ID>", text)
@@ -3886,7 +4065,7 @@ def fingerprint(msg: str) -> str:
     s = _mask_ids(msg)
     for rx, rep in _FP_SUBS:
         s = rx.sub(rep, s)
-    return s.strip()[:180]
+    return _FP_STATION.sub(r"\1 <STN>", s).strip()[:180]
 
 
 # A NEW signature's line, for grouping its variants in section 6 (R-261203-06): an
@@ -4020,6 +4199,7 @@ def fold_signature_keys(db: dict) -> dict:
     out: dict = {}
     for fp, rec in db.items():
         k = _FP_FOLDED_ID.sub("<ID>", _FP_CODE_LIST.sub("(...)", fp))      # R-261125-05, R-261203-06
+        k = _FP_STATION.sub(r"\1 <STN>", k)                                # R-261215-08
         cur = out.get(k)
         if cur is None:
             out[k] = rec
@@ -5090,7 +5270,16 @@ EVENT_SINK_MARKERS = {
     # the fair hold pull (an episode sink: one row a pull, each logged as "fair hold pull: <u>
     # (<why>) -> ..."). 12/07 read it MISSING on a day with no fair hold (the review's data note)
     "fair_hold": (b"fair hold pull: ", re.compile(rb"\bfair hold pull: \S"), "fair-hold pulls"),
+    # a rung re-priced past its siblings' bound (R-261223-08): "twin check <T> bid: 46c -> 44c -- ...";
+    # not the start banner, "<T>: clear", nor the exempt cheap rung's line, which write no row
+    "twin_check": (b"twin check", re.compile(rb"\btwin check(?: \(\w+\))? \S+ (?:bid|ask): \S+ -> "),
+                   "twin-check re-prices"),
+    # written once a run, at its start (R-261213-10, R-261224-01): a UTC day with no start has no file
+    "config_history": (b"=== incentive_mm_v", re.compile(rb"=== incentive_mm_v\S+ run="), "bot starts"),
 }
+# Sinks a start writes a full set of, on top of the day's changes (R-261213-10): on a UTC day with no
+# start they read LOW with every row written. The status stands; the row says so.
+START_SIZED_SINKS = ("floor_state", "selection_events")
 
 # ACTIVITY SINKS (R-261127-04): sinks whose size follows the day's activity, not
 # their health. On 11/27 three read as broken and all three were quiet:
@@ -5267,10 +5456,15 @@ def sec_data(day: date) -> dict:
     # events it writes rows for? (one pass over the day's logs, only when needed)
     ev_check = [p for p in prefixes if p in EVENT_SINK_MARKERS and not hist[u].get(p)
                 and sum(1 for d in hist if d != u and hist[d].get(p, 0) > 0) >= 10]
+    # (a start-sized sink's note needs the day's starts too)
+    if (any(0 < hist[u].get(p, 0) for p in START_SIZED_SINKS) and not hist[u].get("config_history")
+            and "config_history" not in ev_check):
+        ev_check.append("config_history")
     try:
         ev_counts = event_log_counts(u, ev_check) if ev_check else {}
     except Exception:       # a failed log read leaves the plain rule (MISSING) standing
         ev_counts = {}
+    no_start = ev_counts.get("config_history") == 0
     for p in sorted(prefixes):
         cur = hist[u].get(p, 0)
         prior = [hist[d].get(p, 0) for d in hist if d != u]
@@ -5292,6 +5486,8 @@ def sec_data(day: date) -> dict:
             # twin_check, ws_group, alone_front: its size swings with the day's
             # events, so LOW/HIGH there is noise; the first run flagged three)
             status = "LOW" if ratio < 0.3 else "HIGH"
+            if status == "LOW" and p in START_SIZED_SINKS and no_start:
+                note = "no bot start that day; each start writes its full set again, so a day without one is small"
         elif cur == 0 and not present:
             continue
         activity = None
@@ -7091,6 +7287,12 @@ LAUNCHER_FILES = ("run_incentive_mm.ps1", "restart_imm.ps1")
 INPUT_FILES = ("pvd_scan.py", "pvd_waves.py", "pvd_wave_pace.py", "pvd_wave_tune.py", "pvd_marginal.py",
                "wave_fair.py", "cheap_scan.py", "imm_release_calendar.py", "imm_upcoming.py",
                "imm_family_watch.py", "imm_rows.py", "imm_earnings_overrides.py", "release_calendar.json")
+# Modules the bot never imports but obeys through a file they write (R-261215-07): what may be
+# quoted (the info-risk verdicts), the trials' lists, tonight's picks, the size steps, Vercel's
+# weights, the Saturday size. bot_modules' import walk cannot see them, so b8f3c70 and e81da59
+# (the roll-call-count hold, 12/15) changed what the bot quotes and never registered.
+WRITER_FILES = ("imm_info_risk.py", "ca_ft_trial.py", "imm_astest_picks.py", "imm_quote_trials.py",
+                "imm_size_steps.py", "vercel_blend_fit.py", "imm_saturday_tracker.py")
 # imported by the bot, but a change there is display or the review itself; a
 # family-rule change in imm_dashboard is registered by hand (`changes add SHA`)
 NOT_BOT_FILES = ("imm_dashboard.py", "imm_review.py", "send_imm_review.py")
@@ -7148,7 +7350,8 @@ _SCOPE_WORDS = {"RT": {"series": ["KXRT"]}}
 def bot_modules() -> set:
     """Repo modules the bot imports, transitively (`import X` or `from X import`
     naming an X.py in the repo), less NOT_BOT_FILES: the fair modules and the
-    client libraries. A change there changes what the bot does at its next start."""
+    client libraries. A change there changes what the bot does at its next start. A
+    module that reaches the bot through a file it writes is not here: WRITER_FILES."""
     global _BOT_MODULES
     if _BOT_MODULES is not None:
         return _BOT_MODULES
@@ -7183,7 +7386,7 @@ def change_kind(files: Iterable[str]) -> Optional[str]:
     if names & set(LAUNCHER_FILES):
         return "launcher"
     mods = bot_modules()
-    if any(n in mods or n in INPUT_FILES for n in names):
+    if any(n in mods or n in INPUT_FILES or n in WRITER_FILES for n in names):
         return "input"
     return None
 
@@ -7203,7 +7406,8 @@ def not_the_imm(files: Iterable[str]) -> Optional[str]:
     shared one -- stays the IMM's."""
     names = [str(f).replace("\\", "/") for f in files]
     mods = bot_modules()
-    counted = [n for n in names if n == BOT_FILE or n in LAUNCHER_FILES or n in mods or n in INPUT_FILES]
+    counted = [n for n in names if n == BOT_FILE or n in LAUNCHER_FILES or n in mods or n in INPUT_FILES
+               or n in WRITER_FILES]
     if not counted:
         return None
     owners: Dict[str, List[str]] = {}
@@ -7945,11 +8149,60 @@ def _snapshot_avgs() -> Dict[str, float]:
     return out
 
 
+def _pre_live(sp: date, live_at: float, match, memo: dict) -> Optional[dict]:
+    """The live day's hours before the change (R-261216-13: 4620ce3 read LOSING on 12/16 for two
+    fills 95 minutes before it went live): the scope's fills from the ET day's start to live_at,
+    each against its market's end-of-day mark (else its settlement), and the hours' rewards, the
+    day's by its series' hourly file ("rew_share" None when that is missing: the rewards then
+    stay whole). The carry has no mark at live_at, so it stays whole. None = the day has no archive."""
+    m = memo.get(sp)
+    if m is None:
+        import imm_quoted_windows as qw
+        blob = load_archive(sp.isoformat())
+        s0, e0 = et_bounds(sp)
+        hours: Dict[str, List[float]] = {}
+        try:
+            with open(hourly_path(sp.isoformat()), encoding="utf-8", newline="") as fh:
+                for r in csv.DictReader(fh):
+                    h = int(_f(r.get("hour")))
+                    if 0 <= h < 24:
+                        hours.setdefault(r.get("series") or "", [0.0] * 24)[h] += _f(r.get("rew"))
+        except OSError:
+            pass
+        m = memo[sp] = {"marks": {t: v.get("mk1") for t, v in market_rows(blob)} if blob else None,
+                        "fills": qw.load_fills(STATUS_DIR, s0, e0) if blob else [],
+                        "settled": qw.load_settlements(STATUS_DIR, s0, e0) if blob else {}, "hours": hours}
+    if m["marks"] is None:
+        return None
+    out = {"fills": 0, "cts": 0.0, "usd": 0.0, "val_cts": 0.0, "rew_share": None}
+    for f in m["fills"]:
+        if f["ts"] >= live_at or not match(series_of(f["t"]), event_of(f["t"])):
+            continue
+        out["fills"] += 1
+        out["cts"] += f["n"]
+        v = m["marks"].get(f["t"])
+        v = m["settled"].get(f["t"]) if v is None else v
+        if v is not None:
+            out["usd"] += (1.0 if f["side"] == "bid" else -1.0) * (_f(v) - f["px"]) * f["n"] / 100.0
+            out["val_cts"] += f["n"]
+    at = datetime.fromtimestamp(live_at, ET)
+    part = at.minute / 60.0 + at.second / 3600.0
+    tot = pre = 0.0
+    for s, hs in m["hours"].items():
+        if match(s, ""):
+            tot += sum(hs)
+            pre += sum(hs[:at.hour]) + hs[at.hour] * part
+    if tot > 0:
+        out["rew_share"] = pre / tot
+    return out
+
+
 def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: set,
                wave_events: Optional[dict] = None) -> dict:
     """Every change live in the last SINCE_LIVE_DAYS ET days (to `day`), read
-    from its live day. Its scope's whole ET days since, the live day included
-    (that day also holds the hours before the change), against the scope's
+    from its live time: the live day's fills and rewards before it are a row's
+    "pre", not its figures (_pre_live; R-261216-13, IMM_REVIEW_SINCE_LIVE_SPLIT=0
+    keeps the whole live day), while the carry stays whole. Read against the scope's
     usual day: the mean of the SINCE_LIVE_BASE days before. Changes live the
     same ET day on the same scope share a row, whatever their metric (the day
     archive cannot tell them apart). Whole-book changes are counted, not read.
@@ -7972,6 +8225,8 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
                               {"split": sp, "scope": sc, "metric": it.get("metric") or "net", "keys": []})
         g["keys"].append(k)
     rows, n_book, end_rows = [], 0, None
+    split_on = os.environ.get("IMM_REVIEW_SINCE_LIVE_SPLIT", "1").strip() != "0"
+    pre_memo: dict = {}
     for gk, g in sorted(groups.items()):
         g["keys"].sort(key=lambda k: _f(st[k].get("live_at")))
         sc = g["scope"]
@@ -7989,7 +8244,15 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         n = len(ra)
         usual = (sum(r["net"] for r in rb) / len(rb)) if rb else 0.0
         usual_out = (sum(r["book_net"] - r["net"] for r in rb) / len(rb)) if rb else 0.0
-        net = sum(r["net"] for r in ra)
+        live_at = min(st[k]["live_at"] for k in g["keys"])
+        s0, e0 = et_bounds(sp)
+        live_share = max(0.0, min(1.0, (e0 - live_at) / max(1.0, e0 - s0)))
+        pre = _pre_live(sp, live_at, match, pre_memo) if split_on and ra[0]["day"] == sp.isoformat() else None
+        n_eff = float(n)            # the usual days it is read against: the live day by its share
+        if pre:
+            pre["rew"] = ra[0]["rew"] * pre["rew_share"] if pre["rew_share"] is not None else None
+            if pre["rew"] is not None:
+                n_eff = n - 1 + live_share
         # THE CHANGE'S OWN P&L (R-261202-06): 11 of 11 rows flagged on 12/03-12/04 were old
         # inventory re-marking (2c419dd: a release pause flagged LOSING on one 73-lot long
         # bought before it). The trading splits into the fills since live and the carry: the
@@ -7997,12 +8260,17 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         # plus the new fills, against the scope's usual day on the same basis.
         rew, pnl = sum(r["rew"] for r in ra), sum(r["pnl"] for r in ra)
         cr, cs = sum(r["cr"] for r in ra), sum(r["cs"] for r in ra)
+        if pre:
+            rew, pnl = rew - _f(pre["rew"]), pnl - pre["usd"]
+        net = rew + pnl
         new_fills = pnl - cr - cs
         net_new = rew + new_fills
         usual_new = (sum(r["net"] - r["cr"] - r["cs"] for r in rb) / len(rb)) if rb else 0.0
         out_net = sum(r["book_net"] - r["net"] for r in ra)
         mt, mt_cts = sum(r["mt"] for r in ra), sum(r["mt_cts"] for r in ra)
         m5, m5_cts = sum(r["m5"] for r in ra), sum(r["m5_cts"] for r in ra)
+        if pre and pre["val_cts"]:
+            mt, mt_cts = mt - pre["usd"], max(0.0, mt_cts - pre["val_cts"])
         mt_c = cpc(mt, mt_cts)
         big = None
         if end_rows is None:        # the last day's positions, read once
@@ -8026,11 +8294,9 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
                 big = {"ticker": t, "pos": _f(pos), "mark_c": _f(mk), "at_risk": round(risk, 2),
                        "avg_c": avg, "unrealized": (round((_f(mk) - avg) * _f(pos) / 100.0, 2)
                                                     if avg is not None else None)}
-        live_at = min(st[k]["live_at"] for k in g["keys"])
-        s0, e0 = et_bounds(sp)
         flags = []
-        excess = net - usual * n
-        excess_new = net_new - usual_new * n
+        excess = net - usual * n_eff
+        excess_new = net_new - usual_new * n_eff
         within = _within_tick(net_new, held)     # a mark tick on what it holds: never LOSING
         if net_new <= -SINCE_LIVE_FLAG_USD and excess_new <= -SINCE_LIVE_FLAG_USD and not within:
             flags.append("losing")
@@ -8045,7 +8311,9 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
                          and excess <= -SINCE_LIVE_FLAG_USD and not _within_tick(net, held))
         rows.append({
             "keys": g["keys"], "live": et_str(live_at), "split": sp.isoformat(),
-            "live_share": round(max(0.0, min(1.0, (e0 - live_at) / max(1.0, e0 - s0))), 2),
+            "live_share": round(live_share, 2),
+            "pre": ({"fills": pre["fills"], "cts": round(pre["cts"], 1), "new_fills": round(pre["usd"], 2),
+                     "rew": None if pre["rew"] is None else round(pre["rew"], 2)} if pre else None),
             "scope": scope_label(sc), "metric": g["metric"], "days": n, "new": not any(r["markets"] for r in rb),
             "net": round(net, 2), "rew": round(rew, 2),
             "pnl": round(pnl, 2), "usual_day": round(usual, 2),
@@ -8053,7 +8321,8 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             "net_new": round(net_new, 2), "usual_new_day": round(usual_new, 2),
             "vs_usual_new": round(excess_new, 2), "inventory": inventory,
             "vs_usual": round(excess, 2), "outside_vs_usual": round(out_net - usual_out * n, 2),
-            "fills": int(sum(r["fills"] for r in ra)), "cts": round(sum(r["cts"] for r in ra), 1),
+            "fills": max(0, int(sum(r["fills"] for r in ra)) - (pre["fills"] if pre else 0)),
+            "cts": round(max(0.0, sum(r["cts"] for r in ra) - (pre["cts"] if pre else 0.0)), 1),
             "m5_c": cpc(m5, m5_cts), "mt_c": mt_c, "mt_cts": round(mt_cts, 1),
             "rest_day": round(sum(r["rest"] for r in ra) / n, 0), "markets": int(max(r["markets"] for r in ra)),
             "series_hit": len(ha), "largest": big, "flags": flags,
@@ -9083,6 +9352,53 @@ def _la_int(v) -> Optional[int]:
         return None
 
 
+def market_usd_caps(at: float) -> Tuple[float, Dict[str, float]]:
+    """(the $ cap a market, {series: its own}) of the bot start in force at `at`; (0, {}) with no
+    config on file."""
+    cfg = {}
+    for ts, c in config_timeline():
+        if ts > at:
+            break
+        cfg = c
+    by = cfg.get("code:MARKET_USD_CAP_SERIES")
+    if isinstance(by, str):
+        try:
+            by = ast.literal_eval(by)
+        except (ValueError, SyntaxError):
+            by = None
+    return _f(cfg.get("code:MARKET_USD_CAP")), {k: _f(v) for k, v in by.items()} if isinstance(by, dict) else {}
+
+
+_LA_LOT = re.compile(r"(\d+(?:\.\d+)?)@(\d+(?:\.\d+)?)c")
+
+
+def breach_class(f: dict, caps: Tuple[float, Dict[str, float]]) -> dict:
+    """What kind of breach a finding is (R-261217-13: ruling a day's took five hand calls):
+    {"cls", "usd", "cap_usd"}. "duplicate lot": two resting lots of one size on the side (the
+    12/17 rule: an order placed again before its first left the book). "unit mismatch": a cap
+    counted in contracts whose dollars sit under the market's $ cap. "overage" otherwise. usd is
+    the resting lots' cost, a bid at its price and an ask at 100 less it; the class is a reading
+    aid, not a ruling."""
+    ask = str(f.get("side") or "").startswith("ask")
+    lots = [(_f(n), _f(p)) for n, p in _LA_LOT.findall(str(f.get("detail") or ""))]
+    px = [_f(p) for p in f.get("prices") or []]
+    if sum(n for n, _p in lots) < 0.99 * _f(f.get("resting")) and px:      # the detail names only some
+        rest = [(_f(f.get("resting")), sum(px) / len(px))]
+    else:
+        rest = lots
+    usd_ = sum(n * ((100.0 - p) if ask else p) / 100.0 for n, p in rest)
+    cap = 0.0                                           # (a cheap book or a stop has its own rule)
+    if f.get("rule") == "position_cap":
+        cap = _f(f.get("cap_usd")) or caps[1].get(series_of(str(f.get("ticker") or "")), caps[0])
+    cls = "overage"
+    if len(lots) > len({n for n, _p in lots}):
+        cls = "duplicate lot"
+    elif cap > 0 and f.get("basis") != "usd" and _f(f.get("resting")) > 0:
+        if usd_ * max(1.0, _f(f.get("post")) / _f(f.get("resting"))) <= cap:      # what it holds, at the same price
+            cls = "unit mismatch"
+    return {"cls": cls, "usd": round(usd_, 2), "cap_usd": cap or None}
+
+
 def limits_audit_gap_record(d: str, frm: float, to: float, cache: Optional[dict] = None) -> dict:
     """What the run record says about one gap: {"record": False, "missing": [days]} when none of
     the gap's UTC days has a file; else "before", the last run started by the gap's first row
@@ -9233,6 +9549,10 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
     keys: Dict[str, dict] = {}
     by_rule: Counter = Counter()
+    try:
+        caps = market_usd_caps(e)
+    except Exception:  # noqa: BLE001 -- the $ cap is a column, never the section
+        caps = (0.0, {})
     for ts, r in rows:
         for f in r.get("findings") or []:
             k = f.get("key")
@@ -9240,6 +9560,9 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
                 continue
             v = keys.setdefault(k, {"key": k, "first": ts, "runs": 0, "detail": _one_line(f.get("detail"), 160)})
             v["last"], v["runs"] = ts, v["runs"] + 1
+            if f.get("resting") is not None:                      # R-261217-13, its last reading
+                v.update(breach_class(f, caps), resting=_f(f.get("resting")), prices=f.get("prices") or [],
+                         pos=f.get("pos"))
             if "bot_size" in f:      # R-261211-07: the size the bot placed under, the list's write
                 v["bot"] = {"cap": f.get("cap"), "bot_size": f.get("bot_size"),
                             "from": f.get("bot_size_from"), "written": f.get("written")}
@@ -9249,12 +9572,20 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["breach_keys"] = len(keys)
     out["by_rule"] = dict(by_rule.most_common())
     out["breaches"] = sorted(keys.values(), key=lambda v: (-v["runs"], v["key"]))[:15]
+    cls: Dict[str, dict] = {}
+    for v in keys.values():
+        if v.get("cls"):
+            x = cls.setdefault(v["cls"], {"n": 0, "usd": 0.0})
+            x["n"], x["usd"] = x["n"] + 1, round(x["usd"] + v["usd"], 2)
+    out["classes"] = cls
     # confirmed: once per breach; a failed email un-confirms it, so the next run confirms it
     # again and resends: its email exits are listed in order
     conf: Dict[str, dict] = {}
     for ts, r in rows:
         for k in r.get("new_confirmed") or []:
-            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [], "detail": (keys.get(k) or {}).get("detail")})
+            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [],
+                                    **{x: (keys.get(k) or {}).get(x) for x in
+                                       ("detail", "cls", "usd", "cap_usd", "resting", "prices", "pos", "bot")}})
             if "alert_rc" in r:
                 c["alert_rcs"].append(r.get("alert_rc"))
     out["confirmed"] = sorted(conf.values(), key=lambda v: (v["at"], v["key"]))[:20]
@@ -10123,6 +10454,91 @@ def _email_probe(probe: str, sub, s: float, ev: Optional[dict]) -> Tuple[str, st
     return "", ""
 
 
+# THE SERIES AN ALERT NAMES, PRICED (R-261221-06). "1 new paying family not enrolled:
+# KXUSDBRLH $306/day" was a flag every morning with nothing beside it to answer it with,
+# though the hourly scans had priced the series. Each series a flagged alert names (in its
+# subjects, or in the overrides runs' own lines) gets one line: the not-enrolled scan's
+# value and call, else the blocked series' score, else what the enrolled-but-unquoted scan
+# says it misses, else that no scan prices it.
+MAIL_PRICE_MAX = 5                   # series priced under one flag, in the order it names them
+_MAIL_SERIES_RX = re.compile(r"\bKX[A-Z0-9]{2,}\b")
+
+
+def _overrides_asked(s: float, now: float) -> List[str]:
+    """The overrides runs' action lines since `s`, for the series they name."""
+    runs = _load_json(os.path.join(STATUS_DIR, "overrides_last_runs.json"), None)
+    out: List[str] = []
+    for r in runs if isinstance(runs, list) else []:
+        ts = _ts_of(r.get("ts")) if isinstance(r, dict) else None
+        if ts is not None and s <= ts <= now:
+            out += [str(x) for x in r.get("action_lines") or []]
+    return out
+
+
+def price_mail_series(names: List[str], now_ts: float) -> Dict[str, str]:
+    """{series: one line on what it is worth to us}, from the hourly scans' cache (MODELLED)."""
+    if not names:
+        return {}
+
+    def val_of(name):
+        d = _load_pickle(os.path.join(CACHE_DIR, name)) or {}
+        v = d.get("val") if isinstance(d, dict) else None
+        return v if isinstance(v, dict) else {}
+
+    def rows_of(v, k):
+        return [r for r in v.get(k) or [] if isinstance(r, dict) and r.get("series")]
+    unq, gaps = val_of("api_unquoted.pkl"), val_of("api_gaps.pkl")
+    scan = {r["series"]: r for r in rows_of(unq, "rows")}
+    blocked = {r["series"]: r for r in rows_of(unq, "blocked")}
+    lives, _ = program_lives([n for n in names if n in scan], now_ts)
+    if lives:
+        import imm_program_life as pl
+        sc = scan_programs([], [scan[n] for n in names if n in scan])
+        lives = {n: pl.with_scan(lives.get(n), (sc.get(n) or {}).get("pool"), (sc.get(n) or {}).get("end"), now_ts)
+                 for n in names if n in scan}
+    out = {}
+    for n in names:
+        if n in scan:
+            x = _not_enrolled_row(scan[n], lives.get(n) if lives else None, now_ts)
+            out[n] = (f"{n}: not enrolled, the scan calls {x.get('call') or '?'}: {usd(x.get('x1'), False)}/day to us now"
+                      + (f", {usd(x['x1_90d'], False)}/day over the next 90 days" if x.get("x1_90d") is not None else "")
+                      + f", on a {usd(x.get('pool'), False)}/day pool" + (f" ({x['why']})" if x.get("why") else ""))
+        elif n in blocked:
+            x = blocked[n]
+            out[n] = (f"{n}: blocked on purpose, {usd(x.get('x1'), False)}/day to us if opened, on a "
+                      f"{usd(x.get('pool'), False)}/day pool; its numbers say {x.get('open_call') or '?'}"
+                      + (f" ({_one_line(x['open_why'], 90)})" if x.get("open_why") else ""))
+        else:
+            g = [r for r in rows_of(gaps, "rows") if r["series"] == n]
+            if g:
+                why = Counter(str(r.get("reason") or "?") for r in g).most_common(1)[0][0]
+                out[n] = (f"{n}: enrolled, {len(g)} event(s) unquoted, {usd(sum(_f(r.get('est')) for r in g), False)}/day "
+                          f"to us if quoted, on a {usd(sum(_f(r.get('pool')) for r in g), False)}/day pool "
+                          f"({_one_line(why, 90)})")
+            else:
+                out[n] = f"{n}: no hourly scan prices it (quoted now, or nothing pays it)"
+    return out
+
+
+def _price_needs(needs: List[dict], box: List[dict], s: float, now: float) -> None:
+    """Add "priced" to each flagged box alert that names a series."""
+    named: Dict[str, List[str]] = {}
+    for b in box:
+        txt = list(b.get("names") or [])
+        if b["kind"] == "overrides-action":
+            txt += [m for x in _overrides_asked(s, now) for m in _MAIL_SERIES_RX.findall(x)]
+        named[b["fp"]] = list(dict.fromkeys(txt))
+    todo = {x["fp"]: named.get(x["fp"]) or [] for x in needs if x["src"] == "box"}
+    lines = price_mail_series(list(dict.fromkeys(n for v in todo.values() for n in v[:MAIL_PRICE_MAX])), now)
+    for x in needs:
+        names = todo.get(x["fp"]) or []
+        if names:
+            x["priced"] = [lines[n] for n in names[:MAIL_PRICE_MAX]]
+            if len(names) > MAIL_PRICE_MAX:
+                x["priced"].append(f"and {len(names) - MAIL_PRICE_MAX} more: {', '.join(names[MAIL_PRICE_MAX:][:20])}")
+            x["evidence"] = list(x["evidence"]) + ["MODELLED, " + p for p in x["priced"]]
+
+
 def _box_entry(subject: str) -> Tuple[Optional[dict], Optional[str]]:
     for ent in EMAIL_BOX_KINDS:
         m = re.search(ent["rx"], subject, re.I)
@@ -10187,7 +10603,9 @@ def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[d
     for g in groups.values():
         ent = g.pop("ent") or {}
         ts = g.pop("ts")
-        g["distinct"] = len(g.pop("subjects"))
+        subs = g.pop("subjects")
+        g["distinct"] = len(subs)
+        g["names"] = list(dict.fromkeys(_MAIL_SERIES_RX.findall(g["subject"] + " " + " ".join(sorted(subs)))))
         if ent:
             who, sev, do, probe = ent["who"], ent.get("sev"), ent.get("do", ""), ent.get("probe")
         elif _EMAIL_ACT_RX.search(g["subject"]):
@@ -10351,6 +10769,11 @@ def sec_email(day: date, ev: Optional[dict] = None, fetch=None, now: Optional[fl
                                  f"{b['status']}. Who acts: {_EMAIL_WHO.get(b['who'], b['who'])}. "
                                  f"To do: {b['do']}."),
                       "evidence": [f"in the inbox {b['inbox']}, unread {b['unread']} of {b['n'] + b['n_after']}"]})
+    try:
+        _price_needs(needs, box, s, now)
+    except Exception as x:              # noqa: BLE001 -- a price beside a flag, never the flag itself
+        for n in needs:
+            n["priced"] = [f"the series it names could not be priced: {_one_line(f'{type(x).__name__}: {x}', 120)}"]
     for f in fails:
         if f["n"] + f["n_after"] < 1:
             continue
@@ -10578,33 +11001,62 @@ def clock_sweep_rerun(day: date, rep: Optional[dict] = None, now: Optional[float
 # only the weekly sweep runs a module's tests. So collect also runs, the same way (a clone of
 # main outside the live tree, one module by name at a time), the test module that pairs with
 # each file the day's commits changed: foo.py -> test_foo.py, and a changed test module itself.
-# The smallest TOUCHED_MAX_MODULES by file size, TOUCHED_BUDGET_S in all, the clone included;
+# As many as fit TOUCHED_BUDGET_S in all, the clone included (R-261223-11: a flat cap of 3 ran 3
+# of the 15 modules a 29-commit day touched), in order of risk: the modules the weekly sweep left
+# red, then those a bot commit of the day touched, then the rest, each group smallest first.
+# IMM_REVIEW_TOUCHED_TESTS_SECS sets the budget; 0 = the old cap, the 3 smallest.
 # test_incentive_mm is left out (its run is far past the budget, and every bot landing runs it),
 # and so is a module the re-run above already ran. A module that fails is a section 0 flag
 # under its own name, so a red that stays red keeps one fingerprint; a timeout or a module not
 # run is only said in section 6. IMM_REVIEW_RERUN_TOUCHED=0 turns it off.
 TOUCHED_MAX_MODULES = 3
 TOUCHED_BUDGET_S = 300.0
+TOUCHED_NO_CAP = 200
 TOUCHED_SKIP = frozenset({"test_incentive_mm"})
 
 
-def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = ()) -> List[str]:
-    """The test modules on disk that pair with the files these commits changed, smallest first."""
-    mods = set()
+def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = (),
+                         red: Optional[Iterable[str]] = None) -> List[str]:
+    """The test modules on disk that pair with the files these commits changed, smallest first;
+    with `red` (the sweep's red modules) by risk: those, then a bot commit's, then the rest."""
+    mods, bot = set(), set()
     for c in commits or []:
+        mine = set()
         for name in c.get("names") or []:
             if name.endswith(".py") and "/" not in name:
                 stem = name[:-3]
-                mods.add(stem if stem.startswith("test_") else "test_" + stem)
+                mine.add(stem if stem.startswith("test_") else "test_" + stem)
+        mods |= mine
+        if red is not None and change_kind(c.get("names") or []):
+            bot |= mine
+    rank = {m: 0 if m in set(red or ()) else 1 if m in bot else 2 for m in mods}
     sized = []
     for m in mods:
         if m in TOUCHED_SKIP or m in done or not _TEST_MODULE.match(m):
             continue
         try:
-            sized.append((os.path.getsize(os.path.join(LIVE_REPO, m + ".py")), m))
+            sized.append((rank[m] if red is not None else 0,
+                          os.path.getsize(os.path.join(LIVE_REPO, m + ".py")), m))
         except OSError:
             continue                    # no such test module
-    return [m for _size, m in sorted(sized)]
+    return [m for _rank, _size, m in sorted(sized)]
+
+
+def _touched_budget() -> float:
+    """IMM_REVIEW_TOUCHED_TESTS_SECS, the touched tests' time in all (unreadable = the default)."""
+    try:
+        return max(0.0, float(os.environ.get("IMM_REVIEW_TOUCHED_TESTS_SECS", TOUCHED_BUDGET_S)))
+    except ValueError:
+        return TOUCHED_BUDGET_S
+
+
+def _sweep_red_modules() -> set:
+    """Test modules the last clock sweep left with a bomb (tripped or ahead) or red that day."""
+    rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    if not isinstance(rep, dict):
+        return set()
+    return ({str(b.get("module") or str(b.get("test") or "").split(".")[0]) for b in rep.get("bombs") or []}
+            | {str(x.get("test") or "").split(".")[0] for x in rep.get("red_today") or []})
 
 
 def touched_rerun(day: date, done: Tuple[str, ...] = ()) -> dict:
@@ -10612,8 +11064,10 @@ def touched_rerun(day: date, done: Tuple[str, ...] = ()) -> dict:
     the shape of clock_sweep_rerun; {"off": True} with the switch off; {} with nothing to run."""
     if os.environ.get("IMM_REVIEW_RERUN_TOUCHED", "1").strip() == "0":
         return {"off": True}
-    mods = touched_test_modules(sec_changes_commits(day), done)
-    return _bomb_rerun_run(day, mods, TOUCHED_MAX_MODULES, TOUCHED_BUDGET_S, True) if mods else {}
+    secs = _touched_budget()
+    mods = touched_test_modules(sec_changes_commits(day), done, _sweep_red_modules() if secs else None)
+    cap = TOUCHED_NO_CAP if secs else TOUCHED_MAX_MODULES
+    return _bomb_rerun_run(day, mods, cap, secs or TOUCHED_BUDGET_S, True) if mods else {}
 
 
 def touched_flags(rr: Optional[dict]) -> List[dict]:
@@ -10826,6 +11280,12 @@ def _la_bot_cell(bt: Optional[dict]) -> str:
     return f"{n(bt.get('bot_size'))}, the list now" + (f" (written {at})" if at else "")
 
 
+def _la_usd_cell(b: dict) -> str:
+    if b.get("usd") is None:
+        return ""
+    return usd0(b["usd"], False) + (f" ({usd0(b['cap_usd'], False)})" if b.get("cap_usd") else "")
+
+
 def _ev_limits_audit(ev: dict, a) -> None:
     # 6b. the independent limits audit (sec_limits_audit; its flags are in section 0)
     la = ev.get("limits_audit")
@@ -10863,16 +11323,26 @@ def _ev_limits_audit(ev: dict, a) -> None:
       + f"; confirmed and emailed: {la.get('confirmed_n') or 0}.")
     if la.get("breaches"):
         a("")
-        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Bot's size (list write) | Detail |")
-        a("|---|---:|---:|---:|---|---|")
+        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | $ resting (market $ cap) | Class | "
+          "Bot's size (list write) | Detail |")
+        a("|---|---:|---:|---:|---:|---|---|---|")
         for b in la["breaches"]:
             a(f"| {_cell(b['key'].replace('|', ' / '), 90)} | {b['runs']} | {et_str(b['first'])} | "
-              f"{et_str(b.get('last'))} | {_cell(_la_bot_cell(b.get('bot')), 70)} | {_cell(b.get('detail'), 140)} |")
+              f"{et_str(b.get('last'))} | {_la_usd_cell(b)} | {b.get('cls') or ''} | "
+              f"{_cell(_la_bot_cell(b.get('bot')), 70)} | {_cell(b.get('detail'), 140)} |")
         if (la.get("breach_keys") or 0) > len(la["breaches"]):
-            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | | |")
+            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | | | | |")
+        if la.get("classes"):
+            a("By class, every breach of the day (a reading aid, not a ruling; R-261217-13): "
+              + "; ".join(f"{k} {v['n']} ({usd0(v['usd'], False)} resting)" for k, v in
+                          sorted(la["classes"].items(), key=lambda x: -x[1]["n"]))
+              + ". Unit mismatch: over a cap counted in contracts, under the market's $ cap. Duplicate lot: two "
+                "resting lots of one size on the side. Overage: neither.")
     for c in la.get("confirmed") or []:
         rcs = "/".join(str(x) for x in c.get("alert_rcs") or []) or "none (no --alert)"
-        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}): {_cell(c.get('detail'), 160)}")
+        cls = (f" [{c['cls']}; {_la_usd_cell(c)}" + (f"; bot's size {_la_bot_cell(c['bot'])}" if c.get("bot") else "")
+               + f"; held {_f(c.get('pos')):g}]" if c.get("cls") else "")
+        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}){cls}: {_cell(c.get('detail'), 160)}")
     for b in la.get("blind_alerts") or []:
         a(f"- BLIND ALERT at {et_str(b['at'])} ET (email exit {b.get('rc')}): {_cell(b.get('err'), 160)}")
     if la.get("warn_count") is not None or la.get("warn_peak"):
@@ -10951,6 +11421,11 @@ def _ev_email(ev: dict, a) -> None:
               f"{x['who']} | {_cell(x['do'], 120)} |")
         if len(needs) > EMAIL_SHOW:
             a(f"| | and {len(needs) - EMAIL_SHOW} more | | | | | |")
+        for x in needs[:EMAIL_SHOW]:
+            if x.get("priced"):
+                a(f"\nWhat {x['fp']} names is worth (MODELLED, the hourly scans):")
+                for p in x["priced"]:
+                    a(f"- {_cell(p, 260)}")
     else:
         a("")
         a("**Nothing in the day's email still needs action.**")
@@ -11731,6 +12206,14 @@ def northstar_ingest(day: date, entries: list, first_time) -> dict:
 # (moat/incidents.json, private) names each incident by its scope; section 0b
 # reads the tax both ways, the incident rate, and the losses no incident covers
 # yet, for the review to judge (skill step 4). IMM_REVIEW_TAX_SPLIT=0 turns it off.
+# AN INCIDENT'S INVENTORY OUTLIVES ITS FILLS (R-261222-07). INC-261128-01's scope ends on
+# 11/29 with its fills, and its strikes re-marked for weeks after: about -$41/day of a ruled
+# incident read as the run-rate of making markets, and named itself an untagged loss with no
+# fill that day. A scope's `carry_to` (an ET day, on or after `to`) carries its markets'
+# re-marks and settlements (cr + cs) to the incident up to that day. What they trade new
+# after `to` stays ordinary, so a rule that did not hold still shows. The tax without the
+# incidents keeps its meaning; without their carry too is a third figure.
+# IMM_REVIEW_INCIDENT_CARRY=0 reads the tax as before.
 
 TAX_SPLIT_DAYS = 28                 # 4 whole weeks to the review day
 TAX_CANDIDATE_USD = 250.0           # an untagged series-day that lost at least this much ...
@@ -11739,7 +12222,7 @@ TAX_CANDIDATES_SHOWN = 10
 INCIDENT_STATUSES = ("open", "ruled", "dropped")
 INCIDENT_TAGGING = ("open", "ruled")       # "dropped": judged ordinary after all; kept for the record
 _SCOPE_LISTS = ("series", "events", "prefixes")
-_SCOPE_KEYS = _SCOPE_LISTS + ("series_re", "from", "to")
+_SCOPE_KEYS = _SCOPE_LISTS + ("series_re", "from", "to", "carry_to")
 
 
 def incidents_path() -> str:
@@ -11761,7 +12244,9 @@ def _incident_scope(e: dict) -> Tuple[dict, Optional[str]]:
     level: series, events and prefixes (lists; a market is in scope when its
     series is listed, its ticker is a listed event's or starts with a listed
     prefix), series_re (a regex searched in the series: anchor it), from and to
-    (ET days, inclusive; null for no bound). Only the keys given come back."""
+    (ET days, inclusive; null for no bound), and carry_to (the ET day its
+    inventory's re-marks still count to; null for none). Only the keys given
+    come back."""
     src = dict(e["scope"]) if isinstance(e.get("scope"), dict) else {}
     src.update({k: e[k] for k in _SCOPE_KEYS if k in e})
     out: dict = {}
@@ -11778,7 +12263,7 @@ def _incident_scope(e: dict) -> Tuple[dict, Optional[str]]:
             except re.error as err:
                 return out, f"series_re {rx!r} is not a regex: {err}"
         out["series_re"] = rx or None
-    for k in ("from", "to"):
+    for k in ("from", "to", "carry_to"):
         if k in src:
             raw = src[k]
             if raw in (None, ""):
@@ -11795,6 +12280,10 @@ def _scope_problem(sc: dict) -> Optional[str]:
         return "its scope selects nothing: give series, series_re, events or prefixes"
     if sc.get("from") and sc.get("to") and sc["from"] > sc["to"]:
         return f"from {sc['from']} is after to {sc['to']}"
+    if sc.get("carry_to") and not sc.get("to"):
+        return "carry_to needs a to: it carries the inventory held after the scope's last day"
+    if sc.get("carry_to") and sc["carry_to"] < sc["to"]:
+        return f"carry_to {sc['carry_to']} is before to {sc['to']}"
     return None
 
 
@@ -11816,6 +12305,15 @@ def _scope_test(sc: dict):
         return (s in series or (rx is not None and rx.search(s) is not None) or t in events
                 or t.startswith(ev_pre) or t.startswith(prefixes))
     return test
+
+
+def _carry_test(sc: dict):
+    """The scope test of the days after `to` whose carry is still the incident's, or None."""
+    if (os.environ.get("IMM_REVIEW_INCIDENT_CARRY", "1").strip() == "0" or not sc.get("carry_to")
+            or not sc.get("to") or sc["carry_to"] <= sc["to"]):
+        return None
+    after = (date.fromisoformat(sc["to"]) + timedelta(days=1)).isoformat()
+    return _scope_test(dict(sc, **{"from": after, "to": sc["carry_to"]}))
 
 
 def _incident_registry() -> Tuple[Optional[dict], Optional[str]]:
@@ -11864,7 +12362,9 @@ def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
     went live, whose new fills lost at least half of it, is marked "recurs":
     the rule did not hold (a loss that is mostly carry is the old inventory
     moving). A market-day counts in the first incident whose
-    scope holds it. Days whose archive is missing or not ok are left out, as in
+    scope holds it; past every scope, its carry alone counts in the first
+    whose carry_to reaches it (carry_usd, tax_ex_carry), and leaves the
+    candidates. Days whose archive is missing or not ok are left out, as in
     the scorecard's windows."""
     lo = day - timedelta(days=days - 1)
     reg, reg_err = _incident_registry()
@@ -11872,7 +12372,9 @@ def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
     if reg_err:
         errs.insert(0, reg_err)
     rew = pnl = 0.0
+    carries = [(x, ct) for x, _, sc in incs for ct in [_carry_test(sc)] if ct is not None]
     per: Dict[str, dict] = {}
+    held: Dict[str, float] = defaultdict(float)          # incident -> its inventory's carry after its scope
     # (day, series) -> [trading, rewards, markets that traded, carry: cr + cs, held from before the day]
     sd: Dict[Tuple[str, str], list] = defaultdict(lambda: [0.0, 0.0, 0, 0.0])
     read, missing, not_ok = [], [], []
@@ -11898,11 +12400,16 @@ def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
                 if p:
                     a["days"].add(iso)
             else:
+                c = _f(v.get("cr")) + _f(v.get("cs"))
+                own = next((x for x, ct in carries if ct(iso, t)), None) if c else None
+                if own is not None:
+                    held[str(own.get("id"))] += c
+                    p, c = p - c, 0.0
                 a = sd[(iso, series_of(t))]
                 a[0] += p
                 a[1] += r
                 a[2] += 1 if p else 0
-                a[3] += _f(v.get("cr")) + _f(v.get("cs"))
+                a[3] += c
     n = len(read)
     out: dict = {"days": days, "from": lo.isoformat(), "to": day.isoformat(), "days_read": n,
                  "missing": missing, "not_ok": not_ok,
@@ -11915,14 +12422,17 @@ def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
         return out
     by_id = {str(x.get("id")): x for x, _, _ in incs}
     rows = []
-    for iid, a in per.items():
-        if abs(a["usd"]) < 1.0:
+    for iid in list(per) + [i for i in held if i not in per]:
+        a = per.get(iid) or {"usd": 0.0, "rew": 0.0, "days": set()}
+        if abs(a["usd"]) < 1.0 and abs(held.get(iid, 0.0)) < 1.0:
             continue
         x = by_id.get(iid) or {}
         ds = sorted(a["days"])
         rows.append({"id": iid, "title": x.get("title"), "status": x.get("status") or "open", "rule": x.get("rule"),
                      "rule_live": x.get("rule_live"), "usd": round(a["usd"], 2), "rew": round(a["rew"], 2),
                      "days": len(ds), "first": ds[0] if ds else None, "last": ds[-1] if ds else None})
+        if iid in held:
+            rows[-1]["carry_usd"] = round(held[iid], 2)
     rows.sort(key=lambda r: (r["usd"], r["id"]))
     tagged = sum(a["usd"] for a in per.values())
     ruled = sum(a["usd"] for iid, a in per.items() if (by_id.get(iid) or {}).get("status") == "ruled")
@@ -11934,8 +12444,13 @@ def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
                 "incident_usd": round(tagged, 2), "incident_usd_day": round(tagged / n, 2),
                 "pnl_ex_day": round((pnl - tagged) / n, 2), "tax_ex": tax(pnl - tagged),
                 "tax_ex_ruled": tax(pnl - ruled)})
-    out["incidents"] = {"n": len(rows), "n_ruled": sum(1 for r in rows if r["status"] == "ruled"),
-                        "n_open": sum(1 for r in rows if r["status"] == "open"),
+    if held:
+        carried = sum(held.values())
+        out.update({"carry_usd": round(carried, 2), "carry_usd_day": round(carried / n, 2),
+                    "tax_ex_carry": tax(pnl - tagged - carried)})
+    cost = [r for r in rows if abs(r["usd"]) >= 1.0]            # not one with only its inventory left in the window
+    out["incidents"] = {"n": len(cost), "n_ruled": sum(1 for r in cost if r["status"] == "ruled"),
+                        "n_open": sum(1 for r in cost if r["status"] == "open"),
                         "usd": round(sum(r["usd"] for r in rows), 2),
                         "usd_ruled": round(sum(r["usd"] for r in rows if r["status"] == "ruled"), 2),
                         "usd_open": round(sum(r["usd"] for r in rows if r["status"] == "open"), 2),
@@ -12811,13 +13326,17 @@ def _ev_tax_split(tx: Optional[dict], a) -> None:
         a(line + f"; **{tx_(tx.get('tax_ex'))}** without the {inc.get('n', 0)} tagged incidents, which cost "
           f"{_usd(tx.get('incident_usd'))} in the window ({_usd(tx.get('incident_usd_day'))}/day): "
           f"{inc.get('n_ruled', 0)} ruled, {no} open"
-          + (f" with no rule yet ({tx_(tx.get('tax_ex_ruled'))} without only the ruled ones)" if no else "") + ".")
+          + (f" with no rule yet ({tx_(tx.get('tax_ex_ruled'))} without only the ruled ones)" if no else "")
+          + (f"; **{tx_(tx.get('tax_ex_carry'))}** without their inventory's re-marks after those days either "
+             f"({_usd(tx.get('carry_usd'))}, {_usd(tx.get('carry_usd_day'))}/day)" if "tax_ex_carry" in tx else "")
+          + ".")
     rows = inc.get("rows") or []
     if rows:
         a("  - Incidents in the window: " + "; ".join(
             f"{r['id']} {_cell(r.get('title'), 70)} [{r.get('status')}"
             + (f" {r['rule_live']}: {_cell(r.get('rule'), 80)}" if r.get("status") == "ruled" and r.get("rule_live")
-               else "") + f"] {_usd(r.get('usd'))}" for r in rows[:8])
+               else "") + f"] {_usd(r.get('usd'))}"
+            + (f" (its inventory after: {_usd(r['carry_usd'])})" if "carry_usd" in r else "") for r in rows[:8])
           + (f"; and {len(rows) - 8} more" if len(rows) > 8 else "") + ".")
     if reg.get("errors"):
         a("  - **The incident registry:** " + "; ".join(str(x) for x in reg["errors"][:5])
@@ -13181,6 +13700,9 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # give the book's net per $1k; read-only, places nothing; IMM_REVIEW_EXIT_VALUE=0 turns it off
     if want("exit_value") and os.environ.get("IMM_REVIEW_EXIT_VALUE", "1") != "0":
         ev["exit_value"] = _section("exit_value", sec_exit_value, day)
+    # 2d. the programs about to start on series that lately lost money; IMM_REVIEW_LOSERS_AHEAD=0 off
+    if want("losers_ahead") and os.environ.get("IMM_REVIEW_LOSERS_AHEAD", "1") != "0":
+        ev["losers_ahead"] = _section("losers_ahead", sec_losers_ahead, day)
     if want("counterfactual"):
         ev["counterfactual"] = _section("counterfactual", sec_counterfactual, day)
     if want("coverage"):
@@ -14151,6 +14673,7 @@ EV_SECTIONS = (
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
     ("2c. Exit book priced", _ev_exit_value),
+    ("2d. Losers with a program ahead", _ev_losers_ahead),
     ("3. Adverse selection", _ev_adverse),
     ("3b. Fills before the decision", _ev_eve_fills),
     ("3c. Kept sides of the breakers", _ev_keep),
@@ -14330,6 +14853,8 @@ IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "cal
              "news_in_window", "moved_by_ratio",
              # THE NIGHTS FIXES (2026-12-09): a night block priced at the family's size
              "size",
+             # R-261223-01: a night block's markets that reach the payout floor
+             "clear_floor", "clear_of", "period_days", "under_floor",
              "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
 
 
@@ -14473,6 +14998,9 @@ def render_ideas(idx: dict, a) -> None:
             miss = imm_ideas.miss_text(sc).lstrip("; ")
             if miss and last != "veto":
                 tail = f"{tail}; {miss}"
+            flo = imm_ideas.floor_text(sc)        # R-261223-01: how many of a night block's markets get paid
+            if flo:
+                tail = ("UNDER THE FLOOR: " if sc.get("under_floor") else "") + flo + (f"; {tail}" if tail else "")
             ratio = j.get("ratio")
             jx = f"{j.get('in')}/{j.get('rest')}" + (f" ({ratio:g}x)" if ratio is not None else "")
             kept = sc.get("net_kept")
@@ -14513,7 +15041,10 @@ def render_ideas(idx: dict, a) -> None:
         a("...and at what joined series went on to earn (THE NIGHT REALISATION, 12/21): " + nrt[0].lower() + nrt[1:]
           + (f" ({int(_f(nrl.get('nights')))} series-nights, the joins since {(nrl.get('window') or ['?'])[0]})"
              if nrl.get("n") else "")
-          + (". The rewards column is after the factor, the floor check before it. One factor is blunt: when it "
+          + (". The rewards column is after the factor, "
+             + ("and so is the floor check (R-261223-01; IMM_IDEAS_NIGHT_FLOOR_AFTER_FACTOR=0 puts it before)"
+                if (b.get("night_floor") or {}).get("after_factor") else "the floor check before it")
+             + ". One factor is blunt: when it "
              "was built it ran lower on recent joins and on large prizes, so read a night prize as still likelier "
              "over than under. Day blocks are not scaled: nothing joined on a day block to measure"
              if nrl.get("factor") else "") + ".")
@@ -14958,8 +15489,9 @@ def render_since_live(sl: dict, a) -> None:
         return
     a(f"**Since it went live** ({sl.get('n')} changes live since {sl.get('from')}, read from their live day; "
       f"{sl.get('flagged')} flagged; {sl.get('inventory') or 0} losing on inventory; "
-      f"{sl.get('book_wide')} whole-book changes not read). Each row is the scope's "
-      f"whole ET days since it went live, the live day included (it also holds the hours before the change), "
+      f"{sl.get('book_wide')} whole-book changes not read). Each row is the scope's fills and rewards from the "
+      "moment it went live (the live day's earlier hours are under the table, never in the row or its flag; the "
+      "carry, the 5m mark-out and the $ resting are whole days; R-261216-13), "
       f"against its usual day (the {SINCE_LIVE_BASE} days before). The trading splits into the new fills (since "
       "live) and the carry: what the scope held into each day, re-marked or settled (R-261202-06). LOSING: its "
       f"rewards plus new fills lost {usd0(SINCE_LIVE_FLAG_USD, False)}+ since live and did that much worse than "
@@ -14967,8 +15499,7 @@ def render_since_live(sl: dict, a) -> None:
       f"{SINCE_LIVE_MIN_CTS:.0f}+ contracts whose new fills lost more than the rewards paid. INVENTORY (not a "
       "flag): a loss the carry made, not the change; its largest position is the exit question. The tick beside "
       "the net is a 0.1c mark move on the contracts the scope held on the review day; a net no bigger than it is "
-      "WITHIN A TICK and never LOSING (R-261130-07). A live day mostly "
-      "before the change (a small share) dilutes its row; the next run adds the first full day. 'Outside' is the "
+      "WITHIN A TICK and never LOSING (R-261130-07). 'Outside' is the "
       "rest of the book: when it fell as much, the day fell, not the change. An early look, not a test: judge "
       "each flagged row today (step 7), and file the revert when the mechanism is clear.")
     rows = sl.get("rows") or []
@@ -15001,6 +15532,13 @@ def render_since_live(sl: dict, a) -> None:
             a(f"- {what}{', '.join(r['keys'])}: {' / '.join(_cell(s, 100) for s in r.get('subjects') or [])}"
               f"{' (ledger ' + ', '.join(r['ids']) + ')' if r.get('ids') else ''}; rewards {usd(r['rew'])}, trading "
               f"{usd(r['pnl'])} since live{carry}")
+    for r in rows:
+        p = r.get("pre") or {}
+        if p.get("fills"):
+            a(f"- {', '.join(r['keys'])[:60]}, the hours before it on its live day (not in its row): {p['fills']} "
+              f"fills, {p['cts']:,.0f} contracts, {usd(p['new_fills'])} at the day's end, rewards "
+              + (f"{usd(p['rew'])}" if p.get("rew") is not None else "unread (no hourly file, so the row holds the "
+                 "whole day's)"))
 
 
 def render_registry(rg: dict, a) -> None:
