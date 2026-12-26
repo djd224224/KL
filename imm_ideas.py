@@ -95,7 +95,8 @@ idea and the scan has never sized a member:
   * a night window is priced at the family's own size (the bot's run config, x6 since 12/06),
     not the pool's x3: rewards x (size/3)^0.55, our fills x (size/3)^0.73 (MODELLED: the
     12/06 size study's rewards elasticity and the 11/08 randomized test's fills x1.66 a
-    doubling); the floor check takes the same rewards (IMM_IDEAS_NIGHT_SIZE=0: x3);
+    doubling); the floor check takes the same rewards (IMM_IDEAS_NIGHT_SIZE=0: x3), since
+    R-261223-01 after the realisation factor (THE NIGHT FLOOR AFTER THE FACTOR, below);
   * the members are sized on their own nights ("night_members", member_sizes);
   * the stop column reads the bot's hand cuts (hand_cuts: each _CUT_* list and the
     blocklist's inline entries, with Jack's quote in the comment above): the gas monthly
@@ -132,6 +133,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+import payout_floor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -357,15 +360,24 @@ def night_caps(status_dir: Optional[str] = None) -> Optional[dict]:
     return {"family": fam, "own": own, "side": side}
 
 
-def night_event_markets(series, status_dir: str, now_ts: float
-                        ) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
-    """({series: {event: markets a program pays now}}, error) from reward_programs.json; a
-    series nothing pays now counts its next programs' markets. On an error ({}, why)."""
+def night_programs(series, status_dir: str) -> Tuple[Dict[str, list], Optional[str]]:
+    """({series: [(market, record)]}, error) from reward_programs.json: read once a run (the
+    file is large) for the event cap's market counts and the floor's periods."""
     import imm_program_life as pl
     path = os.path.join(status_dir, pl.FILE_NAME)
     if not os.path.exists(path):
         return {}, f"{pl.FILE_NAME} missing"
     recs, err = pl.load(sorted(series), path)
+    return ({}, err) if err else (recs, None)
+
+
+def night_event_markets(series, status_dir: str, now_ts: float, progs: Optional[tuple] = None
+                        ) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
+    """({series: {event: markets a program pays now}}, error) from reward_programs.json
+    (`progs`: night_programs' read); a series nothing pays now counts its next programs'
+    markets. On an error ({}, why)."""
+    import imm_program_life as pl
+    recs, err = progs if progs is not None else night_programs(series, status_dir)
     if err:
         return {}, err
     out: Dict[str, Dict[str, int]] = {}
@@ -434,11 +446,11 @@ def size_text(sz: Optional[dict]) -> str:
 
 
 def at_size(row: dict, block: tuple, size: Optional[float], capped: Optional[dict] = None,
-            real: Optional[float] = None) -> dict:
+            real: Optional[float] = None, after: Optional[bool] = None) -> dict:
     """The pool row as the block would be quoted: a night block at the family's size (its x3
     rewards scaled), under the event cap where it binds (`capped`), its rewards at `real` of
-    that (THE NIGHT REALISATION's factor; None or 1 = as the scan says); any other block as
-    the scan prices it."""
+    that (THE NIGHT REALISATION's factor; None or 1 = as the scan says), the floor check
+    `after` it (None: floor_after_factor()); any other block as the scan prices it."""
     if block[0] != NIGHT_BLOCK:
         return row
     real = real if real and real > 0 and real != 1.0 else None
@@ -452,11 +464,81 @@ def at_size(row: dict, block: tuple, size: Optional[float], capped: Optional[dic
         # and the event's others take its share of the cap, up to that size (window_prize)
         out["x3_floor"] = _f(row.get("x3")) * size_scales(size)[0]
     if real:
-        # ...and before the realisation factor: it is what a block that clears goes on to earn
+        # ...and takes the realisation factor too (R-261223-01; before it with the switch off)
         out.setdefault("x3_floor", x3)
         out["x3_raw"] = x3
         out["x3"] = x3 * real
+        if floor_after_factor() if after is None else after:
+            out["floor_real"] = real
     return out
+
+
+# THE NIGHT FLOOR AFTER THE FACTOR (R-261223-01, standing approval S1, Jack 2026-12-15). Kalshi
+# pays a market's period only once it accrues the floor ($1), and the check ran on the scan's
+# figure BEFORE the realisation factor (x0.2 or so, below): KXLOCALLAW passed on it, then its
+# 7 markets accrued 1.945 in all over 4 nights (MODELLED), one of them over $1. So:
+#   * the average bar market's accrual takes the factor before it meets BAR_USD;
+#   * each night block counts its markets that reach the floor (payout_floor.py) in their own
+#     CURRENT period from reward_programs.json ("clear_floor" of "clear_of"; "period_days", the
+#     period's length): the average bar market's rate after the factor, moved by the market's
+#     own pool, over the night hours left in that period. Rewards already accrued are not
+#     counted, as in the check above: the pool is what the bot does not quote;
+#   * a block with under FLOOR_MIN_SHARE of its markets reaching the floor (none counted: one
+#     that fails the check) is UNDER THE FLOOR ("under_floor") and sorts after the clean ones,
+#     like a stopped one. It is still scored and shown: a series stays a candidate on its
+#     prize before.
+# prize_raw keeps the old order's verdict (the scan's figure where IT clears), or the measure
+# below would lose every block this stops and chase its own output.
+# IMM_IDEAS_NIGHT_FLOOR_AFTER_FACTOR=0: the old order, no count and no label.
+FLOOR_MIN_SHARE = 0.5
+
+
+def floor_after_factor() -> bool:
+    return os.environ.get("IMM_IDEAS_NIGHT_FLOOR_AFTER_FACTOR", "1") != "0"
+
+
+def night_periods(recs: Dict[str, list], now_ts: float) -> Dict[str, List[Tuple[float, float, float]]]:
+    """{series: [(start, end, pool $/day)]}, one per market a program pays now: its current
+    period (the better paid where two overlap); a series nothing pays now, its markets' next."""
+    import imm_program_life as pl
+    out: Dict[str, List[Tuple[float, float, float]]] = {}
+    for s, rs in recs.items():
+        live, ahead = {}, {}
+        for t, _ev, a, b, usd in pl.periods_of(rs):
+            if a <= now_ts < b:
+                if t not in live or usd > live[t][2]:
+                    live[t] = (a, b, usd)
+            elif a > now_ts and (t not in ahead or a < ahead[t][0]):
+                ahead[t] = (a, b, usd)
+        if live or ahead:
+            out[s] = list((live or ahead).values())
+    return out
+
+
+def markets_over_floor(per: float, row: dict, block: tuple, now_ts: float,
+                       periods: Optional[List[Tuple[float, float, float]]]) -> dict:
+    """{"clear_floor": the block's markets that reach the payout floor in their own current
+    period at `per` $/day for the average one, "clear_of": the markets its prize counts (the
+    x3_bar best paid of `periods`; n with no bar count), "period_days": their median period};
+    all None where the periods are not known."""
+    m = int(_f(row.get("n") if row.get("x3_bar") is None else row.get("x3_bar")))
+    ps = sorted(periods or [], key=lambda p: -p[2])[:m]
+    if not ps:
+        return {"clear_floor": None, "clear_of": None, "period_days": None}
+    mean = sum(p[2] for p in ps) / len(ps)
+    k = sum(1 for a, b, usd in ps
+            if per * (usd / mean if mean > 0 else 1.0) * windows_left(block, max(now_ts, a), b)[1] / 24.0
+            >= payout_floor.floor_of(a, at=b))
+    days = sorted((b - a) / 86400.0 for a, b, _usd in ps)
+    return {"clear_floor": k, "clear_of": len(ps), "period_days": round(days[len(days) // 2], 1)}
+
+
+def floor_text(sc: dict) -> str:
+    """"3 of 7 markets reach the payout floor in the 14-day period"; "" where not counted."""
+    if sc.get("clear_of") is None:
+        return ""
+    return (f"{sc['clear_floor']} of {sc['clear_of']} markets reach the payout floor in the "
+            f"{_f(sc.get('period_days')):g}-day period")
 
 
 _SIZE_RX = re.compile(r'"code:ASTEST_MLB_SIZE_MULT":\s*"([^"]*)"')
@@ -533,9 +615,10 @@ def size_at(hist: List[Tuple[float, float]], ts: float) -> Optional[float]:
 # Six of the 24 had more than 7 markets earning in one event, where the family's event cap
 # binds (above); the median without them is the same x0.19, so the factor is not that cap
 # counted a second time.
-# So the REWARDS of a night block are multiplied by the measured factor, after the floor check
-# (every block measured had cleared it: the factor is what a block that clears goes on to
-# earn), and its fills and trading stay as the tape prices them. The factor is re-measured
+# So the REWARDS of a night block are multiplied by the measured factor, since R-261223-01
+# before the floor check (THE NIGHT FLOOR AFTER THE FACTOR, above; every block measured had
+# cleared it on the scan's figure, so the factor holds some of the floor's own misses), and
+# its fills and trading stay as the tape prices them. The factor is re-measured
 # every run from the review's own archives: each day's ideas.json night blocks (a block's
 # prize_raw, the figure before this factor, so the measure never chases itself), the run
 # config history (who joined the family when, and at what size) and the hourly rewards. A
@@ -834,17 +917,23 @@ def windows_left(block: tuple, now_ts: float, end_ts: Optional[float]) -> Tuple[
     return n, hours, first
 
 
-def window_prize(row: dict, block: tuple, now_ts: float) -> dict:
+def window_prize(row: dict, block: tuple, now_ts: float,
+                 periods: Optional[List[Tuple[float, float, float]]] = None) -> dict:
     """The block's floor-checked reward a window (MODELLED). The average bar
     market's accrual in the block's hours left before the program ends must
-    reach BAR_USD; then a window pays x3 x (block hours / 24)."""
-    _name, h0, h1 = block
+    reach BAR_USD; then a window pays x3 x (block hours / 24). A night block
+    also counts its markets over the payout floor in their `periods`
+    (night_periods)."""
+    name, h0, h1 = block
     n_left, hours_left, first = windows_left(block, now_ts, row.get("end"))
     x3, bar_n, n = _f(row.get("x3")), row.get("x3_bar"), int(_f(row.get("n")))
     # (a night block under the event cap is floor-checked at the family's size, at_size's
     # x3_floor: the cap cuts the prize, and the markets the bot keeps take the room)
     x3f = _f(row.get("x3_floor")) if row.get("x3_floor") is not None else x3
     per = x3f / bar_n if bar_n else (x3f / n if n else 0.0)
+    said = per * hours_left / 24.0 >= BAR_USD and bar_n != 0      # on the scan's own figure
+    # (R-261223-01: the floor is checked on what the factor leaves, at_size's floor_real)
+    per *= _f(row.get("floor_real"), 1.0)
     acc = per * hours_left / 24.0
     clears = acc >= BAR_USD and bar_n != 0
     prize = x3 * (h1 - h0) / 24.0 if clears else 0.0
@@ -854,7 +943,11 @@ def window_prize(row: dict, block: tuple, now_ts: float) -> dict:
     if row.get("x3_raw") is not None:
         # a night block under the realisation factor: the scan's own figure rides along
         # (the archive's, so the next measure reads what was said before the factor)
-        out["prize_raw"] = round(_f(row.get("x3_raw")) * (h1 - h0) / 24.0 if clears else 0.0, 2)
+        out["prize_raw"] = round(_f(row.get("x3_raw")) * (h1 - h0) / 24.0 if said else 0.0, 2)
+    if name == NIGHT_BLOCK and floor_after_factor():
+        out.update(markets_over_floor(per, row, block, now_ts, periods))
+        out["under_floor"] = (out["clear_floor"] < FLOOR_MIN_SHARE * out["clear_of"] if out["clear_of"]
+                              else not clears)
     return out
 
 
@@ -1110,18 +1203,20 @@ def _worst(*pairs: float) -> Optional[float]:
 
 def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.Random,
                 size: Optional[float] = None, capped: Optional[dict] = None,
-                real: Optional[float] = None) -> dict:
+                real: Optional[float] = None,
+                periods: Optional[List[Tuple[float, float, float]]] = None) -> dict:
     """One series x block against the bar; a night block at the family's `size` (THE NIGHTS
     FIXES: its rewards, floor check and our fills scaled from the pool's x3), cut to `capped`
     (capped_night) where the family's event cap binds, its rewards at `real` of that (THE
-    NIGHT REALISATION; its fills are not scaled by it)."""
+    NIGHT REALISATION; its fills are not scaled by it), its markets counted over the payout
+    floor in their own `periods` (THE NIGHT FLOOR AFTER THE FACTOR)."""
     name, h0, h1 = block
     hours = set(range(h0, h1))
     capped = capped if (name == NIGHT_BLOCK and size) else None
     sized = size if (name == NIGHT_BLOCK and size and (size != SCAN_SIZE or capped)) else None
     rs, fs = night_scales(sized, capped) if sized else (1.0, 1.0)
     real = real if (name == NIGHT_BLOCK and real and real > 0 and real != 1.0) else None
-    pz = window_prize(at_size(row, block, sized, capped, real), block, now_ts)
+    pz = window_prize(at_size(row, block, sized, capped, real), block, now_ts, periods)
     st = block_stats(tape.get("rows") or [], hours)
     jr_in, jr_out = jump_rates(tape.get("jrows") or [], hours)
     days = _f(tape.get("days"), TAPE_DAYS) or TAPE_DAYS
@@ -2306,7 +2401,9 @@ NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why"
                   "stop", "enroll_instead", "prize", "trading", "net", "net_total", "windows_left", "period_end",
                   "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "own_all_day", "n",
                   "pool", "x3", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day", "size",
-                  "prize_raw", "realisation", "x3_bar")
+                  "prize_raw", "realisation", "x3_bar",
+                  # R-261223-01: the markets over the payout floor, of how many, the period's length
+                  "clear_floor", "clear_of", "period_days", "under_floor")
 
 
 # THE MEMBERS' SIZE (THE NIGHTS FIXES). Nothing sized the members: they are out of the pool
@@ -2575,7 +2672,13 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     nsize = night_size(status_dir)                     # THE NIGHTS FIXES: a night at the family's size
     # ...under the family's event cap where an event's markets share it (2026-12-21)
     ncaps = night_caps(status_dir) if nsize else None
-    ev_n, ev_err = night_event_markets(set(rows), status_dir or STATUS_DIR, now_ts) if ncaps else ({}, None)
+    floor_on = floor_after_factor()                    # R-261223-01: ...its floor after the factor
+    if floor_on:
+        payout_floor.load(status_dir or STATUS_DIR)
+    progs = night_programs(set(rows), status_dir or STATUS_DIR) if ncaps or floor_on else ({}, None)
+    pers = night_periods(progs[0], now_ts) if floor_on else {}
+    ev_n, ev_err = (night_event_markets(set(rows), status_dir or STATUS_DIR, now_ts, progs) if ncaps
+                    else ({}, None))
     ncap = {s: c for s, c in ((s, capped_night(s, nsize, ncaps, ev_n.get(s), quoted_share(r)))
                               for s, r in rows.items()) if c}
     night_keep = os.environ.get("IMM_IDEAS_NIGHT_KEEP", "1") != "0"
@@ -2604,7 +2707,11 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     best = {s: max(((b[0], window_prize(at_size(r, b, nsize, ncap.get(s), real), b, now_ts)) for b in BLOCKS),
                    key=lambda z: z[1]["total"])
             for s, r in rows.items()}
-    cand = sorted((s for s in rows if best[s][1]["prize"] >= MIN_REWARD), key=lambda s: -best[s][1]["total"])
+    # (a series whose night only the factor puts under the floor is scored and shown as such: a
+    # candidate on the old order's prize, its tape read after the others')
+    cand = sorted((s for s, r in rows.items() if best[s][1]["prize"] >= MIN_REWARD or
+                   window_prize(at_size(r, night_def, nsize, ncap.get(s), real, after=False), night_def,
+                                now_ts)["prize"] >= MIN_REWARD), key=lambda s: -best[s][1]["total"])
     reads = {"budget": budget, "used": 0, "refreshed": [], "failed": {}}
     start = _reads_used()
     fetch = fetch or fetch_tape
@@ -2632,7 +2739,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         if s not in tapes:
             continue
         for b in BLOCKS:
-            sc = score_block(rows[s], tapes[s], b, now_ts, rng, size=nsize, capped=ncap.get(s), real=real)
+            sc = score_block(rows[s], tapes[s], b, now_ts, rng, size=nsize, capped=ncap.get(s), real=real,
+                             periods=pers.get(s))
             sc.update({"series": s, "title": rows[s]["title"], "fam": rows[s]["fam"], "source": rows[s]["source"],
                        "why_not_quoted": rows[s]["reason"], "call": rows[s]["call"], "call_why": rows[s]["why"],
                        "pool": round(_f(rows[s]["pool"]), 2), "x3": round(_f(rows[s]["x3"]), 2),
@@ -2699,8 +2807,10 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         sc["family"], sc["tax"] = fam, (None if tax is None else round(float(tax), 3))
         sc["not_enrolled_call"] = (f"{sc['call']}: {sc['call_why']}" if sc.get("call") else "")[:160]
         net_kept(sc, sc["tax"], tax_on)
-    # the clean blocks first, then the stopped ones (a re-open question each)
-    by_total = lambda sc: (bool(sc.get("stop")), -sc["net_kept_total"], -sc["net_kept"])
+    # the clean blocks first, then the stopped ones (a re-open question each) and the nights
+    # under the payout floor (R-261223-01)
+    held = lambda sc: bool(sc.get("stop") or sc.get("under_floor"))
+    by_total = lambda sc: (held(sc), -sc["net_kept_total"], -sc["net_kept"])
     passing = [sc for sc in scored if sc["passes"]]
     ideas = sorted((sc for sc in passing if not sc["veto"] and not sc["enroll_instead"]), key=by_total)
     if MAX_IDEAS is not None:
@@ -2719,14 +2829,15 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     shown = {id(sc) for sc in near}
     near += sorted((sc for sc in moved if id(sc) not in shown), key=lambda sc: -sc["net_kept_total"])
     untested = [{"series": s, "best_block": best[s][0], "prize": best[s][1]["prize"],
-                 "total": best[s][1]["total"]} for s in cand if s not in tapes][:10]
+                 "total": best[s][1]["total"]} for s in cand
+                if s not in tapes and best[s][1]["prize"] >= MIN_REWARD][:10]
     # EVERY night block, whatever it scored, for the nights pilot's morning email (Jack
     # 2026-11-30: "Nights pilot email should also share any events that were considered but not
     # added, why they werent added, and their performance if they had been added"). The lists
     # above keep only the top of each; this is the whole 00-07 ET table, and the pool behind it.
     offered = {sc["series"] for sc in ideas if sc["block"] == NIGHT_BLOCK}
     night_blocks = sorted((night_row(sc, sc["series"] in offered) for sc in scored if sc["block"] == NIGHT_BLOCK),
-                          key=lambda r: (not r["passes"], bool(r["stop"]), bool(r["veto"]), -r["net"]))
+                          key=lambda r: (not r["passes"], held(r), bool(r["veto"]), -r["net"]))
     night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
     night_prize = {s: window_prize(at_size(r, night, nsize, ncap.get(s), real), night, now_ts)["prize"]
                    for s, r in rows.items()}
@@ -2754,6 +2865,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
                    "night_event_cap": (None if not ncaps else
                                        dict(ncaps, capped=len(ncap), elasticity=cap_elasticity(), error=ev_err)),
                    "night_realisation": nreal,
+                   "night_floor": {"after_factor": floor_on, "min_share": FLOOR_MIN_SHARE,
+                                   "error": progs[1] if floor_on else None},
                    "size_model": {"rewards": REWARD_ELASTICITY, "fills": round(FILL_ELASTICITY, 3)},
                    "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
     # the second generator: windows on the groups the bot already quotes
@@ -2809,6 +2922,29 @@ def miss_text(sc: dict) -> str:
     return out
 
 
+def floor_lines(res: dict) -> List[str]:
+    """The night blocks the scan's own figure put over the floor and the factor does not
+    (R-261223-01), after a count of them all; none with the switch off or no night scored."""
+    nf = (res.get("bar") or {}).get("night_floor") or {}
+    rows = res.get("night_blocks") or []
+    if not nf.get("after_factor") or not rows:
+        return []
+    said = lambda r: _f(r["prize"] if r.get("prize_raw") is None else r["prize_raw"])
+    under = [r for r in rows if r.get("under_floor")]
+    out = [f"Night floor after the factor (R-261223-01): {len(under)} of {len(rows)} night blocks are UNDER THE "
+           f"FLOOR, {sum(1 for r in under if said(r) > 0)} of them over it on the scan's own figure"
+           + (f"; the markets' periods are unknown ({nf['error']}): none counted" if nf.get("error") else "")]
+    for r in rows:
+        if said(r) <= 0 or not (r.get("under_floor") or _f(r["prize"]) <= 0):
+            continue
+        # (most of its markets reach the $1, and the check's bar is over it: said, not labelled)
+        out.append(f"  {'UNDER THE FLOOR' if r.get('under_floor') else 'under the bar'} {r['series']} {NIGHT_BLOCK} ET: "
+                   + (floor_text(r) or "markets not counted")
+                   + ("" if r.get("under_floor") else f", the average one under the check's ${BAR_USD:.2f}")
+                   + f"; rewards {_f(r['prize']):.2f} a window, the scan's figure {said(r):.2f}")
+    return out
+
+
 def summary_lines(res: dict) -> List[str]:
     """The run in a few plain lines (the CLI's and the evidence pack's)."""
     rd = res.get("reads") or {}
@@ -2821,6 +2957,7 @@ def summary_lines(res: dict) -> List[str]:
     rl = realisation_text((res.get("bar") or {}).get("night_realisation"))
     if rl:
         L.append(rl)
+    L.extend(floor_lines(res))
     for sc in res.get("ideas") or []:
         po = pickoff_text(sc)
         L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
@@ -2832,6 +2969,8 @@ def summary_lines(res: dict) -> List[str]:
                  + (f", x{_f(sc.get('realisation')):g} of the scan's {_f(sc['prize_raw']):.2f}"
                     if sc.get("prize_raw") is not None else "")
                  + f", trading {sc['trading']:+.2f})"
+                 + ("; UNDER THE FLOOR" if sc.get("under_floor") else "")
+                 + (f"; {floor_text(sc)}" if floor_text(sc) else "")
                  + kept_text(sc) + f"; worst mark-out "
                  f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}"
                  + (f"; our own book: {po}" if po else "")
