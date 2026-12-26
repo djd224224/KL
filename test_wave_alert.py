@@ -402,6 +402,19 @@ class DarkAndRelightWordingTests(unittest.TestCase):
         self.assertIn("11 were under a breaker hold or Kalshi's pause at the last check and are still "
                       "dark after it ended", ww)
         self.assertNotIn("breaker hold", wa.dark_msg(dict(r, after_hold=11))[0])   # the lock text: not
+        # 12/26: one email an episode. A lock alert inside one already emailed reads as a lock alert...
+        ep = {"since": "2026-12-26T02:16:00Z", "email": False, "again": True}
+        self.assertTrue(wa.dark_msg(dict(r, wave_wide=True, episode=ep))[0].startswith("DARK: 13 listed mkts still"))
+        # ...and a second email in one says what it adds to
+        again = wa.dark_msg(dict(r, wave_wide=True, episode=dict(ep, email=True)))[0]
+        self.assertTrue(again.startswith("DARK, WAVE-WIDE: 13 listed mkts"))
+        self.assertIn("On top of the markets already emailed since 2026-12-26T02:16:00Z", again)
+        self.assertNotIn("On top of", wa.dark_msg(dict(r, wave_wide=True, episode=dict(ep, email=True, again=False)))[0])
+        # the markets our own bid limit prices out are counted apart
+        lim = dict(r, wave_wide=True, dark_rows=rows + [dict(rows[0], kind="limit", reason="our own bid limit")] * 3)
+        self.assertIn("Not counted: 3 listed bid-only where our own bid limit is under the book's best bid",
+                      wa.dark_msg(lim)[0])
+        self.assertNotIn("Not counted", text)
 
 
 class BaitDigestTests(unittest.TestCase):

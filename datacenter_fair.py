@@ -43,7 +43,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-BASE = "https://www.datacentermap.com/usa/{slug}/"
+BASE = "https://www.datacentermap.com/{path}/"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/129.0 Safari/537.36 "
               "KL-datacenter-fair/1.0")
@@ -70,6 +70,19 @@ STATE_SLUGS = {
     "VA": "virginia", "WA": "washington", "WV": "west-virginia",
     "WI": "wisconsin", "WY": "wyoming",
 }
+# Country counts in the same family (KXMXDATACENTERS, listed 2026-12-25: "in
+# Mexico during 2027"), read off the country's own page. Named one by one, on
+# codes no US state uses: a country code in general can be a state's (CA, DE,
+# IN). MX verified 2026-12-26: the page read 73.
+COUNTRY_PATHS = {"MX": "mexico"}
+
+
+def page_path(code: str) -> Optional[str]:
+    """The site path of a state's or listed country's page, else None."""
+    if code in STATE_SLUGS:
+        return f"usa/{STATE_SLUGS[code]}"
+    return COUNTRY_PATHS.get(code)
+
 
 _VISIBLE_RE = re.compile(
     r"We currently have\s*(?:<[^>]+>\s*)*([0-9][0-9,]*)\s*(?:<[^>]+>\s*)*data centers",
@@ -126,10 +139,10 @@ def parse_page(html: str) -> dict:
     return out
 
 
-def fetch_page(slug: str, session=None) -> str:
+def fetch_page(path: str, session=None) -> str:
     import requests
     get = (session or requests).get
-    r = get(BASE.format(slug=slug), headers={"User-Agent": USER_AGENT},
+    r = get(BASE.format(path=path), headers={"User-Agent": USER_AGENT},
             timeout=TIMEOUT)
     r.raise_for_status()
     return r.text
@@ -172,8 +185,8 @@ def write_fair_file(path: str, log_dir: str, states: Iterable[str],
     ok, failed = 0, []
     fetch = fetch or fetch_page
     for i, st in enumerate(sorted(set(states))):
-        slug = STATE_SLUGS.get(st)
-        if not slug:
+        page_at = page_path(st)
+        if not page_at:
             failed.append(st)
             continue
         if i and pause:
@@ -181,7 +194,7 @@ def write_fair_file(path: str, log_dir: str, states: Iterable[str],
         t0 = time.time()
         ts = now if now is not None else t0
         try:
-            page = parse_page(fetch(slug))
+            page = parse_page(fetch(page_at))
         except Exception as e:
             failed.append(st)
             rows.append({"ts": _iso(ts), "kind": "error", "state": st,

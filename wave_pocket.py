@@ -17,13 +17,15 @@ wave-pocket): nothing here runs on a schedule.
 
 The document must stay under the store's 256 KiB cap: a dashboard that would
 push it over has its charts thinned, then its markets table cut to the
-biggest markets (the page says so).
+biggest markets (the page says so), for as many rounds as it takes (12 left
+12/26's build 33 KB over). The page's layout comes from any running dashboard.
 """
 import argparse
 import base64
 import gzip
 import json
 import os
+import re
 import sys
 import urllib.request
 from datetime import datetime, timezone
@@ -147,6 +149,38 @@ def pack(obj):
     return base64.b64encode(gzip.compress(raw, 9)).decode("ascii"), len(raw)
 
 
+CHARTS_NOTE = "(Charts thinned to fit the phone page.)"
+
+
+def thin(e):
+    """Trim dashboard e one step: its charts first, then its markets table, never a
+    market with a position. False when nothing is left to trim."""
+    d = e["_j"].get("data") or {}
+    rows = d.get("rows") or []
+    if len(d.get("series") or []) > 120:
+        d["series"] = d["series"][::2]
+        fs = d.get("fill_series")
+        if isinstance(fs, dict):         # {t0, step, bid, ask} (2026-11-11): merge bucket pairs, keep totals
+            for k in ("bid", "ask"):
+                v = fs.get(k) or []
+                fs[k] = [round(sum(v[i:i + 2]), 1) for i in range(0, len(v), 2)]
+            fs["step"] = (fs.get("step") or 300.0) * 2
+        else:
+            d["fill_series"] = (fs or [])[::2]
+        e["note"] = CHARTS_NOTE
+        return True
+    keep = max(50, sum(bool(r.get("pos")) for r in rows), int(len(rows) * 0.7))
+    if keep >= len(rows):
+        return False
+    score = lambda r: abs(r.get("trade") or 0) + (r.get("est") or 0) + 1e6 * bool(r.get("pos"))
+    d["rows"] = sorted(rows, key=score, reverse=True)[:keep]
+    e["rows_total"] = e.get("rows_total") or len(rows)
+    e["note"] = ((CHARTS_NOTE + " " if CHARTS_NOTE in (e.get("note") or "") else "")
+                 + f"(Markets table: the {keep:,} biggest of {e['rows_total']:,}; "
+                   f"every market with a position kept.)")
+    return True
+
+
 def build():
     now = datetime.now(timezone.utc)
     dashes = []
@@ -164,12 +198,10 @@ def build():
                  totals=d.get("totals") or {}, _j=j)
         dashes.append(e)
 
-    def size():
-        for e in dashes:
-            if "_j" in e:
-                e["z"], e["bytes"] = pack(e["_j"])
-        body = {k: v for k, v in doc().items()}
-        return len(json.dumps(body, separators=(",", ":")))
+    def size(changed):
+        for e in changed:
+            e["z"], e["bytes"] = pack(e["_j"])
+        return len(json.dumps(doc(), separators=(",", ":")))
 
     def doc():
         # the page shows `note` under the tab's name: what the tab covers, then any thinning
@@ -178,32 +210,13 @@ def build():
                                 note=" ".join(x for x in (e.get("about"), e.get("note")) if x))
                            for e in dashes]}
 
-    n = size()
-    for _ in range(12):                   # thin the biggest dashboard until it fits
-        if n <= CAP:
-            break
-        big = max((e for e in dashes if "_j" in e), key=lambda e: len(e.get("z", "")))
-        d = big["_j"]["data"]
-        if len(d.get("series") or []) > 120:
-            d["series"] = d["series"][::2]
-            fs = d.get("fill_series")
-            if isinstance(fs, dict):         # {t0, step, bid, ask} (2026-11-11): merge bucket pairs, keep totals
-                for k in ("bid", "ask"):
-                    v = fs.get(k) or []
-                    fs[k] = [round(sum(v[i:i + 2]), 1) for i in range(0, len(v), 2)]
-                fs["step"] = (fs.get("step") or 300.0) * 2
-            else:
-                d["fill_series"] = (fs or [])[::2]
-            big["note"] = "(Charts thinned to fit the phone page.)"
-        else:
-            rows = d.get("rows") or []
-            keep = max(50, int(len(rows) * 0.7))
-            score = lambda r: abs(r.get("trade") or 0) + (r.get("est") or 0) + 1e6 * bool(r.get("pos"))
-            d["rows"] = sorted(rows, key=score, reverse=True)[:keep]
-            big["rows_total"] = big.get("rows_total") or len(rows)
-            big["note"] = (f"(Markets table: the {keep:,} biggest of {big['rows_total']:,}; "
-                           f"every market with a position kept.)")
-        n = size()
+    up = [e for e in dashes if "_j" in e]
+    n = size(up)
+    while n > CAP:                        # thin the biggest dashboard until it fits
+        big = next((e for e in sorted(up, key=lambda e: -len(e["z"])) if thin(e)), None)
+        if big is None:
+            sys.exit(f"wave pocket: {n:,} bytes with nothing left to trim (the limit is {CAP:,}); not written")
+        n = size([big])
     out = doc()
     tmp = OUT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -328,14 +341,23 @@ const POCKET=(()=>{
 """
 
 
-def page(out_path):
-    src = None
-    for _, port, _t in FIXED:
+def layout():
+    """The dashboard page to build from: they all serve the same one but the crypto events
+    dashboard, whose headings are its own, so that one only when nothing else is running."""
+    other = None
+    for _id, port, _t, _a in dashboards():
         try:
             src = fetch(f"http://127.0.0.1:{port}/").decode("utf-8")
-            break
         except Exception:
             continue
+        if "<h1>Post-vote dead books</h1>" in src:
+            return src
+        other = other or src
+    return other
+
+
+def page(out_path):
+    src = layout()
     if not src:
         sys.exit("no wave dashboard is answering: start them first (Start-ScheduledTask 'KL pvd-watch keepalive')")
 
@@ -352,7 +374,8 @@ def page(out_path):
         "body{margin:0;padding-block:16px;padding-left:max(16px,env(safe-area-inset-left,0px));"
         "padding-right:max(16px,env(safe-area-inset-right,0px));")
     rep("</style></head><body>", POCKET_CSS + "</style>\n" + POCKET_HEAD)
-    rep("<h1>Post-vote dead books</h1>", '<h1 id="title">Wave Pocket</h1>')
+    h1 = re.search("<h1>.*?</h1>", src)
+    rep(h1.group(0) if h1 else "<h1>", '<h1 id="title">Wave Pocket</h1>')
     rep("""`<th onclick="sortBy('${k}')">${n}</th>`""", """`<th data-k="${k}">${n}</th>`""")
     rep("async function tick(){\n  try{const r=await fetch('/data',{cache:'no-store'});const j=await r.json();",
         "async function tick(){\n  try{const j=window.WP_CUR;if(!j)return;")

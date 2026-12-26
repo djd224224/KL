@@ -49,7 +49,8 @@ overnight texts said "247 / 209 / 199 markets greenlit") and rested NOTHING -- t
 the list with what rests on Kalshi. darkcheck does, every 15 min (relight task pass
 9): each listed wave market 20+ min into its listing is two-sided, one-sided or
 DARK on Kalshi, and a dark one gets its reason (the old-wave lock, a pause, a held
-market's unwind, or the bot's own selection decision). Exit 3 = new dark markets to
+market's unwind, our own bid limit under the book's bid, or the bot's own selection
+decision). Exit 3 = new dark markets to
 alert on (wave_alert.py dark). --act fixes the lock case itself: a series of an
 enabled registry wave is re-run now (its tune stamps wave_added), any other is
 adopted into a registry wave on the default preset after the auto preflight.
@@ -2802,6 +2803,13 @@ DARK_REALERT_H = 24.0       # the same market + reason alerts again after this l
 #     DARK_HOLD_GRACE_MIN (HOLD_KIND, 12/08); still dark at a check after that, it counts.
 # Nothing else alerts (a breaker or tape pause, a restart, one event, a dead book, a
 # settled market, the payout floor): it stays in darkcheck_last.json.
+# ONE EMAIL A WAVE-WIDE EPISODE (Jack 2026-12-26: "Why so many market wave dark emails",
+# then "Yes to all"): each check used to email the markets not yet named, so a count
+# sitting at the threshold (344 dark against 338) sent 61 emails on 12/25, 53 of them
+# naming under 10 markets. Now the first wave-wide check emails; the rest of the episode
+# is quiet unless ANOTHER wave-wide amount goes dark (as many markets again, none of them
+# in the emails before it), and it ends DARK_EPISODE_GAP_H after its last wave-wide check.
+DARK_EPISODE_GAP_H = 2.0
 DARK_SYS_MIN = 100
 DARK_SYS_FRAC = 0.25
 DARK_PERSIST_GAP_MIN = (10.0, 45.0)   # the previous check counts if it ran this long ago
@@ -2814,6 +2822,15 @@ HOLD_KEYS = ("sweep_until", "sweep_hold", "sweep_esc", "wave_hold", "grp_hold", 
              "breaker_until", "toxic_halt_until", "toxic_event_halt_until", "event_live_halt",
              "event_depth_halt")
 HOLD_KIND = "hold"   # a dark row a breaker hold or Kalshi's pause explains: never WAVE-WIDE
+# OUR OWN BID LIMIT (12/26): a market the tune lists bid-only (ask_size 0), where the bot's
+# limit on that bid -- the national nominee bid ceiling, or the presidential state fair --
+# is under the book's best bid. The bot re-prices to the limit, and a rung with the target
+# depth already in front of it is dropped (it earns nothing), so nothing rests. On purpose:
+# never WAVE-WIDE. It was 315 of the 318 "unexplained" on 12/26. Both limits are sunk only
+# when they change, and again after a restart, so the look-back is the bot's own run.
+LIMIT_KIND = "limit"
+LIMIT_SINKS = {"natnom_floor": "the national nominee price's ceiling", "psp_fair": "our fair"}
+DARK_LIMIT_DAYS = 10.0      # the look-back's own end, on a bot that has run longer
 
 
 def active_holds(state: dict, nts: float) -> dict:
@@ -3106,10 +3123,63 @@ def latest_selection(tickers, now: datetime) -> dict:
     return out
 
 
-def market_statuses(tickers, shards: "dict | None" = None) -> dict:
+def bid_limit_rows(tickers, started: "float | None", now: datetime) -> dict:
+    """{ticker: the bot's latest row on its own bid limit there} from LIMIT_SINKS, back to the
+    bot's start (OUR OWN BID LIMIT above); `kind` in the row says which sink. A short's
+    buy-back rows are left out: a held market never gets here."""
+    want, out = set(tickers), {}
+    ends = now.timestamp()
+    first = max(started or ends - 2 * 86400, ends - DARK_LIMIT_DAYS * 86400)
+    d = now.date()
+    while want - set(out) and d >= datetime.fromtimestamp(first, timezone.utc).date():
+        got: dict = {}
+        for sink in LIMIT_SINKS:
+            try:
+                with open(os.path.join(INC, f"{sink}_{d.isoformat()}.jsonl"), encoding="utf-8") as fh:
+                    for ln in fh:
+                        i = ln.find('"ticker": "')
+                        t = ln[i + 11: ln.find('"', i + 11)] if i >= 0 else None
+                        if t not in want or t in out:
+                            continue
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if r.get("mode") != "on" or float(r.get("ts") or 0) < first or "short" in r:
+                            continue
+                        if sink == "natnom_floor" and r.get("side") != "bid":
+                            continue
+                        got[t] = dict(r, kind=sink)
+            except OSError:
+                continue
+        out.update(got)
+        d -= timedelta(days=1)
+    return out
+
+
+def own_bid_limit(row: "dict | None", books: dict) -> "float | None":
+    """The most the bot bids on a market, in cents, from its bid_limit_rows row. The national
+    ceiling is worked out again on the national market's price now (`books`: its ask, or its
+    bid when it has no ask), so an old row can't explain a market it no longer limits; the
+    logged one when that price was not read. None: no limit (or no bid at all, which is a
+    source problem and stays unexplained)."""
+    if not row:
+        return None
+    if row["kind"] == "psp_fair":
+        return None if row.get("lo") is None else float(row["lo"])
+    bid, ask = books.get(row.get("national")) or (None, None)
+    ref = ask or bid
+    if not ref or row.get("buf_c") is None:
+        return None if row.get("ceiling") is None else float(row["ceiling"])
+    lim = ref + float(row["buf_c"])
+    return min(lim, ref * (1.0 + float(row["frac"]))) if row.get("frac") else lim
+
+
+def market_statuses(tickers, shards: "dict | None" = None, books: "dict | None" = None) -> dict:
     """{ticker: Kalshi market status} for `tickers` (signed /markets reads, 50 a
     call); a failed read leaves those out (judged as before). `shards`, when given,
-    gets {ticker: exchange_index} from the same read."""
+    gets {ticker: exchange_index} from the same read, and `books` {ticker: (best YES
+    bid, best YES ask) in cents, None for an empty side}."""
     out: dict = {}
     tickers = list(tickers)
     if not tickers:
@@ -3128,6 +3198,9 @@ def market_statuses(tickers, shards: "dict | None" = None) -> dict:
                             shards[m["ticker"]] = int(m["exchange_index"])
                         except (TypeError, ValueError):
                             pass
+                    if books is not None:
+                        px = [round(100 * float(m.get(k) or 0), 2) for k in ("yes_bid_dollars", "yes_ask_dollars")]
+                        books[m["ticker"]] = tuple(p if 0 < p < 100 else None for p in px)
     except Exception as ex:  # noqa: BLE001
         print(f"! market status read failed ({ex}); dark markets judged without it", file=sys.stderr)
     return out
@@ -3233,13 +3306,14 @@ def bot_status(now: datetime) -> dict:
 
 def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos=None,
               selection=None, bot=None, guards=None, statuses=None, holds=None,
-              pauses=None, shards=None, hold_keys=None) -> dict:
+              pauses=None, shards=None, hold_keys=None, books=None, limits=None) -> dict:
     """Every listed wave market (a live entry of the list file) at least
     --min-age minutes into its listing: two-sided / one-sided / dark on Kalshi,
     and each dark one's reason. `resting` {ticker: {side}} / `own_pos` /
     `selection` / `bot` / `pauses` (exchange_pauses) are read live when None, and
     `hold_keys` (breaker_group_of, cand_key_of) from the bot when a group or
-    candidate hold runs (tests pass them)."""
+    candidate hold runs (tests pass them); `books` (market_statuses) and `limits`
+    (bid_limit_rows) go with OUR OWN BID LIMIT."""
     now = now or datetime.now(timezone.utc)
     nts = now.timestamp()
     res = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "min_age_min": a.min_age, "deferred": None,
@@ -3312,8 +3386,14 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
         guards = latest_guard(dark, now) if dark else {}
     if shards is None:
         shards = {}
+    books = {} if books is None else books
+    live_read = statuses is None
     if statuses is None:
-        statuses = market_statuses(dark, shards) if dark else {}
+        statuses = market_statuses(dark, shards, books) if dark else {}
+    if limits is None:
+        limits = bid_limit_rows([t for t in dark if aged[t][0].get("ask_size") == 0], bot.get("started"), now)
+        if live_read:
+            market_statuses(sorted({r["national"] for r in limits.values() if r.get("national")}), None, books)
     if pauses is None:
         pauses = exchange_pauses(nts) if dark else {}
     # the group / candidate breakers' holds are keyed by group or name: match them through
@@ -3382,12 +3462,21 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
             elif dec == "selected":
                 why, kind = SELECTION_WHY["selected"], "unexplained"
             else:
-                why, kind = "no selection record (not in the bot's universe)", "unexplained"
-        reasons[why] = reasons.get(why, 0) + 1
-        res["dark_rows"].append({"ticker": t, "series": t.split("-")[0], "wave": wave, "registry": in_reg,
-                                 "reason": why, "kind": kind, "pos": pos,
-                                 "listed_at": datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-                                 if since else None})
+                # (the bot logs a decision when it changes: a market selected days ago has no
+                # record here, which does not mean the bot left it out)
+                why, kind = "no selection change logged in two days, resting nothing", "unexplained"
+        row = {"ticker": t, "series": t.split("-")[0], "wave": wave, "registry": in_reg,
+               "reason": why, "kind": kind, "pos": pos,
+               "listed_at": datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+               if since else None}
+        if kind == "unexplained" and e.get("ask_size") == 0:
+            lim, best = own_bid_limit(limits.get(t), books), (books.get(t) or (None, None))[0]
+            if lim is not None and best is not None and lim < best - 1e-6:
+                row.update(kind=LIMIT_KIND, limit_c=round(lim, 2), book_bid_c=best,
+                           reason=f"listed bid-only, and our own bid limit ({LIMIT_SINKS[limits[t]['kind']]}) "
+                                  f"is under the book's best bid")
+        reasons[row["reason"]] = reasons.get(row["reason"], 0) + 1
+        res["dark_rows"].append(row)
     res["dark"] = len(res["dark_rows"])
     res["by_reason"] = dict(sorted(reasons.items(), key=lambda kv: -kv[1]))
     return res
@@ -3508,20 +3597,34 @@ def cmd_darkcheck(a) -> int:
     # still dark at the first check DARK_HOLD_GRACE_MIN+ after its hold ended counts as
     # seen twice
     hold_rows = [r for r in res["dark_rows"] if r["kind"] == HOLD_KIND]
-    live_rows = [r for r in res["dark_rows"] if r["kind"] not in ("off", "held", HOLD_KIND)]
+    limit_rows = [r for r in res["dark_rows"] if r["kind"] == LIMIT_KIND]
+    live_rows = [r for r in res["dark_rows"] if r["kind"] not in ("off", "held", HOLD_KIND, LIMIT_KIND)]
     persist = [r for r in live_rows if r["ticker"] in prev]
     res["after_hold"] = sum(1 for r in persist if prev.get(r["ticker"]) == HOLD_KIND)
     p_lock = [r for r in persist if r["kind"] == "lock" and prev.get(r["ticker"]) == "lock"]
-    wave_wide = len(persist) >= max(DARK_SYS_MIN, DARK_SYS_FRAC * max(res["checked"], 1))
-    cand = {r["ticker"]: r for r in (persist if wave_wide else p_lock)}
-    new = [r for r in cand.values()
+    need = max(DARK_SYS_MIN, DARK_SYS_FRAC * max(res["checked"], 1))
+    wave_wide = len(persist) >= need
+    new = [r for r in p_lock
            if (alerted.get(r["ticker"]) or {}).get("reason") != r["reason"]
            or nts - (_ts_of((alerted.get(r["ticker"]) or {}).get("at")) or 0) > DARK_REALERT_H * 3600]
+    # ONE EMAIL A WAVE-WIDE EPISODE (above): its first check, then only another wave-wide amount
+    ep = st.get("episode") or {}
+    if nts - (_ts_of(ep.get("last")) or 0) > DARK_EPISODE_GAP_H * 3600:
+        ep = {}
+    told = set(ep.get("tickers") or ())
+    fresh = [r for r in persist if r["ticker"] not in told]
+    ww_email = wave_wide and (not ep or len(fresh) >= need)
+    if ww_email:
+        have = {r["ticker"] for r in new}
+        new += [r for r in fresh if r["ticker"] not in have]
+        told |= {r["ticker"] for r in fresh}
     order = {"lock": 0, "unexplained": 1, "bot": 2}
     new.sort(key=lambda r: (order.get(r["kind"], 3), r["ticker"]))
     res["new"] = new
     res["persist"] = len(persist)
     res["wave_wide"] = wave_wide
+    res["episode"] = ({"since": ep.get("since") or res["at"], "email": ww_email, "again": bool(ep)}
+                      if wave_wide else None)
     if a.act:
         res["acted"] = dark_act(res, reg, write=True)
     alert = bool(new)
@@ -3533,7 +3636,9 @@ def cmd_darkcheck(a) -> int:
             f"{len(persist)} dark at the last check too"
             + (f" ({res['after_hold']} after a hold or pause ended)" if res["after_hold"] else "")
             + (f"; {len(hold_rows)} under a breaker hold or Kalshi's pause (not counted)" if hold_rows else "")
+            + (f"; {len(limit_rows)} priced out by our own bid limit (not counted)" if limit_rows else "")
             + (f" -- WAVE-WIDE" if wave_wide else "")
+            + (f" (already emailed, since {res['episode']['since']})" if wave_wide and not ww_email else "")
             + (f"; ALERT {len(new)}" if alert else "; no alert"))
     print(head)
     for x in (res.get("holds_now") or []) + (res.get("pauses_now") or []):
@@ -3551,6 +3656,8 @@ def cmd_darkcheck(a) -> int:
             alerted[r["ticker"]] = {"reason": r["reason"], "at": res["at"]}
         live_t = {r["ticker"] for r in res["dark_rows"]}
         st["alerted"] = {t: v for t, v in alerted.items() if t in live_t}
+        st["episode"] = ({"since": res["episode"]["since"], "last": res["at"], "tickers": sorted(told)}
+                         if wave_wide else ep)
         st["prev"] = {r["ticker"]: r["kind"] for r in live_rows + hold_rows}
         st["prev_at"] = res["at"]
         st["at"] = res["at"]

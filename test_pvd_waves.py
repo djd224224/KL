@@ -1112,6 +1112,119 @@ class DarkcheckTests(unittest.TestCase):
         self.assertIn("WAVE-WIDE", out)
         # ...and re-placed by then: quiet
         self.assertEqual(self._twice(res(held, 724), res([], 724))[1], 0)
+        # 12/26: a market our own bid limit prices out is on purpose: never WAVE-WIDE either
+        lim = [dict(row(i, pw.LIMIT_KIND), reason="our own bid limit") for i in range(723)]
+        rc1, rc2, out = self._twice(res(lim, 724))
+        self.assertEqual((rc1, rc2), (0, 0), out)
+        self.assertIn("723 priced out by our own bid limit (not counted)", out)
+        self.assertNotIn("WAVE-WIDE", out)
+
+    def test_a_market_our_own_bid_limit_prices_out_says_so(self):
+        """12/26: 315 of 318 "unexplained" dark markets were bid-only presidential ones whose bid the
+        bot holds under the national price's ceiling, or our fair, with the book's bid above it."""
+        nts = self.now.timestamp()
+        L = json.load(open(pw.LIST, encoding="utf-8"))
+        ts = {"NAT": 0, "PSP": 0, "OVER": 0, "BOTH": 5, "OLD": 0, "NONE": 0, "NOBID": 0}
+        for k, ask in ts.items():
+            L["markets"][f"KXAAA-29-{k}"] = {"stop": self.z(-48), "period_start": self.z(2), "wave_added": self.z(1),
+                                             "bid_size": 300, "ask_size": ask}
+        json.dump(L, open(pw.LIST, "w", encoding="utf-8"))
+        nat = {"mode": "on", "side": "bid", "ceiling": 1.12, "national": "KXNAT-28-A", "national_ref": 0.8,
+               "ref": "ask", "frac": 0.4, "buf_c": 3.0}
+        rows = {"natnom_floor": [
+                    dict(nat, ts=nts - 900, ticker="KXAAA-29-NAT", ceiling=9.0),
+                    dict(nat, ts=nts - 600, ticker="KXAAA-29-NAT"),
+                    dict(nat, ts=nts - 500, ticker="KXAAA-29-NAT", side="ask", ceiling=50.0),
+                    {"mode": "on", "side": "bid", "short": 300, "ceiling": 40.0, "ts": nts - 400,
+                     "ticker": "KXAAA-29-NAT", "national": "KXNAT-28-A"},
+                    dict(nat, ts=nts - 600, ticker="KXAAA-29-OVER", ceiling=6.0, national="KXNAT-28-B"),
+                    dict(nat, ts=nts - 600, ticker="KXAAA-29-BOTH"),
+                    dict(nat, ts=nts - 7200, ticker="KXAAA-29-OLD")],              # before the bot's start
+                "psp_fair": [{"mode": "on", "ts": nts - 600, "ticker": "KXAAA-29-PSP", "lo": 3.2, "hi": 9.0},
+                             {"mode": "on", "ts": nts - 600, "ticker": "KXAAA-29-NOBID", "lo": None, "hi": 9.0}]}
+        paths = [os.path.join(INC, f"{s}_{self.now:%Y-%m-%d}.jsonl") for s in rows]
+        for p, s in zip(paths, rows):
+            with open(p, "w", encoding="utf-8") as fh:
+                for r in rows[s]:
+                    print(json.dumps(r), file=fh)
+                print('{"ticker": "KXAAA-29-NAT", cut', file=fh)
+        books = {f"KXAAA-29-{k}": (5.0, 9.0) for k in ts}
+        kinds = lambda **kw: {r["ticker"].rsplit("-", 1)[-1]: r for r in self.scan(
+            selection={f"KXAAA-29-{k}": "selected" for k in ts}, books=dict(books, **kw))["dark_rows"]
+            if r["ticker"].startswith("KXAAA-29-")}
+        try:
+            got = kinds()
+            self.assertEqual({k: r["kind"] for k, r in got.items()},
+                             {"NAT": pw.LIMIT_KIND, "PSP": pw.LIMIT_KIND, "OVER": "unexplained",
+                              "BOTH": "unexplained", "OLD": "unexplained", "NONE": "unexplained",
+                              "NOBID": "unexplained"})
+            self.assertEqual((got["NAT"]["limit_c"], got["NAT"]["book_bid_c"]), (1.12, 5.0))
+            self.assertIn("national nominee price's ceiling", got["NAT"]["reason"])
+            self.assertIn("our fair", got["PSP"]["reason"])
+            # the ceiling on the national price NOW: 0.8c -> 6c lifts it over the book's 5c bid
+            self.assertEqual(kinds(**{"KXNAT-28-A": (5.0, 6.0)})["NAT"]["kind"], "unexplained")
+            self.assertEqual(kinds(**{"KXNAT-28-A": (2.0, None)})["NAT"]["limit_c"], 2.8)      # no ask: its bid
+            # a book with no bid is not one we are priced out of
+            self.assertEqual(kinds(**{"KXAAA-29-PSP": (None, 9.0)})["PSP"]["kind"], "unexplained")
+        finally:
+            for p in paths:
+                os.remove(p)
+
+    def test_a_wave_wide_episode_emails_once(self):
+        """Jack 2026-12-26 ("Why so many market wave dark emails"): 344 dark against a threshold of
+        338 sent an email for each newly dark market, 61 in a day."""
+        def row(t, kind="unexplained"):
+            return {"ticker": t, "series": "KXX", "wave": None, "registry": False, "reason": kind, "kind": kind,
+                    "pos": 0.0, "listed_at": None}
+        t = [f"KXX-{i}" for i in range(1353)]
+        st_path, out_path = os.path.join(TMP, "darkcheck_state.json"), os.path.join(TMP, "dark_out.json")
+        ago = lambda m: datetime.fromtimestamp(time.time() - m * 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a = argparse.Namespace(min_age=20.0, act=False, update_state=True, json=out_path)
+
+        def step(tickers, quiet_min=20, lock=()):
+            """One check, the last one 20 min ago and the episode's last wave-wide one quiet_min ago."""
+            rows = [row(x) for x in tickers] + [row(x, "lock") for x in lock]
+            res = {"at": pw.now_z(), "deferred": None, "listed": 1353, "checked": 1353, "too_new": 0,
+                   "two_sided": 1353 - len(rows), "one_sided": 0, "dark": len(rows), "by_reason": {},
+                   "dark_rows": rows, "one_rows": [], "new": [], "acted": []}
+            if os.path.exists(st_path):
+                st = json.load(open(st_path, encoding="utf-8"))
+                st["prev_at"] = ago(20)
+                if st.get("episode"):
+                    st["episode"]["last"] = ago(quiet_min)
+                json.dump(st, open(st_path, "w", encoding="utf-8"))
+            with mock.patch.object(pw, "dark_scan", lambda a_, reg: res), mock.patch.object(
+                    pw, "DARK_STATE", st_path), redirect_stdout(io.StringIO()):
+                rc = pw.cmd_darkcheck(a)
+            return rc, json.load(open(out_path, encoding="utf-8"))
+        try:
+            self.assertEqual(step(t[:340])[0], 0)                        # the first sight
+            rc, r = step(t[:344])
+            self.assertEqual((rc, len(r["new"]), r["episode"]["again"]), (3, 340, False))
+            for n in (350, 344, 360, 600):                               # it creeps: quiet
+                rc, r = step(t[:n])
+                self.assertEqual((rc, r["wave_wide"], r["episode"]["email"]), (0, True, False), n)
+            self.assertEqual(step(t[:300])[0], 0)                        # under the threshold a while: the same one
+            self.assertEqual(step(t[:345], quiet_min=60)[0], 0)
+            self.assertEqual(step(t[:345], quiet_min=90)[0], 0)
+            # a real outage inside it: another wave-wide amount, none of it emailed yet
+            self.assertEqual(step(t)[0], 0)                              # seen once
+            rc, r = step(t)
+            self.assertEqual((rc, len(r["new"]), r["episode"]["again"]), (3, 1013, True))
+            self.assertEqual(step(t)[0], 0)
+            # two hours after its last wave-wide check it is over: the next is a new one
+            self.assertEqual(step(t[:10], quiet_min=130)[0], 0)
+            self.assertEqual(step(t[:344])[0], 0)
+            rc, r = step(t[:344])
+            self.assertEqual((rc, len(r["new"]), r["episode"]["again"]), (3, 344, False))
+            # the old-wave lock keeps its own alert inside an episode, once
+            got = [step(t[:344], lock=["KXL-1"]) for _ in range(3)]
+            self.assertEqual([(rc, [x["ticker"] for x in r["new"]]) for rc, r in got],
+                             [(0, []), (3, ["KXL-1"]), (0, [])])
+        finally:
+            for p in (st_path, out_path):
+                if os.path.exists(p):
+                    os.remove(p)
 
 
 class BotStartTests(unittest.TestCase):

@@ -441,6 +441,24 @@ class ScorecardTests(Base):
         self.assertAlmostEqual(t["good"]["brier_model"], 0.01)
         self.assertAlmostEqual(t["good"]["brier_market"], 0.25)
 
+    def test_holiday_snow_scores_apart_from_the_rain_in_its_file(self):
+        """R-261222-01: 24 Christmas Eve snow markets sat in rain_wknd's 215-market average."""
+        close = iso(et_ts(DAY, 12))
+        self._scores([{"ticker": t, "event": t[:-2], "family": "rain_wknd", "y": 1, "close_ts": close, "p": p,
+                       "mid": 50.0} for t, p in (("KXSNOWXMASEVE-26DEC25-A", 0.1), ("KXSNOWNYE-26DEC31-A", 0.2),
+                                                 ("KXRAINXMASEVE-26DEC25-A", 0.9), ("KXRAINWKND-26DEC26-A", 0.8))])
+        t = fs.settle_table(DAY)
+        self.assertEqual({f: s["settled"] for f, s in t.items()}, {"rain_wknd": 2, "snow_wknd": 2})
+        self.assertLess(t["snow_wknd"]["skill"], 0)
+        self.assertGreater(t["rain_wknd"]["skill"], 0)
+        self.assertEqual(fs.model_family("KXSNOWDAYS-26DEC-A", "snow_days"), "snow_days")
+        s = et_ts(DAY, 9)
+        u = datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d")
+        self.jsonl(f"fair_marks_{u}.jsonl", [self._mark(s, "KXSNOWNYE-26DEC31-A", 0.60, 38, 42),
+                                             self._mark(s, "KXRAINNYE-26DEC31-A", 0.60, 38, 42)])
+        self.assertEqual({t: m[0][3] for t, m in fs.day_marks(DAY).items()},
+                         {"KXSNOWNYE-26DEC31-A": "snow_wknd", "KXRAINNYE-26DEC31-A": "rain_wknd"})
+
     def test_convergence_and_fills_against_the_model(self):
         s = et_ts(DAY, 9)
         u = datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d")

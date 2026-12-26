@@ -11021,10 +11021,17 @@ US_STATE_CODES = frozenset(
     "WI WY DC".split())
 
 
+# Countries in the family (2026-12-26): KXMXDATACENTERS, "in Mexico during
+# 2027", settles on Data Center Map's Mexico page by the same rule. Each needs
+# its page in datacenter_fair.COUNTRY_PATHS and a code that is no US state's.
+DATACENTER_COUNTRY_CODES = frozenset({"MX"})
+
+
 def datacenter_series(series: str) -> bool:
     """The data center count family (see DATACENTER_ALLOW)."""
     m = DATACENTER_SERIES_RE.fullmatch(series)
-    return DATACENTER_ALLOW and bool(m) and m.group(1) in US_STATE_CODES
+    return DATACENTER_ALLOW and bool(m) and (
+        m.group(1) in US_STATE_CODES or m.group(1) in DATACENTER_COUNTRY_CODES)
 _DEFAULT_CRYPTO_SERIES = (
     # The yearly touch pairs (KX*MINY/KX*MAXY, allowlisted 2026-07-22 when no
     # fleet bot quoted them) moved to SERIES_BLOCKLIST_PREFIXES on 2026-08-13:
@@ -13303,6 +13310,12 @@ FORCE_EVENTS = frozenset(
 # events' hourly candles (May-December, hours with a book 20c wide or less),
 # mpox never moved 10c in an hour; TB 5 times and cyclosporiasis 12,
 # cyclosporiasis's in the July-August outbreak season.
+# KXMXRESPTB, KXMXMPOX, KXMXHIV, KXMXDENGUE and KXMXFLU -28JAN11 (the family
+# watch's "QUOTE 5", 2026-12-26): respiratory TB, mpox, HIV, dengue and flu
+# cases reported in Mexico in epidemiological year 2027, 7-8 "above N" strikes
+# each, untraded on 12/26. Programs 12/24 21:01Z to 12/27 05:00Z, $50-55 a
+# strike. Rows as the US counts' started: x1, the global 5-90c, out at 00:00
+# ET 12/30/2027, and the 24-hour news stand-down.
 # IMM_NAMED_EVENTS=0 takes them all out (an env change = task-level restart).
 NAMED_EVENTS_ENABLE = os.environ.get("IMM_NAMED_EVENTS", "1") == "1"
 NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
@@ -13341,6 +13354,11 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
     "KXCYCLOCOUNT-28JAN01": (
         2.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    # Mexico's respiratory TB / mpox / HIV / dengue / flu cases in 2027 (2026-12-26)
+    **{f"{_mxs}-28JAN11": (
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS)
+       for _mxs in ("KXMXRESPTB", "KXMXMPOX", "KXMXHIV", "KXMXDENGUE", "KXMXFLU")},
 }
 if NAMED_EVENTS_ENABLE:
     for _nev, (_nmult, _nstop, _npmin, _npmax) in NAMED_EVENTS.items():
@@ -17634,7 +17652,10 @@ NAMED_EVENT_NEWS_EVENTS = frozenset(
         "IMM_NAMED_EVENT_NEWS_EVENTS",
         "KXEBOLACOUNTRY-JAN28,KXH5N1COUNT-28JAN01,"
         # the 2027 mpox / TB / cyclosporiasis counts (2026-12-22)
-        "KXMPOXCOUNT-28JAN01,KXTBCOUNT-28JAN01,KXCYCLOCOUNT-28JAN01").split(",") if e.strip())
+        "KXMPOXCOUNT-28JAN01,KXTBCOUNT-28JAN01,KXCYCLOCOUNT-28JAN01,"
+        # Mexico's 2027 counts (2026-12-26)
+        "KXMXRESPTB-28JAN11,KXMXMPOX-28JAN11,KXMXHIV-28JAN11,"
+        "KXMXDENGUE-28JAN11,KXMXFLU-28JAN11").split(",") if e.strip())
 NAMED_EVENT_NEWS_FILE = "named_event_news.json"   # in STATUS_DIR: the watch writes it
 NAMED_EVENT_NEWS_OUT: Dict[str, dict] = {}
 _named_event_news_state: Dict[str, Optional[float]] = {"mtime": None}
