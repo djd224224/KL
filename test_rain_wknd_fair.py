@@ -123,9 +123,12 @@ class TestParsing(unittest.TestCase):
         js = {"data": [
             {"runtime": "2026-10-11 00:00", "ftime": "2026-10-11 12:00", "p12": 90},
             {"runtime": "2026-10-11 12:00", "ftime": "2026-10-12 12:00", "p12": 40},
-            {"runtime": "2026-10-11 12:00", "ftime": "2026-10-12 00:00", "p12": 20},
+            {"runtime": "2026-10-11 12:00", "ftime": "2026-10-12 00:00", "p12": 20, "p06": 7},
+            {"runtime": "2026-10-11 12:00", "ftime": "2026-10-11 18:00", "p12": None, "p06": 0},
             {"runtime": "2026-10-11 12:00", "ftime": "2026-10-13 00:00", "p12": None}]}
         rt, per = r.parse_nbe(js)
+        self.assertEqual(per.six, [(datetime(2026, 10, 11, 18, tzinfo=UTC), 0.0),   # the NBS's
+                                   (datetime(2026, 10, 12, 0, tzinfo=UTC), 0.07)])
         self.assertEqual(rt, datetime(2026, 10, 11, 12, tzinfo=UTC))
         self.assertEqual(per, [(datetime(2026, 10, 12, 0, tzinfo=UTC), 0.2),
                                (datetime(2026, 10, 12, 12, tzinfo=UTC), 0.4)])
@@ -647,6 +650,74 @@ class TestStations(unittest.TestCase):
         never.assert_not_called()
 
 
+class TestTheDaysEdges(unittest.TestCase):
+    """THE DAY'S EDGES (Jack 2026-12-26: "Do 2", to "Fix the rain forecast before New
+    Year's Eve? I'd say yes, for one-day markets only")."""
+    DAY = date(2026, 12, 24)
+    RUN = datetime(2026, 12, 23, 0, tzinfo=UTC)
+    Z = staticmethod(lambda d, h: datetime(2026, 12, d, h, tzinfo=UTC))
+
+    def six(self, *ps):
+        """6-hour chances from the period ending 12/24 06Z on."""
+        return [(self.Z(24, 6) + timedelta(hours=6 * i), p) for i, p in enumerate(ps)]
+
+    def test_rain_before_midnight_is_not_the_days(self):
+        ws, we = r.window(self.DAY, 5, 1)                 # 12/24 05Z .. 12/25 05Z
+        per = periods(self.RUN, [0.0, 0.0, 0.9, 0.0, 0.0])      # wet 12/24 00Z-12Z: 7 of 12 h in
+        six = self.six(0.9, 0.0, 0.0, 0.0, 0.0)                 # ... all of it by 06Z: 1 of 6 h in
+        with mock.patch.object(r, "DAY_RULE", "0"):
+            self.assertEqual(r.day_p(per, six, ws, we)[::2], (0.9, "overlap"))
+        # without 6-hour chances it counts by its overlap, in the sum alone
+        p, cov, rule = r.day_p(per, [], ws, we)
+        self.assertEqual((round(cov, 6), rule), (2.0, "inside"))
+        self.assertAlmostEqual(p, 1 - math.exp(r.W * 7 / 12 * math.log(0.1)))
+        with mock.patch.object(r, "DAY_RULE", "inside"):
+            self.assertEqual(r.day_p(per, six, ws, we), (p, cov, rule))
+        # with them: the one hour of the day the wet six hours touch
+        p6, _cov, rule = r.day_p(per, six, ws, we)
+        self.assertEqual(rule, "6h")
+        self.assertAlmostEqual(p6, 1 - math.exp(r.W / 6 * math.log(0.1)))
+        # 6-hour chances short of the day are not used
+        self.assertEqual(r.day_p(per, six[:3], ws, we)[2], "inside")
+
+    def test_rain_inside_the_day_keeps_its_whole_chance(self):
+        ws, we = r.window(self.DAY, 5, 1)
+        # an afternoon's (12Z-00Z, wholly inside), whatever the 6-hour ones split it into
+        per = periods(self.RUN, [0.0, 0.0, 0.0, 0.8, 0.0])
+        self.assertAlmostEqual(r.day_p(per, [], ws, we)[0], 0.8)
+        self.assertAlmostEqual(r.day_p(per, self.six(0, 0, 0.5, 0.5, 0), ws, we)[0], 0.8)
+        # a late evening's (00Z-06Z, 5 of 6 h inside): the 12-hour period astride the
+        # next midnight hides it, the 6-hour one does not
+        per = periods(self.RUN, [0.0, 0.0, 0.0, 0.0, 0.7])
+        self.assertLess(r.day_p(per, [], ws, we)[0], 0.4)
+        self.assertAlmostEqual(r.day_p(per, self.six(0, 0, 0, 0, 0.7), ws, we)[0], 0.7)
+
+    def test_a_day_on_the_periods_own_clock_has_no_edges(self):
+        ws, we = self.Z(24, 12), self.Z(25, 12)
+        per = periods(self.RUN, [0.9, 0.9, 0.9, 0.2, 0.3, 0.9])
+        old = r.weekend_p(per, ws, we)
+        for six in ([], self.six(*[0.9] * 7)):
+            self.assertEqual([round(x, 9) for x in r.day_p(per, six, ws, we)[:2]],
+                             [round(x, 9) for x in old])
+
+    def test_one_day_only_and_the_row_says_which_rule(self):
+        per, six = periods(self.RUN, [0.0, 0.0, 0.9] + [0.0] * 5), self.six(0.9, 0, 0, 0, 0)
+        day = r.market_fair(per, self.RUN, self.DAY, 5, days=1, six=six)
+        self.assertEqual(day["rule"], "6h")
+        self.assertLess(day["p"], 0.35)
+        with mock.patch.object(r, "DAY_RULE", "0"):
+            was = r.market_fair(per, self.RUN, self.DAY, 5, days=1, six=six)
+        self.assertEqual((was["rule"], was["p_raw"]), ("overlap", 0.9))
+        # a weekend is priced as it was, its first half-day's rule included
+        two = r.market_fair(per, self.RUN, self.DAY, 5, six=six)
+        self.assertEqual((two["p_raw"], "rule" in two), (0.9, False))
+        # a day short of its periods still has no fair
+        self.assertIsNone(r.market_fair(per[:3], self.RUN, self.DAY, 5, days=1, six=six))
+
+    def test_the_default_is_armed(self):
+        self.assertEqual((r.DAY_RULE, r.DAY_SIX_COVERAGE, r.DAY_EDGE_MIN), ("6h", 3.9, 0.8))
+
+
 class TestNbsBulletin(unittest.TestCase):
     """NOAA's hourly NBS text bulletin (THE COMPOSITE, Jack 2026-10-30:
     "incorporate both hourly and 6 hours for a composite")."""
@@ -659,6 +730,16 @@ class TestNbsBulletin(unittest.TestCase):
                                (datetime(2026, 10, 31, 12, tzinfo=UTC), 0.0),
                                (datetime(2026, 11, 1, 0, tzinfo=UTC), 0.02),
                                (datetime(2026, 11, 1, 12, tzinfo=UTC), 0.16)])
+        # its 6-hour chances ride along (THE DAY'S EDGES), every 6 hours from 18Z
+        self.assertEqual(per.six[:2] + per.six[-2:],
+                         [(datetime(2026, 10, 30, 0, tzinfo=UTC), 0.0),
+                          (datetime(2026, 10, 30, 6, tzinfo=UTC), 0.0),
+                          (datetime(2026, 11, 1, 6, tzinfo=UTC), 0.09),
+                          (datetime(2026, 11, 1, 12, tzinfo=UTC), 0.14)])
+        self.assertEqual({(b[0] - a[0]).total_seconds() for a, b in zip(per.six, per.six[1:])},
+                         {6 * 3600.0})
+        no6 = "\n".join(ln for ln in KATL_13Z.splitlines() if not ln.startswith(" P06"))
+        self.assertEqual((r.parse_nbs_block(no6)[1], r.parse_nbs_block(no6)[1].six), (per, []))
         # a one-digit month is space-padded (" 9/24/2026"); no P12 row reads
         # nothing; anything else is no block at all
         sep = KATL_13Z.replace("10/29/2026  1300", " 9/24/2026  1100")
@@ -866,6 +947,46 @@ class TestComposite(unittest.TestCase):
         only_h = dict(self.ep())
         only_h.update(hp)
         self.assertAlmostEqual(m1["p"], self._expect(only_h, self.H_RUN, 1.0), places=4)
+
+    def test_a_days_edges_take_both_sources_6_hour_chances(self):
+        # KXRAINELECTION's Friday (UTC-5): 10/16 05Z .. 10/17 05Z, wet until 06Z
+        t = "KXRAINELECTION-16OCT26-NYC"
+        self.events = {"KXRAINELECTION-16OCT26": {"sat": "2026-10-16", "days": 1, "markets": {
+            t: {"code": "NYC", "span": ["2026-10-16", "2026-10-16"]}}}}
+        ends = [datetime(2026, 10, 16, 6, tzinfo=UTC) + timedelta(hours=6 * i) for i in range(5)]
+        wet = lambda p: [(ft, p if i == 0 else 0.0) for i, ft in enumerate(ends)]
+        p12 = [0.0, 0.8, 0.0, 0.0, 0.0, 0.0]                    # the period ending 10/16 12Z
+        s = lambda sid: (self.S_RUN, r.Periods(periods(self.S_RUN, p12), wet(0.4)))
+        h = lambda sids, now, idx: (self.H_RUN, {x: (self.H_RUN, r.Periods(
+            periods(self.S_RUN, p12), wet(0.8))) for x in sids}, {"sizes": {}}, "x")
+        d = self._write(nbs_fn=s, nbs_hourly_fn=h)
+        m = d["markets"][t]
+        blend = 0.75 * 0.8 + 0.25 * 0.4
+        self.assertEqual(m["rule"], "6h")
+        self.assertAlmostEqual(m["p_raw"], 1 - math.exp(r.W / 6 * math.log(1 - blend)), places=4)
+        self.assertEqual(d["model"]["day_rule"], "6h")
+        # the file keeps them: the next pass prices the same off its own copy
+        self.assertEqual(len(d["nbs"]["KNYC"]["six"]), 5)
+        self.assertEqual(len(d["nbs_hourly"]["runs"]["KNYC"]["six"]), 5)
+        self.assertNotIn("six", d["nbe"]["KNYC"])
+
+        def down(*a, **k):
+            raise ConnectionError("down")
+        m2 = self._write(now=self.NOW + timedelta(minutes=15), nbs_fn=down,
+                         nbs_hourly_fn=down)["markets"][t]
+        self.assertEqual((m2["p"], m2["rule"]), (m["p"], "6h"))
+        # an hourly cycle too old for the composite takes its 6-hour chances with it
+        old = self.H_RUN - timedelta(hours=7)
+        os.remove(self.path)
+        m3 = self._write(nbs_fn=s, nbs_hourly_fn=lambda sids, now, idx: (
+            old, {x: (old, h(sids, now, idx)[1][x][1]) for x in sids}, {}, "x"))["markets"][t]
+        self.assertAlmostEqual(m3["p_raw"], 1 - math.exp(r.W / 6 * math.log(0.6)), places=4)
+        # no 6-hour chance anywhere: part 1 alone
+        os.remove(self.path)
+        m4 = self._write(nbs_fn=lambda sid: (self.S_RUN, periods(self.S_RUN, p12)),
+                         nbs_hourly_fn=down)["markets"][t]
+        self.assertEqual(m4["rule"], "inside")
+        self.assertAlmostEqual(m4["p_raw"], 1 - math.exp(r.W * 7 / 12 * math.log(0.2)), places=4)
 
     def test_a_source_that_fails_or_ages_out_leaves_the_composite(self):
         def down(*a, **k):
