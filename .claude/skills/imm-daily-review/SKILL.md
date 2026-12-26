@@ -720,7 +720,8 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
   - `series_re`, a regex searched in the series (anchor it);
   - `events`, a list: a market is in when its ticker is the event ticker plus a dash and its own suffix;
   - `prefixes`, a list of ticker prefixes;
-  - `from` and `to`, ET days, both inclusive. Leave one out for no bound.
+  - `from` and `to`, ET days, both inclusive. Leave one out for no bound;
+  - `carry_to`, an ET day on or after `to` (it needs one): the inventory the incident left behind keeps re-marking after its last fill, and up to this day those re-marks and settlements count to it, as the tax line's third figure. What its markets trade new after `to` stays ordinary. Set it to the day the held markets settle when a ruled incident's series keeps coming up as an untagged loss that is all carry.
 
   It gets an id (INC-yymmdd-nn, from its scope's `from` day, else the review day) unless it names one.
 - **An update** names the `id` and sets any of:
