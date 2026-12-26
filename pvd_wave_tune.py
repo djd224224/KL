@@ -586,7 +586,9 @@ def main() -> int:
                          "even though its sibling has fills\")")
     ap.add_argument("--side-cap", action="append", default=[],
                     help="SERIES:C:N -- a side of SERIES whose fill ties up >= C c a contract rests N "
-                         "(0 = off: the bot rests only an order that closes a position, 1b58188)")
+                         "(0 = off: the bot rests only an order that closes a position, 1b58188). "
+                         "TICKER:C:N holds that market alone, before any series' or ALL cap, at exactly N: "
+                         "no multiple, bank step or $ step moves it (Jack 2026-12-26: \"Do 2\")")
     ap.add_argument("--pause-at", action="append", default=[],
                     help="SERIES:C -- a market of SERIES at C c+ (bid or last) quotes nothing, or only the "
                          "side that unwinds its position; resumes under C - 2")
@@ -684,6 +686,15 @@ def main() -> int:
     pause_at = {x.split(":")[0].strip(): float(x.split(":")[1]) for x in a.pause_at if ":" in x}
     side_caps = [(x.split(":")[0].strip(), float(x.split(":")[1]), int(x.split(":")[2]))
                  for x in a.side_cap if x.count(":") == 2]
+    # A MARKET'S OWN SIDE CAP (Jack 2026-12-26: "Do 2", to "Sell to them", the $5,000 trial of asks on
+    # seven dark presidential primaries): TICKER:C:N goes before every series' / ALL cap, whatever the
+    # order, and rests exactly N. The $ steps leave the side out: they size and count the other side as
+    # if this one were off, so a level never scales it and its resting $ never steps the other side up
+    tcaps: dict = {}
+    for cs_, cc_, cn_ in side_caps:
+        if "-" in cs_:
+            tcaps.setdefault(cs_, []).append((cc_, cn_))
+    side_caps = [c for c in side_caps if "-" not in c[0]]
     pins, pin_flat = {}, set()
     for x in a.pin:                 # TICKER:N or TICKER:N:flat
         pp = [s.strip() for s in x.split(":")]
@@ -863,7 +874,7 @@ def main() -> int:
     # the touches are read BEFORE the lock (18 calls for ~1,700 markets), so the
     # lock is held only for the read-modify-write of the list
     touch, missed = {}, 0
-    if a.reanchor is not None or tiers or stiers or side_caps or a.twin_block or a.cap_usd > 0:
+    if a.reanchor is not None or tiers or stiers or side_caps or tcaps or a.twin_block or a.cap_usd > 0:
         pre = json.load(open(LIST, encoding="utf-8")).get("markets") or {}
         touch, missed = read_touches([t for t in pre if in_scope(t)])
     rest_usd, rest_why = None, ""
@@ -961,6 +972,24 @@ def main() -> int:
         B = int(round(a.bank_size * a.size_mult)) if a.bank_size else 0
         M = int(round(a.bank_max * a.size_mult)) if a.bank_max else 0
 
+        def tcap_sides(t: str, e: dict) -> dict:
+            """{side key: N} for the sides this market's OWN --side-cap (TICKER:C:N) holds: by the
+            touch, a side with none by its limit on the list (bid_max / ask_min)."""
+            if t not in tcaps:
+                return {}
+            yb, ya = touch[t][:2] if t in touch else (0.0, 0.0)
+            try:
+                cost = {"bid_size": yb if yb > 0 else float(e.get("bid_max") or 0),
+                        "ask_size": 100 - ya if 0 < ya < 100 else 100.0 - float(e.get("ask_min") or 0)}
+            except (TypeError, ValueError):
+                return {}
+            out = {}
+            for k, c in cost.items():
+                n = next((n_ for c_, n_ in tcaps[t] if c >= c_), None)
+                if n is not None:
+                    out[k] = n
+            return out
+
         def caps_for(t: str, e: dict, side_x: dict | None = None) -> dict:
             """{side key: N} for the sides --side-cap holds, by the touch. SERIES "ALL"
             caps every in-scope market (Jack 2026-11-07: "turn off quoting 90c+"). A
@@ -969,7 +998,8 @@ def main() -> int:
             side rests the position. N = 0 is OFF (Jack 2026-11-08: "why even have a
             probe?"): 0 is written as is, and the bot sizes the order that closes a
             position from the live position each cycle (1b58188). side_x ({side key: X},
-            --side-mult-file) raises an N >= 1 to N x X on this market; a 0 stays 0."""
+            --side-mult-file) raises an N >= 1 to N x X on this market; a 0 stays 0. A market's
+            own cap (TICKER:C:N) goes first, at exactly N."""
             out: dict = {}
             capwhy.clear()
             if t not in touch:
@@ -986,11 +1016,17 @@ def main() -> int:
                     out["ask_size"], capwhy["ask_size"] = 0, f"twin {twin_of[t].rsplit('-', 1)[1]} long {p_tw:.0f}"
                 elif p_tw <= -a.twin_block:
                     out["bid_size"], capwhy["bid_size"] = 0, f"twin {twin_of[t].rsplit('-', 1)[1]} short {-p_tw:.0f}"
-            if not side_caps:
+            own_n = tcap_sides(t, e)
+            if not side_caps and not own_n:
                 return out
             yb, ya, _lp = touch[t]
             cost = {"bid_size": yb if yb > 0 else None, "ask_size": 100 - ya if 0 < ya < 100 else None}
             pos_c = float((rows.get(t) or {}).get("pos") or 0) if rows else 0.0
+            for k, n_ in own_n.items():
+                if k not in out:                # (not already blocked by the twin rule)
+                    reduces = (k == "bid_size" and pos_c <= -1) or (k == "ask_size" and pos_c >= 1)
+                    out[k] = (max(n_, int(abs(pos_c)))
+                              if n_ >= 1 and reduces and not e.get("flip_through") else n_)
             for cs_, cc_, cn_ in side_caps:
                 if cs_ in ("ALL", "*") or t.split("-")[0] == cs_:
                     for k, c in cost.items():
@@ -1306,7 +1342,15 @@ def main() -> int:
                             n_up += 1
                         else:
                             n_down += 1
-            if (tiers or stiers or side_caps or a.twin_block or cmults or smults) and t in touch:
+            tcap_ = tcap_sides(t, e)
+            if tcap_ and t not in touch:
+                # (A MARKET'S OWN SIDE CAP) no touch read for it this run: the scale and the bank step
+                # above may have raised the side, and nothing below would cap it
+                for k, n_ in tcap_.items():
+                    if side_n(e, k) > n_:
+                        e[k] = n_
+                        e["cheap_sides"] = sorted(set(e.get("cheap_sides") or []) | {k})
+            if (tiers or stiers or side_caps or tcaps or a.twin_block or cmults or smults) and t in touch:
                 # CHEAP SIDES by tier (--cheap-tiers C:X,...): a side whose fill ties up c
                 # a contract -- a bid at its touch, an ask at 100 - its touch -- rests X x
                 # the market's size for the first tier with c <= C (Jack 2026-11-07:
@@ -1396,8 +1440,10 @@ def main() -> int:
                     e["cheap"] = (f"{stamp}: touch {yb:g}x{ya:g} -> "
                                   + (", ".join(f"{k.split('_')[0]} {e.get(k, e.get('size'))} "
                                                + ((f"(cap: {capwhy[k]})" if k in capwhy else
-                                                   f"(cap: {cost[k]:g}c a contract"
-                                                   + (f", side x{sx_[k]:g}" if k in sx_ and int(capk[k]) >= 1 else "") + ")")
+                                                   "(cap: " + (f"{cost[k]:g}c a contract" if cost[k] is not None
+                                                               else "no touch on that side")
+                                                   + (", this market's own" if k in tcap_ else
+                                                      f", side x{sx_[k]:g}" if k in sx_ and int(capk[k]) >= 1 else "") + ")")
                                                   if k in capk else
                                                   f"(x{mult[k]:g}" + (f", tier to {tier_ext[t]:g}c" if k in reach else "")
                                                   + (f", <= {cm_by[k][0]:g}c as x{cm_by[k][1]:g}" if k in cm_by else "")
@@ -1465,6 +1511,11 @@ def main() -> int:
                         n_pause_unw += 1
             # $ CAP (--cap-usd, Jack 2026-12-02: "If any market quoting more than $500 worth of
             # contracts and pacing above early bank payout threshold, move it down to $500"): last.
+            def sn(k):
+                """side_n, a side its market's own side cap holds counted as off (the $ steps' view)."""
+                return 0 if k in tcap_ else side_n(e, k)
+            if tcap_ and rest_usd and t in rest_usd:
+                rest_usd[t] = dict(rest_usd[t], **{k.split("_")[0]: [0.0, 0.0] for k in tcap_})
             if a.cap_usd > 0:
                 cap_t = ucap_at.get(t, ucap_at.get(t.split("-")[0], a.cap_usd))   # (PER-MARKET $ CAP)
                 # (HARD LISTING CAP, --cap-usd-file-hard: a market in the file is cut by its listing
@@ -1508,7 +1559,7 @@ def main() -> int:
                         r_ = rest_usd.get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                         rb_, ra_ = float(r_["bid"][1]) > 0, float(r_["ask"][1]) > 0
                         if rb_ or ra_:
-                            seen_ = ("two" if rb_ == ra_ or not (side_n(e, "bid_size") and side_n(e, "ask_size"))
+                            seen_ = ("two" if rb_ == ra_ or not (sn("bid_size") and sn("ask_size"))
                                      else "bid" if rb_ else "ask")
                     one_ = one_side(uc_prev.get("one") if held_ else None, seen_, now, stamp)
                     if x_ is not None and abs(float(x_.get("pos") or 0)) >= 1:
@@ -1616,7 +1667,7 @@ def main() -> int:
                         side0_ = alone_ or (seen_ if rel_ and seen_ in ("bid", "ask") else None)
                         if side0_:
                             cb0_, ca0_ = (cb0_, 0.0) if side0_ == "bid" else (0.0, ca0_)
-                        usd0_ = (side_n(e, "bid_size") * max(cb0_, 0.0) + side_n(e, "ask_size") * max(ca0_, 0.0)) / 100.0
+                        usd0_ = (sn("bid_size") * max(cb0_, 0.0) + sn("ask_size") * max(ca0_, 0.0)) / 100.0
                         if (0 < usd0_ < smax(t) - 0.5) if rel_ else (0 < usd0_ <= plv_ + 0.5):
                             take_ = True
                             paced_ = dict(rel_rec_) if rel_ else {
@@ -1653,7 +1704,7 @@ def main() -> int:
                             c_a = (100.0 - ya_) if 0 < ya_ < 100 else 100.0 - float(e.get("ask_min") or 100)
                         except (TypeError, ValueError):
                             c_b = c_a = 0.0
-                        n_b, n_a = side_n(e, "bid_size"), side_n(e, "ask_size")
+                        n_b, n_a = sn("bid_size"), sn("ask_size")
                         if alone_ and (own_prev_ or own_new_):
                             # (ONE SIDE) the other side rests nothing: no $ of the level is its, its size stays
                             c_b, c_a = (c_b, 0.0) if alone_ == "bid" else (0.0, c_a)
@@ -1843,7 +1894,7 @@ def main() -> int:
                                     # (never under 2: a stored 1 is the scanner's old "off" 1-lot)
                                     set_[k] = max(min(n_, 2), int(math.floor(n_ * f_)))
                             e.update(set_)
-                            new_ = (side_n(e, "bid_size") * max(c_b, 0.0) + side_n(e, "ask_size") * max(c_a, 0.0)) / 100.0
+                            new_ = (sn("bid_size") * max(c_b, 0.0) + sn("ask_size") * max(c_a, 0.0)) / 100.0
                             usd_cut += max(0.0, usd_ - new_)    # (a step up's size-up is not a cut)
                             rec_.update({"pre": pre_, "set": set_, "usd": round(usd_, 2),
                                          "why": (f"{stamp}: " + (f"resting ${rec_['rest_usd']:,.0f} on Kalshi; "
