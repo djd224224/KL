@@ -4493,6 +4493,24 @@ class TestDatacenterFamily(unittest.TestCase):
         with mock.patch.object(imm, "DATACENTER_ALLOW", False):
             self.assertFalse(imm.datacenter_series("KXTXDATACENTERS"))
 
+    def test_mexico_is_in_the_family_with_its_page(self):
+        """KXMXDATACENTERS (listed 2026-12-25) counts the country's page: every
+        listed country has one, on a code no state uses."""
+        import datacenter_fair
+        self.assertTrue(imm.datacenter_series("KXMXDATACENTERS"))
+        self.assertEqual(imm.DATACENTER_COUNTRY_CODES, set(datacenter_fair.COUNTRY_PATHS))
+        self.assertFalse(imm.DATACENTER_COUNTRY_CODES & imm.US_STATE_CODES)
+        T = "KXMXDATACENTERS-27DEC31-T80"
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(IncentiveMarketMaker._allowed(T))
+        now = time.time()
+        for entries, want in (({}, "dc_no_read"),
+                              ({"MX": {"count": 73, "ts": now, "changed": None, "prev": None}}, ""),
+                              ({"MX": {"count": 80, "ts": now, "changed": None, "prev": None}},
+                               "dc_decided")):
+            with mock.patch.dict(imm._dc_state, {"entries": entries}):
+                self.assertEqual(imm.dc_gate_reason(T, now)[0], want)
+
     def test_allowed_in_the_normal_book(self):
         with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
             self.assertTrue(IncentiveMarketMaker._allowed("KXTXDATACENTERS-26DEC31-T580"))
@@ -42114,7 +42132,9 @@ class TestNamedEventNewsStandDown(unittest.TestCase):
     def test_the_events_and_the_switches(self):
         self.assertEqual(imm.named_event_news_events(),
                          ["KXCYCLOCOUNT-28JAN01", "KXEBOLACOUNTRY-JAN28", "KXH5N1COUNT-28JAN01",
-                          "KXMPOXCOUNT-28JAN01", "KXTBCOUNT-28JAN01"])
+                          "KXMPOXCOUNT-28JAN01", "KXMXDENGUE-28JAN11", "KXMXFLU-28JAN11",
+                          "KXMXHIV-28JAN11", "KXMXMPOX-28JAN11", "KXMXRESPTB-28JAN11",
+                          "KXTBCOUNT-28JAN01"])
         # 15c, not the 10c it was built at (Jack 2026-12-02: "Yes, use 15c")
         self.assertEqual((imm.NAMED_EVENT_NEWS_PAUSE_H, imm.NAMED_EVENT_NEWS_MOVE_C), (24.0, 15.0))
         # past their stop (00:00 ET 12/30/2027) the review reads neither
@@ -68276,6 +68296,31 @@ class TestNamedEvents(unittest.TestCase):
                                  {EV: {"until": datetime.fromtimestamp(time.time() + 3600, utc)
                                        .isoformat(timespec="seconds")}}):
                 self.assertIsNotNone(imm.named_event_news_out(T))
+
+    def test_mexicos_2027_disease_counts_quote_as_the_us_ones_started(self):
+        """The family watch's "QUOTE 5", 2026-12-26: x1, the global 5-90c, out at
+        00:00 ET 12/30/2027, the 24-hour news stand-down; no other year's event."""
+        B = IncentiveMarketMaker
+        utc = timezone.utc
+        stop = datetime(2027, 12, 30, 5, 0, tzinfo=utc)
+        close = datetime(2028, 1, 11, 4, 59, tzinfo=utc)
+        for ser, strike in (("KXMXRESPTB", "A20000"), ("KXMXMPOX", "A500"),
+                            ("KXMXHIV", "A18000"), ("KXMXDENGUE", "A20000"),
+                            ("KXMXFLU", "A12000")):
+            EV = f"{ser}-28JAN11"
+            T = f"{EV}-{strike}"
+            with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+                self.assertEqual(imm.named_event_of(T), EV)
+                self.assertFalse(B._blocked(T), T)
+                self.assertTrue(B._allowed(T), T)
+                self.assertFalse(B._allowed(f"{ser}-29JAN11-{strike}"))
+            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 1.0)
+            self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)),
+                             (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+            f = imm.apply_series_cutoff_adjustments
+            self.assertEqual(f(ser, EV, imm.trade_cutoff_utc(EV, None, close), close_time=close), stop)
+            self.assertEqual(f(ser, EV, None, close_time=close), stop)
+            self.assertIn(EV, imm.NAMED_EVENT_NEWS_EVENTS)
 
     def test_the_disease_counts_rest_twice_the_x1_size(self):
         """Jack 2026-12-23: "2x" (told KXMPOXCOUNT-28JAN01 rested H5N1's x1
