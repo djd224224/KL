@@ -54,6 +54,7 @@ Every row carries `run_id` and `config_hash`.
 | `openrouter_share_chart_*.jsonl` | per new chart snapshot (~15 min) | OpenRouter's share chart over time, past the fair file's 48h (2026-10-06) |
 | `ca_shadow_*.jsonl` | per Carbon Arc candidate book, hourly or on change | what the empty-book rule (C) and the 1-99 band (D) would quote (2026-10-16; none since 11/26) |
 | `back_of_line_*.jsonl` | per re-queue move | which rungs went to the back of their price's line, and how much size was behind them (2026-10-17) |
+| `low_risk_*.jsonl` | when low-risk mode goes on, off, or sits out | which hours a day's results ran in the mode, its net against the loss line (`pnl`, `ref`), and how long each sit-out lasted (`until`, `outs`) (2026-12-18) |
 | `risk_dry_*.jsonl` | per side state change, plus a 5-min summary | would dollar worst-case limits block or skew a side (dry, 2026-10-17) |
 | `ca_settled_dry_*.jsonl` | per settled strike, every 30 min (family watch) | what a Carbon Arc settled-strike mode would rest and earn (dry, 2026-11-01) |
 | `ws_tape_*.jsonl` | per taker burst, trip and held fill | other traders' sweeps on the public tape, and the pauses they set off (2026-11-01) |
