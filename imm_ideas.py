@@ -2537,6 +2537,29 @@ def quoted_windows(day: date, now: datetime, status_dir: str, family_fn: Optiona
         return {"error": f"{type(e).__name__}: {str(e)[:300]}"}
 
 
+# NEVER OFFERED, nights included (Jack 2026-12-26 on KXMETAEARN, which this scan's
+# night block had put forward on 12/20: "don't quote this shape again"): WHEN a
+# company reports or files. The bot blocks it at every hour (incentive_mm
+# earnings_date_series), so an idea here could only waste his yes. Its name rule and
+# its info-risk class are repeated here because this module never imports the bot
+# (test_imm_ideas holds the two equal).
+NEVER_OFFER_NAME = r"KX[A-Z]{1,5}(?:EARN|10QK?)"
+NEVER_OFFER_SERIES = frozenset(("KXNVDADELAY",))
+NEVER_OFFER_KIND = "a company's earnings date"
+
+
+def never_offer(series, status_dir: Optional[str] = None) -> set:
+    """The series among `series` whose shape is never quoted: by name, or by the
+    info-risk verdict's class (no verdict file: by name alone)."""
+    try:
+        with open(os.path.join(status_dir or STATUS_DIR, "info_risk_verdicts.json"), encoding="utf-8") as fh:
+            ver = json.load(fh).get("series") or {}
+        by_kind = {s for s, v in ver.items() if isinstance(v, dict) and v.get("kind") == NEVER_OFFER_KIND}
+    except (OSError, ValueError, AttributeError):
+        by_kind = set()
+    return {s for s in series if s in by_kind or s in NEVER_OFFER_SERIES or re.fullmatch(NEVER_OFFER_NAME, s)}
+
+
 def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
          fetch: Optional[Callable], members: set, write: bool, status_dir: Optional[str] = None,
          family_fn: Optional[Callable] = None, tax_fn: Optional[Callable] = None) -> dict:
@@ -2545,8 +2568,9 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     budget = READ_BUDGET if budget is None else budget
     rng = random.Random(7)
     rows, ages = pool_rows()
+    never = never_offer(rows, status_dir)
     for s in list(rows):
-        if s in members:
+        if s in members or s in never:
             del rows[s]
     nsize = night_size(status_dir)                     # THE NIGHTS FIXES: a night at the family's size
     # ...under the family's event cap where an event's markets share it (2026-12-21)

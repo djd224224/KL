@@ -8628,7 +8628,8 @@ MARKET_BLOCK_SUFFIXES = tuple(
 #     self-trade prevention and cancel that bot's orders;
 #   * a strike leg that pays nothing (MARKET_BLOCK_SUFFIXES, the -NQE "does
 #     not qualify" legs);
-#   * an election night session's hand skips (ENS_SKIP_MARKETS).
+#   * an election night session's hand skips (ENS_SKIP_MARKETS);
+#   * a company's earnings date (earnings_date_series, Jack 2026-12-26).
 # Jack's market_stop.json hand stops (market_stopped, in the cycle) and the
 # family's stop file act as before. Membership is the decision (the review offers a night add
 # on night evidence; Jack says yes; IMM_ASTEST_MLB_SERIES + restart). The stop
@@ -9005,6 +9006,47 @@ def endorsement_title(category, title) -> bool:
     return (ENDORSE_BLOCK
             and str(category or "").strip() in ENDORSE_TITLE_CATEGORIES
             and bool(_ENDORSE_TITLE_RE.search(str(title or ""))))
+
+
+# A COMPANY'S EARNINGS DATE (Jack 2026-12-26, on "Will Meta Platforms release Q4
+# FY2026 earnings the week ending Jan 29, 2027?": "It should not, it's realtime
+# pickoff adverse selection", then "Yes and don't quote this shape again"). The
+# company picks the day and posts it when it likes, in one press release, and
+# that settles every week of its event at once. KXMETAEARN, KXRGTIEARN and
+# KXRKLBEARN were in the nights family (12/21); at 06:28 ET 12/26 one ~613-contract
+# sweep took Meta's Jan 29 week from 75c to 63c, 120 of it bought by us at 75c.
+# NEVER quoted, at any hour, by any path: read first in _blocked, ahead of the
+# night family (NIGHT_OPEN stands every other series block aside), the named
+# events, the hand lists and the wave lists. Three ways in:
+#   * the NAME: KX<ticker>EARN ("<Company> earnings release date") and its sibling
+#     KX<ticker>10QK / 10Q ("<Company> 10-Q/10-K filing date": the company picks
+#     that day too) -- 40 of the 18,356 series in the 12/26 catalog, and no other
+#     (KXMICHELINEARN, Michelin stars, is past five letters);
+#   * EARNINGS_DATE_SERIES, the ones named otherwise (KXNVDADELAY, "Nvidia delays
+#     earnings call");
+#   * the info-risk verdict's own class (imm_info_risk.py, EARNINGS_DATE_KIND),
+#     read off Kalshi's terms, for a future one under another name.
+# What a company REPORTS (EPS, revenue, a KPI) and what is said on its call are
+# other shapes, untouched. Resting quotes cancelled next cycle, positions ride.
+# IMM_EARNINGS_DATE_BLOCK=0 lifts it (launcher env => task-level restart).
+EARNINGS_DATE_BLOCK = os.environ.get("IMM_EARNINGS_DATE_BLOCK", "1") != "0"
+EARNINGS_DATE_KIND = "a company's earnings date"
+EARNINGS_DATE_SERIES = frozenset(("KXNVDADELAY",))
+_EARNINGS_DATE_NAME_RE = re.compile(r"KX[A-Z]{1,5}(?:EARN|10QK?)")
+if EARNINGS_DATE_BLOCK:
+    # ...and for every enroller that asks series_pattern_blocked
+    SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + (_EARNINGS_DATE_NAME_RE,) + tuple(
+        re.compile(re.escape(s)) for s in sorted(EARNINGS_DATE_SERIES))
+
+
+def earnings_date_series(series: str) -> bool:
+    """A market on WHEN a company reports or files (A COMPANY'S EARNINGS DATE
+    above), by name or by its info-risk verdict (Jack's keeps stand there)."""
+    if not EARNINGS_DATE_BLOCK:
+        return False
+    if _EARNINGS_DATE_NAME_RE.fullmatch(series or "") or series in EARNINGS_DATE_SERIES:
+        return True
+    return (info_risk_held(series) or {}).get("kind") == EARNINGS_DATE_KIND
 
 
 def series_pattern_blocked(series: str) -> bool:
@@ -52474,6 +52516,8 @@ class IncentiveMarketMaker:
     def _blocked(ticker: str) -> bool:
         if ticker in ENS_SKIP_MARKETS:
             return True                   # an election night session's skip
+        if earnings_date_series(series_of(ticker)):
+            return True                   # never, at any hour (2026-12-26): nights included
         if night_open_series(series_of(ticker)):
             # NIGHT FAMILY OPEN (2026-12-06): a live night member answers only
             # to another bot's book

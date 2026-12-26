@@ -247,6 +247,30 @@ class TestRun(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(again["series_scored"], 3)
 
+    def test_a_companys_earnings_date_is_never_offered(self):
+        """Jack 2026-12-26 on KXMETAEARN, a night block this scan had put forward on 12/20:
+        "don't quote this shape again" -- not read, not scored, by name or by its verdict."""
+        import incentive_mm as imm
+        self.assertEqual((ii.NEVER_OFFER_NAME, ii.NEVER_OFFER_SERIES, ii.NEVER_OFFER_KIND),
+                         (imm._EARNINGS_DATE_NAME_RE.pattern, imm.EARNINGS_DATE_SERIES, imm.EARNINGS_DATE_KIND))
+        p = os.path.join(ii.CACHE_DIR, "api_unquoted.pkl")
+        with open(p, "rb") as fh:
+            d = pickle.load(fh)
+        good = next(r for r in d["val"]["rows"] if r["series"] == "KXGOOD")
+        for s in ("KXMETAEARN", "KXMETA10QK", "KXWHENNKEREPORTS"):
+            d["val"]["rows"].append(dict(good, series=s))
+            self.tapes[s] = dict(self.tapes["KXGOOD"], series=s)
+        with open(p, "wb") as fh:
+            pickle.dump(d, fh)
+        with open(os.path.join(self.tmp, "info_risk_verdicts.json"), "w", encoding="utf-8") as fh:
+            json.dump({"series": {"KXWHENNKEREPORTS": {"verdict": "hold", "kind": ii.NEVER_OFFER_KIND},
+                                  "KXGOOD": {"verdict": "hold", "kind": "a pick"}}}, fh)
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        self.assertEqual(sorted(self.calls), ["KXBLOCKED", "KXGOOD", "KXNOISY"])
+        self.assertEqual(res["series_scored"], 3)
+        self.assertIn(("KXGOOD", "00-07"), [(sc["series"], sc["block"]) for sc in res["ideas"]])
+
     def write_config(self, rows):
         """config_history rows [(utc iso, size)] for a nights family of KXMEMBER, one file a UTC day."""
         for t, size in rows:

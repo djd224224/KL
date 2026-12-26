@@ -141,6 +141,76 @@ class DayBlocksStandAside(NightOpenBase):
         self.assertFalse(IMM._blocked("KXMLBNEXTTEAM-68GSPRINGER4-TOR"))
 
 
+class EarningsDatesNeverQuote(NightOpenBase):
+    """Jack 2026-12-26 on KXMETAEARN, a nights member: "don't quote this shape
+    again" -- the week a company reports, or the day it files."""
+    # the 40 of the 18,356 series in Kalshi's 12/26 catalog
+    TICKERS = ("AMZN", "APLD", "ASTS", "BE", "COIN", "CRWV", "IONQ", "META", "MSFT", "OKLO",
+               "ORCL", "PANW", "PLTR", "RDDT", "RGTI", "RIOT", "RKLB", "SMCI", "TSLA")
+    DATES = tuple(f"KX{t}{x}" for t in TICKERS for x in ("EARN", "10QK")) + (
+        "KXSPCXEARN", "KXNVDA10Q", "KXNVDADELAY")
+    # names near it that are other shapes
+    OTHERS = ("KXMICHELINEARN", "KXMETAEPS", "KXMETAREV", "KXBRKBEPS", "KXNVDADCREV", "KXADBEREV",
+              "KXAVGOEPS", "KXEARNINGSMENTIONMETA", "KXMENTIONEARNNKE", "KXAHEG", "KXAHEMOM",
+              "KXBTC10K", MEMBER)
+
+    def test_a_night_member_of_the_shape_is_blocked_with_the_window_open(self):
+        self.assertEqual(len(self.DATES), 41)
+        with mock.patch.object(imm, "ASTEST_MLB_SERIES", set(self.DATES) | {MEMBER}):
+            for s in self.DATES:
+                with self.subTest(s=s):
+                    t = f"{s}-Q42068-29JAN69"
+                    self.assertTrue(imm.night_open_series(s))        # a live member...
+                    self.assertTrue(IMM._blocked(t))                 # ...and still never quoted
+                    self.assertTrue(IMM._blocked(f"{s}-X"))
+                    self.assertFalse(IMM._allowed(t))
+            self.assertFalse(IMM._blocked(T))                        # another member is
+
+    def test_the_hand_list_a_named_event_and_a_wave_do_not_admit_it(self):
+        t = "KXMETAEARN-Q42068-29JAN69"
+        with mock.patch.object(imm, "ALLOW_SERIES", set(imm.ALLOW_SERIES) | {"KXMETAEARN"}), \
+                mock.patch.object(imm, "named_event_of", lambda x: "KXMETAEARN-Q42068"), \
+                mock.patch.object(imm, "pvd_entry", lambda *a, **k: {"wave": "w"}):
+            self.assertTrue(IMM._blocked(t))
+            self.assertFalse(IMM._allowed(t))
+
+    def test_what_a_company_reports_is_another_shape(self):
+        for s in self.OTHERS:
+            with self.subTest(s=s):
+                self.assertFalse(imm.earnings_date_series(s))
+
+    def test_the_enrollers_see_it_and_the_switch_lifts_it(self):
+        for s in self.DATES:
+            self.assertTrue(imm.series_pattern_blocked(s), s)
+        with mock.patch.object(imm, "ASTEST_MLB_SERIES", {"KXMETAEARN"}), \
+                mock.patch.object(imm, "EARNINGS_DATE_BLOCK", False):
+            self.assertFalse(IMM._blocked("KXMETAEARN-Q42068-29JAN69"))
+
+    def test_a_future_one_under_another_name_is_caught_by_its_verdict(self):
+        s = "KXWHENNKEREPORTS"
+        held = {s: {"verdict": "hold", "kind": imm.EARNINGS_DATE_KIND},
+                MEMBER: {"verdict": "hold", "kind": "a pick"}}
+        with mock.patch.object(imm, "ASTEST_MLB_SERIES", {s, MEMBER}), \
+                mock.patch.dict(imm.INFO_RISK_HELD, held, clear=True), \
+                mock.patch.object(imm, "INFO_RISK_GATE", True):
+            self.assertTrue(IMM._blocked(f"{s}-68DEC07"))
+            # another held class keeps its nights (Jack 2026-12-10)
+            self.assertFalse(IMM._blocked(T))
+        self.assertFalse(imm.earnings_date_series(s))
+
+    def test_the_launcher_names_none_and_the_labels_agree(self):
+        import re
+        import imm_info_risk as ir
+        self.assertEqual(ir.EARNINGS_DATE_KIND, imm.EARNINGS_DATE_KIND)
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "run_incentive_mm.ps1"), encoding="utf-8-sig") as fh:
+            lists = re.findall(r"set IMM_ASTEST_MLB_SERIES=([A-Z0-9,]+)", fh.read())
+        self.assertEqual(len(lists), 1)
+        members = lists[0].split(",")
+        self.assertIn("KXDOJEPSTEINLIST", members)
+        self.assertEqual([s for s in members if imm.earnings_date_series(s)], [])
+
+
 class OtherBotsBooksStayBlocked(NightOpenBase):
     def test_another_bots_book_stays_blocked_for_a_member(self):
         for t in ("KXBTCMAXMON-BTC-68DEC31-12000000", "KXETHY-68DEC31-B5000",

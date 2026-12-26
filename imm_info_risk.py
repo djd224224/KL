@@ -292,6 +292,31 @@ _ROLL_CALL_COUNT_RE = re.compile(
     r"\b(?:representatives|senators|members|deputies|MPs|lawmakers|legislators)\s+"
     r"(?:of\s+the\s+[\w.]+(?:\s+[\w.]+){0,3}?\s+)?vot(?:e|es|ed|ing)\s+"
     r"(?:yea|nay|aye|in\s+favou?r)\b", re.I)
+# A COMPANY'S EARNINGS DATE (Jack 2026-12-26 on KXMETAEARN, "Will Meta Platforms
+# release Q4 FY2026 earnings the week ending Jan 29, 2027?": "it's realtime
+# pickoff adverse selection", "don't quote this shape again"): WHEN a company
+# releases its results, holds its call or files its 10-Q / 10-K, or whether it
+# puts the day off. The company picks the day and posts it when it likes, and one
+# post settles every week of the event. incentive_mm never quotes this class, the
+# nights family included (earnings_date_series reads this label). What it reports
+# (EPS, revenue, a KPI) and what is said on the call are not the date. Read on
+# the titles and the rules, before the numeric "measure" exemption.
+EARNINGS_DATE_KIND = "a company's earnings date"
+_EARNINGS_DATE_RE = re.compile(
+    r"\bearnings\s+(?:release\s+|report\s+|call\s+|announcement\s+)?date\b|"
+    r"\b10-?[QK](?:/10-?[QK])?\s+filing\s+date\b|"
+    r"\b(?:releases?|reports?|announces?|publish(?:es)?)\s+(?:its\s+|their\s+)?"
+    r"(?:(?:Q[1-4]|FY\s?\d+|\d{4}|fiscal|(?:first|second|third|fourth)[- ]quarter|quarterly|"
+    r"annual|full[- ]year)\s+){0,4}(?:earnings|results)\s+(?:in\s+)?"
+    r"(?:the\s+week|before|by|between|on\s+or\s+before)\b|"
+    r"\bearnings\s+(?:release|report)\b[^.]{0,60}?\bfirst\s+made\s+public\s+"
+    r"(?:between|before|by|on)\b|"
+    r"\bfiles?\s+(?:its\s+|their\s+|the\s+)?(?:(?:Q[1-4]|FY\s?\d+|\d{4}|Form|annual|"
+    r"quarterly)\s+){0,4}10-?[QK]\b|"
+    r"\b(?:delays?|postpones?)\s+(?:its\s+|their\s+)?(?:Q[1-4]\s+)?(?:FY\s?\d+\s+)?"
+    r"earnings\b|"
+    r"\bearnings\s+(?:call|release|report)\s+(?:is\s+|will\s+be\s+)?(?:postponed|delayed)\b",
+    re.I)
 _ROLL_CALL_CATS = frozenset({"Elections", "Politics", "World"})
 # A PLAYER PLAYS OR SITS (Jack 2026-12-16 on KXNCAAFCOMPETE, auto-enrolled that
 # day: "dont quote. 1 person decides this, adverse selection"): whether one
@@ -468,6 +493,15 @@ def classify(series: dict, markets: List[dict], events: List[dict],
             return out(HOLD, "a roll-call count", f"a count of members' votes on one vote: "
                        f"the members and their whips know it first (\"{w}\")", w,
                        "2026-12-15 roll-call count (KXJEFFRIESDEFECT, KXJEFFRIESVOTES)")
+    # A COMPANY'S EARNINGS DATE (Jack 2026-12-26, _EARNINGS_DATE_RE): the week it
+    # reports (KXMETAEARN), the day it files (KXNVDA10Q), a call put off
+    # (KXNVDADELAY). Kalshi's terms carry no window word, no "occurs" and no "who"
+    # strike, so the hold words below would leave it open.
+    w = _first(_EARNINGS_DATE_RE, question + tx["rules"])
+    if w:
+        w = " ".join(w.split())
+        return out(HOLD, EARNINGS_DATE_KIND, f"the company picks the day and posts it when "
+                   f"it likes (\"{w}\")", w, "2026-12-26 a company's earnings date (KXMETAEARN)")
     # A PLAYER PLAYS OR SITS (Jack 2026-12-16, _PLAYER_TAKES_PART_RE and
     # _PLAYER_PLAYS_IN_RE): whether one named athlete competes, plays, starts
     # or returns (KXNCAAFCOMPETE, a QB's first start, a golfer in a major, a
