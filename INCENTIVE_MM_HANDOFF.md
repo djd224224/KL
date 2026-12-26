@@ -11913,6 +11913,17 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
 
+## 2026-12-26 — USD/BRL strikes quote on a fair (Jack: "Build fair for Brazilian real and quote")
+
+- **`brl_fair.py` (new), one more watch inside `fx_event_fair.FxEventWatch`, beside the peso's:** KXUSDBRLH joins `FX_EVENT_SERIES` (the bot's and the risk daemon's), so the FX gate, the fair hold pull, near spot, the wave limits and the `und:` group read it. The model, its measurements and what makes it stand aside are in the module's docstring; the wave's setup is in the market-wave skill, section 12.
+- **The hours are the FX ladders'** (Fri 17:00 - Sun 17:00 ET left out), not Brazil's sessions: `BrlWatch.strike` is handed `hours_to_measurement`.
+- **The group reads a new strike shape:** `corr_groups` took only `T<strike>`; it now also takes `5P6477` (`und:USDBRLH`), in the bot and in the risk daemon's copy.
+- **A restart** reads the kept fixes, vol and last USDT/BRL price from the status file (`fx_event_fair.json` "brl").
+- **Public sources, no key:** data-api.binance.vision and okx.com (each refresh), olinda.bcb.gov.br (5 min in the session, 30 min outside).
+- **Off:** `python pvd_waves.py stop w1226-brl`. Never by `IMM_FX_EVENT_SERIES` alone: a listed strike out of that list has no fair gate.
+
+**Tests:** test_brl_fair (15), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon.
+
 ## 2026-12-20 — The reward estimate counts only what the fair check lets rest (Jack: "Fix the estimate", on KXCPIYOY-27NOV)
 
 - **Before:** the selection estimate and the $1 floor projection scored both sides at the book's price for every family under `fair_file_gate`, and for the snow monthlies, rain periods and rain monthlies (one branch of the quote loop). The quote loop then dropped the side past the fair. KXCPIYOY on 12/20: books 14-45c under the model (median 30c), so every ask was out; markets were admitted on a two-sided $1-3, rested a bid alone worth cents, read hopeless a median 41 minutes later and came back, 437 times on 108 markets in 13 hours.

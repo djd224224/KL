@@ -46,9 +46,11 @@ THE YIELD EVENTS (2026-12-17): KX2YRRATEEVENT / KX30YRRATEEVENT ("2-year Treasur
 THE PESO'S CCL (2026-12-19): KXUSDARSCCL ("USD/ARS CCL above 1,775 on Dec 30?", BYMA's AL30 / AL30C
 close) off ccl_fair.py: its own sources, calendar, contract check and 2c edge; the same snapshot,
 gate, holds and --fair-file as the rest.
+THE BRAZILIAN REAL (2026-12-26): KXUSDBRLH ("USD/BRL above 5.6977 at 8:30 AM ET on Dec 28?", Pyth's
+FX.USD/BRL) off brl_fair.py the same way; its cutoff counts the FX ladders' open-market hours.
 
 Dry read (no orders):  python fx_event_fair.py [KXGOLDEVENT,KXUSDJPYEVENT]
-The yield and CCL waves' fair files:  python fx_event_fair.py --fair-file OUT.json --series KX2YRRATEEVENT,...
+The yield, CCL and BRL waves' fair files:  python fx_event_fair.py --fair-file OUT.json --series KX2YRRATEEVENT,...
 """
 
 import json
@@ -63,6 +65,7 @@ from statistics import NormalDist
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+import brl_fair
 import ccl_fair
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -202,6 +205,9 @@ YIELD_SIGMA_FLOOR_BP = 3.0
 YIELD_BASIS_BP = 1.0
 YIELD_MARGIN = 2.0               # the --fair-file base margin, as MARGIN; EDGE_C rules the bot
 CCL_SERIES = ccl_fair.SERIES      # USD/ARS CCL at month-end: ccl_fair.CclWatch prices it
+BRL_SERIES = brl_fair.SERIES      # USD/BRL at a stated minute: brl_fair.BrlWatch prices it
+OWN_EDGE_C = {**{s: ccl_fair.EDGE_C for s in CCL_SERIES},      # the series with a watch of their own
+              **{s: brl_fair.EDGE_C for s in BRL_SERIES}}
 YIELD_STATUS_FILE = os.environ.get(
     "IMM_TREASURY_STATUS_FILE", os.path.join(HERE, "run-logs", "incentive-mm", "treasury_yield_state.json"))
 
@@ -660,7 +666,7 @@ class FxEventWatch:
                  fetch: Optional[Callable[[], Tuple[Dict[str, float], Dict[str, str]]]] = None,
                  yields: Optional[Callable[[], Optional[dict]]] = None,
                  vix: Optional[Callable[[float], dict]] = None, state_path: Optional[str] = None,
-                 ccl: Optional[ccl_fair.CclWatch] = None):
+                 ccl: Optional[ccl_fair.CclWatch] = None, brl: Optional[brl_fair.BrlWatch] = None):
         self.get_json = get_json
         self.series_fn = series
         self.closes_path = closes_path
@@ -679,14 +685,16 @@ class FxEventWatch:
         self.vix_next, self.vix_err = 0.0, "not read yet"
         # THE WEEKEND YIELD HOLD's {"ref", "ref_ts"[, "hold_until", "why"]}, kept over a restart
         self.shut: dict = self._load_shut(state_path)
-        self.ccl = ccl or ccl_fair.CclWatch(state=self._load_ccl(state_path))
+        self.ccl = ccl or ccl_fair.CclWatch(state=self._load_own(state_path, "ccl"))
+        self.brl = brl or brl_fair.BrlWatch(state=self._load_own(state_path, "brl"))
 
     @staticmethod
-    def _load_ccl(path: Optional[str]) -> dict:
-        """The last run's CCL vol and T-bill reads ("ccl" in the status file); {} with none."""
+    def _load_own(path: Optional[str], key: str) -> dict:
+        """The last run's keep() of the CCL's or the real's watch ("ccl" / "brl" in the status file);
+        {} with none."""
         try:
             with open(path, encoding="utf-8") as fh:
-                return dict((json.load(fh) or {}).get("ccl") or {})
+                return dict((json.load(fh) or {}).get(key) or {})
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
@@ -775,7 +783,7 @@ class FxEventWatch:
                 v["hold_until"], v["hold_why"] = hold, why
 
     def _series(self) -> List[str]:
-        return sorted({s for s in self.series_fn() if s in PROXY or s in YIELD_SERIES or s in CCL_SERIES})
+        return sorted({s for s in self.series_fn() if s in PROXY or s in YIELD_SERIES or s in OWN_EDGE_C})
 
     def _list_markets(self) -> List[dict]:
         out: List[dict] = []
@@ -854,11 +862,12 @@ class FxEventWatch:
             if s in YIELD_SERIES:
                 ser[s] = yield_series_entry(s, yr, now_ts)
                 continue
-            if s in CCL_SERIES:
+            if s in OWN_EDGE_C:
+                ccl = s in CCL_SERIES
                 try:
-                    ser[s] = self.ccl.entry(now_ts)
+                    ser[s] = (self.ccl if ccl else self.brl).entry(now_ts)
                 except Exception as e:  # noqa: BLE001 -- its strikes stand aside; the other series go on
-                    ser[s] = {"kind": "ccl", "err": f"{type(e).__name__}: {str(e)[:100]}"}
+                    ser[s] = {"kind": "ccl" if ccl else "brl", "err": f"{type(e).__name__}: {str(e)[:100]}"}
                 if ser[s]["err"]:
                     errors.append(f"{s}: {ser[s]['err']}")
                 continue
@@ -888,9 +897,13 @@ class FxEventWatch:
             s = t.split("-")[0]
             if s not in ser:
                 continue
-            if s in CCL_SERIES:
+            if s in OWN_EDGE_C:
                 try:
-                    mk[t] = self.ccl.strike(m, ser[s], now_ts)
+                    if s in CCL_SERIES:
+                        mk[t] = self.ccl.strike(m, ser[s], now_ts)
+                    else:
+                        mk[t] = self.brl.strike(m, ser[s], now_ts,
+                                                lambda a, b, s=s: hours_to_measurement(a, b, s))
                 except Exception as e:  # noqa: BLE001
                     mk[t] = {"series": s, "err": f"price: {type(e).__name__}: {str(e)[:80]}"}
                 continue
@@ -935,7 +948,7 @@ class FxEventWatch:
                       "yield": {"shut_guard": YIELD_SHUT_GUARD, "shut_move_pct": SHUT_MOVE_PCT, "release_bp": YIELD_RELEASE_BP, "vol_mult": YIELD_VOL_MULT,
                                 "sigma_floor_bp": YIELD_SIGMA_FLOOR_BP, "basis_bp": YIELD_BASIS_BP,
                                 "floor": WEEKDAY_FLOOR}},
-            "yield_shut": dict(self.shut), "ccl": self.ccl.keep(),
+            "yield_shut": dict(self.shut), "ccl": self.ccl.keep(), "brl": self.brl.keep(),
         }
         return self.snap
 
@@ -973,7 +986,7 @@ FAIR_FILE_READ_TTL_SECS = 180    # the bot's FX_EVENT_TTL_SECS: an older yield r
 
 def yield_fair_doc(snap: dict, series: Iterable[str], now_ts: float) -> dict:
     """The wave's --fair-file (pvd_wave_tune's format, wave_fair.py's weekday shape) for the yield
-    (or CCL) series off one snapshot: {"fair": {ticker: c}, "margin": {series: c}, "margin_extra":
+    (or CCL / BRL) series off one snapshot: {"fair": {ticker: c}, "margin": {series: c}, "margin_extra":
     {ticker: c}, "floor": 0, "valid_until", ...}. A strike with no fair, a series in its hold or
     on a read over FAIR_FILE_READ_TTL_SECS old gets none: nothing rests (floor 0). margin_extra =
     FAIR_FILE_STALE_SD sd of the fair's move over FAIR_FILE_REFRESH_MIN (the bot's own live limits
@@ -998,7 +1011,7 @@ def yield_fair_doc(snap: dict, series: Iterable[str], now_ts: float) -> dict:
         r = e.get("risk") or {}
         try:
             sd, sig = float(r["sd"]), float(r["sig_d"])
-            if s in CCL_SERIES:              # its p is not off the spot alone (the carry)
+            if s in OWN_EDGE_C:              # its p is not a plain bell on the spot (carry, fat tails)
                 zz = NormalDist().inv_cdf(min(max(float(e["p"]), 1e-6), 1 - 1e-6))
             else:
                 zz = (float(e["spot"]) - float(e["strike"])) * 100.0 / sd
@@ -1008,32 +1021,34 @@ def yield_fair_doc(snap: dict, series: Iterable[str], now_ts: float) -> dict:
         extra[t] = round(FAIR_FILE_STALE_SD * 100 * _phi(zz) * sig
                          * math.sqrt(FAIR_FILE_REFRESH_MIN / 1440) / sd, 2)
     ser = snap.get("series") or {}
-    return {"at": z(now), "mode": "ccl" if want <= set(CCL_SERIES) else "yield",
+    return {"at": z(now), "mode": "ccl" if want <= set(CCL_SERIES) else "brl" if want <= set(BRL_SERIES) else "yield",
             "spot": {s: ser[s].get("spot") for s in want if s in ser},
             "sig_d_bp": {s: ser[s].get("sig_d_bp") for s in want if s in ser},
             "release_bp": {s: YIELD_RELEASE_BP.get(s) for s in want}, "basis_bp": YIELD_BASIS_BP,
             "failed": failed, "held": held,
-            "margin": {s: ccl_fair.EDGE_C if s in CCL_SERIES else YIELD_MARGIN for s in want},
+            "margin": {s: OWN_EDGE_C.get(s, YIELD_MARGIN) for s in want},
             "margin_extra": extra, "floor": WEEKDAY_FLOOR,
             "cutoff_h": CUTOFF_H, "cutoff_open_hours": OPEN_HOURS_CUTOFF,
             "valid_until": z(now + timedelta(minutes=FAIR_FILE_VALID_MIN)), "fair": fair}
 
 
 def main_fair_file(out_path: str, series: List[str], get_json: Callable, yields: Callable,
-                   now_ts: Optional[float] = None, ccl: Optional[ccl_fair.CclWatch] = None) -> int:
+                   now_ts: Optional[float] = None, ccl: Optional[ccl_fair.CclWatch] = None,
+                   brl: Optional[brl_fair.BrlWatch] = None) -> int:
     """`--fair-file OUT --series ...` (the yield and CCL waves' fair_cmd): one refresh off the bot's
     yield read (the CCL's own sources), the file written atomically. Nothing written (exit 1) when
     every series failed -- the
     old file runs out at its valid_until, as wave_fair.py's."""
-    bad = [s for s in series if s not in YIELD_SERIES and s not in CCL_SERIES]
+    bad = [s for s in series if s not in YIELD_SERIES and s not in OWN_EDGE_C]
     if bad or not series:
-        print("! --fair-file prices the yield and CCL series only "
-              f"({', '.join(sorted([*YIELD_SERIES, *CCL_SERIES]))}); "
+        print("! --fair-file prices the yield, CCL and BRL series only "
+              f"({', '.join(sorted([*YIELD_SERIES, *OWN_EDGE_C]))}); "
               f"not {', '.join(bad) or 'none named'}: nothing written")
         return 2
     now_ts = time.time() if now_ts is None else now_ts
     w = FxEventWatch(get_json, lambda: series, yields=yields,
-                     ccl=ccl or ccl_fair.CclWatch(state=FxEventWatch._load_ccl(BOT_STATUS_FILE)))
+                     ccl=ccl or ccl_fair.CclWatch(state=FxEventWatch._load_own(BOT_STATUS_FILE, "ccl")),
+                     brl=brl or brl_fair.BrlWatch(state=FxEventWatch._load_own(BOT_STATUS_FILE, "brl")))
     snap = w.refresh(now_ts)
     doc = yield_fair_doc(snap, series, now_ts)
     if not doc["fair"] and len(doc["failed"]) == len(series):
@@ -1045,7 +1060,7 @@ def main_fair_file(out_path: str, series: List[str], get_json: Callable, yields:
     replace_retry(tmp, out_path)
     ex = sorted(doc["margin_extra"].values())
     print(f"{doc['mode']}: wrote {len(doc['fair'])} fairs valid to {doc['valid_until']}; "
-          + ", ".join(f"{s.replace('KX', '')} {doc['spot'].get(s)}" if s in CCL_SERIES else
+          + ", ".join(f"{s.replace('KX', '')} {doc['spot'].get(s)}" if s in OWN_EDGE_C else
                       f"{s.replace('KX', '').replace('EVENT', '')} {doc['spot'].get(s)}% "
                       f"sd {doc['sig_d_bp'].get(s)}bp/d" for s in series)
           + (f"; staleness margin median {ex[len(ex) // 2]:.1f}c max {ex[-1]:.1f}c" if ex else "")
