@@ -11913,6 +11913,13 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
 
+## 2026-12-26 — Asks at 1c rest again on waves listed from 1c (Jack: "Drop the 1c ask, keep the 10c ask")
+
+- A loser's ask (last trade 10c or under) had a 2c floor on every wave since 11/04 ("dont quote 1c"). It now goes down to the market's own band edge, never under 1c (`pvd_decided_min`, in the side guard and the placement fallback; `pvd_scan.py` judges it the same way).
+- It only loosens: a market with no band of its own, or one from 2c, keeps 2c.
+- The 10c rule, `--side-cap ALL:90.01:0` on w1111-elec2028 and w1223-presperson, is untouched.
+- Back: `IMM_PVD_DECIDED_ASK_OWN_BAND=0` and a restart.
+
 ## 2026-12-26 — State-primary bids may go to 1.6x the national price, was 1.4x (Jack: "at most 1.4x, or 3c more ^investigate if these the right limits?", then "1.6x.")
 
 - **The rule now:** an adding YES bid on a state primary rests at most the lower of the same name's national YES ask x1.6 and that ask +3c. Only the multiple moved (`NATNOM_BID_CEIL_FRAC` 0.40 -> 0.60). It binds under 5c, +3c above; a name at 7.5c or more is unchanged.

@@ -59777,6 +59777,67 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         qs = [Q(self.T, "bid", 49, 40), Q(self.T, "ask", 51, 40)]
         self.assertEqual(imm.pvd_guard_quotes(qs, e, 50.0), [])
 
+    def test_a_losers_ask_reaches_its_own_bands_1c(self):
+        """Jack 2026-12-26: "Drop the 1c ask, keep the 10c ask": on a market
+        listed from 1c a loser's ask rests at 1c and up; it only loosens"""
+        self.assertIn("PVD_DECIDED_ASK_OWN_BAND", imm._CONFIG_CODE_KNOBS)
+        Q = imm.Quote
+        asks = [Q(self.T, "ask", 1, 200), Q(self.T, "ask", 2, 200, price_exact=1.9), Q(self.T, "ask", 2, 200),
+                Q(self.T, "ask", 1, 200, price_exact=0.9)]
+        px = lambda e, last=1.8, qs=asks: [q.price_exact or q.price_cents for q in imm.pvd_guard_quotes(qs, e, last)]
+        e = {"bid_max": 0, "ask_min": 0, "cushion": 0, "pmin": 1, "pmax": 99}
+        self.assertEqual(px(e), [1, 1.9, 2])                   # KY's 1.9c rests; PA's 0.9c, under a cent, does not
+        # no band of its own (3-97c), one from 2c, one stopped at 99-1: 2c, as before
+        for band in ({}, {"pmin": 2}, {"pmin": 99, "pmax": 1}):
+            e2 = dict({"bid_max": 0, "ask_min": 0, "cushion": 0}, **band)
+            self.assertEqual(px(e2), [2], band)
+        # a winner's bid is as it was: 2-99c
+        bids = [Q(self.T, "bid", 1, 200), Q(self.T, "bid", 99, 200), Q(self.T, "bid", 99, 200, price_exact=99.5)]
+        self.assertEqual(px(e, 97.0, bids), [99])
+        # the ask in play keeps the market's own band and limits
+        self.assertEqual(px(dict(e, ask_min=40, cushion=2), 50.0), [])
+        with mock.patch.object(imm, "PVD_DECIDED_ASK_OWN_BAND", False):
+            self.assertEqual(px(e), [2])
+        # the placement price takes the same floor
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        with mock.patch.dict(imm.PVD_LAST, {self.T: 1.8}):
+            self.assertEqual(bot._pvd_ref_fallback(self.T, e, None, 1, None, 2), (None, 1))
+            self.assertEqual(bot._pvd_ref_fallback(self.T, dict(e, pmin=2), None, 1, None, 2), (None, 2))
+            with mock.patch.object(imm, "PVD_DECIDED_ASK_OWN_BAND", False):
+                self.assertEqual(bot._pvd_ref_fallback(self.T, e, None, 1, None, 2), (None, 2))
+
+    def test_a_1c_ask_rests_and_the_10c_rule_still_holds_it(self):
+        """the quote loop on KXDPRESPRIMARY-28KY-JTAL's prices of 12/26 (1.8c
+        bid, 1.9c ask, last 1.8c), listed 1-99c: the ask rests at 1.9c, and at
+        1c on a 0.5c x 1c book; nothing with the switch off, nor where the
+        wave's 90c+ side cap has the side at 0 (Jack: "keep the 10c ask")"""
+        def cycle(yes, no, last, ask_size=200, own=True):
+            _clean_persist()
+            c = FakeClient()
+            c.markets[self.T] = dict(c.markets[self.T], last_price_dollars=last, yes_bid_dollars=yes,
+                                     yes_ask_dollars=f"{1 - float(no):.4f}",
+                                     price_level_structure="tapered_deci_cent",
+                                     price_ranges=[{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                                   {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                                   {"start": "0.9000", "end": "1.0000", "step": "0.0010"}])
+            c.books[self.T] = {"orderbook_fp": {"yes_dollars": [[yes, "5000.00"]], "no_dollars": [[no, "5000.00"]]}}
+            self._write({self.T: {"bid_max": 1, "ask_min": 1, "follow_book": True, "price_min": 1, "price_max": 99,
+                                  "cushion": 0, "bid_size": 0, "ask_size": ask_size, "size": 200}})
+            bot = IncentiveMarketMaker(client=c, live=False)
+            with mock.patch.dict(imm.PVD_LAST), mock.patch.object(imm, "log", lambda *a: None), \
+                    mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                    mock.patch.object(imm, "PVD_DECIDED_ASK_OWN_BAND", own):
+                bot.state.universe_at = 0.0
+                bot.run_cycle()
+            self.assertIn(self.T, bot.state.selected)
+            return [(o["book_side"], o.get("yes_price_exact") or o["yes_price"])
+                    for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+        self.assertEqual(cycle("0.0180", "0.9810", "0.0180"), [("ask", 1.9)])
+        self.assertEqual(cycle("0.0050", "0.9900", "0.0100"), [("ask", 1)])
+        self.assertEqual(cycle("0.0030", "0.9910", "0.0090"), [])             # under a cent: never
+        self.assertEqual(cycle("0.0180", "0.9810", "0.0180", own=False), [])
+        self.assertEqual(cycle("0.0180", "0.9810", "0.0180", ask_size=0), [])
+
     def test_a_market_taken_off_the_list_stops_at_once(self):
         """23:41-23:50Z 11/04: 93 markets dropped from the list kept quoting
         under the plain family rules until the next universe refresh; now the

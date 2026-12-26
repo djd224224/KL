@@ -50,11 +50,11 @@ class SubcentReference(unittest.TestCase):
         self.d = tempfile.mkdtemp(prefix="pvdscan_subcent_")
         self.addCleanup(shutil.rmtree, self.d, True)
 
-    def score(self, pd=50.0, yes=YES, no=NO, orders=(), mode="on", **env):
+    def score(self, pd=50.0, yes=YES, no=NO, orders=(), mode="on", last=None, **env):
         now = datetime.now(timezone.utc)
         cands = {T: {"start": now - timedelta(hours=1), "end": now + timedelta(hours=24), "pd": pd,
                      "target": 1000.0, "df": 0.5, "extend": False}}
-        mks = [{"ticker": T, "event_ticker": T.rsplit("-", 1)[0], "status": "active", "last_price_dollars": None}]
+        mks = [{"ticker": T, "event_ticker": T.rsplit("-", 1)[0], "status": "active", "last_price_dollars": last}]
         knobs = dict(VOTE_CHECK=False, LIVE_SIZE=200, DEAD_SIZE=200, BAR=1.10, SIM_HOURS=0, REPORT=None,
                      BUDGET=1e9, SERIES_TIERS={}, TIER_SKIP=set(), CARRY=False, USD_MAX={},
                      MULT_FILE=None, CAP_FILE=None, CAP_STEP=True, SIDE_MULTS={}, COST_MULTS={}, HELD={},
@@ -109,6 +109,24 @@ class SubcentReference(unittest.TestCase):
         taken, s = self.score(yes=[(92.0, 5000.0)], no=[(0.1, 1000.0), (0.2, 100.0), (1.0, 100.01)])
         self.assertEqual([(x["qa"], x["book"]) for x in taken], [(99.8, "92x99")])
         self.assertEqual(s["subcent_ref_sides"], 1)
+
+    def test_a_losers_1c_ask_is_judged_as_the_bot_rests_it(self):
+        """Jack 2026-12-26: "Drop the 1c ask, keep the 10c ask": last trade 1c, the ask's reference in the
+        1c bucket. Quotable on a wave whose band starts at 1c, at 1c itself but not under it (the bot rests
+        nothing there), and never past the wave's 90c+ side cap"""
+        kw = dict(yes=[(0.3, 5000.0)], last="0.0100", BAND_LO=1, SIDE_CAPS=[])
+        qa = lambda **k: [x["qa"] for x in self.score(**dict(kw, **k))[0] if x["as_"] > 0]
+        self.assertEqual(qa(no=[(99.0, 5000.0)]), [1])
+        self.assertEqual(qa(no=[(98.1, 5000.0)]), [2])          # KY's 1.9c: the 2c bucket, as before
+        ok = lambda **k: self.score(**dict(kw, **k))
+        # the ask alone (the sub-cent reference off: no 0.3c bid)
+        for k, n in ((dict(no=[(99.0, 5000.0)]), 1),
+                     (dict(no=[(99.1, 5000.0)]), 0),                   # 0.9c: under a cent
+                     (dict(no=[(99.0, 5000.0)], BAND_LO=2), 0),        # the wave's band from 2c
+                     (dict(no=[(99.0, 5000.0)], SIDE_CAPS=[("KXFOOPRIMARY", 90.01, 0)]), 0)):
+            self.assertEqual(len(ok(mode="off", **k)[0]), n, k)
+        with mock.patch.object(imm, "PVD_DECIDED_ASK_OWN_BAND", False):
+            self.assertEqual(ok(mode="off", no=[(99.0, 5000.0)])[0], [])
 
     def test_subcent_ref(self):
         ob = book(YES, NO)

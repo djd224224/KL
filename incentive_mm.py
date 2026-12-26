@@ -16268,10 +16268,26 @@ def pvd_limits(entry: dict, last: Optional[float],
 # cushion off the last trade, anywhere in PVD_DECIDED_MIN..PVD_DECIDED_MAX
 # (2-99c: "dont quote 1c"). The other side keeps its limits and band; the
 # price is still the book's reference.
+# ...and a loser's ask from 1c where the market's own band reaches it (Jack
+# 2026-12-26: "Drop the 1c ask, keep the 10c ask"): the 2c floor was set on
+# post-vote books, and held off asks at 1-1.9c on waves listed at 1-99c. It
+# only loosens: a market with no band of its own, or one from 2c, keeps 2c,
+# and nothing rests under 1c. A wave's --side-cap (ALL:90.01:0, no ask under
+# 10c) is its own rule and stands. IMM_PVD_DECIDED_ASK_OWN_BAND=0 = 2c for all.
 PVD_DECIDED_HI = _env_int("IMM_PVD_DECIDED_HI", 90)
 PVD_DECIDED_LO = _env_int("IMM_PVD_DECIDED_LO", 10)
 PVD_DECIDED_MIN = _env_int("IMM_PVD_DECIDED_MIN", 2)
 PVD_DECIDED_MAX = _env_int("IMM_PVD_DECIDED_MAX", 99)
+PVD_DECIDED_ASK_OWN_BAND = os.environ.get("IMM_PVD_DECIDED_ASK_OWN_BAND", "1").strip() != "0"
+
+
+def pvd_decided_min(side: str, lo: float) -> float:
+    """The lowest price a decided side rests at: PVD_DECIDED_MIN, or for a
+    loser's ask the market's own band edge `lo` where that is lower, never
+    under 1c (PVD_DECIDED_ASK_OWN_BAND)."""
+    if side == "ask" and PVD_DECIDED_ASK_OWN_BAND:
+        return min(PVD_DECIDED_MIN, max(1, lo))
+    return PVD_DECIDED_MIN
 
 
 def pvd_decided_side(last: Optional[float]) -> Optional[str]:
@@ -16526,8 +16542,9 @@ def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
         # 00:2xZ 11/05: 11 asks rested at 1.1-1.4c behind a 2c bucket
         px = q.price_exact if q.price_exact is not None else q.price_cents
         if q.book_side == decided:
-            # the decided side: the 2-99c band alone (no cushion)
-            if PVD_DECIDED_MIN <= px <= PVD_DECIDED_MAX:
+            # the decided side: the 2-99c band alone (no cushion), an ask
+            # from 1c where the market's own band reaches it
+            if pvd_decided_min(q.book_side, lo) <= px <= PVD_DECIDED_MAX:
                 out.append(q)
             continue
         if not (lo <= px <= hi) and not pvd_subcent_ok(q, lo, hi):
@@ -22449,6 +22466,7 @@ _CONFIG_CODE_KNOBS = (
     "WAVE_SKEW_SKIP",             # ...and no inventory skew under that line (2026-12-11)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
+    "PVD_DECIDED_ASK_OWN_BAND",                  # a decided loser's ask from 1c on a 1-99c wave (2026-12-26)
     "PRICE_GRID_SNAP",            # every rung on its market's own price grid (2026-12-08)
     "SUBTICK_TOUCH",              # a side inside the first / last cent is read (2026-12-11)
     "NIGHT_RELEASE_CUTOFF",       # a night company member out at its report (2026-12-09)
@@ -50730,7 +50748,7 @@ class IncentiveMarketMaker:
 
         def ok(side: str, px: Optional[int]) -> bool:
             if px is not None and side == decided:
-                return PVD_DECIDED_MIN <= px <= PVD_DECIDED_MAX
+                return pvd_decided_min(side, lo) <= px <= PVD_DECIDED_MAX
             if px is None or not (lo <= px <= hi):
                 return False
             if side == close_side:

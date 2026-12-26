@@ -497,3 +497,11 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **What to expect:** 83 more markets quoting and about \$150k more of resting bids if all are up. No name reaches the \$150k name cap.
 - **Not settled:** six weeks of sales, one day of books, two clear home states (Beshear KY, Buttigieg NH). No ceiling stops a national fall (AOC 12/08).
 - **Back:** `IMM_NATNOM_BID_CEIL_FRAC=0.40` in the launcher env, or the default, and a restart.
+
+## 12/26: asks at 1c
+
+- **The rule** (Jack, 11/04): "dont quote 1c", set on the post-vote books. The bot kept it on every wave: a loser's ask (last trade 10c or under) rested at 2c and up, whatever the wave's band. It held off two of the seven ask-trial markets, PA (0.9c) and KY (1.9c).
+- **Jack, 12/26:** "Why was the rule put in place? Seems unnecessary", then **"Drop the 1c ask, keep the 10c ask"**. The 10c rule is the presidential waves' `ALL:90.01:0` side cap and is untouched.
+- **How:** a loser's ask rests down to its market's own band edge. It only loosens: a market with no band of its own, or one from 2c, keeps 2c, and nothing rests under 1c. The scan judges the side the same way.
+- **The reach at 19:35Z on 12/26:** 58 of 9,992 listed markets had a last trade at 10c or under and an ask under 2c. 8 of them had their ask switched on, a 1-99c band and an ask at 1c or more: about \$3,100 tied up if every one fills at its list size. No price ladder was among them, and the scan had left out no market for this reason. PA, at 0.9c, still rests no ask.
+- **Back:** `IMM_PVD_DECIDED_ASK_OWN_BAND=0` in the launcher env and a restart.
