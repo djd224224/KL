@@ -53,9 +53,9 @@ total precipitation at San Diego (KSAN) in San Diego in November 3, 2026 is
 strictly greater than 0 inches", the same Weather Company source; the
 ticker writes its day FIRST) is priced the same way over its one climate day,
 [00:00, 24:00) local standard time: its two half-days, the same W and lead
-table (fit on weekends, untested on single days), 1.9 of the 2 half-days
-covered, out once the day starts. DAY_SERIES names them (the bot's
-IMM_RAIN_DAY_SERIES).
+table (fit on weekends; scored on single days 12/26, THE DAY'S EDGES), 1.9 of
+the 2 half-days covered, out once the day starts. DAY_SERIES names them (the
+bot's IMM_RAIN_DAY_SERIES).
 
 AUTO DAY SERIES (Jack 2026-10-31: "make sure new markets with 'RAIN', 'TEMP',
 etc are always considered for auto-quoting as part of these families"). Every
@@ -183,6 +183,28 @@ W = 0.85
 RECAL = ((24, -0.06, 1.12), (48, 0.01, 1.11), (72, 0.17, 1.12),
          (96, 0.24, 1.08), (1e9, 0.20, 1.10))
 MIN_COVERAGE = 3.9           # of the window's 4 half-days (a one-day window: 1.9 of 2)
+# THE DAY'S EDGES (Jack 2026-12-26: "Do 2", to "Fix the rain forecast before New
+# Year's Eve? I'd say yes, for one-day markets only"). The 12-hour periods end at
+# 00Z and 12Z, so at UTC-5 the one ending 12Z starts 19:00 the evening before the
+# day. At half inside or more its whole chance set the day's maximum, and rain due
+# before midnight priced the day after it wet: on Christmas Eve the rain fairs
+# scored 0.147 (Brier, 47 settled markets) against 0.030 for the market. For a
+# ONE-DAY window (day_p):
+#   1. at every lead, only a 12-hour period wholly inside the day sets the maximum
+#      (rule "inside"); one astride midnight counts in the sum, by its overlap;
+#   2. where the NBS's 6-hour chances cover the day (its last ~2 days), they stand
+#      in for the astride periods, by overlap, and one DAY_EDGE_MIN or more inside
+#      can set the maximum (rule "6h").
+# W and the lead table are as they were, and so is every weekend. Scored with this
+# code on 30,809 station-days (46 stations, 112 NOAA runs, 10/2025-12/2026, ACIS
+# outcomes), Brier: as before 0.1165, part 1 alone 0.1125, both 0.1109 (against
+# before -0.0056, 95% run-bootstrap CI -0.0068..-0.0044); a day out 0.0899 ->
+# 0.0786, two days 0.0978 -> 0.0890; better at each lead to 5 days (the 6th day a
+# tie) and in each time zone. That is the forecast's accuracy, not money.
+# IMM_RAIN_DAY_RULE: "inside" = part 1 alone, "0" = as before.
+DAY_RULE = os.environ.get("IMM_RAIN_DAY_RULE", "6h")
+DAY_SIX_COVERAGE = 3.9       # of the day's 4 six-hour periods, for THE DAY'S EDGES' part 2
+DAY_EDGE_MIN = 0.8           # a 6-hour chance this far inside the day can set the maximum
 MIN_PERIODS = 10             # a run read back with fewer rows is a failed read
 NBE_LAG_HOURS = 3.0          # a run is usable ~3h after its nominal time
 NBE_MAX_AGE_HOURS = float(os.environ.get("IMM_RAIN_WKND_NBE_MAX_AGE_HOURS", "30"))
@@ -276,9 +298,10 @@ NBS_HOURLY_MAX_AGE_HOURS = 6.0
 NBS_MIN_PERIODS = 4          # NBS's ~72 hours hold 5-6 twelve-hour PoPs
 NBS_HOURLY_LOOKBACK = 4      # cycles back searched for the newest posted one
 NBS_HOURLY_SIZES = 6         # file layouts (by size) the byte-range index keeps
-NBS_HOURLY_PARSE_VERSION = 2  # the file's hourly cycle, runs and layouts from another
-#                               parser (2 = 2026-11-22, the header without "V5.0")
-#                               are read again at once
+NBS_HOURLY_PARSE_VERSION = 3  # the file's hourly cycle, runs and layouts from another
+#                               parser (2 = 2026-11-22, the header without "V5.0";
+#                               3 = 2026-12-26, the 6-hour chances too) are read
+#                               again at once
 NBS_HOURLY_MAX_BPS = float(os.environ.get("IMM_RAIN_WKND_NBS_MAX_BPS", "2000000"))
 NBE_EVERY_HOURS = 12.0       # how often a new run is due (from its last one)
 NBS_EVERY_HOURS = 6.0
@@ -425,25 +448,75 @@ def weekend_p(periods: List[Tuple[datetime, float]], ws: datetime, we: datetime
     return max(pmax, 1.0 - math.exp(W * lp)), cov
 
 
+class Periods(list):
+    """A run's [(ftime, p12)], carrying the same run's 6-hour chances in `six`
+    ([(ftime, p06)], empty for a source without them: the NBE)."""
+
+    def __init__(self, rows=(), six=()):
+        super().__init__(rows)
+        self.six = list(six)
+
+
+def _inside(periods: List[Tuple[datetime, float]], hours: float, ws: datetime, we: datetime
+            ) -> List[Tuple[datetime, float, float]]:
+    """[(end, share of the period inside [ws, we), p)] of the `hours`-long
+    periods that touch the window."""
+    out = []
+    for ft, p in periods:
+        f = (min(ft, we) - max(ft - timedelta(hours=hours), ws)).total_seconds() / (hours * 3600.0)
+        if f > 0:
+            out.append((ft, f, p))
+    return out
+
+
+def day_p(periods: List[Tuple[datetime, float]], six: List[Tuple[datetime, float]],
+          ws: datetime, we: datetime) -> Optional[Tuple[float, float, str]]:
+    """(P_raw, coverage, rule) of a one-day window: THE DAY'S EDGES. `six`:
+    the 6-hour chances, [(ftime, p06)]. rule: "6h", "inside" (part 1 alone)
+    or "overlap" (weekend_p's, as before 12/26)."""
+    r = weekend_p(periods, ws, we)
+    if r is None:
+        return None
+    h12 = _inside(periods, 12, ws, we)
+    full = [(ft, p) for ft, f, p in h12 if f >= 0.999]
+    if DAY_RULE not in ("6h", "inside") or not full:
+        return r + ("overlap",)
+
+    def ln_dry(p):
+        return math.log(max(1.0 - min(p, 0.995), 1e-6))
+    top = max(p for _ft, p in full)
+    h6 = _inside(six, 6, ws, we) if DAY_RULE == "6h" else []
+    if sum(f for _ft, f, _p in h6) < DAY_SIX_COVERAGE:
+        lp = sum(f * ln_dry(p) for _ft, f, p in h12)
+        return max(top, 1.0 - math.exp(W * lp)), r[1], "inside"
+    edge = [(f, p) for ft, f, p in h6
+            if not any(end - timedelta(hours=12) < ft <= end for end, _p in full)]
+    lp = sum(ln_dry(p) for _ft, p in full) + sum(f * ln_dry(p) for f, p in edge)
+    return (max([top, 1.0 - math.exp(W * lp)] + [p for f, p in edge if f >= DAY_EDGE_MIN]),
+            r[1], "6h")
+
+
 def market_fair(periods: List[Tuple[datetime, float]], runtime: datetime,
                 sat: date, lst_hours: int,
                 lag_hours: float = NBE_LAG_HOURS, days: int = 2,
-                max_lead: Optional[float] = None) -> Optional[dict]:
+                max_lead: Optional[float] = None,
+                six: List[Tuple[datetime, float]] = ()) -> Optional[dict]:
     """{'p', 'p_raw', 'lead_h', 'coverage'} for one city's weekend (or its
     one day: `days`), else None (a window that has started, a lead past the
     fit, or periods that do not cover it). The lead runs from `runtime` +
-    `lag_hours` (the composite's: its freshest run's)."""
+    `lag_hours` (the composite's: its freshest run's). One day is priced by
+    THE DAY'S EDGES (day_p, with `six`) and says which rule it took."""
     ws, we = window(sat, lst_hours, days)
     lead = (ws - (runtime + timedelta(hours=lag_hours))).total_seconds() / 3600.0
     if lead < 0 or lead > (MAX_LEAD_HOURS if max_lead is None else max_lead):
         return None
-    r = weekend_p(periods, ws, we)
+    r = day_p(periods, six, ws, we) if days == 1 else weekend_p(periods, ws, we)
     if r is None:
         return None
-    p_raw, cov = r
+    p_raw, cov = r[:2]
     p = min(max(recalibrate(p_raw, lead), 0.01), 0.99)
-    return {"p": round(p, 4), "p_raw": round(p_raw, 4), "lead_h": round(lead, 1),
-            "coverage": round(cov, 2)}
+    return dict({"p": round(p, 4), "p_raw": round(p_raw, 4), "lead_h": round(lead, 1),
+                 "coverage": round(cov, 2)}, **({"rule": r[2]} if days == 1 else {}))
 
 
 def parse_pcpn(v) -> Optional[float]:
@@ -697,21 +770,24 @@ def _ts(s: str) -> Optional[datetime]:
 
 def parse_nbe(payload: dict) -> Tuple[Optional[datetime], List[Tuple[datetime, float]]]:
     """(latest runtime, [(ftime, p12)]) from IEM api/1/mos.json (NBE or NBS:
-    the same rows)."""
+    the same rows); the NBS's 6-hour chances (p06) ride in Periods.six."""
     rows = (payload or {}).get("data") or []
     runs: Dict[datetime, List[Tuple[datetime, float]]] = {}
+    six: Dict[datetime, List[Tuple[datetime, float]]] = {}
     for r in rows:
-        rt, ft, p = _ts(r.get("runtime") or ""), _ts(r.get("ftime") or ""), r.get("p12")
-        if rt is None or ft is None or p is None:
+        rt, ft = _ts(r.get("runtime") or ""), _ts(r.get("ftime") or "")
+        if rt is None or ft is None:
             continue
-        try:
-            runs.setdefault(rt, []).append((ft, float(p) / 100.0))
-        except (TypeError, ValueError):
-            continue
+        for field, into in (("p12", runs), ("p06", six)):
+            try:
+                p = float(r.get(field)) / 100.0
+            except (TypeError, ValueError):
+                continue
+            into.setdefault(rt, []).append((ft, p))
     if not runs:
         return None, []
     rt = max(runs)
-    return rt, sorted(runs[rt])
+    return rt, Periods(sorted(runs[rt]), sorted(six.get(rt) or ()))
 
 
 IEM_GAP_SECS = 0.5     # between our IEM reads (its limiter refuses a burst)
@@ -828,7 +904,8 @@ def parse_nbs_block(block: str) -> Tuple[Optional[datetime], List[Tuple[datetime
     """(runtime, [(ftime, p12)]) from one station's block of NOAA's NBS text
     bulletin: a header naming the station and cycle, then rows of a 5-char
     label (" FHR ") and fixed 3-char fields -- FHR gives each column's hours
-    after the run, P12 the 12-hour PoP (percent) ending there."""
+    after the run, P12 the 12-hour PoP (percent) ending there, P06 the 6-hour
+    one (Periods.six)."""
     lines = (block or "").splitlines()
     m = _NBS_HDR_RE.match(lines[0]) if lines else None
     if not m:
@@ -836,16 +913,19 @@ def parse_nbs_block(block: str) -> Tuple[Optional[datetime], List[Tuple[datetime
     rt = datetime(int(m.group(4)), int(m.group(2)), int(m.group(3)), int(m.group(5)),
                   tzinfo=timezone.utc)
     rows = {ln[1:4]: ln for ln in lines[1:] if len(ln) > 4}
-    fhr, p12 = rows.get("FHR"), rows.get("P12")
-    if fhr is None or p12 is None:
+    fhr = rows.get("FHR")
+    if fhr is None or rows.get("P12") is None:
         return rt, []
-    out = []
-    for i in range((len(fhr) - 5) // 3):
-        h = fhr[5 + 3 * i: 8 + 3 * i].strip()
-        v = p12[5 + 3 * i: 8 + 3 * i].strip()
-        if h.isdigit() and v.isdigit():
-            out.append((rt + timedelta(hours=int(h)), float(v) / 100.0))
-    return rt, out
+
+    def read(row):
+        out = []
+        for i in range((len(fhr) - 5) // 3):
+            h = fhr[5 + 3 * i: 8 + 3 * i].strip()
+            v = row[5 + 3 * i: 8 + 3 * i].strip()
+            if h.isdigit() and v.isdigit():
+                out.append((rt + timedelta(hours=int(h)), float(v) / 100.0))
+        return out
+    return rt, Periods(read(rows["P12"]), read(rows.get("P06") or ""))
 
 
 def nbs_blocks(data: bytes, sids) -> Dict[str, Tuple[int, int, str]]:
@@ -937,17 +1017,22 @@ def fetch_nbs_hourly(sids, now: datetime, index: dict, http=requests
 
 
 def _cached_nbe(c: dict) -> Tuple[Optional[datetime], List[Tuple[datetime, float]]]:
-    """The file's copy of a station's run ({'run', 'periods': [[ftime, p]]})."""
+    """The file's copy of a station's run ({'run', 'periods': [[ftime, p]]},
+    and 'six', the same for the 6-hour chances of a run that has them)."""
     rt = _ts(str(c.get("run") or ""))
-    per = []
-    for row in c.get("periods") or []:
-        try:
-            ft, p = _ts(str(row[0])), float(row[1])
-        except (IndexError, TypeError, ValueError):
-            continue
-        if ft is not None:
-            per.append((ft, p))
-    return (rt, sorted(per)) if rt is not None and per else (None, [])
+
+    def read(rows):
+        per = []
+        for row in rows or []:
+            try:
+                ft, p = _ts(str(row[0])), float(row[1])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if ft is not None:
+                per.append((ft, p))
+        return sorted(per)
+    per = read(c.get("periods"))
+    return (rt, Periods(per, read(c.get("six")))) if rt is not None and per else (None, [])
 
 
 def station_run(sid: str, cache: dict, nbe_fn: Callable,
@@ -967,6 +1052,13 @@ def station_run(sid: str, cache: dict, nbe_fn: Callable,
     if crt is not None and (rt is None or crt > rt):
         return (crt, cper), err
     return (rt, per), err
+
+
+def _nbs_blend(hd: Dict[datetime, float], sd: Dict[datetime, float]) -> Dict[datetime, float]:
+    """THE COMPOSITE's short range, {ftime: p}: the hourly cycle's and the
+    6-hourly one's by NBS_W_HOURLY where both reach, either alone where one does."""
+    return {ft: NBS_W_HOURLY * hd[ft] + (1.0 - NBS_W_HOURLY) * sd[ft] if ft in hd and ft in sd
+            else hd[ft] if ft in hd else sd[ft] for ft in set(hd) | set(sd)}
 
 
 def due_run(sid: str, cache: dict, fn: Callable, now: datetime, every_h: float,
@@ -1479,21 +1571,19 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             continue
         by = {k: per for k, _rt, _lag, per in srcs}
         merged = dict(by.get("E") or {})
-        hd, sd = by.get("H") or {}, by.get("S") or {}
-        for ft in set(hd) | set(sd):
-            if ft in hd and ft in sd:
-                merged[ft] = NBS_W_HOURLY * hd[ft] + (1.0 - NBS_W_HOURLY) * sd[ft]
-            else:
-                merged[ft] = hd[ft] if ft in hd else sd[ft]
+        merged.update(_nbs_blend(by.get("H") or {}, by.get("S") or {}))
+        six = sorted(_nbs_blend(*(dict(getattr(per, "six", ())) if k in by else {}
+                                  for k, per in (("H", h_per), ("S", s_per)))).items())
         # the freshest run: the newest runtime (a tie, the one posted soonest)
         _k, f_rt, f_lag, _p = max(srcs, key=lambda s: (s[1], -s[2]))
-        f = market_fair(sorted(merged.items()), f_rt, sat, lst, lag_hours=f_lag, days=days)
+        f = market_fair(sorted(merged.items()), f_rt, sat, lst, lag_hours=f_lag, days=days,
+                        six=six)
         lead = (ws - (f_rt + timedelta(hours=f_lag))).total_seconds() / 3600.0
         if f is None and CLIM_ENABLE and lead > MAX_LEAD_HOURS:
             # LONG LEADS: the NBM fair alone where a run covers the window
             # (FORECAST ALONE, 2026-12-15), else the climatology
             fl = market_fair(sorted(merged.items()), f_rt, sat, lst, lag_hours=f_lag,
-                             days=days, max_lead=CLIM_LEAD_HOURS)
+                             days=days, max_lead=CLIM_LEAD_HOURS, six=six)
             w = long_lead_weight(lead, fl is not None)
             if w < 1.0 and c.get("p") is None:
                 missing[t] = ("past the fit and no climatology"
@@ -1605,8 +1695,10 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
              "the file's runs stand in while young enough")
 
     def _runs(d):
-        return {sid: {"run": rt.isoformat(),
-                      "periods": [[ft.isoformat(), p] for ft, p in per]}
+        return {sid: dict({"run": rt.isoformat(),
+                           "periods": [[ft.isoformat(), p] for ft, p in per]},
+                          **({"six": [[ft.isoformat(), p] for ft, p in per.six]}
+                             if getattr(per, "six", None) else {}))
                 for sid, (rt, per) in sorted(d.items()) if rt is not None}
     payload = {"generated_at": stamp, "events_at": events_at, "open_events": events,
                "markets": markets, "missing": missing, "nbe": _runs(nbe),
@@ -1626,6 +1718,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                "model": {"nbe_noaa": nbm_text.ENABLE,
                          "nbe_noaa_hours": list(nbm_text.UPDATE_HOURS),
                          "w": W, "recal": RECAL, "min_coverage": MIN_COVERAGE,
+                         "day_rule": DAY_RULE,
                          "snow_recal": SNOW_RECAL, "snow_fit": SNOW_FIT,
                          "snow_recal_alone": SNOW_RECAL_ALONE, "snow_fit_alone": SNOW_FIT_ALONE,
                          "max_lead_h": MAX_LEAD_HOURS, "nbe_max_age_h": NBE_MAX_AGE_HOURS,
