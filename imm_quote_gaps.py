@@ -942,7 +942,8 @@ def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = 
             continue
         # day-size projection and THIS period's credit, as the bot reads
         # them (2026-09-25 / 2026-09-22)
-        est_total = meta.floor_dollars_per_day * imm._quotable_days(meta, now_utc)
+        qdays = imm._quotable_days(meta, now_utc)
+        est_total = meta.floor_dollars_per_day * qdays
         peak, pts = (bot._est_peak.get(r["ticker"]) or (0.0, 0.0))
         if now_ts - pts > imm.EST_PEAK_TTL_SECS:
             peak = 0.0
@@ -956,9 +957,11 @@ def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = 
                 < imm.series_min_est_rate(meta.series):
             r["reason"] = "under rate floor"
         elif not curated and accrued + max(est_total, peak) \
-                < imm.floor_bar_dollars(meta.series,
-                                        r["ticker"] in prev_selected
-                                        or accrued > 0.0):
+                < imm.period_floor_bar(meta.series,
+                                       r["ticker"] in prev_selected
+                                       or accrued > 0.0,
+                                       meta.event_ticker, meta.program_start,
+                                       qdays, now_utc):
             r["reason"] = "under payout floor"
         elif (imm.ADMIT_SUSTAIN_SECS > 0 and not curated
               and r["ticker"] not in prev_selected

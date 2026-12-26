@@ -109,6 +109,7 @@ class RealEstimatorTests(unittest.TestCase):
              "volume_fp": "5000", "volume_24h_fp": "500"}
         x = iu.score_market(bot, imm, imm_quote_gaps.build_meta, t, info, m, now)
         self.assertEqual(x["screen"], "")
+        self.assertEqual(x["bar"], imm.floor_bar_dollars(x["t"].split("-")[0], False))
         self.assertGreater(x["est"][1.0], 0.0)
         self.assertGreater(x["est"][3.0], 1.5 * x["est"][1.0])
         self.assertEqual(reads, [t])                     # one public read for both sizes
@@ -129,6 +130,12 @@ class RollUpTests(unittest.TestCase):
         self.assertEqual((r["x1_total"], r["x3_total"]), (3.4, 10.2))
         self.assertEqual((r["x1_bar"], r["x3_bar"]), (1, 2))       # 2.0 and 3.0 / 6.0
         self.assertEqual((r["quotable"], r["screens"]), (3, Counter({"one_sided": 1})))
+
+    def test_a_market_is_held_to_its_own_bar(self):
+        # score_market's "bar": $0.20 a day once Kalshi's $0.01 minimum covers its period
+        low = dict(self.mk("E1", 0.25, 0.75), bar=0.40)
+        r = iu.roll_up([low, self.mk("E2", 0.25, 0.75)], top_n=0, bar=1.3)
+        self.assertEqual((r["x1_bar"], r["x3_bar"]), (1, 2))
 
     def test_an_event_cap_keeps_its_best_markets(self):
         r = iu.roll_up([self.mk("E1", 0.5, 1.5), self.mk("E1", 0.2, 0.6), self.mk("E1", 0.9, 2.0)],
@@ -550,7 +557,8 @@ class ScoreAllTests(unittest.TestCase):
         def build_meta(b, t, inf, m, now):
             return SimpleNamespace(ticker=t, event_ticker=t.rsplit("-", 1)[0], series=imm.series_of(t),
                                    cutoff=now + timedelta(days=10), close_time=None,
-                                   program_end=inf["end"], floor_dollars_per_day=0.0)
+                                   program_start=inf["start"], program_end=inf["end"],
+                                   floor_dollars_per_day=0.0)
 
         settled = [{"ticker": "KXZZW-26OCT01-A", "event_ticker": "KXZZW-26OCT01", "result": "no",
                     "close_time": "2026-10-02T00:00:00Z", "volume_fp": "10"},
@@ -657,7 +665,8 @@ class BlockedTests(unittest.TestCase):
         def build_meta(b, t, inf, m, now):
             return SimpleNamespace(ticker=t, event_ticker=t.rsplit("-", 1)[0], series=imm.series_of(t),
                                    cutoff=now + timedelta(days=10), close_time=None,
-                                   program_end=inf["end"], floor_dollars_per_day=0.0)
+                                   program_start=inf["start"], program_end=inf["end"],
+                                   floor_dollars_per_day=0.0)
         rows = rows if rows is not None else [
             gap("KXZZOPEN", "KXZZOPEN-27NOV20", 80.0, n=2),
             self.row("KXZZBIG", 511.0, 1.04, n=2), self.row("KXZZDATA", 200.0, 2.4, n=2),

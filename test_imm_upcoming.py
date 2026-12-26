@@ -81,7 +81,8 @@ class FakeBot:
 
 def _meta(bot, t, info, m, at):
     return SimpleNamespace(ticker=t, series=imm.series_of(t), event_ticker=t.rsplit("-", 1)[0],
-                           program_end=info["end"], cutoff=None, close_time=None,
+                           program_start=info["start"], program_end=info["end"],
+                           cutoff=None, close_time=None,
                            est_dollars_per_day=0.0, floor_dollars_per_day=0.0,
                            yield_per_contract=0.0)
 

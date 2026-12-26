@@ -3,7 +3,7 @@
 # on Eastern), a quarter hour after each 00:00-07:00 ET quote window closes
 # and before the 7:25 opportunistic email, from 11/27 with no end date: the
 # script sends through the morning the pilot ends, by the bot's run config
-# (IMM_ASTEST_MLB_UNTIL in run_incentive_mm.ps1; 12/31 05:00Z since 11/30),
+# (IMM_ASTEST_MLB_UNTIL in run_incentive_mm.ps1; 2/01 05:00Z since 12/26),
 # and nothing after. Until 11/30 the trigger ended 12/03 23:59, and
 # extending the pilot to 12/31 left it behind (Jack 2026-11-30: "Yes, fix it
 # here"). Wakes the PC, battery-safe, StartWhenAvailable so a trigger missed

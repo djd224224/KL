@@ -321,7 +321,8 @@ def _floor_verdict(meta, est_day: float, est_total: float, at: datetime):
         return "no", "zero est yield"
     if not curated and est_day < imm.series_min_est_rate(series):
         return "no", "under rate floor"
-    if not curated and est_total < imm.floor_bar_dollars(series, False):
+    if not curated and est_total < imm.period_floor_bar(
+            series, False, meta.event_ticker, meta.program_start, imm._quotable_days(meta, at), at):
         return "no", "under payout floor"
     return "yes", ""
 

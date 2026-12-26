@@ -54,6 +54,17 @@ PROGRAM = {"discount_factor_bps": 5000, "end_date": "2026-12-13T05:00:00Z", "eve
            "series_ticker": "KXEHSALES", "start_date": "2026-12-10T18:01:10Z", "target_size_fp": "1000.00"}
 
 
+AMENDMENT = ("2026-12-15T21:04:11.000Z", "regulatory/notices/Liquidity Incentive Program Amendment 12-15-26.pdf")
+START_NOTICE = ("2027-01-02T15:00:00.000Z", "regulatory/notices/Liquidity Incentive Program Effective Date 1-2-27.pdf")
+
+
+def folder(*rows, token=""):
+    body = "".join(f"<Contents><Key>{k}</Key><LastModified>{at}</LastModified></Contents>" for at, k in rows)
+    more = f"<NextContinuationToken>{token}</NextContinuationToken>" if token else ""
+    return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            f"<Name>kalshi-public-docs</Name>{more}{body}</ListBucketResult>")
+
+
 class Credits(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pfw-")
@@ -156,6 +167,36 @@ class Programs(unittest.TestCase):
             pfw.check_programs([])
 
 
+class Notices(unittest.TestCase):
+    """The filing starts the $0.01 minimum "upon exchange notice", on or after 12/31."""
+
+    def test_the_amendment_itself_is_quiet(self):
+        self.assertEqual(pfw.check_notices([AMENDMENT, ("2026-12-28T10:00:00.000Z", "regulatory/notices/Fee Schedule.pdf"),
+                                            ("2026-12-28T10:00:00.000Z", "regulatory/notices/Slippage Rules.pdf")]), [])
+
+    def test_a_later_liquidity_document_signals(self):
+        got = pfw.check_notices([START_NOTICE, AMENDMENT])
+        self.assertEqual([(f["check"], f["level"]) for f in got], [("notices", "signal")])
+        self.assertIn("Effective Date 1-2-27.pdf", got[0]["title"])
+        self.assertIn("regulatory/notices/Liquidity%20Incentive%20Program%20Effective", got[0]["detail"])
+        self.assertEqual(len(pfw.check_notices([("2026-12-31T10:00:00.000Z", "regulatory/notices/LIP_notice.pdf")])), 1)
+        # the same name posted again on another day is news again
+        self.assertNotEqual(got[0]["key"], pfw.check_notices([("2027-01-09T00:00:00.000Z", START_NOTICE[1])])[0]["key"])
+
+    def test_every_page_is_read(self):
+        seen = []
+
+        def fetch(url):
+            seen.append(url)
+            return folder(START_NOTICE) if "continuation-token=" in url else folder(AMENDMENT, token="a+/b=")
+        self.assertEqual(pfw.read_notices(fetch), [AMENDMENT, START_NOTICE])
+        self.assertEqual(seen, [pfw.NOTICES_URL, pfw.NOTICES_URL + "&continuation-token=a%2B%2Fb%3D"])
+
+    def test_an_empty_folder_raises(self):
+        with self.assertRaises(ValueError):
+            pfw.check_notices(pfw.read_notices(lambda url: folder()))
+
+
 class Reads(unittest.TestCase):
     def test_bare_text_yaml_is_utf8(self):
         r = mock.Mock(headers={"content-type": "text/yaml"}, content="a — b".encode("utf-8"),
@@ -170,6 +211,8 @@ class Reads(unittest.TestCase):
         def fetch(url):
             if url == pfw.SPEC_URL:
                 raise OSError("429")
+            if url == pfw.NOTICES_URL:
+                return folder(AMENDMENT)
             return rss(FLOOR_ENTRY)
         tmp = tempfile.mkdtemp(prefix="pfw-")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -244,6 +287,8 @@ class Render(unittest.TestCase):
         subject.encode("ascii")
         text.encode("ascii")
         self.assertIn(pfw.PLAN, text)
+        self.assertIn("python payout_floor.py set --at", text)
+        self.assertNotIn("paste", text + html)
         self.assertIn("2 liquidity credit(s) under $1.00", html)
         _, new, _, status = pfw.decide({}, [SIG], {}, {}, T0)
         self.assertIn("1 new sign(s) of the $0.01 minimum (changelog)", pfw.render(new, [], status, {})[0])

@@ -608,6 +608,25 @@ class CounterfactualTests(Base):
         self.assertEqual(fm["cost_7d"]["quoted_to_end"], {"pnl": 0.0, "fills": 0, "rest_avg": 0.0})
         self.assertEqual(fm["size_needed"]["<=2x"], 1)
 
+    def test_a_period_paid_by_the_reward_day_is_no_floor_miss(self):
+        pe = _ts(DAY, 20)
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        self.jsonl(f"selection_snapshot_{rv.utc_dates(DAY)[0]}.jsonl",
+                   [{"ts": iso(_ts(DAY, 18)), "ticker": f"KXQ-1-T{i}", "event_ticker": "KXQ-1",
+                     "decision": "selected", "program_end": iso(pe), "accrued_lifetime": 0.5,
+                     "period_base": 0.0, "period_start": iso(pe - days * 86400)} for i, days in ((1, 7), (2, 1))])
+        self.assertEqual(rv.selection_day(DAY)["floor_misses"]["under_090"], 2)
+        at = datetime.fromtimestamp(pe - 2 * 86400, timezone.utc)
+        with mock.patch.object(rv.payout_floor, "_sw", rv.payout_floor.Switch(at)):
+            fm = rv.selection_day(DAY)["floor_misses"]
+            self.assertEqual((fm["under_090"], fm["paid_by_day"], fm["periods_ending"]), (1, 1, 2))
+            md = rv.render_evidence({"day": DAY.isoformat(), "window_et": ["a", "b"], "generated": 0,
+                                     "counterfactual": {"selection": {
+                                         "decisions": {"selected": {"tickers": 2, "avg_est_day": 1.0}},
+                                         "floor_misses": fm}}})
+            self.assertIn("Payout minimum: $0.01 a market per Reward Day", md)
+            self.assertIn("1 of the market-periods below are under it and count no miss", md)
+
     def test_whole_day_from_every_hourly_scan(self):
         # R-261124-24: the review adds up the day's archived gap scans, each scan
         # standing for the time to the next (<= 2h; the first also since midnight)
@@ -815,7 +834,10 @@ class CoverageDataConfigTests(Base):
         first = rv.snapshot_config(DAY - timedelta(days=1))
         self.assertEqual(first["tracked_files"], 2)
         self.write("extra_allow_series.json", json.dumps({"a": 1, "b": 2}))
+        self.write("payout_floor_switch.json", "{}")         # Kalshi's $0.01 minimum, set or moved
         out = rv.snapshot_config(DAY)
+        self.assertEqual([(c["file"], c["change"]) for c in out["changes"][1:]],
+                         [("payout_floor_switch.json", "added")])
         self.assertEqual(out["changes"][0]["file"], "extra_allow_series.json")
         self.assertIn("+1 keys (b)", out["changes"][0]["change"])
 
