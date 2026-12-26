@@ -161,7 +161,8 @@ for _v in SERIES_TIERS.values():
 # bank step, 14 of the 26 judged projected under $1 ($0.64-0.97). Now every size the scan judges
 # is capped as the tune caps it (cap_for), its tiers read the touch's own price (touch_costs), and
 # a side capped at 0 earns nothing in the model. PVD_SCAN_SIDE_CAPS: scan_cmd passes the group's
-# --side-cap values, in order (the first that matches a side holds it, as in the tune).
+# --side-cap values, in order (the first that matches a side holds it, as in the tune; a market's
+# own TICKER:C:N before any series' or ALL cap, at exactly N).
 SIDE_CAPS = [(s.strip(), float(c), int(float(n))) for s, c, n in (
     p.split(":") for p in os.environ.get("PVD_SCAN_SIDE_CAPS", "").split(",") if p.count(":") == 2)]
 # ...JUDGED AT THE WAVE'S OWN PRICES TOO: a side was "quotable" only at 3-97c and its
@@ -469,11 +470,21 @@ def carry_for(t: str, L: dict, mults: dict, table: dict, cost) -> tuple:
                f"({n} with {how})")
 
 
+def own_cap(t: str, cost):
+    """N where the market's OWN cap (--side-cap TICKER:C:N) holds that side: exactly N, no multiple
+    or $ level moves it (pvd_wave_tune.py, A MARKET'S OWN SIDE CAP); None = none does."""
+    return next((n for s, c, n in SIDE_CAPS if s == t and cost is not None and cost >= c), None)
+
+
 def cap_for(t: str, cost):
     """N where the wave's --side-cap SERIES:C:N holds a side whose touch ties up `cost` c a
-    contract (the first cap that matches, as the tune takes them); None = not capped."""
+    contract (its own TICKER:C:N first, then the first cap that matches, as the tune takes them);
+    None = not capped."""
     if cost is None:
         return None
+    n = own_cap(t, cost)
+    if n is not None:
+        return n
     for s, c, n in SIDE_CAPS:
         if (s in ("ALL", "*") or t.split("-")[0] == s) and cost >= c:
             return n
@@ -1393,6 +1404,8 @@ def score_and_pick(client, cands, L, now, summary):
         ser = t.split("-")[0]
         # the tune's per-side multiples on this market (SIDE_MULTS, COST_MULTS)
         xb, xa = SIDE_MULTS.get(t, (1.0, 1.0))
+        own_b, own_a = own_cap(t, tb_c) is not None, own_cap(t, ta_c) is not None
+        xb, xa = 1.0 if own_b else xb, 1.0 if own_a else xa     # (a market's own cap is exactly N)
         cmb, cma = cost_mult(ser, "bid", tb_c), cost_mult(ser, "ask", ta_c)
 
         def capped(sb, sa):
@@ -1454,6 +1467,10 @@ def score_and_pick(client, cands, L, now, summary):
                     break
         def usd_at(sb, sa):
             return ((sb * tb_c / 100 if ok_b else 0.0) + (sa * ta_c / 100 if ok_a else 0.0))
+
+        def usd_lvl(sb, sa):
+            """usd_at, as the tune's $ levels count it: a side on the market's own cap left out"""
+            return usd_at(0 if own_b else sb, 0 if own_a else sa)
         usd_max, usd_sized = USD_MAX.get(ser), None
         # (HARD $ FILE) the most the tune lets it list at, and the level it lists it AT
         cap_f, cap_lv, lvl_rec = hard_level(t, caps, L.get(t)) if caps else (None, None, None)
@@ -1479,11 +1496,11 @@ def score_and_pick(client, cands, L, now, summary):
             # both in proportion to the level, as the tune sizes a stepped market (a side never
             # under 2, a 0 stays 0). The multiple stays as it was: the tune sizes it to the level.
             sb0, sa0 = size_at(max(mult, 1.0))
-            u0 = usd_at(sb0, sa0)
+            u0 = usd_lvl(sb0, sa0)
             if u0 > 0:
                 f_ = cap_lv / u0
-                sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 else sb0
-                sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 else sa0
+                sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 and not own_b else sb0
+                sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 and not own_a else sa0
                 r, sized, tiered, lvl_ = rate(sb_, sa_), (sb_, sa_), None, cap_lv
                 tried = (sb_, sa_)
                 usd_sized = None
@@ -1494,11 +1511,11 @@ def score_and_pick(client, cands, L, now, summary):
             # 0). Judged and counted there, not at the carried or sized-up size above it; `sized` and
             # the multiple stay as they were (the tune multiplies, then cuts)
             sb0, sa0 = sized or tiered or capped(fb, fa)
-            u0 = usd_at(sb0, sa0)
+            u0 = usd_lvl(sb0, sa0)
             if u0 > cap_f + 1e-9:
                 f_ = cap_f / u0
-                sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 else sb0
-                sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 else sa0
+                sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 and not own_b else sb0
+                sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 and not own_a else sa0
                 r, cut_, cut_from = rate(sb_, sa_), (sb_, sa_), (sb0, sa0, round(u0, 2))
                 tried = (sb_, sa_)
         # (THE BOT'S MARKET $ CAP) last, whatever sized it: judged and counted at no more than the bot

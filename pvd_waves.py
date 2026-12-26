@@ -191,7 +191,8 @@ ARG_NOTES = {
     "--cheap-tiers": "C:X -- a side tying up <= C c a contract rests X x the size (first fit)",
     "--series-tier": "SERIES:SIDE:C:X -- a series' own tier list (restate the low tiers!)",
     "--cost-mult": "SERIES:SIDE:C:M -- that side, while its touch costs <= C c, rests as if its market's multiple were M",
-    "--side-cap": "SERIES or ALL:C:N -- a side tying up >= C c a contract rests N (0 = off: only a closing order)",
+    "--side-cap": "SERIES, ALL or TICKER:C:N -- a side tying up >= C c a contract rests N (0 = off: only a "
+                  "closing order); a TICKER's own goes first and rests exactly N",
     "--twin-block": "N -- in a D/R pair, when one leg holds >= N, the other leg's same-bet side is off (0); "
                     "every other side quotes normally (500 on every wave since 12/06, was 200)",
     "--twin-skip": "T1,T2 (tickers or series) -- the twin block leaves these alone: both sides whatever the twin holds",
@@ -2213,6 +2214,13 @@ def wave_checks(name: str, w: dict, auto: bool = False) -> list:
                     caps.append((float(v.split(":")[1]), int(v.split(":")[2])))
                 except ValueError:
                     pass
+        # a market's own cap (TICKER:C:N), by name: exactly N there, whatever ALL says
+        own = [v.split(":") for v in _vals(tune, "--side-cap") if v.count(":") == 2 and "-" in v.split(":")[0]]
+        if own:
+            small = [t for t, _c, n in own if n.isdigit() and 1 <= int(n) < PROBE_LOT]
+            out.append(((FAIL if auto else WARN) if small else PASS, f"{tag} own side caps",
+                        f"{len(own)} market(s) on their own: " + ", ".join(f"{t} {n} from {c}c" for t, c, n in own)
+                        + (f"; probe-sized: {', '.join(small)}" if small else "")))
         eff = {x: next((n for c, n in caps if c <= x), None) for x in range(90, 100)}
         probe = sorted({n for n in eff.values() if n is not None and 1 <= n < PROBE_LOT})
         if probe:

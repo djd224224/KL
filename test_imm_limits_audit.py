@@ -631,15 +631,42 @@ class TestUsdBasis(unittest.TestCase):
         b, _ = self.ev(e(**step(4500)), [dict(x, ticker=self.T) for x in o(4400)])
         self.assertEqual([f["cap_usd"] for f in b], [2500.0])
 
-    def test_other_entries_and_a_bot_with_no_dollar_cap_stay_in_contracts(self):
-        o = [self.at(order(self.T, "bid", 2.7, 84865), T0 - timedelta(minutes=9))]
-        e = self.entry()
-        rel = dict(e, usd_cap=dict(e["usd_cap"], released=z(T0 - timedelta(minutes=4))))
-        hand = {k: v for k, v in e.items() if k != "usd_cap"}
-        for ent, k in ((rel, {}), (hand, {}), (e, {"usd_cap": 0.0})):
-            b, w = self.ev(ent, o, **k)
-            self.assertEqual(rules(b), [("position_cap", "bid")])
-            self.assertEqual([x for x in w if x["rule"] == "inside_usd_cap"], [])
+    def others(self, written):
+        """The entries the $ cap did not size: one it released, and one it never touched (its
+        write is another tuner stamp)."""
+        e = self.entry(written)
+        return (dict(e, usd_cap=dict(e["usd_cap"], released=z(written))),
+                dict({k: v for k, v in e.items() if k != "usd_cap"}, cheap=f"{z(written)}: touch"))
+
+    def test_every_other_wave_entry_is_judged_in_dollars_too(self):
+        """R-261221-01: 12/21 16:17:01Z, KXRPRESPRIMARY-28VT-TCAR's 80,642 at 2.4c ($1,935),
+        placed 19 s after the write of 45,000 that the run read 50 s later."""
+        wr = T0 - timedelta(seconds=50)
+        o = [self.at(order(self.T, "bid", 2.4, 80642), wr + timedelta(seconds=19))]
+        for ent in self.others(wr):
+            ent = dict(ent, bid_size=45000)
+            b, w = self.ev(ent, o)
+            self.assertEqual((b, [x["rule"] for x in w]), ([], ["inside_usd_cap"]))
+            self.assertIn("$1,935 of its $2,500", w[0]["detail"])
+            # over the dollars it breaches, though the list allows the contracts
+            b, _ = self.ev(dict(ent, bid_size=200000),
+                           [self.at(order(self.T, "bid", 2.4, 130000), wr - timedelta(hours=1))])
+            self.assertEqual([(f["rule"], f["basis"], f["add_usd"]) for f in b], [("position_cap", "usd", 3120.0)])
+            # off, or a bot with no $ cap: contracts
+            for k in ({"usd_basis": False}, {"usd_cap": 0.0}):
+                self.assertEqual(rules(self.ev(ent, o, **k)[0]), [("position_cap", "bid")])
+        self.assertEqual(rules(self.ev(self.entry(), [self.at(order(self.T, "bid", 2.7, 84865),
+                         T0 - timedelta(minutes=9))], usd_cap=0.0)[0]), [("position_cap", "bid")])
+
+    def test_an_old_order_past_a_settled_list_breaches_there(self):
+        # the $ cap's own entries: an order older than the write explains itself while it rests.
+        # Any other: only the list's first 5 minutes do, then the bot has had its cycles
+        for secs, want in ((A.USD_LIST_SETTLED_S - 1, []), (A.USD_LIST_SETTLED_S, [("position_cap", "bid")])):
+            wr = T0 - timedelta(seconds=secs)
+            o = [self.at(order(self.T, "bid", 2.4, 80642), wr - timedelta(minutes=20))]
+            for ent in self.others(wr):
+                self.assertEqual(rules(self.ev(ent, o)[0]), want, secs)
+            self.assertEqual(self.ev(self.entry(wr), o)[0], [])
 
     def test_the_caps_come_from_the_running_bot(self):
         code = {"MARKET_USD_CAP": "2500.0", "MARKET_USD_CAP_SERIES": "{'KXEURUSDEVENT': 6000.0, 'KXINXEVENT': 3000.0}"}
@@ -846,6 +873,34 @@ class TestCheapListWrite(unittest.TestCase):
         # the knob's default: the cheap scan's history beside the status dir
         self.assertEqual(A.resolve_knobs({}, r"C:\x\run-logs\incentive-mm")["cheap_history_file"],
                          os.path.join(r"C:\x\run-logs", "cheap-scan", "list_history.jsonl"))
+
+    def test_a_market_that_just_joined_the_list(self):
+        """R-261223-09: the ordinary book's orders on a market the 18:25Z scan of 12/23 listed,
+        read before the bot's next cycle -- 24 "other side" findings in one run."""
+        new = "KXLOCALELECTION-27CASANDIEGOCOUNCILD5S-GNGU"
+        self.write({self.T: self.entry(10000), new: self.entry(3000, 2)},
+                   [{self.T: self.entry(10000)}, {self.T: self.entry(10000), new: self.entry(3000, 2)}])
+        old = dict(order(new, "ask", 12, 40, "a1"), created="2026-12-12T20:03:07Z")
+        dear = dict(order(new, "bid", 5, 40, "b1"), created="2026-12-12T20:03:07Z")
+        b, w, _ = self.ev([old, dear], grace=0.0)                     # until today: breaches
+        self.assertEqual({f["key"] for f in b}, {f"cheap_book|{new}|ask", f"cheap_book|{new}|bid"})
+        b, w, _ = self.ev([old, dear])
+        self.assertEqual((b, {x["race_rule"] for x in w}, len(w)), ([], {"cheap_book"}, 2))
+        # past the grace, or placed after the write: a breach
+        late = datetime.fromtimestamp(self.W + 120, timezone.utc)
+        self.assertEqual(len(self.ev([old, dear], now=late)[0]), 2)
+        self.assertEqual(len(self.ev([dict(old, created="2026-12-12T20:26:40Z"), dear])[0]), 1)
+        # a market the write left as it was, or one already a cheap book: the finding stands
+        self.write({self.T: self.entry(10000), new: self.entry(3000, 2)},
+                   [{self.T: self.entry(15000), new: self.entry(3000, 2)},
+                    {self.T: self.entry(10000), new: self.entry(3000, 2)}])
+        self.assertEqual([f["key"] for f in self.ev([old])[0]], [f"cheap_book|{new}|ask"])
+        self.write({new: self.entry(3000, 2)}, [{new: self.entry(2000, 2)}, {new: self.entry(3000, 2)}])
+        self.assertEqual([f["key"] for f in self.ev([old])[0]], [f"cheap_book|{new}|ask"])
+        # the switch
+        self.write({new: self.entry(3000, 2)}, [{}, {new: self.entry(3000, 2)}])
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_CHEAP_RACE": "0"}):
+            self.assertEqual(len(self.ev([old])[0]), 1)
 
     def test_the_12_12_20_27_run_is_a_race_not_a_breach(self):
         b, _, _ = self.ev([self.bid()], grace=0.0)                    # until today: a breach
@@ -1490,13 +1545,14 @@ class TestRun(unittest.TestCase):
         with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
             json.dump({"stop": AHEAD, "markets": {"KX-OK": dict(
                 FULL, bid_size=100, ask_size=300,
-                # (the pacer's cut: a usd_cap one is judged in dollars, TestUsdBasis)
                 pace_off={"since": "2026-12-04T12:09:30Z", "pre": {"bid_size": 300},
                           "set": {"bid_size": 100}, "why": "2026-12-04T12:09:30Z: cut"})}}, fh)
         k = FakeKalshi([raw_order("KX-OK", "bid", "0.0500", 300, oid="b")], [])
-        A.run(self.args(), get=k, now=T0, sender=self.sender)
-        A.run(self.args("--write-grace-secs", "0"), get=k, now=T0 + timedelta(seconds=1),
-              sender=self.sender)
+        # (in contracts: in dollars the $15 is inside the cap, TestUsdBasis)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_USD_BASIS": "0"}):
+            A.run(self.args(), get=k, now=T0, sender=self.sender)
+            A.run(self.args("--write-grace-secs", "0"), get=k, now=T0 + timedelta(seconds=1),
+                  sender=self.sender)
         r = self.rows()
         self.assertEqual((r[0]["breaches"], r[0]["warn_rules"], r[0]["write_grace"]),
                          (0, {"write_race": 1}, 120.0))

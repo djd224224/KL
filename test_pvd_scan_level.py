@@ -105,6 +105,20 @@ class HardLevel(unittest.TestCase):
         taken, _s = self.score(pd, MULT_FILE=None)
         self.assertEqual(taken, [])
 
+    def test_a_side_on_the_markets_own_cap_is_out_of_its_level_and_its_cut(self):
+        # TICKER:C:N (Jack 2026-12-26: "Do 2"): the tune sizes the bid to the level as if the ask were off
+        for L, want in ((self.old(), 250000), (None, 100)):        # its $2,500 level; its file's $1 cut (of $2)
+            if L is None:
+                self.caps({"KXFOOPRIMARY": 1})
+            got = []
+            for caps in ([("ALL", 90.01, 0)], [("ALL", 90.01, 0), (T, 50.0, 700)]):
+                taken, _s = self.score(1e6, L=L, SIDE_CAPS=caps, HARD_CUT=True)
+                x = taken[0]
+                got.append(x.get("cut") or x["sized"])
+            self.assertEqual((got[0][1], got[1][1]), (0, 700), got)
+            self.assertEqual(got[0][0], got[1][0], got)
+            self.assertEqual(got[1][0], want)                                  # (1c bids)
+
     def test_a_stepped_market_is_judged_at_its_level(self):
         # $2,500 from x1 (3,000 / 300, $324): x 2500/324 -> 23,148 / 2,314 ($2,499.20)
         sized = (23148, 2314)

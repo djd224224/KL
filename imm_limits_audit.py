@@ -34,8 +34,8 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
   side_off      a live wave entry's side sized 0 is OFF: that side closes only.
   position_cap  a live wave entry: position + resting bids <= bid_size x k, and
                 -position + resting asks <= ask_size x k, where
-                k = max_position / max(size, bid_size, ask_size). An entry the wave tuner's
-                $ cap sized is judged in dollars instead (DOLLAR BASIS below).
+                k = max_position / max(size, bid_size, ask_size); first in dollars, against
+                the bot's $ cap on the market (DOLLAR BASIS below).
   cheap_book    a live cheap-side book: its own side at its px or cheaper -- a whole-cent
                 px on a sub-penny book may move up inside its own cent (under px + 1c)
                 keeping the entry's dollars, (position + resting) x price <= size x px --
@@ -105,6 +105,12 @@ cheap_book size finding is a write_race WARNING under WRITE RACE's tests: (1) th
 under the grace after the write, (2) every order on the side was placed at or before it,
 (3) where list_history gives the entry it replaced, the same finding clears at that entry.
 An entry the newest write left as it was has no write stamp: its findings stand.
+A MARKET THAT JUST JOINED THE LIST (review R-261223-09; Jack 2026-12-26: "1,2,3"). The scan
+lists markets the ordinary book already quotes, and until the bot's next cycle that book's
+two-sided orders still rest: on 12/23 24 KXLOCALELECTION names joined at the 18:25Z scan,
+their asks were from 18:03Z, and the 18:27:01Z run read every one as "the other side of a
+cheap-side book"; the bot took them as cheap books at 18:27:34Z. The race was judged on size
+findings only; it now covers a side or price finding too, under the same three tests.
 BOTH TRIALS' LISTS TOO (2026-12-15, of 4 "breach confirmed" emails overnight 12/14-15, 3 of
 them this): ca_ft_trial.py writes run-logs/<its trial>/list_history.jsonl the same way, and
 until now the trial lists merged in with no write stamp at all, so every finding on one stood
@@ -143,7 +149,19 @@ advance and count_day_sightings (which reproduce what the live audit confirmed):
 alone first confirm it at 13:07Z, on 8 keys; with this test at 05:17Z, on 163 (206 before);
 12/18's 37 and 12/19's 2 go to none. Swept (age 0-1,800 s, after 0-300 s): 900 s keeps 120 of
 the 163 and 1,800 s 100, first at 05:42Z; 120 s adds 6-7; after 0 or 120 s reads the same at
-300 s. Any other entry (no "usd_cap", or a released one) keeps the contract test. The caps
+300 s.
+EVERY WAVE ENTRY (review R-261221-01; Jack 2026-12-26: "1,2,3"). Until then an entry with no
+"usd_cap", or a released one, kept the contract test alone, though the bot's $ cap holds every
+market it quotes. 12/21's one confirmed breach was that: KXRPRESPRIMARY-28VT-TCAR rested
+80,642 at 2.4c ($1,935 of its $2,500) 50 s after the tuner's cheap pass wrote 45,000, and
+again at 22:02Z, 52 s after a write. So the dollars now judge every wave entry, and past its
+contract number inside them it is the same warning while the list is under USD_LIST_SETTLED_S
+old. The older-order half of the test stays with the entries the $ cap sized: on any other a
+bot past 5 minutes has had its cycles, and a bigger order left resting is a breach. (An
+entry with no size stamp reads as written at the file's mtime, so the tuner's 15-minute
+rewrite explains it on one run in three; the other two still confirm a breach.) Replayed on
+the recorded findings of 12/18-12/26 (420 judged in contracts): 417 become warnings, 3 stand,
+none of them confirmed; 12/17's two bots still leave 800+ standing. The caps
 are the running bot's (its config_history row: code:MARKET_USD_CAP, code:MARKET_USD_CAP_SERIES,
 code:MARKET_USD_CAP_NEAR_SERIES), else its IMM_ env, else the $2,500 default with no series cap (stricter). A bot running
 with no $ cap (0) is judged in contracts. IMM_LIMITS_AUDIT_USD_BASIS=0 turns this off.
@@ -716,15 +734,17 @@ def adding_usd(bids: List[dict], asks: List[dict], pos: float) -> float:
 
 def list_timing_explains(w: dict, os_: List[dict], now_ts: float) -> bool:
     """DOLLAR BASIS: True when the bot may rest other contracts than the list now says because
-    of when the list was written: under USD_LIST_SETTLED_S ago, or an order on the side was
-    placed before that write or within USD_PLACED_AFTER_S of it (the bot had not read it yet).
-    False with no write time, or an order whose time can't be read."""
+    of when the list was written: under USD_LIST_SETTLED_S ago, or, on an entry the wave
+    tuner's $ cap sized, an order on the side was placed before that write or within
+    USD_PLACED_AFTER_S of it (the bot had not read it yet). False with no write time, or an
+    order whose time can't be read."""
     wts = w.get("written")
     made = [parse_iso_utc(o.get("created")) for o in os_]
     if wts is None or any(d is None for d in made):
         return False
     return (now_ts - wts < USD_LIST_SETTLED_S
-            or any(d.timestamp() <= wts + USD_PLACED_AFTER_S for d in made))
+            or bool(w.get("usd_sized"))
+            and any(d.timestamp() <= wts + USD_PLACED_AFTER_S for d in made))
 
 
 def load_wave_list(doc: Optional[dict], k: Dict[str, Any], file_mtime: Optional[float] = None
@@ -1211,8 +1231,9 @@ def write_races(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any],
     at_pre: Dict[Tuple[str, bool], set] = {}
     for f in breaches:
         t, side = f["ticker"], f["side"]
-        # CHEAP LIST WRITE: a cheap-side book's size, its list rewritten the same way
-        cheap = (f["rule"] == "cheap_book" and side in ("bid_size", "ask_size")
+        # CHEAP LIST WRITE: a cheap-side book's size, price or other side, its list rewritten
+        # the same way (or the market new to it)
+        cheap = (f["rule"] == "cheap_book" and side in ("bid_size", "ask_size", "bid", "ask")
                  and bool(cfg.get("cheap_race", True)))
         w = (cfg["cheap"].get(t) if cheap else cfg["waves"].get(t)) or {}
         wts = w.get("written")
@@ -1220,7 +1241,7 @@ def write_races(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any],
                 or wts is None or not 0 <= now_ts - wts < grace):
             keep.append(f)
             continue
-        os_ = by_t[t][side[:-5] if cheap else side]
+        os_ = by_t[t][side[:-5] if side.endswith("_size") else side]
         made = [parse_iso_utc(o.get("created")) for o in os_]
         if not os_ or any(d is None or d.timestamp() > wts for d in made):
             keep.append(f)                   # an order placed after the write still breaches
@@ -1392,7 +1413,7 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
             # ask_size x k)
             kk = w["max_pos"] / max(w["size"], w["bsize"], w["asize"], 1)
             # DOLLAR BASIS: the market's adding dollars against what the bot allows it
-            ucap = usd_cap_now(t, w, k) if k.get("usd_basis") and w.get("usd_sized") else 0.0
+            ucap = usd_cap_now(t, w, k) if k.get("usd_basis") else 0.0
             uadd = adding_usd(bids, asks, pos) if ucap > 0 else 0.0
             umax = ucap * (1.0 + USD_TOL_FRAC + band(allo)) + USD_TOL
             uover = ucap > 0 and uadd > umax
