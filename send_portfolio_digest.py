@@ -546,6 +546,7 @@ def estimate_unpaid_rewards(client, now_utc):
         if KL_DIR not in sys.path:
             sys.path.append(KL_DIR)     # the script's own dir wins
         import imm_reward_recon as rr
+        rr.payout_floor.load(rr.STATUS_DIR)     # $1.00, or $0.01 a day once it is in force
         est = rr.unpaid_estimate(client, now_utc)
         log(f"unpaid rewards (est.): ${est['total']:,.2f} = model "
             f"${est['raw']:,.2f} on {est['market_periods']} market-periods, "

@@ -80,6 +80,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_logfiles  # noqa: E402
+import payout_floor  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 STATUS_DIR = os.environ.get("IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
@@ -1079,9 +1080,10 @@ def floor_view(by_night: Dict[str, Dict[date, float]], reads: List[tuple], day: 
                window: Tuple[str, str], until_ts: float, now: datetime) -> dict:
     """Each market-period's modelled accrual against FLOOR_USD. A night counts
     in the period covering its window's start. open: periods still running
-    (past $1 so far, on pace = what's left of the period's nights accruing
-    like tonight gets there); closed: periods over (reached $1, and the
-    accrual in the ones that didn't -- Kalshi pays nothing there)."""
+    (past the minimum so far, on pace = what's left of the period's nights accruing
+    like tonight gets there); closed: periods over (reached it, and the
+    accrual in the ones that didn't -- Kalshi pays nothing there). A period under
+    Kalshi's $0.01 minimum (payout_floor.py) is held against that instead."""
     op = {"mkts": 0, "past": 0, "on_pace": 0, "ends": Counter()}
     cl = {"n": 0, "past": 0, "under_usd": 0.0}
     unknown = 0.0
@@ -1097,19 +1099,20 @@ def floor_view(by_night: Dict[str, Dict[date, float]], reads: List[tuple], day: 
             else:
                 per[w] += est
         for w, acc in per.items():
+            least = payout_floor.floor_of(w[0], FLOOR_USD, min(w[1], now_ts))
             if w[1] <= now_ts:
                 cl["n"] += 1
-                if acc >= FLOOR_USD:
+                if acc >= least:
                     cl["past"] += 1
                 else:
                     cl["under_usd"] += acc
                 continue
             op["mkts"] += 1
             op["ends"][w[1]] += 1
-            if acc >= FLOOR_USD:
+            if acc >= least:
                 op["past"] += 1
             elif nights.get(day, 0.0) > 0 and \
-                    acc + nights[day] * nights_left_in(w[1], until_ts, day, window) >= FLOOR_USD:
+                    acc + nights[day] * nights_left_in(w[1], until_ts, day, window) >= least:
                 op["on_pace"] += 1
     return {"open": op, "closed": cl, "unknown_usd": unknown}
 
@@ -1152,16 +1155,20 @@ def _expected_cell(s: str) -> str:
     return f"{usd(net)} net" + _small(f"rewards {usd(rew, False)}; {ev} tape event{'s' if ev != 1 else ''}")
 
 
+def _min_word() -> str:
+    return "its minimum" if payout_floor.current() else "$1"
+
+
 def _floor_cell(fv: dict) -> str:
     op, cl = fv["open"], fv["closed"]
     parts = []
     if op["mkts"]:
-        s = f"{op['past']}/{op['mkts']} past $1" + (f", {op['on_pace']} on pace" if op["on_pace"] else "")
+        s = f"{op['past']}/{op['mkts']} past {_min_word()}" + (f", {op['on_pace']} on pace" if op["on_pace"] else "")
         end = max(op["ends"], key=lambda k: op["ends"][k])
         parts.append(s + _small(f"period ends {_et(end)} ET"))
     if cl["n"]:
-        parts.append(f"closed: {cl['past']}/{cl['n']} reached $1"
-                     + (_small(f"{usd(cl['under_usd'], False)} under $1, unpaid") if cl["under_usd"] > 0.005 else ""))
+        parts.append(f"closed: {cl['past']}/{cl['n']} reached {_min_word()}"
+                     + (_small(f"{usd(cl['under_usd'], False)} under {_min_word()}, unpaid") if cl["under_usd"] > 0.005 else ""))
     if fv["unknown_usd"] > 0.005:
         parts.append(f"period unknown for {usd(fv['unknown_usd'], False)}")
     return "<br>".join(parts) if parts else "-"
@@ -1466,10 +1473,12 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
         h.append(f'<p style="margin:0 0 10px 0;font-size:13px">{_html.escape(prev_sentence(prev))}</p>')
     if fam_floor:
         h.append(f'<p style="margin:0 0 10px 0;font-size:13px">Payout floor (modelled: Kalshi pays a '
-                 f'market\'s period only once it accrues $1): in the periods still open, '
-                 f'{fam_floor["open_past"]} of {fam_floor["open_mkts"]} quoted markets are past $1 and '
+                 f'market\'s period only once it accrues $1'
+                 + (', or its Reward Day at $0.01 under the new rule' if payout_floor.current() else '')
+                 + f'): in the periods still open, '
+                 f'{fam_floor["open_past"]} of {fam_floor["open_mkts"]} quoted markets are past {_min_word()} and '
                  f'{fam_floor["on_pace"]} more are on pace. Periods closed since the start: '
-                 f'{fam_floor["closed_past"]} of {fam_floor["closed"]} reached $1'
+                 f'{fam_floor["closed_past"]} of {fam_floor["closed"]} reached {_min_word()}'
                  + (f'; {usd(fam_floor["under_usd"], False)} of the modelled rewards sat in the rest '
                     f'(unpaid)' if fam_floor["under_usd"] > 0.005 else "")
                  + ('' if programs is not None else
@@ -1603,7 +1612,7 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
              '<p style="font-size:13px">None fired (no fill pause, halt or sweep trip).</p>')
     h.append(f'<p style="margin:12px 0 0 0;color:{MUTED};font-size:12px">Rewards are the bot\'s '
              f'model (cycle log est_frac x pool, capped 900 s per gap), not Kalshi\'s credit; the payout '
-             f'floor holds each market\'s accrual in a reward period against $1, and "on pace" assumes the '
+             f'floor holds each market\'s accrual in a reward period against {_min_word()}, and "on pace" assumes the '
              f'period\'s remaining nights accrue like tonight. Trading is every family fill marked to '
              f'Kalshi\'s last trade (100/0 once settled), before fees. "Expected" is what each series was '
              f'expected to make a night when it went live: for the series added 11/27, the night tape test, '
@@ -1695,6 +1704,7 @@ def main(argv: Optional[list] = None, now: Optional[datetime] = None) -> int:
                   f"nothing to send")
             return 0
     os.makedirs(OUT_DIR, exist_ok=True)
+    payout_floor.load(STATUS_DIR)
     series = [s.strip() for s in a.series.split(",") if s.strip()] or None
     marker = os.path.join(OUT_DIR, f"sent_{day.isoformat()}.marker")
     if os.path.exists(marker) and not (a.force or a.dry or a.test or series):

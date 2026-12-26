@@ -81,6 +81,7 @@ from datetime import datetime, timedelta, timezone
 # imm_log_retention.py (R-261124-03): list and open them through imm_logfiles,
 # or a compressed day silently drops out of every estimate.
 import imm_logfiles  # noqa: E402
+import payout_floor  # noqa: E402
 
 STATUS_DIR = os.environ.get(
     "IMM_STATUS_DIR",
@@ -109,6 +110,8 @@ IMM_INCEPTION = "2026-07-12"
 # low on temp" style conclusion drawn across this boundary is an artifact.
 AMENDMENT_CUTOVER = "2026-08-01T19:13"
 # Kalshi pays nothing below this per market per program period (measured).
+# A period the $0.01 minimum covers (payout_floor.py, dormant until Kalshi's
+# date is set) is floored by the Reward Day instead: payout_floor.pay_units.
 PAYOUT_FLOOR = 1.00
 
 TITLE_RE = re.compile(r"^(?:Liquidity|Volume) Incentive for (?:event|market)\s+(.+?)\s*$")
@@ -526,14 +529,22 @@ def split_by_period(hours, periods):
 def floored_accrual(total, hours, periods, floor=PAYOUT_FLOOR):
     """(what Kalshi would pay, paid market-periods, per-period accruals,
     accrual outside any period) for one market's modelled accrual: the floor
-    per PROGRAM PERIOD. Without periods or hourly data the whole accrual is
+    per PROGRAM PERIOD, and per Reward Day (24 h from the period's start, each
+    rounded down to the cent) in a period under the $0.01 minimum; the paid
+    count is then of days. Without periods or hourly data the whole accrual is
     one period (the lifetime test). Accrual that falls in no known period (a
     gap in the program metadata) is floored as one more period of its own."""
     if not FLOOR_PER_PERIOD or not periods or not hours:
         return (total if total >= floor else 0.0), (1 if total >= floor else 0), [total], 0.0
-    per, outside = split_by_period(hours, periods)
-    paid = sum(a for a in per if a >= floor)
-    n = sum(1 for a in per if a >= floor)
+    units = payout_floor.pay_units(periods, floor)
+    accs, outside = split_by_period(hours, [(a, b) for _i, a, b, _f, _d in units])
+    per, paid, n = [0.0] * len(periods), 0.0, 0
+    for (i, _a, _b, least, daily), acc in zip(units, accs):
+        per[i] += acc
+        got = payout_floor.paid(acc, least, daily)
+        if got >= least:
+            paid += got
+            n += 1
     if outside >= floor:
         paid += outside
         n += 1
@@ -917,6 +928,11 @@ def _cache_periods(prog):
     return []
 
 
+# Kalshi pays a Reward Day "no later than 1 day after" it ends (the 2026-12-15
+# filing); read only for periods under the $0.01 minimum.
+DAILY_PAID_SECS = 86400.0
+
+
 def unpaid_estimate(client, now_utc=None, calib=None, hourly=None):
     """Liquidity reward the IMM has EARNED that Kalshi has not yet credited,
     modelled: the per-period floored accrual (floored_accrual's rule: $1.00
@@ -933,7 +949,9 @@ def unpaid_estimate(client, now_utc=None, calib=None, hourly=None):
     paid flag is current (capped UNPAID_LOOKBACK_MAX_DAYS before `since`).
     A period flagged paid_out is skipped, and
     accrual in no known period is not counted. A running period under $1 so
-    far counts nothing yet (the floor as it stands now). Covers the IMM's own
+    far counts nothing yet (the floor as it stands now). In a period under the
+    $0.01 minimum (payout_floor.py) each Reward Day stands alone, and one that
+    ended DAILY_PAID_SECS ago is in the cash already. Covers the IMM's own
     accrual only (the cycle logs), ~97% of the account's credits.
 
     Returns {"total", "raw", "market_periods", "markets", "since" (iso),
@@ -998,13 +1016,16 @@ def unpaid_estimate(client, now_utc=None, calib=None, hourly=None):
         hours = hourly.get(t)
         if not hours:
             continue
-        bounds = [(_ts(a), _ts(b)) for a, b, _p in merged]
-        per, _outside = split_by_period(hours, bounds)
+        units = payout_floor.pay_units([(_ts(a), _ts(b)) for a, b, _p in merged],
+                                       PAYOUT_FLOOR)
+        accs, _outside = split_by_period(hours, [(a, b) for _i, a, b, _f, _d in units])
         amt, n = 0.0, 0
-        for (_a, b, paid), acc in zip(merged, per):
-            if paid or (_ts(b) or 0.0) < since_ts or acc < PAYOUT_FLOOR:
+        for (i, _a, b, least, daily), acc in zip(units, accs):
+            due_since = now_ts - DAILY_PAID_SECS if daily else since_ts
+            got = payout_floor.paid(acc, least, daily)
+            if merged[i][2] or b < due_since or got < least:
                 continue
-            amt += acc
+            amt += got
             n += 1
         if not n:
             continue
@@ -1293,6 +1314,9 @@ def write_calibration(summary, rows, ledger):
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "imm_inception": IMM_INCEPTION,
         "payout_floor": PAYOUT_FLOOR,
+        # when the $0.01 minimum took over (payout_floor.py), or None
+        "payout_floor_new_from": (payout_floor.current().effective.isoformat()
+                                  if payout_floor.current() else None),
         # the ledger's reach: no settled figure here covers a program that
         # ended after settled_cutoff (CREDIT_LAG_DAYS before the last credit)
         "ledger_through": max((r[0] for r in ledger), default=None),
@@ -1357,6 +1381,7 @@ def main(argv=None):
     ap.add_argument("--no-write", action="store_true",
                     help="do not update reward_calibration.json")
     args = ap.parse_args(argv)
+    payout_floor.load(STATUS_DIR)
 
     if args.statement:
         rows, bad = parse_statement(args.statement)

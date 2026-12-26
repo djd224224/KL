@@ -496,6 +496,7 @@ def run(dry_run: bool = False, now: Optional[datetime] = None) -> dict:
     now = now or datetime.now(timezone.utc)
     imm.load_file_event_overrides()
     imm.load_extra_allow_series()
+    imm.load_payout_floor()
     cache = load_json(CACHE_PATH, {})
     prev = load_json(PICKS_PATH, {})
     incumbents = {str(p.get("event")) for p in (prev.get("picks") or [])}
@@ -658,8 +659,10 @@ def run(dry_run: bool = False, now: Optional[datetime] = None) -> dict:
                 day *= WINDOW_HAIRCUT
             # the bot's own entry bar on the projection over the market's
             # whole quotable window (it would not admit the market otherwise)
-            proj = meta.floor_dollars_per_day * imm._quotable_days(meta, now)
-            if proj < imm.floor_bar_dollars(meta.series, False):
+            qdays = imm._quotable_days(meta, now)
+            proj = meta.floor_dollars_per_day * qdays
+            if proj < imm.period_floor_bar(meta.series, False, meta.event_ticker,
+                                           meta.program_start, qdays, now):
                 why_m["payout floor"] = why_m.get("payout floor", 0) + 1
                 continue
             reward += day

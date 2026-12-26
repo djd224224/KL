@@ -295,7 +295,8 @@ def reload_allowance(imm) -> None:
                  "load_mention_auto_series", "load_politics_auto_series",
                  "load_election_dates_extra",
                  "load_awards_dates_extra", "load_astest_picks",
-                 "load_info_risk"):              # the gate's holds (info_holds, 2026-12-10)
+                 "load_info_risk",               # the gate's holds (info_holds, 2026-12-10)
+                 "load_payout_floor"):           # the entry bar under Kalshi's $0.01 minimum
         fn = getattr(imm, name, None)
         if fn is not None:
             try:
@@ -358,6 +359,8 @@ def score_market(bot, imm, build_meta, t: str, info: dict, m: dict,
     if why:
         out["screen"] = str(why)
         return out
+    out["bar"] = float(imm.period_floor_bar(meta.series, False, meta.event_ticker, meta.program_start,
+                                            out["days"], now))
     if not read_book:
         out["skipped"] = True
         return out
@@ -380,23 +383,23 @@ def score_market(bot, imm, build_meta, t: str, info: dict, m: dict,
 def roll_up(markets: List[dict], top_n: int, bar: float, mults=MULTS) -> dict:
     """A series' figures from its scored markets: per mult the $/day, the $
     over the rest of the programs and how many markets clear the payout bar
-    -- the top_n best of each event when the bot caps it (0 = uncapped)."""
+    (a market's own "bar", else `bar`) -- the top_n best of each event when the bot caps it (0 = uncapped)."""
     out = {"quotable": sum(1 for x in markets if not x["screen"] and not x.get("unreadable")),
            "screens": Counter(x["screen"] for x in markets if x["screen"]),
            "unreadable": sum(1 for x in markets if x.get("unreadable"))}
     for mult in mults:
-        by_ev: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+        by_ev: Dict[str, List[Tuple[float, float, float]]] = defaultdict(list)
         for x in markets:
             if mult in x["est"]:
-                by_ev[x["ev"]].append((x["est"][mult], x["days"]))
+                by_ev[x["ev"]].append((x["est"][mult], x["days"], x.get("bar", bar)))
         day = total = 0.0
         clear = 0
         for vals in by_ev.values():
             vals.sort(reverse=True)
-            for v, d in (vals[:top_n] if top_n > 0 else vals):
+            for v, d, need in (vals[:top_n] if top_n > 0 else vals):
                 day += v
                 total += v * d
-                clear += int(v * d >= bar)
+                clear += int(v * d >= need)
         k = f"x{mult:g}"
         out[k], out[k + "_total"], out[k + "_bar"] = round(day, 2), round(total, 2), clear
     return out

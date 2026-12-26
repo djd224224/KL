@@ -464,6 +464,23 @@ class TestNightFamily(_Base):
         self.assertIn("1/3 past $1, 1 on pace", cell)
         self.assertIn("closed: 0/1 reached $1", cell)
 
+    def test_a_period_under_the_one_cent_minimum_is_held_against_that(self):
+        w = ("00:00", "07:00")
+        n1, n6 = date(2027, 1, 1), date(2027, 1, 6)
+        old = (utc(2026, 12, 30, 5).timestamp(), utc(2027, 1, 4, 5).timestamp())
+        new = (utc(2027, 1, 5, 5).timestamp(), utc(2027, 1, 12, 5).timestamp())
+        by_night = {"M-A": {n1: 0.3, n6: 0.3}}
+        reads = [(utc(2027, 1, 1, 13).timestamp(), {"M-A": old}), (utc(2027, 1, 6, 13).timestamp(), {"M-A": new})]
+        look = lambda: mr.floor_view(by_night, reads, n6, w, utc(2027, 1, 7, 5).timestamp(), utc(2027, 1, 6, 13))
+        fv = look()
+        self.assertEqual((fv["open"]["past"], fv["closed"]["past"]), (0, 0))
+        self.assertIn("past $1", mr._floor_cell(fv))
+        with mock.patch.object(mr.payout_floor, "_sw", mr.payout_floor.Switch(utc(2027, 1, 5, 5))):
+            fv = look()
+            self.assertEqual((fv["open"]["mkts"], fv["open"]["past"]), (1, 1))
+            self.assertEqual((fv["closed"]["n"], fv["closed"]["past"]), (1, 0))      # its period had $1.00
+            self.assertIn("1/1 past its minimum", mr._floor_cell(fv))
+
     def test_program_reads_are_kept_for_later_runs(self):
         self.assertEqual(mr.program_reads(self.now, None), [])
         mr.keep_programs(self.now, self.programs)

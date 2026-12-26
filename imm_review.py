@@ -91,6 +91,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 # Day files older than 35 days are .gz (imm_log_retention, R-261124-03): a
 # re-run for an old day finds and opens them through imm_logfiles.
 import imm_logfiles  # noqa: E402
+import payout_floor  # noqa: E402
 
 try:
     from zoneinfo import ZoneInfo
@@ -3556,8 +3557,11 @@ def selection_day(day: date, latest: Optional[dict] = None) -> dict:
     n = max(len(snaps), 1)
     decisions = {k: {"tickers": len(v["tickers"]), "avg_est_day": round(v["est"] / n, 2)}
                  for k, v in sorted(by_dec.items(), key=lambda kv: -kv[1]["est"])}
-    under, near = [], []
+    under, near, by_day = [], [], 0
     for t, r in last_row.items():
+        if payout_floor.is_new(r.get("period_start"), r.get("program_end")):
+            by_day += 1                          # paid by the Reward Day at $0.01: no $1 to miss
+            continue
         banked = _f(r.get("accrued_lifetime")) - _f(r.get("period_base"))
         if 0.0 < banked < 0.9:
             under.append((t, round(banked, 3)))
@@ -3565,7 +3569,7 @@ def selection_day(day: date, latest: Optional[dict] = None) -> dict:
             near.append((t, round(banked, 3)))
     under.sort(key=lambda x: -x[1])
     by_series = Counter(series_of(t) for t, _ in under)
-    fm = {"periods_ending": len(last_row),
+    fm = {"periods_ending": len(last_row), "paid_by_day": by_day,
           "under_090": len(under),
           "under_090_modelled": round(sum(b for _, b in under), 2),
           "near_090_100": len(near),
@@ -5333,7 +5337,7 @@ def sec_data(day: date) -> dict:
 CONFIG_INCLUDE = re.compile(
     r"(^HALT|^UNWIND|_stop\.(txt|json)$|dates_extra|_series\.json$|^cheap_side_books\.json$|"
     r"^env_overrides\.txt$|^event_start_overrides|verdicts|_gate\.json$|"
-    r"^release_calendar_found\.json$|^astest_picks\.json$|^post_vote_dead_books\.json$|"
+    r"^payout_floor_switch\.json$|^release_calendar_found\.json$|^astest_picks\.json$|^post_vote_dead_books\.json$|"
     r"freeze|frozen|blocklist|allow)", re.I)
 CONFIG_SKIP = re.compile(r"^daily_series\.json$|\.tmp$")
 CONFIG_MAX_BYTES = 16_000_000
@@ -13717,6 +13721,9 @@ def _ev_counterfactual(ev: dict, a) -> None:
             a("Top cut candidates: " + "; ".join(f"{x['event']} ({x['decision']}) {usd(x['avg_est_day'], False)}"
                                                  for x in sel["top_cut"][:10]))
         fm = sel.get("floor_misses") or {}
+        if payout_floor.current():
+            a(f"{payout_floor.describe()[0].upper() + payout_floor.describe()[1:]}. {fm.get('paid_by_day')} of the "
+              f"market-periods below are under it and count no miss.")
         a(f"Floor misses: of {fm.get('periods_ending')} market-periods ending in the day, {fm.get('under_090')} closed "
           f"under $0.90 of modelled accrual ({usd(fm.get('under_090_modelled'), False)} earned nothing) and "
           f"{fm.get('near_090_100')} at $0.90-1.00 ({usd(fm.get('near_modelled'), False)}; paid/est ~1.1 may still clear). "
@@ -15784,6 +15791,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     a = ap.parse_args(argv)
 
     if a.cmd == "collect":
+        payout_floor.load(STATUS_DIR)
         day = _day_arg(a.day)
         ev = collect(day, bootstrap_days=a.bootstrap_days,
                      only=[x.strip() for x in a.only.split(",")] if a.only else None)

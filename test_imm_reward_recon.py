@@ -15,7 +15,7 @@ import json
 import tempfile
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -378,6 +378,58 @@ class TestUnpaidEstimate(unittest.TestCase):
             est = self._run()
         # 00:00 ET Sep 26 -> CCC's period (ended 9/26 23:00Z) now counts
         self.assertAlmostEqual(est["raw"], 14.70)
+
+
+class TestOneCentMinimum(unittest.TestCase):
+    """Kalshi's 2026-12-15 filing: a period under the $0.01 minimum is scored, floored and paid by
+    the Reward Day (payout_floor.py; dormant until its date is set)."""
+
+    AT = datetime(2027, 1, 5, 5, 0, tzinfo=timezone.utc)
+
+    def _on(self, **kw):
+        p = mock.patch.object(rec.payout_floor, "_sw", rec.payout_floor.Switch(self.AT, **kw))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _hour(self, days):
+        return _h((self.AT + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def _periods(self, *spans):
+        t0 = self.AT.timestamp()
+        return [(t0 + a * 86400.0, t0 + b * 86400.0) for a, b in spans]
+
+    def test_each_reward_day_is_floored_and_rounded_by_itself(self):
+        hours = {self._hour(-2): 0.40, self._hour(0.5): 0.309, self._hour(1.5): 0.008, self._hour(2.5): 0.25}
+        periods = self._periods((-3, 0), (0, 3))
+        total = sum(hours.values())
+        self.assertEqual(rec.floored_accrual(total, hours, periods)[:2], (0.0, 0))      # today's rule
+        self._on()
+        paid, n, per, out = rec.floored_accrual(total, hours, periods)
+        self.assertAlmostEqual(paid, 0.30 + 0.25)          # the earlier period still needs $1.00
+        self.assertEqual((n, len(per), out), (2, 2, 0.0))
+        self.assertAlmostEqual(per[1], 0.567)
+
+    def test_only_the_last_reward_days_are_still_unpaid(self):
+        end = (self.AT + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        start = self.AT.strftime("%Y-%m-%dT%H:%M:%SZ")
+        hourly = {"KXDAY-27JAN12-T1": {self._hour(0.5): 0.50, self._hour(1.4): 0.40,
+                                       self._hour(2.5): 0.30, self._hour(3.2): 0.20}}
+
+        def run():
+            with mock.patch.object(rec, "load_programs", return_value={}), \
+                    mock.patch.object(rec, "PROGRAM_CACHE", os.path.join(
+                        tempfile.gettempdir(), "no_such_program_cache.json")):
+                return rec.unpaid_estimate(
+                    _FakePrograms({"active": [[_prog("KXDAY-27JAN12-T1", start, end)]],
+                                   "closed": [[]], "settled": [[]]}),
+                    now_utc=self.AT + timedelta(days=3.5),
+                    calib={"post_amendment": {"realization_factor": 1.0, "by_family": {}}}, hourly=hourly)
+        est = run()
+        self.assertAlmostEqual(est["raw"], 1.40)           # one period of $1.40, unpaid to its end
+        self._on()
+        est = run()
+        self.assertAlmostEqual(est["raw"], 0.50)           # the two ended over a day ago are cash
+        self.assertEqual((est["market_periods"], est["markets"]), (2, 1))
 
 
 class TestUnpaidPaidFlags(unittest.TestCase):

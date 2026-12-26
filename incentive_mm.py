@@ -139,6 +139,7 @@ import imm_account
 import imm_low_risk
 import imm_sibling
 import imm_single_instance
+import payout_floor
 from KalshiClientsBaseV2ApiKey_FIXED import ExchangeClient, HttpError
 import KalshiClientsBaseV2ApiKey_FIXED as _kalshi_client_mod   # its 429 counter
 
@@ -3155,6 +3156,22 @@ def floor_bar_dollars(series: str, banked: bool) -> float:
     if EXIT_FLOOR_IS_PAYOUT and banked:
         return PAYOUT_FLOOR_DOLLARS
     return series_min_est_total(series)
+
+
+def period_floor_bar(series: str, banked: bool, event: str = "", start=None,
+                     qdays: float = 1.0, now_utc: Optional[datetime] = None) -> float:
+    """floor_bar_dollars for a program period that began at `start`: the same bar, until
+    Kalshi's $0.01 minimum covers that period (payout_floor.py; dormant with no date set).
+    Then a member, or a market with anything banked, needs $0.01, and a fresh candidate
+    $0.20 a day over its `qdays` left (Jack 2026-12-10: "Yes, flat $0.20"), except the half
+    of the events that keep today's bar for the first 14 days."""
+    bar = floor_bar_dollars(series, banked)
+    if bar <= 0 or not payout_floor.is_new(start, now_utc):
+        return bar
+    if EXIT_FLOOR_IS_PAYOUT and banked:
+        return payout_floor.NEW_FLOOR
+    rate = payout_floor.entry_rate(event, start, now_utc)
+    return bar if rate is None else max(rate * qdays, payout_floor.NEW_FLOOR)
 
 
 def near_cliff_ok(accrued: float, projected_total: float) -> bool:
@@ -18035,6 +18052,19 @@ def new_family_lead_ok(ticker: str, now_ts: Optional[float] = None,
     return False
 
 
+def load_payout_floor(tag: str = "[IMM]") -> bool:
+    """Read the $0.01 minimum's date (payout_floor.py) when its file changed; True, and a
+    log line, when the rule in force did. A file that will not read says so once."""
+    was = payout_floor.error
+    changed = payout_floor.load(STATUS_DIR)
+    if changed:
+        log(f"{tag} {payout_floor.describe()}")
+    elif payout_floor.error and payout_floor.error != was:
+        log(f"{tag} ! {payout_floor.FILE} not read ({payout_floor.error}); still "
+            f"{payout_floor.describe()}")
+    return changed
+
+
 def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
                      tag: str = "[IMM]") -> None:
     """Every file the bot hot-reloads, in its order: the call-time overrides
@@ -18060,6 +18090,7 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_nfl_auto_series()        # NFL auto families (2026-10-12)
     load_league_auto_series()     # NBA / WNBA / MLB auto families (2026-10-15)
     load_awards_extra_series()    # awards by Kalshi tag (2026-10-12)
+    load_payout_floor(tag)        # the $0.01 minimum's date (2026-12-26)
     load_graduate_auto_series()   # graduate families by metadata (2026-10-12)
     load_mention_auto_series()    # single-event mentions by category (2026-10-13)
     load_politics_auto_series()   # the politics family by category (2026-11-06)
@@ -52627,6 +52658,14 @@ class IncentiveMarketMaker:
             return acc
         return max(0.0, acc - self.state.period_base.get(ticker, 0.0))
 
+    def _new_floor(self, ticker: str) -> bool:
+        """Is `ticker`'s running program period under Kalshi's $0.01 minimum (payout_floor.py)?"""
+        return payout_floor.is_new(self.state.period_start.get(ticker))
+
+    def _payout_floor(self, ticker: str) -> float:
+        """The least `ticker`'s running program period must reach to be paid."""
+        return payout_floor.floor_of(self.state.period_start.get(ticker), PAYOUT_FLOOR_DOLLARS)
+
     def _floor_clocks(self, ticker: str, reaches_min: bool,
                       now_ts: float) -> Tuple[float, float]:
         """Advance the two floor clocks for one reading of `ticker` and return
@@ -52767,8 +52806,16 @@ class IncentiveMarketMaker:
     def _prune_near_cliff_boost(self) -> None:
         """End near-cliff mode for markets that reached their stop (banked >=
         PAYOUT_FLOOR_DOLLARS this period, or NEAR_CLIFF_SECURE_DOLLARS for one
-        armed on the secure line) or left the selection. Runs at the top of
-        the refresh's yield pass, before the estimator reads it."""
+        armed on the secure line) or left the selection, and every size built
+        to reach $1.00 where the $0.01 minimum has replaced it. Runs at the top
+        of the refresh's yield pass, before the estimator reads it."""
+        for sizes, what in ((self._near_cliff_boost, "near-cliff"),
+                            (self._rt_floor_boost, "floor boost")):
+            for t in [t for t in sizes if self._new_floor(t)]:
+                del sizes[t]
+                self._near_cliff_stop.pop(t, None)
+                log(f"{self.tag} {what}: {t}'s program period pays from "
+                    f"${payout_floor.NEW_FLOOR:.2f} now; ladder back to its own size")
         for t in list(self._near_cliff_boost):
             banked = self.period_accrued(t)
             stop = self._near_cliff_stop.get(t, PAYOUT_FLOOR_DOLLARS)
@@ -52798,7 +52845,7 @@ class IncentiveMarketMaker:
     def _paid_basis_delta(self, ticker: str, prev_acc: float,
                           new_acc: float) -> float:
         """PAID basis: nothing counts until this market's own accrual clears
-        the $1 program floor, and the whole backlog lands in the cycle that
+        the program floor ($1, or $0.01 once payout_floor.py says so), and the whole backlog lands in the cycle that
         crosses it. Per PERIOD since 2026-09-22 (FLOOR_ACCRUAL_PER_PERIOD): a
         market that crossed in a paid period starts the next one uncrossed
         (the roll discards its flag) and is measured from that period's
@@ -52807,7 +52854,7 @@ class IncentiveMarketMaker:
                 if FLOOR_ACCRUAL_PER_PERIOD else 0.0)
         if ticker in self.state.paid_crossed:
             return new_acc - prev_acc
-        if new_acc - base >= PAYOUT_FLOOR_DOLLARS:
+        if new_acc - base >= self._payout_floor(ticker):
             self.state.paid_crossed.add(ticker)
             return new_acc - base
         return 0.0
@@ -52854,12 +52901,12 @@ class IncentiveMarketMaker:
         if FLOOR_ACCRUAL_PER_PERIOD:
             stale = [t for t in self.state.paid_crossed
                      if t in self.state.period_base
-                     and self.period_accrued(t) < PAYOUT_FLOOR_DOLLARS]
+                     and self.period_accrued(t) < self._payout_floor(t)]
             for t in stale:
                 self.state.paid_crossed.discard(t)
             if stale:
                 log(f"{self.tag} paid-basis: {len(stale)} market(s) uncrossed -- "
-                    f"this period is under the ${PAYOUT_FLOOR_DOLLARS:.2f} floor")
+                    f"this period is under its payout floor")
 
     # ---- the universe refresh's network guard (2026-10-11, UNIVERSE_NET_GUARD)
 
@@ -53674,8 +53721,17 @@ class IncentiveMarketMaker:
             # the $1.50 entry margin for a fresh candidate. Sub-$1 accrual
             # pays nothing, so the exit must ask "can it still clear $1",
             # not "would we enter it today".
-            floor_bar = floor_bar_dollars(
-                meta.series, meta.ticker in prev_selected or accrued > 0.0)
+            # (THE $0.01 MINIMUM, payout_floor.py: once it covers this period a
+            # member needs $0.01 and a fresh candidate $0.20 a day, and nothing
+            # below sizes a market up to reach $1.00.)
+            floor_held = meta.ticker in prev_selected or accrued > 0.0
+            _pstart = self.state.period_start.get(meta.ticker)
+            new_floor = payout_floor.is_new(_pstart, now_utc)
+            floor_bar = period_floor_bar(meta.series, floor_held, meta.event_ticker,
+                                         _pstart, qdays, now_utc)
+            # ($0.20 a day is read at the market's own size, never at a step's)
+            bar_at_x1 = not floor_held and payout_floor.entry_rate(
+                meta.event_ticker, _pstart, now_utc) is not None
             projected_total = accrued + max(est_total, proj_peak)
             reaches_min = projected_total >= floor_bar
             # VERCEL FLOOR BOOST (2026-11-01, see VERCEL_FLOOR_BOOST_MAX): the
@@ -53713,6 +53769,8 @@ class IncentiveMarketMaker:
                     est_total = _vfl[_vnew] * qdays
                     projected_total = _vproj[_vnew]
                     reaches_min = projected_total >= floor_bar
+                    if bar_at_x1:
+                        reaches_min = _vproj.get(1.0, projected_total) >= floor_bar
                 meta.vb_size_mult = _vnew
             # ART FLOOR BOOST (2026-11-11, see ART_BOOST_SIDE_CAP): the same
             # verdict on an art market's steps (ab_floor_by_step)
@@ -53747,6 +53805,8 @@ class IncentiveMarketMaker:
                     est_total = _afl[_anew] * qdays
                     projected_total = _aproj[_anew]
                     reaches_min = projected_total >= floor_bar
+                    if bar_at_x1:
+                        reaches_min = _aproj.get(1.0, projected_total) >= floor_bar
                 meta.ab_size_mult = _anew
             # NEAR-CLIFF (Jack 2026-09-26, see NEAR_CLIFF_DOLLARS): a market
             # that has banked most of the cliff and projects to just under
@@ -53755,7 +53815,8 @@ class IncentiveMarketMaker:
             meta.near_cliff = False
             # (a fresh zero-yield candidate is still stopped by the zero_yield
             # gate below, so it neither logs nor arms the size mode)
-            if not reaches_min and near_cliff_ok(accrued, projected_total) \
+            if not reaches_min and not new_floor \
+                    and near_cliff_ok(accrued, projected_total) \
                     and (meta.ticker in prev_selected or meta.yield_per_contract > 0):
                 reaches_min = True
                 meta.near_cliff = True
@@ -53782,7 +53843,7 @@ class IncentiveMarketMaker:
             # SECURE LINE (Jack 2026-10-30, see NEAR_CLIFF_SECURE_DOLLARS): a
             # member whose projection clears the cliff by less than the line
             # takes the same size mode, held until its banked reaches the line
-            elif meta.ticker in prev_selected \
+            elif meta.ticker in prev_selected and not new_floor \
                     and meta.ticker not in self._near_cliff_boost \
                     and NEAR_CLIFF_SIZE_MULT > 0 and NEAR_CLIFF_SIZE_MULT != 1.0 \
                     and near_cliff_secure_ok(accrued, projected_total):
@@ -53799,7 +53860,8 @@ class IncentiveMarketMaker:
             # size mode, so its plain-size projection is that over the mode)
             # ...and a monthly rain strike short of it at x15 the smallest of
             # x16 ... x30 (MONTHLY RAIN FLOOR BOOST), the same machinery
-            _fb_steps = floor_boost_steps(meta.series) if not reaches_min else []
+            _fb_steps = (floor_boost_steps(meta.series)
+                         if not reaches_min and not new_floor else [])
             if _fb_steps and index_floor_boost_series(meta.series):
                 # (INDEX FLOOR BOOST: no step past the side cap -- a wall market stays out)
                 _fb_steps = index_boost_steps_within_cap(
@@ -53917,6 +53979,11 @@ class IncentiveMarketMaker:
                                    "finecon" if meta.series in FINECON_SERIES else
                                    "no_new" if meta.series in NO_NEW_SERIES else ""),
                     }
+                    if new_floor:       # THE $0.01 MINIMUM, and D1's fixed half
+                        floor_in[meta.ticker].update(
+                            payout_floor=payout_floor.NEW_FLOOR,
+                            payout_bar_half="new" if payout_floor.split_half(
+                                meta.event_ticker) else "today")
                 except Exception:
                     pass
             if quote_all or fc_hold:
@@ -62038,7 +62105,7 @@ class IncentiveMarketMaker:
                         if t in self.state.hopeless_since:
                             # the one side rests only above the payout floor
                             rm_why = (f"{rm_in['why']}; one side projects under "
-                                      f"the ${PAYOUT_FLOOR_DOLLARS:.2f} payout floor")
+                                      f"the ${self._payout_floor(t):.2f} payout floor")
                             rm_in = dict(rm_in, reason="payout_floor")
                             rain_caps = rain_side_out = None
                 if rm_why:
@@ -62160,7 +62227,7 @@ class IncentiveMarketMaker:
                     if t in self.state.hopeless_since:
                         # one side alone rests only above the payout floor
                         vc_why = (f"{vc_in['why']}; the {_vc_left} alone projects "
-                                  f"under the ${PAYOUT_FLOOR_DOLLARS:.2f} payout floor")
+                                  f"under the ${self._payout_floor(t):.2f} payout floor")
                         vc_in = dict(vc_in, reason="payout_floor")
                     else:
                         vc_side_out = vc_in["side_out"]
@@ -70544,6 +70611,9 @@ def main(argv: Optional[List[str]] = None) -> int:
               if NEAR_CLIFF_SIZE_MULT > 0 and NEAR_CLIFF_SIZE_MULT != 1.0
               and NEAR_CLIFF_SECURE_DOLLARS > PAYOUT_FLOOR_DOLLARS else "")
            if NEAR_CLIFF_DOLLARS > 0 and EXIT_FLOOR_IS_PAYOUT else "; near-cliff off"))
+    payout_floor.load(STATUS_DIR)
+    log("[IMM] " + payout_floor.describe()
+        + (f"; ! {payout_floor.FILE}: {payout_floor.error}" if payout_floor.error else ""))
     _n_daily = load_daily_series_file()
     log(f"[IMM] daily-family exclusion (no global hour window, no Saturday "
         f"mult): prefixes {','.join(DAILY_PREFIXES) or '(none)'} + structural "

@@ -11,7 +11,7 @@ and the bars set over it, the floor boosts, the wave floor checks, the recon. Wh
 changes on the day it moves, and who decides what: the switch plan, PLAN below
 (the review's moat folder: private, so its $ figures stay off the public repo).
 
-FOUR CHECKS, once a day (task "KL payout-floor watch"):
+FIVE CHECKS, once a day (task "KL payout-floor watch"):
   credits    the recon's ledger (reward_credits.csv, filled from Jack's pasted rewards
              statements): a LIQUIDITY credit under $1.00 is proof the new minimum is
              live. Status "confirmed".
@@ -22,6 +22,9 @@ FOUR CHECKS, once a day (task "KL payout-floor watch"):
              minimum, a threshold or payouts. "signal".
   programs   live GET /incentive_programs records: a key the spec did not have on
              2026-12-10. "signal".
+  notices    the exchange's public folder of filings and notices: a liquidity document
+             posted after the 2026-12-15 amendment that brings the $0.01 minimum in, which
+             takes effect "upon exchange notice", on or after 2026-12-31. "signal".
 Kalshi has no reward-credit endpoint (the deposits list's types are payment methods),
 so the credits check is only as fresh as the last pasted statement; the status file
 says how fresh.
@@ -31,6 +34,9 @@ run-logs folder. payout_floor_status.json says "watching", "signal" or "confirme
 the 04:30 review (imm_review.py section 6f). A check that fails BLIND_AFTER runs in a
 row emails once that the watch is blind, and again only after it has worked between.
 A failed send leaves its findings unsent, so the next run sends them.
+
+Once the notice names a time, `python payout_floor.py set --at ...` starts the $0.01 rule in
+the bot and the reports (that file's docstring); nothing here starts it.
 
   python payout_floor_watch.py            run the checks; email what is new
   python payout_floor_watch.py --dry      run the checks; print the email; change nothing
@@ -53,6 +59,8 @@ from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
+from xml.etree import ElementTree as ET
 
 import alert_html as ah
 
@@ -66,6 +74,8 @@ TASK = "KL payout-floor watch"
 
 SPEC_URL = "https://docs.kalshi.com/openapi.yaml"
 RSS_URL = "https://docs.kalshi.com/changelog/rss.xml"
+NOTICES_URL = "https://kalshi-public-docs.s3.amazonaws.com/?list-type=2&prefix=regulatory/notices/"
+NOTICES_SINCE = "2026-12-16"  # the 12/15 amendment is known; what is posted after it is not
 UA = "Mozilla/5.0 (compatible; KL-payout-floor-watch)"
 TIMEOUT = 30
 
@@ -75,7 +85,8 @@ BLIND_AFTER = 3               # failed runs of one check in a row before the "bl
 LEDGER_STALE_DAYS = 10        # a ledger older than this: the credits check is only that fresh
 SEND_TRIES = 3
 
-CHECKS = ("credits", "spec", "changelog", "programs")
+CHECKS = ("credits", "spec", "changelog", "programs", "notices")
+NOTICE_RX = re.compile(r"liquidity|(?<![A-Za-z])LIP(?![A-Za-z])", re.I)
 
 # The spec's incentive objects as they stood on 2026-12-10 (docs.kalshi.com/openapi.yaml).
 KNOWN_PROGRAM_FIELDS = frozenset({
@@ -197,7 +208,6 @@ def check_spec(text: str) -> List[dict]:
 
 
 def rss_items(text: str) -> List[dict]:
-    import xml.etree.ElementTree as ET
     root = ET.fromstring(text)
     items = []
     for it in root.iter("item"):
@@ -241,6 +251,32 @@ def check_programs(records: List[dict]) -> List[dict]:
     return out
 
 
+def read_notices(fetch: Callable[[str], str]) -> List[Tuple[str, str]]:
+    """[(posted, key)] of every document in Kalshi's public notices folder, all pages."""
+    out, token = [], ""
+    for _ in range(20):
+        root = ET.fromstring(fetch(NOTICES_URL + (f"&continuation-token={quote(token, safe='')}" if token else ""))
+                             .encode("utf-8"))
+        ns = root.tag[:root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+        for c in root.findall(f"{ns}Contents"):
+            out.append((c.findtext(f"{ns}LastModified") or "", c.findtext(f"{ns}Key") or ""))
+        token = root.findtext(f"{ns}NextContinuationToken") or ""
+        if not token:
+            break
+    return out
+
+
+def check_notices(rows: List[Tuple[str, str]]) -> List[dict]:
+    if not rows:
+        raise ValueError("Kalshi's notices folder lists nothing")
+    return [finding("notices", f"notices:{key}@{posted[:10]}", "signal",
+                    f"Kalshi posted \"{key.rsplit('/', 1)[-1]}\" on {posted[:10]}",
+                    "read it for the date the $0.01 minimum starts and whether running periods are covered: "
+                    + NOTICES_URL.split("?")[0] + quote(key))
+            for posted, key in sorted(rows)
+            if posted[:10] >= NOTICES_SINCE and NOTICE_RX.search(key.rsplit("/", 1)[-1])]
+
+
 # ---------------------------------------------------------------- reads
 
 def http_get(url: str) -> str:
@@ -275,7 +311,8 @@ def run_checks(fetch: Callable[[str], str] = http_get,
         errors["credits"] = _brief(e)
     for name, fn in (("spec", lambda: check_spec(fetch(SPEC_URL))),
                      ("changelog", lambda: check_changelog(fetch(RSS_URL))),
-                     ("programs", lambda: check_programs(programs()))):
+                     ("programs", lambda: check_programs(programs())),
+                     ("notices", lambda: check_notices(read_notices(fetch)))):
         try:
             findings += fn()
         except Exception as e:  # noqa: BLE001
@@ -391,6 +428,7 @@ def render(new: List[dict], blind_now: List[str], status: dict, errors: Dict[str
     for c in blind_now:
         lines.append(f"- [{c}] failing {BLIND_AFTER} runs running: {errors.get(c, '?')}")
     lines += ["", f"Status: {status['status']} (ledger through {status.get('ledger_through') or 'n/a'}).",
+              "Once Kalshi names a time: python payout_floor.py set --at <time with zone> (no restart).",
               f"What changes and who decides: {PLAN} (KL folder).",
               f"Task \"{TASK}\"; state {os.path.basename(STATE_PATH)} in the IMM run-logs."]
     text = "\n".join(lines).encode("ascii", "replace").decode("ascii")
@@ -399,14 +437,15 @@ def render(new: List[dict], blind_now: List[str], status: dict, errors: Dict[str
              for c in blind_now]
     sub = (f"Status {ah.esc(status['status'])}; ledger through "
            f"{ah.esc(status.get('ledger_through') or 'n/a')}"
-           + (" (stale: paste a rewards statement to refresh the credits check)"
+           + (" (over 10 days old: the credits check is only that fresh)"
               if status.get("ledger_stale") else ""))
     html = ah.page(
         ah.headline(ah.esc(head), tone=tone, sub_html=sub),
         ah.h("New this run", len(rows)),
         ah.table(["Check", "What", "Detail"], rows, widths={0: "80px"}),
         ah.note("What changes on the day and who decides what: " + ah.code(PLAN)
-                + " (KL folder). The bot, the waves and the recon keep the $1.00 cliff until it is run."),
+                + " (KL folder). The bot and the reports keep the $1.00 rule until "
+                + ah.code("python payout_floor.py set --at <time with zone>") + " is run; no restart."),
         ah.note(f"Task {ah.esc(TASK)}; state {ah.esc(os.path.basename(STATE_PATH))} and "
                 f"{ah.esc(os.path.basename(STATUS_PATH))} in the IMM run-logs folder."))
     return subject[:200], text, html

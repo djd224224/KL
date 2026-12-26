@@ -4788,6 +4788,184 @@ class TestPayoutFloorOneFifty(unittest.TestCase):
         self.assertEqual(cfg.get("code:PAYOUT_FLOOR_DOLLARS"), "1.0")
 
 
+class _PayoutSwitch:
+    """Kalshi's $0.01 minimum switched on from two days ago (payout_floor.py), by the file the
+    bot reads. The filing's earliest date is stood down: these tests run at any real date."""
+
+    def _switch(self, **kw):
+        pf = imm.payout_floor
+        path = imm_test_sandbox.refuse_live(os.path.join(imm.STATUS_DIR, pf.FILE))
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        for name, val in (("EARLIEST", utc(2020, 1, 1)), ("_sw", None), ("_seen", ()), ("error", "")):
+            p = mock.patch.object(pf, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        eff = datetime.now(timezone.utc) - timedelta(days=kw.pop("days_ago", 2))
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(dict({"effective_at": eff.isoformat()}, **kw), fh)
+        self.assertTrue(imm.load_payout_floor())
+        return path
+
+    @staticmethod
+    def _half(new):
+        return mock.patch.object(imm.payout_floor, "split_half", lambda event: new)
+
+
+class TestPayoutFloorSwitch(_PayoutSwitch, unittest.TestCase):
+    """Kalshi's 2026-12-15 filing pays a market from $0.01 a Reward Day. Jack 2026-12-26: "Yes to
+    all", to "Prepare the $0.01 payout switch now, to go live only on Kalshi's notice", with the
+    entry bar of 2026-12-10 ("Yes, flat $0.20"). Dormant until payout_floor.py is given a date."""
+
+    T = "KXGOOD-99DEC31-A"
+    EV = "KXGOOD-99DEC31"
+
+    def setUp(self):
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+        for p in (mock.patch.object(imm, "SERIES_HOUR_MULTS", []),
+                  mock.patch.object(imm, "HOUR_SIZE_MULTS", {}),
+                  mock.patch.object(imm, "SAT_SIZE_MULT", 1.0),
+                  mock.patch.object(imm, "series_in_blackout", return_value=False),
+                  mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0),
+                  mock.patch.object(imm, "LEVELS", [(0, 20)])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _bot(self, days, reward):
+        """A fresh bot; the market's period started yesterday and has `days` left."""
+        _clean_persist()
+        client = FakeClient()
+        client.programs = client.programs[:1]
+        client.programs[0].update(
+            period_reward=int(reward),
+            end_date=(datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return IncentiveMarketMaker(client=client, live=False)
+
+    def _projecting(self, total, days):
+        """...whose rewards make a fresh market project `total` $ to the period's end."""
+        bot = self._bot(days, 7000000)
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        return self._bot(days, 7000000 * total / bot._est_peak[self.T][0])
+
+    def _enters(self, total, days):
+        bot = self._projecting(total, days)
+        bot.run_cycle()
+        self.assertAlmostEqual(bot._est_peak[self.T][0], total, delta=0.02)
+        return self.T in bot.state.selected
+
+    def test_dormant_the_bar_is_todays(self):
+        self.assertIsNone(imm.payout_floor.current())
+        imm.load_payout_floor()
+        self.assertIsNone(imm.payout_floor.current())
+        for start in (None, "2027-06-01T00:00:00Z", "2020-01-01T00:00:00Z"):
+            for s in ("KXGOOD", "KXRT", "KXSPRLVL"):
+                for banked in (False, True):
+                    self.assertEqual(
+                        imm.period_floor_bar(s, banked, "KXGOOD-X", start, 3.0, utc(2027, 7, 1)),
+                        imm.floor_bar_dollars(s, banked), (s, banked, start))
+        self.assertFalse(self._enters(0.60, 2))
+        self.assertTrue(self._enters(1.15, 5.9))
+
+    def test_the_bar_once_the_minimum_covers_the_period(self):
+        self._switch()
+        now = datetime.now(timezone.utc)
+        new, old = (now - timedelta(days=1)).isoformat(), (now - timedelta(days=5)).isoformat()
+        bar = imm.period_floor_bar
+        with self._half(True):
+            self.assertAlmostEqual(bar("KXGOOD", False, self.EV, new, 2.0, now), 0.40)
+            self.assertEqual(bar("KXGOOD", False, self.EV, new, 0.01, now), 0.01)   # never under the minimum
+            self.assertEqual(bar("KXGOOD", True, self.EV, new, 2.0, now), 0.01)     # held, or banked
+            self.assertEqual(bar("KXGOOD", False, self.EV, old, 2.0, now), 1.1)     # an earlier period
+            self.assertEqual(bar("KXGOOD", True, self.EV, old, 2.0, now), 1.0)
+            self.assertEqual(bar("KXGOOD", False, self.EV, None, 2.0, now), 1.1)
+            with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+                self.assertEqual(bar("KXGOOD", False, self.EV, new, 2.0, now), 0.0)  # no bar stays none
+        with self._half(False):                                                     # the control half
+            self.assertEqual(bar("KXGOOD", False, self.EV, new, 2.0, now), 1.1)
+            self.assertEqual(bar("KXGOOD", True, self.EV, new, 2.0, now), 0.01)
+
+    def test_a_new_market_needs_twenty_cents_a_day(self):
+        self._switch()
+        with self._half(True):
+            self.assertTrue(self._enters(0.60, 2))         # $0.30 a day
+            self.assertFalse(self._enters(0.30, 2))        # $0.15 a day
+            self.assertFalse(self._enters(1.13, 5.9))      # $0.19 a day, over the $1.10 bar
+        with self._half(False):
+            self.assertFalse(self._enters(0.60, 2))
+            self.assertTrue(self._enters(1.15, 5.9))
+
+    def test_a_running_period_keeps_todays_bar_unless_the_notice_covers_it(self):
+        self._switch(days_ago=0.5)                         # the period began before it
+        with self._half(True):
+            self.assertFalse(self._enters(0.60, 2))
+            self._switch(days_ago=0.5, running_periods=True)
+            self.assertTrue(self._enters(0.60, 2))
+
+    def test_a_member_is_not_hopeless_for_missing_a_dollar(self):
+        for on in (False, True):
+            if on:
+                self._switch()
+            bot = self._projecting(0.30, 2)
+            with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0), \
+                    mock.patch.object(imm.payout_floor, "entry_rate", lambda *a: 0.0):
+                bot.run_cycle()
+            self.assertIn(self.T, bot.state.selected)
+            self.assertNotIn(self.T, bot.state.hopeless_since)
+            bot.state.universe_at = 0.0
+            bot.run_cycle()
+            self.assertIn(self.T, bot.state.selected)
+            # today the hopeless exit's clock starts; under $0.01 it does not
+            self.assertEqual(self.T in bot.state.hopeless_since, not on)
+
+    def test_what_a_period_must_reach_to_count_as_paid(self):
+        now = datetime.now(timezone.utc)
+        bot = self._bot(2, 7000000)
+        bot.state.period_start.update(NEW=(now - timedelta(days=1)).isoformat(),
+                                      OLD=(now - timedelta(days=5)).isoformat())
+        self.assertEqual((bot._payout_floor("NEW"), bot._payout_floor("OLD")), (1.0, 1.0))
+        self.assertEqual(bot._paid_basis_delta("NEW", 0.0, 0.30), 0.0)
+        self._switch()
+        self.assertEqual((bot._payout_floor("NEW"), bot._payout_floor("OLD"), bot._payout_floor("?")),
+                         (0.01, 1.0, 1.0))
+        self.assertAlmostEqual(bot._paid_basis_delta("NEW", 0.0, 0.30), 0.30)
+        self.assertEqual(bot._paid_basis_delta("OLD", 0.0, 0.30), 0.0)
+        self.assertEqual(bot.state.paid_crossed, {"NEW"})
+
+    def test_sizes_built_to_reach_a_dollar_end(self):
+        now, lines = datetime.now(timezone.utc), []
+        bot = self._bot(2, 7000000)
+        for t, d in (("NEW", 1), ("OLD", 5)):
+            bot.state.period_start[t] = (now - timedelta(days=d)).isoformat()
+            bot._near_cliff_boost[t], bot._rt_floor_boost[t] = time.time(), 2.0
+            bot.state.selected[t] = _meta(ticker=t)
+        bot._prune_near_cliff_boost()
+        self.assertEqual((set(bot._near_cliff_boost), set(bot._rt_floor_boost)),
+                         ({"NEW", "OLD"}, {"NEW", "OLD"}))
+        self._switch()
+        with mock.patch.object(imm, "log", lines.append):
+            bot._prune_near_cliff_boost()
+        self.assertEqual((set(bot._near_cliff_boost), set(bot._rt_floor_boost)), ({"OLD"}, {"OLD"}))
+        self.assertEqual(sum("NEW's program period pays from $0.01 now" in x for x in lines), 2, lines)
+
+    def test_the_file_is_hot_and_a_bad_one_says_so_once(self):
+        self.assertIn("load_payout_floor(tag)", inspect.getsource(imm.reload_hot_files))
+        path, lines = self._switch(), []
+        with mock.patch.object(imm, "log", lines.append):
+            self.assertFalse(imm.load_payout_floor())
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{ not json")
+            self.assertFalse(imm.load_payout_floor())
+            self.assertFalse(imm.load_payout_floor())
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("! payout_floor_switch.json not read", lines[0])
+            self.assertIn("still payout minimum: $0.01", lines[0])
+            os.remove(path)
+            self.assertTrue(imm.load_payout_floor())
+        self.assertIn("$1.00 a market per period", lines[-1])
+
+
 class TestScanCapSixty(unittest.TestCase):
     """Jack 2026-09-13: "open scan should always have room for more markets,
     if they are high ROI. with a hard cap of 60. should scan for new
@@ -19826,7 +20004,7 @@ class TestRtSettledStrikes(unittest.TestCase):
             self.assertEqual(self._quotes(bot), [])
 
 
-class TestRtFloorBoost(unittest.TestCase):
+class TestRtFloorBoost(_PayoutSwitch, unittest.TestCase):
     """Jack 2026-11-01: "add a rule that RT multiplier can go up to 2.5x to
     get these markets above payout floor". RT FLOOR BOOST: a KXRT market
     short of the bar at its own size rests the smallest of x1.5 / x2 / x2.5
@@ -19928,6 +20106,18 @@ class TestRtFloorBoost(unittest.TestCase):
             bot.run_cycle()
         self.assertEqual(bot._rt_floor_boost, {self.T: 2.0})
         self.assertEqual(self._sizes(bot), sorted(int(c * 2.0 + 0.5) for c in plain))
+
+    def test_no_step_is_taken_to_reach_a_dollar_under_the_one_cent_minimum(self):
+        P, plain = self._plain()
+        self._switch(new_bar_per_day=0)
+        for new in (True, False):                          # the new bar at x1; the half on today's
+            bot = self._bot()
+            with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 2.2 * P), \
+                    self._half(new):
+                bot.run_cycle()
+            self.assertEqual(self.T in bot.state.selected, new)
+            self.assertEqual(bot._rt_floor_boost, {})
+            self.assertEqual(self._sizes(bot), plain if new else [])
 
     def test_out_of_reach_or_off_it_stays_out(self):
         P, _plain = self._plain()
