@@ -23885,6 +23885,7 @@ class TestTtlOutlastsACycle(unittest.TestCase):
                 self._cycle_times.append((t, t + 1.0, t + 1.0))
         recent_cycle_period = imm.IncentiveMarketMaker.recent_cycle_period
         order_ttl_secs = imm.IncentiveMarketMaker.order_ttl_secs
+        stamp_ttl_secs = imm.IncentiveMarketMaker.stamp_ttl_secs
         renew_urgent_secs = imm.IncentiveMarketMaker.renew_urgent_secs
 
     def test_a_healthy_cycle_leaves_the_ttl_alone(self):
@@ -23936,6 +23937,43 @@ class TestTtlOutlastsACycle(unittest.TestCase):
         with mock.patch.object(imm, "RENEW_URGENT_SECS", 240.0):
             self.assertEqual(healthy.renew_urgent_secs(), 240.0)   # 2x90 < 240
 
+    def _stamp(self, periods, stale, cap=480.0, start=1.0, bot=None):
+        """(what an order placed `stale` s after the last completed cycle is stamped with,
+        the lines logged, the bot)."""
+        b = bot or self._Bot(periods)
+        if bot is None:
+            b.tag, b._stale_ttl_logged, b._resting_seen = "[IMM]", None, 2445
+        b._last_cycle_start = start
+        now = (b._cycle_times[-1][2] if b._cycle_times else 0.0) + stale
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800),                 mock.patch.object(imm, "ORDER_REFRESH_SECS", 1500),                 mock.patch.object(imm, "ORDER_TTL_MAX_SECS", 3600),                 mock.patch.object(imm, "STALE_CYCLE_TTL_CAP_SECS", cap),                 mock.patch.object(imm.time, "time", return_value=now),                 mock.patch.object(imm, "log") as lg:
+            return b.stamp_ttl_secs(), [c.args[0] for c in lg.call_args_list], b
+
+    def test_a_stalled_cycle_stamps_the_plain_ttl(self):
+        """R-261215-10: 12/15's wedge. The stretch holds up to the cap, not past it; an order
+        already out keeps the stretched clock (order_ttl_secs is untouched)."""
+        slow = [626, 831, 757, 728, 704, 615]
+        self.assertEqual(self._stamp(slow, 480)[:2], (3162, []))
+        ttl, lines, b = self._stamp(slow, 481)
+        self.assertEqual((ttl, len(lines)), (1800, 1))
+        self.assertIn("no completed cycle for 481s (cap 480s)", lines[0])
+        self.assertIn("expire in 1800s, not 3162s; 2445 resting", lines[0])
+        # one line a cycle, and a new one in the next that stalls
+        self.assertEqual(self._stamp(slow, 600, bot=b)[:2], (1800, []))
+        self.assertEqual(len(self._stamp(slow, 600, start=2.0, bot=b)[1]), 1)
+        with mock.patch.object(imm, "ORDER_TTL_SECS", 1800),                 mock.patch.object(imm, "ORDER_REFRESH_SECS", 1500):
+            self.assertEqual(b.order_ttl_secs(), 3162)
+
+    def test_the_stale_cap_binds_only_on_a_stretch(self):
+        # nothing stretched, nothing measured yet, or the cap off: the TTL as it was, no line
+        self.assertEqual(self._stamp([45, 60, 90], 900)[:2], (1800, []))
+        self.assertEqual(self._stamp([], 900)[:2], (1800, []))
+        self.assertEqual(self._stamp([626, 831], 900, cap=0.0)[:2], (3162, []))
+        self.assertIn("STALE_CYCLE_TTL_CAP_SECS", imm._CONFIG_CODE_KNOBS)
+        # and every placement is stamped through it
+        src = inspect.getsource(imm.IncentiveMarketMaker.place_order)
+        self.assertIn("time.time() + self.stamp_ttl_secs()", src)
+        self.assertNotIn("order_ttl_secs", src)
+
     def test_the_worst_period_is_what_counts(self):
         # one slow cycle among fast ones must register at once, not wait for a median
         b = self._Bot([45, 45, 45, 45, 800])
@@ -23956,7 +23994,7 @@ class TestTtlOutlastsACycle(unittest.TestCase):
             src = fh.read()
         self.assertIn("self.order_ttl_secs() + 7200.0", src)
         self.assertIn('entry["_placed_at"] + self.order_ttl_secs()', src)
-        self.assertIn("int(time.time() + self.order_ttl_secs())", src)
+        self.assertIn("int(time.time() + self.stamp_ttl_secs())", src)
 class TestSlowCycleIsNotAResume(unittest.TestCase):
     """A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
     overnight 12/14-15). Short of RAM 08:20-09:35Z the cycles took 10-13.5 min and every one
@@ -51708,6 +51746,82 @@ class TestExchangePause(unittest.TestCase):
         self.assertFalse(b.amend_order_inplace(o, imm.Quote(self.A, "bid", 43, 10), time.time()))
         self.assertNotIn("o1", b.state.ledger)
 
+    # -- the fail-safe (review R-261203-05) ----------------------------------
+
+    def _error_cycles(self, n, at, e=None, late=0.0):
+        """`n` full cycles in a row raising `e` (12/24's by default) at `at`; the
+        cancel-alls the fail-safe sent."""
+        calls = []
+        with mock.patch.object(self.bot, "cancel_all_bot_orders",
+                               side_effect=lambda *a, **k: calls.append(1) or 0):
+            for i in range(n):
+                now = at + 60.0 * i
+                self.bot._cycle_error(e or RuntimeError("16 cancel(s) failed"),
+                                      now - 30.0 - late, now)
+        return len(calls)
+
+    def _hold_a_pause(self):
+        self.client.refuse, self.client.status = _paused_error(), _status(everything=True)
+        self.assertFalse(self._place(self.A))
+        self.assertEqual(set(self.bot._xp), {0})
+        self.bot._xp_sched = _SCHEDULE
+
+    def test_errors_inside_a_published_closure_do_not_trip_the_failsafe(self):
+        # 12/24 08:11-08:20Z: cancels answered 503 inside the closure, 5 cycles in a row
+        self._hold_a_pause()
+        inside = _z(2026, 11, 5, 8, 30)                  # Thu 03:30 ET
+        self.assertEqual(self._error_cycles(6, inside), 0)
+        st = self.bot.state
+        self.assertEqual((st.consecutive_errors, st.errors_today), (0, 6))   # counted for the day
+        self.assertEqual([a for a in self.alerts if a[0] == "failsafe"], [])
+
+    def test_the_failsafe_is_live_outside_the_closure(self):
+        self._hold_a_pause()
+        n = imm.FAILSAFE_CANCEL_AFTER
+        # a pause no schedule covers (Thu 05:30 ET): counted
+        self.assertEqual(self._error_cycles(n, _z(2026, 11, 5, 10, 30)), 1)
+        self.assertEqual(self.bot.state.consecutive_errors, n)
+        self.assertEqual([a[0] for a in self.alerts], ["failsafe"])
+        # inside the hours, but Kalshi trades again (an early reopening empties _xp): counted
+        self.bot._xp.clear()
+        self.bot.state.consecutive_errors = 0
+        self.assertEqual(self._error_cycles(n, _z(2026, 11, 5, 8, 30)), 1)
+        # ...and so is a pause while the schedule has not been read
+        self._hold_a_pause()
+        self.bot._xp_sched = None
+        self.bot.state.consecutive_errors = 0
+        self.assertEqual(self._error_cycles(n, _z(2026, 11, 5, 8, 30)), 1)
+
+    def test_an_error_that_names_the_pause_is_not_counted(self):
+        self.assertEqual(self._error_cycles(6, _z(2026, 11, 5, 12), e=_paused_error()), 0)
+        self.assertEqual(self.bot.state.consecutive_errors, 0)
+
+    def test_closure_errors_neither_clear_nor_add_to_a_count(self):
+        self.bot.state.consecutive_errors = 2
+        self._hold_a_pause()
+        self._error_cycles(3, _z(2026, 11, 5, 8, 30))
+        self.assertEqual(self.bot.state.consecutive_errors, 2)
+
+    def test_the_closure_grace_off_counts_them_as_before(self):
+        self._hold_a_pause()
+        n = imm.FAILSAFE_CANCEL_AFTER
+        with mock.patch.object(imm, "FAILSAFE_CLOSURE_GRACE", False):
+            self.assertEqual(self._error_cycles(n, _z(2026, 11, 5, 8, 30)), 1)
+            self.assertEqual(self._error_cycles(1, _z(2026, 11, 5, 9), e=_paused_error()), 1)
+        self.assertTrue(imm.FAILSAFE_CLOSURE_GRACE)      # on by default
+        self.assertIn("FAILSAFE_CLOSURE_GRACE", imm._CONFIG_CODE_KNOBS)
+
+    def test_the_wake_grace_and_the_loop_are_as_before(self):
+        # a cycle longer than WAKE_GAP_SECS arms the wake grace, which comes first
+        at = _z(2026, 11, 4, 15)
+        self.assertEqual(self._error_cycles(4, at, late=imm.WAKE_GAP_SECS), 0)
+        self.assertEqual(self.bot.state.consecutive_errors, 0)
+        self.assertEqual(self.bot.wake_grace_until, at + 180.0 + imm.WAKE_GRACE_SECS)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertEqual(src.count("self._cycle_error(e, top, now)"), 1)
+        self.assertEqual(src.count("self.state.consecutive_errors += 1"), 1)
+
     def test_cancels_still_go_out(self):
         self.client.refuse, self.client.status = _paused_error(), _status(everything=True)
         self._place(self.A)
@@ -54157,6 +54271,42 @@ class TestSizeSplitTest(unittest.TestCase):
             open(os.path.join(self.dir, imm.SIZE_TEST_STOP_FILE), "w").close()
             imm._size_test_stop["checked"] = 0.0
             self.assertEqual(imm.applied_mention_mult(t), 1.0)          # stopped: back at 1x
+
+    def test_one_family_at_a_time(self):
+        """Review R-261213-14 (Jack 2026-12-26: "1,2,3")."""
+        self.assertEqual(imm.SIZE_TEST_FAMILY, "")                      # the whole book, as before
+        self.assertIn("SIZE_TEST_FAMILY", imm._CONFIG_CODE_KNOBS)
+        econ = ("KXPAMFGEMP", "KXCPI", "KXU3", "KXPAYROLLS", "KXFED", "KXGDP", "KXPCE", "KXJOBLESS")
+        other = ("KXNECORNYIELD", "KXSUEZWEEKLY", "KXILNUCLEAR", "KXRAIN")
+        book = {s: imm.size_test_arm(s) for s in econ + other}
+        fam = "Econ & rates"
+        for p in (mock.patch.dict(imm._family_cache, clear=True),
+                  mock.patch.object(imm, "_dashboard_family",
+                                    side_effect=lambda s: fam if s in econ else "Another family")):
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.object(imm, "SIZE_TEST_FAMILY", fam):
+            # a named family splits as it would in the whole book; the rest are out of both
+            self.assertEqual({s: imm.size_test_arm(s) for s in econ}, {s: book[s] for s in econ})
+            self.assertEqual({imm.size_test_arm(s) for s in other}, {None})
+            start, _ = imm.size_test_window()
+            for s in other:
+                self.assertEqual(imm.size_test_mult(s, start), 1.0)
+            # with the review's salt, the halves are the ones its ADD HOLDOUT lists
+            import imm_allocation as al
+            with mock.patch.object(imm, "SIZE_TEST_SALT", f"{al.HOLDOUT_SALT}:{fam}"):
+                want = {s: {"step": "test", "hold": "control"}[al.holdout_arm(fam, s)]
+                        for s in econ if book[s] is not None}
+                self.assertEqual({s: imm.size_test_arm(s) for s in want}, want)
+                self.assertEqual(set(want.values()), {"test", "control"})
+            # a family that cannot be looked up splits nothing
+            with mock.patch.object(imm, "_dashboard_family", return_value=""),                     mock.patch.dict(imm._family_cache, clear=True):
+                self.assertEqual({imm.size_test_arm(s) for s in econ + other}, {None})
+        with mock.patch.object(imm, "SIZE_TEST_FAMILY", "Econ and rates"):      # a typo: nobody
+            self.assertEqual({imm.size_test_arm(s) for s in econ + other}, {None})
+        # nothing starts by itself: the window has been over since 11/09
+        with mock.patch.object(imm, "SIZE_TEST_FAMILY", fam):
+            self.assertEqual({imm.size_test_mult(s, self._ts(2026, 12, 26)) for s in econ}, {1.0})
 
     def test_the_temperature_families_are_out_of_both_halves(self):
         # Jack 2026-10-27: "do 1 and 3" (1: "take the temperature markets out

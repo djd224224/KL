@@ -2736,6 +2736,14 @@ SIZE_TEST_EXCLUDE = SIZE_TEST_EXCLUDE | RAIN_DAY_SERIES
 SIZE_TEST_EXCLUDE_PREFIXES = tuple(
     p.strip() for p in os.environ.get(
         "IMM_SIZE_TEST_EXCLUDE_PREFIXES", "KXHIGH,KXLOWT").split(",") if p.strip())
+# ONE FAMILY AT A TIME (review R-261213-14; Jack 2026-12-26: "1,2,3"): with a family named
+# here (series_family's names, "Econ & rates"), only its series split; every other series is out
+# of both halves, so it keeps its size and the scorer compares the family with itself. A family
+# that cannot be looked up splits nothing. With IMM_SIZE_TEST_SALT="alloc-holdout:<family>" the
+# "test" half is the arm the daily review's ADD HOLDOUT lists (imm_allocation.holdout_arm).
+# Empty (the default) = the whole book, as before; naming one starts nothing by itself: the
+# window is IMM_SIZE_TEST_FROM and IMM_SIZE_TEST_DAYS.
+SIZE_TEST_FAMILY = os.environ.get("IMM_SIZE_TEST_FAMILY", "").strip()
 SIZE_TEST_STOP_FILE = "size_test_stop.txt"                     # in STATUS_DIR
 _size_test_stop = {"checked": 0.0, "stopped": False}
 _size_test_cache: Dict[Any, Any] = {}           # the window per knobs, a parity per series
@@ -2774,6 +2782,9 @@ def size_test_arm(series: str) -> Optional[str]:
         return None
     # ...and a QUOTE trial, which is x1 (2026-12-04)
     if globals().get("quote_trial_series", lambda s: False)(series):
+        return None
+    # ...and, with a family named, every series outside it (2026-12-26)
+    if SIZE_TEST_FAMILY and series_family(series) != SIZE_TEST_FAMILY:
         return None
     key = (SIZE_TEST_SALT, series)
     if key not in _size_test_cache:
@@ -5527,6 +5538,17 @@ ORDER_TTL_SECS = _env_int("IMM_ORDER_TTL_SECS", 600)
 # IMM_ORDER_TTL_CYCLE_MULT=0 restores the fixed TTL exactly.
 ORDER_TTL_CYCLE_MULT = _env_float("IMM_ORDER_TTL_CYCLE_MULT", 2.0)
 ORDER_TTL_MAX_SECS = _env_int("IMM_ORDER_TTL_MAX_SECS", 3600)
+# ...BUT NOT PAST A WEDGE (2026-12-26, R-261215-10; Jack: "1,2,3"). The stretch makes a
+# quote rest longer the slower the bot gets, which is backwards once a cycle has stalled:
+# on 12/15 six 10-14 minute cycles left 2,445 orders resting on old prices. So an order
+# placed more than this long after the last COMPLETED cycle is stamped with the plain
+# ORDER_TTL_SECS. Only the stamp changes: order_ttl_secs keeps the stretch for the clocks
+# that ask how long an order already out there may live. MEASURED on the log's per-cycle
+# line: 5 gaps over 480 s from 12/16 to 12/26, 16 orders placed past the line in all of
+# them; inside a stall like 12/15's it reaches 88-526 of a cycle's placements, and one of
+# those deferred past its TTL lapses. One log line a cycle where it binds.
+# IMM_STALE_CYCLE_TTL_CAP_SECS=0 = off.
+STALE_CYCLE_TTL_CAP_SECS = _env_float("IMM_STALE_CYCLE_TTL_CAP_SECS", 480.0)
 # the cycle periods the two adaptive clocks read (the newest full cycles, worst of them:
 # a slowdown must register at once, not after a median catches up)
 CYCLE_PERIOD_SAMPLES = _env_int("IMM_CYCLE_PERIOD_SAMPLES", 5)
@@ -6254,6 +6276,15 @@ BENCH_COOLDOWN_SECS = _env_int("IMM_BENCH_COOLDOWN", 4 * 3600)
 # the bot runs; ~0.02/cycle at 30-45s cycles = ~half-hour memory.
 COVERAGE_EMA_ALPHA = _env_float("IMM_COVERAGE_EMA_ALPHA", 0.02)
 FAILSAFE_CANCEL_AFTER = _env_int("IMM_FAILSAFE_AFTER", 4)
+# FAILSAFE CLOSURE GRACE (review R-261203-05; Jack 2026-12-26: "1,2,3"). Kalshi closes
+# Thursdays 03:00-05:00 ET and publishes it. On 12/03 and 12/24 its cancels answered 503 for
+# minutes inside the closure: each cycle raised "N cancel(s) failed", four in a row tripped the
+# fail-safe, and it cancelled the whole book twice (12/24 08:16:52Z and 08:19:10Z) inside a
+# pause the bot was already holding (_xp). Such an error says nothing about the bot, so it is
+# logged and left out of the count, as a wake from sleep is (_cycle_error). Resting orders
+# still expire on their own TTL, nothing fills while Kalshi is closed, and the count is live
+# again as soon as Kalshi trades. IMM_FAILSAFE_CLOSURE_GRACE=0 counts them as before.
+FAILSAFE_CLOSURE_GRACE = os.environ.get("IMM_FAILSAFE_CLOSURE_GRACE", "1").strip() != "0"
 WAKE_GAP_SECS = 600
 # A SLOW CYCLE IS NOT A RESUME (2026-12-15, of 4 "IMM LIMITS: breach confirmed" emails
 # overnight 12/14-15). The wake grace guards against reads taken right after a sleep, and it
@@ -21866,6 +21897,7 @@ _CONFIG_CODE_KNOBS = (
     "ORDER_TTL_SECS", "PAD_BID_CENTS", "PAD_ASK_CENTS", "PAD_MIN_TICKS_BEHIND",
     # THE TTL MUST OUTLAST A CYCLE (2026-12-15)
     "ORDER_TTL_CYCLE_MULT", "ORDER_TTL_MAX_SECS", "CYCLE_PERIOD_SAMPLES",
+    "STALE_CYCLE_TTL_CAP_SECS",
     "QUALIFY_PATIENCE_CYCLES", "BENCH_COOLDOWN_SECS", "MAX_MARKETS",
     "MAX_POSITION_CONTRACTS", "MAX_EVENT_CONTRACTS",
     "COLLATERAL_BUDGET", "DAILY_LOSS_LIMIT", "NET_LOSS_LIMIT", "ACCOUNT_DROP_HALT", "RATE_FLOOR_TOTAL_ALT",
@@ -21925,7 +21957,7 @@ _CONFIG_CODE_KNOBS = (
     "LONGSHOT_MULT", "LONGSHOT_BID_BELOW",       # the event long-shot cut (2026-10-22)
     "LONGSHOT_ASK_FROM", "LONGSHOT_FAMILIES",
     "SIZE_TEST_MULT", "SIZE_TEST_FROM", "SIZE_TEST_DAYS",   # base size split test (2026-10-26)
-    "SIZE_TEST_SALT", "SIZE_TEST_EXCLUDE_PREFIXES",
+    "SIZE_TEST_SALT", "SIZE_TEST_EXCLUDE_PREFIXES", "SIZE_TEST_FAMILY",
     "EVENT_TOP_N", "EVENT_TOP_N_STICKY", "EVENT_TOP_N_TWO_SIDED",
     "EVENT_TOP_N_LIFETIME", "MENTION_NO_CUTOFF_GATE", "MENTION_NO_CUTOFF_EXEMPT",
     "MENTION_ANNOUNCE_SERIES", "MENTION_ANNOUNCE_FILL_CT",
@@ -22495,6 +22527,7 @@ _CONFIG_CODE_KNOBS = (
     "EXCH_PAUSE_MODE", "EXCH_PAUSE_CODES", "EXCH_PAUSE_POLL_SECS",
     "EXCH_PAUSE_PROBE_SECS", "EXCH_PAUSE_EVENTS", "EXCH_PAUSE_ALERT_MIN",
     "EXCH_PAUSE_OVERRUN_MIN",
+    "FAILSAFE_CLOSURE_GRACE",                    # its errors stay out of the fail-safe (2026-12-26)
     # candidate breaker + fast pull (2026-11-15)
     "CAND_BREAKER", "CAND_MIN_CT", "CAND_HOLD_SECS", "PULL_BATCH",
     # ...its hold by the tripping fill's cash cost (2026-12-08)
@@ -44162,6 +44195,8 @@ class IncentiveMarketMaker:
         self._ws_cancel_times: Deque[float] = deque()
         self._ws_wake = False
         self._last_cycle_start = 0.0
+        self._stale_ttl_logged: Optional[float] = None     # the cycle whose cap line is out
+        self._resting_seen = 0                             # orders the last cycle's read found
         # REST audit (2026-10-04, see WS_AUDIT_EVERY): the trip window holds
         # (whole book equal, top of book equal) for the latest compares
         self._ws_audit = {"audits": 0, "rest_errors": 0, "trips": 0,
@@ -46954,8 +46989,9 @@ class IncentiveMarketMaker:
         self._heartbeat = time.time()      # see cancel_order heartbeat note
         q = self._hard_cap(q, "place")     # IMM_HARD_ORDER_MAX (0 = off)
         client_order_id = f"{CLIENT_ORDER_PREFIX}-{RUN_ID}-{uuid.uuid4().hex[:12]}"
-        # stamped per-send; THE TTL MUST OUTLAST A CYCLE stretches it while cycles are slow
-        expiration_ts = int(time.time() + self.order_ttl_secs())
+        # stamped per-send; THE TTL MUST OUTLAST A CYCLE stretches it while cycles are slow,
+        # and not once this one has stalled (STALE_CYCLE_TTL_CAP_SECS)
+        expiration_ts = int(time.time() + self.stamp_ttl_secs())
         # Never let an order outlive the market's event-start cutoff: the
         # exchange enforces the user's hard rule even if this process dies.
         cutoff_ts = self.state.cutoff_ts.get(q.ticker)
@@ -60851,6 +60887,7 @@ class IncentiveMarketMaker:
 
         _rr_t0 = time.time()
         resting = self.fetch_resting_orders(now_ts)   # populates _foreign_resting
+        self._resting_seen = len(resting)
         if self._sib is not None and self._sib_after_read(resting, now_ts):
             return                         # THE MIRROR: both instances on one account
         if self._bcx_sent:
@@ -65308,6 +65345,22 @@ class IncentiveMarketMaker:
         want = ORDER_REFRESH_SECS + ORDER_TTL_CYCLE_MULT * p
         return int(min(max(float(ORDER_TTL_SECS), want), float(ORDER_TTL_MAX_SECS)))
 
+    def stamp_ttl_secs(self) -> int:
+        """order_ttl_secs for an order going out now: the plain ORDER_TTL_SECS once the last
+        completed cycle is STALE_CYCLE_TTL_CAP_SECS old (NOT PAST A WEDGE)."""
+        ttl = self.order_ttl_secs()
+        if STALE_CYCLE_TTL_CAP_SECS <= 0 or ttl <= ORDER_TTL_SECS or not self._cycle_times:
+            return ttl
+        stale = time.time() - self._cycle_times[-1][2]
+        if stale <= STALE_CYCLE_TTL_CAP_SECS:
+            return ttl
+        if self._stale_ttl_logged != self._last_cycle_start:
+            self._stale_ttl_logged = self._last_cycle_start
+            log(f"{self.tag} ! stale-cycle TTL cap: no completed cycle for {stale:.0f}s (cap "
+                f"{STALE_CYCLE_TTL_CAP_SECS:g}s): orders placed from here in this cycle expire in "
+                f"{ORDER_TTL_SECS}s, not {ttl}s; {self._resting_seen} resting at its read")
+        return ORDER_TTL_SECS
+
     def renew_urgent_secs(self) -> float:
         """PLACE PRIORITY's urgency horizon, stretched to the cycle period."""
         if RENEW_URGENT_CYCLE_MULT <= 0:
@@ -66613,6 +66666,43 @@ class IncentiveMarketMaker:
             log(f"{self.tag} ! shutdown cancel failed: {e} "
                 # the STAMPED TTL, not the nominal one: what a failed cancel really leaves
                 f"(orders TTL-expire within {self.order_ttl_secs()}s)")
+
+    def _closure_grace(self, e: Exception, now: float) -> bool:
+        """FAILSAFE CLOSURE GRACE: True for a cycle error Kalshi's own trading pause
+        explains -- its refusal names the pause, or one is being held (_xp, emptied as
+        soon as Kalshi trades again) inside a closure on its published schedule."""
+        if not FAILSAFE_CLOSURE_GRACE:
+            return False
+        if exchange_pause_code(e):
+            return True
+        return bool(self._xp) and self._xp_closure(now)[0] is not None
+
+    def _cycle_error(self, e: Exception, top: float, now: float) -> None:
+        """A full cycle (started at `top`) raised `e`: count it, and cancel every resting
+        order once FAILSAFE_CANCEL_AFTER in a row have -- less the ones a wake from sleep or
+        Kalshi's own closure explains."""
+        if now - top > WAKE_GAP_SECS:
+            self.wake_grace_until = now + WAKE_GRACE_SECS
+        self._note_net_error(e)     # (UNIVERSE_NET_GUARD)
+        self.state.errors_today += 1
+        if now < self.wake_grace_until:
+            log(f"{self.tag} ! cycle error during wake grace: {e!r}")
+        elif self._closure_grace(e, now):
+            log(f"{self.tag} ! cycle error during exchange closure (not counted toward "
+                f"the fail-safe): {e!r}")
+        else:
+            self.state.consecutive_errors += 1
+            log(f"{self.tag} ! cycle error #{self.state.consecutive_errors}: {e!r}")
+            if self.state.consecutive_errors >= FAILSAFE_CANCEL_AFTER:
+                log(f"{self.tag} fail-safe: cancelling all resting orders")
+                try:
+                    self.cancel_all_bot_orders()
+                except Exception as e2:
+                    log(f"{self.tag} ! fail-safe cancel failed: {e2}")
+                self.alerter.alert(
+                    "failsafe", f"{self.state.consecutive_errors} consecutive "
+                    f"cycle errors (last: {e!r:.120}); cancelled all",
+                    key="failsafe")
 
     def run(self, once: bool = False) -> None:
         mode = "LIVE" if self.live else "DRY RUN (no orders placed; --live to trade)"
@@ -70086,7 +70176,8 @@ class IncentiveMarketMaker:
         _st0, _st1 = size_test_window()
         if _st0 is not None:
             log(f"size split test (2026-10-22): x{SIZE_TEST_MULT:g} on the family wire for the "
-                f"'test' half of the series (sha256 '{SIZE_TEST_SALT}'), "
+                f"'test' half of the series (sha256 '{SIZE_TEST_SALT}'"
+                + (f"; {SIZE_TEST_FAMILY} only" if SIZE_TEST_FAMILY else "") + "), "
                 f"{datetime.fromtimestamp(_st0, ET):%m-%d %H:%M} to "
                 f"{datetime.fromtimestamp(_st1, ET):%m-%d %H:%M} ET; out of both halves: "
                 f"hand-tuned ladders, "
@@ -70187,25 +70278,7 @@ class IncentiveMarketMaker:
                 except Exception as e:
                     now = time.time()
                     prev_end = now
-                    if now - top > WAKE_GAP_SECS:
-                        self.wake_grace_until = now + WAKE_GRACE_SECS
-                    self._note_net_error(e)     # (UNIVERSE_NET_GUARD)
-                    self.state.errors_today += 1
-                    if now < self.wake_grace_until:
-                        log(f"{self.tag} ! cycle error during wake grace: {e!r}")
-                    else:
-                        self.state.consecutive_errors += 1
-                        log(f"{self.tag} ! cycle error #{self.state.consecutive_errors}: {e!r}")
-                        if self.state.consecutive_errors >= FAILSAFE_CANCEL_AFTER:
-                            log(f"{self.tag} fail-safe: cancelling all resting orders")
-                            try:
-                                self.cancel_all_bot_orders()
-                            except Exception as e2:
-                                log(f"{self.tag} ! fail-safe cancel failed: {e2}")
-                            self.alerter.alert(
-                                "failsafe", f"{self.state.consecutive_errors} consecutive "
-                                f"cycle errors (last: {e!r:.120}); cancelled all",
-                                key="failsafe")
+                    self._cycle_error(e, top, now)
                 now_utc = datetime.now(timezone.utc)
                 # (the daily roll runs at the top of run_cycle, before the halts)
                 self.write_status(now_utc)
