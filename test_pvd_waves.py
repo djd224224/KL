@@ -208,6 +208,15 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(st(cap("ALL:95:1", "ALL:90:0")), [pw.FAIL])
         self.assertEqual(st(cap("ALL:90:0")), [pw.PASS])          # off
         self.assertEqual(st(cap("ALL:90:50")), [pw.PASS])         # a real size
+        # a market on its own cap (TICKER:C:N, Jack 2026-12-26 "Do 2") is a line of its own
+        own = lambda *v, auto=True: [r for r in pw.wave_checks("w", cap(*v), auto=auto) if r[1] == "w main own side caps"]
+        self.assertEqual(own("ALL:90.01:0"), [])
+        got = own("ALL:90.01:0", "KXGOOD-28PA-ABC:50:1000", "KXGOOD-28FL-DEF:50:500")
+        self.assertEqual([r[0] for r in got], [pw.PASS])
+        self.assertIn("2 market(s) on their own: KXGOOD-28PA-ABC 1000 from 50c, KXGOOD-28FL-DEF 500 from 50c", got[0][2])
+        self.assertEqual(st(cap("ALL:90.01:0", "KXGOOD-28PA-ABC:50:1000")), [pw.PASS])
+        self.assertEqual([r[0] for r in own("KXGOOD-28PA-ABC:50:5")], [pw.FAIL])       # a probe lot
+        self.assertEqual([r[0] for r in own("KXGOOD-28PA-ABC:50:5", auto=False)], [pw.WARN])
 
     def test_tune_stamps_the_wave_added_and_the_report_lists_every_lever(self):
         """the bot's UNWIND_ONLY_WAVES covers only waves added before it (the tune

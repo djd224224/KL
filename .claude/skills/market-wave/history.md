@@ -469,3 +469,10 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **Why nothing rests rather than a lower bid:** with the reward target already in front of it, a bid under theirs earns nothing, so the bot drops it.
 - **The emails:** 86 dark emails in three days (61 of them on 12/25, 53 naming under 10 markets): the count sat on the threshold, and each check named the few markets that were new to it. Now `limit` is its own reason and an episode emails once. The live check on 12/26: 359 dark of 1,353, 320 of them on our own bid limit, 5 unexplained.
 - **The lesson:** a price limit is a size decision. Put its dark count beside its $/day when it ships, and teach the dark check its reason in the same commit.
+
+## 12/26: the ask trial, and a market's own side cap
+
+- **The question** (Jack, 12/26): "Investigate dark presidential markets more and what's required to get them live again". Three ways were put to Jack: pay more (a higher bid ceiling), sell to the makers bidding past us, or wait (the advice then). **"Do 2"**: sell, as the \$5,000 trial on seven markets. Selling on all 213 could have tied up ~\$530k against ~\$20.7k of cash.
+- **What was missing:** the wave's `ALL:90.01:0` holds every such ask at 0, a `SERIES` cap would have moved the whole series, and a pin loses to the cap. So `--side-cap` takes a ticker.
+- **Why the \$ steps leave the capped side out:** with the ask resting ~\$1,000 of its own, the one-sided step read the market as already at its level and the steps would have scaled the bid on the ask's dollars. The tests compare it run by run with the ask off: everything but the ask is the same.
+- **Checked before it shipped:** the wave's real tune command on copies of the live list, network reads shared. New code without the caps = main's list (9,973 entries); with them, only the seven differ, and only in `ask_size` and its note.
