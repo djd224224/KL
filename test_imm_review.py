@@ -8030,6 +8030,78 @@ class SizeStepTests(Base):
         self.assertEqual(rv.registry_flags(DAY, {}), [])
 
 
+class LosersAheadTests(Base):
+    """2d. The programs about to start on series that lately lost money (12/26: monthly rain's
+    January programs were on Kalshi's list and nothing set them beside December's loss)."""
+
+    def collect(self, **env):
+        with mock.patch.dict(os.environ, env):
+            return rv.collect(DAY, bootstrap_days=0, only=["losers_ahead"])
+
+    def seed(self):
+        end = rv.et_bounds(DAY)[1]
+        iso = lambda h: datetime.fromtimestamp(end + h * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def prog(a, b, usd_):
+            return {"periods": [[iso(a), iso(b), False]], "reward": usd_ * 10000}
+        self.write("reward_programs.json", json.dumps({
+            "KXRAINAAAM-26DEC-1": prog(24, 120, 100), "KXRAINAAAM-26DEC-2": prog(25, 120, 50),
+            "KXRAINBBBM-26DEC-1": prog(24, 120, 100),
+            "KXRT-GOOD-90": prog(24, 48, 700),                   # its series made money
+            "KXRAINCCCM-26NOV-1": prog(-24, 12, 900),            # already running at the day's end
+            "KXRAINCCCM-26DEC-1": prog(24 * 9, 24 * 20, 900)}))  # further out than the horizon
+        F = {k: 0 for k in rv.DAY_FIELDS}
+
+        def row(**kw):
+            return [dict(F, **kw)[k] for k in rv.DAY_FIELDS]
+        self.archive(DAY, {"KXRAINAAAM-26NOV-1": row(rew=10, pnl=-90, cr=-20, cs=-10, fills=3, cts=300),
+                           "KXRAINCCCM-26NOV-1": row(rew=0, pnl=-900, fills=9, cts=900),
+                           "KXRT-GOOD-80": row(rew=50, pnl=-20, fills=1, cts=10)})
+        self.archive(DAY - timedelta(days=1), {"KXRAINBBBM-26NOV-1": row(rew=5, pnl=-45, fills=2, cts=100)})
+
+    def test_a_losing_familys_next_programs_are_listed_as_one_batch(self):
+        self.seed()
+        la = self.collect()["losers_ahead"]
+        self.assertNotIn("error", la)
+        self.assertEqual((la["ahead"], la["days"]), (2, 2))
+        r, = la["batches"]                      # -80 and -40: neither city alone is over the bar
+        self.assertEqual((r["series"], r["markets"], r["pool"], r["in_h"]), (2, 3, 250, 24.0))
+        self.assertEqual((r["rew"], r["pnl"], r["new_fills"], r["net"]), (15.0, -135.0, -105.0, -120.0))
+        self.assertEqual((r["fills"], r["cts"]), (5, 400))
+        self.assertEqual(r["worst"], [["KXRAINAAAM", -80.0], ["KXRAINBBBM", -40.0]])
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 2d. Losers with a new program ahead", md)
+        self.assertIn("| 24 h | 2 | 3 | $250 | -$120.00 | +$15.00 | -$135.00 | -$105.00 | 5 | 400 | "
+                      "KXRAINAAAM -$80.00, KXRAINBBBM -$40.00 |", md)
+
+    def test_one_losing_series_lists_a_batch_that_made_money(self):
+        self.seed()
+        with mock.patch.object(rv, "LOSERS_AHEAD_NET", -60.0), \
+                mock.patch.object(rv, "family_of", return_value=("One family", "")):
+            self.archive(DAY, {"KXRAINAAAM-26NOV-1": [dict({k: 0 for k in rv.DAY_FIELDS}, rew=10, pnl=-90)[k]
+                                                      for k in rv.DAY_FIELDS],
+                               "KXRAINBBBM-26NOV-2": [dict({k: 0 for k in rv.DAY_FIELDS}, rew=500)[k]
+                                                      for k in rv.DAY_FIELDS]})
+            la = rv.sec_losers_ahead(DAY)
+        r = next(x for x in la["batches"] if x["series"] == 2)
+        self.assertGreater(r["net"], 0)
+        self.assertEqual(r["worst"], [["KXRAINAAAM", -80.0]])
+
+    def test_nothing_ahead_a_missing_file_and_the_switch(self):
+        self.write("reward_programs.json", json.dumps({}))
+        L = []
+        rv._ev_losers_ahead(self.collect(), L.append)
+        self.assertIn("None of the 0 batches ahead.", L)
+        os.remove(rv.programs_path())
+        self.assertIn("unreadable", self.collect()["losers_ahead"]["error"])
+        ev = self.collect(IMM_REVIEW_LOSERS_AHEAD="0")
+        self.assertNotIn("losers_ahead", ev)
+        L = []
+        rv._ev_losers_ahead(ev, L.append)
+        self.assertIn("IMM_REVIEW_LOSERS_AHEAD=0", "\n".join(L))
+
+
 class ExitValueTests(Base):
     """2c. The exit book priced (imm_exit_value, R-261214-09; Jack 2026-12-15: "yes"): the
     block is collected after the moat, rendered after 2b, switched off by its env, and a

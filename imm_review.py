@@ -2569,6 +2569,99 @@ def _ev_exit_value(ev: dict, a) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2d. Losers with a new program ahead (2026-12-26; standing approval S1, Jack 2026-12-15)
+# ---------------------------------------------------------------------------
+# Monthly rain lost through December and its January programs (279 markets, 40 cities) were on
+# Kalshi's list the day before they began, but nothing here set the two side by side: a session
+# found it by hand that morning. Each BATCH is the markets of one family whose programs start and
+# end on the same ET days (a family's cities are a series each, so no one series shows the loss),
+# read against what those series earned over the last LOSERS_AHEAD_DAYS days. A batch is listed
+# when it, or one series in it, netted LOSERS_AHEAD_NET or worse. IMM_REVIEW_LOSERS_AHEAD=0
+# turns it off.
+LOSERS_AHEAD_DAYS = 35            # the record read: a monthly program and its last days
+LOSERS_AHEAD_NEXT = 8.0           # programs starting within this many days of the day's end
+LOSERS_AHEAD_NET = -100.0         # rewards plus trading over the record, $
+LOSERS_AHEAD_SHOW = 12
+
+
+def sec_losers_ahead(day: date) -> dict:
+    """2d. Reward programs about to start on series that lately lost money: {"batches": [{family,
+    start, end, series, markets, pool, rew, pnl, new_fills, net, fills, cts, worst}], ...}, the
+    worst first. Rewards MODELLED, trading MEASURED at the last trade, the pool Kalshi's."""
+    import imm_program_life as pl
+    e_day = et_bounds(day)[1]
+    ahead: Dict[Tuple[str, str, str], dict] = {}
+
+    def on_record(t: str, rec: dict) -> None:
+        for a, b, usd_ in program_periods(rec):
+            if e_day <= a < e_day + LOSERS_AHEAD_NEXT * 86400.0:
+                s = series_of(t)
+                k = (family_of(s)[0], pl.et(a)[:5], pl.et(b)[:5])
+                x = ahead.setdefault(k, {"at": a, "pool": 0.0, "markets": set(), "series": set()})
+                x["at"] = min(x["at"], a)
+                x["pool"] += usd_
+                x["markets"].add(t)
+                x["series"].add(s)
+    try:
+        stream_programs(programs_path(), on_record)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    rec: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    n = 0
+    for i in range(LOSERS_AHEAD_DAYS):
+        blob = load_archive((day - timedelta(days=i)).isoformat())
+        if not blob:
+            continue
+        n += 1
+        for t, v in market_rows(blob):
+            r = rec[series_of(t)]
+            for k in ("rew", "pnl", "cr", "cs", "fills", "cts"):
+                r[k] += _f(v.get(k))
+    net = lambda s: rec[s]["rew"] + rec[s]["pnl"] if s in rec else 0.0
+    rows = []
+    for (fam, a, b), x in ahead.items():
+        tot = {k: sum(rec[s][k] for s in x["series"] if s in rec) for k in ("rew", "pnl", "cr", "cs", "fills", "cts")}
+        worst = sorted(((s, net(s)) for s in x["series"] if net(s) < 0), key=lambda w: w[1])[:3]
+        if tot["rew"] + tot["pnl"] > LOSERS_AHEAD_NET and not (worst and worst[0][1] <= LOSERS_AHEAD_NET):
+            continue
+        rows.append({"family": fam, "start": a, "end": b, "in_h": round((x["at"] - e_day) / 3600.0, 1),
+                     "series": len(x["series"]), "markets": len(x["markets"]), "pool": round(x["pool"]),
+                     "rew": round(tot["rew"], 2), "pnl": round(tot["pnl"], 2),
+                     "new_fills": round(tot["pnl"] - tot["cr"] - tot["cs"], 2),
+                     "net": round(tot["rew"] + tot["pnl"], 2), "fills": int(tot["fills"]), "cts": round(tot["cts"]),
+                     "worst": [[s, round(v, 2)] for s, v in worst]})
+    rows.sort(key=lambda r: r["net"])
+    return {"batches": rows, "ahead": len(ahead), "days": n}
+
+
+def _ev_losers_ahead(ev: dict, a) -> None:
+    la = ev.get("losers_ahead")
+    a("## 2d. Losers with a new program ahead")
+    if la is None:
+        a("Not collected (IMM_REVIEW_LOSERS_AHEAD=0).")
+        return
+    if la.get("error"):
+        a(f"Failed: {la['error']}")
+        return
+    a(f"Kalshi's programs that start within {LOSERS_AHEAD_NEXT:g} days of the day's end, one batch a family x start x "
+      f"end day, against their series' last {la.get('days')} days: rewards MODELLED, trading MEASURED at the last "
+      f"trade, the pool Kalshi's. Listed: a batch, or a series in it, at {usd(LOSERS_AHEAD_NET)} or worse.")
+    rows = la.get("batches") or []
+    if not rows:
+        a(f"None of the {la.get('ahead')} batches ahead.")
+        return
+    a("| family | program (ET) | starts in | series | markets | pool | net | rewards | trading | new fills | fills | "
+      "contracts | worst series |")
+    a("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    for r in rows[:LOSERS_AHEAD_SHOW]:
+        a(f"| {r['family']} | {r['start']} to {r['end']} | {r['in_h']:g} h | {r['series']} | {r['markets']} | "
+          f"${r['pool']:,.0f} | {usd(r['net'])} | {usd(r['rew'])} | {usd(r['pnl'])} | {usd(r['new_fills'])} | "
+          f"{r['fills']} | {r['cts']:,} | " + ", ".join(f"{s} {usd(v)}" for s, v in r["worst"]) + " |")
+    if len(rows) > LOSERS_AHEAD_SHOW:
+        a(f"... and {len(rows) - LOSERS_AHEAD_SHOW} more.")
+
+
+# ---------------------------------------------------------------------------
 # 2b. Concentration: one-way books building per event (R-261128-06)
 # ---------------------------------------------------------------------------
 # On 11/28 monthly rain at x15 sold 12,508 of its 13,147 contracts one way and
@@ -13607,6 +13700,9 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # give the book's net per $1k; read-only, places nothing; IMM_REVIEW_EXIT_VALUE=0 turns it off
     if want("exit_value") and os.environ.get("IMM_REVIEW_EXIT_VALUE", "1") != "0":
         ev["exit_value"] = _section("exit_value", sec_exit_value, day)
+    # 2d. the programs about to start on series that lately lost money; IMM_REVIEW_LOSERS_AHEAD=0 off
+    if want("losers_ahead") and os.environ.get("IMM_REVIEW_LOSERS_AHEAD", "1") != "0":
+        ev["losers_ahead"] = _section("losers_ahead", sec_losers_ahead, day)
     if want("counterfactual"):
         ev["counterfactual"] = _section("counterfactual", sec_counterfactual, day)
     if want("coverage"):
@@ -14577,6 +14673,7 @@ EV_SECTIONS = (
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
     ("2c. Exit book priced", _ev_exit_value),
+    ("2d. Losers with a program ahead", _ev_losers_ahead),
     ("3. Adverse selection", _ev_adverse),
     ("3b. Fills before the decision", _ev_eve_fills),
     ("3c. Kept sides of the breakers", _ev_keep),
