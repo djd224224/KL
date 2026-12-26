@@ -77,14 +77,15 @@ def build():
     return data.get("generated_et") or "?", out.getvalue()
 
 
-def outcome(stdout):
+def outcome(stdout, url=URL):
     """(status line, cost USD) from the run's event stream (stream-json).
 
-    PUBLISHED only when an Artifact publish to URL came back accepted: its
+    PUBLISHED only when an Artifact publish to url came back accepted: its
     result is no error and starts "Published" (an identical file does too,
     under the same version number; probed 12/26). Else REFUSED with the tool's
     last reason, or NOT PUBLISHED with the model's reply when it never got to a
-    publish. None when stdout holds no event."""
+    publish. None when stdout holds no event. wave_pocket_publish.py reads its
+    own page's runs with it."""
     calls, accepted, refused, reply, cost, seen = set(), "", "", "", 0.0, False
     for ln in (stdout or "").splitlines():
         try:
@@ -103,7 +104,7 @@ def outcome(stdout):
             elif c.get("type") == "tool_result" and c.get("tool_use_id") in calls:
                 t = c.get("content")
                 t = " ".join((t if isinstance(t, str) else " ".join(x.get("text") or "" for x in t or [])).split())
-                if not c.get("is_error") and t.startswith("Published") and URL in t:
+                if not c.get("is_error") and t.startswith("Published") and url in t:
                     m = re.search(r"\(Version (\d+)\)", t)
                     accepted = "PUBLISHED" + (f" version {m.group(1)}" if m else "")
                 else:
