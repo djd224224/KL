@@ -244,6 +244,87 @@ class TestEvaluate(unittest.TestCase):
         b, _, _ = A.evaluate(T0, c, knobs(exempt_new=False), [order("KX-NEW", "bid", 5, 50)], {})
         self.assertEqual(rules(b), [("waves_unwind", "bid")])
 
+    def test_candidate_unwind(self):
+        """Jack 2026-12-26: "Yes", to "Should I teach the audit about the candidate buy-back,
+        so it stops flagging these bids?" -- the 12/26 17:12Z email's own shape: DeSantis in
+        Ohio, long 450 with 3,562 bid at 13c, net short 8,710 over all his states"""
+        sw = {A.UNWIND_WAVES_ONLY_FILE: (T0 - timedelta(days=20)).timestamp()}
+        new = dict(FULL, size=6000, max_position=6000, wave_added=z(T0 - timedelta(days=5)))
+        oh, tx, ps = "KXRPRESPRIMARY-28OH-RDES", "KXRPRESPRIMARY-28TX-RDES", "KXPRESSTATEPERSON-OH-28-RDES"
+        aoc = "KXDPRESPRIMARY-28NM-AOC"
+        rds = frozenset({"person:2028:RDES"})
+        waves = {t: new for t in (oh, tx, ps, aoc)}
+        held = {oh: 450, tx: -9160}
+        bid = [order(oh, "bid", 13, 3562)]
+        breach = [("waves_unwind", "bid")]
+
+        def ev(os_, pos=held, people=rds, waves=waves, more=None, stops=None):
+            c = cfg(waves=waves, switches=dict(sw, **(more or {})), stops=stops)
+            c["person_unwind"] = people
+            b, _, cover = A.evaluate(T0, c, knobs(), os_, pos)
+            return b, cover["person_unwind_long"]
+        self.assertEqual(ev(bid), ([], [oh]))
+        # nobody marked, or somebody else: the breach stands
+        for people in (frozenset(), frozenset({"person:2028:MRUB"}), frozenset({"person:2032:RDES"})):
+            b, left = ev(bid, people=people)
+            self.assertEqual((rules(b), left), (breach, []), people)
+        # marked, but the account is no longer net short on the person: the mark hides nothing
+        for other in (-450, 0, 900):
+            self.assertEqual(rules(ev(bid, pos={oh: 450, tx: other})[0]), breach, other)
+        # the net is the person's over every series, and only that person's
+        self.assertEqual(ev(bid, pos={oh: 450, ps: -9160}), ([], [oh]))
+        self.assertEqual(rules(ev(bid, pos={oh: 450, aoc: -9160})[0]), breach)
+        # another person's long beside it is judged as ever
+        b, left = ev(bid + [order(aoc, "bid", 1.1, 2818)], pos=dict(held, **{aoc: 1279}))
+        self.assertEqual([(f["ticker"], f["rule"]) for f in b], [(aoc, "waves_unwind")])
+        self.assertEqual(left, [oh])
+        # its asks still only close
+        self.assertEqual(ev([order(oh, "ask", 95, 450)])[0], [])
+        self.assertEqual(rules(ev([order(oh, "ask", 95, 900)])[0]), [("waves_unwind", "ask")])
+        # a short is judged as ever: it buys back its own size and sells nothing more
+        short = {oh: 450, tx: -4000}
+        self.assertEqual(rules(ev([order(tx, "bid", 13, 4500)], pos=short)[0]), breach)
+        self.assertEqual(rules(ev([order(tx, "ask", 95, 100)], pos=short)[0]), [("waves_unwind", "ask")])
+        # every other rule still reads the long: its position cap, an OFF side, bot-wide
+        # UNWIND_ONLY, HALT and a hand stop
+        self.assertEqual(rules(ev([order(oh, "bid", 13, 5600)])[0]), [("position_cap", "bid")])
+        off = dict(waves, **{oh: dict(new, bid_size=0)})
+        self.assertIn(("side_off", "bid"), rules(ev(bid, waves=off)[0]))
+        self.assertEqual(rules(ev(bid, more={A.UNWIND_ONLY_FILE: 1.0})[0]), [("unwind_only", "bid")])
+        self.assertEqual(rules(ev(bid, more={A.HALT_FILE: 1.0})[0]), [("halt", "*")])
+        self.assertEqual(rules(ev(bid, stops={oh: "by hand"})[0]), [("hand_stop", "*")])
+        # a wave listed before the switch is covered whatever is held, as in the bot
+        old = {n: v for n, v in new.items() if n != "wave_added"}
+        self.assertEqual(rules(ev(bid, waves=dict(waves, **{oh: old}))[0]), breach)
+
+    def test_person_key(self):
+        for t, want in (("KXRPRESPRIMARY-28OH-RDES", "person:2028:RDES"),
+                        ("KXPRESNOMR-28-RDES", "person:2028:RDES"),
+                        ("KXPRESSTATEPERSON-OH-28-RDES", "person:2028:RDES"),
+                        ("KXPRESSTATEPERSON-OHX-28-RDES", None), ("KXRPRESPRIMARY-OH-RDES", None),
+                        ("KXRPRESPRIMARY-28OH", None), ("KXSENATERACE-OH-28-R", None), ("", None)):
+            self.assertEqual(A.person_key_of(t), want, t)
+
+    def test_load_person_unwind(self):
+        p = os.path.join(tempfile.mkdtemp(dir=_TMP), A.CORR_STATUS_FILE)
+        now = T0.timestamp()
+
+        def put(doc):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(doc if isinstance(doc, str) else json.dumps(doc))
+            return A.load_person_unwind(p, now)
+        self.assertEqual(A.load_person_unwind(p, now), frozenset())              # missing
+        g = {"person:2028:RDES": {"unwinding": True}, "person:2028:AOC": {"cap": 7500},
+             "rain:2026-12": {"unwinding": True}}
+        self.assertEqual(put({"generated_at": T0.isoformat(), "groups": g}), {"person:2028:RDES"})
+        self.assertEqual(put({"generated_at": (T0 - timedelta(seconds=1799)).isoformat(), "groups": g}),
+                         {"person:2028:RDES"})
+        for bad in ({"generated_at": (T0 - timedelta(seconds=1801)).isoformat(), "groups": g},
+                    {"groups": g}, {"generated_at": T0.isoformat(), "groups": ["x"]}, "[]"):
+            self.assertEqual(put(bad), frozenset(), bad)
+        with mock.patch.object(A.time, "sleep", lambda s: None):
+            self.assertEqual(put("{half a fi"), frozenset())                     # unreadable: nobody
+
     def test_wave_unwind_full_size(self):
         """Jack 2026-12-05: "when unwinding market waves, if the new quote is <50c then can
         rest full size, not just the size to unwind" -- under UNWIND_ONLY_WAVES the reducing
@@ -1377,6 +1458,29 @@ class TestRun(unittest.TestCase):
         self.assertEqual(rc4, 0)
         self.assertEqual(A.status(A.build_parser().parse_args(["status", "--status-dir", self.sd])), 0)
 
+    def test_the_run_reads_the_candidate_unwind_from_the_bots_file(self):
+        oh, tx = "KXRPRESPRIMARY-28OH-RDES", "KXRPRESPRIMARY-28TX-RDES"
+        e = dict(FULL, size=6000, max_position=6000, wave_added=z(T0 - timedelta(days=5)))
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": AHEAD, "markets": {oh: e, tx: e}}, fh)
+        sw = os.path.join(self.sd, A.UNWIND_WAVES_ONLY_FILE)
+        with open(sw, "w", encoding="utf-8"):
+            pass
+        old = (T0 - timedelta(days=20)).timestamp()
+        os.utime(sw, (old, old))
+        k = FakeKalshi([raw_order(oh, "bid", "0.1300", 3562)],
+                       [{"ticker": oh, "position_fp": "450.00"}, {"ticker": tx, "position_fp": "-9160.00"}])
+        A.run(self.args(), get=k, now=T0, sender=self.sender)
+        with open(os.path.join(self.sd, A.CORR_STATUS_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"generated_at": T0.isoformat(),
+                       "groups": {"person:2028:RDES": {"unwinding": True}}}, fh)
+        A.run(self.args(), get=k, now=T0 + timedelta(minutes=5), sender=self.sender)
+        a, b = self.rows()
+        self.assertEqual((a["by_rule"], a["person_unwind"], a["cover"]["person_unwind_long"]),
+                         ({"waves_unwind": 1}, [], []))
+        self.assertEqual((b["breaches"], b["person_unwind"], b["cover"]["person_unwind_long"]),
+                         (0, ["person:2028:RDES"], [oh]))
+
     def test_the_run_reads_the_dollar_caps_from_the_bots_row(self):
         made = T0 - timedelta(minutes=2, seconds=2)                    # raw_order's created_time
         e = dict(FULL, size=300, bid_size=300, ask_size=0,
@@ -2195,6 +2299,22 @@ class TestBotSourceDrift(unittest.TestCase):
                 'return abs(remaining - q.count) <= max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
                 'stale = age > order_refresh_secs(oid) or ('):
             self.has(s)
+
+    def test_candidate_unwind(self):
+        """THE CANDIDATE UNWIND restates _waves_switch_covers' long, person_key_of and the mark"""
+        for s in ('if _p >= 1 and self._person_unwinding(t):\n            return False\n'
+                  '        return UNWIND_WAVES_HELD and',
+                  'CORR_STATUS_FILE = "corr_groups.json"',
+                  'CORR_STATUS_SECS = 300.0',
+                  '"generated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),',
+                  'if k in self._person_unwind and PERSON_UNWIND_MODE == "on":\n'
+                  '                groups[k]["unwinding"] = True',
+                  'or g["net"] > -1.0:',
+                  'return ((f"person:20{p[2]}:{p[3]}", 1),)',
+                  'return ((f"person:20{m.group(1)}:{p[2]}", 1),)'):
+            self.has(s)
+        m = re.search(r"^_CORR_PERSON = frozenset\(\{(.*?)\}\)", self.src, re.M | re.S)
+        self.assertEqual(set(re.findall(r'"(\w+)"', m.group(1))), set(A.PERSON_SERIES))
 
     def test_entry_size_stamps(self):
         """WRITE RACE reads the stamps the wave tuner writes when it changes an entry's sizes
