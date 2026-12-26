@@ -25253,10 +25253,11 @@ def share_gate_reason(ticker: str, now_ts: float,
 #     younger than RAIN_MONTHLY_DRY_MIN,
 #   - the event's last CLI is stale (rain_monthly.STALE_CLI_HOURS),
 #   - its strike sits within the writer's BOUNDARY_IN of the month-to-date,
-#   - its touch fights the fair on the adverse side by more than
-#     RAIN_MONTHLY_TOL_CENTS -- since 2026-10-29, on the bid side, only the
-#     bids: the asks quote alone while they clear the payout floor
-#     (RAIN_MONTHLY_ONE_SIDE).
+#   - its touch fights the fair by more than RAIN_MONTHLY_TOL_CENTS. An offer
+#     that far under the fair takes out the asks only: the bids quote alone
+#     while they clear the payout floor (RAIN_MONTHLY_BUY_ONLY, 2026-12-26).
+#     A bid that far over it takes out both sides, or the bids only with
+#     RAIN_MONTHLY_ONE_SIDE (2026-10-29; 0 in the launcher since 12/26).
 # Size and band stay the rain family's (5-90c, global ladder, the KXRAIN
 # evening halving); no per-event cap of its own until 2026-11-29
 # (RAIN_MONTHLY_EVENT_CAP). Kill switch IMM_RAIN_MONTHLY_ENABLE=0.
@@ -25267,8 +25268,8 @@ RAIN_MONTHLY_SERIES = frozenset(s.strip() for s in os.environ.get(
 # monthly"), 10c before. On the 11/27 17:40Z December books 35 of 245
 # strikes sold only at 10c (book bids 10-25c over fair; Atlanta's 4-7 inch
 # strikes bid 13-18c over a fair that tracks its 46 Decembers), 5 at 20c.
-# Both sides widen: an offer under fair - 20 parks both. The period
-# markets keep RAIN_PERIOD_TOL_CENTS. Back out: IMM_RAIN_MONTHLY_TOL_CENTS=10.
+# Both sides widen. The period markets keep RAIN_PERIOD_TOL_CENTS. The
+# launcher runs 10c again since 2026-12-26.
 RAIN_MONTHLY_TOL_CENTS = _env_int("IMM_RAIN_MONTHLY_TOL_CENTS", 20)
 RAIN_MONTHLY_TTL_MIN = _env_int("IMM_RAIN_MONTHLY_TTL_MIN", 30)
 RAIN_MONTHLY_REFRESH_SECS = _env_int("IMM_RAIN_MONTHLY_REFRESH_SECS", 600)
@@ -25504,7 +25505,7 @@ def weather_fair_gate_reason(state: dict, ticker: str, now_ts: float,
 # (drop_unearning_sides in the quote loop), the other side joins the touch.
 # On the 10/4 season book (fair 78/51/21/9/3/1 for T10..T35 vs 26-28c bids
 # up the ladder) that is T25's bid capped at 19 and T35's at 10, both asks
-# at the touch. IMM_RAIN_PERIOD_CAP=0 parks both sides as the monthlies do.
+# at the touch. IMM_RAIN_PERIOD_CAP=0 parks both sides.
 RAIN_PERIOD_TOL_CENTS = _env_int("IMM_RAIN_PERIOD_TOL_CENTS", 10)
 RAIN_PERIOD_CAP = os.environ.get("IMM_RAIN_PERIOD_CAP", "1") == "1"
 
@@ -25554,11 +25555,8 @@ def _cap_band_breach(why: str, inp: dict, tol: float, cap: bool
 # (not even capped at fair + tol as the period markets' RAIN_PERIOD_CAP
 # does: a capped bid that still earns buys what the model calls 10c dear)
 # and the other side joins the touch, resting only while the scored walk
-# reaches it (drop_unearning_sides): sell only on a bid breach. An ask
-# breach (offers under fair - tol) still parks both sides -- Jack approved
-# selling; buying only is RAIN_MONTHLY_BUY_ONLY, off (at the 23:47Z restart
-# that was KXRAINSGFM-26NOV-4..7 and KXRAINWPBM-26NOV-1, bid 5-81c under
-# fairs of 24-93c). A member still pads the rungless side at 1c where its
+# reaches it (drop_unearning_sides): sell only on a bid breach, buy only on
+# an ask breach. A member still pads the rungless side at 1c / 99c where its
 # book is under the target (a one-sided snapshot pays nobody). ABOVE THE
 # PAYOUT FLOOR: the selection's probe sees the same one side
 # (rain_monthly_side_out), so the reward estimate and the floor projection
@@ -25566,25 +25564,31 @@ def _cap_band_breach(why: str, inp: dict, tol: float, cap: bool
 # hopeless clock running (state.hopeless_since: a projection under the
 # PAYOUT_FLOOR_DOLLARS bar starts it, ADMIT_SUSTAIN_SECS back above clears
 # it) -- no 30-minute dip allowance; it stands aside meanwhile.
-# IMM_RAIN_MONTHLY_ONE_SIDE=0 parks both sides again.
+# A SWITCH A SIDE since 2026-12-26 (Jack: "The 10c limit shouldn't apply when
+# it's advantageous in our direction"): an ask breach (the book offers under
+# fair - tol, so buying is the good side) reads RAIN_MONTHLY_BUY_ONLY alone,
+# on; it parked both sides until then. A bid breach reads
+# RAIN_MONTHLY_ONE_SIDE alone; the launcher's 0 parks both sides (Jack 12/26:
+# December's asks sold there lost 38c a contract). Back out:
+# IMM_RAIN_MONTHLY_BUY_ONLY=0 parks an ask breach on both sides again.
 RAIN_MONTHLY_ONE_SIDE = os.environ.get("IMM_RAIN_MONTHLY_ONE_SIDE", "1") == "1"
-RAIN_MONTHLY_BUY_ONLY = os.environ.get("IMM_RAIN_MONTHLY_BUY_ONLY", "0") == "1"
+RAIN_MONTHLY_BUY_ONLY = os.environ.get("IMM_RAIN_MONTHLY_BUY_ONLY", "1") == "1"
 
 
 def rain_monthly_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                       ext_ask: Optional[float]
                       ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
     """rain_monthly_gate_reason with a band breach turned into one side
-    (RAIN_MONTHLY_ONE_SIDE): ('', {}, None) to quote at the touch; ('',
+    (a bid breach by RAIN_MONTHLY_ONE_SIDE, an ask breach by
+    RAIN_MONTHLY_BUY_ONLY): ('', {}, None) to quote at the touch; ('',
     inputs, caps) when inputs' `side_out` -- the side that fights the fair
     -- rests no rung (the caps are the period markets' and never move the
-    other side); else (why, guard-skip inputs, None): stand aside, as an
-    ask breach does unless RAIN_MONTHLY_BUY_ONLY."""
+    other side); else (why, guard-skip inputs, None): stand aside, as a
+    breach whose switch is off does."""
     why, inp = rain_monthly_gate_reason(ticker, now_ts, ext_bid, ext_ask)
-    if inp.get("reason") == "band" and inp.get("ask_bad") and not RAIN_MONTHLY_BUY_ONLY:
-        return why, inp, None
-    why, inp, caps = _cap_band_breach(why, inp, RAIN_MONTHLY_TOL_CENTS,
-                                      RAIN_MONTHLY_ONE_SIDE)
+    why, inp, caps = _cap_band_breach(
+        why, inp, RAIN_MONTHLY_TOL_CENTS,
+        RAIN_MONTHLY_BUY_ONLY if inp.get("ask_bad") else RAIN_MONTHLY_ONE_SIDE)
     if caps is not None:
         inp = dict(inp, side_out="bid" if inp["bid_bad"] else "ask")
     return why, inp, caps
@@ -58577,7 +58581,7 @@ class IncentiveMarketMaker:
                     mort_cap_quotes(out, *_efc), yes_levels, no_levels,
                     own_live if self.live else [],
                     meta.target_size, meta.discount_factor)
-            # monthly rain one side (RAIN_MONTHLY_ONE_SIDE): on a band breach
+            # monthly rain one side (RAIN_MONTHLY_ONE_SIDE, _BUY_ONLY): on a band breach
             # the loop rests only the side that does not fight the fair, so
             # the estimate -- and the payout floor judged on it -- counts
             # that side alone, and only while it earns
@@ -62132,9 +62136,11 @@ class IncentiveMarketMaker:
 
             # MONTHLY RAIN GATE (Jack 2026-10-01, see RAIN_MONTHLY_ENABLE): the
             # daily rain gate's stand-aside on the monthly model, failing
-            # CLOSED, and out while it rains at the station; bids over the
-            # fair + tol leave the asks quoting alone, while the market
-            # clears the payout floor (RAIN_MONTHLY_ONE_SIDE). The period
+            # CLOSED, and out while it rains at the station; offers under the
+            # fair - tol leave the bids quoting alone, while the market
+            # clears the payout floor (RAIN_MONTHLY_BUY_ONLY); bids over the
+            # fair + tol park it, or leave the asks alone the same way
+            # (RAIN_MONTHLY_ONE_SIDE). The period
             # totals (2026-10-04, RAIN_PERIOD_ENABLE) ride the same gate on
             # the same file; a band breach there caps the side that fights
             # the fair -- rain_caps, applied last below, where only a side
@@ -63531,7 +63537,7 @@ class IncentiveMarketMaker:
             # the #1 leader-bid pilot: every bid rung at most its cap, no ask
             if yt1_cap is not None:
                 mq = quake_cap_quotes(mq, yt1_cap)
-            # monthly rain one side (RAIN_MONTHLY_ONE_SIDE): the side that
+            # monthly rain one side (RAIN_MONTHLY_ONE_SIDE, _BUY_ONLY): the side that
             # fights the fair rests no rung -- dropped before the pads, so a
             # member pads it for depth like any rungless side
             if rain_side_out is not None:
@@ -68694,10 +68700,10 @@ class IncentiveMarketMaker:
         if RAIN_MONTHLY_ENABLE:
             log(f"rain-monthly gate: {','.join(sorted(RAIN_MONTHLY_SERIES))} "
                 f"fail-closed at-touch, tol {RAIN_MONTHLY_TOL_CENTS}c ("
-                + (("a breach quotes the other side alone, above the payout floor"
-                    if RAIN_MONTHLY_BUY_ONLY else "a bid breach sells only, above the "
-                    "payout floor; an ask breach parks both sides")
-                   if RAIN_MONTHLY_ONE_SIDE else "a breach parks both sides")
+                + ("a bid breach sells only, above the payout floor; "
+                   if RAIN_MONTHLY_ONE_SIDE else "a bid breach parks both sides; ")
+                + ("an ask breach buys only, above the payout floor"
+                   if RAIN_MONTHLY_BUY_ONLY else "an ask breach parks both sides")
                 + f"), out while "
                 f"it rains at the station + {RAIN_MONTHLY_DRY_MIN:g}m, cutoff "
                 f"close-{RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN}m, ttl "
