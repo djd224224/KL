@@ -460,3 +460,12 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - UNWIND_ONLY_WAVES scope (3032ea8) and held-only (470df6c).
 - Legacy pass 4 inside the default rules: passes 1-5 retired 11/11.
 - The lone-reference guard ON for waves (3032ea8); P&L today's marks without our orders (0393404).
+
+## 12/16-12/26: the presidential books went dark on our own bid limits
+
+- **What Jack saw** (12/26): "Why are so many of the presidential waves dark? That wasn't happening before." It was not: before 12/16 about 35-78 of 773 Democratic primary markets rested nothing at a check, and 0-7 of about 250 Republican ones.
+- **Step 1, 12/16:** the tighter national ceiling (4620ce3, the lower of national x1.4 / +3c, after one seller swept our cheap names state by state) took them to about 160-170 and 95-110 the same afternoon. Its footprint had been put at 208 markets.
+- **Step 2, 12/23:** the presidential person wave (140 markets, bids at our fair at most) quoted all but 11 at 3 PM ET and 21 by 11 PM. The books' typical bid went from 1.0c to 5.0c while our own limit rose from 1.3c to 3.2c: the other makers bid past our fair.
+- **Why nothing rests rather than a lower bid:** with the reward target already in front of it, a bid under theirs earns nothing, so the bot drops it.
+- **The emails:** 86 dark emails in three days (61 of them on 12/25, 53 naming under 10 markets): the count sat on the threshold, and each check named the few markets that were new to it. Now `limit` is its own reason and an episode emails once. The live check on 12/26: 359 dark of 1,353, 320 of them on our own bid limit, 5 unexplained.
+- **The lesson:** a price limit is a size decision. Put its dark count beside its $/day when it ships, and teach the dark check its reason in the same commit.

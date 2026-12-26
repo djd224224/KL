@@ -1331,8 +1331,9 @@ def dark_msg(r: dict, fetch: bool = False):
     """A DARK alert from `pvd_waves.py darkcheck --json` (Jack 2026-11-11: "ELI5 why
     market-wave didnt autoquote last night, and what needs to be fixed so that never
     happens again"): listed wave markets that rest nothing on Kalshi, why, and what
-    --act did about it. Texts whenever darkcheck says alert (any new market under
-    the old-wave lock, or 10+ new dark for other reasons)."""
+    --act did about it. Sent whenever darkcheck says alert: a new market under the
+    old-wave lock, or a wave-wide episode's first check (and again only when as many
+    more go dark)."""
     new = r.get("new") or []
     kinds = collections.Counter(x.get("kind") for x in new)
     # (since Jack's "stop false alarming", 11/11: only darkness seen at two checks in a
@@ -1347,17 +1348,22 @@ def dark_msg(r: dict, fetch: bool = False):
         on = _on_list()
         if on is not None:
             cnt = event_market_counts(evs, on)
+    # (a lock alert inside a wave-wide episode already emailed reads as a lock alert)
+    ep = r.get("episode") or {}
+    wave_wide = bool(r.get("wave_wide")) and ep.get("email", True)
     known = bool(evs) and all(e in cnt for e in evs)
     in_ev = f" in {plural(len(evs), 'event')}" if known else ""
     nl = (f", {plural(sum(cnt[e][1] for e in evs), 'other mkt')} in those events not listed"
           if known else "")
     head = (f"DARK, WAVE-WIDE: {plural(len(new), 'listed mkt')}{in_ev} rest nothing on Kalshi at two checks "
-            f"in a row {tail}{nl}" if r.get("wave_wide") else
+            f"in a row {tail}{nl}" if wave_wide else
             f"DARK: {plural(len(new), 'listed mkt')}{in_ev} still rest nothing under the old-wave lock "
             f"after the auto-fix {tail}{nl}")
     reasons = collections.Counter(x.get("reason") for x in new)
     whys = ["Why: " + "; ".join(f"{n} {short(k, 70)}" for k, n in reasons.most_common(3))]
-    if r.get("wave_wide") and r.get("after_hold"):
+    if wave_wide and ep.get("again"):
+        whys.append(f"On top of the markets already emailed since {ep.get('since')}")
+    if wave_wide and r.get("after_hold"):
         # (12/08: a breaker hold or Kalshi's pause is never WAVE-WIDE by itself; these
         # were under one at the last check and are still dark after it ended)
         whys.append(f"{r['after_hold']} were under a breaker hold or Kalshi's pause at the last check "
@@ -1373,6 +1379,9 @@ def dark_msg(r: dict, fetch: bool = False):
         whys.append(f"{kinds['unexplained']} dark with no reason on record: see the email")
     if kinds.get("bot"):
         whys.append(f"{kinds['bot']} dark for the bot's own reasons (guards, cutoffs, payout floor)")
+    n_lim = sum(1 for x in r.get("dark_rows") or [] if x.get("kind") == "limit")
+    if n_lim:
+        whys.append(f"Not counted: {n_lim} listed bid-only where our own bid limit is under the book's best bid")
     lines = [head] + whys + [f"x{i}. {x['ticker']}" for i, x in enumerate(new[:N_NAMES], 1)]
     if len(new) > N_NAMES:
         lines.append(f"(+{len(new) - N_NAMES} more)")
