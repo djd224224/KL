@@ -22,7 +22,8 @@ ONE RUN (`python -m clock_sweep.sweep run`, from the repo):
     discovery, at each shift: +7, +14 and +35 days by default. Whole days keep the
     hour of day, and multiples of 7 keep the weekday. Runs go one at a time, at
     below-normal priority. Each run waits until RAM_FLOOR_MB of RAM is free and no
-    other test_incentive_mm run is going.
+    other test_incentive_mm run is going. The sweep's own tests (SELF_MODULES) are
+    not shifted: they run once, plainly, and are listed under self_test.
  6. A module that fails at any shift runs again at +0 under the harness, and once
     plainly (no harness, today's date). So a failure that exists today, or one only
     the harness causes, is never blamed on the clock.
@@ -41,6 +42,7 @@ THE REPORT is run-logs/incentive-mm/daily_review/moat/clock_sweep.json. It holds
 - every run: module, kind, shift, rc, tests run, failing tests;
 - the bombs, with their trip windows in UTC;
 - red_today, harness_only, unconfirmed and incomplete;
+- self_test: the modules run plainly only;
 - the net connects and the refusals the harness saw.
 
 RETENTION is deliberate, never silent:
@@ -95,6 +97,13 @@ KEEP_RUNS = 4                  # sweeps whose logs are kept
 BISECT_MAX_RUNS = 30           # bisect runs per sweep, all bombs together
 LOCK_STALE_S = 12 * 3600       # a lock older than this, or whose process is gone, is taken over
 HEAVY = "test_incentive_mm"
+# The sweep's own tests are never run shifted (R-261213-11): they start harness children and
+# a whole fixture sweep of their own, so at an outer shift they check the shift, not a date,
+# and two weekly sweeps called eight of them date bombs. Their plain run stays, so a real
+# regression is still red today. CLOCK_SWEEP_SELF_MODULES= (empty) shifts them as before, as
+# does any value that names no module, e.g. off (PowerShell 5.1 drops an empty variable). Use
+# it to prove a change to this tool: --modules test_clock_sweep is otherwise a plain run.
+SELF_MODULES = ("test_clock_sweep",)
 BELOW_NORMAL = 0x00004000
 NO_WINDOW = 0x08000000
 _CF = (BELOW_NORMAL | NO_WINDOW) if os.name == "nt" else 0
@@ -479,6 +488,13 @@ def sandbox_first(copy: str, dry: bool = False) -> List[dict]:
 
 
 # ---------------------------------------------------------------- one run
+def self_modules() -> Tuple[str, ...]:
+    """The modules that run plainly only: SELF_MODULES, or CLOCK_SWEEP_SELF_MODULES
+    (comma-separated) where it is set, and none where it is set but empty."""
+    v = os.environ.get("CLOCK_SWEEP_SELF_MODULES")
+    return SELF_MODULES if v is None else tuple(m.strip() for m in v.split(",") if m.strip())
+
+
 def own_shift_days() -> float:
     """The days this process's own clock is shifted: the harness's SHIFT_DAYS when this
     process runs under it (a sweep inside a swept test module), else 0."""
@@ -609,7 +625,9 @@ def classify(module: str, shift_runs: Dict[float, dict], base: Optional[dict],
     - candidates: it fails at a shift and passes at +0 and plainly (the confirm run
       decides);
     - incomplete: the +0 or plain run crashed, so today's result is unknown;
-    - crash_shifts: shifts whose run crashed while +0 and plain passed."""
+    - crash_shifts: shifts whose run crashed while +0 and plain passed;
+    - self_test: the module itself when it is one of the sweep's own (self_modules). Only
+      its plain run is there, so its failures can only be red_today."""
     fail_at: Dict[str, List[float]] = defaultdict(list)
     detail: Dict[str, str] = {}
     for s in sorted(shift_runs):
@@ -618,7 +636,11 @@ def classify(module: str, shift_runs: Dict[float, dict], base: Optional[dict],
             detail.setdefault(tid, info.get("detail") or "")
     base_f = (base or {}).get("failed") or {}
     plain_f = (plain or {}).get("failed") or {}
-    out = {"red_today": {}, "harness_only": {}, "candidates": {}, "incomplete": {}, "crash_shifts": []}
+    out = {"red_today": {}, "harness_only": {}, "candidates": {}, "incomplete": {}, "crash_shifts": [],
+           "self_test": {}}
+    if module in self_modules():
+        out["self_test"][module] = {"rc": (plain or {}).get("rc"), "ran": (plain or {}).get("ran"),
+                                    "why": "the sweep's own tests: run plainly at today's date, never shifted"}
     for tid in sorted(set(fail_at) | set(base_f) | set(plain_f)):
         row = {"fails_at": fail_at.get(tid, [])}
         if covers(plain_f, tid):
@@ -749,6 +771,8 @@ def summary(rep: dict) -> str:
              f"{len(rep.get('harness_only') or [])} harness-only",
              f"{len(rep.get('unconfirmed') or [])} unconfirmed",
              f"{len(rep.get('incomplete') or [])} incomplete"]
+    if rep.get("self_test"):
+        parts.append(f"{len(rep['self_test'])} self-test (plain run only)")
     if rep.get("secs") is not None:
         parts.append(f"{rep['secs'] / 60:.0f} min")
     if rep.get("stop_reason"):
@@ -774,7 +798,7 @@ class Sweep:
             "python": cfg.python, "ram_floor_mb": cfg.ram_floor, "logs": self.logs, "copy": None,
             "modules_total": 0, "modules_done": 0, "not_run": [], "sandbox_first": {}, "probe": None,
             "bombs": [], "red_today": [], "harness_only": [], "unconfirmed": [], "incomplete": [],
-            "net": {}, "refused": {}, "retention": [], "summary": "", "secs": None, "runs": []}
+            "self_test": [], "net": {}, "refused": {}, "retention": [], "summary": "", "secs": None, "runs": []}
 
     def say(self, s: str) -> None:
         line = f"{datetime.now(timezone.utc):%H:%M:%SZ} {s}"
@@ -817,13 +841,14 @@ class Sweep:
 
     # ---- one module
     def do_module(self, mod: str) -> None:
-        shift_runs = {s: self.run(mod, [mod], "shift", s) for s in self.cfg.shifts}
-        if not any(failing(r) for r in shift_runs.values()):
+        own = mod in self_modules()                    # the sweep's own tests: the plain run only
+        shift_runs = {} if own else {s: self.run(mod, [mod], "shift", s) for s in self.cfg.shifts}
+        if not own and not any(failing(r) for r in shift_runs.values()):
             return
-        base = self.run(mod, [mod], "base", 0.0)
+        base = None if own else self.run(mod, [mod], "base", 0.0)
         plain = self.run(mod, [mod], "plain", None)
         cl = classify(mod, shift_runs, base, plain)
-        for key in ("red_today", "harness_only", "incomplete"):
+        for key in ("red_today", "harness_only", "incomplete", "self_test"):
             for tid, x in cl[key].items():
                 self.rep[key].append(dict({"test": tid, "module": mod}, **x))
         by_first: Dict[float, List[str]] = defaultdict(list)
@@ -1055,7 +1080,7 @@ def show(report: str) -> int:
         print(f"  BOMB {b['test']}: passes {b.get('trips_after')}, fails {b.get('trips_by')}"
               f" -- {b.get('detail', '')[:160]}")
     for key, label in (("red_today", "RED TODAY"), ("harness_only", "HARNESS ONLY"),
-                       ("unconfirmed", "UNCONFIRMED"), ("incomplete", "INCOMPLETE")):
+                       ("unconfirmed", "UNCONFIRMED"), ("incomplete", "INCOMPLETE"), ("self_test", "SELF TEST")):
         for x in rep.get(key) or []:
             print(f"  {label} {x['test']}: {x.get('why') or x.get('detail', '')}"[:220])
     for mod, hosts in sorted((rep.get("net") or {}).items()):

@@ -495,7 +495,10 @@ class TestTaskRestartHandover(unittest.TestCase):
         h = json.loads(r["hold_text"])
         self.assertEqual((h["pid"], h["by"], h["task"]),
                          (r["pid"], "restart_imm.ps1", "KL test task (simulated)"))
-        self.assertLess(abs(h["since"] - time.time()), 120)
+        # PowerShell wrote the real clock, and the weekly clock sweep shifts only this process's:
+        # read the clock the shift wraps, or a shifted run looks like a date bomb (R-261213-11)
+        real = getattr(time.time, "__wrapped__", time.time)
+        self.assertLess(abs(h["since"] - real()), 120)
         self.assertAlmostEqual(h["until"] - h["since"], 600 + 300, places=2)
 
     def test_the_hold_goes_when_the_sweep_refuses_to_start_the_task(self):

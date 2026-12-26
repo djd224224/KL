@@ -407,6 +407,30 @@ class TestRunnerPieces(unittest.TestCase):
         self.assertIn("m", cl["red_today"])
         self.assertEqual(list(cl["incomplete"]), ["m.T.x"])
         self.assertEqual(cl["candidates"], {})
+        self.assertEqual(cl["self_test"], {})
+
+    def test_the_sweeps_own_module_is_listed_and_a_red_plain_run_is_still_red(self):
+        """R-261213-11: at an outer shift this module checks the shift, not a date, and the weekly
+        sweep called its tests date bombs. It has a plain run only, and that one still counts."""
+        def plain(failed=(), rc=None):
+            f = {t: {"kind": "FAIL", "detail": f"{t} broke"} for t in failed}
+            return {"rc": (1 if f else 0) if rc is None else rc, "ran": 3, "failed": f, "no_tests": False}
+        me = "test_clock_sweep"
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLOCK_SWEEP_SELF_MODULES", None)
+            self.assertEqual(sweep.self_modules(), (me,))
+            cl = sweep.classify(me, {}, None, plain())
+            self.assertEqual((cl["self_test"][me]["rc"], cl["self_test"][me]["ran"]), (0, 3))
+            self.assertEqual((cl["red_today"], cl["harness_only"], cl["candidates"], cl["incomplete"],
+                              cl["crash_shifts"]), ({}, {}, {}, {}, []))
+            cl = sweep.classify(me, {}, None, plain([me + ".T.broken"]))
+            self.assertEqual((list(cl["red_today"]), list(cl["self_test"])), ([me + ".T.broken"], [me]))
+            cl = sweep.classify(me, {}, None, plain(rc="timeout"))
+            self.assertEqual((list(cl["red_today"]), cl["crash_shifts"]), ([me], []))
+            for v, want in (("", ()), ("off", ("off",)), ("test_a, test_b", ("test_a", "test_b"))):
+                os.environ["CLOCK_SWEEP_SELF_MODULES"] = v
+                self.assertEqual(sweep.self_modules(), want)
+                self.assertEqual(sweep.classify(me, {}, None, plain())["self_test"], {})
 
     def test_a_hung_run_times_out_and_its_tree_is_killed(self):
         d = tempfile.mkdtemp(prefix="clk_hang_")
@@ -543,12 +567,13 @@ def _git(cwd, *args):
 
 
 class TestSweepEndToEnd(unittest.TestCase):
-    """A fake repo of five test modules swept at +7 / +14 / +35:
+    """A fake repo of six test modules swept at +7 / +14 / +35:
     - a date bomb that trips 9.5 days out;
     - a test red today;
     - a test only the harness breaks;
     - a flake that fails once at +14;
-    - a clean module."""
+    - a clean module;
+    - one named like the sweep's own tests, which any shift breaks."""
 
     @classmethod
     def setUpClass(cls):
@@ -573,6 +598,9 @@ class TestSweepEndToEnd(unittest.TestCase):
                              "            open(M, 'w').close()\n            self.fail('once')\n" % marker,
             "test_ok.py": "import unittest\n\n\nclass T(unittest.TestCase):\n"
                           "    def test_ok(self):\n        pass\n",
+            "test_clock_sweep.py": "import os, unittest\n\n\nclass T(unittest.TestCase):\n"
+                                   "    def test_unshifted(self):\n"
+                                   "        self.assertNotIn('CLOCK_SHIFT_DAYS', os.environ)\n",
         }
         for name, body in files.items():
             with open(os.path.join(repo, name), "w", encoding="utf-8") as fh:
@@ -589,7 +617,8 @@ class TestSweepEndToEnd(unittest.TestCase):
                                ram_max_wait=5, busy_max_wait=5)
         cls.said = []
         with mock.patch.object(sweep, "other_heavy_runs", return_value=[]), \
-                mock.patch.object(sweep, "avail_mb", return_value=8000.0):
+                mock.patch.object(sweep, "avail_mb", return_value=8000.0), mock.patch.dict(os.environ):
+            os.environ.pop("CLOCK_SWEEP_SELF_MODULES", None)       # the default, whatever this run was given
             cls.rep = sweep.run_sweep(cls.cfg, say=cls.said.append)
 
     @classmethod
@@ -599,7 +628,7 @@ class TestSweepEndToEnd(unittest.TestCase):
     def test_it_completes_over_every_module_and_shift(self):
         rep = self.rep
         self.assertEqual(rep["status"], "complete", rep.get("error"))
-        self.assertEqual((rep["modules_total"], rep["modules_done"]), (5, 5))
+        self.assertEqual((rep["modules_total"], rep["modules_done"]), (6, 6))
         shift_rows = [r for r in rep["runs"] if r["kind"] == "shift"]
         self.assertEqual(len(shift_rows), 15)
         self.assertEqual({(r["module"], r["shift"]) for r in shift_rows},
@@ -634,6 +663,29 @@ class TestSweepEndToEnd(unittest.TestCase):
         self.assertEqual([x["test"] for x in rep["unconfirmed"]], ["test_flaky.T.test_once"])
         self.assertEqual(rep["incomplete"], [])
 
+    def test_the_sweeps_own_module_runs_plainly_and_at_no_shift(self):
+        rep = self.rep
+        self.assertEqual([(r["kind"], r["shift"], r["rc"]) for r in rep["runs"] if r["module"] == "test_clock_sweep"],
+                         [("plain", None, 0)])
+        self.assertEqual([(x["test"], x["rc"], x["ran"]) for x in rep["self_test"]], [("test_clock_sweep", 0, 1)])
+        self.assertIn("1 self-test (plain run only)", rep["summary"])
+
+    def test_the_empty_switch_shifts_the_sweeps_own_module_as_before(self):
+        cfg = sweep.Config(repo=self.cfg.repo, shifts=(7,), modules=["test_clock_sweep"], timeout=120,
+                           report=os.path.join(self.tmp, "moat_self", "clock_sweep.json"),
+                           logs_root=os.path.join(self.tmp, "logs_self"),
+                           work_root=os.path.join(self.tmp, "work_self"))
+        with mock.patch.object(sweep, "other_heavy_runs", return_value=[]), \
+                mock.patch.object(sweep, "avail_mb", return_value=8000.0), \
+                mock.patch.dict(os.environ, {"CLOCK_SWEEP_SELF_MODULES": ""}):
+            rep = sweep.run_sweep(cfg, say=lambda s: None)
+        self.assertEqual(rep["status"], "complete", rep.get("error"))
+        self.assertEqual([(r["kind"], r["shift"]) for r in rep["runs"]],
+                         [("shift", 7.0), ("base", 0.0), ("plain", None)])
+        self.assertEqual([x["test"] for x in rep["harness_only"]], ["test_clock_sweep.T.test_unshifted"])
+        self.assertEqual(rep["self_test"], [])
+        self.assertNotIn("self-test", rep["summary"])
+
     def test_the_report_the_log_line_retention_and_the_lock(self):
         with open(self.cfg.report, encoding="utf-8") as fh:
             on_disk = json.load(fh)
@@ -657,6 +709,7 @@ class TestSweepEndToEnd(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("BOMB test_bomb.T.test_before_the_deadline", p.stdout)
         self.assertIn("RED TODAY test_red.T.test_red", p.stdout)
+        self.assertIn("SELF TEST test_clock_sweep: the sweep's own tests", p.stdout)
 
     def test_the_stop_file_stops_a_sweep_before_any_run_and_says_so(self):
         logs = os.path.join(self.tmp, "logs_stop")
