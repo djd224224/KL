@@ -318,7 +318,10 @@ signed in as Jack).
   price, and a page open on the phone needs a reload. The run sets
   `CLAUDE_CODE_ENTRYPOINT=claude-desktop`, because the CLI's Artifact tool
   exists only under the desktop app's entrypoint (undocumented; Jack's call
-  10/10). Its log is `imm_pocket_publish.log` in the dashboard folder.
+  10/10). Its log is `imm_pocket_publish.log` in the dashboard folder. The
+  outcome comes from the Artifact tool's own result, not the model's reply
+  (12/26: a refused publish was logged as ok): a refusal is logged FAILED
+  with the tool's reason, exit 1.
 
   Nothing refreshes it on a schedule. The scheduled paths were removed:
   - The desktop routine "imm-pocket-refresh" stops on an ArtifactData

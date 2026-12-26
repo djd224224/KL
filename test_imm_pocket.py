@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 """Unit tests for imm_pocket.py's refresh explanation (Jack 2026-10-22: "When
-I ask for refresh, always give me an explanation of the days performance").
+I ask for refresh, always give me an explanation of the days performance"),
+and imm_pocket_publish.py's outcome (Jack 2026-12-26: "Yes", to "Should I fix
+the script so a refused publish shows as a failure?"). No Claude run.
 
 Run: python -m unittest test_imm_pocket
 """
 import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
 imm_test_sandbox.install()
 
+import contextlib
+import io
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_pocket as ip                                              # noqa: E402
+import imm_pocket_publish as pub                                     # noqa: E402
 
 
 def fam(name, rew, nf, cr, cs, ev=None, fills=3):
@@ -229,6 +238,97 @@ class TestDark(unittest.TestCase):
         dk = ip.dark({"dark": None, "dark_err": "OSError: no snapshot"})
         self.assertEqual(dk, {"err": "OSError: no snapshot"})
         self.assertEqual(ip.dark_line(dk), "dark markets n/a (OSError: no snapshot)")
+
+
+# The Artifact tool's own words, 12/26.
+PUBLISHED = f"Published C:/d/imm_pocket.html at {pub.URL} (Version 17)\n\nStored: contract 0.2.67"
+NOT_VIEWED = ("You hadn't viewed the live version of this artifact, so the publish was refused. That version is below "
+              "and now counts as viewed: merge your edits onto it so no published content is lost, then publish again")
+RESENT = ("Publish refused \u2014 nothing was merged or published: this is the identical content already refused "
+          "against the newer version 1795924958-5444, resent unchanged.")
+
+
+def call(i, action="publish", name="Artifact"):
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": i, "name": name, "input": {"action": action, "url": pub.URL}}]}}
+
+
+def res(i, text, err=None):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": i, "is_error": err, "content": [{"type": "text", "text": text}]}]}}
+
+
+def said(text, cost=0.174):
+    return {"type": "result", "subtype": "success", "is_error": False, "result": text, "total_cost_usd": cost}
+
+
+READ = [{"type": "system", "subtype": "init"}, call("r", "read"), res("r", f"[Artifact 1f1d {pub.URL}]")]
+
+
+def stream(*evs):
+    return "\n".join(json.dumps(e) for e in evs) + "\n"
+
+
+class TestPublishOutcome(unittest.TestCase):
+
+    def test_a_refused_publish_is_not_ok_whatever_the_model_says(self):
+        # 12/26 11:15Z: refused twice, the model replied UNCHANGED
+        for reply in ("UNCHANGED", "PUBLISHED"):
+            status, cost = pub.outcome(stream(*READ, call("a"), res("a", NOT_VIEWED, True),
+                                              call("b"), res("b", RESENT, True), said(reply)))
+            self.assertTrue(status.startswith("REFUSED: Publish refused"), status)
+            self.assertEqual(cost, 0.174)
+
+    def test_an_accepted_publish(self):
+        self.assertEqual(pub.outcome(stream(*READ, call("a"), res("a", PUBLISHED), said("PUBLISHED"))),
+                         ("PUBLISHED version 17", 0.174))
+        # whatever the model replies, after a first refusal or before a needless second try
+        got = pub.outcome(stream(*READ, call("a"), res("a", NOT_VIEWED, True), call("b"), res("b", PUBLISHED), said("?")))
+        self.assertEqual(got[0], "PUBLISHED version 17")
+        got = pub.outcome(stream(*READ, call("a"), res("a", PUBLISHED), call("b"), res("b", RESENT, True), said("FAILED")))
+        self.assertEqual(got[0], "PUBLISHED version 17")
+
+    def test_only_an_accepted_publish_of_this_page_counts(self):
+        elsewhere = PUBLISHED.replace(pub.URL, "https://claude.ai/artifact/other")
+        for i, evs in enumerate((
+                [call("a"), res("a", elsewhere)],                            # another page
+                [call("a"), res("a", PUBLISHED, True)],                      # marked an error
+                [call("a"), res("a", "")],                                   # no words at all
+                [call("a", name="Read"), res("a", PUBLISHED)],               # another tool's text
+                [call("a", "read"), res("a", PUBLISHED)],                    # a read of the page
+                [call("a")])):                                               # no result came back
+            status, _ = pub.outcome(stream(*evs, said("PUBLISHED")))
+            self.assertFalse(status.startswith("PUBLISHED"), (i, status))
+
+    def test_no_publish_call_gives_the_reply(self):
+        s = pub.outcome(stream(said("Failed to authenticate: OAuth session expired", 0)))
+        self.assertEqual(s, ("NOT PUBLISHED, no publish result: Failed to authenticate: OAuth session expired", 0.0))
+        self.assertIsNone(pub.outcome(""))
+        self.assertIsNone(pub.outcome("claude: command failed\n"))
+
+    def run_main(self, stdout, rc=0):
+        """main()'s exit code and its log line, for a run that printed stdout."""
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(pub, "LOG_FILE", os.path.join(d, "p.log")), mock.patch.object(pub, "DASH_DIR", d), \
+                mock.patch.object(pub, "build", return_value=("Sat Dec 26, 6:05 AM ET", "")), \
+                mock.patch.object(pub.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], rc, stdout, "")) as run:
+            code = pub.main([])
+            cmd = run.call_args[0][0]
+            self.assertEqual(cmd[cmd.index("--output-format") + 1:][:2], ["stream-json", "--verbose"])
+            with open(pub.LOG_FILE, encoding="utf-8") as f:
+                return code, f.read()
+
+    def test_the_log_and_the_exit_code(self):
+        code, line = self.run_main(stream(*READ, call("a"), res("a", RESENT, True), said("UNCHANGED")))
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED: build Sat Dec 26, 6:05 AM ET -> REFUSED: Publish refused", line)
+        code, line = self.run_main(stream(*READ, call("a"), res("a", PUBLISHED), said("PUBLISHED")))
+        self.assertEqual(code, 0)
+        self.assertIn(" ok: build Sat Dec 26, 6:05 AM ET -> PUBLISHED version 17 (", line)
+        code, line = self.run_main("", rc=1)
+        self.assertEqual(code, 1)
+        self.assertIn("(no reply) exit 1: non-JSON output", line)
 
 
 if __name__ == "__main__":
