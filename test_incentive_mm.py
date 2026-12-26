@@ -62504,9 +62504,9 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
                                           "IMM_NATNOM_BID_CEIL_FRAC")):
             self.skipTest("the bid ceiling's knobs are set in this environment")
         self.assertEqual(imm.NATNOM_BID_CEIL_MODE, "on")
-        # the lower of x1.4 and +3c since 2026-12-16 (+6c until then)
+        # the lower of x1.6 and +3c since 2026-12-26 (x1.4 from 2026-12-16, +6c until then)
         self.assertEqual(imm.NATNOM_BID_CEIL_C, 3.0)
-        self.assertEqual(imm.NATNOM_BID_CEIL_FRAC, 0.40)
+        self.assertEqual(imm.NATNOM_BID_CEIL_FRAC, 0.60)
 
     def test_national_asks_and_the_ceiling(self):
         names = {"MKEL": "markkelly", "RDES": "rondesantis", "ABES": "andybeshear"}
@@ -62676,7 +62676,8 @@ class TestNationalNomineeBidCeilingLowerOf(unittest.TestCase):
     taker order took the whole bid stack on KXRPRESPRIMARY-28DE-TMAS: ours
     39,682 at 6.3c while Massie's national market sat at 1.3/1.4c (the +6c
     ceiling was 7.4c); 11 s later KXRPRESPRIMARY-28NM-TCAR, ours 42,605 at
-    4.6c, Carlson's national 2.7/2.8c."""
+    4.6c, Carlson's national 2.7/2.8c. x1.6 since 2026-12-26 (Jack: "1.6x.");
+    the x1.4 cases pin the arithmetic at the knob they set."""
 
     SER = "KXRPRESPRIMARY"
     NAT = "KXPRESNOMR-28"
@@ -62719,6 +62720,39 @@ class TestNationalNomineeBidCeilingLowerOf(unittest.TestCase):
                 mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.0):
             self.assertEqual(imm.natnom_ceil_rule(), "+6c")
             self.assertEqual(imm.natnom_ceil_how(ce("TMAS")), "+6c = 7.4c")
+
+    def test_x1_6_still_refuses_both_12_16_sweeps(self):
+        # Jack 2026-12-26: "1.6x." (+3c kept). It binds under 5c; Massie's 6.3c and Carlson's
+        # 4.6c, the two bids swept on 12/16, stay over it; x1.8 would have let Carlson's rest
+        names = {"TMAS": "thomasmassie", "TCAR": "tuckercarlson", "RDES": "rondesantis",
+                 "JVAN": "jdvance"}
+        asks = {"thomasmassie": (f"{self.NAT}-TMAS", 1.4), "tuckercarlson": (f"{self.NAT}-TCAR", 2.8),
+                "rondesantis": (f"{self.NAT}-RDS", 16.0), "jdvance": (f"{self.NAT}-JDV", 5.0)}
+        ce = lambda c, **kw: imm.natnom_bid_ceiling(f"{self.SER}-28DE-{c}", names, asks, {}, **kw)
+        with mock.patch.object(imm, "NATNOM_BID_CEIL_C", 3.0), \
+                mock.patch.object(imm, "NATNOM_BID_CEIL_FRAC", 0.60):
+            self.assertEqual([ce(c)[0] for c in ("TMAS", "TCAR", "JVAN", "RDES")],
+                             [2.24, 4.48, 8.0, 19.0])
+            self.assertEqual(imm.natnom_ceil_rule(), "the lower of x1.6 and +3c")
+            self.assertEqual(imm.natnom_ceil_how(ce("TMAS")),
+                             "the lower of x1.6 (2.24c) and +3c (4.4c) = 2.24c")
+        self.assertGreater(ce("TCAR", buf=3, frac=0.8)[0], 4.6)
+        # in the cycle: 6.3c rests 2.2c, a bid already under the ceiling is left as it was
+        q = imm.Quote
+        t = f"{self.SER}-28DE-TMAS"
+        meta = types.SimpleNamespace(series=self.SER)
+        ps = self._patch(frac=0.60)
+        for p in ps:
+            p.start()
+        try:
+            bot, now = self._bot()
+            for px, want in ((6.3, (2, 2.2)), (2.1, (2, 2.1))):
+                out = bot._natnom_floor(t, meta, [q(t, "bid", int(px), 1000, price_exact=px)], now,
+                                        own_pos=0.0)
+                self.assertEqual([(x.price_cents, x.price_exact) for x in out], [want])
+        finally:
+            for p in reversed(ps):
+                p.stop()
 
     def test_the_massie_bid_is_repriced(self):
         # 12/16 in miniature: our 39,682 at 6.3c (a sub-penny book) under a 1.96c
