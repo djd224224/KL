@@ -11913,6 +11913,15 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
 
+## 2026-12-26 — State-primary bids may go to 1.6x the national price, was 1.4x (Jack: "at most 1.4x, or 3c more ^investigate if these the right limits?", then "1.6x.")
+
+- **The rule now:** an adding YES bid on a state primary rests at most the lower of the same name's national YES ask x1.6 and that ask +3c. Only the multiple moved (`NATNOM_BID_CEIL_FRAC` 0.40 -> 0.60). It binds under 5c, +3c above; a name at 7.5c or more is unchanged.
+- **Why:** on 12/26's books and six weeks of sales it adds 83 markets and about $95/day of modelled rewards for $16/day of losses: +$41/day with 60% of the rewards counted (names resampled: +$11 to +$74). The table and the 1.8x comparison: the market-wave skill's `history.md`, 12/26.
+- **Still refused:** both bids swept on 12/16 (Massie 6.3c on a 1.4c national price, Carlson 4.6c on 2.8c).
+- **Unchanged:** the +3c, a short's buy-back, the candidate unwind (the same ceiling as every bid), the $2,500 market cap, the $150k name cap, the $7,500 person cap, every breaker.
+- **Back:** `IMM_NATNOM_BID_CEIL_FRAC=0.40` and a restart.
+- **Tests:** test_incentive_mm `TestNationalNomineeBidCeiling.test_the_defaults`, `TestNationalNomineeBidCeilingLowerOf.test_x1_6_still_refuses_both_12_16_sweeps`.
+
 ## 2026-12-26 — USD/BRL strikes quote on a fair (Jack: "Build fair for Brazilian real and quote")
 
 - **`brl_fair.py` (new), one more watch inside `fx_event_fair.FxEventWatch`, beside the peso's:** KXUSDBRLH joins `FX_EVENT_SERIES` (the bot's and the risk daemon's), so the FX gate, the fair hold pull, near spot, the wave limits and the `und:` group read it. The model, its measurements and what makes it stand aside are in the module's docstring; the wave's setup is in the market-wave skill, section 12.

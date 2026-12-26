@@ -476,3 +476,24 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **What was missing:** the wave's `ALL:90.01:0` holds every such ask at 0, a `SERIES` cap would have moved the whole series, and a pin loses to the cap. So `--side-cap` takes a ticker.
 - **Why the \$ steps leave the capped side out:** with the ask resting ~\$1,000 of its own, the one-sided step read the market as already at its level and the steps would have scaled the bid on the ask's dollars. The tests compare it run by run with the ask off: everything but the ask is the same.
 - **Checked before it shipped:** the wave's real tune command on copies of the live list, network reads shared. New code without the caps = main's list (9,973 entries); with them, only the seven differ, and only in `ask_size` and its note.
+
+## 12/26: the bid ceiling's multiple, x1.4 -> x1.6
+
+- **The question** (Jack, 12/26): "at most 1.4x, or 3c more ^investigate if these the right limits?". The 12/16 limits came from one incident with no replay.
+- **The study:** 1,089 primary books of 12/26 with our own orders out (rewards MODELLED), and every sale into a state bid since 11/11 replayed at each ceiling, \$2,500 a market a week, all contracts at our price ours, marked 7 days on. Net counts 60% of the modelled rewards, about what the bot's own estimate comes to. Changes from x1.4 / +3c; ranges resample the names, 5th to 95th.
+
+| Ceiling | Markets | Rewards/day | Loss/day | Net/day |
+|---|---|---|---|---|
+| x1.3 / +3c | -71 | -\$78 | +\$1 | -\$46 [-67, -27] |
+| x1.5 / +3c | +59 | +\$66 | -\$13 | +\$26 [+3, +52] |
+| **x1.6 / +3c** | +83 | +\$95 | -\$16 | +\$41 [+11, +74] |
+| x1.7 / +3c | +100 | +\$127 | -\$60 | +\$16 [-43, +67] |
+| x1.8 / +3c | +111 | +\$144 | -\$70 | +\$17 [-43, +73] |
+| x2 / +3c | +127 | +\$178 | -\$95 | +\$12 [-49, +71] |
+| x1.4 / +2c | -19 | -\$31 | +\$1 | -\$18 [-38, -3] |
+| x1.4 / +4c | +4 | +\$8 | -\$6 | -\$2 [-5, +2] |
+
+- **x1.8 against x1.6** (Jack: "You're table shows 1.8x is better"): +28 markets and +\$48/day of modelled rewards; the net at 60% runs from -\$24 to +\$21/day by how the fills are counted, every range spanning 0. One trade decides it, Carlson NM on 12/16 (4.6c, 1.64x his national price, -\$1,687). Jack: "1.6x."
+- **What to expect:** 83 more markets quoting and about \$150k more of resting bids if all are up. No name reaches the \$150k name cap.
+- **Not settled:** six weeks of sales, one day of books, two clear home states (Beshear KY, Buttigieg NH). No ceiling stops a national fall (AOC 12/08).
+- **Back:** `IMM_NATNOM_BID_CEIL_FRAC=0.40` in the launcher env, or the default, and a restart.

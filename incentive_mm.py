@@ -40888,8 +40888,8 @@ NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3
 #
 # The rule: OUR YES BID on a state-primary market (NATNOM_EVENTS) rests at
 # most the national nominee market's YES ask + NATNOM_BID_CEIL_C (6c until
-# 2026-12-16; since then the lower of x1.4 and +3c: THE LOWER OF, below). Its
-# YES bid stands in when it has no ask.
+# 2026-12-16; since then the lower of a multiple and +3c: THE LOWER OF, below;
+# x1.4, and x1.6 since 2026-12-26). Its YES bid stands in when it has no ask.
 #   * A rung over the ceiling is RE-PRICED at it (twin_check_quotes).
 #   * A market where we are SHORT YES is left out up to the short: those bids
 #     buy the position back (as THE NAME BID CAP). Since 2026-12-05 (WAVE UNWIND
@@ -40913,7 +40913,7 @@ NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3
 #   * IMM_NATNOM_BID_CEIL_C: the buffer over the national ask, cents
 #     (default 3 since 2026-12-16; 6 until then).
 #   * IMM_NATNOM_BID_CEIL_FRAC: the share over the national ask (default
-#     0.40 since 2026-12-16; 0 = the +c buffer alone).
+#     0.60 since 2026-12-26, 0.40 from 2026-12-16; 0 = the +c buffer alone).
 # Log lines read "national nominee bid ceiling ..."; the sink is
 # natnom_floor_<date>.jsonl with side "bid".
 NATNOM_BID_CEIL_MODE = os.environ.get("IMM_NATNOM_BID_CEIL", "on").strip().lower()
@@ -40940,7 +40940,19 @@ NATNOM_BID_CEIL_C = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_C", 3.0))
 #     11/19 all short positions). A short's buy-back is still exempt up to the
 #     short (natnom_short_bids).
 #   * A bid re-priced under 1c drops (pvd_clamp_at), as before.
-NATNOM_BID_CEIL_FRAC = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_FRAC", 0.40))
+# x1.6 SINCE 2026-12-26 (Jack: "at most 1.4x, or 3c more ^investigate if these
+# the right limits?", then "1.6x."). +3c stands.
+#   * The replay: 1,089 primary books of 12/26 (rewards MODELLED) and every
+#     sale into a state bid since 11/11 at each ceiling, marked 7 days on.
+#     Against x1.4, x1.6 adds 83 markets, $95/day of modelled rewards and
+#     $16/day of losses: +$41/day with 60% of the rewards counted (names
+#     resampled, 5th to 95th: +$11 to +$74), and it led x1.4 on every count.
+#   * From x1.7 the 12/16 Carlson sweep comes back in (NM sold at 4.6c, 1.64x
+#     his 2.8c; -$1,687): x1.8 against x1.6 is a toss-up on six weeks.
+#   * x1.6 binds under 5c, +3c above: Massie 1.4c -> 2.24c, Carlson 2.8c ->
+#     4.48c, a 16c name -> 19c as before.
+#   * +2c lost $18/day against +3c; +4c, +5c and +6c gained nothing.
+NATNOM_BID_CEIL_FRAC = max(0.0, _env_float("IMM_NATNOM_BID_CEIL_FRAC", 0.60))
 
 # THE NATIONAL FLOW STAND-DOWN (Jack 2026-12-16: "Yes, build it", to "Build the
 # national-selling trigger ($10k in 5 minutes, pull that name's bids in every
@@ -41131,7 +41143,7 @@ def natnom_bid_ceiling(ticker: str, names: Dict[str, str],
 
 def natnom_ceil_rule() -> str:
     """THE NATIONAL NOMINEE BID CEILING's rule in words, for the log:
-    "+6c" (NATNOM_BID_CEIL_FRAC 0) or "the lower of x1.4 and +3c"."""
+    "+6c" (NATNOM_BID_CEIL_FRAC 0) or "the lower of x1.6 and +3c"."""
     if NATNOM_BID_CEIL_FRAC > 0:
         return f"the lower of x{1.0 + NATNOM_BID_CEIL_FRAC:g} and +{NATNOM_BID_CEIL_C:g}c"
     return f"+{NATNOM_BID_CEIL_C:g}c"
@@ -41139,8 +41151,8 @@ def natnom_ceil_rule() -> str:
 
 def natnom_ceil_how(ce: Tuple[float, str, float, str]) -> str:
     """How a ceiling (natnom_bid_ceiling's tuple) came from its national
-    price: "+6c = 9.5c", or "the lower of x1.4 (1.96c) and +3c (4.4c) =
-    1.96c"."""
+    price: "+6c = 9.5c", or "the lower of x1.6 (2.24c) and +3c (4.4c) =
+    2.24c"."""
     ref = float(ce[2])
     if NATNOM_BID_CEIL_FRAC > 0:
         mul = round(ref * (1.0 + NATNOM_BID_CEIL_FRAC), 2)
@@ -69909,7 +69921,7 @@ class IncentiveMarketMaker:
             + (f" -- a YES bid on " + ", ".join(
                 f"{s} rests at most {e}'s YES ask for the same name"
                 for s, e in sorted(NATNOM_EVENTS.items()))
-               + (f", {natnom_ceil_rule()} (2026-12-16; +6c until then)"
+               + (f", {natnom_ceil_rule()} (x1.6 since 2026-12-26; x1.4 from 2026-12-16, +6c until then)"
                   if NATNOM_BID_CEIL_FRAC > 0 else f" {natnom_ceil_rule()}")
                + f" (its YES bid when it has no ask); a market we "
                f"are short YES is left out up to the short, its bids past flat re-priced at "
