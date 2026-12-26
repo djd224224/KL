@@ -3,7 +3,7 @@
 
 The family is the AS-test family "MLB" in incentive_mm.py -- the series in
 IMM_ASTEST_MLB_SERIES, quoted 00:00-07:00 ET only, at x3, under one $100/day
-loss halt and one stop file, to ASTEST_MLB_UNTIL (2026-12-31 05:00Z since 11/30).
+loss halt and one stop file, to ASTEST_MLB_UNTIL (2027-02-01 05:00Z since 12/26).
   - Jack 2026-11-26, "give email daily report": KXMLBNEXTTEAM alone (d032033).
   - Jack 2026-11-27, "Yes, extend it": every series in the family, the day 17
     more joined it (f236dbf).
