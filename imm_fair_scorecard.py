@@ -27,7 +27,9 @@ family:
 Settlements scored once are kept in daily_review/moat/model_scores.jsonl (one
 row per market, forever, backed up with the moat), so the 30-day window costs
 one small file, not 30 days of marks. moat/model_daily.csv keeps one row per
-day per family. Every number is MEASURED (logged fairs, books, fills,
+day per family. rain_wknd_fair.json holds two models, rain and holiday snow
+(KXSNOWCHRISTMAS, KXSNOWXMASEVE, KXSNOWNYE): the snow one reads as its own
+family, snow_wknd (review R-261222-01; Jack 2026-12-26: "Yes to all"). Every number is MEASURED (logged fairs, books, fills,
 Kalshi's results); "beats the market" is a statistical call, not a proof.
 """
 from __future__ import annotations
@@ -91,6 +93,14 @@ def _mid(r: dict) -> Optional[float]:
     if isinstance(b, (int, float)) and isinstance(a, (int, float)):
         return (b + a) / 2.0
     return None
+
+
+def model_family(ticker: Optional[str], fam: Optional[str]) -> str:
+    """The family a row is scored under: the logged one, with the holiday snow model apart
+    from the rain model that shares its file."""
+    if fam == "rain_wknd" and (ticker or "").startswith("KXSNOW"):
+        return "snow_wknd"
+    return fam or "?"
 
 
 def scores_path() -> str:
@@ -178,7 +188,7 @@ def settle_table(day: date, window: int = WINDOW_DAYS) -> Dict[str, dict]:
             continue
         d = datetime.fromtimestamp(c, rv.ET).date()
         if lo <= d <= day and isinstance(r.get("p"), (int, float)):
-            by_fam[r.get("family") or "?"].append(r)
+            by_fam[model_family(r.get("ticker"), r.get("family"))].append(r)
     out: Dict[str, dict] = {}
     for fam, rs in by_fam.items():
         paired = [r for r in rs if isinstance(r.get("mid"), (int, float))]
@@ -231,7 +241,7 @@ def day_marks(day: date) -> Dict[str, List[Tuple[float, float, Optional[float], 
         p = m.get("p")
         if ts is None or not (s - FILL_MARK_AGE_S <= ts < e) or not isinstance(p, (int, float)):
             continue
-        out[m.get("ticker")].append((ts, float(p), _mid(m), m.get("family") or "?"))
+        out[m.get("ticker")].append((ts, float(p), _mid(m), model_family(m.get("ticker"), m.get("family"))))
     for v in out.values():
         v.sort()
     return out
