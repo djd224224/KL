@@ -12080,6 +12080,9 @@ def sec_northstar(day: date, ev: dict) -> dict:
     # incidents (moat/incidents.json); IMM_REVIEW_TAX_SPLIT=0 turns it off
     if os.environ.get("IMM_REVIEW_TAX_SPLIT", "1") != "0":
         out["tax"] = _section("tax_split", tax_split, day)
+        # whether each ruled incident's rule held since; IMM_REVIEW_RULES_SINCE=0 turns it off
+        if os.environ.get("IMM_REVIEW_RULES_SINCE", "1") != "0":
+            out["rules"] = _section("rules_since", rules_since, day)
     # trading cents a contract filled by engine, family and Kalshi category, and the day's
     # rows in moat/per_contract.csv (R-261207-14); IMM_REVIEW_PERCONTRACT=0 turns it off
     if os.environ.get("IMM_REVIEW_PERCONTRACT", "1") != "0":
@@ -12214,11 +12217,19 @@ def northstar_ingest(day: date, entries: list, first_time) -> dict:
 # after `to` stays ordinary, so a rule that did not hold still shows. The tax without the
 # incidents keeps its meaning; without their carry too is a third figure.
 # IMM_REVIEW_INCIDENT_CARRY=0 reads the tax as before.
+# A RULED INCIDENT'S RULE IS MEASURED (R-261221-11). "Ruled" only says a rule went live;
+# rules_since reads the incident's selectors from the day after on, new fills only: held,
+# recurred or untested, with its numbers. IMM_REVIEW_RULES_SINCE=0 turns it off.
 
 TAX_SPLIT_DAYS = 28                 # 4 whole weeks to the review day
 TAX_CANDIDATE_USD = 250.0           # an untagged series-day that lost at least this much ...
 TAX_CANDIDATE_REW_X = 1.0           # ... and more than this many times its own rewards that day
 TAX_CANDIDATES_SHOWN = 10
+RULES_SINCE_DAYS = 60               # a rule is read over at most this many days to the review day
+RULES_SINCE_REF_DAYS = 14           # an incident with no first day: its last this many
+RULES_SINCE_MIN_CTS = 1000.0        # a rule that met fewer contracts since is untested
+RULES_SINCE_RECUR_USD = 250.0       # a day since whose new fills lost this much, and half ...
+RULES_SINCE_RECUR_X = 0.5           # ... of the incident's worst day, is the loss come back
 INCIDENT_STATUSES = ("open", "ruled", "dropped")
 INCIDENT_TAGGING = ("open", "ruled")       # "dropped": judged ordinary after all; kept for the record
 _SCOPE_LISTS = ("series", "events", "prefixes")
@@ -12481,6 +12492,65 @@ def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
     out["n_today"] = sum(1 for c in cands if c["day"] == today)
     out["candidates_usd"] = round(sum(c["usd"] for c in cands), 2)
     return out
+
+
+def rules_since(day: date) -> dict:
+    """Did each ruled incident's rule hold? Its selectors, without their days, from
+    the day after both the rule went live and its scope ended (a rule goes live
+    mid-day, so that day is in neither side) to `day`, over at most
+    RULES_SINCE_DAYS. Only new fills are read: a rule stops fills, and the
+    inventory they left re-marks for weeks. The verdict:
+      recurred  a day's new fills lost RULES_SINCE_RECUR_USD or more, and
+                RULES_SINCE_RECUR_X of the incident's own worst day;
+      untested  none did, on under RULES_SINCE_MIN_CTS contracts or with no
+                rewards (the markets ended, or only their inventory trades);
+      held      none did, on more.
+    Held is about that loss, not the series: its own cents a contract say the rest."""
+    reg, _ = _incident_registry()
+    incs, _ = _tagging_incidents(reg)
+    end = day.isoformat()
+    todo = []
+    for x, _, sc in incs:
+        live = _et_day_arg(x.get("rule_live"))
+        if x.get("status") != "ruled" or not live:
+            continue
+        to = sc.get("to") or (date.fromisoformat(live) - timedelta(days=1)).isoformat()
+        lo = sc.get("from") or (date.fromisoformat(to) - timedelta(days=RULES_SINCE_REF_DAYS - 1)).isoformat()
+        after = (date.fromisoformat(max(live, to)) + timedelta(days=1)).isoformat()
+        after = max(after, (day - timedelta(days=RULES_SINCE_DAYS - 1)).isoformat())
+        todo.append((x, _scope_test(dict(sc, **{"from": None, "to": None})), lo, to, after,
+                     {k: {"new": 0.0, "cts": 0.0, "rew": 0.0, "days": 0, "worst": 0.0, "worst_day": None}
+                      for k in ("then", "since")}))
+    for iso in [d for d in archive_days() if d <= end]:
+        want = [(q[1], q[5]["then" if q[2] <= iso <= q[3] else "since"]) for q in todo
+                if q[2] <= iso <= q[3] or iso >= q[4]]
+        blob = load_archive(iso) if want else None
+        if not blob or not blob.get("ok", True):
+            continue
+        rows = [(t, _f(v.get("pnl")) - _f(v.get("cr")) - _f(v.get("cs")), _f(v.get("cts")), _f(v.get("rew")))
+                for t, v in market_rows(blob)]
+        for test, a in want:
+            mine = [r for r in rows if test(iso, r[0])]
+            new = sum(r[1] for r in mine)
+            a["days"] += 1
+            a["new"] += new
+            a["cts"] += sum(r[2] for r in mine)
+            a["rew"] += sum(r[3] for r in mine)
+            if new < a["worst"]:
+                a["worst"], a["worst_day"] = new, iso
+    out = []
+    for x, _, _, _, after, w in todo:
+        then, since = w["then"], w["since"]
+        bar = max(RULES_SINCE_RECUR_USD, -RULES_SINCE_RECUR_X * then["worst"])
+        verdict = ("recurred" if -since["worst"] >= bar else
+                   "untested" if since["cts"] < RULES_SINCE_MIN_CTS or since["rew"] < 1.0 else "held")
+        out.append({"id": x.get("id"), "title": x.get("title"), "rule_live": x.get("rule_live"), "from": after,
+                    "verdict": verdict,
+                    **{k: dict(a, new=round(a["new"], 2), cts=round(a["cts"]), rew=round(a["rew"], 2),
+                               worst=round(a["worst"], 2),
+                               c=round(100 * a["new"] / a["cts"], 1) if a["cts"] else None)
+                       for k, a in w.items()}})
+    return {"to": end, "n": len(out), "rows": out}
 
 
 def _next_incident_id(iso: str, have) -> str:
@@ -13294,6 +13364,36 @@ def _usd(v, signed: bool = True) -> str:
     return ("-" if x < 0 else "") + s
 
 
+def _ev_rules_since(rs: Optional[dict], a) -> None:
+    if not rs:
+        return
+    head = "  - **Did each incident's rule hold?**"
+    if rs.get("error"):
+        a(f"{head} FAILED ({rs['error']}): a finding of kind review.")
+        return
+    rows = rs.get("rows") or []
+    if not rows:
+        return
+    by = {v: [r for r in rows if r.get("verdict") == v] for v in ("recurred", "held", "untested")}
+
+    def c(w: dict) -> str:
+        return "n/a" if w.get("c") is None else f"{_f(w['c']):+.1f}c"
+
+    def one(r: dict) -> str:
+        s, t = r.get("since") or {}, r.get("then") or {}
+        return (f"{r['id']} {_cell(r.get('title'), 50)} {c(s)} a contract on {_f(s.get('cts')):,.0f} in {s.get('days')} "
+                f"days ({c(t)} in the incident)"
+                + (f", worst day {_usd(s.get('worst'))} on {s['worst_day']}" if s.get("worst_day") else ""))
+
+    a(f"{head} Its markets' new fills from the day after its rule to {rs.get('to')} [M]: "
+      + ", ".join(f"{len(by[v])} {v}" for v in by) + f", of {len(rows)}."
+      + (" **RECURRED:** " + "; ".join(one(r) for r in by["recurred"]) + ". A finding, unless a later rule answers it."
+         if by["recurred"] else "")
+      + (" Held: " + "; ".join(one(r) for r in by["held"]) + "." if by["held"] else "")
+      + (f" Untested (under {RULES_SINCE_MIN_CTS:,.0f} contracts since, or no rewards): "
+         + ", ".join(str(r["id"]) for r in by["untested"]) + "." if by["untested"] else ""))
+
+
 def _ev_tax_split(tx: Optional[dict], a) -> None:
     """Section 0b's tax lines (tax_split): the tax both ways, the incidents in
     the window, and the untagged losses for the review to judge (step 4)."""
@@ -13600,6 +13700,7 @@ def _ev_northstar(ev: dict, a) -> None:
              "model, the firm's are paid)" if sh is not None else "") + ".")
     _ev_pool_share(ns.get("pool"), a)
     _ev_tax_split(ns.get("tax"), a)
+    _ev_rules_since(ns.get("rules"), a)
     sy = ns.get("system") or {}
     if sy:
         fl = sy.get("flags") or {}

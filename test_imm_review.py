@@ -7138,6 +7138,83 @@ class TaxSplitTests(Base):
         self.assertIn("firm", ns)                                           # the rest of 0b stands
 
 
+class RulesSinceTests(Base):
+    """Section 0b's "Did each incident's rule hold?" (R-261221-11): a ruled incident's
+    selectors, new fills only, from the day after its rule went live."""
+    END = date(2026, 12, 25)
+
+    def iso(self, d: int) -> str:
+        return date(2026, 12, d).isoformat()
+
+    def registry(self, *incs):
+        rv._write_json(rv.incidents_path(), {"version": 1, "incidents": list(incs)})
+
+    def inc(self, k, series, live, status="ruled", **scope):
+        return {"id": k, "title": f"the {k} loss", "status": status, "rule": "a cap", "rule_live": live,
+                "scope": {"series": [series], **scope}}
+
+    def book(self):
+        self.registry(self.inc("INC-HELD", "KXHLD", self.iso(10), **{"from": self.iso(8), "to": self.iso(9)}),
+                      self.inc("INC-BACK", "KXBCK", self.iso(10), **{"from": self.iso(9), "to": self.iso(9)}),
+                      self.inc("INC-THIN", "KXTHN", self.iso(10), to=self.iso(9)),
+                      self.inc("INC-GONE", "KXGNE", self.iso(10), to=self.iso(9)),
+                      self.inc("INC-OPEN", "KXOPN", None, status="open"))
+        self.archive(date(2026, 12, 9), {"KXHLD-1-A": _row(rew=5, pnl=-600, cts=2000),
+                                         "KXBCK-1-A": _row(rew=5, pnl=-600, cts=2000),
+                                         "KXTHN-1-A": _row(rew=5, pnl=-100, cts=500),
+                                         "KXGNE-1-A": _row(rew=5, pnl=-100, cts=500)})
+        # the day the rule went live is in neither side
+        self.archive(date(2026, 12, 10), {"KXHLD-1-A": _row(rew=5, pnl=-5000, cts=9000)})
+        self.archive(date(2026, 12, 12), {"KXHLD-1-A": _row(rew=50, pnl=-1299, cr=-900, cs=-100, cts=4000),
+                                          "KXBCK-1-A": _row(rew=50, pnl=-200, cts=100),
+                                          "KXBCK-1-B": _row(rew=50, pnl=-100, cts=100),
+                                          "KXTHN-1-A": _row(rew=50, pnl=-9, cts=999),
+                                          "KXGNE-1-A": _row(rew=0, pnl=-9, cts=5000)})
+        self.archive(date(2026, 12, 26), {"KXHLD-1-A": _row(rew=5, pnl=-5000, cts=9000)})   # past the review day
+
+    def test_held_recurred_untested_on_new_fills_alone(self):
+        self.book()
+        rs = rv.rules_since(self.END)
+        got = {r["id"]: r for r in rs["rows"]}
+        self.assertEqual({k: r["verdict"] for k, r in got.items()},
+                         {"INC-HELD": "held", "INC-BACK": "recurred", "INC-THIN": "untested", "INC-GONE": "untested"})
+        # -1,299 on the day, 1,000 of it re-marks and settlements of what was already held
+        self.assertEqual(got["INC-HELD"]["since"], {"new": -299.0, "cts": 4000, "rew": 50.0, "days": 1,
+                                                    "worst": -299.0, "worst_day": self.iso(12), "c": -7.5})
+        self.assertEqual((got["INC-HELD"]["then"]["c"], got["INC-HELD"]["from"]), (-30.0, self.iso(11)))
+        self.assertEqual(got["INC-BACK"]["since"]["worst"], -300.0)        # exactly half of -600, over two strikes
+        L = []
+        rv._ev_rules_since(rs, L.append)
+        self.assertEqual(len(L), 1)
+        self.assertIn("1 recurred, 1 held, 2 untested, of 4. **RECURRED:** INC-BACK the INC-BACK loss -150.0c a "
+                      "contract on 200 in 1 days (-30.0c in the incident), worst day -$300 on 2026-12-12.", L[0])
+        self.assertIn("Held: INC-HELD ", L[0])
+        self.assertIn("no rewards): INC-THIN, INC-GONE.", L[0])
+
+    def test_a_small_loss_is_never_the_loss_come_back(self):
+        # half of a small incident's worst day is noise: the $250 floor holds
+        self.registry(self.inc("INC-S", "KXSML", self.iso(10), to=self.iso(9)))
+        self.archive(date(2026, 12, 9), {"KXSML-1-A": _row(rew=5, pnl=-20, cts=500)})
+        self.archive(date(2026, 12, 12), {"KXSML-1-A": _row(rew=5, pnl=-249, cts=2000)})
+        self.assertEqual(rv.rules_since(self.END)["rows"][0]["verdict"], "held")
+        self.archive(date(2026, 12, 13), {"KXSML-1-A": _row(rew=5, pnl=-250, cts=2000)})
+        self.assertEqual(rv.rules_since(self.END)["rows"][0]["verdict"], "recurred")
+
+    def test_nothing_to_say(self):
+        L = []
+        for rs in (None, rv.rules_since(self.END)):                        # off, and no registry
+            rv._ev_rules_since(rs, L.append)
+        self.assertEqual(L, [])
+        rv._ev_rules_since({"error": "OSError: disk"}, L.append)
+        self.assertIn("FAILED (OSError: disk)", L[0])
+
+    def test_section_0b_carries_it_unless_switched_off(self):
+        self.book()
+        self.assertEqual(rv.sec_northstar(self.END, {})["rules"]["n"], 4)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_RULES_SINCE": "0"}):
+            self.assertNotIn("rules", rv.sec_northstar(self.END, {}))
+
+
 class PoolShareTests(Base):
     """Section 0b's pool-share line (R-261206-16): Kalshi's whole reward pool by pool_v2's
     method, our credits over the same whole weeks, our share now and 4 weeks earlier, and
