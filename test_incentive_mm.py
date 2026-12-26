@@ -29994,11 +29994,12 @@ class TestCorrGroups(unittest.TestCase):
                      ("KXGOLDEVENT-26NOV1517-T390000", "und:GOLD"),
                      ("KXSILVEREVENT-23DEC260930-T54500", "und:SILVER"),
                      ("KXINXEVENT-30DEC261415-T780000", "und:INX"),
-                     ("KXUSDARSCCL-26DEC30-T1775", "und:USDARSCCL")):     # no EVENT suffix to cut
+                     ("KXUSDARSCCL-26DEC30-T1775", "und:USDARSCCL"),      # no EVENT suffix to cut
+                     ("KXUSDBRLH-28DEC260830-5P6477", "und:USDBRLH")):   # nor a T before its strike
             self.assertEqual(g(t), ((k, 1),), t)
         # not an "above K" strike, not a strike at all, or another series of the coin
         for t in ("KXBTCEVENT-18DEC260330", "KXBTCEVENT-18DEC260330-B4700000",
-                  "KXBTCEVENT-18DEC260330-T", "KXBTCD-26DEC1117-T47000", "KXBTCPRICE-26DEC31-T50000",
+                  "KXBTCEVENT-18DEC260330-T", "KXUSDBRLH-28DEC260830-5P", "KXUSDBRLH-28DEC260830", "KXBTCD-26DEC1117-T47000", "KXBTCPRICE-26DEC31-T50000",
                   "KXEURUSD-26DEC11-T1.08"):
             self.assertEqual(g(t), (), t)
         # an FX series taken off FX_EVENT_SERIES is no group's
@@ -65814,11 +65815,13 @@ class TestFxEventFair(unittest.TestCase):
             self.assertFalse(imm.fx_event_series("KXGOLDEVENT"))
         # ...and USD/ARS CCL at month-end (Jack 2026-12-19: "should quote like the FX wave")
         self.assertEqual(imm.fair_gate_of("KXUSDARSCCL"), "fx event")
-        self.assertEqual(len(imm.FX_EVENT_SERIES), 15)
+        # ...and USD/BRL at a stated minute (Jack 2026-12-26: "Build fair for Brazilian real and quote")
+        self.assertEqual(imm.fair_gate_of("KXUSDBRLH"), "fx event")
+        self.assertEqual(len(imm.FX_EVENT_SERIES), 16)
         # the bot's gate covers what the fair prices
         import fx_event_fair
         self.assertEqual(set(imm.FX_EVENT_SERIES), set(fx_event_fair.SERIES) | set(fx_event_fair.YIELD_SERIES)
-                         | set(fx_event_fair.CCL_SERIES))
+                         | set(fx_event_fair.CCL_SERIES) | set(fx_event_fair.BRL_SERIES))
 
     def test_a_yield_strike(self):
         """The yield events (Jack 2026-12-17): the gate names a yield's hold (a release window, the

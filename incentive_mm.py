@@ -4599,7 +4599,7 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
         mo = _corr_wx_month(p[1])
         return ((f"snow:{mo}", 1),) if mo else ()
     if corr_und_series(s):               # KXBTCEVENT-18DEC260330-T4700000: one underlying
-        if len(p) == 3 and p[2][:1] == "T" and len(p[2]) > 1:
+        if len(p) == 3 and _CORR_UND_STRIKE_RE.match(p[2]):
             return ((f"und:{s[2:-5] if s.endswith('EVENT') else s[2:]}", 1),)
         return ()
     if "HOME" in s:
@@ -4612,6 +4612,9 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
             return (("home:zillow", -1),)
         return ()
     return ()
+
+
+_CORR_UND_STRIKE_RE = re.compile(r"T.|\d+P\d+$")    # T4700000, or KXUSDBRLH-28DEC260830-5P6477's
 
 
 def corr_und_series(series: str) -> bool:
@@ -31075,11 +31078,14 @@ FX_EVENT_FAIR_FILE = os.environ.get(
 # families should quote like the FX wave"): USD/ARS CCL above K at a month's end (BYMA's AL30 / AL30C
 # close), the same gate off ccl_fair.py -- the last CCL moved by USDT/ARS, which trades round the
 # clock; 2c of edge each side; every event of the series; quoted only as wave books (w1219-arsccl).
+# + KXUSDBRLH (Jack 2026-12-26: "Build fair for Brazilian real and quote"): USD/BRL above K at a stated
+# minute (Pyth), the same gate off brl_fair.py -- the central bank's last fix moved by a share of
+# USDT/BRL's move since; 2c of edge each side; quoted only as wave books (w1226-brl).
 FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
     "IMM_FX_EVENT_SERIES",
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
     "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT,KX2YRRATEEVENT,KX5YRRATEEVENT,KX10YRRATEEVENT,"
-    "KX30YRRATEEVENT,KXUSDARSCCL"
+    "KX30YRRATEEVENT,KXUSDARSCCL,KXUSDBRLH"
 ).split(",") if s_.strip())
 # FX NEAR SPOT (Jack 2026-12-09: "also apply the 2% holdout within 24h for wave skill on markets
 #   with a fair e.g. metals/fx"). The crypto ladders' NEAR SPOT rule (CRYPTO_EVENT_NEAR_PCT /

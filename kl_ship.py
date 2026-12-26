@@ -303,7 +303,7 @@ def bot_modules(repo: str, commit: str) -> set:
 WAVE_SKILL_DIR = ".claude/skills/market-wave/"
 # Wave code: the wave tools by name, plus these. Test files never count (test_*).
 WAVE_FILES = frozenset({
-    "fx_event_fair.py", "ccl_fair.py", "crypto_event_fair.py", "cpi_far_fair.py",   # fairs a wave runs on
+    "fx_event_fair.py", "ccl_fair.py", "brl_fair.py", "crypto_event_fair.py", "cpi_far_fair.py",   # fairs a wave runs on
     "imm_pvd_watch.py", "bait_watch.py", "imm_crypto_event_watch.py", "fx_nearfair_model.py",
     "run_pvd_scan_waves.cmd", "run_pvd_scan_waves_hidden.vbs",
 })
