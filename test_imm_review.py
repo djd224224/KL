@@ -2792,6 +2792,41 @@ class SinceLiveTests(Base):
         self.assertIn(("1 new change(s) losing since live", "amber"),
                       sr.health_checks({"registry": {"since_live": sl}}))
 
+    def test_the_hours_before_a_change_are_not_its_figures(self):
+        # R-261216-13: 4620ce3 read LOSING on 12/16 for two fills 95 minutes before it went live
+        self.archive(DAY, {"KXGR-26X-A": _row(rew=24, pnl=-300, fills=2, cts=1000, rest=4327, pos1=-600, mk1=78,
+                                              fx=[0, 0, 0, 0, 0, 0, -300, 1000]),
+                           "KXRT-A-1": _row(rew=10, pnl=-30, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        fill = lambda i, hh, mm, n, px: {"ts": _ts(DAY, hh, mm), "fill_id": i, "ticker": "KXGR-26X-A",   # noqa: E731
+                                         "our_book_side": "ask", "yes_price_cents": px, "count": n}
+        self.jsonl(f"fills_{DAY.isoformat()}.jsonl", [fill("a", 13, 0, 600, 28.0), fill("b", 20, 0, 400, 78.0)])
+        row = lambda sl: [r for r in sl["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]     # noqa: E731
+        gr = row(self.run_it())
+        self.assertEqual((gr["flags"], gr["net_new"], gr["fills"], gr["cts"]), ([], 24.0, 1, 400.0))
+        self.assertEqual(gr["pre"], {"fills": 1, "cts": 600.0, "new_fills": -300.0, "rew": None})
+        self.assertEqual(gr["mt_c"], 0.0)                     # the fill after it marks at its own price
+        # with the hourly file the hours' rewards leave too, and the usual day counts by its share
+        os.makedirs(os.path.dirname(rv.hourly_path(DAY.isoformat())), exist_ok=True)
+        with open(rv.hourly_path(DAY.isoformat()), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\nKXGR,2,18,10,7,7,1\nKXGR,20,6,10,5,5,1\n"
+                     "KXRT,20,10,10,5,5,1\n")
+        sl = self.run_it()
+        gr = row(sl)
+        self.assertEqual((gr["pre"]["rew"], gr["rew"], gr["net_new"]), (18.0, 6.0, 6.0))
+        rt = [r for r in sl["rows"] if r["keys"] == ["ccc3333"]][0]
+        self.assertAlmostEqual(rt["vs_usual"], -20 - 25 * 15 / 24, places=1)          # live 09:00: 15 of 24 h
+        L = []
+        rv.render_since_live(sl, L.append)
+        self.assertIn("- aaa1111, bbb2222, the hours before it on its live day (not in its row): 1 fills, 600 "
+                      "contracts, -$300.00 at the day's end, rewards +$18.00", "\n".join(L))
+        # the same loss after it went live is its own; off = the whole live day
+        self.jsonl(f"fills_{DAY.isoformat()}.jsonl", [fill("a", 16, 0, 600, 28.0), fill("b", 20, 0, 400, 78.0)])
+        self.assertIn("losing", row(self.run_it())["flags"])
+        self.jsonl(f"fills_{DAY.isoformat()}.jsonl", [fill("a", 13, 0, 600, 28.0), fill("b", 20, 0, 400, 78.0)])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SINCE_LIVE_SPLIT": "0"}):
+            gr = row(self.run_it())
+        self.assertEqual((gr["flags"], gr["net_new"], gr["pre"]), (["losing", "picked off"], -276.0, None))
+
     def test_a_loss_inside_one_tick_is_never_losing(self):
         # R-261130-07: a change read LOSING on one 0.1c mark move on 166,940 contracts at 1c
         gr = self.run_it()["rows"][0]
@@ -3899,12 +3934,47 @@ class LimitsAuditTests(Base):
                   "under 50c (default)",
                   "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
             self.assertIn(s, md)
-        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 |  | bid 40 rests past the stop |", md)
-        self.assertIn("| cheap_book / KXB-2 / ask | 2 | 11-24 22:00 | 11-24 22:05 | 1,500 before the list's "
+        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 |  |  |  | bid 40 rests past the "
+                      "stop |", md)
+        self.assertIn("| cheap_book / KXB-2 / ask | 2 | 11-24 22:00 | 11-24 22:05 |  |  | 1,500 before the list's "
                       "22:01 ET write (now 1,000) | ask 3 under the floor |", md)
         self.assertEqual(rv._la_bot_cell({"bot_size": 500, "from": "now", "written": None}), "500, the list now")
         self.assertEqual(rv._la_bot_cell({"bot_size": None, "from": "unknown", "written": "2026-11-25T03:01:19Z"}),
                          "? (list written 22:01 ET, nothing before it on file)")
+
+    def test_each_breach_has_its_dollars_and_its_class(self):
+        # R-261217-13: ruling 12/17's breaches took five hand calls
+        self.jsonl(f"config_history_{(DAY - timedelta(days=3)).isoformat()}.jsonl", [
+            {"ts": (DAY - timedelta(days=3)).isoformat() + "T12:00:00+00:00", "config": {
+                "code:MARKET_USD_CAP": "2500.0", "code:MARKET_USD_CAP_SERIES": "{'KXFXEVENT': 6000.0}"}}])
+        rv._BOOK_MEMO.clear()
+
+        def f(rule, t, side, lots, held=0.0, **kw):
+            n = sum(x for x, _p in lots)
+            return {"key": f"{rule}|{t}|{side}", "rule": rule, "ticker": t, "side": side, "resting": n, "pos": held,
+                    "post": held + n, "prices": sorted({p for _n, p in lots}),
+                    "detail": f"{n:g} resting on the {side} (" + ", ".join(f"{x:g}@{p:g}c" for x, p in lots) + ")", **kw}
+        fs = [f("position_cap", "KXA-1", "bid", [(10198.0, 7.7)], bot_size=5400, bot_size_from="now", cap=5400.0),
+              f("position_cap", "KXA-2", "bid", [(20000.0, 7.7)], held=20000.0),             # held + resting $3,080
+              f("position_cap", "KXFXEVENT-3", "ask", [(5000.0, 40.0)]),                    # $3,000 of its own $6,000
+              f("position_cap", "KXA-4", "ask", [(5000.0, 40.0)], basis="usd", cap_usd=2500.0),
+              f("past_stop", "KXA-5", "ask", [(300.0, 95.9), (300.0, 96.1)], held=300.0),
+              f("cheap_book", "KXA-6", "bid_size", [(2400.0, 2.0)], held=100.0)]
+        self.audit_rows([{"ts": _z(_ts(DAY, 21, 5)), "ok": True, "breaches": 6, "findings": fs,
+                          "new_confirmed": ["position_cap|KXA-1|bid"], "alert_rc": 0}])
+        la = rv.sec_limits_audit(DAY, now=rv.et_bounds(DAY)[1] + 600)
+        self.assertEqual({b["key"].split("|")[1]: (b["cls"], b["usd"], b["cap_usd"]) for b in la["breaches"]}, {
+            "KXA-1": ("unit mismatch", 785.25, 2500.0), "KXA-2": ("overage", 1540.0, 2500.0),
+            "KXFXEVENT-3": ("unit mismatch", 3000.0, 6000.0), "KXA-4": ("overage", 3000.0, 2500.0),
+            "KXA-5": ("duplicate lot", 24.0, None), "KXA-6": ("overage", 48.0, None)})
+        self.assertEqual(la["classes"]["unit mismatch"], {"n": 2, "usd": 3785.25})
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        self.assertIn("| $785 ($2,500) | unit mismatch | 5,400, the list now |", md)
+        self.assertIn("overage 3 ($4,588 resting); unit mismatch 2 ($3,785 resting); duplicate lot 1 ($24 resting)", md)
+        self.assertIn("- CONFIRMED position_cap|KXA-1|bid at 11-24 21:05 ET (email exit 0) [unit mismatch; $785 "
+                      "($2,500); bot's size 5,400, the list now; held 0]", md)
 
     def run_record(self, rows, junk=()):
         """limits_audit/runs_<UTC day>.jsonl (R-261206-03), by each row's own UTC day; `junk`

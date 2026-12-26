@@ -61,6 +61,7 @@ the day's email headers over IMAP, read-only, from the account the alerts go to
 from __future__ import annotations
 
 import argparse
+import ast
 import calendar
 import csv
 import email
@@ -737,7 +738,8 @@ _BOOK_CFG_EXTRA = frozenset((
     "code:ASTEST_ENABLE", "code:ASTEST_MLB_SERIES", "code:ASTEST_VH_SERIES", "code:ASTEST_BB_SERIES",
     "code:ASTEST_GAS_STATES", "code:ASTEST_MLB_SIZE_MULT", "code:ASTEST_VH_SIZE_MULT", "code:ASTEST_BB_SIZE_MULT",
     "code:NAMED_EVENTS", "code:NAMED_EVENTS_ENABLE", "code:SCAN_TOP_N", "code:SCAN_DAILY_OPENINGS",
-    "code:GRADUATE_AUTO", "IMM_SCAN_TOP_N"))
+    "code:GRADUATE_AUTO", "IMM_SCAN_TOP_N",
+    "code:MARKET_USD_CAP", "code:MARKET_USD_CAP_SERIES"))            # section 6b's $ caps
 BOOK_SINCE_MAX_DAYS = 120         # the furthest back "since launch" partitions the archive
 BOOK_FAMILY_DAYS = 30             # the families' long window
 BOOK_SCAN_DAYS = 7                # the open-scan tier's markets are read for this many days back
@@ -8043,11 +8045,60 @@ def _snapshot_avgs() -> Dict[str, float]:
     return out
 
 
+def _pre_live(sp: date, live_at: float, match, memo: dict) -> Optional[dict]:
+    """The live day's hours before the change (R-261216-13: 4620ce3 read LOSING on 12/16 for two
+    fills 95 minutes before it went live): the scope's fills from the ET day's start to live_at,
+    each against its market's end-of-day mark (else its settlement), and the hours' rewards, the
+    day's by its series' hourly file ("rew_share" None when that is missing: the rewards then
+    stay whole). The carry has no mark at live_at, so it stays whole. None = the day has no archive."""
+    m = memo.get(sp)
+    if m is None:
+        import imm_quoted_windows as qw
+        blob = load_archive(sp.isoformat())
+        s0, e0 = et_bounds(sp)
+        hours: Dict[str, List[float]] = {}
+        try:
+            with open(hourly_path(sp.isoformat()), encoding="utf-8", newline="") as fh:
+                for r in csv.DictReader(fh):
+                    h = int(_f(r.get("hour")))
+                    if 0 <= h < 24:
+                        hours.setdefault(r.get("series") or "", [0.0] * 24)[h] += _f(r.get("rew"))
+        except OSError:
+            pass
+        m = memo[sp] = {"marks": {t: v.get("mk1") for t, v in market_rows(blob)} if blob else None,
+                        "fills": qw.load_fills(STATUS_DIR, s0, e0) if blob else [],
+                        "settled": qw.load_settlements(STATUS_DIR, s0, e0) if blob else {}, "hours": hours}
+    if m["marks"] is None:
+        return None
+    out = {"fills": 0, "cts": 0.0, "usd": 0.0, "val_cts": 0.0, "rew_share": None}
+    for f in m["fills"]:
+        if f["ts"] >= live_at or not match(series_of(f["t"]), event_of(f["t"])):
+            continue
+        out["fills"] += 1
+        out["cts"] += f["n"]
+        v = m["marks"].get(f["t"])
+        v = m["settled"].get(f["t"]) if v is None else v
+        if v is not None:
+            out["usd"] += (1.0 if f["side"] == "bid" else -1.0) * (_f(v) - f["px"]) * f["n"] / 100.0
+            out["val_cts"] += f["n"]
+    at = datetime.fromtimestamp(live_at, ET)
+    part = at.minute / 60.0 + at.second / 3600.0
+    tot = pre = 0.0
+    for s, hs in m["hours"].items():
+        if match(s, ""):
+            tot += sum(hs)
+            pre += sum(hs[:at.hour]) + hs[at.hour] * part
+    if tot > 0:
+        out["rew_share"] = pre / tot
+    return out
+
+
 def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: set,
                wave_events: Optional[dict] = None) -> dict:
     """Every change live in the last SINCE_LIVE_DAYS ET days (to `day`), read
-    from its live day. Its scope's whole ET days since, the live day included
-    (that day also holds the hours before the change), against the scope's
+    from its live time: the live day's fills and rewards before it are a row's
+    "pre", not its figures (_pre_live; R-261216-13, IMM_REVIEW_SINCE_LIVE_SPLIT=0
+    keeps the whole live day), while the carry stays whole. Read against the scope's
     usual day: the mean of the SINCE_LIVE_BASE days before. Changes live the
     same ET day on the same scope share a row, whatever their metric (the day
     archive cannot tell them apart). Whole-book changes are counted, not read.
@@ -8070,6 +8121,8 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
                               {"split": sp, "scope": sc, "metric": it.get("metric") or "net", "keys": []})
         g["keys"].append(k)
     rows, n_book, end_rows = [], 0, None
+    split_on = os.environ.get("IMM_REVIEW_SINCE_LIVE_SPLIT", "1").strip() != "0"
+    pre_memo: dict = {}
     for gk, g in sorted(groups.items()):
         g["keys"].sort(key=lambda k: _f(st[k].get("live_at")))
         sc = g["scope"]
@@ -8087,7 +8140,15 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         n = len(ra)
         usual = (sum(r["net"] for r in rb) / len(rb)) if rb else 0.0
         usual_out = (sum(r["book_net"] - r["net"] for r in rb) / len(rb)) if rb else 0.0
-        net = sum(r["net"] for r in ra)
+        live_at = min(st[k]["live_at"] for k in g["keys"])
+        s0, e0 = et_bounds(sp)
+        live_share = max(0.0, min(1.0, (e0 - live_at) / max(1.0, e0 - s0)))
+        pre = _pre_live(sp, live_at, match, pre_memo) if split_on and ra[0]["day"] == sp.isoformat() else None
+        n_eff = float(n)            # the usual days it is read against: the live day by its share
+        if pre:
+            pre["rew"] = ra[0]["rew"] * pre["rew_share"] if pre["rew_share"] is not None else None
+            if pre["rew"] is not None:
+                n_eff = n - 1 + live_share
         # THE CHANGE'S OWN P&L (R-261202-06): 11 of 11 rows flagged on 12/03-12/04 were old
         # inventory re-marking (2c419dd: a release pause flagged LOSING on one 73-lot long
         # bought before it). The trading splits into the fills since live and the carry: the
@@ -8095,12 +8156,17 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         # plus the new fills, against the scope's usual day on the same basis.
         rew, pnl = sum(r["rew"] for r in ra), sum(r["pnl"] for r in ra)
         cr, cs = sum(r["cr"] for r in ra), sum(r["cs"] for r in ra)
+        if pre:
+            rew, pnl = rew - _f(pre["rew"]), pnl - pre["usd"]
+        net = rew + pnl
         new_fills = pnl - cr - cs
         net_new = rew + new_fills
         usual_new = (sum(r["net"] - r["cr"] - r["cs"] for r in rb) / len(rb)) if rb else 0.0
         out_net = sum(r["book_net"] - r["net"] for r in ra)
         mt, mt_cts = sum(r["mt"] for r in ra), sum(r["mt_cts"] for r in ra)
         m5, m5_cts = sum(r["m5"] for r in ra), sum(r["m5_cts"] for r in ra)
+        if pre and pre["val_cts"]:
+            mt, mt_cts = mt - pre["usd"], max(0.0, mt_cts - pre["val_cts"])
         mt_c = cpc(mt, mt_cts)
         big = None
         if end_rows is None:        # the last day's positions, read once
@@ -8124,11 +8190,9 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
                 big = {"ticker": t, "pos": _f(pos), "mark_c": _f(mk), "at_risk": round(risk, 2),
                        "avg_c": avg, "unrealized": (round((_f(mk) - avg) * _f(pos) / 100.0, 2)
                                                     if avg is not None else None)}
-        live_at = min(st[k]["live_at"] for k in g["keys"])
-        s0, e0 = et_bounds(sp)
         flags = []
-        excess = net - usual * n
-        excess_new = net_new - usual_new * n
+        excess = net - usual * n_eff
+        excess_new = net_new - usual_new * n_eff
         within = _within_tick(net_new, held)     # a mark tick on what it holds: never LOSING
         if net_new <= -SINCE_LIVE_FLAG_USD and excess_new <= -SINCE_LIVE_FLAG_USD and not within:
             flags.append("losing")
@@ -8143,7 +8207,9 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
                          and excess <= -SINCE_LIVE_FLAG_USD and not _within_tick(net, held))
         rows.append({
             "keys": g["keys"], "live": et_str(live_at), "split": sp.isoformat(),
-            "live_share": round(max(0.0, min(1.0, (e0 - live_at) / max(1.0, e0 - s0))), 2),
+            "live_share": round(live_share, 2),
+            "pre": ({"fills": pre["fills"], "cts": round(pre["cts"], 1), "new_fills": round(pre["usd"], 2),
+                     "rew": None if pre["rew"] is None else round(pre["rew"], 2)} if pre else None),
             "scope": scope_label(sc), "metric": g["metric"], "days": n, "new": not any(r["markets"] for r in rb),
             "net": round(net, 2), "rew": round(rew, 2),
             "pnl": round(pnl, 2), "usual_day": round(usual, 2),
@@ -8151,7 +8217,8 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             "net_new": round(net_new, 2), "usual_new_day": round(usual_new, 2),
             "vs_usual_new": round(excess_new, 2), "inventory": inventory,
             "vs_usual": round(excess, 2), "outside_vs_usual": round(out_net - usual_out * n, 2),
-            "fills": int(sum(r["fills"] for r in ra)), "cts": round(sum(r["cts"] for r in ra), 1),
+            "fills": max(0, int(sum(r["fills"] for r in ra)) - (pre["fills"] if pre else 0)),
+            "cts": round(max(0.0, sum(r["cts"] for r in ra) - (pre["cts"] if pre else 0.0)), 1),
             "m5_c": cpc(m5, m5_cts), "mt_c": mt_c, "mt_cts": round(mt_cts, 1),
             "rest_day": round(sum(r["rest"] for r in ra) / n, 0), "markets": int(max(r["markets"] for r in ra)),
             "series_hit": len(ha), "largest": big, "flags": flags,
@@ -9181,6 +9248,53 @@ def _la_int(v) -> Optional[int]:
         return None
 
 
+def market_usd_caps(at: float) -> Tuple[float, Dict[str, float]]:
+    """(the $ cap a market, {series: its own}) of the bot start in force at `at`; (0, {}) with no
+    config on file."""
+    cfg = {}
+    for ts, c in config_timeline():
+        if ts > at:
+            break
+        cfg = c
+    by = cfg.get("code:MARKET_USD_CAP_SERIES")
+    if isinstance(by, str):
+        try:
+            by = ast.literal_eval(by)
+        except (ValueError, SyntaxError):
+            by = None
+    return _f(cfg.get("code:MARKET_USD_CAP")), {k: _f(v) for k, v in by.items()} if isinstance(by, dict) else {}
+
+
+_LA_LOT = re.compile(r"(\d+(?:\.\d+)?)@(\d+(?:\.\d+)?)c")
+
+
+def breach_class(f: dict, caps: Tuple[float, Dict[str, float]]) -> dict:
+    """What kind of breach a finding is (R-261217-13: ruling a day's took five hand calls):
+    {"cls", "usd", "cap_usd"}. "duplicate lot": two resting lots of one size on the side (the
+    12/17 rule: an order placed again before its first left the book). "unit mismatch": a cap
+    counted in contracts whose dollars sit under the market's $ cap. "overage" otherwise. usd is
+    the resting lots' cost, a bid at its price and an ask at 100 less it; the class is a reading
+    aid, not a ruling."""
+    ask = str(f.get("side") or "").startswith("ask")
+    lots = [(_f(n), _f(p)) for n, p in _LA_LOT.findall(str(f.get("detail") or ""))]
+    px = [_f(p) for p in f.get("prices") or []]
+    if sum(n for n, _p in lots) < 0.99 * _f(f.get("resting")) and px:      # the detail names only some
+        rest = [(_f(f.get("resting")), sum(px) / len(px))]
+    else:
+        rest = lots
+    usd_ = sum(n * ((100.0 - p) if ask else p) / 100.0 for n, p in rest)
+    cap = 0.0                                           # (a cheap book or a stop has its own rule)
+    if f.get("rule") == "position_cap":
+        cap = _f(f.get("cap_usd")) or caps[1].get(series_of(str(f.get("ticker") or "")), caps[0])
+    cls = "overage"
+    if len(lots) > len({n for n, _p in lots}):
+        cls = "duplicate lot"
+    elif cap > 0 and f.get("basis") != "usd" and _f(f.get("resting")) > 0:
+        if usd_ * max(1.0, _f(f.get("post")) / _f(f.get("resting"))) <= cap:      # what it holds, at the same price
+            cls = "unit mismatch"
+    return {"cls": cls, "usd": round(usd_, 2), "cap_usd": cap or None}
+
+
 def limits_audit_gap_record(d: str, frm: float, to: float, cache: Optional[dict] = None) -> dict:
     """What the run record says about one gap: {"record": False, "missing": [days]} when none of
     the gap's UTC days has a file; else "before", the last run started by the gap's first row
@@ -9331,6 +9445,10 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
     keys: Dict[str, dict] = {}
     by_rule: Counter = Counter()
+    try:
+        caps = market_usd_caps(e)
+    except Exception:  # noqa: BLE001 -- the $ cap is a column, never the section
+        caps = (0.0, {})
     for ts, r in rows:
         for f in r.get("findings") or []:
             k = f.get("key")
@@ -9338,6 +9456,9 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
                 continue
             v = keys.setdefault(k, {"key": k, "first": ts, "runs": 0, "detail": _one_line(f.get("detail"), 160)})
             v["last"], v["runs"] = ts, v["runs"] + 1
+            if f.get("resting") is not None:                      # R-261217-13, its last reading
+                v.update(breach_class(f, caps), resting=_f(f.get("resting")), prices=f.get("prices") or [],
+                         pos=f.get("pos"))
             if "bot_size" in f:      # R-261211-07: the size the bot placed under, the list's write
                 v["bot"] = {"cap": f.get("cap"), "bot_size": f.get("bot_size"),
                             "from": f.get("bot_size_from"), "written": f.get("written")}
@@ -9347,12 +9468,20 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["breach_keys"] = len(keys)
     out["by_rule"] = dict(by_rule.most_common())
     out["breaches"] = sorted(keys.values(), key=lambda v: (-v["runs"], v["key"]))[:15]
+    cls: Dict[str, dict] = {}
+    for v in keys.values():
+        if v.get("cls"):
+            x = cls.setdefault(v["cls"], {"n": 0, "usd": 0.0})
+            x["n"], x["usd"] = x["n"] + 1, round(x["usd"] + v["usd"], 2)
+    out["classes"] = cls
     # confirmed: once per breach; a failed email un-confirms it, so the next run confirms it
     # again and resends: its email exits are listed in order
     conf: Dict[str, dict] = {}
     for ts, r in rows:
         for k in r.get("new_confirmed") or []:
-            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [], "detail": (keys.get(k) or {}).get("detail")})
+            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [],
+                                    **{x: (keys.get(k) or {}).get(x) for x in
+                                       ("detail", "cls", "usd", "cap_usd", "resting", "prices", "pos", "bot")}})
             if "alert_rc" in r:
                 c["alert_rcs"].append(r.get("alert_rc"))
     out["confirmed"] = sorted(conf.values(), key=lambda v: (v["at"], v["key"]))[:20]
@@ -10955,6 +11084,12 @@ def _la_bot_cell(bt: Optional[dict]) -> str:
     return f"{n(bt.get('bot_size'))}, the list now" + (f" (written {at})" if at else "")
 
 
+def _la_usd_cell(b: dict) -> str:
+    if b.get("usd") is None:
+        return ""
+    return usd0(b["usd"], False) + (f" ({usd0(b['cap_usd'], False)})" if b.get("cap_usd") else "")
+
+
 def _ev_limits_audit(ev: dict, a) -> None:
     # 6b. the independent limits audit (sec_limits_audit; its flags are in section 0)
     la = ev.get("limits_audit")
@@ -10992,16 +11127,26 @@ def _ev_limits_audit(ev: dict, a) -> None:
       + f"; confirmed and emailed: {la.get('confirmed_n') or 0}.")
     if la.get("breaches"):
         a("")
-        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Bot's size (list write) | Detail |")
-        a("|---|---:|---:|---:|---|---|")
+        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | $ resting (market $ cap) | Class | "
+          "Bot's size (list write) | Detail |")
+        a("|---|---:|---:|---:|---:|---|---|---|")
         for b in la["breaches"]:
             a(f"| {_cell(b['key'].replace('|', ' / '), 90)} | {b['runs']} | {et_str(b['first'])} | "
-              f"{et_str(b.get('last'))} | {_cell(_la_bot_cell(b.get('bot')), 70)} | {_cell(b.get('detail'), 140)} |")
+              f"{et_str(b.get('last'))} | {_la_usd_cell(b)} | {b.get('cls') or ''} | "
+              f"{_cell(_la_bot_cell(b.get('bot')), 70)} | {_cell(b.get('detail'), 140)} |")
         if (la.get("breach_keys") or 0) > len(la["breaches"]):
-            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | | |")
+            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | | | | |")
+        if la.get("classes"):
+            a("By class, every breach of the day (a reading aid, not a ruling; R-261217-13): "
+              + "; ".join(f"{k} {v['n']} ({usd0(v['usd'], False)} resting)" for k, v in
+                          sorted(la["classes"].items(), key=lambda x: -x[1]["n"]))
+              + ". Unit mismatch: over a cap counted in contracts, under the market's $ cap. Duplicate lot: two "
+                "resting lots of one size on the side. Overage: neither.")
     for c in la.get("confirmed") or []:
         rcs = "/".join(str(x) for x in c.get("alert_rcs") or []) or "none (no --alert)"
-        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}): {_cell(c.get('detail'), 160)}")
+        cls = (f" [{c['cls']}; {_la_usd_cell(c)}" + (f"; bot's size {_la_bot_cell(c['bot'])}" if c.get("bot") else "")
+               + f"; held {_f(c.get('pos')):g}]" if c.get("cls") else "")
+        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}){cls}: {_cell(c.get('detail'), 160)}")
     for b in la.get("blind_alerts") or []:
         a(f"- BLIND ALERT at {et_str(b['at'])} ET (email exit {b.get('rc')}): {_cell(b.get('err'), 160)}")
     if la.get("warn_count") is not None or la.get("warn_peak"):
@@ -15087,8 +15232,9 @@ def render_since_live(sl: dict, a) -> None:
         return
     a(f"**Since it went live** ({sl.get('n')} changes live since {sl.get('from')}, read from their live day; "
       f"{sl.get('flagged')} flagged; {sl.get('inventory') or 0} losing on inventory; "
-      f"{sl.get('book_wide')} whole-book changes not read). Each row is the scope's "
-      f"whole ET days since it went live, the live day included (it also holds the hours before the change), "
+      f"{sl.get('book_wide')} whole-book changes not read). Each row is the scope's fills and rewards from the "
+      "moment it went live (the live day's earlier hours are under the table, never in the row or its flag; the "
+      "carry, the 5m mark-out and the $ resting are whole days; R-261216-13), "
       f"against its usual day (the {SINCE_LIVE_BASE} days before). The trading splits into the new fills (since "
       "live) and the carry: what the scope held into each day, re-marked or settled (R-261202-06). LOSING: its "
       f"rewards plus new fills lost {usd0(SINCE_LIVE_FLAG_USD, False)}+ since live and did that much worse than "
@@ -15096,8 +15242,7 @@ def render_since_live(sl: dict, a) -> None:
       f"{SINCE_LIVE_MIN_CTS:.0f}+ contracts whose new fills lost more than the rewards paid. INVENTORY (not a "
       "flag): a loss the carry made, not the change; its largest position is the exit question. The tick beside "
       "the net is a 0.1c mark move on the contracts the scope held on the review day; a net no bigger than it is "
-      "WITHIN A TICK and never LOSING (R-261130-07). A live day mostly "
-      "before the change (a small share) dilutes its row; the next run adds the first full day. 'Outside' is the "
+      "WITHIN A TICK and never LOSING (R-261130-07). 'Outside' is the "
       "rest of the book: when it fell as much, the day fell, not the change. An early look, not a test: judge "
       "each flagged row today (step 7), and file the revert when the mechanism is clear.")
     rows = sl.get("rows") or []
@@ -15130,6 +15275,13 @@ def render_since_live(sl: dict, a) -> None:
             a(f"- {what}{', '.join(r['keys'])}: {' / '.join(_cell(s, 100) for s in r.get('subjects') or [])}"
               f"{' (ledger ' + ', '.join(r['ids']) + ')' if r.get('ids') else ''}; rewards {usd(r['rew'])}, trading "
               f"{usd(r['pnl'])} since live{carry}")
+    for r in rows:
+        p = r.get("pre") or {}
+        if p.get("fills"):
+            a(f"- {', '.join(r['keys'])[:60]}, the hours before it on its live day (not in its row): {p['fills']} "
+              f"fills, {p['cts']:,.0f} contracts, {usd(p['new_fills'])} at the day's end, rewards "
+              + (f"{usd(p['rew'])}" if p.get("rew") is not None else "unread (no hourly file, so the row holds the "
+                 "whole day's)"))
 
 
 def render_registry(rg: dict, a) -> None:
