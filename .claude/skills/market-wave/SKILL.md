@@ -481,7 +481,7 @@ python pvd_waves.py run --only <NAME> --write                      # apply now (
 
 **Off means both side sizes 0.** The bot reads `"size": 0` alone as its default size (PVD_SIZE, 40 a side): the 341 FX markets "turned off" that way kept 40-80 a side until the tune wrote `bid_size`/`ask_size` 0 (fixed 11/14: a 0 pin or a 0 multiple now writes both). A listed crypto strike goes off like any other: a 0 multiple keeps it listed at 0 a side (how `floor_auto` stops it). Moving its entry to "stopped" instead UNLISTS it, and an unlisted strike falls back to the family's own quoting: to keep one off for good, `crypto_event_stop.json` too (e4dd1f4, by hand; it covers strikes the wave never listed).
 
-**A decided side** (last trade >= 90 / <= 10) ignores the band AND the limits: to stop such a market, `--pause-at SERIES:0` plus `--side-cap SERIES:0:0` (KXJEFFRIESFIRST 11/11). Keep it listed: delisted, its family could quote it.
+**A decided side** (last trade >= 90 / <= 10) ignores the band AND the limits: to stop such a market, `--pause-at SERIES:0` plus `--side-cap SERIES:0:0` (KXJEFFRIESFIRST 11/11). Keep it listed: delisted, its family could quote it. A loser's ask rests from 1c on a wave listed from 1c, else from 2c (Jack 12/26: "Drop the 1c ask, keep the 10c ask"). The "10c rule" is a separate one, the presidential waves' `--side-cap ALL:90.01:0` (no ask under 10c), and it stands.
 
 ### Levers (`pvd_wave_tune.py --help` lists every flag)
 

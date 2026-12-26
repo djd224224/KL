@@ -19,7 +19,8 @@ Each run (Windows task "KL pvd-scan", every 15 min):
      scores it the way the 11/04 list was built:
        * kind: dead (touch 30c+ wide) or live;
        * decided side (last >= 90c -> the bid, <= 10c -> the ask): no cushion,
-         2-99c; other sides 3-97c and a cushion off the last trade (dead 2c,
+         2-99c, an ask from 1c on a wave whose band starts there; other
+         sides 3-97c and a cushion off the last trade (dead 2c,
          live 5c) -- the bot's pvd_guard_quotes rules;
        * one rung a side at the book's reference; our share by the bot's
          estimate_reward_share; pool $/day from the program;
@@ -659,15 +660,9 @@ def ref_limits(qb, qa):
     return int(math.ceil(qb - 1e-9)), int(math.floor(qa + 1e-9))
 
 
-def subcent_ref(ob: dict, own_x: list, side: str, target: float):
-    """(WAVE SUB-CENT REFERENCE, Jack 2026-12-08: "Yes, build it") a side's exact reference on a
-    book priced in tenths of a cent, our own orders netted out, for a side whose whole-cent
-    reference is the 0c bucket (a bid) or 100c (an ask): the bid's YES price, or the ask's
-    (100 - the NO side's reference), where the bot rests it (imm.pvd_subcent_ref_quotes). None
-    with the bot's switch off (IMM_PVD_SUBCENT_REF) or at a price its guard does not admit
-    (imm.pvd_subcent_ok: a bid 0.1c up to under 1c, an ask over 99c up to 99.9c)."""
-    if imm.PVD_SUBCENT_REF_MODE != "on":
-        return None
+def exact_ref(ob: dict, own_x: list, side: str, target: float):
+    """A side's exact reference in YES cents, our own orders netted out (the ask's is
+    100 - the NO side's reference); None = the side never reaches it."""
     yx, nx = imm.orderbook_exact_levels(ob)
     lv = {}
     for px, q in (yx if side == "bid" else nx):
@@ -681,7 +676,21 @@ def subcent_ref(ob: dict, own_x: list, side: str, target: float):
     r = imm.exact_side_reference([[p, q] for p, q in lv.items() if q > 1e-9], target)
     if r is None:
         return None
-    px = r if side == "bid" else round(100.0 - r, 2)
+    return r if side == "bid" else round(100.0 - r, 2)
+
+
+def subcent_ref(ob: dict, own_x: list, side: str, target: float):
+    """(WAVE SUB-CENT REFERENCE, Jack 2026-12-08: "Yes, build it") a side's exact reference on a
+    book priced in tenths of a cent, our own orders netted out, for a side whose whole-cent
+    reference is the 0c bucket (a bid) or 100c (an ask): the bid's YES price, or the ask's
+    (100 - the NO side's reference), where the bot rests it (imm.pvd_subcent_ref_quotes). None
+    with the bot's switch off (IMM_PVD_SUBCENT_REF) or at a price its guard does not admit
+    (imm.pvd_subcent_ok: a bid 0.1c up to under 1c, an ask over 99c up to 99.9c)."""
+    if imm.PVD_SUBCENT_REF_MODE != "on":
+        return None
+    px = exact_ref(ob, own_x, side, target)
+    if px is None:
+        return None
     tick = imm.PVD_SUBCENT_TICK
     if side == "bid":
         return px if tick - 1e-9 <= px < 1.0 else None
@@ -1366,7 +1375,12 @@ def score_and_pick(client, cands, L, now, summary):
         near_last_a = WAVE_FOLLOW_BOOK or last is None or qa >= math.ceil(last + c)
         ok_b = (2 <= qb <= 99) if dec == "bid" else \
             ((BAND_LO <= qb <= BAND_HI or sub_b) and near_last_b and not (no_losing and dec == "ask"))
-        ok_a = (2 <= qa <= 99) if dec == "ask" else \
+        # (a loser's ask from 1c where the wave's band reaches it, as the bot's guard; the 1c bucket
+        # holds 0.1-1c, and the bot rests nothing under 1c)
+        dec_a = dec == "ask" and imm.pvd_decided_min("ask", BAND_LO) <= qa <= 99
+        if dec_a and qa < 2:
+            dec_a = (exact_ref(ob, own_x.get(t, []), "ask", pr["target"]) or 0) >= 1
+        ok_a = dec_a if dec == "ask" else \
             ((BAND_LO <= qa <= BAND_HI or sub_a) and near_last_a and not (no_losing and dec == "bid"))
         t_from = max(now, pr["start"])
         hrs = SIM_HOURS or (pr["end"] - t_from).total_seconds() / 3600
