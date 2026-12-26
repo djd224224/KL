@@ -630,6 +630,8 @@ def block_reason(t: str) -> str:
     s = imm.series_of(t)
     if t in getattr(imm, "ENS_SKIP_MARKETS", ()):
         return "an election-night session skips it"
+    if imm.earnings_date_series(s):
+        return "a company's earnings date: never quoted, nights included (Jack 2026-12-26)"
     if any(t.startswith(p) for p in imm.SERIES_BLOCKLIST_PREFIXES):
         p = next(p for p in imm.SERIES_BLOCKLIST_PREFIXES if t.startswith(p))
         return f"blocklisted by prefix {p}"

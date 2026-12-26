@@ -562,6 +562,54 @@ class TestClassify(unittest.TestCase):
                                         custom={"Player": "Jane Doe"})])[1],
                             "a player plays or sits")
 
+    def test_a_companys_earnings_date_is_held(self):
+        # Jack 2026-12-26 on KXMETAEARN: "it's realtime pickoff adverse selection",
+        # "don't quote this shape again" -- Kalshi's own terms; it read "open: no
+        # one person or office decides it" before the class
+        for ticker, cat, title, m in (
+                ("KXMETAEARN", "Companies", "Meta Platforms earnings release date",
+                 mk("Will Meta Platforms release Q4 FY2026 earnings the week ending Jan 29, 2027?",
+                    "If Meta Platforms\u2019 earnings release for Q4 FY2026 is first made public "
+                    "between January 23, 2027 and January 29, 2027, the market resolves to Yes.",
+                    strike="custom", custom={"Week start": "2027-01-23", "Week end": "2027-01-29"},
+                    early="This market will close and expire early if Meta Platforms\u2019 "
+                          "qualifying earnings release is first made public within the specified "
+                          "period.")),
+                ("KXNVDA10Q", "Financials", "NVIDIA 10-Q filing date",
+                 mk("Will NVIDIA file its Q3 FY2027 10-Q before Dec 31, 2026?",
+                    "If NVIDIA files its Form 10-Q for Q3 2027 with the SEC before Dec 31, 2026, "
+                    "the market resolves to Yes.", strike="custom",
+                    custom={"Deadline": "2026-12-31T00:00:00-05:00"})),
+                ("KXNVDADELAY", "Financials", "Nvidia delays earnings call",
+                 mk("Will NVIDIA announce Q3 FY2027 earnings call is postponed past November 17, "
+                    "2026 before Nov 18, 2026?",
+                    "If NVIDIA officially announces Q3 FY2027 earnings call is postponed past "
+                    "November 17, 2026 before Nov 18, 2026, then the market resolves to Yes.",
+                    strike="custom", custom={"date": "Nov 18, 2026"}))):
+            with self.subTest(ticker=ticker):
+                self.assertEqual(verdict(cat, title, [m], ticker=ticker),
+                                 ("hold", ir.EARNINGS_DATE_KIND))
+                # by the market's own words, whatever the series is called
+                self.assertEqual(verdict(cat, "Company news", [m]), ("hold", ir.EARNINGS_DATE_KIND))
+
+    def test_what_a_company_reports_is_not_its_date(self):
+        for cat, title, m in (
+                ("Financials", "Meta EPS", mk(
+                    "Will Meta report EPS above $8.10 in Q4 2026?",
+                    "If Meta reports diluted EPS above $8.10 for Q4 2026 in its earnings release, "
+                    "then the market resolves to Yes.", strike="greater")),
+                ("Companies", "Nvidia data center revenue", mk(
+                    "Will Nvidia report data center revenue above $60B in Q4 FY2027?",
+                    "If Nvidia's data center revenue for Q4 FY2027 is above $60 billion, as reported "
+                    "in the company's quarterly results, the market resolves to Yes.",
+                    strike="greater")),
+                ("Mentions", "Nike Earnings Call", mk(
+                    "What will Nike say during their next earnings call?",
+                    "If Nike says Tariff during its next earnings call, then the market resolves "
+                    "to Yes.", sub="Tariff", strike="custom", custom={"Word": "Tariff"}))):
+            with self.subTest(title=title):
+                self.assertNotEqual(verdict(cat, title, [m])[1], ir.EARNINGS_DATE_KIND)
+
     def test_a_release_of_records_is_held(self):
         # Jack 2026-12-21 on KXDOJEPSTEINLIST, auto-enrolled 12/19 and quoted
         # all day: "Should move to nights only and fix root issue" -- Kalshi's
