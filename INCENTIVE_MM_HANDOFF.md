@@ -12174,3 +12174,16 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
   - A quake under M8 in the past weeks is not in the floor: its tail is worth at most ~1 point, inside the margin.
 - **Off:** `IMM_QUAKE_MONTH_ASKS=0` (bids only, as before); `IMM_FAROUT_QUAKE_PAUSE_MAG=0` (no far-out pause). Task-level restart.
 - **Tests:** test_usgs_quake_fair `TestMonthAsks` (10); test_incentive_mm `TestQuakeMonth` (7 new or changed), `TestSportsAndVenueAllowlist.test_a_far_out_quake_series_stands_aside_after_an_earthquake_today`.
+
+## 2026-12-26 — Monthly rain: an offer 10c+ under our fair keeps our bids (Jack: "The 10c limit shouldn't apply when it's advantageous in our direction")
+
+- **What changed:** `rain_monthly_gate` reads one switch a side.
+  - The book OFFERS more than `RAIN_MONTHLY_TOL_CENTS` (10 live) under our fair: buying is the good side, so the bids join the touch alone and the asks rest no rung (`RAIN_MONTHLY_BUY_ONLY`, now on by default). It parked both sides until today, and the 12/26 move from 20c to 10c had widened that.
+  - The book BIDS more than 10c over our fair: unchanged, both sides parked (`IMM_RAIN_MONTHLY_ONE_SIDE=0` in the launcher, Jack 12/26 item 1). `BUY_ONLY` no longer needs `ONE_SIDE` on.
+- **Everything else as the sell-only side had it (10/29):** the one side rests only while the market has no payout-floor clock running, the selection estimate and the floor count that side alone, a thin rungless side still gets its 99c pad, and wet / stale / boundary stand-asides still park both.
+- **What the books say (MEASURED on fair_marks, one mid a strike-hour, no fills of ours):** buying at the bid while the offer sat 10c+ under our fair made +20.5c (10-20c under) and +28.0c (20c+ under) a contract in December against +9.2c inside 10c; November +6.7c and +13.2c against +1.3c, on 116 strike-hours. December settled wet, so every buy looks good there. The bot has no buys of its own in that state.
+- **On the 12/26 19:38Z January books:** 273 two-sided books: 202 inside 10c, 68 bid over, 3 offered under (Oklahoma City 1 inch, Denver 1 and 2 inch).
+- **Watch Denver 1 inch:** our 90c is one model's storm on 1/3 (ECMWF; GFS is cut at 114 h and showed none). It was 3c before that run; priced again at 14:39 ET the old forecast blend gives 68c and history alone 4c. The far-day forecast is taken at full weight by choice (forecast alone, 12/15).
+- **The launcher's comment** ("An offer under fair - 10c parks both sides too") is stale. Left as is: any launcher edit needs a launcher restart.
+- **Off:** `IMM_RAIN_MONTHLY_BUY_ONLY=0` in the launcher (parks both sides again).
+- **Tests:** test_incentive_mm `TestRainMonthlyGate.test_each_side_of_the_breach_has_its_own_switch`, `test_the_live_settings_in_the_cycle` (new); `test_the_20c_tolerance`, `test_a_band_breach_quotes_the_other_side_alone`, `test_sells_only_even_where_a_capped_bid_would_earn`, `test_the_estimate_counts_the_one_side_alone` (changed).

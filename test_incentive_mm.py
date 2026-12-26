@@ -17353,7 +17353,7 @@ class TestRainMonthlyGate(unittest.TestCase):
         # Jack 2026-11-27: "widen the fair tolerance to 20c for rain monthly".
         # Atlanta's 11/27 books: 4 inches bid 68 on a 50c fair (18c over)
         # quotes both sides now; 3 inches bid 84 on 63c (21c over) still
-        # sells only; an offer more than 20c under the fair parks both
+        # sells only; an offer more than 20c under the fair buys only
         self.assertEqual(self._live_tol, 20)
         self.assertEqual(imm.RAIN_PERIOD_TOL_CENTS, 10)          # period markets keep 10c
         g = imm.rain_monthly_gate
@@ -17374,14 +17374,15 @@ class TestRainMonthlyGate(unittest.TestCase):
             self.assertEqual(g(self.T, time.time(), 49, 51), ("", {}, None))
             self._write(p=0.75)                                   # ask 24c under
             why, inp, caps = g(self.T, time.time(), 49, 51)
-            self.assertTrue(why)
-            self.assertEqual((inp["reason"], inp["ask_bad"], caps), ("band", True, None))
+            self.assertEqual((why, inp["side_out"], inp["tol"], caps),
+                             ("", "ask", 20, (95, 55)))
 
     def test_a_band_breach_quotes_the_other_side_alone(self):
         # Jack 2026-10-29: "Yes sell only, as long as it is above payout
         # threshold" -- bids over fair + 10c leave the asks alone; offers
-        # under fair - 10c still park both sides (buying only is
-        # RAIN_MONTHLY_BUY_ONLY); inside the tolerance both sides quote
+        # under fair - 10c leave the bids alone (Jack 2026-12-26: "The 10c
+        # limit shouldn't apply when it's advantageous in our direction");
+        # inside the tolerance both sides quote
         g = imm.rain_monthly_gate
         self._write(p=0.5)
         self.assertEqual(g(self.T, time.time(), 49, 51), ("", {}, None))
@@ -17390,11 +17391,13 @@ class TestRainMonthlyGate(unittest.TestCase):
         self.assertEqual((why, caps, inp["side_out"]), ("", (40, 20), "bid"))
         self._write(p=0.70)                                       # ask 51 < 70 - 10
         why, inp, caps = g(self.T, time.time(), 49, 51)
+        self.assertEqual((why, caps, inp["side_out"]), ("", (80, 60), "ask"))
+        self.assertEqual(imm.rain_monthly_side_out(
+            "KXRAINCHIM", self.T, time.time(), 49, 51), "ask")
+        with mock.patch.object(imm, "RAIN_MONTHLY_BUY_ONLY", False):
+            why, inp, caps = g(self.T, time.time(), 49, 51)
         self.assertTrue(why)
         self.assertEqual((inp["reason"], inp["ask_bad"], caps), ("band", True, None))
-        with mock.patch.object(imm, "RAIN_MONTHLY_BUY_ONLY", True):
-            why, inp, caps = g(self.T, time.time(), 49, 51)
-        self.assertEqual((why, caps, inp["side_out"]), ("", (80, 60), "ask"))
         self.assertIn("RAIN_MONTHLY_BUY_ONLY", imm._CONFIG_CODE_KNOBS)
         # every other stand-aside still parks both sides
         self._write(p=0.30, wet=True, last_wet_mins=0)
@@ -17416,6 +17419,46 @@ class TestRainMonthlyGate(unittest.TestCase):
         self.assertIsNone(imm.rain_monthly_side_out(
             "KXFOO", self.T, time.time(), 49, 51))
 
+    def test_each_side_of_the_breach_has_its_own_switch(self):
+        # Jack 2026-12-26: the launcher parks a bid over fair + 10c on both
+        # sides (IMM_RAIN_MONTHLY_ONE_SIDE=0); an offer under fair - 10c
+        # keeps the bids whatever that switch says, and the reverse
+        g = imm.rain_monthly_gate
+        for one, buy in ((False, True), (True, False), (False, False), (True, True)):
+            with mock.patch.object(imm, "RAIN_MONTHLY_ONE_SIDE", one),                     mock.patch.object(imm, "RAIN_MONTHLY_BUY_ONLY", buy):
+                for p, on, out in ((0.30, one, "bid"), (0.70, buy, "ask")):
+                    self._write(p=p)
+                    why, inp, caps = g(self.T, time.time(), 49, 51)
+                    self.assertEqual((bool(why), caps is None, inp.get("side_out")),
+                                     (not on, not on, out if on else None), (one, buy, p))
+                    self.assertEqual(imm.rain_monthly_side_out(
+                        "KXRAINCHIM", self.T, time.time(), 49, 51), out if on else None)
+                    # every other stand-aside still parks both sides
+                    self._write(p=p, wet=True, last_wet_mins=0)
+                    why, inp, caps = g(self.T, time.time(), 49, 51)
+                    self.assertEqual((bool(why), inp["reason"], caps), (True, "raining", None))
+
+    def test_the_live_settings_in_the_cycle(self):
+        # the launcher's 10c + ONE_SIDE=0: the bids alone under a cheap
+        # offer, nothing under a dear bid, both sides inside the tolerance
+        with mock.patch.object(imm, "RAIN_MONTHLY_ONE_SIDE", False):
+            bot = self._bot()
+            for p, sides in ((0.70, {"bid"}), (0.30, set()), (0.70, {"bid"}),
+                             (0.55, {"bid", "ask"})):
+                self._write(p=p)
+                bot.run_cycle()
+                q = self._quotes(bot)
+                self.assertEqual({s for s, _ in q}, sides, (p, q))
+                self.assertEqual(("bid", 49) in q, "bid" in sides, (p, q))
+            # the one side rests only above the payout floor
+            self._write(p=0.70)
+            bot.state.hopeless_since[self.T] = time.time()
+            bot.run_cycle()
+            self.assertEqual(self._quotes(bot), [])
+            bot.state.hopeless_since.pop(self.T)
+            bot.run_cycle()
+            self.assertEqual({s for s, _ in self._quotes(bot)}, {"bid"})
+
     def test_sells_only_even_where_a_capped_bid_would_earn(self):
         # 300 bid at 49 in front (under the 1,000 target), 900 at 30 behind:
         # a bid capped at fair + 10 = 40c would still earn (the period rule
@@ -17435,17 +17478,17 @@ class TestRainMonthlyGate(unittest.TestCase):
         self.assertIn(("bid", 49), q)
         self.assertIn(("ask", 51), q)
         self.assertNotIn(self.T, bot._rain_period_capped)
-        # offers under fair - 10: parked, both sides -- buying only waits
-        # for RAIN_MONTHLY_BUY_ONLY
+        # offers under fair - 10: the bids alone; RAIN_MONTHLY_BUY_ONLY off
+        # parks both sides
         self._write(p=0.70)
         bot.run_cycle()
-        self.assertEqual(self._quotes(bot), [])
-        self.assertIn(self.T, bot._rain_monthly_stood)
-        with mock.patch.object(imm, "RAIN_MONTHLY_BUY_ONLY", True):
-            bot.run_cycle()
         q = self._quotes(bot)
         self.assertIn(("bid", 49), q)
         self.assertEqual({s for s, _ in q}, {"bid"}, q)
+        with mock.patch.object(imm, "RAIN_MONTHLY_BUY_ONLY", False):
+            bot.run_cycle()
+        self.assertEqual(self._quotes(bot), [])
+        self.assertIn(self.T, bot._rain_monthly_stood)
 
     def test_a_thin_side_out_keeps_its_depth_pad(self):
         # 300 bid contracts under the 1,000 target: the rungless bid side is
@@ -17495,6 +17538,13 @@ class TestRainMonthlyGate(unittest.TestCase):
         bot._estimate_candidate_yield(meta, [])
         self.assertAlmostEqual(meta.est_frac, both / 2, places=6)
         self.assertAlmostEqual(meta.floor_dollars_per_day, floor_both / 2, places=6)
+        # an offer under the fair counts the bid alone, the sell-only switch off too
+        self._write(p=0.70)
+        with mock.patch.object(imm, "RAIN_MONTHLY_ONE_SIDE", False):
+            bot._estimate_candidate_yield(meta, [])
+        self.assertAlmostEqual(meta.est_frac, both / 2, places=6)
+        self.assertAlmostEqual(meta.floor_dollars_per_day, floor_both / 2, places=6)
+        self._write(p=0.30)
         # the one side off, the breach parks both and nothing rests: nothing counts
         # (the two-sided estimate until 2026-12-20: ESTIMATE_FAIR_GATE)
         with mock.patch.object(imm, "RAIN_MONTHLY_ONE_SIDE", False):
