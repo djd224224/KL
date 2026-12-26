@@ -730,6 +730,8 @@ BOOK_KEYS_KNOWN = {
     # R-261207-04: the Pokemon family's dated x2 step for the December listing (POKE_SIZE_BOOST,
     # ended 2026-12-06 05:00Z): a size knob with an end date, read on the family's own row
     "POKE_SIZE_BOOST_UNTIL": "not a strategy: the Pokemon family's dated x2 step until its end date (its family row)",
+    # R-261223-04: the 10c / 20c precipitation pull test's last day (its row is in section 1c)
+    "PRECIP_DAYS_PULL_UNTIL": "not a strategy: the precipitation pull test's end date (its test row)",
 }
 _BOOK_CFG_EXTRA = frozenset((
     "code:ASTEST_ENABLE", "code:ASTEST_MLB_SERIES", "code:ASTEST_VH_SERIES", "code:ASTEST_BB_SERIES",
@@ -1035,6 +1037,56 @@ def trial_markets(day: date, tb: Optional[dict] = None) -> set:
         else:
             break
     return start | seen
+
+
+DARK_LIST_MIN_S = 1800.0       # a trial's list held for less of the ET day than this listed nothing
+
+
+def trial_listed(day: date, tb: dict) -> Tuple[float, Optional[float]]:
+    """(seconds of the ET day the trial's list held a market, when it last emptied: at or
+    before the day's end with nothing listed after, else None)."""
+    s, e = et_bounds(day)
+    held, prev, mk, emptied = 0.0, s, set(), None
+    for ts, m in tb.get("writes") or []:
+        if ts >= e:
+            break
+        if mk and ts > s:
+            held += ts - max(prev, s)
+        if mk and not m:
+            emptied = ts
+        elif m:
+            emptied = None
+        prev, mk = max(ts, s), m
+    if mk:
+        held += e - max(prev, s)
+    return held, emptied
+
+
+def dark_why(r: dict, sp: dict, day: date, mrows: Dict[str, dict], specs: List[dict]) -> Optional[str]:
+    """Why a live strategy has no market in the day's table, when its own list says so
+    (R-261223-10, R-261224-03: both trials read dark every morning from 12/21 to 12/25, and none
+    was a fault), else None: a real dark book, which book_flags raises. A trial whose lister
+    listed nothing, or a strategy whose own tickers earned under an earlier row's name."""
+    if r.get("key") in ("ca-trial", "ls-trial"):
+        tb = trial_book(r["key"][:2])
+        held, emptied = trial_listed(day, tb)
+        if tb.get("writes") and held < DARK_LIST_MIN_S:
+            return ("its lister listed nothing" + (f" from {et_str(emptied, '%m/%d %H:%M')} ET" if emptied else "")
+                    + " (its own rules), so there was nothing to rest")
+    names = {x["key"]: x.get("label") or x["key"] for x in specs}
+    by: Dict[str, int] = defaultdict(int)
+    rew = 0.0
+    for t in sp.get("markets") or ():
+        v = mrows.get(t)
+        k = book_of(t, specs) if v else None
+        if k is not None and k != r.get("key") and _f(v.get("rew")) > 0:
+            by[names.get(k, k)] += 1
+            rew += _f(v.get("rew"))
+    if not by:
+        return None
+    return ("claimed by " + ", ".join(f"{n} ({c} market{'s' if c != 1 else ''})" for n, c in
+                                      sorted(by.items(), key=lambda x: -x[1]))
+            + f": its listed tickers earned {usd(rew)} MODELLED under that row")
 
 
 def _until_words(u: float) -> str:
@@ -1788,7 +1840,16 @@ def sec_books(day: date) -> dict:
                 r["split"] = nights_split(day, mrows, specs)
             except Exception as ex:          # noqa: BLE001 -- a report line, never the section
                 r["split"] = {"error": f"{type(ex).__name__}: {ex}"}
-    dark = [r["key"] for r in live if r.get("status") == "live" and not (r.get("day") or {}).get("markets")]
+    dark = []
+    for r in live:
+        if r.get("status") != "live" or (r.get("day") or {}).get("markets"):
+            continue
+        try:
+            r["dark_why"] = dark_why(r, spk.get(r["key"]) or {}, day, mrows, specs)
+        except Exception as ex:              # noqa: BLE001 -- the flag stands, with the reason unread
+            r["dark_err"] = f"{type(ex).__name__}: {ex}"
+        if not r.get("dark_why"):
+            dark.append(r["key"])
     return {"day": iso, "strategies": live, "quiet": [r for r in rows if r.get("quiet")], "families": frows,
             "tie": tie, "time_of_day": tod, "cheap_report": cheap_check, "trial_report": trial_check, "dark": dark,
             "unmapped": unmapped_book_keys(day), "windows": {"d7_from": d7[0] if d7 else None,
@@ -1854,7 +1915,8 @@ def book_flags(day: date, ev: dict) -> List[dict]:
                          f"{r.get('label') or k} is live by its config but rested nothing all day",
                          "No market of it has a row in the day archive (a row needs only an order resting at "
                          "some point). Say why: its window, its floor or admission rules, a stop, or a fault.",
-                         [f"{r.get('label') or k}: {r.get('how') or ''}"]))
+                         [f"{r.get('label') or k}: {r.get('how') or ''}"]
+                         + ([f"its own list went unread ({r['dark_err']})"] if r.get("dark_err") else [])))
     return out
 
 
@@ -1891,6 +1953,10 @@ def _ev_books(ev: dict, a) -> None:
         a(f"| {r['label']} | {r.get('status') or '?'} | {_cell(r.get('how') or '', 70)} | {d.get('markets', 0)} | "
           f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {tick} | {usd(w.get('net'))} "
           f"({w.get('days', 0)}d) | {since} |")
+    nm = [r for r in bk.get("strategies") or [] if r.get("dark_why")]
+    if nm:
+        a("\nLive with no market of its own on the day, and why (no flag): "
+          + "; ".join(f"{r['label']}: {r['dark_why']}" for r in nm) + ".")
     ch = next((r for r in bk.get("strategies") or [] if r.get("key") == "cheap" and r.get("day")), None)
     if ch:
         d = ch["day"]
@@ -3877,6 +3943,13 @@ _FP_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 _FP_FOLDED_ID = re.compile(r"<ID>(?:-[0-9a-fN]+){4}(?![\w<])")
 
 
+# WEATHER STATIONS (R-261215-08): the snow and precipitation readers name the station they
+# failed on ("blend KBOS failed", "readings BOS failed"), one signature a station: 63 of
+# 12/15's NEW lines were a handful of sentences. An audit of the 695 stored signatures
+# found no other token with more than five variants once these and NBE's read <STN>.
+_FP_STATION = re.compile(r"\b(blend|climate report|readings|NBE) (?!NB[A-Z]\b)[A-Z]{3,4}\b")
+
+
 def _mask_ids(text: str) -> str:
     """`text` with every order id (a UUID) read as <ID>."""
     return _FP_UUID.sub("<ID>", text)
@@ -3886,7 +3959,7 @@ def fingerprint(msg: str) -> str:
     s = _mask_ids(msg)
     for rx, rep in _FP_SUBS:
         s = rx.sub(rep, s)
-    return s.strip()[:180]
+    return _FP_STATION.sub(r"\1 <STN>", s).strip()[:180]
 
 
 # A NEW signature's line, for grouping its variants in section 6 (R-261203-06): an
@@ -4020,6 +4093,7 @@ def fold_signature_keys(db: dict) -> dict:
     out: dict = {}
     for fp, rec in db.items():
         k = _FP_FOLDED_ID.sub("<ID>", _FP_CODE_LIST.sub("(...)", fp))      # R-261125-05, R-261203-06
+        k = _FP_STATION.sub(r"\1 <STN>", k)                                # R-261215-08
         cur = out.get(k)
         if cur is None:
             out[k] = rec
@@ -5090,7 +5164,16 @@ EVENT_SINK_MARKERS = {
     # the fair hold pull (an episode sink: one row a pull, each logged as "fair hold pull: <u>
     # (<why>) -> ..."). 12/07 read it MISSING on a day with no fair hold (the review's data note)
     "fair_hold": (b"fair hold pull: ", re.compile(rb"\bfair hold pull: \S"), "fair-hold pulls"),
+    # a rung re-priced past its siblings' bound (R-261223-08): "twin check <T> bid: 46c -> 44c -- ...";
+    # not the start banner, "<T>: clear", nor the exempt cheap rung's line, which write no row
+    "twin_check": (b"twin check", re.compile(rb"\btwin check(?: \(\w+\))? \S+ (?:bid|ask): \S+ -> "),
+                   "twin-check re-prices"),
+    # written once a run, at its start (R-261213-10, R-261224-01): a UTC day with no start has no file
+    "config_history": (b"=== incentive_mm_v", re.compile(rb"=== incentive_mm_v\S+ run="), "bot starts"),
 }
+# Sinks a start writes a full set of, on top of the day's changes (R-261213-10): on a UTC day with no
+# start they read LOW with every row written. The status stands; the row says so.
+START_SIZED_SINKS = ("floor_state", "selection_events")
 
 # ACTIVITY SINKS (R-261127-04): sinks whose size follows the day's activity, not
 # their health. On 11/27 three read as broken and all three were quiet:
@@ -5267,10 +5350,15 @@ def sec_data(day: date) -> dict:
     # events it writes rows for? (one pass over the day's logs, only when needed)
     ev_check = [p for p in prefixes if p in EVENT_SINK_MARKERS and not hist[u].get(p)
                 and sum(1 for d in hist if d != u and hist[d].get(p, 0) > 0) >= 10]
+    # (a start-sized sink's note needs the day's starts too)
+    if (any(0 < hist[u].get(p, 0) for p in START_SIZED_SINKS) and not hist[u].get("config_history")
+            and "config_history" not in ev_check):
+        ev_check.append("config_history")
     try:
         ev_counts = event_log_counts(u, ev_check) if ev_check else {}
     except Exception:       # a failed log read leaves the plain rule (MISSING) standing
         ev_counts = {}
+    no_start = ev_counts.get("config_history") == 0
     for p in sorted(prefixes):
         cur = hist[u].get(p, 0)
         prior = [hist[d].get(p, 0) for d in hist if d != u]
@@ -5292,6 +5380,8 @@ def sec_data(day: date) -> dict:
             # twin_check, ws_group, alone_front: its size swings with the day's
             # events, so LOW/HIGH there is noise; the first run flagged three)
             status = "LOW" if ratio < 0.3 else "HIGH"
+            if status == "LOW" and p in START_SIZED_SINKS and no_start:
+                note = "no bot start that day; each start writes its full set again, so a day without one is small"
         elif cur == 0 and not present:
             continue
         activity = None
@@ -7091,6 +7181,12 @@ LAUNCHER_FILES = ("run_incentive_mm.ps1", "restart_imm.ps1")
 INPUT_FILES = ("pvd_scan.py", "pvd_waves.py", "pvd_wave_pace.py", "pvd_wave_tune.py", "pvd_marginal.py",
                "wave_fair.py", "cheap_scan.py", "imm_release_calendar.py", "imm_upcoming.py",
                "imm_family_watch.py", "imm_rows.py", "imm_earnings_overrides.py", "release_calendar.json")
+# Modules the bot never imports but obeys through a file they write (R-261215-07): what may be
+# quoted (the info-risk verdicts), the trials' lists, tonight's picks, the size steps, Vercel's
+# weights, the Saturday size. bot_modules' import walk cannot see them, so b8f3c70 and e81da59
+# (the roll-call-count hold, 12/15) changed what the bot quotes and never registered.
+WRITER_FILES = ("imm_info_risk.py", "ca_ft_trial.py", "imm_astest_picks.py", "imm_quote_trials.py",
+                "imm_size_steps.py", "vercel_blend_fit.py", "imm_saturday_tracker.py")
 # imported by the bot, but a change there is display or the review itself; a
 # family-rule change in imm_dashboard is registered by hand (`changes add SHA`)
 NOT_BOT_FILES = ("imm_dashboard.py", "imm_review.py", "send_imm_review.py")
@@ -7148,7 +7244,8 @@ _SCOPE_WORDS = {"RT": {"series": ["KXRT"]}}
 def bot_modules() -> set:
     """Repo modules the bot imports, transitively (`import X` or `from X import`
     naming an X.py in the repo), less NOT_BOT_FILES: the fair modules and the
-    client libraries. A change there changes what the bot does at its next start."""
+    client libraries. A change there changes what the bot does at its next start. A
+    module that reaches the bot through a file it writes is not here: WRITER_FILES."""
     global _BOT_MODULES
     if _BOT_MODULES is not None:
         return _BOT_MODULES
@@ -7183,7 +7280,7 @@ def change_kind(files: Iterable[str]) -> Optional[str]:
     if names & set(LAUNCHER_FILES):
         return "launcher"
     mods = bot_modules()
-    if any(n in mods or n in INPUT_FILES for n in names):
+    if any(n in mods or n in INPUT_FILES or n in WRITER_FILES for n in names):
         return "input"
     return None
 
@@ -7203,7 +7300,8 @@ def not_the_imm(files: Iterable[str]) -> Optional[str]:
     shared one -- stays the IMM's."""
     names = [str(f).replace("\\", "/") for f in files]
     mods = bot_modules()
-    counted = [n for n in names if n == BOT_FILE or n in LAUNCHER_FILES or n in mods or n in INPUT_FILES]
+    counted = [n for n in names if n == BOT_FILE or n in LAUNCHER_FILES or n in mods or n in INPUT_FILES
+               or n in WRITER_FILES]
     if not counted:
         return None
     owners: Dict[str, List[str]] = {}
@@ -10578,33 +10676,62 @@ def clock_sweep_rerun(day: date, rep: Optional[dict] = None, now: Optional[float
 # only the weekly sweep runs a module's tests. So collect also runs, the same way (a clone of
 # main outside the live tree, one module by name at a time), the test module that pairs with
 # each file the day's commits changed: foo.py -> test_foo.py, and a changed test module itself.
-# The smallest TOUCHED_MAX_MODULES by file size, TOUCHED_BUDGET_S in all, the clone included;
+# As many as fit TOUCHED_BUDGET_S in all, the clone included (R-261223-11: a flat cap of 3 ran 3
+# of the 15 modules a 29-commit day touched), in order of risk: the modules the weekly sweep left
+# red, then those a bot commit of the day touched, then the rest, each group smallest first.
+# IMM_REVIEW_TOUCHED_TESTS_SECS sets the budget; 0 = the old cap, the 3 smallest.
 # test_incentive_mm is left out (its run is far past the budget, and every bot landing runs it),
 # and so is a module the re-run above already ran. A module that fails is a section 0 flag
 # under its own name, so a red that stays red keeps one fingerprint; a timeout or a module not
 # run is only said in section 6. IMM_REVIEW_RERUN_TOUCHED=0 turns it off.
 TOUCHED_MAX_MODULES = 3
 TOUCHED_BUDGET_S = 300.0
+TOUCHED_NO_CAP = 200
 TOUCHED_SKIP = frozenset({"test_incentive_mm"})
 
 
-def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = ()) -> List[str]:
-    """The test modules on disk that pair with the files these commits changed, smallest first."""
-    mods = set()
+def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = (),
+                         red: Optional[Iterable[str]] = None) -> List[str]:
+    """The test modules on disk that pair with the files these commits changed, smallest first;
+    with `red` (the sweep's red modules) by risk: those, then a bot commit's, then the rest."""
+    mods, bot = set(), set()
     for c in commits or []:
+        mine = set()
         for name in c.get("names") or []:
             if name.endswith(".py") and "/" not in name:
                 stem = name[:-3]
-                mods.add(stem if stem.startswith("test_") else "test_" + stem)
+                mine.add(stem if stem.startswith("test_") else "test_" + stem)
+        mods |= mine
+        if red is not None and change_kind(c.get("names") or []):
+            bot |= mine
+    rank = {m: 0 if m in set(red or ()) else 1 if m in bot else 2 for m in mods}
     sized = []
     for m in mods:
         if m in TOUCHED_SKIP or m in done or not _TEST_MODULE.match(m):
             continue
         try:
-            sized.append((os.path.getsize(os.path.join(LIVE_REPO, m + ".py")), m))
+            sized.append((rank[m] if red is not None else 0,
+                          os.path.getsize(os.path.join(LIVE_REPO, m + ".py")), m))
         except OSError:
             continue                    # no such test module
-    return [m for _size, m in sorted(sized)]
+    return [m for _rank, _size, m in sorted(sized)]
+
+
+def _touched_budget() -> float:
+    """IMM_REVIEW_TOUCHED_TESTS_SECS, the touched tests' time in all (unreadable = the default)."""
+    try:
+        return max(0.0, float(os.environ.get("IMM_REVIEW_TOUCHED_TESTS_SECS", TOUCHED_BUDGET_S)))
+    except ValueError:
+        return TOUCHED_BUDGET_S
+
+
+def _sweep_red_modules() -> set:
+    """Test modules the last clock sweep left with a bomb (tripped or ahead) or red that day."""
+    rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    if not isinstance(rep, dict):
+        return set()
+    return ({str(b.get("module") or str(b.get("test") or "").split(".")[0]) for b in rep.get("bombs") or []}
+            | {str(x.get("test") or "").split(".")[0] for x in rep.get("red_today") or []})
 
 
 def touched_rerun(day: date, done: Tuple[str, ...] = ()) -> dict:
@@ -10612,8 +10739,10 @@ def touched_rerun(day: date, done: Tuple[str, ...] = ()) -> dict:
     the shape of clock_sweep_rerun; {"off": True} with the switch off; {} with nothing to run."""
     if os.environ.get("IMM_REVIEW_RERUN_TOUCHED", "1").strip() == "0":
         return {"off": True}
-    mods = touched_test_modules(sec_changes_commits(day), done)
-    return _bomb_rerun_run(day, mods, TOUCHED_MAX_MODULES, TOUCHED_BUDGET_S, True) if mods else {}
+    secs = _touched_budget()
+    mods = touched_test_modules(sec_changes_commits(day), done, _sweep_red_modules() if secs else None)
+    cap = TOUCHED_NO_CAP if secs else TOUCHED_MAX_MODULES
+    return _bomb_rerun_run(day, mods, cap, secs or TOUCHED_BUDGET_S, True) if mods else {}
 
 
 def touched_flags(rr: Optional[dict]) -> List[dict]:

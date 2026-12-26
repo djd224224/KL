@@ -270,6 +270,22 @@ class FingerprintAndLogTests(Base):
         # a single code in parentheses and lower-case text are left alone
         self.assertIn("(YES)", rv.fingerprint("side (YES) refused"))
         self.assertIn("(dry)", rv.fingerprint("candidate breaker (dry): tripped"))
+
+    def test_a_weather_station_is_not_a_signature(self):
+        # R-261215-08: 63 NEW lines on 12/15, one a station; four lines read as two
+        lines = ["[precip-days] ! readings BOS failed: ReadTimeout: x", "[precip-days] ! readings KATL failed: ReadTimeout: x",
+                 "[snow-days] ! blend KBOS failed (HTTPError: 502)", "[snow-days] ! blend KDEN failed (HTTPError: 502)"]
+        fps = {rv.fingerprint(x) for x in lines}
+        self.assertEqual(fps, {"[precip-days] ! readings <STN> failed: ReadTimeout: x",
+                               "[snow-days] ! blend <STN> failed (HTTPError: N)"})
+        self.assertEqual(rv.fingerprint("! NBE KATL failed"), "! NBE <STN> failed")
+        self.assertEqual(rv.fingerprint("! blend KBOS NBE 12-26 13Z failed"), "! blend <STN> NBE N-N NZ failed")
+        self.assertEqual(rv.fingerprint("! climate report KDCA failed"), "! climate report <STN> failed")
+        self.assertIn("blend NBE", rv.fingerprint("! blend NBE is late"))     # a product, not a station
+        db = rv.fold_signature_keys({f"! readings {s} failed": {"days": {"2026-12-15": n}, "first": "2026-12-15",
+                                                                "last": "2026-12-15"}
+                                     for s, n in (("BOS", 2), ("AUS", 3))})
+        self.assertEqual({k: v["days"] for k, v in db.items()}, {"! readings <STN> failed": {"2026-12-15": 5}})
         # the stored history folds too, so the change mints no NEW and no Gone
         db = {"ALERT [toxic_halt] <T> picked off on N markets in Nmin (DSM, ORD) -- x":
               {"days": {"2026-11-20": 2, "2026-11-21": 1}, "first": "2026-11-20", "last": "2026-11-21", "sev": "ALERT"},
@@ -1915,6 +1931,11 @@ class RegistryTests(Base):
         self.assertEqual(rv.change_kind(["run_incentive_mm.ps1"]), "launcher")
         self.assertEqual(rv.change_kind(["kalshi_lib.py"]), "input")
         self.assertEqual(rv.change_kind(["pvd_scan.py", "test_pvd_scan.py"]), "input")
+        self.assertEqual(rv.change_kind(["imm_info_risk.py", "test_imm_info_risk.py"]), "input")      # R-261215-07:
+        self.assertEqual(rv.change_kind(["ca_ft_trial.py"]), "input")                   # obeyed through a file
+        self.assertIsNone(rv.not_the_imm(["imm_info_risk.py"]))
+        self.assertTrue(all(os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(rv.__file__)), n))
+                            for n in rv.WRITER_FILES))
         self.assertIsNone(rv.change_kind(["email_mod.py"]))
         self.assertIsNone(rv.change_kind(["imm_dashboard.py", "imm_review.py"]))
         self.assertIsNone(rv.change_kind(["README.md", ".claude/skills/x/SKILL.md"]))
@@ -2480,6 +2501,43 @@ class EventSinkTests(Base):
         self.write(f"incentive-mm-{self.u}.log", self.BANNER.format(d=self.u) + pull.format(d=self.u) * 2)
         r = self.sink_rows()["fair_hold"]
         self.assertEqual((r["status"], r["events_logged"]), ("MISSING", 2))
+
+    def test_the_twin_check_reads_its_re_prices(self):
+        # R-261223-08: quiet on a day with no rung past its bound; the banner, a clear and the
+        # exempt cheap rung's line write no row
+        for i in range(1, 15):
+            self.write(f"twin_check_{(DAY - timedelta(days=i)).isoformat()}.jsonl", '{"t": "x"}\n')
+        other = (f"{self.u} 05:02:32Z twin check (2026-11-11): on -- in every mutually exclusive event a bid rests\n"
+                 f"{self.u} 06:00:00Z [IMM] twin check KXA-28-B: clear\n"
+                 f"{self.u} 06:00:01Z [IMM] twin check KXA-28-B bid: cheap rung 2c x500 rests past the bound\n")
+        self.write(f"incentive-mm-{self.u}.log", other)
+        r = self.sink_rows()["twin_check"]
+        self.assertEqual((r["status"], r["events_logged"]), ("quiet", 0))
+        self.write(f"incentive-mm-{self.u}.log", other
+                   + f"{self.u} 06:35:42Z [IMM] twin check KXA-28-B bid: 3.1c -> 3c -- its 10 sibling(s) are bid 99c\n"
+                   + f"{self.u} 06:35:43Z [IMM] twin check (dry) KXA-28-C ask: 86c -> 87c -- KXA-28-B is offered\n")
+        r = self.sink_rows()["twin_check"]
+        self.assertEqual((r["status"], r["events_logged"]), ("MISSING", 2))
+
+    def test_a_day_without_a_bot_start_is_quiet_for_the_sinks_a_start_writes(self):
+        # R-261213-10, R-261224-01: 12/13 and 12/24 had no start in the UTC day
+        for i in range(1, 15):
+            d = (DAY - timedelta(days=i)).isoformat()
+            self.write(f"config_history_{d}.jsonl", "{}\n")
+            self.write(f"floor_state_{d}.jsonl", "x" * 900_000)
+        self.write(f"floor_state_{self.u}.jsonl", "x" * 9_000)
+        start = "{d} 18:51:33Z === incentive_mm_v1.2 run=22ab1b8d mode=LIVE config=6b4cf1b7 ===\n"
+        prev = (DAY - timedelta(days=1)).isoformat()
+        self.write(f"incentive-mm-{prev}.log", start.format(d=prev) + f"{self.u} 01:00:00Z [IMM] cycle ok\n")
+        rows = self.sink_rows()
+        self.assertEqual((rows["config_history"]["status"], rows["config_history"]["events_logged"]), ("quiet", 0))
+        self.assertIn("no bot starts in the bot log", rows["config_history"]["note"])
+        self.assertEqual(rows["floor_state"]["status"], "LOW")                   # the status stands, with the reason
+        self.assertIn("no bot start that day", rows["floor_state"]["note"])
+        self.write(f"incentive-mm-{self.u}.log", start.format(d=self.u))
+        rows = self.sink_rows()
+        self.assertEqual((rows["config_history"]["status"], rows["config_history"]["events_logged"]), ("MISSING", 1))
+        self.assertNotIn("note", rows["floor_state"])
 
     def test_a_sink_without_a_marker_keeps_the_plain_rule(self):
         for i in range(1, 15):
@@ -4961,6 +5019,7 @@ class BooksTests(Base):
         self.assertEqual(quiet.get("as-vh"), "off")
         self.assertEqual(quiet.get("scan"), "off")
         self.assertEqual((bk["dark"], bk["unmapped"]), ([], []))
+        self.assertIn("PRECIP_DAYS_PULL_UNTIL", rv.BOOK_KEYS_KNOWN)          # R-261223-04: the pull test's end
         self.assertEqual(bk["cheap_report"], {"rewards": 0.4, "fill_cost": 0.0, "markets": 1})
         self.assertEqual(rv.book_flags(DAY, {"books": bk}), [])
         L = []
@@ -6490,7 +6549,18 @@ class TestClockSweepFlags(Base):
         rv._bomb_rerun_run.return_value = {"at": "t", "modules": {}}
         with mock.patch.object(rv, "sec_changes_commits", return_value=commits):
             self.assertEqual(rv.touched_rerun(DAY, ("test_done",)), {"at": "t", "modules": {}})
+            # R-261223-11: by risk under a time budget (foo_fair-like files first), not the 3 smallest
+            rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_bar", "test_foo"], rv.TOUCHED_NO_CAP, 300.0, True)
+            rv._bomb_rerun_run.reset_mock()
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_TOUCHED_TESTS_SECS": "0"}):
+                rv.touched_rerun(DAY, ("test_done",))
             rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_bar", "test_foo"], 3, 300.0, True)
+            rv._bomb_rerun_run.reset_mock()
+            rv._write_json(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), {"run_id": "r", "bombs": [
+                {"test": "test_foo.X.test_y", "module": "test_foo"}], "red_today": []})
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_TOUCHED_TESTS_SECS": "90"}):
+                rv.touched_rerun(DAY, ("test_done",))
+            rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_foo", "test_bar"], rv.TOUCHED_NO_CAP, 90.0, True)
             rv._bomb_rerun_run.reset_mock()
             with mock.patch.dict(os.environ, {"IMM_REVIEW_RERUN_TOUCHED": "0"}):
                 self.assertEqual(rv.touched_rerun(DAY), {"off": True})
@@ -7567,6 +7637,49 @@ class TrialRowAndEndingTests(BooksTests):
         with mock.patch.dict(os.environ, {"IMM_REVIEW_LS_TRIAL": "0"}):
             rv._BOOK_MEMO.clear()
             self.assertNotIn("ls-trial", [sp["key"] for sp in rv.book_specs(DAY)])
+
+    def dark_books(self, writes, rows):
+        """The trial live with `writes` as its list history and no market of its own in the day."""
+        self.jsonl(os.path.join("..", "ca-ft-trial", "list_history.jsonl"),
+                   [{"at": at, "markets": {t: {"side": "no", "px": 2} for t in mk}} for at, mk in writes])
+        self.archive(DAY, rows)
+        rv._BOOK_MEMO.clear()
+        with mock.patch.object(rv, "program_lives", return_value=self.lives):
+            bk = self.books()
+        self.assertTrue(bk["tie"]["ok"])
+        L = []
+        rv._ev_books({"books": bk}, L.append)
+        fps = [f["fingerprint"] for f in rv.book_flags(DAY, {"books": bk})]
+        return {r["key"]: r for r in bk["strategies"]}["ca-trial"], "book:dark-ca-trial" in fps, "\n".join(L)
+
+    def test_a_trial_whose_lister_listed_nothing_is_not_dark(self):
+        # R-261224-03: the foot traffic trial's own rules emptied its list; it read dark five mornings running
+        r, flagged, md = self.dark_books([("2026-11-23T14:00:00Z", [self.MCD]), ("2026-11-24T05:00:00Z", [])],
+                                         self.rows)
+        self.assertFalse(flagged)
+        self.assertEqual(r["dark_why"], "its lister listed nothing from 11/24 00:00 ET (its own rules), so there "
+                                        "was nothing to rest")
+        self.assertIn("Live with no market of its own on the day, and why (no flag): Foot traffic trial: its "
+                      "lister listed nothing", md)
+        # the same list held all day with nothing rested: a real dark book
+        r, flagged, md = self.dark_books([("2026-11-23T14:00:00Z", [self.MCD])], self.rows)
+        self.assertTrue(flagged)
+        self.assertIsNone(r.get("dark_why"))
+        self.assertNotIn("(no flag)", md)
+        # and held for hours before it emptied: dark too
+        self.assertTrue(self.dark_books([("2026-11-23T14:00:00Z", [self.MCD]), ("2026-11-24T17:00:00Z", [])],
+                                        self.rows)[1])
+
+    def test_a_strategy_whose_markets_earned_under_an_earlier_row_is_not_dark(self):
+        # R-261223-10: the longshot trial's markets are the nights pilot's, which claims them first
+        r, flagged, md = self.dark_books([("2026-11-23T14:00:00Z", ["KXNIGHT-26X-A"])], self.rows)
+        self.assertFalse(flagged)
+        self.assertEqual(r["dark_why"], "claimed by Nights pilot (1 market): its listed tickers earned +$2.00 "
+                                        "MODELLED under that row")
+        # claimed but earning nothing there: nothing rested, so it stays dark
+        r, flagged, _ = self.dark_books([("2026-11-23T14:00:00Z", ["KXNIGHT-26X-A"])],
+                                        dict(self.rows, **{"KXNIGHT-26X-A": _row(rew=0, pnl=-1)}))
+        self.assertTrue(flagged)
 
     def test_the_nights_pilot_ending_flags_too_and_the_row_can_be_off(self):
         self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-26 05:00:00+00:00"}))
