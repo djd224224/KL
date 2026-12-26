@@ -95,6 +95,19 @@ class TwinTests(unittest.TestCase):
         self.assertNotIn("bid_size", L[R])
         self.assertNotIn("ask_size", L[R])
 
+    def test_it_blocks_a_side_on_the_markets_own_cap_too(self):
+        # (TICKER:C:N, Jack 2026-12-26 "Do 2"): the twin rule goes first
+        own = ("--side-cap", f"{R}:50:120")
+        self.pos = {D: 300.0}
+        self.setUp_keep()
+        L, _out = self.run_tune(extra=own)
+        self.assertEqual(L[R]["ask_size"], 0)
+        self.assertIn("(cap: twin D long 300)", L[R]["cheap"])
+        self.pos = {}
+        self.setUp_keep()
+        L, _out = self.run_tune(extra=own)
+        self.assertEqual(L[R]["ask_size"], 120)
+
     def setUp_keep(self):
         # a fresh list, the positions as set
         pos = self.pos

@@ -48,7 +48,7 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 
 **Read by the tools only:** `period_start`, `added`, `coll_usd`, `size_mult`, `scaled_at`, `pre_bank`, `pre_off` (sizes before a 0 multiple), `cheap_sides`, `cheap`, `bank`, `widened`, `anchored`, `anchor_touch`, `anchor_capped`, `fair_clamp`, `pinned`, `unpinned`, `tpause`, `paused`, `prev_period`. The top-level `stopped` = {ticker: {at, reason, entry}}: the scanner skips them until a LATER period. `tune_last` = the last tune summary.
 
-**Decided markets** (last TRADE >= 90 / <= 10, `IMM_PVD_DECIDED_HI/LO`): the decided side bypasses limits AND band. Cap it with `--side-cap`.
+**Decided markets** (last TRADE >= 90 / <= 10, `IMM_PVD_DECIDED_HI/LO`): the decided side bypasses limits AND band. Cap it with `--side-cap` (SERIES, ALL, or the market's own TICKER:C:N).
 
 **The other lists beside a wave's** (`load_pvd_markets`, one load): the wave lists, then the cheap-side list (`cheap_side_books.json`), then the foot traffic trial's (`ca_cheap_trial.json`), then the longshot trial's (`longshot_trial.json`, since 12/14: KXTRUMPADMINLEAVE / KXHEADLINE 1-2c, \$50 a market, its own \$300 stop; its Carbon Arc half, every Carbon Arc series outside the foot traffic monthlies, ran 12/15 only: `IMM_LS_TRIAL_CA=off` in the launcher since Jack's 12/15 "stop Carbon Arc longshots except FT"). A ticker on an earlier list keeps that entry: listing a trial market on a wave takes it off the trial, with a log line `! longshot trial: N market(s) also on the wave, cheap-side or ...`. A trial's rung is never a wave book: no wave tune, pacer or relight reads it.
 
