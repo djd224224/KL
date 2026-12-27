@@ -463,6 +463,59 @@ class TestFarCpi(unittest.TestCase):
             self.assertEqual(st.call_count, 1)
         self.assertEqual([r["reason"] for r in rows][:3], ["blocklisted"] * 3)      # the pattern alone
 
+    PCE = "KXPCEHEADYOY-28JAN27-B2.2"             # closes 2028-01-27
+    PCE_CUT = datetime(2027, 10, 29, 13, 29, tzinfo=timezone.utc)
+    PCE_REL = datetime(2027, 1, 28, 13, 30, tzinfo=timezone.utc)      # a PCE release
+
+    def put_pce(self, gen, why):
+        self.put(gen, why="")
+        with open(self.path, encoding="utf-8") as fh:
+            js = json.load(fh)
+        js["pce"] = {"why_none": why, "release_months": {self.PCE_REL.isoformat(): "2026-12"}}
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump(js, fh)
+
+    def test_headline_pce_reads_its_own_block(self):
+        """KXPCEHEADYOY (2026-12-27): the same path, stood aside at PCE releases too"""
+        far = mock.patch.object(g.imm, "CPI_FAR_SERIES", ("KXCPI", "KXECONSTATCPI", g.imm.PCE_FAR_SERIES))
+        far.start()
+        self.addCleanup(far.stop)
+        bot, meta = self._Bot(), self.meta(self.PCE_CUT)
+        self.assertTrue(bot._blocked(self.PCE))                  # unpriced: blocked, as CPI is
+        # at a PCE release: PCE is held, CPI is not
+        at = self.PCE_REL - timedelta(hours=1)
+        self.put_pce(at, "release stand-aside: 8h before to 6h after the PCE release")
+        st = g.far_cpi_fair_state(at)
+        self.assertEqual((st["pause"], st["why"]), (None, "not priced"))
+        self.assertEqual(st["pce"]["pause"], self.PCE_REL.timestamp())
+        self.assertEqual(g.far_cpi_verdict(bot, self.PCE, meta, at, st), g.FAR_PCE_PAUSED)
+        self.assertEqual(g.far_cpi_verdict(bot, self.FAR, self.meta(self.PCE_CUT), at, st),
+                         "far CPI: no fair (not priced)")
+        # at a CPI release: both
+        self.put_pce(self.IN_WINDOW, "")
+        st = g.far_cpi_fair_state(self.IN_WINDOW)
+        self.assertEqual((st["pause"], st["pce"]["pause"]), (self.REL.timestamp(),) * 2)
+        # outside both: PCE's own reason; a stale file says its age for both
+        self.put_pce(self.OUT, "no PCE trend, retrying")
+        self.assertEqual(g.far_cpi_verdict(bot, self.PCE, meta, self.OUT, g.far_cpi_fair_state(self.OUT)),
+                         "far PCE: no fair (no PCE trend; retrying)")
+        self.put_pce(self.OUT - timedelta(hours=3), "")
+        self.assertEqual(g.far_cpi_verdict(bot, self.PCE, meta, self.OUT, g.far_cpi_fair_state(self.OUT)),
+                         "far PCE: no fair (fair file 180 min old)")
+        # a file from before the block, or none at all: still a reason, never a crash
+        self.put(self.OUT)
+        self.assertEqual(g.far_cpi_verdict(bot, self.PCE, meta, self.OUT, g.far_cpi_fair_state(self.OUT)),
+                         "far PCE: no fair (not priced)")
+        os.remove(self.path)
+        self.assertEqual(g.far_cpi_verdict(bot, self.PCE, meta, self.OUT, g.far_cpi_fair_state(self.OUT)),
+                         "far PCE: no fair (fair file missing)")
+        # the scan drops a PCE row at a PCE release and keeps CPI's
+        self.put_pce(at, "release stand-aside")
+        rows = [{"ticker": t, "series": t.split("-")[0], "reason": "blocklisted", "pool": 24.0,
+                 "meta": meta} for t in (self.PCE, self.FAR)]
+        self.assertEqual(g.apply_far_cpi(bot, rows, at), {"markets": 1, "pool": 24.0})
+        self.assertEqual([r["reason"] for r in rows], ["dead", "far CPI: no fair (not priced)"])
+
     def test_the_scan_runs_it_before_the_dead_filter(self):
         src = inspect.getsource(g.classify_and_estimate)
         self.assertRegex(src, r"far_paused = apply_far_cpi\(bot, other_rows, now_utc\)\s*\n\s*"

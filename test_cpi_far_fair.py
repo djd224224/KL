@@ -536,5 +536,240 @@ class TestYearOverYear(unittest.TestCase):
         self.assertEqual(c.parse_bls(js, c.HEADLINE_NSA), {"2026-11": 336.04})
 
 
+# ---- headline PCE, year over year (2026-12-27) --------------------------------
+
+NOW_P = datetime(2026, 12, 27, 11, 30, tzinfo=timezone.utc)
+PCE_EV = "KXPCEHEADYOY-28JAN27"
+PCE_LADDER = [("T1.0", "less", None, 1), ("B1.2", "between", 1, 1.4), ("B1.7", "between", 1.5, 1.9),
+              ("B2.2", "between", 2, 2.4), ("B2.7", "between", 2.5, 2.9), ("B3.2", "between", 3, 3.4),
+              ("B3.75", "between", 3.5, 4), ("T4.0", "greater", 4, None)]
+# the 2026-12-27 backtest's fairs in cents (its blend, off FRED's PCEPI to November 2026)
+PCE_FAIRS = {"T1.0": 7.7, "B1.2": 6.9, "B1.7": 12.3, "B2.2": 18.1, "B2.7": 19.7, "B3.2": 15.4,
+             "B3.75": 10.6, "T4.0": 9.3}
+
+
+def pce_rows(event=PCE_EV, close="2028-01-27T13:29:00Z", month="December 2027", ladder=PCE_LADDER):
+    return [{"ticker": f"{event}-{leg}", "event_ticker": event, "strike_type": st,
+             "floor_strike": lo, "cap_strike": hi, "close_time": close,
+             "rules_primary": f"If headline PCE inflation YoY for {month} is ..., then Yes."}
+            for leg, st, lo, hi in ladder]
+
+
+def pce_release(day, close, month):
+    return {"ticker": f"KXPCEHEAD-{day}-T0.2", "event_ticker": f"KXPCEHEAD-{day}",
+            "strike_type": "greater", "floor_strike": 0.2, "close_time": close,
+            "rules_primary": f"If the PCE price index\n\nincreases by more than 0.2% for {month}, ..."}
+
+
+PCE_DONE = pce_release("26DEC23", "2026-12-23T13:29:00Z", "November 2026")
+PCE_NEXT = pce_release("27JAN28", "2027-01-28T13:29:00Z", "December 2026")
+
+
+def pce_index(end="2026-11"):
+    """An index whose 36-month average is 0.2453% a month, as PCEPI's was on 2026-12-27."""
+    return steady(end, months=60, level=115.0, mom=0.2453)
+
+
+class TestPce(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = os.path.join(self.tmp.name, "fair.json")
+        self.reads = 0
+
+    def write(self, now=NOW_P, rows=None, done=(PCE_DONE,), nxt=(PCE_NEXT,), index=None, cpi=YOY,
+              cpi_end="2026-11"):
+        """One run: Kalshi answers `rows` for KXPCEHEADYOY, `done` / `nxt` for the closed / open
+        KXPCEHEAD (an exception is raised), `cpi` for the CPI series."""
+        def ga(path, params):
+            s = params.get("series_ticker")
+            if s == c.PCE_SERIES:
+                got = pce_rows() if rows is None else rows
+            elif s == c.PCE_RELEASE_SERIES:
+                got = nxt if params.get("status") == "open" else done
+            elif params.get("status") == "open":
+                got = cpi.get(s, [])
+            else:
+                got = []
+            if isinstance(got, Exception):
+                raise got
+            return list(got)
+
+        def pce(_now):
+            self.reads += 1
+            if isinstance(index, Exception):
+                raise index
+            return pce_index() if index is None else index
+        sa = steady(cpi_end, months=60)
+        res = c.write_files(self.out, None, ga, now=now, bls_fn=lambda _n: (sa, sa), pce_fn=pce)
+        with open(self.out, encoding="utf-8") as f:
+            d = json.load(f)
+        self.pce = {t: m for t, m in d["markets"].items() if t.startswith(c.PCE_SERIES)}
+        self.cpi = {t: m for t, m in d["markets"].items() if t not in self.pce}
+        self.block = d["pce"]
+        self.assertEqual(res[1], len(self.cpi))              # the counts stay CPI's own
+        self.assertEqual(res[0], sum(1 for i in d["events"].values() if i["kind"] != "pce"))
+        return d
+
+    def none(self, why, **kw):
+        """No PCE market priced, `why` in the block's reason, every CPI fair there."""
+        self.write(**kw)
+        self.assertEqual(self.pce, {})
+        self.assertIn(why, self.block["why_none"])
+        self.assertIn(why, c.pce_note(self.out))
+        self.assertIn("KXCPI-27NOV-T0.2", self.cpi)
+
+    def test_the_eight_fairs_are_the_backtests(self):
+        d = self.write()
+        self.assertEqual({t.split("-")[-1] for t in self.pce}, set(PCE_FAIRS))
+        for leg, want in PCE_FAIRS.items():
+            self.assertAlmostEqual(self.pce[f"{PCE_EV}-{leg}"]["p"] * 100, want, delta=0.12, msg=leg)
+        self.assertAlmostEqual(sum(m["p"] for m in self.pce.values()), 1.0, places=3)
+        i = d["events"][PCE_EV]
+        self.assertEqual((i["month"], i["n"], i["last_print"], i["kind"]), ("2027-12", 13, "2026-11", "pce"))
+        self.assertAlmostEqual(i["centre"], 2.49, delta=0.005)
+        self.assertEqual(self.block["why_none"], "")
+        self.assertIn("8 markets priced", c.pce_note(self.out))
+        self.assertNotIn("2027-12", d["months"])              # CPI's own list
+        self.assertEqual(c.surface_check(d["markets"], d["events"]), [])
+
+    def test_edges(self):
+        e = {leg: c.pce_edges({"strike_type": st, "floor_strike": lo, "cap_strike": hi})
+             for leg, st, lo, hi in PCE_LADDER}
+        self.assertEqual(e["T1.0"], (None, 0.95))             # below 1.0 prints 0.9 or less
+        self.assertEqual(e["B1.2"], (0.95, 1.45))             # 1.0 to 1.4, both ends in
+        self.assertEqual(e["B3.75"], (3.45, 4.05))            # the wider one
+        self.assertEqual(e["T4.0"], (4.05, None))             # above 4.0 prints 4.1 or more
+        for bad in ({"strike_type": "between", "floor_strike": 2}, {"strike_type": "custom"}, {},
+                    {"strike_type": "less", "cap_strike": "x"},
+                    {"strike_type": "between", "floor_strike": 3, "cap_strike": 2}):
+            self.assertIsNone(c.pce_edges(bad), bad)
+
+    def test_the_centre(self):
+        idx = pce_index()
+        last, mu = c.trend(idx)
+        g = 1 + (0.5 * mu + 0.5 * (1.02 ** (1 / 12) - 1) * 100) / 100
+        for month, n in (("2027-12", 13), ("2028-11", 24)):   # past a year: the blend alone
+            centre, k, why = c.pce_centre(month, idx, mu, last)
+            self.assertEqual((k, why), (n, ""))
+            self.assertAlmostEqual(centre, (g ** 12 - 1) * 100, places=9)
+        centre, k, _ = c.pce_centre("2027-06", idx, mu, last)  # 7 to come, 5 printed
+        self.assertEqual(k, 7)
+        self.assertAlmostEqual(centre, (idx["2026-11"] / idx["2026-06"] * g ** 7 - 1) * 100, places=9)
+        for month in ("2026-11", "2028-12"):                  # printed; 25 months out
+            self.assertIsNone(c.pce_centre(month, idx, mu, last)[0])
+
+    def test_the_release_windows(self):
+        cpi_rel = ladder("KXCPI-26DEC", "2027-01-13T13:29:00Z")
+        cpi = dict(YOY, KXCPI=YOY["KXCPI"] + cpi_rel)
+        for rel, what in ((datetime(2027, 1, 28, 13, 30, tzinfo=timezone.utc), "PCE"),
+                          (datetime(2027, 1, 13, 13, 30, tzinfo=timezone.utc), "CPI")):
+            for mins, held in ((-481, False), (-479, True), (0, True), (359, True)):
+                now = rel + timedelta(minutes=mins)
+                self.write(now=now, cpi=cpi, cpi_end="2026-12")
+                self.assertEqual(self.pce == {}, held, (what, mins))
+                if held:
+                    self.assertIn(f"{what} release", self.block["why_none"])
+                self.assertEqual(self.cpi == {}, held and what == "CPI", (what, mins))
+
+    def test_after_a_release_the_read_must_have_its_month(self):
+        now = datetime(2027, 1, 28, 20, 0, tzinfo=timezone.utc)
+        done = [pce_release("27JAN28", "2027-01-28T13:29:00Z", "December 2026")]
+        nxt = [pce_release("27FEB26", "2027-02-26T13:29:00Z", "January 2027")]
+        kw = dict(now=now, done=done, nxt=nxt, cpi_end="2026-12")
+        self.none("the 2026-12 print is out", **kw)
+        self.assertEqual(self.reads, 1)
+        self.write(**dict(kw, now=now + timedelta(minutes=15)))       # no retry inside 30 minutes
+        self.assertEqual(self.reads, 1)
+        self.write(**dict(kw, now=now + timedelta(minutes=31), index=pce_index("2026-12")))
+        self.assertEqual((self.reads, len(self.pce)), (2, 8))
+        self.write(**dict(kw, now=now + timedelta(hours=2)))          # in: cached for 12 h
+        self.assertEqual(self.reads, 2)
+
+    def test_the_next_release_must_be_known(self):
+        self.none("no upcoming PCE release", nxt=())
+        self.none("no upcoming PCE release", nxt=RuntimeError("down"))
+        self.write()                                                  # on file from here
+        self.write(nxt=RuntimeError("down"), done=RuntimeError("down"))
+        self.assertEqual(len(self.pce), 8)
+
+    def test_a_re_dated_release_moves(self):
+        self.write()
+        late = pce_release("27FEB05", "2027-02-05T13:29:00Z", "December 2026")   # its rules name the month
+        now = datetime(2027, 1, 28, 13, 0, tzinfo=timezone.utc)
+        self.write(now=now, nxt=[late], cpi_end="2026-12")
+        self.assertEqual(self.block["release_months"].get("2027-02-05T13:30:00+00:00"), "2026-12")
+        self.assertNotIn("2027-01-28T13:30:00+00:00", self.block["release_months"])
+        self.assertEqual(len(self.pce), 8)
+
+    def test_a_pce_failure_never_reaches_cpi(self):
+        want = None
+        for kw, why in (({}, ""), ({"index": RuntimeError("fred down")}, "no PCE trend"),
+                        ({"rows": RuntimeError("kalshi down")}, "RuntimeError"),
+                        ({"rows": []}, "no open event"),
+                        ({"index": {"2026-11": 1.0}}, "no PCE trend"),
+                        ({"index": pce_index("2026-08")}, "the 2026-11 print is out"),
+                        ({"index": pce_index("2026-08"), "done": ()}, "too old"),
+                        ({"index": "junk"}, "no PCE trend"),
+                        ({"index": {"2026-11": "x"}}, "no PCE trend")):
+            if os.path.exists(self.out):
+                os.remove(self.out)
+            d = self.write(**kw)
+            self.assertIn(why, self.block["why_none"], kw)
+            self.assertEqual(len(self.pce), 0 if why else 8, kw)
+            got = {t: m["p"] for t, m in self.cpi.items()}
+            want = want or got
+            self.assertTrue(got)
+            self.assertEqual(got, want)
+            self.assertEqual(d["why_none"], "")
+        os.remove(self.out)
+        with unittest.mock.patch.object(c, "pce_check", side_effect=ValueError("x")):
+            self.none("ValueError")
+
+    def test_an_unreadable_block_on_file_is_read_afresh(self):
+        for bad in ("junk", [], {"index": "junk", "at": 1e12, "try": 1e12},
+                    {"index": {"2026-11": "x"}}, {"index": {}, "at": "x"},
+                    {"index": "junk", "release_months": "x"}):
+            with open(self.out, "w", encoding="utf-8") as f:
+                json.dump({"pce": bad}, f)
+            self.write()
+            self.assertEqual(len(self.pce), 8, bad)
+            self.assertTrue(self.cpi)
+
+    def test_a_failed_read_keeps_the_one_on_file(self):
+        self.write()
+        self.write(now=NOW_P + timedelta(hours=13), index=RuntimeError("down"))
+        self.assertEqual((self.reads, len(self.pce)), (2, 8))
+
+    def test_a_bad_ladder_prices_nothing(self):
+        overlap = PCE_LADDER + [("B2.4", "between", 2.2, 2.6)]
+        self.none("ladder check", rows=pce_rows(ladder=overlap))
+        p = {"p": 0.5, "event": "E", "lo": None, "hi": 2.0}
+        self.assertEqual(c.pce_check({"a": p, "b": dict(p, lo=2.0, hi=None)}), [])
+        self.assertTrue(c.pce_check({"a": p, "b": dict(p, lo=2.0, hi=None, p=0.4)}))     # short of 1
+        self.assertEqual(c.pce_check({"a": p, "b": dict(p, lo=3.0, hi=None, p=0.4)}), [])  # a gap
+        self.assertTrue(c.pce_check({"a": dict(p, p=1.2)}))
+        # a missing strike leaves the rest priced
+        self.write(rows=pce_rows(ladder=PCE_LADDER[:3] + PCE_LADDER[4:]))
+        self.assertEqual(len(self.pce), 7)
+
+    def test_scope(self):
+        self.none("days from close", rows=pce_rows("KXPCEHEADYOY-27MAR26", "2027-03-26T12:29:00Z",
+                                                   "February 2027"))
+        self.none("no open event", rows=pce_rows(month="November 2027"))   # rules against ticker
+        for ev, n in (("NONE", 0), ("KXPCEHEADYOY-29JAN26", 0), (PCE_EV, 8), ("ALL", 8)):
+            with unittest.mock.patch.object(c, "PCE_EVENTS", (ev,)):
+                self.write()
+                self.assertEqual(len(self.pce), n, ev)
+        with unittest.mock.patch.object(c, "PCE_EVENTS", ("NONE",)):
+            self.none("off (IMM_PCE_FAR_EVENTS)")
+
+    def test_parse_fred(self):
+        text = "observation_date,PCEPI\n2026-09-01,132.1\n2026-10-01,.\n2026-11-01,132.847\n"
+        self.assertEqual(c.parse_fred(text), {"2026-09": 132.1, "2026-11": 132.847})
+        for bad in ("", "<html>down</html>", "observation_date,CPIAUCSL\n2026-11-01,1\n"):
+            self.assertEqual(c.parse_fred(bad), {})
+
+
 if __name__ == "__main__":
     unittest.main()

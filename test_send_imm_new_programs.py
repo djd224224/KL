@@ -620,6 +620,19 @@ class FarCpi(unittest.TestCase):
         for lab in (np.gaps.FAR_CPI_PAUSED, self.NO_FAIR):   # bot-eligible in the headline, not "blocked"
             self.assertFalse(lab.startswith(("not allowlisted", "blocked")))
 
+    def test_headline_pce_reads_its_own_reason(self):
+        """KXPCEHEADYOY (2026-12-27): blocked until priced, on the far CPI path"""
+        ev, tickers = "KXPCEHEADYOY-28JAN27", ("KXPCEHEADYOY-28JAN27-B2.2", "KXPCEHEADYOY-28JAN27-T4.0")
+        fair = dict(self.PAUSED, pce={"pause": None, "why": "no PCE trend"})
+        with mock.patch.object(imm, "CPI_FAR_SERIES", ("KXCPI", "KXECONSTATCPI", imm.PCE_FAR_SERIES)):
+            for t in tickers:
+                self.assertTrue(imm.IncentiveMarketMaker._blocked(t))
+            rec = self.rec(tickers, imm.PCE_FAR_SERIES, ev)
+            det = self.details(tickers, "2028-01-27T13:29:00Z")
+            self.assertEqual(self.cell(self.OUT, fair, rec, det), "far PCE: no fair (no PCE trend)")
+            held = dict(fair, pce={"pause": self.REL.timestamp(), "why": "x"})
+            self.assertEqual(self.cell(self.OUT, held, rec, det), np.gaps.FAR_PCE_PAUSED)
+
     def test_the_block_stands(self):
         # inside the bot's 90-day line (KXCPI-27JAN releases 2027-02-11): Jack's CPI stop is the rule
         near = ("KXCPI-27JAN-T0.2",)

@@ -33,7 +33,8 @@ Reason labels (why a paying market isn't quoted):
                               or its age. Inside the release stand-aside (8 h
                               before to 6 h after a CPI release) such a market
                               is dropped like one past its cutoff, counted in
-                              ctx far_cpi_paused (review R-261209-05)
+                              ctx far_cpi_paused (review R-261209-05).
+                              "far PCE: no fair (<why>)" is KXPCEHEADYOY's
   not in allowlist            series outside ALLOW_* policy and off the
                               open-scan exclusion list
   excluded family (open-scan) outside the allowlist AND on the open-scan
@@ -200,8 +201,11 @@ DEAD_REASONS = frozenset(
 # "blocklisted": there Jack's stop is the rule (KXCPI-27JAN, KXECONSTATCPI-27FEB11).
 # IMM_GAPS_FAR_CPI=0 puts back the pattern alone, here and in imm_ideas.stop_facts
 # (and the new-programs email's bot cell, send_imm_new_programs.far_cpi_cell, 12/10).
+# KXPCEHEADYOY (2026-12-27) is blocked and priced the same way and stands aside at PCE
+# releases too: its own words, off the file's "pce" block.
 FAR_CPI = os.environ.get("IMM_GAPS_FAR_CPI", "1") != "0"
 FAR_CPI_PAUSED = "far CPI: release stand-aside"
+FAR_PCE_PAUSED = "far PCE: release stand-aside"
 
 
 def _f(v) -> float:
@@ -707,30 +711,39 @@ def far_cpi_fair_state(now_utc: datetime, path: str = "") -> dict:
     file's own release list through cpi_far_fair.pause_now (None when none, or the
     list is unreadable); "why": why it prices nothing now -- "fair file missing",
     its age past CPI_FAR_TTL_MIN, its why_none, else "not priced" (a current file
-    without the market). Commas become semicolons: a gap reason is a comma list."""
+    without the market). Commas become semicolons: a gap reason is a comma list. A file
+    with a "pce" block adds "pce", the same two for KXPCEHEADYOY: it stands aside at the
+    CPI and the PCE releases, and its why is that block's."""
     path = path or getattr(imm, "CPI_FAR_FILE", "")
     js = load_json(path) if path else {}
     if not js:
         return {"pause": None, "why": "fair file missing"}
-    rel = []
-    for s in js.get("releases") or []:
-        d = imm.parse_iso_utc(str(s or ""))
-        if d is not None:
-            rel.append(d.timestamp())
-    try:
-        import cpi_far_fair
-        pause = cpi_far_fair.pause_now(now_utc.timestamp(), rel)
-    except Exception:  # noqa: BLE001 -- unknown: the label, never a drop
-        pause = None
+    def pause_of(instants):
+        ds = [imm.parse_iso_utc(str(s or "")) for s in instants]
+        try:
+            import cpi_far_fair
+            return cpi_far_fair.pause_now(now_utc.timestamp(),
+                                          sorted(d.timestamp() for d in ds if d is not None))
+        except Exception:  # noqa: BLE001 -- unknown: the label, never a drop
+            return None
     gen = imm.parse_iso_utc(str(js.get("generated_at") or ""))
     ttl_min = float(getattr(imm, "CPI_FAR_TTL_MIN", 90))
     if gen is None:
-        why = "fair file undated"
+        old = "fair file undated"
     elif (now_utc - gen).total_seconds() > ttl_min * 60:
-        why = f"fair file {(now_utc - gen).total_seconds() / 60:.0f} min old"
+        old = f"fair file {(now_utc - gen).total_seconds() / 60:.0f} min old"
     else:
-        why = str(js.get("why_none") or "") or "not priced"
-    return {"pause": pause, "why": why.replace(",", ";")[:100]}
+        old = ""
+
+    def state(block, instants):
+        why = old or str(block.get("why_none") or "") or "not priced"
+        return {"pause": pause_of(instants), "why": why.replace(",", ";")[:100]}
+    rel = list(js.get("releases") or [])
+    out = state(js, rel)
+    pce = js.get("pce")
+    if isinstance(pce, dict):
+        out["pce"] = state(pce, rel + list(pce.get("release_months") or {}))
+    return out
 
 
 def far_cpi_verdict(bot, t: str, meta, now_utc: datetime, fair: dict):
@@ -738,7 +751,8 @@ def far_cpi_verdict(bot, t: str, meta, now_utc: datetime, fair: dict):
     far-CPI series market, no meta (no market details), another block holds it,
     or inside the bot's own 90-day line, where Jack's CPI stop is the rule;
     FAR_CPI_PAUSED when the far path takes it and the release stand-aside holds
-    now; else "far CPI: no fair (<why>)". `fair`: far_cpi_fair_state's answer."""
+    now; else "far CPI: no fair (<why>)". `fair`: far_cpi_fair_state's answer.
+    KXPCEHEADYOY reads its "pce": FAR_PCE_PAUSED or "far PCE: no fair (<why>)"."""
     if not _far_cpi_series(imm.series_of(t)) or meta is None or meta.cutoff is None:
         return None
     # the bot's cutoff screen (_screen): out from the cutoff less its buffer
@@ -747,9 +761,12 @@ def far_cpi_verdict(bot, t: str, meta, now_utc: datetime, fair: dict):
     with _far_cpi_priced_for(t):
         if bot._blocked(t):
             return None
+    pce = imm.series_of(t) == getattr(imm, "PCE_FAR_SERIES", None)
+    if pce:
+        fair = fair.get("pce") or fair
     if fair.get("pause") is not None:
-        return FAR_CPI_PAUSED
-    return f"far CPI: no fair ({fair.get('why') or 'not priced'})"
+        return FAR_PCE_PAUSED if pce else FAR_CPI_PAUSED
+    return f"far {'PCE' if pce else 'CPI'}: no fair ({fair.get('why') or 'not priced'})"
 
 
 def apply_far_cpi(bot, rows, now_utc: datetime, fair=None) -> dict:
@@ -765,7 +782,7 @@ def apply_far_cpi(bot, rows, now_utc: datetime, fair=None) -> dict:
         if fair is None:
             fair = far_cpi_fair_state(now_utc)
         v = far_cpi_verdict(bot, r["ticker"], r["meta"], now_utc, fair)
-        if v == FAR_CPI_PAUSED:
+        if v in (FAR_CPI_PAUSED, FAR_PCE_PAUSED):
             r["reason"] = "dead"                 # a timed stand-down, like a cutoff
             out["markets"] += 1
             out["pool"] += _f(r.get("pool"))

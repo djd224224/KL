@@ -19398,9 +19398,10 @@ class TestCpiFar(unittest.TestCase):
 
     def test_wiring(self):
         # KXCPIYOY since 2026-12-11 (Jack: "yes quote nov'27", then the whole family 3M+
-        # out; cpi_far_fair prices it)
-        self.assertEqual(imm.CPI_FAR_SERIES, ("KXCPI", "KXCPIYOY", "KXECONSTATCPI"))
-        for s in ("KXCPI", "KXCPIYOY", "KXECONSTATCPI"):
+        # out; cpi_far_fair prices it); KXPCEHEADYOY since 2026-12-27 (test_headline_pce)
+        self.assertEqual(imm.CPI_FAR_SERIES,
+                         ("KXCPI", "KXCPIYOY", "KXECONSTATCPI", "KXPCEHEADYOY"))
+        for s in imm.CPI_FAR_SERIES:
             self.assertTrue(imm.cpi_far_series(s))
             self.assertTrue(imm.series_pattern_blocked(s))      # the block itself stands
             self.assertEqual(imm.SERIES_OVERRIDES[s].cutoff_from_close_min, 90 * 1440)
@@ -19421,6 +19422,7 @@ class TestCpiFar(unittest.TestCase):
         src = inspect.getsource(IncentiveMarketMaker)
         self.assertIn('name="cpi-far-fair"', src)
         self.assertIn("cpi_far_fair.write_files(CPI_FAR_FILE, None, get_all)", src)
+        self.assertIn("cpi_far_fair.pce_note(CPI_FAR_FILE)", src)      # PCE's own log line
 
     def test_priced_is_the_only_way_in(self):
         B, A = IncentiveMarketMaker._blocked, IncentiveMarketMaker._allowed
@@ -19461,6 +19463,48 @@ class TestCpiFar(unittest.TestCase):
         self.assertFalse(B(self.T))
         with mock.patch.object(imm, "CPI_FAR_SERIES", ()):
             self.assertTrue(B(self.T))
+
+    def test_headline_pce(self):
+        """Jack 2026-12-27 ("Yes", to "Should I build the PCE fair now, so it's ready if
+        Kalshi renews?"): KXPCEHEADYOY is in only while cpi_far_fair prices the MARKET --
+        CPI's gate, bounds, size, band and cutoff, its own admission path, no shape lead"""
+        B, A = IncentiveMarketMaker._blocked, IncentiveMarketMaker._allowed
+        P = "KXPCEHEADYOY-68JAN27-B2.2"
+        path = "far PCE (cpi_far_fair.json)"
+        self.assertEqual(imm.PCE_FAR_SERIES, "KXPCEHEADYOY")
+        self._fair([self.T])                               # CPI priced, PCE not
+        self.assertTrue(B(P))
+        self.assertFalse(A(P))
+        self._fair([self.T, P], p=0.18)
+        self.assertFalse(B(P))
+        self.assertTrue(A(P))
+        self.assertTrue(B("KXPCEHEADYOY-68JAN27-B2.7"))    # its neighbour has no fair
+        self.assertEqual(IncentiveMarketMaker.admission_paths(P), [path])
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.T), ["far CPI (cpi_far_fair.json)"])
+        now = time.time()
+        self.assertEqual(imm.fair_file_gate("KXPCEHEADYOY", P, now, 11, 21), ("cpi-far", "", {}, None))
+        gate, why, inp, caps = imm.fair_file_gate("KXPCEHEADYOY", P, now, 30, 33)
+        self.assertEqual((gate, inp["bid_bad"], caps), ("cpi-far", True, (28, 8)))
+        self.assertEqual(imm.cpi_far_bounds(P, now), (28, 8))
+        # a new family: no shape lead until Jack opts it in; far CPI leads as before
+        self.assertIn(path, imm.NEW_FAMILY_PATHS)
+        imm._new_family_cache.clear()
+        with mock.patch.object(imm, "log", lambda *_a, **_k: None):
+            self.assertEqual(imm.new_family_paths(P, now), (path,))
+            self.assertFalse(imm.new_family_lead_ok(P, now))
+            self.assertTrue(imm.new_family_lead_ok(self.T, now))
+        imm._new_family_cache.clear()
+        # the monthly change (KXPCEHEAD) and core are other series: neither blocked nor priced here
+        for s in ("KXPCEHEAD", "KXPCECORE"):
+            self.assertFalse(imm.cpi_far_series(s), s)
+            self.assertFalse(imm.series_pattern_blocked(s), s)
+        # stale, or the family off: blocked again
+        self._fair([P], age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
+        self.assertTrue(B(P))
+        self._fair([P])
+        with mock.patch.object(imm, "CPI_FAR_SERIES", ("KXCPI", "KXCPIYOY", "KXECONSTATCPI")):
+            self.assertTrue(B(P))
+            self.assertFalse(A(P))
 
     def test_gate_band(self):
         g = imm.cpi_far_gate

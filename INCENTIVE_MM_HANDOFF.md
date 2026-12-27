@@ -12241,3 +12241,17 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Not the bot:** neither `incentive_mm.py` nor the launcher reads the ledger or the calibration. No restart.
 - **Off:** `IMM_RECON_CREDIT_PULL=0` in the task's command.
 - **Tests:** test_imm_reward_recon `TestCreditPull`, `TestRecentPay`, `TestCompressedCycleLogs` (4 new); test_imm_review `ScorecardTests` (2 new); test_imm_health_alert and test_payout_floor_watch (changed bars).
+
+## 2026-12-27 — Headline PCE, year over year, has a fair (Jack: "Yes", to "Should I build the PCE fair now, so it's ready if Kalshi renews?")
+
+- **Nothing quotes yet.** On 12/27 Kalshi had no PCE program, active or upcoming. When one starts, KXPCEHEADYOY markets come in on their own.
+- **What changed:**
+  - `cpi_far_fair.py` prices KXPCEHEADYOY's ranges in the same run and file as far CPI (a `pce` block beside CPI's fields; the counts it returns stay CPI's).
+  - `incentive_mm.py`: the series joins `CPI_FAR_SERIES`, so it takes far CPI's gate and reach (10c), x2 size, 1-99c band and 90-day cutoff. It is blocked by name unless priced (`PCE_FAR_SERIES`), it has its own admission path "far PCE (cpi_far_fair.json)", and that path is a new family: no shape lead until Jack opts it in.
+  - `imm_quote_gaps.py` and the new-programs email name PCE's own reason: "far PCE: no fair (<why>)", "far PCE: release stand-aside".
+- **The fair (a MODEL):** monthly growth from the last print = half PCE's 36-month average + half the Fed's 2% target, with a t(4) error fit for each n = 1-24 months unprinted.
+  - MEASURED on 323 target months, 2000 to 2026, the shipped functions: 7.7-9.0% of outcomes fell under the 10% line, 50.8-52.6% under the median and 89.2-91.3% under the 90% line. In sample, and on today's revised index, not the first prints Kalshi settles on.
+  - On 12/27 KXPCEHEADYOY-28JAN27 (December 2027): centre 2.49%; fairs 7.8 / 6.9 / 12.3 / 18.1 / 19.7 / 15.4 / 10.6 / 9.3c, lowest range first.
+- **It prices no PCE, and leaves CPI alone, when:** a PCE or a CPI release is 8 h ahead to 6 h behind; no upcoming PCE release is listed (KXPCEHEAD); FRED lacks a month already released; the last print is too old; the rules and the ticker name different months; the ranges overlap or do not add up; any read fails with nothing on file.
+- **Off:** `IMM_PCE_FAR_EVENTS=none` (PCE alone; named events also work); `IMM_CPI_FAR_SERIES` without it. Task-level restart.
+- **Tests:** test_cpi_far_fair `TestPce` (13); test_incentive_mm `TestCpiFar.test_headline_pce` (new), `test_wiring`; test_imm_quote_gaps `TestFarCpi.test_headline_pce_reads_its_own_block`; test_send_imm_new_programs `FarCpi.test_headline_pce_reads_its_own_reason`.

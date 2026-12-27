@@ -8953,6 +8953,11 @@ SERIES_BLOCK_PATTERNS = tuple(
         "IMM_BLOCK_SERIES_PATTERNS",
         _series_block_default(GB_STATE_QUOTE)).split(",")
     if p.strip())
+# HEADLINE PCE, YEAR OVER YEAR (Jack 2026-12-27, see CPI_FAR_SERIES): blocked by name as
+# ".*CPI.*" blocks the CPI series, so a market is in only while cpi_far_fair prices it
+# (cpi_far_priced), and a position rides, no order resting, through a stand-aside.
+PCE_FAR_SERIES = "KXPCEHEADYOY"
+SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + (re.compile(PCE_FAR_SERIES),)
 # TREASURY TOUCH LADDERS (Jack 2026-10-01, see TREASURY_GATE_ENABLE): the
 # how-high / how-low families quote ONLY through the live-yield gate. With
 # the gate off (IMM_TREASURY_GATE_ENABLE=0) they are BLOCKED, not merely
@@ -18004,7 +18009,8 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("low temperature family", lambda s, t: bool(lowt_series(s))),
     ("high temperature family", lambda s, t: bool(hight_series(s))),
     ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
-    ("far CPI (cpi_far_fair.json)", lambda s, t: bool(cpi_far_priced(t))),
+    ("far CPI (cpi_far_fair.json)", lambda s, t: s != PCE_FAR_SERIES and bool(cpi_far_priced(t))),
+    ("far PCE (cpi_far_fair.json)", lambda s, t: s == PCE_FAR_SERIES and bool(cpi_far_priced(t))),
     ("drought (drought_fair.json)", lambda s, t: drought_admit(s, t)),
     ("Pyth hit family (hit_fair)", lambda s, t: hit_admit(s, t)),
     ("Fear & Greed (fear_fair)", lambda s, t: fear_admit(s, t)),
@@ -18066,6 +18072,8 @@ NEW_FAMILY_PATHS = frozenset({
     "precipitation amount (precip_amount_fair.json)",
     # FAR-OUT DISASTERS, 2026-12-21: the same -- he asked for it the day it starts
     "far-out disaster (quake / hurricane before its window)",
+    # FAR PCE, 2026-12-27: the same (far CPI leads as before)
+    "far PCE (cpi_far_fair.json)",
 })
 LEAD_NEW_FAMILIES = os.environ.get("IMM_LEAD_NEW_FAMILIES", "off").strip().lower() == "on"
 LEAD_NEW_FAMILY_OK: Tuple[str, ...] = tuple(
@@ -26623,9 +26631,15 @@ def cpi_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # the CPI far-out family"): the year over year joins on the same path; cpi_far_fair prices
 # every KXCPIYOY event 90+ days from close with 1-12 months unprinted (IMM_CPI_FAR_YOY_EVENTS,
 # default ALL), and a market it does not price stays blocked (no fair, no admission).
+# KXPCEHEADYOY (Jack 2026-12-27: "Yes", to "Should I build the PCE fair now, so it's ready
+# if Kalshi renews?"): headline PCE's 12-month change, ranges, on the same path (gate,
+# clamp, 90-day cutoff, x2, 1-99c), with its own block (PCE_FAR_SERIES), its own model and
+# checks (cpi_far_fair's docstring, HEADLINE PCE), out at every PCE and every CPI release,
+# and no shape lead until Jack opts it in (NEW_FAMILY_PATHS). Off alone:
+# IMM_PCE_FAR_EVENTS=none.
 # Off: IMM_CPI_FAR_SERIES="" (env = task restart).
 CPI_FAR_SERIES = tuple(sorted({s.strip() for s in os.environ.get(
-    "IMM_CPI_FAR_SERIES", "KXCPI,KXCPIYOY,KXECONSTATCPI").split(",") if s.strip()}))
+    "IMM_CPI_FAR_SERIES", "KXCPI,KXCPIYOY,KXECONSTATCPI,KXPCEHEADYOY").split(",") if s.strip()}))
 CPI_FAR_TTL_MIN = _env_int("IMM_CPI_FAR_TTL_MIN", 90)
 CPI_FAR_TOL_CENTS = _env_int("IMM_CPI_FAR_TOL_CENTS", 10)  # 3 until 2026-12-09 (TEN CENTS)
 CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS = _env_float("IMM_CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", 90.0)
@@ -67434,7 +67448,8 @@ class IncentiveMarketMaker:
             # through this thread's own signed reader, the BLS read cached in the
             # file (every 12 h; retried every 30 min after a release until its
             # month is in). A failed pass keeps the last file, which goes stale at
-            # CPI_FAR_TTL_MIN: the markets then leave (fail closed).
+            # CPI_FAR_TTL_MIN: the markets then leave (fail closed). Headline PCE
+            # (2026-12-27) is priced in the same pass, on its own line (pce_note).
             def _cpi_far_refresh():
                 try:
                     import cpi_far_fair
@@ -67444,7 +67459,7 @@ class IncentiveMarketMaker:
                 reader = fair_reader()
                 get_all = (cpi_far_fair.paged(reader) if reader is not None
                            else cpi_far_fair._get_all_default)
-                last = None
+                last = last_pce = None
                 while True:
                     delay = max(60, CPI_FAR_REFRESH_SECS)
                     try:
@@ -67454,6 +67469,10 @@ class IncentiveMarketMaker:
                             log(f"{self.tag} cpi-far-fair refresh: {n_ev} far events, "
                                 f"{n_mk} markets priced" + (f"; none: {why}" if why else ""))
                         last = now_
+                        note = cpi_far_fair.pce_note(CPI_FAR_FILE)
+                        if last_pce != note:
+                            log(f"{self.tag} cpi-far-fair refresh: {note}")
+                        last_pce = note
                     except Exception as e:
                         err = f"err:{type(e).__name__}:{str(e)[:80]}"
                         if last != err:
@@ -69286,7 +69305,7 @@ class IncentiveMarketMaker:
                 f"while {os.path.basename(CPI_FAR_FILE)} prices them under "
                 f"{CPI_FAR_TTL_MIN}m old ({_nf} priced now; thread cpi-far-fair every "
                 f"{CPI_FAR_REFRESH_SECS}s: releases 90+ d out, none from 8h before to 6h "
-                f"after a CPI release), out "
+                f"after a CPI release, {PCE_FAR_SERIES} none around a PCE release too), out "
                 f"{CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} d before close, a side whose "
                 f"touch is over {CPI_FAR_TOL_CENTS}c past the fair capped at that; clamp: "
                 + (f"every rung, an exit too, within {CPI_FAR_REACH_CENTS}c of the fair "

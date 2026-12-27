@@ -113,6 +113,45 @@ its ladder is checked on its own (non-increasing), apart from the month-over-
 month ladder, and has no neighbor check (each month's window differs). n outside
 1-12 prices nothing. The read below then also carries CUUR0000SA0 (unadjusted).
 
+HEADLINE PCE, YEAR OVER YEAR: KXPCEHEADYOY (Jack 2026-12-27: "Yes", to "Should
+I build the PCE fair now, so it's ready if Kalshi renews?"). One event so far,
+KXPCEHEADYOY-28JAN27: 8 ranges on the 12-month change to December 2027, as BEA
+first publishes it (one decimal, the seasonally adjusted PCE price index, later
+revisions ignored). The ticker's day is the RELEASE, the data month the month
+before, which the rules name too. With X the unrounded change:
+    "less" cap K:        X < K - 0.05       ("below 1.0%" = prints 0.9 or less)
+    "between" A and B:   A - 0.05 <= X < B + 0.05    (both ends printed values)
+    "greater" floor K:   X >= K + 0.05      ("above 4.0%" = prints 4.1 or more)
+so a full ladder's ranges meet and sum to 1. The model, L the latest print, T the
+data month, n = T - L months still unprinted (1-24):
+    g = 0.5 * MU36 + 0.5 * the Fed's 2% target as a monthly rate   (PCE_ANCHOR_W)
+    centre = (P_L / P_T-12) * (1 + g)^n - 1      n <= 12
+           = (1 + g)^12 - 1                      n > 12 (no printed month inside)
+    X = centre + LOC_n + SCALE_n * t(4)          (PCE_ERR)
+MU36 is PCE's own 36-month geometric average; no seasonal term (the index is
+adjusted). Backtest 2026-12-27 on FRED's PCEPI as it stands today (REVISED data,
+not the first prints the market settles on). At 13 months out the half-target
+blend beat the trend alone in every period tried: rmse 1.26 vs 1.40 (targets
+since 1985), 1.01 vs 1.12 (2000-2020), 0.77 vs 0.85 (2010-2020), 2.33 vs 2.58
+(2021-2026), 1.04 vs 1.64 (2023-2026); weights 0.4 to 0.6 score alike. Out of
+sample on these 8 ranges since 2000 the Brier score was 0.1100, against 0.1214
+for the trend and 0.1223 for a flat 2%. PCE_ERR is the t(4) fit of the blend's
+errors per n on targets 2000-01 to 2026-11: 7-10% of outcomes fell under its 10th
+percentile, 48-53% under the median, 89-91% under the 90th (in sample). On
+2026-12-27 (latest print November 2026) the December 2027 centre is 2.49%; the
+trend alone says 2.98%, the Fed's own median projection for 2027 2.4%.
+ITS OWN BOX: PCE runs in this file and thread, but no PCE problem reaches the CPI
+fairs: its markets, its index (FRED, keyless) and its release dates are read and
+checked apart (pce_part), its fairs join `markets` after CPI's surface check, and
+any failure prices no PCE and says why (the file's "pce" block). Like CPI:
+FAR_DAYS or more before close, and none in the stand-aside window around each PCE
+release (KXPCEHEAD's closes + 1 minute) or, since a CPI print moves the PCE
+outlook, each CPI release. After a PCE release the read must carry its month.
+With no upcoming PCE release listed there is no fair: the next stand-aside would
+be unknown (Kalshi listed the last two within 5 hours of the release before).
+PCE_EVENTS (IMM_PCE_FAR_EVENTS, default ALL) can name the events to price;
+"none" prices none.
+
 The BLS read (one keyless query, CUSR0000SA0 for this year and the three
 before; CUUR0000SA0 too, in the same query, for the year over year) is cached in --out and refreshed every BLS_REFRESH_HOURS, or every
 BLS_RETRY_MIN once a release has passed without its month in the read
@@ -122,6 +161,8 @@ Standalone:  python cpi_far_fair.py [--out PATH] [--wave PATH]
 """
 
 import argparse
+import csv
+import io
 import json
 import math
 import os
@@ -160,6 +201,32 @@ YOY_DF = 4.0
 YOY_ERR = {1: (0.014, 0.221), 2: (0.028, 0.380), 3: (0.037, 0.494), 4: (0.045, 0.600),
            5: (0.056, 0.707), 6: (0.059, 0.814), 7: (0.052, 0.916), 8: (0.051, 1.019),
            9: (0.046, 1.119), 10: (0.034, 1.218), 11: (0.023, 1.320), 12: (0.023, 1.429)}
+# HEADLINE PCE, YEAR OVER YEAR (Jack 2026-12-27; the docstring). "ALL" (the default) = every
+# KXPCEHEADYOY event, the far rule deciding; or named events; "none" prices none.
+PCE_SERIES = "KXPCEHEADYOY"
+PCE_RELEASE_SERIES = "KXPCEHEAD"     # the monthly change: an event closes at each BEA release
+PCE_EVENTS = tuple(sorted({e.strip().upper() for e in os.environ.get(
+    "IMM_PCE_FAR_EVENTS", "ALL").split(",") if e.strip()}))
+PCE_URL = os.environ.get("IMM_PCE_FRED_URL", "https://fred.stlouisfed.org/graph/fredgraph.csv")
+PCE_INDEX = "PCEPI"                  # the PCE price index, seasonally adjusted, monthly
+PCE_READ_YEARS = 5
+PCE_ANCHOR_W = 0.5                   # the weight on the Fed's target; the rest on PCE's own trend
+PCE_TARGET = 2.0                     # percent a year
+PCE_DF = 4.0
+# n months unprinted -> (LOC, SCALE) in points, the t(4) fit 2000-2026 (the docstring)
+PCE_ERR = {1: (0.017, 0.149), 2: (0.036, 0.252), 3: (0.053, 0.328), 4: (0.067, 0.391),
+           5: (0.077, 0.458), 6: (0.083, 0.526), 7: (0.087, 0.596), 8: (0.088, 0.667),
+           9: (0.087, 0.731), 10: (0.087, 0.794), 11: (0.085, 0.859), 12: (0.083, 0.925),
+           13: (0.083, 0.928), 14: (0.084, 0.928), 15: (0.084, 0.926), 16: (0.084, 0.925),
+           17: (0.083, 0.921), 18: (0.083, 0.918), 19: (0.083, 0.918), 20: (0.084, 0.919),
+           21: (0.086, 0.920), 22: (0.088, 0.923), 23: (0.091, 0.923), 24: (0.094, 0.921)}
+
+
+def pce_event_on(event: str) -> bool:
+    """A KXPCEHEADYOY event is priced (the far rule then decides): ALL, or named."""
+    return "ALL" in PCE_EVENTS or "*" in PCE_EVENTS or event.upper() in PCE_EVENTS
+
+
 TREND_MONTHS = 36
 LOC, SCALE, DF = 0.016, 0.215, 4.7
 FAR_DAYS = float(os.environ.get("IMM_CPI_FAR_DAYS", "90"))
@@ -546,6 +613,8 @@ def surface_check(markets: Dict[str, dict], info: Dict[str, dict]) -> List[str]:
             bad.append(f"{t} fair {p} / month {m}")
             continue
         kind = i.get("kind")
+        if kind == "pce":
+            continue                              # its own ladder, its own check (pce_check)
         (lad if kind == "greater" else yoy if kind == "yoy" else bins).setdefault(m, {})[k] = p
     tol = SURFACE_TOL_C / 100.0
     for name, surf in (("above", lad), ("yoy above", yoy)):
@@ -641,6 +710,269 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict],
     return markets, info, ""
 
 
+# ---- headline PCE, year over year (the docstring) ---------------------------
+
+def parse_fred(text: str, series_id: str = PCE_INDEX) -> Dict[str, float]:
+    """{'YYYY-MM': index} from a FRED graph CSV (a month with no value reads ".")."""
+    rows = list(csv.reader(io.StringIO(text or "")))
+    if not rows or len(rows[0]) < 2 or rows[0][1].strip() != series_id:
+        return {}
+    out: Dict[str, float] = {}
+    for r in rows[1:]:
+        try:
+            m, v = datetime.strptime(r[0].strip(), "%Y-%m-%d"), float(r[1])
+        except (IndexError, ValueError):
+            continue
+        if math.isfinite(v) and v > 0:
+            out[f"{m.year}-{m.month:02d}"] = v
+    return out
+
+
+def fetch_pce(now: datetime) -> Dict[str, float]:
+    """The PCE price index, the last PCE_READ_YEARS years (FRED, keyless)."""
+    r = requests.get(PCE_URL, params={"id": PCE_INDEX, "cosd": f"{now.year - PCE_READ_YEARS}-01-01"},
+                     timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
+    r.raise_for_status()
+    out = parse_fred(r.text)
+    if len(out) < TREND_MONTHS + 1:
+        raise RuntimeError(f"FRED: {PCE_INDEX} came back with {len(out)} months")
+    return out
+
+
+def pce_month(event: str, rules: str = "") -> Tuple[Optional[str], Optional[str]]:
+    """(the month before the release day in a PCE ticker, the month its rules name):
+    KXPCEHEADYOY-28JAN27, "for December 2027" -> ('2027-12', '2027-12')."""
+    seg = (event.split("-") + [""])[1]
+    mon = _MON.get(seg[2:5].upper())
+    ticked = None
+    if mon is not None and len(seg) == 7 and (seg[:2] + seg[5:]).isdigit():
+        ticked = month_add(f"20{seg[:2]}-{mon:02d}", -1)
+    m = _RULE_MONTH_RE.search(rules or "")
+    return ticked, (f"{m.group(2)}-{_MON[m.group(1)[:3].upper()]:02d}" if m else None)
+
+
+def pce_edges(m: dict) -> Optional[Tuple[Optional[float], Optional[float]]]:
+    """(lo, hi) of the unrounded change that settles a PCE market YES, lo <= X < hi, None
+    an open end; None for a strike this file cannot read."""
+    st = str(m.get("strike_type") or "")
+    if st not in ("less", "greater", "between"):
+        return None
+    try:
+        lo = None if st == "less" else round(
+            float(m.get("floor_strike")) + (ROUND_HALF if st == "greater" else -ROUND_HALF), 4)
+        hi = None if st == "greater" else round(
+            float(m.get("cap_strike")) + (-ROUND_HALF if st == "less" else ROUND_HALF), 4)
+    except (TypeError, ValueError):
+        return None
+    return None if lo is not None and hi is not None and hi <= lo else (lo, hi)
+
+
+def fetch_pce_events(get_all: Callable) -> Dict[str, dict]:
+    """Open KXPCEHEADYOY events: event -> {month, close, strikes {ticker: (lo, hi)}}. An
+    event whose rules and ticker disagree on the month is left out."""
+    out: Dict[str, dict] = {}
+    for m in get_all("/markets", {"series_ticker": PCE_SERIES, "status": "open"}) or []:
+        ev, t = str(m.get("event_ticker") or ""), str(m.get("ticker") or "")
+        ticked, ruled = pce_month(ev, str(m.get("rules_primary") or ""))
+        edges = pce_edges(m)
+        if (not t or not pce_event_on(ev) or ticked is None or (ruled or ticked) != ticked
+                or edges is None or _ts(m.get("close_time")) is None):
+            continue
+        e = out.setdefault(ev, {"month": ticked, "close": m["close_time"], "strikes": {}})
+        e["strikes"][t] = edges
+    return out
+
+
+def pce_calendar(old: dict, get_all: Callable, now_ts: float) -> Dict[float, str]:
+    """{PCE release instant: the month it publishes}: the file's (RELEASE_KEEP_DAYS), then
+    the KXPCEHEAD events closed in the last RECENT_DAYS, then the open ones -- a month's
+    newer date over its older one. A failed read keeps the file's."""
+    at: Dict[str, float] = {}
+    for k, v in (old.get("release_months") or {}).items():
+        t = _ts(k)
+        if t is not None and v and t >= now_ts - RELEASE_KEEP_DAYS * 86400:
+            at[str(v)] = t
+    for q in ({"min_close_ts": int(now_ts - RECENT_DAYS * 86400), "max_close_ts": int(now_ts)},
+              {"status": "open"}):
+        try:
+            rows = get_all("/markets", dict(q, series_ticker=PCE_RELEASE_SERIES)) or []
+        except Exception as e:  # noqa: BLE001
+            _log(f"{PCE_RELEASE_SERIES} releases not read ({type(e).__name__}: {str(e)[:100]}); "
+                 f"using the {len(at)} on file")
+            continue
+        got: Dict[str, float] = {}
+        for m in rows:
+            ticked, ruled = pce_month(str(m.get("event_ticker") or ""),
+                                      str(m.get("rules_primary") or ""))
+            month, c = ruled or ticked, _ts(m.get("close_time"))
+            if month and c is not None:
+                got[month] = max(got.get(month, 0.0), c + 60.0)
+        at.update(got)
+    return {t: m for m, t in sorted(at.items())}      # two months on one day: the later
+
+
+def pce_centre(month: str, idx: Dict[str, float], mu: float, last: str
+               ) -> Tuple[Optional[float], int, str]:
+    """(centre of the 12-month PCE change to `month`, n months unprinted, why none)."""
+    n = months_between(last, month)
+    if n not in PCE_ERR:
+        return None, n, f"{n} months unprinted ({min(PCE_ERR)}-{max(PCE_ERR)} priced)"
+    target = ((1.0 + PCE_TARGET / 100.0) ** (1.0 / 12.0) - 1.0) * 100.0
+    g = 1.0 + ((1.0 - PCE_ANCHOR_W) * mu + PCE_ANCHOR_W * target) / 100.0
+    if n > 12:
+        return (g ** 12 - 1.0) * 100.0, n, ""
+    base = month_add(month, -12)
+    if not idx.get(base):
+        return None, n, f"no index for {base}"
+    return (idx[last] / idx[base] * g ** n - 1.0) * 100.0, n, ""
+
+
+def p_pce(lo: Optional[float], hi: Optional[float], centre: float, n: int) -> float:
+    """P(lo <= X < hi) for the 12-month PCE change, None an open end."""
+    loc, scale = PCE_ERR[n]
+    below_lo = 0.0 if lo is None else t_cdf((lo - centre - loc) / scale, PCE_DF)
+    below_hi = 1.0 if hi is None else t_cdf((hi - centre - loc) / scale, PCE_DF)
+    return below_hi - below_lo
+
+
+def pce_check(markets: Dict[str, dict]) -> List[str]:
+    """The PCE ladder's own checks, [] when consistent: every fair in 0..1, no two ranges of
+    an event overlapping, their sum at most 1 -- and 1 when they cover every outcome."""
+    bad: List[str] = []
+    evs: Dict[str, List[Tuple[float, float, float]]] = {}
+    for t, x in markets.items():
+        if not 0.0 <= x["p"] <= 1.0:
+            bad.append(f"{t} fair {x['p']}")
+        evs.setdefault(x["event"], []).append((-math.inf if x["lo"] is None else x["lo"],
+                                               math.inf if x["hi"] is None else x["hi"], x["p"]))
+    tol = SURFACE_TOL_C / 100.0
+    for ev, rs in sorted(evs.items()):
+        rs.sort()
+        joins = [b[0] - a[1] for a, b in zip(rs, rs[1:])]
+        total = sum(r[2] for r in rs)
+        if any(j < -1e-6 for j in joins):
+            bad.append(f"{ev} ranges overlap")
+        whole = rs[0][0] == -math.inf and rs[-1][1] == math.inf and all(j < 1e-6 for j in joins)
+        if total > 1.0 + tol or (whole and total < 1.0 - tol):
+            bad.append(f"{ev} ranges sum {total:.4f}")
+    return bad
+
+
+def build_pce(now: datetime, idx: Dict[str, float], events: Dict[str, dict],
+              cal: Dict[float, str], cpi_releases: List[float]
+              ) -> Tuple[Dict[str, dict], Dict[str, dict], str]:
+    """(markets, per-event info, why none) for the far KXPCEHEADYOY events now."""
+    ts = now.timestamp()
+    if not events:
+        return {}, {}, "no open event"
+    last, mu = trend(idx)
+    if mu is None:
+        return {}, {}, "no PCE trend"
+    for what, rels in (("CPI", cpi_releases), ("PCE", sorted(cal))):
+        held = pause_now(ts, rels)
+        if held is not None:
+            return {}, {}, (f"release stand-aside: {PAUSE_BEFORE_MIN / 60:g}h before to "
+                            f"{PAUSE_AFTER_MIN / 60:g}h after the "
+                            f"{datetime.fromtimestamp(held, timezone.utc):%Y-%m-%d %H:%MZ} "
+                            f"{what} release")
+    if not any(r > ts for r in cal):
+        return {}, {}, "no upcoming PCE release listed"
+    past = [r for r in cal if r <= ts]
+    if past and last < cal[max(past)]:
+        return {}, {}, f"PCE read ends {last}; the {cal[max(past)]} print is out"
+    if last < month_add(f"{now.year}-{now.month:02d}", -2):
+        return {}, {}, f"PCE read ends {last}: too old"
+    markets: Dict[str, dict] = {}
+    info: Dict[str, dict] = {}
+    none: List[str] = []
+    for ev, e in sorted(events.items()):
+        days = (_ts(e["close"]) - ts) / 86400.0
+        if days < FAR_DAYS:
+            none.append(f"{ev} {days:.0f} days from close")
+            continue
+        centre, n, no = pce_centre(e["month"], idx, mu, last)
+        if centre is None:
+            none.append(f"{ev} {no}")
+            continue
+        info[ev] = {"series": PCE_SERIES, "kind": "pce", "month": e["month"],
+                    "close": e["close"], "days": round(days, 1), "last_print": last,
+                    "mu": round(mu, 4), "centre": round(centre, 4), "n": n,
+                    "loc": PCE_ERR[n][0], "scale": PCE_ERR[n][1]}
+        for t, (lo, hi) in e["strikes"].items():
+            markets[t] = {"p": round(p_pce(lo, hi, centre, n), 4), "event": ev,
+                          "strike": hi if lo is None else lo, "lo": lo, "hi": hi,
+                          "fetched_at": now.isoformat()}
+    bad = pce_check(markets)
+    if bad:
+        return {}, {}, f"ladder check: {len(bad)} problem(s), nothing priced -- " + "; ".join(bad[:4])
+    return markets, info, "" if markets else "; ".join(none[:4])
+
+
+def need_pce(now_ts: float, idx: Dict[str, float], at: float, tried: float,
+             cal: Dict[float, str]) -> bool:
+    """An index read is due (as need_bls): none yet, BLS_REFRESH_HOURS old, or the latest past
+    release's month not in it -- each at most every BLS_RETRY_MIN."""
+    if now_ts - tried < BLS_RETRY_MIN * 60:
+        return False
+    past = [r for r in cal if r <= now_ts]
+    return (not idx or now_ts - at >= BLS_REFRESH_HOURS * 3600
+            or bool(past and max(idx) < cal[max(past)]))
+
+
+def pce_part(old: dict, get_all: Callable, now: datetime, cpi_releases: List[float],
+             pce_fn: Callable) -> Tuple[Dict[str, dict], Dict[str, dict], dict]:
+    """(markets, per-event info, the file's "pce" block): the whole PCE side of a run. `old`
+    is the last file's block (its index read and release dates). Never raises: a failure is
+    the block's why_none and prices no PCE."""
+    ts = now.timestamp()
+    out: dict = {}
+    try:
+        old = {k: old[k] for k in ("index", "at", "try", "release_months") if k in old}
+        try:
+            idx = {k: float(v) for k, v in (old.get("index") or {}).items()}
+            at, tried = float(old.get("at") or 0.0), float(old.get("try") or 0.0)
+        except (AttributeError, TypeError, ValueError):      # unreadable: read it afresh
+            idx, at, tried = {}, 0.0, 0.0
+            old = {k: v for k, v in old.items() if k == "release_months" and isinstance(v, dict)}
+        out = dict(old)
+        if PCE_EVENTS == ("NONE",) or not PCE_EVENTS:
+            return {}, {}, dict(out, why_none="off (IMM_PCE_FAR_EVENTS)")
+        events = fetch_pce_events(get_all)
+        if not events:
+            return {}, {}, dict(out, why_none="no open event")
+        cal = pce_calendar(old, get_all, ts)
+        out["release_months"] = {datetime.fromtimestamp(r, timezone.utc).isoformat(): m
+                                 for r, m in sorted(cal.items())}
+        if need_pce(ts, idx, at, tried, cal):
+            out["try"] = ts
+            try:
+                idx = {k: float(v) for k, v in pce_fn(now).items()}
+                out.update(index=idx, at=ts)
+            except Exception as e:  # noqa: BLE001
+                _log(f"PCE read failed ({type(e).__name__}: {str(e)[:100]}); "
+                     + ("keeping the one on file" if idx else "no read"))
+        markets, info, why = build_pce(now, idx, events, cal, cpi_releases)
+        last, mu = trend(idx)
+        out.update(why_none=why, last_print=last, mu36=None if mu is None else round(mu, 4))
+        return markets, info, out
+    except Exception as e:  # noqa: BLE001
+        why = f"{type(e).__name__}: {str(e)[:100]}"
+        _log(f"no PCE fair this run ({why})")
+        return {}, {}, dict(out, why_none=why)
+
+
+def pce_note(path: str) -> str:
+    """One line on the PCE side of the file at `path` (the bot's log)."""
+    d = _read_json(path)
+    x = d.get("pce") or {}
+    evs = {ev: i for ev, i in (d.get("events") or {}).items() if i.get("kind") == "pce"}
+    if not evs:
+        return f"far PCE: none priced ({x.get('why_none') or 'no read'})"
+    n = sum(1 for m in (d.get("markets") or {}).values() if m.get("event") in evs)
+    return (f"far PCE: {n} markets priced, last print {x.get('last_print')}: "
+            + ", ".join(f"{ev} centre {i['centre']:.2f}%" for ev, i in sorted(evs.items())))
+
+
 def _read_json(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
@@ -679,9 +1011,12 @@ def need_bls(now_ts: float, sa: Dict[str, float], bls_at: float, bls_try: float,
 
 def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                 now: Optional[datetime] = None,
-                bls_fn: Callable = fetch_bls_both) -> Tuple[int, int, str]:
-    """Build and write both files; (events priced, markets priced, why none). bls_fn(now)
-    returns the adjusted read, or (adjusted, unadjusted) -- fetch_bls_both."""
+                bls_fn: Callable = fetch_bls_both,
+                pce_fn: Callable = fetch_pce) -> Tuple[int, int, str]:
+    """Build and write both files; (CPI events priced, CPI markets priced, why none).
+    bls_fn(now) returns the adjusted read, or (adjusted, unadjusted) -- fetch_bls_both. The
+    PCE side (pce_part, its index read pce_fn(now)) joins the fair file after CPI's own
+    checks and changes nothing CPI writes or returns (pce_note reads its line)."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(out_path)
@@ -705,6 +1040,8 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                  + (f"keeping the {(ts - bls_at) / 3600:.1f}h-old read" if sa else "no read"))
     markets, info, why = build(now, sa, events, known, nsa)
     last, mu = trend(sa)
+    p_markets, p_info, pce = pce_part(old.get("pce") or {}, get_all, now,
+                                      release_times(events, known), pce_fn)
     payload = {"generated_at": now.isoformat(), "bls_at": bls_at, "bls_try": bls_try,
                "bls": sa, "bls_nsa": nsa, "last_print": last,
                "mu36": None if mu is None else round(mu, 4),
@@ -718,7 +1055,8 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                             for r in release_times(events, known)],
                "release_months": {datetime.fromtimestamp(r, timezone.utc).isoformat(): m
                                   for r, m in sorted(known.items())},
-               "why_none": why, "events": info, "markets": markets}
+               "why_none": why, "pce": pce, "events": {**info, **p_info},
+               "markets": {**markets, **p_markets}}
     _write_json(out_path, payload)
     if wave_path:
         _write_json(wave_path, {
@@ -774,10 +1112,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     _log(f"{n_ev} far events priced ({n_mk} markets); latest print {d.get('last_print')}, "
          f"mu36 {d.get('mu36')}" + (f"; none: {why}" if why else ""))
     for ev, e in sorted((d.get("events") or {}).items(), key=lambda kv: kv[1]["close"]):
-        ps = sorted((m["strike"], m["p"]) for m in (d.get("markets") or {}).values()
-                    if m["event"] == ev)
+        ms = [m for m in (d.get("markets") or {}).values() if m["event"] == ev]
+        if e.get("kind") == "pce":               # ranges, each by its lower edge
+            ps = [("low" if m["lo"] is None else f"{m['lo']:g}", m["p"]) for m in
+                  sorted(ms, key=lambda m: -math.inf if m["lo"] is None else m["lo"])]
+        else:
+            ps = [(f"{k:g}", p) for k, p in sorted((m["strike"], m["p"]) for m in ms)]
         _log(f"  {ev} ({e['month']}, {e['days']:.0f}d): "
-             + " ".join(f"{k:g}:{p * 100:.0f}" for k, p in ps))
+             + " ".join(f"{k}:{p * 100:.0f}" for k, p in ps))
+    _log(pce_note(a.out))
     return 0
 
 
