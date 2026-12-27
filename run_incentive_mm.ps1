@@ -567,10 +567,11 @@ if ($Probe) {
     # 2,000-contract filled-net event cap and the rain group cap stay. Held until the fair
     # accounts for El Nino or December settles (12/31).
     # x4 SINCE 2026-12-27 (Jack: "Rain in X market, or snow in X market should quote at 80 so
-    # 4x base size", then "Don't wait until December settles"): both entries are 4, 80 a side by
-    # day and 40 at 19-01 ET (the KXRAIN evening halving). The fair is still not conditioned on
-    # El Nino. The boost cap moves with the size, so it still lifts nothing past x4. The 10c
-    # rule below, the 2,000 event cap and the rain group cap ($1,000 on a 20c move) stay.
+    # 4x base size", then "Don't wait until December settles"): both entries are 4, 80 a side at
+    # every hour (the code took the monthlies off the KXRAIN 19-01 ET halving the same day,
+    # RAIN_MONTHLY_EVENING_HALF). The fair is still not conditioned on El Nino. The boost cap
+    # moves with the size, so it still lifts nothing past x4. The 10c rule below, the 2,000
+    # event cap and the rain group cap ($1,000 on a 20c move) stay.
     # BACK OUT: both entries to 2 for the hold (dropped, they are x15 and x30), then
     # restart_imm.ps1 -Task.
     # MONTHLY RAIN OUT WHERE THE BID IS 10c OVER OUR FAIR (Jack 2026-12-26: "1,2,3", item 1):

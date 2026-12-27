@@ -1059,8 +1059,8 @@ _RAIN_LEVELS_SPEC = os.environ.get("IMM_RAIN_LEVELS", "").strip()
 # x1 on 10/09) and the
 # KXRAINS<CITY> rainstorm spans (RAINSTORM_SIZE_MULT) with them; the period
 # family (KXRAINNAPAM, RAIN_PERIOD_SIZE_MULT) was already x2. The 19-01 ET
-# halving still composes on top where it applied (dailies, weekend,
-# monthlies): x1 in those evenings.
+# halving still composes on top where it applied (dailies, weekend, and the
+# monthlies until 2026-12-27, RAIN_MONTHLY_EVENING_HALF): x1 in those evenings.
 RAIN_DAILY_SIZE_MULT = _env_float("IMM_RAIN_DAILY_SIZE_MULT", 2.0)
 for _s in os.environ.get(
         "IMM_RAIN_SERIES",
@@ -2025,6 +2025,17 @@ def quiet_daily_member(series: str) -> bool:
         QUIET_RAIN_PERIOD and rain_period_member(series))
 
 
+# MONTHLY RAIN HOLDS ITS SIZE IN THE EVENING (Jack 2026-12-27: "Yes, remove the
+# evening cut on January rain"). The KXRAIN 19-1 ET halving matched the city
+# monthlies (KXRAIN<CITY>M) by prefix and rested them at 40 a side, not 80, for
+# seven hours a day. It is the rain DAILIES' rule: the evening before a rain day
+# is informed by it, a month's total is not. True, or
+# IMM_RAIN_MONTHLY_EVENING_HALF=1, puts it back. A monthly stays a daily family
+# (DAILY_PREFIXES), so it takes no x3 quiet hours, evening x1.5 or Saturday size
+# in its place: one size at every hour. The dailies and the weekend keep it.
+RAIN_MONTHLY_EVENING_HALF = os.environ.get("IMM_RAIN_MONTHLY_EVENING_HALF", "0") == "1"
+
+
 def _hour_window_mult(series: str, now_utc: datetime) -> float:
     """The hour-of-day part of hour_size_mult(): 1.0 outside configured
     windows and for excluded series prefixes."""
@@ -2047,10 +2058,12 @@ def _hour_window_mult(series: str, now_utc: datetime) -> float:
     # day is informed by it); a November-March total has no such evening.
     # Nor has a RAIN DAY more than a day out (rain_day_far, Jack 2026-12-01):
     # it takes no daily rule at all -- no halving, the global windows below.
+    # Nor has a city's month (RAIN_MONTHLY_EVENING_HALF, 2026-12-27).
     far_day = globals().get("rain_day_far", lambda s, n: False)(series, now_utc)
     for prefix, hours in SERIES_HOUR_MULTS:
         if series.startswith(prefix) and hour in hours \
-                and not rain_period_member(series) and not far_day:
+                and not rain_period_member(series) and not far_day \
+                and (RAIN_MONTHLY_EVENING_HALF or not rain_monthly_series(series)):
             return hours[hour]
     # sports ladders / escalators: one flat value at every hour (2026-10-06)
     # -- and the NFL head-to-head family, sized as the ladders (2026-10-12)
@@ -22099,6 +22112,7 @@ _CONFIG_CODE_KNOBS = (
     "RAIN_MONTHLY_PRICE_MAX",                    # x15, 1-97c (2026-11-27)
     "RAIN_MONTHLY_FLOOR_BOOST_MAX",              # up to x30 to clear $1 (2026-11-27)
     "RAIN_MONTHLY_EVENT_CAP",                    # filled net 2,000 an event (2026-11-29)
+    "RAIN_MONTHLY_EVENING_HALF",                 # no 19-01 ET halving (2026-12-27)
     # period rain totals (2026-10-04) on the same file and gate
     "RAIN_PERIOD_ENABLE", "RAIN_PERIOD_TOL_CENTS", "RAIN_PERIOD_CAP",
     "RAIN_PERIOD_CUTOFF_FROM_CLOSE_MIN", "RAIN_PERIOD_SIZE_MULT",
@@ -25298,7 +25312,7 @@ def share_gate_reason(ticker: str, now_ts: float,
 #     A bid that far over it takes out both sides, or the bids only with
 #     RAIN_MONTHLY_ONE_SIDE (2026-10-29; 0 in the launcher since 12/26).
 # Size and band stay the rain family's (5-90c, global ladder, the KXRAIN
-# evening halving); no per-event cap of its own until 2026-11-29
+# evening halving until 2026-12-27); no per-event cap of its own until 2026-11-29
 # (RAIN_MONTHLY_EVENT_CAP). Kill switch IMM_RAIN_MONTHLY_ENABLE=0.
 RAIN_MONTHLY_ENABLE = _RAIN_MONTHLY_LIVE
 RAIN_MONTHLY_SERIES = frozenset(s.strip() for s in os.environ.get(
@@ -25336,7 +25350,7 @@ _rain_monthly_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
 # the per-market cap (150 -> 2,250) and the event cap with them
 # (applied_mention_mult; the FILLED net is capped at 2,000 an event since
 # 2026-11-29, RAIN_MONTHLY_EVENT_CAP); the 19-01 ET rain halving still
-# composes on top.
+# composed on top until 2026-12-27 (RAIN_MONTHLY_EVENING_HALF).
 # The band: these strikes quote 3-97c, screened on a 3-97 mid (series_price_
 # min / _max widen the selection screen, the placement band and the pad
 # band); the fair gate, the wet stand-aside and the boundary check are

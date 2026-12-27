@@ -12315,7 +12315,7 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 ## 2026-12-27 — January rain and snow at 80 a side, New Year's Eve rain 1-99c (Jack: "Rain in X market, or snow in X market should quote at 80 so 4x base size", "Don't wait until December settles")
 
 - **What changed:**
-  - Monthly rain x2 -> x4 (launcher: `IMM_RAIN_MONTHLY_SIZE_MULT=4`): 80 a side by day, 40 from 19:00 to 01:59 ET (the KXRAIN evening halving still applies). This ends the 11/30 hold early: it was to last until the fair accounts for El Nino, which it still does not, or December settles.
+  - Monthly rain x2 -> x4 (launcher: `IMM_RAIN_MONTHLY_SIZE_MULT=4`): 80 a side by day, 40 from 19:00 to 01:59 ET (the KXRAIN evening halving still applies; removed the same day, next entry). This ends the 11/30 hold early: it was to last until the fair accounts for El Nino, which it still does not, or December settles.
   - `IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=4` with it, so the floor boost still lifts nothing past the family size. Left at the code's x30 it would.
   - Monthly snow x2 -> x4 (`SNOW_MONTHLY_SIZE_MULT`, code): 80 a side at every hour.
   - KXRAINNYE quotes 1-99c, as KXSNOWNYE does (`RAIN_DAY_WIDE_SERIES`, code). Every other rain day keeps 5-90c.
@@ -12329,3 +12329,14 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Live after:** the code change restarts the bot by itself, which brings the snow size and the New Year's Eve band. The rain size needs the launcher restarted: `restart_imm.ps1 -Task` from an elevated PowerShell.
 - **Off:** both launcher entries back to 2 (dropped, they are x15 and x30); `IMM_SNOW_MONTHLY_SIZE_MULT=2`; `IMM_RAIN_DAY_WIDE_SERIES=""`.
 - **Tests:** test_incentive_mm `TestWxDayStopADayBefore.test_new_years_eve_rain_quotes_1_99_and_the_other_rain_days_5_90` and `test_the_rain_band_switch_puts_5_90_back` (new), `TestRainMonthlyGate.test_launcher_rests_monthly_rain_at_80_and_no_boost_past_it` (new), `TestSnowMonthlyGate` (x4).
+
+## 2026-12-27 — Monthly rain keeps 80 a side in the evening (Jack: "Yes, remove the evening cut on January rain")
+
+- **What changed:** the KXRAIN 19:00-01:59 ET halving no longer applies to the city monthlies (KXRAIN<CITY>M): `RAIN_MONTHLY_EVENING_HALF`, off, in `_hour_window_mult`. They rest 80 a side at every hour, Saturday included. It is the family's rule, so later months take it too.
+- **Why:** the halving matched them by prefix. It is the rain dailies' rule, because the evening before a rain day is informed by it; a month's total is not. The period family (KXRAINNAPAM) left it on 10/05 and the far-out rain days on 12/01.
+- **Nothing takes its place:** a monthly is still a daily family, so no x3 quiet hours, evening x1.5 or Saturday size.
+- **Unchanged:** the rain dailies and KXRAINWKND keep the halving. So do the monthlies' 10c rule, the 2,000 filled-net event cap and the $1,000 rain group cap.
+- **MODELLED on the 22:52Z 12/27 books, before the fair gate and trading losses, 269 quotable January strikes at x4:** with the cut 208 clear $1 over the program and earn $114 a day; without it 221 and $139.
+- **Not measured:** monthly rain's evening fills against its day fills. Worth a read once a few January evenings are in.
+- **Off:** `IMM_RAIN_MONTHLY_EVENING_HALF=1`.
+- **Tests:** test_incentive_mm `TestRainMonthlyGate.test_monthly_rain_holds_one_size_at_every_hour` (new); `TestRainPeriodGate` and `TestWxDayRules1201` updated.
