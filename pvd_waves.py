@@ -3174,7 +3174,8 @@ def own_bid_limit(row: "dict | None", books: dict) -> "float | None":
     if not row:
         return None
     if row["kind"] == "psp_fair":
-        return None if row.get("lo") is None else float(row["lo"])
+        lim = row.get("bid", row.get("lo"))     # (a row from before 12/26 has no "bid": it was "lo")
+        return None if lim is None else float(lim)
     bid, ask = books.get(row.get("national")) or (None, None)
     ref = ask or bid
     if not ref or row.get("buf_c") is None:

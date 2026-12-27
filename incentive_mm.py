@@ -22481,6 +22481,7 @@ _CONFIG_CODE_KNOBS = (
     "PERSON_UNWIND_MODE", "PERSON_UNWIND_FRAC",
     # the presidential state fair (2026-12-22)
     "PSP_FAIR_MODE", "PSP_TTL_SECS", "PSP_STALE_SECS", "PSP_BID_MIN_C",
+    "PSP_BID_FRAC", "PSP_BID_NOM_CAP",
     # the name bid cap across a per-state series' states (2026-11-16)
     "NAME_BID_CAP_MODE", "NAME_BID_CAP_USD",
     # heightened bait mode, dry (2026-11-13)
@@ -41282,11 +41283,19 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 #     itself asks for (a home-state favorite can win the primary and still not
 #     be the nominee).
 # The band: `lo` = the lower of the two at the BIDS, `hi` = the higher of the
-# two at the ASKS. An adding YES bid rests at most `lo`, an adding YES ask at
-# least `hi`; what closes a position may go to the band's other end (up to the
-# position). A rung past its bound is re-priced at it; the quotes otherwise
-# follow the book, so the fair is a limit, never a lead. On the 12/23 01:20Z
-# books the median band was 1.6c wide over the 140 markets.
+# two at the ASKS. An adding YES bid rests at most `bid` (below), an adding YES
+# ask at least `hi`; what closes a position may go to the band's other end (up
+# to the position). A rung past its bound is re-priced at it; the quotes
+# otherwise follow the book, so the fair is a limit, never a lead. On the 12/23
+# 01:20Z books the median band was 1.6c wide over the 140 markets.
+#
+# THE BID GOES TO THE MIDDLE (Jack 2026-12-26: "Yes", to raising the by-person
+# limit to the middle of the range; it was `lo`). `bid` = lo + PSP_BID_FRAC x
+# (hi - lo), and never over the national nominee ask x the party ask
+# (PSP_BID_NOM_CAP): the contract pays only the nominee, and where the state
+# primary is priced over the national market the plain middle was over that
+# product (12/26 23:45Z: 71 of 140). Never under `lo`. It stays at `lo` where
+# the primary has no bid or no ask: the 0c and 100c below only stand in for one.
 #
 # Fails closed: with no read, a read older than PSP_STALE_SECS, no party price
 # or no national price, the adding side rests nothing. A name with no primary
@@ -41303,6 +41312,8 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 #    IMM_PSP_FAIR=on (default) / dry (logged, nothing re-priced) / off (restart)
 #    IMM_PSP_TTL_S=60, IMM_PSP_STALE_S=300
 #    IMM_PSP_BID_MIN_C=0.1 (1 = no bid when the fair's is under 1c)
+#    IMM_PSP_BID_FRAC=0.5 (0 = bids at most the low end, as before 12/26)
+#    IMM_PSP_BID_NOM_CAP=1 (0 = the plain middle)
 PSP_FAIR_MODE = os.environ.get("IMM_PSP_FAIR", "on").strip().lower()
 if PSP_FAIR_MODE not in ("on", "dry", "off"):
     PSP_FAIR_MODE = "on"
@@ -41316,6 +41327,9 @@ PSP_STALE_SECS = max(60.0, _env_float("IMM_PSP_STALE_S", 300.0))
 # (YES cents) the lowest bid the fair re-prices to, on the 0.1c grid; 1 = a
 # fair bid under 1c rests nothing, as on 12/22 before Jack's "under 1c is fine"
 PSP_BID_MIN_C = _env_float("IMM_PSP_BID_MIN_C", 0.1)
+# how far up the band an adding bid may rest (0 = its low end, 1 = its high end)
+PSP_BID_FRAC = min(1.0, max(0.0, _env_float("IMM_PSP_BID_FRAC", 0.5)))
+PSP_BID_NOM_CAP = os.environ.get("IMM_PSP_BID_NOM_CAP", "1").strip() != "0"
 PSP_NAMES_TTL_SECS = 6 * 3600.0
 PSP_OWN_BOOKS_MAX = 20            # source books read a pass where our order is the whole touch
 _PSP_TICKER_RE = re.compile(r"^KXPRESSTATEPERSON-([A-Z]{2})-(\d{2})-([A-Z]+)$")
@@ -41376,10 +41390,11 @@ def psp_sources(ref: dict) -> List[str]:
 def psp_band(ticker: str, ref: dict, px: Dict[str, Tuple[Optional[float], Optional[float]]]
              ) -> dict:
     """THE PRESIDENTIAL STATE FAIR of one market: {"lo", "hi" (YES cents; None =
-    that side rests nothing new), "why" (when either is None), "party", "src"
-    (each source's name -> (its bid, ask))}. `px`: ticker -> (YES bid, YES ask)
-    in cents, None for a side with no price."""
-    out: dict = {"lo": None, "hi": None, "why": "", "party": None, "src": {}}
+    that side rests nothing new), "bid" (the most an adding bid may rest at, THE
+    BID GOES TO THE MIDDLE; None with `lo`), "why" (when either is None),
+    "party", "src" (each source's name -> (its bid, ask))}. `px`: ticker -> (YES
+    bid, YES ask) in cents, None for a side with no price."""
+    out: dict = {"lo": None, "hi": None, "bid": None, "why": "", "party": None, "src": {}}
     parts = psp_parts(ticker)
     key = ((ref or {}).get("names") or {}).get(parts[1]) if parts else None
     if not key:
@@ -41404,6 +41419,12 @@ def psp_band(ticker: str, ref: dict, px: Dict[str, Tuple[Optional[float], Option
         out["lo"] = round(min(bids) * pty[0] / 100.0, 4)
     if pty[1] is not None and None not in asks:
         out["hi"] = round(max(asks) * pty[1] / 100.0, 4)
+    out["bid"] = out["lo"]
+    if out["lo"] is not None and out["hi"] is not None and (prim is None or None not in prim):
+        top = out["lo"] + PSP_BID_FRAC * (out["hi"] - out["lo"])
+        if PSP_BID_NOM_CAP:
+            top = min(top, nat[1] * pty[1] / 100.0)
+        out["bid"] = round(max(out["lo"], top), 4)
     if out["lo"] is None or out["hi"] is None:
         out["why"] = "a source has no " + " or ".join(
             n for n, v in (("bid", out["lo"]), ("ask", out["hi"])) if v is None)
@@ -41424,9 +41445,9 @@ def psp_bid_at(q: "Quote", bound: float) -> Optional["Quote"]:
 
 
 def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[float],
-                     own_pos: float = 0.0) -> List["Quote"]:
+                     own_pos: float = 0.0, bid: Optional[float] = None) -> List["Quote"]:
     """THE PRESIDENTIAL STATE FAIR on one market's rungs: a YES bid rests at
-    most `lo` and a YES ask at least `hi`, re-priced at the bound
+    most `bid` (None = `lo`) and a YES ask at least `hi`, re-priced at the bound
     (psp_bid_at, pvd_clamp_at); None = that side adds nothing. The contracts that close
     `own_pos` (best price first) may go to the band's other end instead, and
     keep their price where that end is unknown. Rungs landing on one price
@@ -41448,7 +41469,7 @@ def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[fl
 
     pos = float(own_pos or 0.0)
     for side, bound, far, left in (
-            ("bid", lo, hi, int(math.floor(max(0.0, -pos) + 1e-9))),
+            ("bid", lo if bid is None else bid, hi, int(math.floor(max(0.0, -pos) + 1e-9))),
             ("ask", hi, lo, int(math.floor(max(0.0, pos) + 1e-9)))):
         sgn = 1.0 if side == "bid" else -1.0
         for q in sorted((q for q in quotes if q.book_side == side),
@@ -55868,11 +55889,11 @@ class IncentiveMarketMaker:
                                             or parts[0] not in self._psp_ref["states"]):
                 self._psp_missing = True
             if not self._psp_px_at or now_ts - self._psp_px_at > PSP_STALE_SECS:
-                band = {"lo": None, "hi": None, "why": "no fresh read of its prices",
-                        "party": None, "src": {}}
+                band = {"lo": None, "hi": None, "bid": None,
+                        "why": "no fresh read of its prices", "party": None, "src": {}}
             else:
                 band = psp_band(t, self._psp_ref, self._psp_px)
-            out = psp_clamp_quotes(mq, band["lo"], band["hi"], own_pos)
+            out = psp_clamp_quotes(mq, band["lo"], band["hi"], own_pos, bid=band["bid"])
             self._psp_note(t, mq, out, band, own_pos)
             if band["why"]:
                 self._gskip(t, "psp_fair", lambda: dict(
@@ -55906,10 +55927,11 @@ class IncentiveMarketMaker:
 
         def show(rs):
             return ", ".join(f"{s} {n:,} @ {p:g}c" for s, p, n in rs) or "nothing"
-        lo, hi = band["lo"], band["hi"]
+        lo, hi, top = band["lo"], band["hi"], band["bid"]
         log(f"{self.tag} presidential state fair{tag} {t}: {show(b)} -> {show(a)} (bid <= "
-            + (f"{lo:.2f}c" if lo is not None else "none") + ", ask >= "
+            + (f"{top:.2f}c" if top is not None else "none") + ", ask >= "
             + (f"{hi:.2f}c" if hi is not None else "none")
+            + (f"; low end {lo:.2f}c" if top is not None and top > lo else "")
             + (f"; {band['why']}" if band["why"] else "")
             + "".join(f"; {k} {'-' if v[0] is None else format(v[0], 'g')}/"
                       f"{'-' if v[1] is None else format(v[1], 'g')}"
@@ -55917,7 +55939,7 @@ class IncentiveMarketMaker:
             + f"; position {float(own_pos or 0):+.0f})")
         self._sink("psp_fair", {
             "ts": round(time.time(), 3), "mode": PSP_FAIR_MODE, "ticker": t, "lo": lo, "hi": hi,
-            "why": band["why"], "party": band["party"], "src": band["src"],
+            "bid": top, "why": band["why"], "party": band["party"], "src": band["src"],
             "from": b, "to": a, "own_pos": own_pos})
 
     # ---- national nominee floor (2026-11-16, NATNOM_FLOOR_MODE) --------------
@@ -64309,8 +64331,8 @@ class IncentiveMarketMaker:
             if p_unw:
                 mq = [q for q in mq if q.book_side != "ask"]
             # THE PRESIDENTIAL STATE FAIR (PSP_FAIR_MODE): a KXPRESSTATEPERSON bid
-            # rests at most, an ask at least, the person's chance (state primary,
-            # national nominee) x their party's chance in the state
+            # rests at most the middle, an ask at least the top, of the person's
+            # chance (state primary, national nominee) x their party's in the state
             mq = self._psp_fair(t, meta, mq, now_ts, own_pos)
             # GOODREADS CHEAP-ASK BLOCK (GOODREADS_CHEAP_ASK_MODE): no KXGOODREADS
             # YES ask at 10c or under (a side tying up 90c+) rests, but the close
@@ -69961,9 +69983,11 @@ class IncentiveMarketMaker:
                + ("; INERT: IMM_CORR_GROUPS=off" if CORR_GROUPS_MODE == "off" else "")
                if PERSON_UNWIND_MODE != "off" else "off (IMM_PERSON_UNWIND=off)"))
         log(f"presidential state fair (2026-12-22): {PSP_FAIR_MODE}"
-            + (f" -- a {PSP_SERIES} YES bid rests at most the lower, a YES ask at least the "
-               f"higher, of the person's state primary and national nominee prices x their "
-               f"party's price in the state (read every {PSP_TTL_SECS:g}s, nothing new rests "
+            + (f" -- a {PSP_SERIES} YES ask rests at least the higher of the person's state "
+               f"primary and national nominee prices x their party's price in the state, a YES "
+               f"bid at most {PSP_BID_FRAC:.0%} of the way there from the lower"
+               + (" and never over the nominee's ask x the party's" if PSP_BID_NOM_CAP else "")
+               + f" (read every {PSP_TTL_SECS:g}s, nothing new rests "
                f"on a read over {PSP_STALE_SECS:g}s old); a close may go to the other end; "
                f"a fair bid under 1c rests down to {PSP_BID_MIN_C:g}c"
                + ("" if PSP_FAIR_MODE == "on" else " (dry: logged, nothing re-priced)")

@@ -11913,6 +11913,19 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
 
+## 2026-12-26 — By-person presidential bids go to the middle of the fair, never over nominee x party (Jack: "Yes", to raising the by-person limit to the middle of the range)
+
+- **The rule now** (`psp_band`'s `bid`, `psp_clamp_quotes(bid=)`): an adding YES bid on KXPRESSTATEPERSON rests at most lo + `PSP_BID_FRAC` (0.5) x (hi - lo). It was `lo`.
+- **Two limits on it, both tighter than the plain middle:**
+  - never over the national nominee ask x the party ask (`PSP_BID_NOM_CAP`): the contract pays only the nominee. It binds on 71 of 140 markets on the 12/26 23:45Z prices;
+  - it stays at `lo` where the primary has no bid or no ask (the fair's 0c and 100c are stand-ins).
+- **Never under `lo`,** so no market's limit falls.
+- **Unchanged:** asks (at least `hi`), what a close may pay (the band's other end), the stale and missing-price stand-asides, the $2,500 market cap, the $150k name cap, the $7,500 person cap, every breaker.
+- **What it does on those books:** 9 of the 117 dark markets quote again (16 with the plain middle), and the 23 already quoting may bid 0.3c to 3.0c higher. The rewards end 12/27 05:00Z; nothing more happens until Kalshi renews them.
+- **The dark check** (`pvd_waves.own_bid_limit`) reads the sink's new `bid`, or `lo` on an older row.
+- **Back:** `IMM_PSP_BID_FRAC=0` and a restart. `IMM_PSP_BID_NOM_CAP=0` = the plain middle.
+- **Tests:** test_incentive_mm `TestPresidentialStateFair` (`test_an_adding_bid_goes_to_the_middle`, `test_the_sink_row_says_the_bid_bound` new; four changed), test_pvd_waves `test_a_market_our_own_bid_limit_prices_out_says_so`.
+
 ## 2026-12-26 — Asks at 1c rest again on waves listed from 1c (Jack: "Drop the 1c ask, keep the 10c ask")
 
 - A loser's ask (last trade 10c or under) had a 2c floor on every wave since 11/04 ("dont quote 1c"). It now goes down to the market's own band edge, never under 1c (`pvd_decided_min`, in the side guard and the placement fallback; `pvd_scan.py` judges it the same way).
