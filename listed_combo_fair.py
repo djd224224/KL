@@ -181,12 +181,14 @@ EVENTS: Dict[str, dict] = {
     },
     # French president 2027 (Le Pen) x EUR/USD's change from 4 PM ET Fri Apr 16 to 10 AM ET Mon
     # May 3, 2027 (Pyth, 16.75 days): EUR/USD ~7.5%/yr -> 1.6% over the window, 1.8% with the
-    # vote (1.4-2.4). Link: a Le Pen win ~1.5 points weaker for the euro (0 to -3).
+    # vote (1.4-2.4). Link: a Le Pen win ~1.5 points weaker for the euro (0 to -3). The vote moved
+    # up a week on 2026-12-23 (first round Apr 11, runoff Apr 25): the window holds the runoff
+    # alone, and the first round, before it opens, is where the pair stops quoting.
     "KXLEPENEURCOMBO-27JUN": {
         "binary": {"label": "French president", "yes": "Marine Le Pen",
                    "outcomes": {"Marine Le Pen": ("KXFRENCHPRES-27-MLEP", True),
                                 "Not Marine Le Pen": ("KXFRENCHPRES-27-MLEP", False)},
-                   "decides": "2027-04-18T06:00:00Z"},
+                   "decides": "2027-04-11T06:00:00Z"},
         "number": {"label": "EUR/USD change", "model": "normal",
                    "mean": 0.0, "mean_band": (-0.5, 0.5), "sd": 1.8, "sd_band": (1.4, 2.4),
                    "decides": "2027-04-16T20:00:00Z"},
