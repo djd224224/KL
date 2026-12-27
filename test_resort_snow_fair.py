@@ -441,6 +441,33 @@ class TestWriter(unittest.TestCase):
         self.assertEqual(len(maps), 1)
         self.assertEqual(infos[1]["fit"]["scale"], 3.1)
 
+    def test_books_with_no_median_are_a_state_said_once_not_an_error_every_write(self):
+        # R-261226-04: KXALTASNOW-26DEC, two usable books both under 50%, logged an error every
+        # 10 minutes. No fair is right; the error line was not.
+        ev = "KXALTASNOW-26DEC"
+        info = {"series": "KXALTASNOW", "code": "KXALTASNOW", "place": "Alta Ski Area",
+                "start": "2026-12-01", "end": "2026-12-31",
+                "strikes": {f"{ev}-90": 90.0, f"{ev}-100": 100.0, f"{ev}-110": 110.0},
+                "books": {f"{ev}-90": [38, 46], f"{ev}-100": [3, 8]}}
+        spec = {"place": "Alta Ski Area", "tz": "US/Mountain", "iem": "SLC", "net": "UT_ASOS",
+                "proxy": "ALTA", "acis": "420072", "auto": True}
+        said = []
+        kw = dict(events={ev: info}, obs_fn=self.obs(False), map_fn=lambda c, p, n: dict(spec))
+        with mock.patch.object(rmf, "period_history", return_value=history()),                 mock.patch.object(rsf, "recent_reports", return_value={}),                 mock.patch.object(rsf, "_log", side_effect=said.append):
+            for i in range(3):
+                self.assertEqual(rsf.write_fair_file(self.path, now=NOW + timedelta(minutes=10 * i), **kw), (0, 1))
+            lines = [s for s in said if ev in s]
+            self.assertEqual(lines, [f"{ev}: no fair yet -- no usable book straddles 50% to fit the scale on"])
+            d = self._read()
+            self.assertEqual((d["missing"], d["markets"], d["event_state"][ev]["error"]), ([ev], {}, "no fair"))
+            self.assertIn("straddles 50%", d["event_state"][ev]["why"])
+            # anything else that breaks is still an error, every time
+            said.clear()
+            for i in range(2):
+                rsf.write_fair_file(self.path, now=NOW + timedelta(hours=1, minutes=10 * i),
+                                    fair_fn=mock.Mock(side_effect=KeyError("tz")), **kw)
+            self.assertEqual([s for s in said if ev in s], [f"! {ev}: KeyError: 'tz'"] * 2)
+
     def test_an_unmapped_resort_is_listed_and_retried_after_six_hours(self):
         ev = "KXWHISTLERSNOW-24DEC26"
         events = {ev: {"series": "KXWHISTLERSNOW", "code": "KXWHISTLERSNOW",

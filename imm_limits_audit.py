@@ -69,6 +69,22 @@ on that person, so a mark the bot left on hides nothing. The asks stay under clo
 short is judged as ever, and every other rule reads the market as before. Each run's row
 names the people ("person_unwind") and the longs it left alone (cover "person_unwind_long").
 
+THE BOT'S OWN REASON (review R-261226-02; Jack 2026-12-27: "Do 1-5"). The candidate buy-back
+emailed as a breach because the bot had an exemption this audit was never taught. The bot now
+names each order it rests past a standing limit in limit_exemptions.json (market, rule, side,
+reason, its position; incentive_mm._limit_exempt), and before a finding counts as a breach
+this reads it. A fresh record (file and row under BOT_EXEMPT_MAX_S old) on the same market,
+rule and side, at the account's own position (within BOT_EXEMPT_POS_TOL), makes the finding
+a bot_exempt WARNING that names the reason: in the run's row, never in an email. A reason
+this audit judges itself (AUDIT_JUDGED: the candidate unwind above, which also asks the
+account's own net) stays a breach, and its line says what the bot gave: the bot's word never
+loosens a test made here. A missing, stale or unreadable file exempts nothing. The bot records
+under waves_unwind only today; every other rule reads as before.
+IMM_LIMITS_AUDIT_READ_BOT_REASON=0 turns it off.
+And a breach email under a rule whose bot code is pinned (BOT_RULE_CODE) says whether that
+code still reads as it did when this audit was last matched to it: if it changed, suspect the
+audit first. TestBotSourceDrift fails on such a change, so the two are re-read together.
+
 THE KEPT-RUNG BAND. The bot keeps a resting rung while its size is within ATREF_COUNT_TOL
 (0.2) of the size it now wants (diff_orders, atref ladder) and replaces it at its TTL
 refresh (ORDER_REFRESH_SECS: 1500 s live), so a list that cuts a side leaves the bigger
@@ -277,6 +293,7 @@ import argparse
 import ast
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -284,6 +301,7 @@ import re
 import subprocess
 import sys
 import time
+import tokenize
 import traceback
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -305,6 +323,16 @@ CA_TRIAL_FILE = "ca_cheap_trial.json"        # incentive_mm.CA_TRIAL_FILE (the f
 LS_TRIAL_FILE = "longshot_trial.json"        # incentive_mm.LS_TRIAL_FILE (the longshot trial)
 CORR_STATUS_FILE = "corr_groups.json"        # incentive_mm.CORR_STATUS_FILE (THE CANDIDATE UNWIND)
 PERSON_UNWIND_MAX_S = 1800.0                 # (written every 5 min and on a change; pvd_wave_tune's bound)
+LIMIT_EXEMPT_FILE = "limit_exemptions.json"  # incentive_mm.LIMIT_EXEMPT_FILE (THE BOT'S OWN REASON)
+BOT_EXEMPT_MAX_S = 900.0                     # (written every 60 s while a row stands)
+BOT_EXEMPT_POS_TOL = (50.0, 0.20)            # contracts, or this fraction of the position
+AUDIT_JUDGED = frozenset({"candidate unwind"})        # the reasons evaluate() tests itself
+# the bot's functions a rule here restates -> their code's fingerprint (bot_code_print) when
+# the two were last read together
+BOT_RULE_CODE: Dict[str, Dict[str, str]] = {
+    "waves_unwind": {"_waves_switch_covers": "e743df89e0a8", "_wave_after_switch": "cdaa1a7fa672",
+                     "_person_unwinding": "fd792410c2c3"},
+}
 # incentive_mm._CORR_PERSON: the series whose markets are one person's
 PERSON_SERIES = frozenset({"KXDPRESPRIMARY", "KXRPRESPRIMARY", "KXDPRESDELEGATE", "KXRPRESDELEGATE",
                            "KXPRESNOMD", "KXPRESNOMR", "KXPRESPERSON", "KXPRESSTATEPERSON"})
@@ -573,6 +601,45 @@ def read_bot_source(path: Optional[str] = None) -> Optional[str]:
             return fh.read()
     except OSError:
         return None
+
+
+def bot_code_print(source: str, name: str) -> Optional[str]:
+    """A fingerprint of one bot method's code, its comments, docstring and layout left out;
+    None when the source has no such method."""
+    m = re.search(r"^    def " + re.escape(name) + r"\(.*?(?=^ {0,4}\S|\Z)", source, re.M | re.S)
+    if m is None:
+        return None
+    skip = (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT,
+            tokenize.ENDMARKER)
+    out: List[str] = []
+    fresh = False                            # at the start of a statement: a string is a docstring
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO("if 1:\n" + m.group(0)).readline):
+            if tok.type in skip:
+                fresh = fresh or tok.type in (tokenize.NEWLINE, tokenize.INDENT)
+                continue
+            if not (fresh and tok.type == tokenize.STRING):
+                out.append(tok.string)
+            fresh = False
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    return hashlib.sha1("\n".join(out).encode("utf-8")).hexdigest()[:12]
+
+
+def bot_code_notes(rules: Iterable[str], source: Optional[str]) -> List[str]:
+    """THE BOT'S OWN REASON: for each pinned rule in `rules`, whether the bot's code for it
+    still reads as when this audit was last matched to it. Never raises."""
+    notes = []
+    for rule in sorted(set(rules) & set(BOT_RULE_CODE)):
+        pins = BOT_RULE_CODE[rule]
+        if source is None:
+            notes.append(f"{rule}: the bot's code could not be read, so whether it changed is unknown")
+            continue
+        moved = [n for n, h in sorted(pins.items()) if bot_code_print(source, n) != h]
+        notes.append(f"{rule}: the bot's code for this rule CHANGED since the audit was last matched "
+                     f"to it ({', '.join(moved)}): suspect the audit first" if moved else
+                     f"{rule}: the bot's code for this rule is as the audit last matched it")
+    return notes
 
 
 def unwind_full_knob(code: Dict[str, str], record: Dict[str, str],
@@ -911,6 +978,28 @@ def load_person_unwind(path: str, now_ts: float) -> frozenset:
         return frozenset()
 
 
+def load_bot_exempt(path: str, now_ts: float) -> Dict[Tuple[str, str, str], dict]:
+    """THE BOT'S OWN REASON: (ticker, rule, side) -> the bot's fresh record; empty when the
+    file is missing, unreadable or stale, or the switch is off. Never raises."""
+    if os.environ.get("IMM_LIMITS_AUDIT_READ_BOT_REASON", "1").strip() == "0":
+        return {}
+    try:
+        doc = _load_json(path) or {}
+        at = parse_iso_utc(doc.get("generated_at"))
+        if at is None or now_ts - at.timestamp() > BOT_EXEMPT_MAX_S:
+            return {}
+        out = {}
+        for r in doc.get("exempt") or []:
+            made = parse_iso_utc(r.get("at"))
+            if made is None or now_ts - made.timestamp() > BOT_EXEMPT_MAX_S or not r.get("why"):
+                continue
+            out[(str(r["ticker"]), str(r["rule"]), str(r["side"]))] = {
+                "why": str(r["why"])[:120], "pos": float(r["pos"]), "at": str(r["at"])}
+        return out
+    except (FileReadError, AttributeError, KeyError, TypeError, ValueError):
+        return {}
+
+
 def _cheap_key(e: Any) -> Optional[tuple]:
     return tuple(e.get(x) for x in CHEAP_KEYS) if isinstance(e, dict) else None
 
@@ -1014,6 +1103,7 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
     return {"switches": sw, "waves": waves, "skipped": skipped, "cheap": cheap,
             "cheap_bad": cheap_bad, "stops": stops, "crypto_stops": cstops,
             "person_unwind": load_person_unwind(os.path.join(sd, CORR_STATUS_FILE), now_ts),
+            "bot_exempt": load_bot_exempt(os.path.join(sd, LIMIT_EXEMPT_FILE), now_ts),
             "cheap_race": os.environ.get("IMM_LIMITS_AUDIT_CHEAP_RACE", "1").strip() != "0"}
 
 
@@ -1373,6 +1463,31 @@ def closure_split(breaches: List[dict], paused: Optional[set]) -> Tuple[List[dic
     return keep, out
 
 
+def bot_exempt_split(breaches: List[dict], exempt: Dict[Tuple[str, str, str], dict]
+                     ) -> Tuple[List[dict], List[dict]]:
+    """THE BOT'S OWN REASON: (the breaches that stand, the bot_exempt warnings)."""
+    keep: List[dict] = []
+    out: List[dict] = []
+    for f in breaches:
+        r = exempt.get((f["ticker"], f["rule"], f["side"]))
+        if r is None:
+            keep.append(f)
+            continue
+        off = abs(r["pos"] - f["pos"])
+        said = f"the bot's own record: {r['why']}, holding {r['pos']:g}, at {r['at']}"
+        if r["why"] in AUDIT_JUDGED:
+            keep.append(dict(f, bot_reason=r["why"], detail=(
+                f"{f['detail']} -- {said}; this audit tests that reason itself, and it did not hold")))
+        elif off > max(BOT_EXEMPT_POS_TOL[0], BOT_EXEMPT_POS_TOL[1] * abs(f["pos"])):
+            keep.append(dict(f, bot_reason=r["why"], detail=(
+                f"{f['detail']} -- {said}, but the account holds {f['pos']:g}")))
+        else:
+            out.append(dict(f, key="bot_exempt|" + f["key"], rule="bot_exempt",
+                            exempt_rule=f["rule"], bot_reason=r["why"],
+                            detail=f"{f['detail']} -- exempt by {said}"))
+    return keep, out
+
+
 def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List[dict],
              positions: Dict[str, float], tol: float = 1.0,
              write_grace: float = 0.0) -> Tuple[List[dict], List[dict], dict]:
@@ -1702,8 +1817,10 @@ def _count(rows: Iterable[dict]) -> Dict[str, int]:
     return dict(sorted(c.items()))
 
 
-def alert_text(newly: List[dict], open_confirmed: List[dict]) -> Tuple[str, str, str]:
-    """(text <= 900 chars, subject, body) for newly confirmed breaches."""
+def alert_text(newly: List[dict], open_confirmed: List[dict],
+               code_notes: Iterable[str] = ()) -> Tuple[str, str, str]:
+    """(text <= 900 chars, subject, body) for newly confirmed breaches; `code_notes` =
+    bot_code_notes for their rules."""
     tk = sorted({r["ticker"] for r in newly})
     by = _count(newly)
     head = (f"IMM LIMITS: {len(newly)} breach{'es' if len(newly) != 1 else ''} confirmed on "
@@ -1729,6 +1846,8 @@ def alert_text(newly: List[dict], open_confirmed: List[dict]) -> Tuple[str, str,
                     + (f"; confirmed by day: seen {r.get('day_n')} times today, at "
                        + ", ".join(r.get("day_at") or []) + " ET"
                        if r.get("confirm_path") == "day" else ""))
+    if code_notes:
+        body += [""] + [f"Audit or bot? {n}" for n in code_notes]
     others = [r for r in open_confirmed if r["key"] not in {n['key'] for n in newly}]
     if others:
         body += ["", f"Still open from earlier alerts: {len(others)} ("
@@ -1774,7 +1893,7 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                            "bot_config": (meta or {}).get("run_id"),
                            "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record},
                            "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]},
-                           "person_unwind": [],
+                           "person_unwind": [], "bot_exempt": [],
                            "usd_basis": {"on": bool(k["usd_basis"] and k["usd_cap"] > 0),
                                          "cap": k["usd_cap"], "series": len(k["usd_cap_series"])}}
     err = None
@@ -1783,6 +1902,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     try:
         cfg = read_config(sd, k, now)
         row["person_unwind"] = sorted(cfg["person_unwind"])      # THE CANDIDATE UNWIND
+        row["bot_exempt"] = [dict(r, ticker=t, rule=rule, side=side)       # THE BOT'S OWN REASON
+                             for (t, rule, side), r in sorted(cfg["bot_exempt"].items())][:50]
         get = with_deadline(get or kalshi_getter(), args.deadline_secs)
         orders, t1, unparsed = read_orders(get)
         positions, t2 = read_positions(get)
@@ -1793,8 +1914,9 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         stage = "check"
         breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol,
                                           write_grace=args.write_grace_secs)
+        breaches, exempt = bot_exempt_split(breaches, cfg["bot_exempt"])
         breaches, closed = closure_split(breaches, paused)
-        warns = closed + warns
+        warns = closed + exempt + warns
     except Exception as e:  # noqa: BLE001 -- a read or the check failed: say so, keep the open set
         err = f"{stage}: {type(e).__name__}: {str(e)[:300]}"
     if err is not None:
@@ -1857,7 +1979,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                                if int(e.get("n", 0)) >= 2 and not e.get("confirmed")))
     alerted = 0
     if newly and args.alert:
-        text, subject, body = alert_text(newly, confirmed)
+        text, subject, body = alert_text(newly, confirmed, bot_code_notes(
+            (r["rule"] for r in newly), read_bot_source()))
         alerted = sender(text, subject, body, args.text) or 0
         for r in newly:
             if alerted:     # the email failed: not marked sent, so the next run confirms and sends again

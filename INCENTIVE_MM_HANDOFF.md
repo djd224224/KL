@@ -12242,6 +12242,23 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Off:** `IMM_RECON_CREDIT_PULL=0` in the task's command.
 - **Tests:** test_imm_reward_recon `TestCreditPull`, `TestRecentPay`, `TestCompressedCycleLogs` (4 new); test_imm_review `ScorecardTests` (2 new); test_imm_health_alert and test_payout_floor_watch (changed bars).
 
+## 2026-12-27 — Six items from the 12/26 daily review (Jack: "Do 1-5. Why API keys per bot? Decline KXACTBLUETOP")
+
+- **French election dates (R-261226-03):** the first round moved from April 18 to April 11, 2027, the runoff from May 2 to April 25 (Élysée, 2026-12-23: LCP, France 24; the decree calling the vote is due by January 31). `KXFRENCHPRES-27*` and `KXFRPRES1R*-27*` stand down at April 11 00:00 Paris. The eight rows of `run-logs/incentive-mm/election_dates_extra.json` were changed the same day. Some overseas territories vote on April 10.
+- **The limits audit reads the bot's own reason (R-261226-02):**
+  - The plan said to read it from `cycle_log` or `guard_skips`. Neither carries one, so the bot now writes `run-logs/incentive-mm/limit_exemptions.json`: market, rule, side, reason, its position. Written on a change and every 60 s while a row stands; no file means nothing was ever exempt.
+  - `imm_limits_audit.py` reads it before a finding counts as a breach. A fresh row (under 15 min) at the account's own position makes the finding a `bot_exempt` warning in the run's row, never an email.
+  - The candidate unwind is still judged by the audit's own test (`AUDIT_JUDGED`): the bot's word never loosens it.
+  - Only `waves_unwind` is recorded today, by `_waves_switch_covers`. Its code and two helpers are pinned in `BOT_RULE_CODE`: change them and `test_the_pinned_rule_code` fails until the audit is re-read. A breach email says whether that code moved ("Audit or bot?").
+  - It would not have caught the 12/21 false alarm (a dollar cap read against a contract cap; fixed by 913a181).
+  - **Off:** `IMM_LIMITS_AUDIT_READ_BOT_REASON=0` in the audit's task.
+- **Resort snow fair (R-261226-04):** a market with no median yet (Alta's December market) is logged once as a state. It raised an error on every write, every 10 minutes. It still has no fair.
+- **The review runs the day's commit tests first (R-261226-10):** before the heavy sections, with one retry for a run refused for memory. Any still not run raise the P2 flag `ops:commit-tests-not-run-<day>`. **Off:** `IMM_REVIEW_COMMIT_TESTS_FIRST=0`.
+- **Nights list (R-261225-08, R-261224-05):** KXRIVNA and KXLOCALLAW are out of `IMM_ASTEST_MLB_SERIES`. Held positions ride to settlement. Launcher change: task-level restart.
+- **KXACTBLUETOP is not enrolled and not offered again.** `imm_ideas.stop_facts` now also reads "decline" as a decision in a commit subject.
+- **Also:** `precip_pull_test_off.txt` (12/24) was in neither list of `imm_sibling.py`, so `test_imm_sibling` failed on main. It is an input file.
+- **Tests:** test_incentive_mm, test_imm_limits_audit, test_imm_sibling, test_resort_snow_fair, test_imm_review, test_imm_ideas, test_imm_unquoted, test_listed_combo_fair, test_restart_imm.
+
 ## 2026-12-27 — Headline PCE, year over year, has a fair (Jack: "Yes", to "Should I build the PCE fair now, so it's ready if Kalshi renews?")
 
 - **Nothing quotes yet.** On 12/27 Kalshi had no PCE program, active or upcoming. When one starts, KXPCEHEADYOY markets come in on their own.

@@ -4303,7 +4303,8 @@ def classify_signatures(db: dict, day: date) -> dict:
             "new_groups_n": len(new_groups), "spikes": spikes[:15], "top": top[:30], "gone": gone[:15]}
 
 
-def sec_system(day: date, bootstrap_days: int = 14) -> dict:
+def sec_system(day: date, bootstrap_days: int = 14, reruns: Optional[dict] = None) -> dict:
+    """`reruns`: commit_test_pass's result when collect already ran it; None = run it here."""
     out: dict = {}
     iso = day.isoformat()
     sig_db = _load_json(os.path.join(REVIEW_DIR, "error_signatures.json"), {}) or {}
@@ -4342,14 +4343,7 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
         out["clock_sweep"] = clock_sweep_status()
     except Exception as e:      # never fail the system section over it
         out["clock_sweep"] = {"present": False, "error": f"{type(e).__name__}: {e}"}
-    try:            # what the sweep called red, run again at main this morning (R-261214-05)
-        out["clock_sweep_rerun"] = clock_sweep_rerun(day)
-    except Exception as e:      # never fail the system section over it: the flags stay as the report has them
-        out["clock_sweep_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
-    try:            # and the tests of the files the day's commits changed (R-261220-11)
-        out["touched_rerun"] = touched_rerun(day, tuple((out["clock_sweep_rerun"].get("modules") or {})))
-    except Exception as e:      # never fail the system section over it
-        out["touched_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
+    out.update(commit_test_pass(day) if reruns is None else reruns)
     try:
         out["remote_control"] = remote_control_status()
     except Exception as e:      # never fail the system section over it
@@ -11023,7 +11017,7 @@ def clock_sweep_rerun(day: date, rep: Optional[dict] = None, now: Optional[float
 # test_incentive_mm is left out (its run is far past the budget, and every bot landing runs it),
 # and so is a module the re-run above already ran. A module that fails is a section 0 flag
 # under its own name, so a red that stays red keeps one fingerprint; a timeout or a module not
-# run is only said in section 6. IMM_REVIEW_RERUN_TOUCHED=0 turns it off.
+# run is only said in section 6 (one refused for memory is flagged: commit_test_pass below). IMM_REVIEW_RERUN_TOUCHED=0 turns it off.
 TOUCHED_MAX_MODULES = 3
 TOUCHED_BUDGET_S = 300.0
 TOUCHED_NO_CAP = 200
@@ -11083,6 +11077,76 @@ def touched_rerun(day: date, done: Tuple[str, ...] = ()) -> dict:
     mods = touched_test_modules(sec_changes_commits(day), done, _sweep_red_modules() if secs else None)
     cap = TOUCHED_NO_CAP if secs else TOUCHED_MAX_MODULES
     return _bomb_rerun_run(day, mods, cap, secs or TOUCHED_BUDGET_S, True) if mods else {}
+
+
+def commit_test_pass(day: date) -> dict:
+    """system.clock_sweep_rerun and system.touched_rerun; neither ever raises."""
+    out: dict = {}
+    try:            # what the sweep called red, run again at main this morning (R-261214-05)
+        out["clock_sweep_rerun"] = clock_sweep_rerun(day)
+    except Exception as e:      # the flags stay as the report has them
+        out["clock_sweep_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
+    try:            # and the tests of the files the day's commits changed (R-261220-11)
+        out["touched_rerun"] = touched_rerun(day, tuple((out["clock_sweep_rerun"].get("modules") or {})))
+    except Exception as e:
+        out["touched_rerun"] = {"error": f"{type(e).__name__}: {e}", "modules": {}, "not_run": {}}
+    return out
+
+
+# THE TESTS RUN WHILE THE BOX STILL HAS THE MEMORY (R-261226-10; Jack 2026-12-27: "Do 1-5"). On
+# 12/26 none of the day's 42 modules ran: 566 MB free, under the sweep's 600 MB floor, by the time
+# the system section came round. So collect runs them before its heavy sections, tries once more at
+# the end the ones refused for memory, and a refusal that stands is a section 0 flag.
+# IMM_REVIEW_COMMIT_TESTS_FIRST=0 = inside the system section again, no second try.
+RAM_REFUSED = "MB of RAM free"
+
+
+def _commit_tests_first() -> bool:
+    return os.environ.get("IMM_REVIEW_COMMIT_TESTS_FIRST", "1").strip() != "0"
+
+
+def ram_refused(rr: Optional[dict]) -> List[str]:
+    """The modules a re-run left out for want of memory, in the order it would have run them."""
+    return [m for m, why in ((rr or {}).get("not_run") or {}).items() if RAM_REFUSED in str(why)]
+
+
+def retry_ram_refused(day: date, sy: dict) -> None:
+    """One more try, in place, at the modules both passes left out for want of memory."""
+    secs = _touched_budget()
+    touched_args = (TOUCHED_NO_CAP if secs else TOUCHED_MAX_MODULES, secs or TOUCHED_BUDGET_S, True)
+    for key, args in (("clock_sweep_rerun", ()), ("touched_rerun", touched_args)):
+        old = sy.get(key)
+        mods = ram_refused(old)
+        if key == "touched_rerun":      # one the sweep's own retry just ran is not run twice
+            ran = (sy.get("clock_sweep_rerun") or {}).get("modules") or {}
+            for m in [m for m in mods if m in ran]:
+                mods.remove(m)
+                old["not_run"].pop(m)
+        if not mods:
+            continue
+        try:
+            new = _bomb_rerun_run(day, mods, *args)
+        except Exception as e:      # the first pass's refusal stands
+            old["retry_error"] = f"{type(e).__name__}: {e}"[:300]
+            continue
+        kept = {m: why for m, why in old["not_run"].items() if m not in mods}
+        sy[key] = dict(new, modules={**(old.get("modules") or {}), **(new.get("modules") or {})},
+                       not_run={**kept, **(new.get("not_run") or {})}, retried=len(mods))
+
+
+def touched_not_run_flags(day: date, rr: Optional[dict]) -> List[dict]:
+    """A section 0 flag when the day's tests did not run for want of memory: silence is not green."""
+    mods = ram_refused(rr)
+    if not mods:
+        return []
+    ran = len((rr or {}).get("modules") or {})
+    return [_flag(f"ops:commit-tests-not-run-{day.isoformat()}", "ops", "P2",
+                  f"{len(mods)} of {ran + len(mods)} test modules of the day's commits did not run: too little memory",
+                  "Nothing says whether main is green for these files. Run them by name, one at a time, when the box "
+                  "has the memory; look at what held it.",
+                  [f"{str((rr or {}).get('at') or '?')[:16]} UTC: {rr['not_run'][mods[0]]}"
+                   + (" (after a second try)" if (rr or {}).get("retried") else ""),
+                   _one_line(", ".join(mods), 400)])]
 
 
 def touched_flags(rr: Optional[dict]) -> List[dict]:
@@ -11239,6 +11303,7 @@ def sec_flags(day: date, ev: dict) -> dict:
                            "The clock-shift sweep's report could not be read",
                            f"{type(x).__name__}: {x}"[:300], []))
     flags += touched_flags(sy.get("touched_rerun"))      # the tests of the day's changed files
+    flags += touched_not_run_flags(day, sy.get("touched_rerun"))
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -13785,6 +13850,8 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["attribution"] = _section("attribution", sec_attribution, day)
     if want("adverse"):
         ev["adverse"] = _section("adverse", sec_adverse, day)
+    # the tests of the day's commits, for section 6: before the heavy sections, while there is memory
+    reruns = commit_test_pass(day) if want("system") and _commit_tests_first() else None
     # 3b. the fills in the last 24 h before each market's own clock (R-261207-10);
     # IMM_REVIEW_EVEFILLS=0 turns it off
     if want("eve_fills") and os.environ.get("IMM_REVIEW_EVEFILLS", "1") != "0":
@@ -13828,7 +13895,7 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     if want("capture") and os.environ.get("IMM_REVIEW_CAPTURE", "1") != "0":
         ev["capture"] = _section("capture", sec_capture, day)
     if want("system"):
-        ev["system"] = _section("system", sec_system, day, bootstrap_days=bootstrap_days)
+        ev["system"] = _section("system", sec_system, day, bootstrap_days=bootstrap_days, reruns=reruns)
     # 6b. the independent limits audit, every 5 min (Jack 2026-12-06: "Yes, add it"): its day
     # and whether it is still running now; IMM_REVIEW_LIMITS_AUDIT=0 turns it off
     if want("limits_audit") and os.environ.get("IMM_REVIEW_LIMITS_AUDIT", "1") != "0":
@@ -13878,6 +13945,9 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # IMM_REVIEW_IDEAS=0 turns it off
     if want("ideas") and os.environ.get("IMM_REVIEW_IDEAS", "1") != "0":
         ev["ideas"] = _section("ideas", sec_ideas, day)
+    if reruns is not None:      # the modules refused for memory, once more now the sections are built
+        retry_ram_refused(day, reruns)
+        ev["system"].update(reruns)
     # 0. the flags the review must raise, found by rule (Jack 2026-11-29); after
     # the system section, whose bot-log pass and git state they read
     if want("flags") and os.environ.get("IMM_REVIEW_FLAGS", "1") != "0":

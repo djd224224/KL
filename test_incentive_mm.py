@@ -43108,13 +43108,13 @@ class TestElectionBatch20261005(unittest.TestCase):
         for ev, want in (
                 ("KXBULGARIAPRES1R2ND-26OCT25-2", utc(2026, 10, 24, 21, 0)),   # 00:00 Sofia
                 ("KXBULGARIAPRES1R3RD-26OCT25-3", utc(2026, 10, 24, 21, 0)),
-                ("KXFRPRES1R1ST-27-1", utc(2027, 4, 17, 22, 0)),               # 00:00 Paris
-                ("KXFRPRES1R2ND-27-2", utc(2027, 4, 17, 22, 0)),
-                ("KXFRPRES1R3RD-27-3", utc(2027, 4, 17, 22, 0)),
+                ("KXFRPRES1R1ST-27-1", utc(2027, 4, 10, 22, 0)),               # 00:00 Paris
+                ("KXFRPRES1R2ND-27-2", utc(2027, 4, 10, 22, 0)),
+                ("KXFRPRES1R3RD-27-3", utc(2027, 4, 10, 22, 0)),
                 ("KXARGENTINAPERONISTNOM-27AUG08", utc(2027, 8, 8, 3, 0))):    # 00:00 B. Aires
             self.assertEqual(imm.election_cutoff_utc(ev), want, ev)
-        # the French winner market keeps its own row
-        self.assertEqual(imm.election_cutoff_utc("KXFRENCHPRES-27"), utc(2027, 4, 17, 22, 0))
+        # the French winner market keeps its own row (the vote moved up a week, 2026-12-23)
+        self.assertEqual(imm.election_cutoff_utc("KXFRENCHPRES-27"), utc(2027, 4, 10, 22, 0))
 
     def test_the_2026_10_07_config_gap_rows(self):
         # Jack 2026-10-07: "also resolve issues like this going forward" --
@@ -59299,6 +59299,70 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                              [("bid", 20, 400.0)])
         self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0), ("bid", 49, 50.0)])
         self.assertEqual({s for s, _p, _n in run(40.0, 40.0, entry=newer)[0]}, {"bid", "ask"})
+
+    def test_limit_exemptions_name_the_candidate_unwind_to_the_audit(self):
+        """R-261226-02 (Jack 2026-12-27: "Do 1-5"): a held wave market the candidate unwind
+        leaves quoting is in LIMIT_EXEMPT_FILE by name; the file clears when it no longer is"""
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200, "wave_added": later}})
+        real_g, key = imm.corr_groups, "person:2099:TST"
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, imm.LIMIT_EXEMPT_FILE)
+
+        def rows():
+            with open(path, encoding="utf-8") as fh:
+                return [(r["ticker"], r["rule"], r["side"], r["why"], r["pos"])
+                        for r in json.load(fh)["exempt"]]
+        with mock.patch.object(imm, "corr_groups", lambda tk: ((key, 1),) if tk == self.T else real_g(tk)), \
+                mock.patch.object(imm, "PERSON_UNWIND_MODE", "on"), \
+                mock.patch.object(imm, "STATUS_DIR", d):
+            bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+            bot._unwind_waves_only, bot._unwind_waves_only_since = True, time.time()
+            bot._person_unwind = frozenset({key})
+            bot.pnl.pos[self.T] = 299.0                      # under the 300: no limit to exempt from
+            self.assertFalse(bot._waves_switch_covers(self.T))
+            bot._write_limit_exempts()
+            self.assertFalse(os.path.exists(path))
+            bot.pnl.pos[self.T] = 300.0
+            self.assertFalse(bot._waves_switch_covers(self.T))
+            bot._write_limit_exempts()
+            self.assertEqual(rows(), [(self.T, "waves_unwind", "bid", "candidate unwind", 300.0)])
+            # unchanged: not written again inside LIMIT_EXEMPT_SECS, then written
+            os.remove(path)
+            bot._write_limit_exempts()
+            self.assertFalse(os.path.exists(path))
+            bot._limit_exempts_written = (time.time() - imm.LIMIT_EXEMPT_SECS - 1,
+                                          bot._limit_exempts_written[1])
+            bot._write_limit_exempts()
+            self.assertEqual(len(rows()), 1)
+            # the person's unwind over: covered again, and the row goes at once
+            bot._person_unwind = frozenset()
+            self.assertTrue(bot._waves_switch_covers(self.T))
+            bot._write_limit_exempts()
+            self.assertEqual(rows(), [])
+            # a short is covered as ever, and nothing is recorded
+            bot._person_unwind = frozenset({key})
+            bot.pnl.pos[self.T] = -300.0
+            self.assertTrue(bot._waves_switch_covers(self.T))
+            self.assertEqual(bot._limit_exempts, {})
+            # a row nothing renews goes
+            bot._limit_exempt(self.T, "waves_unwind", "bid", "x", 300.0)
+            bot._limit_exempts[(self.T, "waves_unwind", "bid")]["at"] -= imm.LIMIT_EXEMPT_KEEP_S + 1
+            bot._write_limit_exempts()
+            self.assertEqual((rows(), bot._limit_exempts), ([], {}))
+            # a write that fails is logged once and never raises
+            lines = []
+            bot._limit_exempt(self.T, "waves_unwind", "bid", "x", 300.0)
+            with mock.patch.object(imm.os, "replace", side_effect=OSError("held")), \
+                    mock.patch.object(imm, "log", lines.append):
+                bot._write_limit_exempts()
+                bot._write_limit_exempts()
+            self.assertEqual(len([x for x in lines if "limit exemptions write failed" in x]), 1)
+            # and the cycle writes it
+            with mock.patch.object(bot, "_write_limit_exempts") as w:
+                bot.run_cycle()
+            self.assertEqual(w.call_count, 1)
 
     def test_wave_unwind_full_size_reach(self):
         """_wave_unwind_full_ok: a live, selected wave market under the waves' own switch;

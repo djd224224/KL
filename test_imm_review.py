@@ -6782,6 +6782,69 @@ class TestClockSweepFlags(Base):
             with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
                 self.assertIn("Tests of the files the day's commits changed (R-261220-11", fh.read())
 
+    REFUSED = "566 MB of RAM free, under the sweep's 600 MB floor"
+
+    def test_modules_refused_for_memory_are_tried_once_more_and_flagged_if_still_not_run(self):
+        # R-261226-10: on 12/26 none of the day's 42 modules ran, and only section 6 said so
+        low = {"at": "2026-12-26T08:40:00Z", "sha": None, "error": None, "modules": {},
+               "not_run": {"test_b": self.REFUSED, "test_a": self.REFUSED}}
+        with mock.patch.object(rv, "_ps_json", return_value=[]),                 mock.patch.object(rv, "_run", return_value=(0, "")),                 mock.patch.object(rv, "touched_test_modules", return_value=["test_b", "test_a"]):
+            for second, runs, flagged in ((self.rerun(test_b=(0, []), test_a=(0, [])), 2, None),
+                                          (dict(self.rerun(test_b=(0, [])), not_run={"test_a": self.REFUSED}), 2,
+                                           "1 of 2 test modules"),
+                                          (dict(low), 2, "2 of 2 test modules"),
+                                          (OSError("disk"), 2, "2 of 2 test modules")):
+                rv._bomb_rerun_run.reset_mock()
+                rv._bomb_rerun_run.side_effect = [dict(low, not_run=dict(low["not_run"])), second]
+                ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+                self.assertEqual(rv._bomb_rerun_run.call_count, runs)
+                # the same modules, in the order of risk, under the same budget
+                self.assertEqual(*[c.args for c in rv._bomb_rerun_run.call_args_list])
+                fl = [f for f in rv.sec_flags(DAY, ev)["flags"] if "commit-tests-not-run" in f["fingerprint"]]
+                self.assertEqual([f["fingerprint"] for f in fl],
+                                 [f"ops:commit-tests-not-run-{DAY.isoformat()}"] if flagged else [])
+                if flagged:
+                    self.assertIn(flagged, fl[0]["title"])
+                    self.assertIn("566 MB", str(fl[0]["evidence"]))
+            # the switch off: inside the system section, one try, the flag still raised
+            rv._bomb_rerun_run.reset_mock()
+            rv._bomb_rerun_run.side_effect = [low]
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_COMMIT_TESTS_FIRST": "0"}):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+            self.assertEqual(rv._bomb_rerun_run.call_count, 1)
+            self.assertEqual(len(rv.touched_not_run_flags(DAY, ev["system"]["touched_rerun"])), 1)
+
+    def test_only_a_memory_refusal_is_retried_or_flagged(self):
+        rr = dict(self.rerun(test_x=(0, [])), not_run={"test_y": "past the re-run's 300 s budget",
+                                                       "test_z": "no such test module at main"})
+        self.assertEqual(rv.touched_not_run_flags(DAY, rr), [])
+        rv.retry_ram_refused(DAY, {"touched_rerun": rr, "clock_sweep_rerun": {}})
+        rv._bomb_rerun_run.assert_not_called()
+        for none in (None, {}, {"off": True}, {"error": "x", "modules": {}, "not_run": {}}):
+            self.assertEqual(rv.touched_not_run_flags(DAY, none), [])
+        # one the sweep's own second try ran is not run again for the commits
+        rv._bomb_rerun_run.side_effect = [self.rerun(test_x=(0, []))]
+        sy = {"clock_sweep_rerun": {"modules": {}, "not_run": {"test_x": self.REFUSED}},
+              "touched_rerun": {"modules": {}, "not_run": {"test_x": self.REFUSED}}}
+        rv.retry_ram_refused(DAY, sy)
+        rv._bomb_rerun_run.assert_called_once_with(DAY, ["test_x"])
+        self.assertEqual(sy["touched_rerun"]["not_run"], {})
+
+    def test_the_refusal_the_sweep_floor_gives_is_the_one_the_retry_reads(self):
+        from clock_sweep import sweep
+        with mock.patch.object(sweep, "avail_mb", return_value=566.0):
+            out = _REAL_BOMB_RERUN(DAY, ["test_b", "test_a"])
+        self.assertEqual(rv.ram_refused(out), ["test_b", "test_a"])
+
+    def test_the_commit_tests_run_before_the_heavy_sections(self):
+        order = []
+        with mock.patch.object(rv, "commit_test_pass", side_effect=lambda d: order.append("tests") or {}),                 mock.patch.object(rv, "sec_exits", side_effect=lambda d: order.append("exits") or {}),                 mock.patch.object(rv, "sec_system", side_effect=lambda d, **kw: order.append("system") or {}):
+            rv.collect(DAY, bootstrap_days=0, only=["exits", "system"])
+            self.assertEqual(order, ["tests", "exits", "system"])
+            order.clear()
+            rv.collect(DAY, bootstrap_days=0, only=["exits"])
+            self.assertEqual(order, ["exits"])
+
     def test_collect_reruns_and_section_0_and_6_read_it(self):
         ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         gone = dict(self.BOMB, trips_after="2026-11-01T03:00:00Z", trips_by="2026-11-02T03:00:00Z")

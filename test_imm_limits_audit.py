@@ -1481,6 +1481,95 @@ class TestRun(unittest.TestCase):
         self.assertEqual((b["breaches"], b["person_unwind"], b["cover"]["person_unwind_long"]),
                          (0, ["person:2028:RDES"], [oh]))
 
+    def bot_says(self, now, why="candidate unwind", pos=450.0, side="bid", rule="waves_unwind",
+                 row_at=None):
+        with open(os.path.join(self.sd, A.LIMIT_EXEMPT_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"generated_at": now.isoformat(), "exempt": [
+                {"ticker": "KXRPRESPRIMARY-28OH-RDES", "rule": rule, "side": side, "why": why,
+                 "pos": pos, "at": (row_at or now).isoformat()}]}, fh)
+
+    def test_the_bots_own_reason(self):
+        """THE BOT'S OWN REASON (R-261226-02): the 12/26 17:12Z shape under an exemption the
+        audit was never taught is a named warning, and emails nothing; what doesn't match the
+        account, is old, or is a reason the audit judges itself stays a breach"""
+        oh = "KXRPRESPRIMARY-28OH-RDES"
+        e = dict(FULL, size=6000, max_position=6000, wave_added=z(T0 - timedelta(days=5)))
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": AHEAD, "markets": {oh: e}}, fh)
+        sw = os.path.join(self.sd, A.UNWIND_WAVES_ONLY_FILE)
+        with open(sw, "w", encoding="utf-8"):
+            pass
+        old = (T0 - timedelta(days=20)).timestamp()
+        os.utime(sw, (old, old))
+        k = FakeKalshi([raw_order(oh, "bid", "0.1300", 3562)], [{"ticker": oh, "position_fp": "450.00"}])
+        n = [0]
+
+        def run(**kw):
+            now = T0 + timedelta(minutes=5 * n[0])
+            n[0] += 1
+            self.bot_says(now, **kw)
+            A.run(self.args("--alert"), get=k, now=now, sender=self.sender)
+            return self.rows()[-1]
+        for _ in range(3):
+            r = run(why="some new exemption", pos=430.0)
+            self.assertEqual((r["breaches"], r["warn_rules"]), (0, {"bot_exempt": 1}))
+        self.assertEqual(self.sent, [])
+        w = r["warns"][0]
+        self.assertEqual((w["exempt_rule"], w["bot_reason"]), ("waves_unwind", "some new exemption"))
+        self.assertIn("exempt by the bot's own record: some new exemption", w["detail"])
+        self.assertEqual(r["bot_exempt"][0]["why"], "some new exemption")
+        # each of these leaves the breach standing
+        long_ago = T0 - timedelta(minutes=30)
+        for kw in (dict(why="new", pos=300.0), dict(why="new", pos=-450.0), dict(why="new", side="ask"),
+                   dict(why="new", rule="side_off"), dict(why="new", row_at=long_ago), dict(why=""),
+                   dict(why="new", pos="x")):
+            r = run(**kw)
+            self.assertEqual((r["by_rule"], r["warn_rules"]), ({"waves_unwind": 1}, {}), kw)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_READ_BOT_REASON": "0"}):
+            self.assertEqual(run(why="new")["breaches"], 1)
+        # the reason the audit tests itself: the account is not net short on the person, so it
+        # stands, its line says what the bot gave, and a listing of the reason alone would not do
+        r = run()
+        self.assertEqual(r["breaches"], 1)
+        self.assertIn("this audit tests that reason itself, and it did not hold", r["findings"][0]["detail"])
+        with mock.patch.object(A, "AUDIT_JUDGED", frozenset()):
+            self.assertEqual(run()["breaches"], 0)
+        # the file: stale, unreadable or gone exempts nothing
+        p = os.path.join(self.sd, A.LIMIT_EXEMPT_FILE)
+        ts = T0.timestamp()
+        self.bot_says(T0, why="new")
+        self.assertEqual(len(A.load_bot_exempt(p, ts + A.BOT_EXEMPT_MAX_S)), 1)
+        self.assertEqual(A.load_bot_exempt(p, ts + A.BOT_EXEMPT_MAX_S + 1), {})
+        for text in ("{", "[]", '{"generated_at": "%s", "exempt": [1]}' % z(T0)):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            self.assertEqual(A.load_bot_exempt(p, ts), {}, text)
+        os.remove(p)
+        self.assertEqual(A.load_bot_exempt(p, ts), {})
+
+    def test_the_email_says_whether_the_bots_rule_moved(self):
+        with open(os.path.join(HERE, "incentive_mm.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertEqual(A.bot_code_notes(["waves_unwind", "halt"], src),
+                         ["waves_unwind: the bot's code for this rule is as the audit last matched it"])
+        moved = src.replace("return covered and exempt is None", "return covered")
+        note = A.bot_code_notes(["waves_unwind"], moved)[0]
+        self.assertIn("CHANGED since the audit was last matched to it (_waves_switch_covers)", note)
+        self.assertIn("could not be read", A.bot_code_notes(["waves_unwind"], None)[0])
+        self.assertEqual(A.bot_code_notes(["halt"], src), [])
+        r = {"key": "waves_unwind|KX-A|bid", "rule": "waves_unwind", "ticker": "KX-A", "side": "bid",
+             "detail": "d", "resting": 1.0, "first_seen": T0.timestamp()}
+        self.assertIn("Audit or bot? " + note, A.alert_text([r], [r], [note])[2])
+        self.assertNotIn("Audit or bot?", A.alert_text([r], [r])[2])
+
+    def test_the_code_print_reads_code_only(self):
+        def p(body, head="    def f(self, t):\n"):
+            return A.bot_code_print("class B:\n" + head + body + "\n    def g(self):\n        pass\n", "f")
+        base = p('        """doc"""\n        return t + "a"\n')
+        self.assertEqual(p('        """other\n        doc"""\n        # why\n        return t + "a"  # x\n'), base)
+        self.assertNotEqual(p('        """doc"""\n        return t + "b"\n'), base)
+        self.assertIsNone(A.bot_code_print("class B:\n    pass\n", "f"))
+
     def test_the_run_reads_the_dollar_caps_from_the_bots_row(self):
         made = T0 - timedelta(minutes=2, seconds=2)                    # raw_order's created_time
         e = dict(FULL, size=300, bid_size=300, ask_size=0,
@@ -2281,7 +2370,7 @@ class TestBotSourceDrift(unittest.TestCase):
                 'n = self.cancel_all_bot_orders()',
                 'self._unwind_only and not (self._unwind_waves and listed))',
                 'return wa is not None and float(wa) > float(self._unwind_waves_only_since or 0.0)',
-                'return UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS',
+                'covered = UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS',
                 # a list stop caps every listed market's cutoff, passed or not
                 '_pvd = (PVD_MARKETS.get((market or {}).get("ticker") or "")',
                 'cutoff = min(cutoff, _pvd["stop"])',
@@ -2302,8 +2391,8 @@ class TestBotSourceDrift(unittest.TestCase):
 
     def test_candidate_unwind(self):
         """THE CANDIDATE UNWIND restates _waves_switch_covers' long, person_key_of and the mark"""
-        for s in ('if _p >= 1 and self._person_unwinding(t):\n            return False\n'
-                  '        return UNWIND_WAVES_HELD and',
+        for s in ('exempt = "candidate unwind" if _p >= 1 and self._person_unwinding(t) else None',
+                  'return covered and exempt is None',
                   'CORR_STATUS_FILE = "corr_groups.json"',
                   'CORR_STATUS_SECS = 300.0',
                   '"generated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),',
@@ -2315,6 +2404,20 @@ class TestBotSourceDrift(unittest.TestCase):
             self.has(s)
         m = re.search(r"^_CORR_PERSON = frozenset\(\{(.*?)\}\)", self.src, re.M | re.S)
         self.assertEqual(set(re.findall(r'"(\w+)"', m.group(1))), set(A.PERSON_SERIES))
+
+    def test_the_pinned_rule_code(self):
+        """THE BOT'S OWN REASON: the bot's code behind a pinned rule moved. Re-read it against
+        this audit (a new exemption records itself with _limit_exempt; one the audit should test
+        itself goes in evaluate() and AUDIT_JUDGED), then set the new print in BOT_RULE_CODE."""
+        for rule, pins in A.BOT_RULE_CODE.items():
+            self.assertIn(rule, A.RULES)
+            for name, was in pins.items():
+                self.assertEqual(A.bot_code_print(self.src, name), was, f"{rule}: {name}")
+        self.has('LIMIT_EXEMPT_FILE = "limit_exemptions.json"')
+        self.assertLess(float(re.search(r"^LIMIT_EXEMPT_SECS = ([0-9.]+)", self.src, re.M).group(1)),
+                        A.BOT_EXEMPT_MAX_S / 3)
+        named = set(re.findall(r'exempt = "([^"]+)" if', self.src))
+        self.assertTrue(A.AUDIT_JUDGED <= named, named)
 
     def test_entry_size_stamps(self):
         """WRITE RACE reads the stamps the wave tuner writes when it changes an entry's sizes

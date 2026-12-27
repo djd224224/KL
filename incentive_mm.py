@@ -4444,6 +4444,14 @@ if PERSON_UNWIND_MODE not in ("on", "dry", "off"):
 PERSON_UNWIND_FRAC = max(0.0, _env_float("IMM_PERSON_UNWIND_FRAC", 0.5))
 CORR_STATUS_FILE = "corr_groups.json"
 CORR_STATUS_SECS = 300.0
+# LIMIT EXEMPTIONS (R-261226-02, Jack 2026-12-27: "Do 1-5"): where the bot rests an order one of
+# its own standing limits would stop, it records the limit, the side and the reason by name
+# (_limit_exempt). imm_limits_audit.py reads the file before it calls a breach, so an exemption
+# it was never taught reads as a named warning, not as a "breach confirmed" email. A new exemption
+# in _waves_switch_covers records itself: test_imm_limits_audit pins that function's code.
+LIMIT_EXEMPT_FILE = "limit_exemptions.json"
+LIMIT_EXEMPT_SECS = 60.0           # rewritten on a change, and this often while a row stands
+LIMIT_EXEMPT_KEEP_S = 900.0        # a row its market's checks have not renewed for this long goes
 _CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
 _CORR_PARTY_CONTROL = frozenset({"CONTROLH", "CONTROLS", "KXPRESPARTY"})
 _CORR_SEATS_AT_LEAST = {"KXSENATESEATSD": 1, "KXSENATESEATSR": -1,
@@ -37309,14 +37317,15 @@ _ELECTION_DATES_DEFAULT = ",".join((
     # by Jack's call: quoted to the primary day, with the risk that the news
     # lands first.
     "KXARGENTINAPERONISTNOM-27AUG08*=2027-08-08@America/Argentina/Buenos_Aires",
-    # France: presidential first round Sun 2027-04-18, runoff May 2 (set by
-    # the cabinet 2026-06-30 -- France 24 / Bloomberg). The winner market's
-    # first reveal is the first round, so the stand-down is there.
-    "KXFRENCHPRES-27*=2027-04-18@Europe/Paris",
+    # France: presidential first round Sun 2027-04-11, runoff Apr 25 (moved a
+    # week up from Apr 18 / May 2 by the Elysee, 2026-12-23 -- LCP / France 24;
+    # the decree calling the vote is due by Jan 31; R-261226-03). The winner
+    # market's first reveal is the first round, so the stand-down is there.
+    "KXFRENCHPRES-27*=2027-04-11@Europe/Paris",
     # ...and the first-round PLACING markets (1st / 2nd / 3rd place,
     # KXFRPRES1R1ST/2ND/3RD-27, listed 2026-10-12) resolve on that same
-    # first round (dates re-read 10/12: Reuters / Bernama 2026-07-01).
-    "KXFRPRES1R*-27*=2027-04-18@Europe/Paris",
+    # first round.
+    "KXFRPRES1R*-27*=2027-04-11@Europe/Paris",
     # Bulgaria: presidential first round Sun 2026-10-25 (National Assembly
     # vote 2026-07-31; runoff Sun Nov 1 if no one clears 50% -- AP / BNT /
     # Sofia Globe). The 2nd- and 3rd-place markets (KXBULGARIAPRES1R2ND /
@@ -45288,6 +45297,51 @@ class IncentiveMarketMaker:
             os.replace(tmp, path)
         except OSError as e:
             log(f"{self.tag} ! corr groups status write failed: {e!r}")
+
+    # LIMIT EXEMPTIONS: (ticker, rule, side) -> the reason, the bot's position and when
+    _limit_exempts: Optional[Dict[Tuple[str, str, str], dict]] = None
+    _limit_exempts_written: Tuple[float, FrozenSet[tuple]] = (0.0, frozenset())
+
+    def _limit_exempt(self, t: str, rule: str, side: str, why: Optional[str],
+                      pos: float = 0.0) -> None:
+        """Record why `side` of `t` rests past the standing limit `rule` (the limits audit's
+        name for it); `why` None = no exemption now."""
+        if self._limit_exempts is None:
+            self._limit_exempts = {}
+        if why is None:
+            self._limit_exempts.pop((t, rule, side), None)
+        else:
+            self._limit_exempts[(t, rule, side)] = {"why": why, "pos": round(float(pos), 4),
+                                                    "at": time.time()}
+
+    def _write_limit_exempts(self) -> None:
+        """STATUS_DIR/LIMIT_EXEMPT_FILE, on a change or every LIMIT_EXEMPT_SECS while a row
+        stands. Never costs the cycle."""
+        try:
+            now_ts = time.time()
+            rows = {k: r for k, r in dict(self._limit_exempts or {}).items()
+                    if now_ts - r["at"] <= LIMIT_EXEMPT_KEEP_S}
+            self._limit_exempts = rows
+            keys = frozenset(k + (r["why"],) for k, r in rows.items())
+            at, was = self._limit_exempts_written
+            if keys == was and (not rows or now_ts - at < LIMIT_EXEMPT_SECS):
+                return
+            payload = {
+                "generated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
+                "exempt": [{"ticker": t, "rule": rule, "side": side, "why": r["why"],
+                            "pos": r["pos"],
+                            "at": datetime.fromtimestamp(r["at"], timezone.utc).isoformat()}
+                           for (t, rule, side), r in sorted(rows.items())]}
+            path = os.path.join(STATUS_DIR, LIMIT_EXEMPT_FILE)
+            os.makedirs(STATUS_DIR, exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=1)
+            os.replace(path + ".tmp", path)
+            self._limit_exempts_written = (now_ts, keys)
+        except Exception as e:  # noqa: BLE001 -- the audit reads a missing row as no exemption
+            if not getattr(self, "_limit_exempts_err", False):
+                self._limit_exempts_err = True
+                log(f"{self.tag} ! limit exemptions write failed: {e!r} (logged once)")
 
     def _gskip(self, t: str, guard: str, inputs=None, book=None) -> None:
         """Record that the managed loop leaves `t` at `guard` this cycle -- a
@@ -58131,6 +58185,7 @@ class IncentiveMarketMaker:
         when the switch appeared -- or, since 2026-11-11 (UNWIND_WAVES_HELD),
         a newer wave's market while the bot holds its own position there, of
         WAVE_UNWIND_MIN_CONTRACTS+ since 2026-11-28 (300 since 2026-12-11)?"""
+        self._limit_exempt(t, "waves_unwind", "bid", None)       # LIMIT EXEMPTIONS: judged anew
         if t in self._wave_unwind:
             return True
         e = wave_entry(t)
@@ -58143,9 +58198,12 @@ class IncentiveMarketMaker:
         # (THE CANDIDATE UNWIND: a long on a person we are far net short stays: its
         # close would add to the short, so it bids on like a flat market)
         _p = self.pnl.pos.get(t, 0.0)
-        if _p >= 1 and self._person_unwinding(t):
-            return False
-        return UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS
+        covered = UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS
+        # LIMIT EXEMPTIONS: a held market this leaves quoting is named to the limits audit
+        exempt = "candidate unwind" if _p >= 1 and self._person_unwinding(t) else None
+        if covered:
+            self._limit_exempt(t, "waves_unwind", "bid", exempt, _p)
+        return covered and exempt is None
 
     def _unwinds(self, t: str) -> bool:
         """Does market `t` only unwind this cycle (UNWIND ONLY, and not a
@@ -64922,6 +64980,7 @@ class IncentiveMarketMaker:
         # Fast ticks touch only fast-lane series and never flush.
         if not fast_only:
             self._flush_guard_skips(now_utc, now_ts, managed)
+            self._write_limit_exempts()
 
         # Live-event depth gate, resume pass: release a THIN-only halt on a
         # full cycle where NO market of it read thin, EVERY managed market
