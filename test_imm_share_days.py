@@ -44,7 +44,14 @@ class Shares(unittest.TestCase):
         progs = [("KXA-1-X", program((0, 0.5, 10), (0.5, 1, 10))), ("KXA-1-Y", program((0, 1, 5))), ("KXB-1-X", program((0, 1, 5)))]
         out = S.shares(progs, [day(0, KXA_1_X=3.0, KXA_1_Y=1.0)])
         self.assertEqual(dict(zip(S.FIELDS, out["2026-01-01"])),
-                         {"mkts": 2, "of_mkts": 3, "evs": 1, "of_evs": 2, "rew": 4.0, "pool": 30.0})
+                         {"mkts": 2, "of_mkts": 3, "evs": 1, "of_evs": 2, "rew": 4.0, "pool": 30.0, "pool_evs": 25.0, "pool_mkts": 25.0})
+
+    def test_the_dollars_of_our_events_and_of_our_markets(self):
+        """Our event's dollars take in its markets we earned nothing on; another day's or event's stay out."""
+        progs = [("KXA-1-X", program((0, 2, 20))), ("KXB-1-X", program((0, 1, 100))), ("KXA-1-Y", program((0, 1, 5))),
+                 ("KXA-2-X", program((0, 1, 40)))]
+        out = S.shares(progs, [day(0, KXA_1_X=2.0), day(1)])
+        self.assertEqual([v[4:] for v in out.values()], [[2.0, 155.0, 15.0, 10.0], [0, 10.0, 0, 0]])
 
     def test_a_period_that_ends_at_midnight_is_not_the_next_days(self):
         out = S.shares([("KXA-1-X", program((0, 1, 10))), ("KXB-1-X", program((1, 2, 7)))], [day(0), day(1)])
@@ -54,7 +61,7 @@ class Shares(unittest.TestCase):
     def test_ours_only_where_a_program_paid_that_day(self):
         progs = [("KXA-1-X", program((0, 1, 10))), ("KXB-1-X", program((1, 2, 10)))]
         out = S.shares(progs, [day(0, KXA_1_X=1.0, KXB_1_X=9.0, KXGONE_1_X=9.0)])
-        self.assertEqual(out["2026-01-01"], [1, 1, 1, 1, 1.0, 10.0])
+        self.assertEqual(out["2026-01-01"], [1, 1, 1, 1, 1.0, 10.0, 10.0, 10.0])
 
     def test_no_reward_no_periods_and_a_day_without_programs(self):
         progs = [("KXA-1-X", program((0, 1, None))), ("KXB-1-X", {"start": iso(T0), "end": iso(T0), "paid": True, "reward": 0}),
@@ -98,14 +105,14 @@ class Files(unittest.TestCase):
         out = S.share_days(self.dash)
         self.assertEqual(out["f"], list(S.FIELDS))
         self.assertEqual(out["asof"], round(T0 + 2.4 * DAY))
-        self.assertEqual(out["d"], {"2026-01-01": [1, 2, 1, 2, 2.0, 20.0], "2026-01-02": [1, 2, 1, 2, 2.0, 20.0]})
+        self.assertEqual(out["d"], {d: [1, 2, 1, 2, 2.0, 20.0, 10.0, 10.0] for d in ("2026-01-01", "2026-01-02")})
 
     def test_kept_until_the_list_is_written_again(self):
         first = S.share_days(self.dash)
         with mock.patch.object(S, "shares", side_effect=AssertionError("worked out again")):
             self.assertEqual(S.share_days(self.dash), first)
         self.list({"KXA-1-X": program((0, 4, 40))}, T0 + 3.4 * DAY)
-        self.assertEqual(S.share_days(self.dash)["d"]["2026-01-03"], [1, 1, 1, 1, 2.0, 10.0])
+        self.assertEqual(S.share_days(self.dash)["d"]["2026-01-03"], [1, 1, 1, 1, 2.0, 10.0, 10.0, 10.0])
 
     def test_a_broken_cache_is_worked_out_again(self):
         first = S.share_days(self.dash)
@@ -138,7 +145,7 @@ class Files(unittest.TestCase):
             raw = f.read()
         self.assertEqual(dict(S.programs(raw)), json.loads(raw))
         self.assertEqual(S.shares(S.programs(raw), [day(0, KXA_1_X=1.0), day(1)]),
-                         {"2026-01-01": [1, 2, 1, 2, 1.0, 30.0], "2026-01-02": [0, 2, 0, 2, 0, 50.0]})
+                         {"2026-01-01": [1, 2, 1, 2, 1.0, 30.0, 10.0, 10.0], "2026-01-02": [0, 2, 0, 2, 0, 50.0, 0, 0]})
 
 
 if __name__ == "__main__":

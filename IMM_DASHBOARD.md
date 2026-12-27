@@ -89,7 +89,11 @@ settlements.
   - **Share of Kalshi's programs:** markets and events the bot earned modeled
     rewards on, out of all that a liquidity program paid that day; and the bot's
     modeled rewards out of the dollars those programs paid for the day (each
-    period's reward spread evenly over its time). `imm_share_days.py` works it
+    period's reward spread evenly over its time): on all events, on every market
+    of the events it earned on, and on the markets it earned on alone (Jack
+    2026-12-27: "Also want Reward dollars % of rewards for those events, and
+    those markets"). A market counts its whole day's dollars, however little of
+    the day the bot quoted it. `imm_share_days.py` works it
     out from `reward_programs.json` (read 07:50 ET daily) and the day files, so a
     day appears the morning after. `imm_dashboard_light.py` calls it, so only the
     tailnet page has this chart; the full page says so.

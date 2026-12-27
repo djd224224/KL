@@ -9,7 +9,10 @@ For each ET day that ended before Kalshi's program list was last read:
   events    the same by event
   rewards   the bot's modeled rewards on those markets / the dollars Kalshi's
             liquidity programs paid out for that day, a period's reward spread
-            evenly over the time it runs
+            evenly over the time it runs; and out of the dollars for the events
+            it earned on (all their markets), and for the markets it earned on
+            (Jack 2026-12-27: "Also want Reward dollars % of rewards for those
+            events, and those markets")
 
 "Quoted" is read as "earned modeled rewards": the day files record no resting
 dollars before the position log (2026-09-06), and after it the two counts are
@@ -37,11 +40,11 @@ from datetime import datetime
 
 from imm_dashboard import event_of
 
-VERSION = 1
+VERSION = 2
 PROGRAMS = "reward_programs.json"           # in the folder above DASH_DIR
 CACHE = os.path.join("cache", "share_days.json")
 ARCHIVE = os.path.join("cache", "day_archive")
-FIELDS = ("mkts", "of_mkts", "evs", "of_evs", "rew", "pool")
+FIELDS = ("mkts", "of_mkts", "evs", "of_evs", "rew", "pool", "pool_evs", "pool_mkts")
 KEY = re.compile(rb'"([^"{}]+)": (?=\{"start")')
 DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 REWARD_UNIT = 1e-4                          # a period_reward in dollars
@@ -80,8 +83,8 @@ def earned(arch_dir: str, until: float):
 def shares(progs, days) -> dict:
     """{iso: FIELDS' values} for earned()'s days."""
     starts, ends = [d[1] for d in days], [d[2] for d in days]
-    n = [[0, 0, 0.0, 0.0] for _ in days]    # our markets, all markets, our rewards, the pool
-    ours, every = [set() for _ in days], [set() for _ in days]
+    n = [[0, 0, 0.0, 0.0] for _ in days]    # our markets, all markets, our rewards, our markets' pool
+    ours, every = [set() for _ in days], [{} for _ in days]     # events; every: its pool
     memo = {}
 
     def ts(s):
@@ -90,23 +93,24 @@ def shares(progs, days) -> dict:
         return memo[s]
 
     for t, rec in progs:
-        ev, seen = event_of(t), set()
+        ev, seen = event_of(t), {}
         for (a, b, _paid), w in zip(rec.get("periods") or [], rec.get("period_rewards") or []):
             a, b = ts(a), ts(b)
             if b <= a or not w:
                 continue
             for i in range(bisect.bisect_right(ends, a), bisect.bisect_left(starts, b)):
-                n[i][3] += w * REWARD_UNIT * (min(b, ends[i]) - max(a, starts[i])) / (b - a)
-                seen.add(i)
-        for i in seen:
+                seen[i] = seen.get(i, 0.0) + w * REWARD_UNIT * (min(b, ends[i]) - max(a, starts[i])) / (b - a)
+        for i, usd in seen.items():
             n[i][1] += 1
-            every[i].add(ev)
+            every[i][ev] = every[i].get(ev, 0.0) + usd
             r = days[i][3].get(t)
             if r:
                 n[i][0] += 1
                 n[i][2] += r
+                n[i][3] += usd
                 ours[i].add(ev)
-    return {d[0]: [n[i][0], n[i][1], len(ours[i]), len(every[i]), round(n[i][2], 2), round(n[i][3], 2)]
+    return {d[0]: [n[i][0], n[i][1], len(ours[i]), len(every[i]), round(n[i][2], 2), round(sum(every[i].values()), 2),
+                   round(sum(every[i][ev] for ev in ours[i]), 2), round(n[i][3], 2)]
             for i, d in enumerate(days) if n[i][1]}
 
 
@@ -137,9 +141,12 @@ def main(argv) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     t0 = time.time()
     out = share_days(argv[0] if argv else os.path.join(here, "run-logs", "incentive-mm", "dashboard"))
-    for iso, (mk, of_mk, ev, of_ev, rew, pool) in sorted(out["d"].items()):
+    def pct(a, b):
+        return f"{100 * a / b:5.2f}%" if b else "    -"
+    for iso, (mk, of_mk, ev, of_ev, rew, pool, pool_ev, pool_mk) in sorted(out["d"].items()):
         print(f"{iso}  markets {mk:5,} of {of_mk:6,} = {100 * mk / of_mk:5.1f}%   events {ev:4,} of {of_ev:5,} = "
-              f"{100 * ev / of_ev:5.1f}%   rewards ${rew:8,.2f} of ${pool:10,.0f} = {100 * rew / pool:5.2f}%")
+              f"{100 * ev / of_ev:5.1f}%   rewards ${rew:8,.2f} of ${pool:10,.0f} = {pct(rew, pool)}, "
+              f"of those events' ${pool_ev:8,.0f} = {pct(rew, pool_ev)}, of those markets' ${pool_mk:8,.0f} = {pct(rew, pool_mk)}")
     print(f"{len(out['d'])} days in {time.time() - t0:.1f}s")
     return 0
 

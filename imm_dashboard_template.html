@@ -22,6 +22,7 @@
   --s-trade: #eb6834;
   --s-rew: #1baf7a;
   --s-cred: #4a3aa7;
+  --s-pool: #eda100;
   --s-evs: #4a3aa7;
   --s-mkts: #e87ba4;
   --s-mark: #52514e;
@@ -67,6 +68,7 @@
     --s-trade: #d95926;
     --s-rew: #199e70;
     --s-cred: #9085e9;
+    --s-pool: #c98500;
     --s-evs: #9085e9;
     --s-mkts: #d55181;
     --s-mark: #c3c2b7;
@@ -104,6 +106,7 @@
   --s-trade: #d95926;
   --s-rew: #199e70;
   --s-cred: #9085e9;
+  --s-pool: #c98500;
   --s-evs: #9085e9;
   --s-mkts: #d55181;
   --s-mark: #c3c2b7;
@@ -511,7 +514,7 @@ footer { color: var(--muted); font-size: 12px; }
       <div id="shrBody">
         <div class="mini-title"><span>Markets and events quoted</span><span class="legend" id="shrLegend1"></span></div>
         <div id="shrQuoted"></div>
-        <div class="mini-title"><span>Kalshi-wide incentive rewards</span><span class="legend" id="shrLegend2"></span></div>
+        <div class="mini-title"><span>Reward dollars: our share of</span><span class="legend" id="shrLegend2"></span></div>
         <div id="shrPool"></div>
       </div>
       <div class="bridge-note" id="shrNote"></div>
@@ -1545,7 +1548,7 @@ function renderByDay() {
   $("bydLegend").innerHTML = series.map((s) => keyVal(s, fmtUSD(mean(s.f), { sign: s.sign, dp: 0 }))).join("");
   const isoAt = {};
   rows.forEach((r) => { isoAt[noonOf(r.d)] = r.d; });
-  lineChart(host, series, { height: 290, partial: live, xticks: dayTicks(host, rows), xfmt: (x) => day(isoAt[x]) + (live && isoAt[x] === last.d ? ", so far" : ""),
+  lineChart(host, series, { height: 320, partial: live, xticks: dayTicks(host, rows), xfmt: (x) => day(isoAt[x]) + (live && isoAt[x] === last.d ? ", so far" : ""),
     label: "Net, trading P&L and modeled rewards per ET day" });
   $("bydNote").textContent = "ET days." + (live ? " Dotted: today so far, not in the averages." : "") +
     (began && whole.length ? " Trading and net start " + isoShort(whole[0].d) + ": the position log began part-way through " + isoShort(began.d) + ", and that day's " +
@@ -1573,14 +1576,16 @@ function renderShares() {
       fmt: (v, p) => fmtPct(v, dp) + " · " + f(p[2]) + " of " + f(p[3]) };
   };
   const quoted = [mk("Events", css("--s-evs"), "evs", "of_evs", 0, fmtNum), mk("Markets", css("--s-mkts"), "mkts", "of_mkts", 0, fmtNum)];
-  const pool = [mk("Our modeled rewards", css("--s-rew"), "rew", "pool", 1, (v) => fmtUSD(v, { dp: 0 }))];
+  // Jack 2026-12-27: "Also want Reward dollars % of rewards for those events, and those markets"
+  const pool = [["All events", "--s-pool", "pool"], ["Our events", "--s-evs", "pool_evs"], ["Our markets", "--s-mkts", "pool_mkts"]]
+    .map(([name, color, of]) => mk(name, css(color), "rew", of, 1, (v) => fmtUSD(v, { dp: 0 })));
   $("shrLegend1").innerHTML = quoted.map((s) => keyVal(s, s.all)).join("");
   $("shrLegend2").innerHTML = pool.map((s) => keyVal(s, s.all)).join("");
   const draw = (id, series, height, dp, label) => lineChart($(id), series,
     { height, xticks: dayTicks($(id), rows), xfmt: (x) => day(isoAt[x]), yfmt: (v) => fmtPct(v, dp), label });
   draw("shrQuoted", quoted, 150, 0, "Share of Kalshi's incentive-paying events and markets the bot quoted, per ET day");
-  draw("shrPool", pool, 120, 1, "The bot's modeled rewards as a share of Kalshi's liquidity incentive pool, per ET day");
-  note.textContent = "Of every market and event a Kalshi liquidity program paid that ET day, those the bot earned modeled rewards on; and those rewards as a share of all the programs' dollars that day. " +
+  draw("shrPool", pool, 150, 1, "The bot's modeled rewards as a share of the liquidity incentive dollars on all events, on the events it quoted and on the markets it quoted, per ET day");
+  note.textContent = "Of every market and event a Kalshi liquidity program paid that ET day, those the bot earned modeled rewards on (our events, our markets); and those rewards as a share of the programs' dollars that day: on all events, on every market of our events, and on our markets alone. " +
     "The figures beside the names are for all the days shown. Through " + isoShort(days[days.length - 1]) + ": a day is added the next morning, once Kalshi's program list is read.";
 }
 
