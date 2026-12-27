@@ -276,8 +276,10 @@ class TestCoverage(unittest.TestCase):
     def test_datacenter_and_unmodelled_sports_ladders(self):
         dc = os.path.join(self.dir, "datacenter_fair.json")
         _write(dc, {"updated_at": datetime.now(timezone.utc).isoformat(),
-                    "states": {"TX": {"count": 5}}})
-        progs = {"KXTXDATACENTERS-26-T5": {}, "KXNVDATACENTERS-26-T3": {},
+                    "states": {"TX": {"count": 5}},
+                    "markets": {"KXTXDATACENTERS-26-T5": {"p": 0.4}},
+                    "unpriced": {"KXTXDATACENTERS-26-T7": "rules wording"}})
+        progs = {"KXTXDATACENTERS-26-T5": {}, "KXTXDATACENTERS-26-T7": {}, "KXNVDATACENTERS-26-T3": {},
                  "KXNBALADDERPTS-26OCT25LALGSW-X1": {}, "KXNFLLADDERREC-26OCT11DETARI-Y1": {}}
         lg = {"KXNBALADDERPTS": "NBA", "KXNFLLADDERREC": "NFL"}.get
         with mock.patch.object(imm, "DC_FAIR_FILE", dc), \
@@ -287,7 +289,11 @@ class TestCoverage(unittest.TestCase):
                 mock.patch.object(mc, "_allowed", lambda t: True):
             gaps = mc.find_gaps(progs, self.now, [mc.check_datacenter,
                                                   mc.check_sports_ladders])
+            with mock.patch.object(imm, "DC_PRICE_ENABLE", False):
+                self.assertEqual(sorted(mc.find_gaps(progs, self.now, [mc.check_datacenter])),
+                                 ["Data-center counts (datacenter_fair)|NV"])
         self.assertEqual(sorted(gaps), ["Data-center counts (datacenter_fair)|NV",
+                                        "Data-center counts (datacenter_fair)|TX: no fair value",
                                         "Sports ladders without a model|NBA KXNBALADDERPTS"])
         self.assertEqual(gaps["Sports ladders without a model|NBA KXNBALADDERPTS"]["fail"], "open")
 

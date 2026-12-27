@@ -28302,6 +28302,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
         return ("cpi-far",) + cpi_far_gate(ticker, now_ts, ext_bid, ext_ask)
     if precip_amt_series(series):
         return ("precip-amt",) + precip_amt_gate(ticker, now_ts, ext_bid, ext_ask)
+    if dc_price_series(series):
+        return ("dc-fair",) + dc_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if drought_series(series):
         return ("drought-fair",) + drought_gate(ticker, now_ts, ext_bid, ext_ask)
     if fear_series(series):
@@ -28530,16 +28532,17 @@ def gb_gate_reason(ticker: str, now_ts: float,
 # Map gave permission the same day). The family (datacenter_series) settles
 # on the count Data Center Map's state page shows at 11:59:59 PM ET Dec 31.
 # The refresher thread reads each state's page every DC_REFRESH_SECS through
-# datacenter_fair.py into DC_FAIR_FILE (and logs every read; the year-end fair
-# value will be fitted from that growth history -- there is none yet, so this
-# gate has NO fair-value band). Per strike the gate STANDS ASIDE (cancel):
+# datacenter_fair.py into DC_FAIR_FILE (and logs every read; the FAIR VALUE
+# below prices each strike off it). Per strike the gate STANDS ASIDE (cancel):
 #   - without a read of the state, or one older than DC_TTL_SECS (fail
 #     CLOSED -- the bot never quotes the family blind);
 #   - for DC_HOLD_SECS after the state's count changes: a new listing is when
 #     a stale quote gets picked off, and the book needs a moment to re-price;
 #   - once the count has reached the strike (YES all but decided; only a
 #     listing removal could undo it) -- also screened out in selection, so a
-#     decided strike never takes one of the event's 3 slots.
+#     decided strike never takes one of the event's 3 slots. A count that
+#     reached it and fell back leaves it decided: Kalshi settles on the highest
+#     figure shown (the file's "decided", 2026-12-26).
 # Otherwise the strike quotes like the rest of the family. Kill switch
 # IMM_DC_GATE_ENABLE=0 (the family then quotes blind, as Pennsylvania did in
 # the open-scan tier).
@@ -28553,7 +28556,24 @@ DC_HOLD_SECS = _env_int("IMM_DC_HOLD_SECS", 900)
 DC_STATES = tuple(s.strip().upper() for s in os.environ.get(
     "IMM_DC_STATES", "AZ,CA,FL,GA,NY,OH,PA,TX,VA").split(",") if s.strip())
 _DC_STRIKE_RE = re.compile(r"-T(\d+)$")
-_dc_state: dict = {"mtime": 0.0, "entries": {}}
+# THE FAIR VALUE (Jack 2026-12-26: "Build fair for data centers"). The same thread
+# prices every open strike each pass: the chance the count touches it by the
+# period's end, off the state's growth since spring 2025 (datacenter_fair.py's
+# docstring: the model, its backtest and its limits). Through fair_file_gate a
+# side whose touch is more than DC_PRICE_TOL_CENTS past the fair is held at the
+# fair +/- that much; a strike with no price stands aside (fail CLOSED), in
+# selection too. On the 2026 strikes' daily books (10/01-12/16, one common path)
+# a book 15c+ over the model touched 26% of the time against its own 46c, and one
+# 15c+ under it 54% against 27c; between 10c and 15c the model was right on one
+# side only, hence 15c. In a period's last DC_PRICE_MIN_DAYS the model says too
+# much for the nearest strikes: they quote on the count gate alone, as before.
+# IMM_DC_PRICE_ENABLE=0 = the count gate alone everywhere.
+DC_PRICE_ENABLE = os.environ.get("IMM_DC_PRICE_ENABLE", "1") == "1"
+DC_PRICE_TOL_CENTS = _env_int("IMM_DC_PRICE_TOL_CENTS", 15)
+DC_PRICE_MIN_DAYS = _env_int("IMM_DC_PRICE_MIN_DAYS", 14)
+DC_PRICE_CAP = os.environ.get("IMM_DC_PRICE_CAP", "1") == "1"
+DC_MARKETS_REFRESH_SECS = _env_int("IMM_DC_MARKETS_REFRESH_SECS", 900)  # Kalshi's list of the strikes
+_dc_state: dict = {"mtime": 0.0, "entries": {}, "markets": {}}
 
 
 def load_dc_fair() -> int:
@@ -28585,8 +28605,38 @@ def load_dc_fair() -> int:
         fresh[str(st)] = {"count": count, "ts": read.timestamp(),
                           "changed": chg.timestamp() if chg else None,
                           "prev": e.get("prev_count")}
+    markets: Dict[str, dict] = {}
+    for t, e in (data.get("markets") or {}).items():
+        try:
+            read, end = parse_iso_utc(str(e["fetched_at"])), parse_iso_utc(str(e["end"]))
+            p = float(e["p"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if read is not None and end is not None and 0.0 <= p <= 1.0:
+            markets[str(t)] = {"p": p, "event": str(e.get("event") or ""), "ts": read.timestamp(),
+                               "end": end.timestamp(), "decided": bool(e.get("decided")),
+                               "high": e.get("high")}
     _dc_state["entries"] = fresh
+    _dc_state["markets"] = markets
     return len(fresh)
+
+
+def dc_price_series(series: str) -> bool:
+    return DC_GATE_ENABLE and DC_PRICE_ENABLE and datacenter_series(series)
+
+
+def dc_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                 ext_ask: Optional[float]
+                 ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """simple_fair_gate on the strike's price. A strike the count gate stops
+    passes here: that gate, next in the quote loop, names the reason."""
+    e = _dc_state["markets"].get(ticker)
+    if dc_gate_reason(ticker, now_ts)[0] or (
+            e is not None and e["end"] - now_ts < DC_PRICE_MIN_DAYS * 86400):
+        return "", {}, None
+    return simple_fair_gate(_dc_state, ticker, now_ts, ext_bid, ext_ask,
+                            tol=DC_PRICE_TOL_CENTS, ttl_min=DC_TTL_SECS / 60,
+                            label="data center", cap=DC_PRICE_CAP)
 
 
 def dc_state_of(series: str) -> Optional[str]:
@@ -28596,9 +28646,12 @@ def dc_state_of(series: str) -> Optional[str]:
 
 def dc_screen_reason(ticker: str, now_ts: float) -> str:
     """Selection-time screen: '' or why the strike may not hold a slot
-    (no fresh read of its state, or the count already reached the strike).
-    The transient count-change hold is the quote loop's alone."""
-    return dc_gate_reason(ticker, now_ts, hold=False)[0]
+    (no fresh read of its state, the count already reached the strike, or no
+    fair value). The transient count-change hold is the quote loop's alone."""
+    why = dc_gate_reason(ticker, now_ts, hold=False)[0]
+    if not why and dc_price_series(series_of(ticker)) and ticker not in _dc_state["markets"]:
+        return "dc_no_price"
+    return why
 
 
 def dc_gate_reason(ticker: str, now_ts: float,
@@ -28619,6 +28672,10 @@ def dc_gate_reason(ticker: str, now_ts: float,
     if e["count"] >= strike:
         return "dc_decided", {"reason": "decided", "state": st,
                               "count": e["count"], "strike": strike}
+    priced = _dc_state["markets"].get(ticker)
+    if DC_PRICE_ENABLE and priced is not None and priced["decided"]:
+        return "dc_decided", {"reason": "decided", "state": st, "count": e["count"],
+                              "high": priced["high"], "strike": strike}
     if hold and e["changed"] is not None and now_ts - e["changed"] < DC_HOLD_SECS:
         return "dc_hold", {"reason": "hold", "state": st, "count": e["count"],
                            "prev": e["prev"],
@@ -67832,13 +67889,15 @@ class IncentiveMarketMaker:
             # same contract -- every network call off the trading thread,
             # the quote loop reads only DC_FAIR_FILE. One pass reads the
             # DC_STATES pages plus any state whose series has a live program,
-            # ~1 s apart, and logs every read (datacenter_counts_*.jsonl --
-            # the growth history the fair value will be fitted from). A
-            # failed read keeps the old entry, which ages out of DC_TTL_SECS:
-            # the gate fails closed.
+            # ~1 s apart, logs every read (datacenter_counts_*.jsonl) and
+            # prices Kalshi's open strikes off the counts (DC_PRICE_ENABLE; the
+            # strikes re-listed every DC_MARKETS_REFRESH_SECS through this
+            # thread's own signed reader). A failed read keeps the old entry,
+            # which ages out of DC_TTL_SECS: the gate fails closed.
             log(f"dc-count gate: refresh {DC_REFRESH_SECS}s, stale after "
                 f"{DC_TTL_SECS}s, hold {DC_HOLD_SECS}s after a count change, "
-                f"decided once count >= strike; states {','.join(DC_STATES)} "
+                f"decided once count >= strike; fair value "
+                f"{f'{DC_PRICE_TOL_CENTS}c' if DC_PRICE_ENABLE else 'off'}; states {','.join(DC_STATES)} "
                 f"+ any with a program; file {DC_FAIR_FILE}")
 
             def _dc_fair_refresh():
@@ -67847,6 +67906,9 @@ class IncentiveMarketMaker:
                 except Exception as e:
                     log(f"{self.tag} ! dc-count refresher disabled: {e}")
                     return
+                reader = fair_reader()
+                get_json = reader if reader is not None else datacenter_fair._kalshi_get
+                markets, listed_at, listed_for, list_err = [], 0.0, set(), None
                 last = None
                 while True:
                     delay = max(60, DC_REFRESH_SECS)
@@ -67857,17 +67919,33 @@ class IncentiveMarketMaker:
                                 states.add(dc_state_of(series_of(t)))
                     except Exception:
                         pass                  # the configured states still read
+                    if DC_PRICE_ENABLE and (states - listed_for
+                                            or time.time() - listed_at >= DC_MARKETS_REFRESH_SECS):
+                        try:                  # a failed list keeps the last one
+                            markets = datacenter_fair.list_markets(get_json, states)
+                            listed_at, listed_for, list_err = time.time(), set(states), None
+                        except Exception as e:
+                            if list_err != type(e).__name__:
+                                log(f"{self.tag} ! dc-count: Kalshi's strikes not listed: "
+                                    f"{type(e).__name__}: {str(e)[:120]}")
+                            list_err = type(e).__name__
                     try:
                         ok, failed, changes = datacenter_fair.write_fair_file(
-                            DC_FAIR_FILE, STATUS_DIR, states)
+                            DC_FAIR_FILE, STATUS_DIR, states, markets=markets)
                         for c in changes:
                             log(f"{self.tag} dc-count change: {c} -- the "
                                 f"state's strikes stand aside "
                                 f"{DC_HOLD_SECS // 60} min")
-                        if last != (ok, tuple(failed)):
+                        done = datacenter_fair._load(DC_FAIR_FILE)
+                        unpriced = done.get("unpriced") or {}
+                        now_read = (ok, tuple(failed), len(done.get("markets") or {}), len(unpriced))
+                        if last != now_read:
                             log(f"{self.tag} dc-count refresh: {ok} states read"
-                                + (f", failed {','.join(failed)}" if failed else ""))
-                        last = (ok, tuple(failed))
+                                + (f", failed {','.join(failed)}" if failed else "")
+                                + f"; {now_read[2]} strikes priced"
+                                + (f", {len(unpriced)} not ({'; '.join(f'{t}: {w}' for t, w in sorted(unpriced.items())[:3])})"
+                                   if unpriced else ""))
+                        last = now_read
                     except Exception as e:
                         err = f"err:{type(e).__name__}:{str(e)[:80]}"
                         if last != err:

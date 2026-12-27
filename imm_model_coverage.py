@@ -471,7 +471,8 @@ def check_vercel(progs: Dict[str, dict], now_ts: float) -> List[dict]:
 def check_datacenter(progs: Dict[str, dict], now_ts: float) -> List[dict]:
     """State data-center counts (datacenter_fair): every state with a program
     is read automatically; a state with paying markets but no count in the
-    file is FAIL-CLOSED (the gate stands it aside)."""
+    file, or a paying strike with no fair value, is FAIL-CLOSED (the gate
+    stands it aside)."""
     by_state = defaultdict(list)
     for t in progs:
         st = imm.dc_state_of(_series(t))
@@ -488,6 +489,15 @@ def check_datacenter(progs: Dict[str, dict], now_ts: float) -> List[dict]:
             out.append(_gap("Data-center counts (datacenter_fair)", st, ts, "closed",
                             "no count read for this state",
                             "check the datacenter refresher's source for the state"))
+            continue
+        if not imm.DC_PRICE_ENABLE:
+            continue
+        no_price = [t for t in ts if t not in (data.get("markets") or {})]
+        if no_price:
+            why = (data.get("unpriced") or {}).get(no_price[0], "not in Kalshi's list yet")
+            out.append(_gap("Data-center counts (datacenter_fair)", f"{st}: no fair value", no_price,
+                            "closed", why, "teach datacenter_fair.parse_market the wording / "
+                            "add the state's spring 2025 count to datacenter_history.json"))
     return out
 
 

@@ -268,10 +268,10 @@ def is_standard(d) -> bool:
 # here would drift from the bot; asking its functions cannot.
 #   - Vercel is scored on the MODEL (vercel_fair_p), not the blend with the
 #     book's mid the bot leads with since 11/26: the blend is part market.
-#   - Not here: datacenter (a count gate, no fair), gasbuddy (retired), Carbon
-#     Arc's array shadow, and the per-city rain dailies (the station each
-#     one's rules name is learned by the running bot; the KXRAIN dailies are
-#     priced). They stay in the raw archive.
+#   - Not here: gasbuddy (retired), Carbon Arc's array shadow, and the
+#     per-city rain dailies (the station each one's rules name is learned by
+#     the running bot; the KXRAIN dailies are priced). They stay in the raw
+#     archive.
 UNIVERSE_TAIL_BYTES = 12_000_000   # the newest selection snapshot (~4,300 rows, ~6 MB on 11/26)
 UNIVERSE_WINDOW_S = 600            # rows within 10 min of the newest are that snapshot
 _BOT = None

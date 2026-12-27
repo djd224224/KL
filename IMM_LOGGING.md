@@ -304,7 +304,6 @@ launcher's env) and asks those functions.
     0.72c; 75 were identical. The rest were strikes whose file was rewritten
     after the bot logged them.
 - **Not priced, so raw only:**
-  - datacenter (a count gate, no fair);
   - gasbuddy (retired);
   - Carbon Arc's array shadow;
   - the per-city rain dailies. The station each one's rules name is learned
@@ -509,14 +508,15 @@ and `IMM_ANALYTICS=0` does not stop it. `kind` is one of:
   figures). Written on a state's first read of the UTC day and whenever its
   count or breakdown changes.
 
-It is the growth history the year-end fair is to be fitted from. The gate has
-no fair yet: it only stands aside on a stale read, after a count change, and
-on a decided strike.
+Since 2026-12-26 it is also what the fair value's short-horizon terms were fitted
+on (`datacenter_fair.py`, THE FAIR VALUE; `python datacenter_fair.py backtest`
+re-scores them on this log). The fair itself is in `datacenter_fair.json`
+("markets"), which the fair snapshotter marks beside the book.
 
 **Size:** 0.56-0.57 MB a day (11/21-11/27). 11/27: 4,050 `read` rows (9
 states) and 21 `detail`.
 
-**Readers:** none (only tests). No switch stops the log alone: the refresher
+**Readers:** `datacenter_fair.py backtest`, by hand. No switch stops the log alone: the refresher
 runs while `IMM_DC_GATE_ENABLE` and `IMM_DATACENTER_ALLOW` are on, and the gate
 off quotes the family blind.
 

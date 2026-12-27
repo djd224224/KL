@@ -387,7 +387,7 @@ def setUpModule():
     imm._politics_news_state["mtimes"] = (None, None)
     # the data center count file (2026-10-01) is reloaded by every run_cycle
     imm.DC_FAIR_FILE = os.path.join(tmp, "datacenter_fair.json")
-    imm._dc_state.update(mtime=0.0, entries={})
+    imm._dc_state.update(mtime=0.0, entries={}, markets={})
     # the OpenRouter market-share fair file (2026-09-30) is reloaded by every
     # run_cycle (missed in the first cut: a full-suite run left the share
     # gate's fixture in the live run-logs/incentive-mm -- see
@@ -4544,13 +4544,17 @@ class TestDatacenterCountGate(unittest.TestCase):
     def _iso(ago: float) -> str:
         return datetime.fromtimestamp(time.time() - ago, timezone.utc).isoformat()
 
-    def _write(self, **tx):
+    def _write(self, p=0.5, days=300.0, decided=False, **tx):
         e = {"count": 537, "read_at": self._iso(0), "changed_at": None,
              "prev_count": None}
         e.update(tx)
+        markets = {} if p is None else {self.T: {
+            "p": p, "event": "KXTXDATACENTERS-99DEC31", "fetched_at": e["read_at"], "need": 580,
+            "count": e["count"], "high": 581 if decided else e["count"], "decided": decided,
+            "end": self._iso(-days * 86400)}}
         with open(imm.DC_FAIR_FILE, "w", encoding="utf-8") as f:
-            json.dump({"states": {"TX": e}}, f)
-        imm._dc_state.update(mtime=0.0, entries={})
+            json.dump({"states": {"TX": e}, "markets": markets}, f)
+        imm._dc_state.update(mtime=0.0, entries={}, markets={})
         imm.load_dc_fair()
 
     def tearDown(self):
@@ -4558,7 +4562,78 @@ class TestDatacenterCountGate(unittest.TestCase):
             os.remove(imm.DC_FAIR_FILE)
         except FileNotFoundError:
             pass
-        imm._dc_state.update(mtime=0.0, entries={})
+        imm._dc_state.update(mtime=0.0, entries={}, markets={})
+
+    def test_the_fair_holds_a_side_15c_past_it(self):
+        """Jack 2026-12-26: "Build fair for data centers"."""
+        now = time.time()
+
+        def gate(bid, ask):
+            return imm.fair_file_gate("KXTXDATACENTERS", self.T, now, bid, ask)
+        self._write(p=0.5)
+        self.assertEqual(gate(49, 51), ("dc-fair", "", {}, None))
+        self.assertEqual(gate(64, 66)[1:], ("", {}, None))            # 14c over: inside the band
+        label, why, inputs, caps = gate(70, 72)
+        self.assertEqual((label, why, inputs["reason"], caps), ("dc-fair", "", "band", (65, 35)))
+        self.assertEqual(gate(28, 30)[3], (65, 35))
+        with mock.patch.object(imm, "DC_PRICE_CAP", False):
+            self.assertTrue(gate(70, 72)[1])                          # no caps: it stands aside
+
+    def test_no_price_fails_closed(self):
+        now = time.time()
+        self._write(p=None)
+        self.assertEqual(imm.fair_file_gate("KXTXDATACENTERS", self.T, now, 49, 51)[2], {"reason": "no_read"})
+        self.assertEqual(imm.dc_screen_reason(self.T, now), "dc_no_price")
+        self.assertEqual(imm.dc_gate_reason(self.T, now), ("", {}))   # the count gate has nothing to say
+        with mock.patch.object(imm, "DC_PRICE_ENABLE", False):        # the count gate alone, as before
+            self.assertIsNone(imm.fair_file_gate("KXTXDATACENTERS", self.T, now, 49, 51))
+            self.assertEqual(imm.dc_screen_reason(self.T, now), "")
+
+    def test_the_count_gate_names_its_own_reasons(self):
+        """No read, a stale one, a hold or a decided strike is the count gate's,
+        next in the quote loop: the fair gate passes it on."""
+        now = time.time()
+        for tx in ({"read_at": self._iso(imm.DC_TTL_SECS + 60)}, {"count": 580},
+                   {"count": 538, "changed_at": self._iso(60), "prev_count": 537}):
+            self._write(p=0.1, **tx)
+            self.assertTrue(imm.dc_gate_reason(self.T, now)[0])
+            self.assertEqual(imm.dc_fair_gate(self.T, now, 49, 51), ("", {}, None))
+
+    def test_the_last_two_weeks_are_the_count_gates(self):
+        now = time.time()
+        self._write(p=0.1, days=imm.DC_PRICE_MIN_DAYS + 1)
+        self.assertEqual(imm.dc_fair_gate(self.T, now, 49, 51)[2], (25, 0))
+        self._write(p=0.1, days=imm.DC_PRICE_MIN_DAYS - 1)
+        self.assertEqual(imm.dc_fair_gate(self.T, now, 49, 51), ("", {}, None))
+        self.assertEqual(imm.dc_screen_reason(self.T, now), "")
+
+    def test_a_strike_touched_and_left_stays_decided(self):
+        """Kalshi settles on the highest figure shown (Ohio's 290 at 291, the
+        page back at 287)."""
+        self._write(p=0.995, count=575, decided=True)
+        why, inputs = imm.dc_gate_reason(self.T, time.time())
+        self.assertEqual((why, inputs["high"], inputs["count"]), ("dc_decided", 581, 575))
+        self.assertEqual(imm.dc_screen_reason(self.T, time.time()), "dc_decided")
+        with mock.patch.object(imm, "DC_PRICE_ENABLE", False):
+            self.assertEqual(imm.dc_gate_reason(self.T, time.time()), ("", {}))
+
+    def test_the_writers_file_is_what_the_gate_reads(self):
+        import datacenter_fair as dcf
+        m = {"ticker": "KXTXDATACENTERS-27DEC31-T800", "event_ticker": "KXTXDATACENTERS-27DEC31",
+             "open_time": "2026-12-22T15:00:00Z", "strike_type": "greater_or_equal",
+             "rules_primary": "If the number of data centers listed by Data Center Map in Texas during 2027 "
+                              "is at least 800, then the market resolves to Yes."}
+        at = datetime(2027, 3, 1, tzinfo=timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as d:
+            dcf.write_fair_file(imm.DC_FAIR_FILE, d, ["TX"], now=at, pause=0, markets=[m],
+                                fetch=lambda _p: "We currently have <b>700</b> data centers listed")
+        imm._dc_state.update(mtime=0.0, entries={}, markets={})
+        imm.load_dc_fair()
+        e = imm._dc_state["markets"][m["ticker"]]
+        self.assertEqual(e["end"], datetime(2028, 1, 1, 5, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(imm.dc_gate_reason(m["ticker"], at + 60), ("", {}))
+        fair = round(e["p"] * 100)
+        self.assertEqual(imm.dc_fair_gate(m["ticker"], at + 60, fair - 1, fair + 1), ("", {}, None))
 
     def test_reasons(self):
         self.assertEqual(imm.dc_state_of("KXTXDATACENTERS"), "TX")
@@ -4607,6 +4682,15 @@ class TestDatacenterCountGate(unittest.TestCase):
                     prev_count=537)
         bot.run_cycle()
         self.assertTrue(sides())                        # quoting again
+        self._write(p=0.2)                              # the 49/51 book is 29c over the fair
+        bot.run_cycle()
+        bids = [o["price_cents"] if "price_cents" in o else o["price"] for o in bot.state.sim_orders.values()
+                if o["ticker"] == self.T and o["book_side"] == "bid"]
+        self.assertTrue(all(b <= 35 for b in bids), bids)
+        self.assertIn("ask", sides())
+        self._write(p=None)                             # no price: it stands aside
+        bot.run_cycle()
+        self.assertEqual(sides(), set())
 
 
 class TestRampAIIndexAllowlist(unittest.TestCase):

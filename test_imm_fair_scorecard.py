@@ -307,6 +307,11 @@ class BotViewTests(Base):
                                          "KXOPENVREQ-28NOV26-T10P2", "KXOPENVREQ-28NOV26-T5",
                                          "KXNOTAFAIR-26DEC01-T3"])])
 
+    def test_a_priced_datacenter_file_is_marked(self):
+        """The data center fair (2026-12-26) is in the standard shape."""
+        self.assertTrue(fm.is_standard({"states": {"TX": {"count": 700}}, "markets": {
+            "KXTXDATACENTERS-27DEC31-T800": {"p": 0.6, "event": "KXTXDATACENTERS-27DEC31"}}}))
+
     def test_each_family_is_priced_by_the_bots_own_functions_and_its_globals_put_back(self):
         now = et_ts(DAY, 15)
         self.files(now)
