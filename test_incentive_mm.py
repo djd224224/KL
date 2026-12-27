@@ -61926,6 +61926,32 @@ class TestPresidentialStateFair(unittest.TestCase):
         b = imm.psp_band(self.T, ref, dict(self.PX, **{self.PRIM: (None, None)}))
         self.assertEqual((b["lo"], b["hi"]), (0.0, 67.0))
 
+    def test_an_adding_bid_goes_to_the_middle(self):
+        # Jack 2026-12-26: "Yes", to raising the by-person limit to the middle of the range
+        ref = self._ref()
+        bid = lambda px=None: imm.psp_band(self.T, ref, dict(self.PX, **(px or {})))["bid"]
+        self.assertEqual(bid(), 14.12)                          # half-way from 12.16 to 16.08
+        for frac, want in ((0.0, 12.16), (0.25, 13.14), (1.0, 16.08)):
+            with mock.patch.object(imm, "PSP_BID_FRAC", frac):  # 0 = the switch back
+                self.assertEqual(bid(), want, frac)
+        # a primary priced over the national market: 10-11c nominee, 30/34c primary. The middle
+        # (14.59c) is over the nominee's 11c x 67c = 7.37c, which is all the contract can be worth
+        over = {self.PRIM: (30.0, 34.0), self.NAT: (10.0, 11.0)}
+        self.assertEqual(bid(over), 7.37)
+        with mock.patch.object(imm, "PSP_BID_NOM_CAP", False):
+            self.assertEqual(bid(over), 14.59)
+        # never under the low end, whatever the prices: crossed sources give hi < lo
+        self.assertEqual(bid({self.PTY: (64.0, 30.0)}), 12.16)
+        # a missing primary bid or ask is a stand-in (0c, 100c), not a price: no middle from it
+        self.assertEqual(bid({self.PRIM: (19.0, None)}), 12.16)
+        self.assertEqual(bid({self.PRIM: (None, 20.0)}), 0.0)
+        # no nominee ask: the low end; no low end: no bid
+        self.assertEqual(bid({self.NAT: (23.0, None)}), 12.16)
+        self.assertIsNone(bid({self.NAT: (None, 24.0)}))
+        # no primary market in the state: the middle of the national price's own band
+        b = imm.psp_band(self.T, ref, {k: v for k, v in self.PX.items() if k != self.PRIM})
+        self.assertEqual((b["lo"], b["bid"], b["hi"]), (14.72, 15.4, 16.08))
+
     def test_no_party_or_national_price_rests_nothing_new(self):
         ref = self._ref()
         for miss in (self.PTY, self.NAT):
@@ -61957,6 +61983,16 @@ class TestPresidentialStateFair(unittest.TestCase):
             ("ask", 13, 100), ("ask", 17, 200), ("ask", 21, 100), ("bid", 11, 200),
             ("bid", 12, 400)])
         self.assertEqual(f(14.0, 16.0, 100)[0], ("ask", 14, 100))
+        # the bid's own bound (THE BID GOES TO THE MIDDLE) moves the adding bid alone: a long
+        # still sells down to the low end, a short still buys up to the high one
+        m = lambda pos: sorted((x.book_side, x.price_cents, x.count) for x in
+                               imm.psp_clamp_quotes(rungs, 12.16, 16.08, pos, bid=14.12))
+        self.assertEqual(m(0.0), [("ask", 17, 300), ("ask", 21, 100), ("bid", 11, 200),
+                                  ("bid", 14, 400)])
+        self.assertEqual(m(100), [("ask", 13, 100), ("ask", 17, 200), ("ask", 21, 100),
+                                  ("bid", 11, 200), ("bid", 14, 400)])
+        self.assertEqual(m(-150), [("ask", 17, 300), ("ask", 21, 100), ("bid", 11, 200),
+                                   ("bid", 14, 250), ("bid", 15, 150)])
         # no fair: only what closes the position rests
         self.assertEqual(f(None, None), [])
         self.assertEqual(f(None, None, 350), [("ask", 13, 300), ("ask", 21, 50)])
@@ -62062,25 +62098,41 @@ class TestPresidentialStateFair(unittest.TestCase):
         return bot, rungs, lines, reads
 
     def test_a_cycle_rests_inside_the_band(self):
-        # off: joins the 15x16 book; on: bid <= 12.16c, ask >= 16.08c
+        # off: joins the 15x16 book; on: bid <= 14.12c (the middle), ask >= 16.08c
         _b, rungs, _l, reads = self._cycle("off")
         self.assertEqual((rungs, reads), ({"bid": 15, "ask": 16}, []))
         _b, rungs, lines, _r = self._cycle("dry")
         self.assertEqual(rungs, {"bid": 15, "ask": 16})
         self.assertTrue(any("presidential state fair (dry)" in s for s in lines), lines)
         bot, rungs, lines, reads = self._cycle("on")
-        self.assertEqual(rungs, {"bid": 12, "ask": 17}, [ln for ln in lines if "earn" in ln.lower()])
-        self.assertTrue(any("bid <= 12.16c, ask >= 16.08c; primary 19/20; nominee 23/24; "
-                            "party 64/67" in s for s in lines),
+        self.assertEqual(rungs, {"bid": 14, "ask": 17}, [ln for ln in lines if "earn" in ln.lower()])
+        self.assertTrue(any("bid <= 14.12c, ask >= 16.08c; low end 12.16c; primary 19/20; "
+                            "nominee 23/24; party 64/67" in s for s in lines),
                         [s for s in lines if "presidential" in s])
+        with mock.patch.object(imm, "PSP_BID_FRAC", 0.0):       # the switch back
+            _b, rungs, lines, _r = self._cycle("on")
+        self.assertEqual(rungs, {"bid": 12, "ask": 17})
+        self.assertTrue(any("bid <= 12.16c, ask >= 16.08c; primary 19/20" in s for s in lines))
         # the national flow stand-down takes the national market to this name's states
         self.assertEqual(imm.natflow_targets(self.NAT, bot._natnom_names, bot._natnom_px,
                                              bot._natnom_ask), [("KXPRESSTATEPERSON", "JOSS")])
         self.assertLessEqual(reads.count("prices"), 2, reads)
 
+    def test_the_sink_row_says_the_bid_bound(self):
+        # pvd_waves.own_bid_limit reads "bid" (the dark check's limit)
+        _clean_persist()
+        bot, _c, _r = self._bot()
+        rows = []
+        m = types.SimpleNamespace(series=imm.PSP_SERIES, ticker=self.T)
+        with mock.patch.object(imm, "PSP_FAIR_MODE", "on"), mock.patch.object(imm, "log"), \
+                mock.patch.object(bot, "_sink", lambda name, row: rows.append((name, row))):
+            bot._psp_fair(self.T, m, [imm.Quote(self.T, "bid", 15, 400)], time.time())
+        got = [r for n, r in rows if n == "psp_fair"]
+        self.assertEqual([(r["lo"], r["bid"], r["hi"]) for r in got], [(12.16, 14.12, 16.08)])
+
     def test_a_fair_bid_under_1c_rests_through_the_whole_cycle(self):
-        # Jack 2026-12-22: "under 1c is fine": 2c x 33c = 0.66c, on a 2c x 20c book
-        # priced in tenths of a cent -- no later step drops the 0.6c bid
+        # Jack 2026-12-22: "under 1c is fine": 2-3c x 33-35c, the middle 0.855c, on a
+        # 2c x 20c book priced in tenths of a cent -- no later step drops the 0.8c bid
         grid = {"price_level_structure": "tapered_deci_cent", "yes_bid_dollars": "0.0200",
                 "yes_ask_dollars": "0.2000", "price_ranges": [
                     {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
@@ -62088,7 +62140,7 @@ class TestPresidentialStateFair(unittest.TestCase):
                     {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]}
         px = {self.PRIM: (2.0, 3.0), self.NAT: (2.0, 3.0), self.PTY: (33.0, 35.0)}
         books = {self.T: {"yes_dollars": [["0.0200", "100"]], "no_dollars": [["0.8000", "100"]]}}
-        for floor, want in ((0.1, [0.6]), (1.0, [])):
+        for floor, want in ((0.1, [0.8]), (1.0, [])):
             with mock.patch.object(imm, "PSP_BID_MIN_C", floor):
                 bot, _r, lines, _reads = self._cycle("on", px=px, books=books, grid=grid)
             bids = [o.get("yes_price_exact") for o in bot.state.sim_orders.values()
@@ -62106,10 +62158,10 @@ class TestPresidentialStateFair(unittest.TestCase):
         q = [imm.Quote(self.T, "bid", 15, 400)]
         now = time.time()
         with mock.patch.object(imm, "PSP_FAIR_MODE", "on"), mock.patch.object(imm, "log"):
-            self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q, now)], [12])
+            self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q, now)], [14])
             client.fail = True
             at = now + imm.PSP_STALE_SECS
-            self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q, at - 5)], [12])
+            self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q, at - 5)], [14])
             self.assertEqual(bot._psp_fair(self.T, m, q, at + 5), [])
             # another series' rungs are never touched
             other = types.SimpleNamespace(series="KXPRESSTATE", ticker=self.PTY)

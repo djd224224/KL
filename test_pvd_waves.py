@@ -1133,7 +1133,7 @@ class DarkcheckTests(unittest.TestCase):
         bot holds under the national price's ceiling, or our fair, with the book's bid above it."""
         nts = self.now.timestamp()
         L = json.load(open(pw.LIST, encoding="utf-8"))
-        ts = {"NAT": 0, "PSP": 0, "OVER": 0, "BOTH": 5, "OLD": 0, "NONE": 0, "NOBID": 0}
+        ts = {"NAT": 0, "PSP": 0, "MID": 0, "MIDOVER": 0, "OVER": 0, "BOTH": 5, "OLD": 0, "NONE": 0, "NOBID": 0}
         for k, ask in ts.items():
             L["markets"][f"KXAAA-29-{k}"] = {"stop": self.z(-48), "period_start": self.z(2), "wave_added": self.z(1),
                                              "bid_size": 300, "ask_size": ask}
@@ -1150,6 +1150,11 @@ class DarkcheckTests(unittest.TestCase):
                     dict(nat, ts=nts - 600, ticker="KXAAA-29-BOTH"),
                     dict(nat, ts=nts - 7200, ticker="KXAAA-29-OLD")],              # before the bot's start
                 "psp_fair": [{"mode": "on", "ts": nts - 600, "ticker": "KXAAA-29-PSP", "lo": 3.2, "hi": 9.0},
+                             # since 12/26 the row says the bid's own limit, over the low end
+                             {"mode": "on", "ts": nts - 600, "ticker": "KXAAA-29-MID", "lo": 3.2, "bid": 4.4,
+                              "hi": 9.0},
+                             {"mode": "on", "ts": nts - 600, "ticker": "KXAAA-29-MIDOVER", "lo": 3.2, "bid": 6.1,
+                              "hi": 9.0},
                              {"mode": "on", "ts": nts - 600, "ticker": "KXAAA-29-NOBID", "lo": None, "hi": 9.0}]}
         paths = [os.path.join(INC, f"{s}_{self.now:%Y-%m-%d}.jsonl") for s in rows]
         for p, s in zip(paths, rows):
@@ -1164,12 +1169,14 @@ class DarkcheckTests(unittest.TestCase):
         try:
             got = kinds()
             self.assertEqual({k: r["kind"] for k, r in got.items()},
-                             {"NAT": pw.LIMIT_KIND, "PSP": pw.LIMIT_KIND, "OVER": "unexplained",
+                             {"NAT": pw.LIMIT_KIND, "PSP": pw.LIMIT_KIND, "MID": pw.LIMIT_KIND,
+                              "MIDOVER": "unexplained", "OVER": "unexplained",
                               "BOTH": "unexplained", "OLD": "unexplained", "NONE": "unexplained",
                               "NOBID": "unexplained"})
             self.assertEqual((got["NAT"]["limit_c"], got["NAT"]["book_bid_c"]), (1.12, 5.0))
             self.assertIn("national nominee price's ceiling", got["NAT"]["reason"])
             self.assertIn("our fair", got["PSP"]["reason"])
+            self.assertEqual((got["PSP"]["limit_c"], got["MID"]["limit_c"]), (3.2, 4.4))
             # the ceiling on the national price NOW: 0.8c -> 6c lifts it over the book's 5c bid
             self.assertEqual(kinds(**{"KXNAT-28-A": (5.0, 6.0)})["NAT"]["kind"], "unexplained")
             self.assertEqual(kinds(**{"KXNAT-28-A": (2.0, None)})["NAT"]["limit_c"], 2.8)      # no ask: its bid

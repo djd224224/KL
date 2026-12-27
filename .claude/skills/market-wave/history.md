@@ -503,5 +503,21 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **The rule** (Jack, 11/04): "dont quote 1c", set on the post-vote books. The bot kept it on every wave: a loser's ask (last trade 10c or under) rested at 2c and up, whatever the wave's band. It held off two of the seven ask-trial markets, PA (0.9c) and KY (1.9c).
 - **Jack, 12/26:** "Why was the rule put in place? Seems unnecessary", then **"Drop the 1c ask, keep the 10c ask"**. The 10c rule is the presidential waves' `ALL:90.01:0` side cap and is untouched.
 - **How:** a loser's ask rests down to its market's own band edge. It only loosens: a market with no band of its own, or one from 2c, keeps 2c, and nothing rests under 1c. The scan judges the side the same way.
-- **The reach at 19:35Z on 12/26:** 58 of 9,992 listed markets had a last trade at 10c or under and an ask under 2c. 8 of them had their ask switched on, a 1-99c band and an ask at 1c or more: about \$3,100 tied up if every one fills at its list size. No price ladder was among them, and the scan had left out no market for this reason. PA, at 0.9c, still rests no ask.
+- **The reach at 19:35Z on 12/26:** 58 of 9,992 listed markets had a last trade at 10c or under and an ask under 2c. 8 of them had their ask switched on, a 1-99c band and an ask at 1c or more. **Only 1 of the 8, KY of the trial, started quoting:** six had no reward program running and one had no bids. Jack had been told 8 markets and about \$3,100. Check the program, the list entry's stop and the book before giving a reach. No price ladder was among them, and the scan had left out no market for this reason. PA, at 0.9c, still rests no ask.
 - **Back:** `IMM_PVD_DECIDED_ASK_OWN_BAND=0` in the launcher env and a restart.
+
+## 12/26: by-person bids go to the middle of the fair
+
+- **The question:** 117 of w1223-presperson's 140 markets were dark on 12/26, listed bid-only with the book's bid over our low end. Jack was offered the middle of the range, "so it's ready if Kalshi renews?": **"Yes"**. The programs end on 12/27 at 05:00Z and none was upcoming at 23:52Z on 12/26.
+- **The options at \$2,500 a market** (books of 12/26 23:45Z, rewards MODELLED at \$50 a market a week):
+
+| Bid up to | Markets back | Rewards/day | Cash | Over nominee x party if all fill |
+|---|---|---|---|---|
+| the low end (before) | 0 | \$0 | \$0 | \$0 |
+| **the middle, never over nominee x party** | 9 | \$11 | \$22,500 | \$0 |
+| the plain middle | 16 | \$20 | \$40,000 | \$2,335 |
+
+- **Why the cap:** the contract pays only the party's nominee. Where the state primary is priced over the national market the plain middle was over nominee ask x party ask (71 of 140 markets), and over the person's own national ask on two (Warnock GA, Buttigieg MI). The offer had put the overpayment at \$11, counted against the middle itself.
+- **It also raises the 23 already quoting,** by 0.3c to 3.0c at most: the limit moves, the quotes still follow the book.
+- **Not taken:** the top of the range, the nominee price ("Should I bid up to the persons national nominee price?": it leaves out that the party must win the state too), the book's own bid.
+- **Back:** `IMM_PSP_BID_FRAC=0` in the launcher env and a restart; `IMM_PSP_BID_NOM_CAP=0` = the plain middle.
