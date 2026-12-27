@@ -217,6 +217,15 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(st(cap("ALL:90.01:0", "KXGOOD-28PA-ABC:50:1000")), [pw.PASS])
         self.assertEqual([r[0] for r in own("KXGOOD-28PA-ABC:50:5")], [pw.FAIL])       # a probe lot
         self.assertEqual([r[0] for r in own("KXGOOD-28PA-ABC:50:5", auto=False)], [pw.WARN])
+        # ...and so is one side's own cap on every market (ALL.ask:C:N, Jack 2026-12-27 "quote at 300 size")
+        one = lambda *v, auto=True: [r for r in pw.wave_checks("w", cap(*v), auto=auto) if r[1] == "w main one-side caps"]
+        self.assertEqual(one("ALL:90.01:0", "KXGOOD-28PA-ABC:50:1000"), [])
+        got = one("ALL:90.01:0", "ALL.ask:90.01:300")
+        self.assertEqual([(r[0], r[2]) for r in got], [(pw.PASS, "ALL.ask 300 from 90.01c")])
+        self.assertEqual(st(cap("ALL:90.01:0", "ALL.ask:90.01:300")), [pw.PASS])
+        self.assertEqual([r[0] for r in one("ALL.ask:90.01:5")], [pw.FAIL])            # a probe lot
+        self.assertEqual([r[0] for r in one("ALL.asks:90.01:300")], [pw.FAIL])         # no such side
+        self.assertEqual([r[0] for r in one("ALL.asks:90.01:300", auto=False)], [pw.WARN])
 
     def test_tune_stamps_the_wave_added_and_the_report_lists_every_lever(self):
         """the bot's UNWIND_ONLY_WAVES covers only waves added before it (the tune

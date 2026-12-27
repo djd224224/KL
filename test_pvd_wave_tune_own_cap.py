@@ -201,5 +201,87 @@ class OwnSideCap(unittest.TestCase):
         self.same(400, args, self.pace(*[0.60] * 5))
 
 
+EVERY = ("--side-cap", "ALL.ask:90.01:300")
+
+
+class EverySuchAsk(unittest.TestCase):
+    """ALL.ask:C:N (Jack 2026-12-27: "Remove 10c ask but quote at 300 size and cap at 300 size"): every ask
+    that ties up 90.01c+ rests exactly 300; a market's own cap goes before it, the 90c+ bids stay off."""
+
+    def test_the_asks_rest_300_the_90c_bids_stay_off_and_an_own_cap_goes_first(self):
+        for args in (ALL0 + EVERY + OWN, EVERY + OWN + ALL0, OWN + ALL0 + EVERY):
+            r = Run(self, 1000)
+            L, _ = r.run_tune(extra=args)
+            self.assertEqual((L[R1]["ask_size"], L[R2]["ask_size"]), (700, 300), args)
+            self.assertNotIn("bid_size", L[R2])
+            self.assertIn("ask 300 (cap: 94c a contract, every such ask's own)", L[R2]["cheap"])
+            self.assertIn("this market's own", L[R1]["cheap"])
+            L2, out = r.run_tune(extra=args)                                    # no churn
+            self.assertEqual(L2, L)
+            self.assertNotIn("WROTE", out)
+            r.touch[R2] = (95.0, 97.0, 0.0)                                     # a 95c bid: the plain cap's, off
+            L, _ = r.run_tune(extra=args)
+            self.assertEqual((L[R2]["bid_size"], L[R2].get("ask_size")), (0, None))
+            r.touch[R2] = (4.0, 6.0, 0.0)
+            L, _ = r.run_tune(extra=ALL0 + OWN)                                 # taken out: asks off again
+            self.assertEqual((L[R1]["ask_size"], L[R2]["ask_size"]), (700, 0))
+
+    def test_the_line_the_series_and_the_side(self):
+        for args, px, want in ((EVERY, 9.9, 300), (EVERY, 10.0, None),
+                               (("--side-cap", "KXRPRESPRIMARY.ask:90.01:300"), 6.0, 300),
+                               (("--side-cap", "KXOTHER.ask:90.01:300"), 6.0, None),
+                               (("--side-cap", "ALL.bid:90.01:300"), 6.0, None),
+                               (("--side-cap", "ALL.asks:90.01:300"), 6.0, None)):       # no such side
+            r = Run(self, 1000)
+            r.touch[R1] = (4.0, px, 0.0)
+            L, _ = r.run_tune(extra=args)
+            self.assertEqual((L[R1].get("ask_size"), L[R1].get("bid_size")), (want, None), (args, px))
+
+    def test_a_smaller_market_rests_300_there_too(self):
+        r = Run(self, 100)
+        L, _ = r.run_tune(extra=ALL0 + EVERY)
+        self.assertEqual((L[R1]["size"], L[R1]["ask_size"]), (100, 300))
+
+    def test_no_multiple_or_bank_step_moves_it(self):
+        r = Run(self, 1000)
+        r.proj[R1] = r.proj[R2] = 0.10
+        args = ("--size-mult-file", r.file("m.json", {R1: 5, R2: 5}), "--side-mult-file",
+                r.file("s.json", {R1: {"bid": 2, "ask": 1.25}}), "--bank-max", "3000", "--cheap-tiers", "5:15",
+                "--cost-mult", "KXRPRESPRIMARY:ask:99:5")
+        for _ in range(3):
+            L, _o = r.run_tune(extra=ALL0 + EVERY + args)
+            self.assertEqual((L[R1]["ask_size"], L[R2]["ask_size"]), (300, 300))
+            self.assertGreater(L[R1]["bid_size"], 100000)
+
+    def test_a_missed_touch_read_does_not_raise_it(self):
+        r = Run(self, 1000)
+        mult = r.file("m.json", {R1: 5, R2: 5})
+        r.touch = {}
+        L, _ = r.run_tune(extra=ALL0 + EVERY + ("--size-mult-file", mult))
+        self.assertEqual((L[R1]["ask_size"], L[R2]["ask_size"]), (300, 300))
+
+    def test_the_dollar_steps_leave_its_dollars_out(self):
+        # everything but the ask is what the asks-off rule gives, run by run
+        args = ("--cap-usd", "500", "--cap-usd-step", "500", "--cap-usd-step-own", "0.01",
+                "--cap-usd-step-own-one-side")
+        a, b, bids = Run(self, 10000), Run(self, 10000), set()
+        for t in (R1, R2):
+            a.proj[t] = b.proj[t] = 0.60
+            b.rest[t]["ask"] = [300, 282.0]
+        for i in range(6):
+            A, _ = a.run_tune(extra=ALL0 + args)
+            B, _ = b.run_tune(extra=ALL0 + EVERY + args)
+            for t in (R1, R2):
+                self.assertEqual((A[t]["ask_size"], B[t]["ask_size"]), (0, 300), i)
+                self.assertEqual(plain(A[t]), plain(B[t]), i)
+            for r, L in ((a, A), (b, B)):
+                for t in (R1, R2):
+                    n = L[t].get("bid_size") or L[t]["size"]
+                    r.rest[t]["bid"] = [n, n * r.touch[t][0] / 100]
+                r.back()
+            bids.add(B[R1].get("bid_size") or B[R1]["size"])
+        self.assertGreater(len(bids), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

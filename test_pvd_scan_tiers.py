@@ -213,6 +213,24 @@ class TheTunesSizes(SizeUpToTheBar):
                                    **self.WAVE)
             self.assertEqual((taken[0]["mult"], taken[0]["sized"]), (1.0, (4500, 700)))
 
+    def test_one_sides_own_cap_on_every_market(self):
+        # ALL.ask:C:N (Jack 2026-12-27: "Remove 10c ask but quote at 300 size and cap at 300 size"): the ask at
+        # exactly N, the 90c+ bid on the plain cap, a market's own first
+        every, o = ("ALL.ask", 90.01, 300), "KXFOOPRIMARY-28XX-DEF"
+        for caps in ([("ALL", 90.01, 0), every, (T, 50.0, 700)], [every, (T, 50.0, 700), ("ALL", 90.01, 0)]):
+            with mock.patch.object(ps, "SIDE_CAPS", caps):
+                self.assertEqual((ps.cap_for(T, 98, "ask"), ps.cap_for(o, 98, "ask"), ps.cap_for(o, 98, "bid"),
+                                  ps.cap_for(o, 88, "ask"), ps.cap_for(o, None, "ask"), ps.own_cap(o, 98, "ask"),
+                                  ps.own_cap(o, 98, "bid")), (700, 300, 0, None, None, 300, None))
+        with mock.patch.object(ps, "SIDE_CAPS", [("KXFOOPRIMARY.ask", 90.01, 300)]):
+            self.assertEqual((ps.cap_for(T, 98, "ask"), ps.cap_for("KXBAR-28-A", 98, "ask")), (300, None))
+        # neither the size multiple nor the side multiple moves it
+        pd = 1.10 / self.f(4500, 300) * 1.0001
+        for sm, want in (({}, 1.5), ({T: (1.5, 1.5)}, 1.0)):
+            taken, _s = self.score(pd, SIDE_CAPS=[("ALL", 90.01, 0), every], MAX_MULT=5.0, MULT_BASE=300,
+                                   SIDE_MULTS=sm, **self.WAVE)
+            self.assertEqual((taken[0]["mult"], taken[0]["sized"]), (want, (4500, 300)))
+
     def test_the_capped_ask_rests_its_cap_at_every_multiple(self):
         # uncapped, x1.5 clears with the 98c ask at 450 (test_the_smallest_quarter_step...);
         # capped at 300 the 1c bid has to carry it, so it takes a bigger multiple
