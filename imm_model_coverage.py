@@ -21,7 +21,7 @@ emailed on first sight and re-sent every REALERT_HOURS while it stays open
 (imm_family_watch pass 5). Each check reads the bot's own membership test
 and the fair file its refresher writes, so "covered" means what the live
 gate means. A check that errors is itself reported (an unreadable fair file
-is a coverage gap of its own).
+is a coverage gap of its own), once it has failed two passes running.
 
   python imm_model_coverage.py           # print the current gaps (read-only)
 """
@@ -53,6 +53,13 @@ FAIR_STALE_HOURS = float(os.environ.get("IMM_MODEL_FAIR_STALE_HOURS", "6"))
 # 10/22), and a watch pass inside that window reported a closed gap. One
 # pass later a real gap is still open.
 NEVER_READ_SETTLE_SECS = float(os.environ.get("IMM_MODEL_GAP_SETTLE_MIN", "20")) * 60
+# A check that raises waits the same way (Jack 2026-12-27: "Yes fix the
+# first"): the 21:50 ET pass on 12/26 started one second before a landing
+# changed the bot's files, ran the NEW checks on the OLD incentive_mm, and
+# emailed an AttributeError that was gone at the next pass. Passes are 30 min
+# apart, so a check that is really broken is emailed on its second failure.
+CHECK_FAILED_SETTLE_SECS = float(os.environ.get(
+    "IMM_MODEL_CHECK_FAILED_SETTLE_MIN", "20")) * 60
 # the bot's day logs in STATUS_DIR (incentive_mm's log(), by UTC date), read
 # for a refresher's last outcome line
 BOT_LOG_GLOB = "incentive-mm-20??-??-??.log"
@@ -706,6 +713,7 @@ def find_gaps(progs: Dict[str, dict], now_ts: Optional[float] = None,
                      f"{type(e).__name__}: {str(e)[:160]}",
                      "the coverage check itself failed; fix the check or the "
                      "file it reads")
+            g["settle_secs"] = CHECK_FAILED_SETTLE_SECS
             gaps[g["key"]] = g
     return gaps
 

@@ -223,6 +223,31 @@ class TestCoverage(unittest.TestCase):
         self.assertIn("Daily rain (rain_fair)|(fair file)", gaps)
         self.assertIn("broken|(check failed)", gaps)
 
+    def test_a_failed_check_is_emailed_only_on_its_second_pass_running(self):
+        """2026-12-27: the 12/26 21:50 ET pass ran new checks on an old
+        incentive_mm and emailed an AttributeError the next pass did not have."""
+        def broken(_progs, _now):
+            raise AttributeError("module 'incentive_mm' has no attribute 'X'")
+        bad = mc.find_gaps({}, 1000.0, [broken])
+        # failed once, then passed: nothing sent, nothing remembered
+        due, st = mc.due({}, bad, 1000.0)
+        self.assertEqual(due, [])
+        self.assertIn("broken|(check failed)", st)
+        due, st = mc.due(st, {}, 1000.0 + 1800)
+        self.assertEqual((due, st), ([], {}))
+        # a later single failure starts its own wait
+        due, st = mc.due(st, bad, 1000.0 + 3600)
+        self.assertEqual(due, [])
+        # failed again at the next pass: emailed as new, then daily
+        due, st = mc.due(st, bad, 1000.0 + 5400)
+        self.assertEqual([(k, new) for k, _g, _f, new in due],
+                         [("broken|(check failed)", True)])
+        self.assertEqual(mc.due(st, bad, 1000.0 + 7200)[0], [])
+        self.assertEqual(len(mc.due(st, bad, 1000.0 + 5400 + 86400)[0]), 1)
+        # an ordinary gap still goes out on first sight
+        g = mc._gap("Fam", "ent", ["KXA-1"], "open", "why", "fix")
+        self.assertEqual(len(mc.due({}, {g["key"]: g}, 1000.0)[0]), 1)
+
     def test_treasury_vercel_and_youtube_gaps(self):
         import treasury_fair as tf
         import vercel_fair as vf

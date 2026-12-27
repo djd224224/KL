@@ -103,6 +103,14 @@ import imm_rows
 import imm_upcoming  # fetch_upcoming_raw: the UPCOMING PROGRAMS research targets
 import politics_news  # POLITICS: NEWS-DRIVEN OUT, the tape half (2026-11-28)
 import imm_dashboard as dash  # family_of: the dashboard's families (stdlib-only)
+# The passes' own modules load HERE, with incentive_mm, not inside their pass
+# (2026-12-27): the passes start about a minute into the run, and on 12/26 a
+# landing in that minute gave the old incentive_mm the new imm_model_coverage,
+# whose check then failed on a name only the new incentive_mm has
+import imm_model_coverage as mcov
+import imm_release_calendar as irc
+import imm_size_test_report as istr
+import ca_settled_dry as csd
 from incentive_mm import log
 
 GAP_ALERT_MIN_DPD = float(os.environ.get("IMM_GAP_ALERT_MIN_DPD", "5"))
@@ -2962,7 +2970,6 @@ def model_coverage_pass(progs: Dict[str, dict], state: dict, dry: bool,
     2026-11-18 ("Yes, build them") the markets of UPCOMING programs are
     checked too, so a new city / entity / strike is modeled before its
     program starts instead of sitting dark (fail-closed) after it."""
-    import imm_model_coverage as mcov
     now_ts = time.time()
     try:
         markets = dict(progs)
@@ -2998,7 +3005,6 @@ def release_calendar_pass(client, new_series: List[Tuple[str, str]], state: dict
     """Pass 6 (Jack 2026-10-22): keep the release pause's calendar current
     (imm_release_calendar.run) and email a report left with no upcoming date;
     the pass's own failure is emailed too (at most daily)."""
-    import imm_release_calendar as irc
     now_ts = time.time()
     try:
         line, mail = irc.run(client, new_series, state.setdefault("release_cal", {}), dry)
@@ -3026,7 +3032,6 @@ def size_test_pass(state: dict, dry: bool, summary: List[str]) -> None:
     test once an ET day (imm_size_test_report.run) -- its stop rule and its
     day-7 / final emails; the pass's own failure is emailed too (at most
     daily)."""
-    import imm_size_test_report as istr
     now = datetime.now(timezone.utc)
     st = state.setdefault("size_test", {})
     if not istr.due(st, now):
@@ -3058,7 +3063,6 @@ def ca_settled_pass(progs: dict, state: dict, dry: bool, summary: List[str]) -> 
     DRY RUN (ca_settled_dry.run_pass) -- logs what the mode would rest and
     its estimated reward; places nothing. The pass's own failure is emailed
     (at most daily)."""
-    import ca_settled_dry as csd
     now = datetime.now(timezone.utc)
     try:
         res = csd.run_pass(progs, now=now, dry=dry)

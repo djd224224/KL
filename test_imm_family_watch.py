@@ -1935,6 +1935,33 @@ class TestQuoteCalls(unittest.TestCase):
         self.assertEqual(sent[1:], ["IMM-WATCH model coverage pass FAILED"])
 
 
+class TestPassModulesLoadWithTheBot(unittest.TestCase):
+    """2026-12-27: a module that reads incentive_mm and loads inside its pass
+    can be a landing newer than the incentive_mm already loaded."""
+
+    def test_no_bot_reading_module_is_loaded_inside_a_pass(self):
+        import ast
+        here = os.path.dirname(os.path.abspath(fw.__file__))
+        with open(os.path.join(here, "imm_family_watch.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        late = []
+        for fn in ast.walk(tree):
+            if not (isinstance(fn, ast.FunctionDef) and fn.name.endswith("_pass")):
+                continue
+            for node in ast.walk(fn):
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module] if isinstance(node, ast.ImportFrom) else [])
+                for n in names:
+                    path = os.path.join(here, f"{n}.py")
+                    if os.path.exists(path):
+                        with open(path, encoding="utf-8") as f:
+                            if re.search(r"^import incentive_mm", f.read(), re.M):
+                                late.append((fn.name, n))
+        self.assertEqual(late, [])
+        for name in ("mcov", "irc", "istr", "csd"):
+            self.assertIs(getattr(fw, name).imm, fw.imm)
+
+
 class TestReleaseCalendarPass(unittest.TestCase):
     """Pass 6 (Jack 2026-10-22: "Yes email. Also check daily ..."): its email
     goes out unless dry, and a failing pass is emailed at most daily."""
