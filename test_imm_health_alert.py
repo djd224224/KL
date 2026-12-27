@@ -1572,28 +1572,29 @@ class CreditStalenessTests(unittest.TestCase):
             ha.check_credit_staleness(Alerter(), {} if state is None else state, "now")
         return sent
 
-    def test_a_month_behind_is_quiet_past_thirty_days_alerts(self):
-        self.assertEqual(ha.CREDIT_STALE_DAYS, 30)
-        self.assertEqual(self.subjects(13), [])         # 12/18's case: 13 days behind, alerted at 8
-        self.assertEqual(self.subjects(30), [])
+    def test_a_missing_day_is_quiet_past_three_days_alerts(self):
+        self.assertEqual(ha.CREDIT_STALE_DAYS, 3)
+        self.assertEqual(self.subjects(1), [])          # any evening, on the UTC date
+        self.assertEqual(self.subjects(3), [])          # a day without credits, and a pull missed
         st = {}
-        self.assertEqual(self.subjects(31, st), ["IMM reward ledger 31d stale"])
-        self.assertEqual(self.subjects(31, st), [])     # once a day
+        self.assertEqual(self.subjects(4, st), ["IMM reward ledger 4d stale"])
+        self.assertEqual(self.subjects(4, st), [])      # once a day
 
-    def test_the_email_states_the_age_and_asks_for_nothing(self):
-        self.subjects(31)
+    def test_the_email_names_the_pull_and_asks_for_nothing(self):
+        self.subjects(4)
         body = self.texts[0]
-        latest = (datetime.now(timezone.utc).date() - timedelta(days=31)).isoformat()
-        self.assertIn("31 days old", body)
+        latest = (datetime.now(timezone.utc).date() - timedelta(days=4)).isoformat()
+        self.assertIn("4 days old", body)
         self.assertIn(latest, body)
         self.assertIn("Nothing to do", body)
+        self.assertIn("reward-recon-task.log", body)
         for ask in ("paste", "statement", "imm_reward_recon", "To refresh", "rewards page"):
             self.assertNotIn(ask.lower(), body.lower())
         self.assertIn("estimates", body)                # what the age means for the numbers
 
     def test_the_alert_already_sent_today_clears_under_the_new_bar(self):
-        st = {"credit_alert_date": "2026-12-19"}        # the live state when the bar moved 8 -> 30
-        self.assertEqual(self.subjects(13, st), [])
+        st = {"credit_alert_date": "2026-12-19"}
+        self.assertEqual(self.subjects(1, st), [])
         self.assertNotIn("credit_alert_date", st)
 
 

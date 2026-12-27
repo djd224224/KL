@@ -186,7 +186,7 @@ Per market each cycle (30–60s poll; fast-lane after prints):
   (A100/H100 ATM ± 1), fair-anchored at-ref quotes at partial size, budget
   $2–3k, plus below-fair penny bids on near-tails (B200 6.50-style).
   Measures BOTH the score-share model and realized adverse selection
-  (`imm_reward_recon.py --statement` pattern for credits; fill logs for
+  (`imm_reward_recon.py`'s daily pull for credits; fill logs for
   pickoff cost).
 - **Phase C (week 2)**: scale to the best 8–12 market-periods family-wide
   with per-GPU fair gates + print embargo; add MS front months; budget

@@ -646,9 +646,24 @@ def sec_scorecard(day: date) -> dict:
             "realization_factor": cal.get("realization_factor"),
             "ledger_through": cal.get("ledger_through"), "generated_at": cal.get("generated_at"),
             "by_family": {k: v.get("realization_factor") for k, v in fam.items()
-                          if isinstance(v, dict)}}
+                          if isinstance(v, dict)},
+            "recent": cal.get("recent")}
     out["credits"] = credit_ledger(day)
     return out
+
+
+# A series is named beside the paid / estimated total when the two are this far
+# apart: $20 over the 28 days, and 5% of its estimate.
+PAID_GAP_USD, PAID_GAP_FRAC, PAID_GAP_ROWS = 20.0, 0.05, 6
+
+
+def paid_gaps(recent: dict) -> tuple:
+    """(series paid less than estimated, series paid more), widest first, each
+    (series, paid, est), from the calibration's `recent` block."""
+    rows = [(k, _f(v.get("paid")), _f(v.get("est"))) for k, v in (recent.get("series") or {}).items()]
+    far = [r for r in rows if abs(r[1] - r[2]) >= max(PAID_GAP_USD, PAID_GAP_FRAC * r[2])]
+    return (sorted((r for r in far if r[1] < r[2]), key=lambda r: r[1] - r[2]),
+            sorted((r for r in far if r[1] > r[2]), key=lambda r: r[2] - r[1]))
 
 
 def credit_ledger(day: date) -> dict:
@@ -12655,7 +12670,7 @@ def incidents_ingest(day: date, entries: list, first_time) -> dict:
 #     period's reward is its period_rewards entry, else the program's reward,
 #     in units of 1e-4 $; a program with no periods is not counted;
 #   - our credits: reward_credits.csv's liquidity rows by ET credit date, read
-#     as credit_ledger reads them (Kalshi's statements, pasted by hand);
+#     as credit_ledger reads them (Kalshi's credit list, pulled every morning);
 #   - over whole weeks: the 4 weeks to the review day or to the last credit on
 #     file, whichever is earlier (so each holds 4 Sunday batches), and the same
 #     4 weeks one window back. Credits trail their periods by about a day.
@@ -14008,6 +14023,18 @@ def _ev_scorecard(ev: dict, a) -> None:
         fam = ", ".join(f"{k} {v}" for k, v in (cal.get("by_family") or {}).items())
         a(f"Credits [M]: ledger through {cr.get('through')} ({cr.get('age_days')} days old); last 7 credited days "
           f"{usd(cr.get('last7_credited'), False)}. Paid/est {cal.get('realization_factor')} (by family: {fam}).")
+    rc = cal.get("recent") or {}
+    if rc.get("ratio"):
+        less, more = paid_gaps(rc)
+
+        def names(rows):
+            return ", ".join(f"{k} {usd(p, False)} / {usd(e, False)}" for k, p, e in rows[:PAID_GAP_ROWS]) + (
+                f" and {len(rows) - PAID_GAP_ROWS} more" if len(rows) > PAID_GAP_ROWS else "")
+        a(f"Paid [M] against estimated (MODELLED), the credits of {rc['from']} to {rc['to']} beside the periods they paid: "
+          f"{usd(rc['paid'], False)} / {usd(rc['est'], False)} = {rc['ratio']:.3f}. "
+          f"Estimate ran high: {names(less) or 'no series'}. Paid more than estimated: {names(more) or 'no series'} "
+          f"(a credit is the account's: hand quotes and other bots on the same event are in it). "
+          f"Events: `events_paid_less` / `events_paid_more` in reward_calibration.json.")
 
 
 def _ev_attribution(ev: dict, a) -> None:

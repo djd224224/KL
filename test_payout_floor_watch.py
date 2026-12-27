@@ -232,7 +232,7 @@ CONF = pfw.finding("credits", "credits:under-floor", "confirmed", "2 liquidity c
 
 class Decide(unittest.TestCase):
     def test_watching_then_signal_then_confirmed(self):
-        st, new, blind, status = pfw.decide({}, [], {}, {"ledger_through": "2026-12-06"}, T0)
+        st, new, blind, status = pfw.decide({}, [], {}, {"ledger_through": "2026-12-09"}, T0)
         self.assertEqual((new, blind, status["status"], status["since"]), ([], [], "watching", None))
         self.assertFalse(status["ledger_stale"])
         st, new, blind, status = pfw.decide(st, [SIG], {}, {}, T0 + timedelta(days=1))
@@ -243,7 +243,7 @@ class Decide(unittest.TestCase):
         st, new, blind, status = pfw.decide(st, [SIG, CONF], {}, {}, T0 + timedelta(days=3))
         self.assertEqual([f["key"] for f in new], ["credits:under-floor"])
         self.assertEqual((status["status"], status["since"]), ("confirmed", "2026-12-14T14:20:00Z"))
-        self.assertFalse(status["ledger_stale"])        # 12/06 is 8.6 days before 12/14 14:20Z (limit 10)
+        self.assertTrue(status["ledger_stale"])         # 12/09 is 5.6 days before 12/14 14:20Z (limit 3)
         self.assertEqual(len(status["findings"]), 2)
 
     def test_signal_stays_when_the_feed_rolls_past_it(self):

@@ -262,6 +262,89 @@ class TestCompressedCycleLogs(unittest.TestCase):
         self.assertEqual((est2, hr2), (est0, hr0))
         self.assertIn("scanned cycle_log_2026-10-01.csv", log2)
 
+    def test_the_hourly_read_serves_the_totals_too(self):
+        """One read of a day's log, not two (0.9 GB a day in late December)."""
+        est0, hr0, _log = self._both()
+        os.remove(rec.EST_CACHE)
+        os.remove(rec.HOURLY_CACHE)
+        real, reads = rec._scan_cycle_log, []
+
+        def scan(path, *a, **k):
+            reads.append(os.path.basename(path))
+            return real(path, *a, **k)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(rec, "_scan_cycle_log", scan):
+            self.assertEqual(rec.rebuild_hourly(), hr0)
+            self.assertEqual(rec.rebuild_estimates(), est0)
+            self.assertEqual(reads, ["cycle_log_2026-10-01.csv", "cycle_log_2026-10-02.csv"])
+            self.assertEqual(rec._SCANNED, {})
+            # another job's hourly read: the totals come from its cache, no log is read
+            os.remove(rec.EST_CACHE)
+            again = rec.rebuild_estimates()
+            self.assertEqual(len(reads), 2)
+        t = "KXA-26OCT27-T1"
+        self.assertAlmostEqual(again[t]["est"], est0[t]["est"], places=5)
+        self.assertEqual((again[t]["first"], again[t]["last"]),
+                         (rec._ts("2026-10-01T10:00:00Z"), rec._ts("2026-10-02T12:00:00Z")))
+
+    def test_the_hourly_cache_is_rewritten_a_day_at_a_time(self):
+        _est, hr0, _log = self._both()
+        with open(rec.HOURLY_CACHE, encoding="utf-8") as f:
+            cache = json.load(f)
+        self.assertEqual(sorted(cache), ["cycle_log_2026-10-01.csv", "cycle_log_2026-10-02.csv"])
+        # a day whose log is gone stays; a day whose log changed is read again
+        cache["cycle_log_2026-09-30.csv"] = {"sig": "1:1", "markets": {"KXOLD-1": {"1": 2.0}}}
+        cache["cycle_log_2026-10-02.csv"]["sig"] = "0:0"
+        cache["cycle_log_2026-10-02.csv"]["markets"] = {"KXWRONG-1": {"1": 9.0}}
+        with open(rec.HOURLY_CACHE, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        _est, hr1, log = self._both()
+        self.assertEqual(hr1, hr0)
+        self.assertEqual(log.count("scanned"), 1)
+        with open(rec.HOURLY_CACHE, encoding="utf-8") as f:
+            back = json.load(f)
+        self.assertEqual(back["cycle_log_2026-09-30.csv"], cache["cycle_log_2026-09-30.csv"])
+        self.assertIn("KXA-26OCT27-T1", back["cycle_log_2026-10-02.csv"]["markets"])
+
+    def test_the_daily_job_leaves_a_log_the_bot_is_writing_alone(self):
+        """The 07:10 digest read today's log; the 07:50 job needs it only to
+        midnight in New York, and a 0.5 GB read slows the live bot."""
+        _est, hr0, _log = self._both()
+        with open(self.paths[1], "a", encoding="utf-8", newline="") as f:
+            f.write("2026-10-02T11:01:00Z,KXA-26OCT27-T1,0,0,0,0,0,0.2,2,0,0,86400,0\n")
+        hour, out = rec._ts("2026-10-02T11:00:00Z"), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(rec.rebuild_hourly(read_to=hour), hr0)
+            est = rec.rebuild_estimates()
+        self.assertNotIn("scanned", out.getvalue())
+        self.assertAlmostEqual(est["KXA-26OCT27-T1"]["est"], 27.0, places=5)
+        # not read that far yet, or asked for the whole day: read again, both caches
+        for read_to in (hour + 3600, None):
+            with open(rec.HOURLY_CACHE, encoding="utf-8") as f:
+                cache = json.load(f)
+            cache["cycle_log_2026-10-02.csv"]["sig"] = "0:0"
+            with open(rec.HOURLY_CACHE, "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rec.rebuild_hourly(read_to=read_to)
+                est = rec.rebuild_estimates()
+            self.assertEqual(out.getvalue().count("scanned"), 1)
+            self.assertAlmostEqual(est["KXA-26OCT27-T1"]["est"], 33.0, places=5)
+
+    def test_a_cut_hourly_cache_costs_only_the_days_past_the_cut(self):
+        _est, hr0, _log = self._both()
+        with open(rec.HOURLY_CACHE, encoding="utf-8") as f:
+            txt = f.read()
+        with open(rec.HOURLY_CACHE, "w", encoding="utf-8") as f:
+            f.write(txt[:-9])
+        _est, hr1, log = self._both()
+        self.assertEqual(hr1, hr0)
+        self.assertEqual(log.count("scanned"), 1)
+        with open(rec.HOURLY_CACHE, encoding="utf-8") as f:
+            self.assertEqual(len(json.load(f)), 2)
+        self.assertEqual(rec.rebuild_hourly(max_date="2026-10-01"),
+                         {t: {h: v for h, v in hs.items() if h < _h("2026-10-02T00:00:00Z")}
+                          for t, hs in hr0.items()})
+
 
 def _h(iso):
     """UTC hour index of an ISO time (the hourly cache's key)."""
@@ -1141,6 +1224,213 @@ class TestLoadProgramsSelective(unittest.TestCase):
             rec.unpaid_estimate(_FakePrograms({}), now_utc=datetime(2026, 12, 5, tzinfo=timezone.utc),
                                 calib={}, hourly=hourly)
         self.assertEqual([set(c.args[0]) for c in lp.call_args_list], [set(hourly)])
+
+
+class _FakeCredits:
+    """GET /portfolio/credit_history: newest first, `page` rows at a time."""
+
+    def __init__(self, credits, page=2, fail_at=None):
+        self.credits = sorted(credits, key=lambda c: c["created_time"], reverse=True)
+        self.page, self.fail_at, self.calls = page, fail_at, []
+
+    def get(self, path, params=None):
+        params = dict(params or {})
+        self.calls.append((path, params))
+        if self.fail_at == len(self.calls):
+            raise OSError("503")
+        rows = [c for c in self.credits
+                if rec._ts(c["created_time"]) >= params.get("min_ts", 0)]
+        i = int(params.get("cursor") or 0)
+        return {"credits": rows[i:i + self.page],
+                "cursor": str(i + self.page) if i + self.page < len(rows) else ""}
+
+
+def _credit(cid, when, event="KXA-26DEC20", amount="1.50", reason=None, **kw):
+    return dict({"credit_id": cid, "type": "incentive", "status": "applied",
+                 "amount_dollars": amount, "created_time": when,
+                 "reason": reason or f"Liquidity Incentive for event {event}"}, **kw)
+
+
+class TestCreditPull(unittest.TestCase):
+    """Jack 2026-12-26 "Yes" to "Should I set up the daily pull of real
+    rewards?": the ledger is read from Kalshi's own credit list, not pasted."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        for name, val in (("STATUS_DIR", d), ("LEDGER_PATH", os.path.join(d, "reward_credits.csv")),
+                          ("CALIB_PATH", os.path.join(d, "reward_calibration.json"))):
+            p = mock.patch.object(rec, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def pull(self, credits, **kw):
+        api, out = _FakeCredits(credits, **kw), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            added = rec.pull_credits(get=api.get)
+        return added, api, out.getvalue()
+
+    def test_every_page_is_read_and_a_repeat_changes_nothing(self):
+        credits = [_credit(str(i), f"2026-12-2{i}T12:00:00Z") for i in range(5)]
+        credits.append(_credit("5", "2026-12-24T12:00:00Z"))   # same day, event, amount: a 2nd market
+        added, api, out = self.pull(credits)
+        self.assertEqual((added, len(api.calls)), (6, 3))
+        self.assertNotIn("min_ts", api.calls[0][1])            # an empty ledger: the whole history
+        self.assertEqual(rec.load_ledger().count(("2026-12-24", "KXA-26DEC20", 1.5, "Liquidity")), 2)
+        self.assertIn("6 new ($9.00)", out)
+        credits.append(_credit("6", "2026-12-25T12:00:00Z", amount="2.00"))
+        added, api, out = self.pull(credits)
+        self.assertEqual(added, 1)
+        self.assertIn("1 new ($2.00); ledger 7 credits through 2026-12-25", out)
+        # from 00:00 in New York, 7 days before the ledger's last credit
+        self.assertEqual(api.calls[0][1]["min_ts"], rec._ts("2026-12-17T05:00:00Z"))
+        self.assertEqual(self.pull(credits)[0], 0)
+        self.assertEqual(len(rec.load_ledger()), 7)
+
+    def test_a_row_that_slides_onto_the_next_page_counts_once(self):
+        a, b, c = (_credit(x, f"2026-12-2{x}T12:00:00Z") for x in "321")
+        pages = iter([{"credits": [a, b], "cursor": "p2"}, {"credits": [b, c], "cursor": ""}])
+        rows = rec.fetch_credits(get=lambda path, params: next(pages))
+        self.assertEqual([r["credit_id"] for r in rows], ["3", "2", "1"])
+
+    def test_a_read_that_stops_early_writes_nothing(self):
+        credits = [_credit(str(i), f"2026-12-2{i}T12:00:00Z") for i in range(5)]
+        with self.assertRaises(OSError):
+            self.pull(credits, fail_at=2)
+        self.assertFalse(os.path.exists(rec.LEDGER_PATH))
+        for answer, why in (({"error": "x"}, "no `credits` list"),
+                            ({"credits": [{"type": "incentive"}]}, "without an id"),
+                            ({"credits": [], "cursor": "same"}, "the cursor repeated")):
+            with self.assertRaisesRegex(rec.CreditPullError, why):
+                rec.pull_credits(get=lambda path, params, a=answer: a)
+        with mock.patch.object(rec, "CREDIT_PULL_MAX_PAGES", 2), \
+                self.assertRaisesRegex(rec.CreditPullError, "still going after 2 pages"):
+            self.pull(credits)
+        self.assertFalse(os.path.exists(rec.LEDGER_PATH))
+
+    def test_a_credit_is_dated_in_new_york_summer_and_winter(self):
+        rows, _left = rec.credit_rows([
+            _credit("1", "2026-07-02T03:59:59.123456Z"), _credit("2", "2026-07-02T04:00:00Z"),
+            _credit("3", "2026-12-02T04:59:59Z"), _credit("4", "2026-12-02T05:00:00Z")])
+        self.assertEqual([r[0] for r in rows], ["2026-07-01", "2026-07-02", "2026-12-01", "2026-12-02"])
+
+    def test_only_rewards_paid_enter_the_ledger(self):
+        rows, left = rec.credit_rows([
+            _credit("1", "2026-12-02T12:00:00Z"),
+            _credit("2", "2026-12-02T12:00:00Z", reason="Volume Incentive for event KXV-26", amount="0.31"),
+            _credit("3", "2026-12-02T12:00:00Z", type="interest"),
+            _credit("4", "2026-12-02T12:00:00Z", status="pending"),
+            _credit("5", "2026-12-02T12:00:00Z", reason="referral", amount="25.00")])
+        self.assertEqual(rows, [("2026-12-02", "KXA-26DEC20", 1.5, "Liquidity"),
+                                ("2026-12-02", "KXV-26", 0.31, "Volume")])
+        self.assertEqual(dict(left), {"type interest": 1, "incentive, status pending": 1,
+                                      "incentive, reason not a reward's: referral": 1})
+
+    def test_a_ledger_row_kalshi_does_not_list_stops_the_merge(self):
+        """Its date or title read another way would count that money twice."""
+        old = [("2026-12-20", "KXA-26DEC20", 1.5, "Liquidity"),
+               ("2026-12-01", "KXOLD-26", 9.0, "Liquidity")]     # before the overlap: not checked
+        rec.write_ledger(old)
+        moved = [_credit("1", "2026-12-21T12:00:00Z")]
+        with self.assertRaisesRegex(rec.CreditPullError, r"1 ledger credits since 2026-12-13 \(\$1\.50\)"):
+            self.pull(moved)
+        self.assertEqual(sorted(rec.load_ledger()), sorted(old))
+        self.assertEqual(self.pull(moved + [_credit("0", "2026-12-20T12:00:00Z")])[0], 1)
+
+    def run_main(self, *args, fails=(), **patches):
+        """main() with its steps faked: (exit code, the steps run, the output)."""
+        ran, out = [], io.StringIO()
+
+        def step(name, ret=None):
+            def run(*a, **k):
+                ran.append(name)
+                if name in fails:
+                    raise OSError(f"{name} 503")
+                return ret
+            return run
+        with mock.patch.multiple(rec, refresh_programs=step("programs"), pull_credits=step("credits"),
+                                 reconcile=step("reconcile", ([], [])), report=step("report", {}),
+                                 write_calibration=step("calibration"), **patches), \
+                contextlib.redirect_stdout(out):
+            rc = rec.main(list(args))
+        return rc, ran, out.getvalue()
+
+    def test_the_daily_job_pulls_then_calibrates_and_one_failure_stops_no_other(self):
+        cal = ["reconcile", "report", "calibration"]
+        self.assertEqual(self.run_main("--refresh-programs")[:2], (0, ["programs", "credits"] + cal))
+        rc, ran, out = self.run_main("--refresh-programs", fails=("credits",))
+        self.assertEqual((rc, ran), (1, ["programs", "credits"]))
+        self.assertIn("credit pull FAILED, ledger unchanged: OSError: credits 503", out)
+        rc, ran, out = self.run_main("--refresh-programs", fails=("programs",))
+        self.assertEqual((rc, ran), (1, ["programs", "credits"] + cal))
+        self.assertIn("program refresh FAILED: OSError: programs 503", out)
+        self.assertEqual(self.run_main("--pull-credits")[:2], (0, ["credits"]))
+        self.assertEqual(self.run_main("--pull-credits", "--report")[:2], (0, ["credits"] + cal))
+
+    def test_the_kill_switch_leaves_the_program_refresh_alone(self):
+        rc, ran, out = self.run_main("--refresh-programs", CREDIT_PULL=False)
+        self.assertEqual((rc, ran), (0, ["programs"]))
+        self.assertIn("the pull is off", out)
+
+
+class TestRecentPay(unittest.TestCase):
+    """Paid against estimated, each period beside the credits that paid it: on
+    12/26 a day's pay set beside the same day's accrual read 3% short, and the
+    same money matched by period read 2.6% over."""
+
+    A = ("2026-12-18T05:00:00Z", "2026-12-20T05:00:00Z")
+    B = ("2026-12-20T05:00:00Z", "2026-12-21T17:00:00Z")
+
+    def bounds(self):
+        return [(rec._ts(a), rec._ts(b)) for a, b in (self.A, self.B)]
+
+    def test_each_period_is_paid_on_its_own_and_only_over_the_minimum(self):
+        hours = {_h(self.A[0]): 1.25, _h(self.A[0]) + 30: 1.0, _h(self.B[0]): 0.6}
+        self.assertEqual(rec.paid_units(hours, self.bounds()), [(rec._ts(self.A[1]), 2.25)])
+        hours[_h(self.B[0]) + 5] = 0.5
+        self.assertEqual([(e, round(v, 6)) for e, v in rec.paid_units(hours, self.bounds())],
+                         [(rec._ts(self.A[1]), 2.25), (rec._ts(self.B[1]), 1.1)])
+
+    def test_the_units_add_up_to_the_floored_accrual(self):
+        hours = {_h(self.A[0]) + i: 0.07 * (i % 5) for i in range(84)}
+        got = rec.paid_units(hours, self.bounds())
+        paid, _n, _per, _out = rec.floored_accrual(sum(hours.values()), hours, self.bounds())
+        self.assertAlmostEqual(sum(v for _e, v in got), paid, places=6)
+
+    def test_reconcile_puts_a_period_on_the_day_after_its_last(self):
+        """Ends 00:00 in New York 12/20: 12/19 was its last day, paid 12/20.
+        Ends 12:00 on 12/21: paid 12/22."""
+        t = "KXA-26DEC21-T1"
+        hours = {_h(self.A[0]): 2.0, _h(self.B[0]): 3.0}
+        progs = {t: {"start": self.A[0], "end": self.B[1], "paid": True,
+                     "periods": [[*self.A, True], [*self.B, True]]}}
+        ledger = [("2026-12-20", "KXA-26DEC21", 2.10, "Liquidity"),
+                  ("2026-12-22", "KXA-26DEC21", 2.40, "Liquidity"),
+                  ("2026-12-22", "KXB-26DEC21", 7.00, "Liquidity"),       # never quoted by this bot
+                  ("2026-12-22", "KXA-26DEC21", 0.40, "Volume"),
+                  ("2026-11-24", "KXA-26DEC21", 5.00, "Liquidity")]       # before the 28 days
+        est = {t: {"est": 5.0, "first": rec._ts(self.A[0]), "last": rec._ts(self.B[1]),
+                   "cycles": 9, "two_sided": 9}}
+        with mock.patch.object(rec, "load_ledger", return_value=ledger), \
+                mock.patch.object(rec, "rebuild_hourly", return_value={t: hours}), \
+                mock.patch.object(rec, "rebuild_estimates", return_value=est), \
+                mock.patch.object(rec, "load_programs", return_value=progs):
+            rec.reconcile(now_utc=datetime(2026, 12, 23, tzinfo=timezone.utc))
+        self.assertEqual(rec.LAST_DUE, {("KXA-26DEC21", "2026-12-20"): [2.0, 1],
+                                        ("KXA-26DEC21", "2026-12-22"): [3.0, 1]})
+        got = rec.recent_pay(ledger, rec.LAST_DUE, {"KXA-26DEC21"})
+        self.assertEqual((got["from"], got["to"], got["days"]), ("2026-11-25", "2026-12-22", 28))
+        self.assertEqual((got["paid"], got["est"], got["ratio"], got["n_paid"], got["n_est"]),
+                         (4.5, 5.0, 0.9, 2, 2))
+        self.assertEqual(got["series"], {"KXA": {"paid": 4.5, "est": 5.0, "n_paid": 2, "n_est": 2}})
+
+    def test_the_events_furthest_apart_are_named_each_way(self):
+        ledger = [("2026-12-22", "KXA-1", 1.0, "Liquidity"), ("2026-12-22", "KXB-1", 9.0, "Liquidity"),
+                  ("2026-12-22", "KXC-1", 3.0, "Liquidity")]
+        due = {("KXA-1", "2026-12-22"): [4.0, 2], ("KXC-1", "2026-12-22"): [3.2, 1]}
+        got = rec.recent_pay(ledger, due, {"KXA-1", "KXB-1", "KXC-1"})
+        self.assertEqual([r["event"] for r in got["events_paid_less"]], ["KXA-1"])
+        self.assertEqual([r["event"] for r in got["events_paid_more"]], ["KXB-1"])
+        self.assertIsNone(rec.recent_pay([], {}, set()))
 
 
 PAGE_FAILS_ONCE = 1

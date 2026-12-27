@@ -1134,10 +1134,21 @@ place once they are 35 days old, so `cycle_log_2026-10-01.csv` becomes
   complete read of Kalshi's program list (since 12/05; before, each status
   stopped at 200 pages, and no program that started before ~09/26 was in it).
   A failed read logs "program read FAILED" and leaves the last file.
+- `reward_credits.csv` (one row a credit: ET date, event, amount, kind): the
+  rewards Kalshi has PAID. Since 2026-12-26 the same 07:50 ET run reads them
+  from `GET /portfolio/credit_history` (signed; `limit` up to 1000, `cursor`,
+  `min_ts`): it asks from 7 days before the newest row and merges what is new.
+  It holds type `incentive`, status `applied` only, so refunds, interest and
+  one-off credits are left out and counted in the log. A page that fails, or a
+  row of ours in those 7 days that Kalshi's list lacks, writes nothing and logs
+  "credit pull FAILED". Off: `IMM_RECON_CREDIT_PULL=0`. `--statement` still
+  takes a pasted rewards page.
+- `reward_calibration.json` is rewritten after each pull. `recent` (2026-12-26)
+  sets the last 28 days of credits beside the periods they paid: a period is
+  paid the ET day after its last (877 of 902 events, 11/24-12/26). Never set a
+  day's credits beside the same day's accrual.
 - `imm_health_alert.py` emails when the newest credit in `reward_credits.csv` is
-  more than 3 days old. That ledger is the only record of money actually paid
-  and has no API behind it — the human pasting the statement *is* the archive
-  job, so it needs a monitor.
+  more than 3 days old: the daily pull is failing.
 - `imm_fair_marks.py` (every 15 minutes) writes `fair_marks`, `fair_results` and
   `fair_raw` (see above). `imm_fair_scorecard.py` scores them for the daily
   review.
