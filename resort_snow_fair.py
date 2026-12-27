@@ -5,7 +5,9 @@ Jack 2026-10-22: "No way to fair value price it?" -> "Do it best you can and
 quote it". KX<RESORT>SNOW-24DEC26-GT<K> ("If the total snowfall recorded at
 Beaver Creek Resort October 1, 2026 through December 24, 2026 (value
 recorded at 4:00 PM ET on December 24) is above 50 inches, then the market
-resolves to Yes") settles on the resort's own recorded total. No public
+resolves to Yes") settles on the resort's own recorded total. Since 12/26
+Kalshi words the window two other ways (parse_rules): "in the 2026-27 season
+as of Jan 31, 2027 at 4 PM ET" and "in January 2027". No public
 archive of a resort's daily reports exists, so each resort borrows the
 longest nearby NOAA snowfall record (ACIS) that still reports daily, scaled
 to the resort's level:
@@ -35,7 +37,11 @@ to the resort's level:
           follows is what the bot's band catches. A strike without a usable
           book (one-sided, or wider than ANCHOR_MAX_SPREAD_C) borrows its
           neighbours' offsets; an event with no anchored strike has no fair
-          (the bot stands it aside).
+          (the bot stands it aside). Nor has a strike whose book the largest
+          offset (ANCHOR_MAX_OFFSET) leaves over ANCHOR_MAX_MISS_C away: by
+          mid-season the proxy calls some strikes decided that the resort's
+          own count does not (12/26: Beaver Creek over 105", model 99.7c,
+          book 72/79), and the band would rest the bid alone.
   STORMS  any precipitation at the resort's nearest airport (the IEM's
           current observation) reads "snowing" -- a mountain gets snow when
           its valley gets rain -- and the bot stands the event aside while it
@@ -110,6 +116,7 @@ ANCHOR_TAU_HOURS = float(os.environ.get("IMM_RESORT_SNOW_ANCHOR_TAU_HOURS", "24"
 ANCHOR_MAX_STEP_HOURS = 2.0
 ANCHOR_MAX_SPREAD_C = int(os.environ.get("IMM_RESORT_SNOW_ANCHOR_MAX_SPREAD", "10"))
 ANCHOR_MAX_OFFSET = 3.0  # log-odds
+ANCHOR_MAX_MISS_C = 5.0  # a strike the largest offset leaves this far off its book: no fair
 P_FLOOR = 0.002          # the model's P clipped to [P_FLOOR, 1 - P_FLOOR] for log-odds
 
 # series -> the rules' resort name, the resort (lat, lon, tz), the ACIS proxy
@@ -243,6 +250,14 @@ _ALIASES: Dict[str, tuple] = {a: row for row in KNOWN_RESORTS for a in row[1]}
 
 _RULES_RE = re.compile(r"total snowfall recorded at (.+?) ([A-Z][a-z]+ \d{1,2}, \d{4}) "
                        r"through ([A-Z][a-z]+ \d{1,2}, \d{4})")
+# Kalshi's wordings since 12/26 (Jack 2026-12-26: "Yes", to "Should I fix the
+# resort snowfall model ...?"). A season's rules name no first day: SEASON_START
+# is the one the 24DEC26 events named, the same resorts and season.
+_SEASON_RE = re.compile(r"total snowfall recorded at (.+?) in the (\d{4})-(\d{2}) season "
+                        r"as of ([A-Z][a-z]+\.? \d{1,2}, \d{4})")
+_MONTH_RE = re.compile(r"total snowfall recorded at (.+?) in ([A-Z][a-z]+ \d{4}) is above")
+SEASON_START = (10, 1)
+RULES_VERSION = 2        # the parser's: events an older one read are read again at once
 _WET_RE = re.compile(r"(RA|DZ|SN|SG|PL|GR|GS|UP|TS|SH)")
 
 
@@ -422,17 +437,39 @@ def fit_scale(key: str, start: date, end: date, now: datetime,
     return s
 
 
+def _rules_day(text: str) -> date:
+    """"December 24, 2026", "Jan 31, 2027" or "Sept. 30, 2027"; ValueError otherwise."""
+    mon, rest = text.split(" ", 1)
+    mon = mon.rstrip(".")
+    return datetime.strptime(f"{'Sep' if mon == 'Sept' else mon} {rest}",
+                             "%b %d, %Y" if len(mon) <= 4 and mon not in ("June", "July")
+                             else "%B %d, %Y").date()
+
+
 def parse_rules(rules: str) -> Optional[Tuple[str, date, date]]:
-    """(resort, first day, last day) from a market's rules, else None."""
-    m = _RULES_RE.search(rules or "")
-    if not m:
-        return None
+    """(resort, first day, last day) from a market's rules, else None: a
+    window with both days, a season "as of" a day (from SEASON_START of its
+    first year), or a calendar month. A season that is not two years running,
+    or an "as of" day outside it, is None."""
+    rules = " ".join((rules or "").split())
     try:
-        a = datetime.strptime(m.group(2), "%B %d, %Y").date()
-        b = datetime.strptime(m.group(3), "%B %d, %Y").date()
+        m = _RULES_RE.search(rules)
+        if m:
+            return m.group(1).strip(), _rules_day(m.group(2)), _rules_day(m.group(3))
+        m = _SEASON_RE.search(rules)
+        if m:
+            y, last = int(m.group(2)), _rules_day(m.group(4))
+            first = date(y, *SEASON_START)
+            if (y + 1) % 100 != int(m.group(3)) or not first <= last < date(y + 1, *SEASON_START):
+                return None
+            return m.group(1).strip(), first, last
+        m = _MONTH_RE.search(rules)
+        if m:
+            first = _rules_day(m.group(2).replace(" ", " 1, "))
+            return m.group(1).strip(), first, (first + timedelta(days=31)).replace(day=1) - timedelta(days=1)
     except ValueError:
-        return None
-    return m.group(1).strip(), a, b
+        pass
+    return None
 
 
 def book_cents(m: dict) -> Optional[List[int]]:
@@ -694,7 +731,11 @@ def anchor_offsets(strikes: Dict[str, float], p_model: Dict[str, float],
     at ANCHOR_MAX_STEP_HOURS. Any other strike keeps its anchor. A strike
     still without one borrows its neighbours' offsets (linear in the strike
     between the nearest two, the nearest one past either end); no anchored
-    strike -> no offsets."""
+    strike -> no offsets. A strike the largest offset leaves more than
+    ANCHOR_MAX_MISS_C off its book ("miss") has no offset; one the model
+    calls decided, or past that offset ("clip"), lends none -- its offset is
+    the clip's size, not a read of the book (12/26: Keystone over 75" at
+    100c lent over 90", book 80/93, a 29c fair)."""
     keep: Dict[str, dict] = {}
     for t, p in p_model.items():
         a = old.get(t)
@@ -709,17 +750,23 @@ def anchor_offsets(strikes: Dict[str, float], p_model: Dict[str, float],
                 dt = min(ANCHOR_MAX_STEP_HOURS, max(0.0, (ts - float(a["ts"])) / 3600.0))
                 off = float(a["off"]) + (1.0 - math.exp(-dt / ANCHOR_TAU_HOURS)) * (
                     target - float(a["off"]))
+            raw = _logit(mid) - _logit(p)
+            miss = abs(_sigmoid(_logit(p) + target) - mid) * 100 > ANCHOR_MAX_MISS_C
+            clip = abs(raw) > ANCHOR_MAX_OFFSET or not P_FLOOR < p < 1.0 - P_FLOOR
             a = {"off": round(off, 4), "ts": ts, "mid": round(mid * 100, 1),
-                 "p_model": round(p, 4)}
+                 "p_model": round(p, 4), **({"clip": True} if clip else {}),
+                 **({"miss": True} if miss else {})}
         if a is not None:
             keep[t] = a
-    known = sorted((strikes[t], float(a["off"])) for t, a in keep.items() if t in strikes)
+    known = sorted((strikes[t], float(a["off"])) for t, a in keep.items()
+                   if t in strikes and not a.get("clip"))
     offs: Dict[str, float] = {}
     if not known:
         return offs, keep
     for t, k in strikes.items():
         if t in keep:
-            offs[t] = float(keep[t]["off"])
+            if not keep[t].get("miss"):
+                offs[t] = float(keep[t]["off"])
             continue
         lo = [x for x in known if x[0] < k]
         hi = [x for x in known if x[0] > k]
@@ -760,7 +807,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     read_series = old.get("events_series") or list(SERIES)
     fresh = events is not None
     if events is None:
-        if ev_cache and ts - float(events_at or 0) < EVENTS_TTL_SECS \
+        if ev_cache and old.get("rules_version") == RULES_VERSION                 and ts - float(events_at or 0) < EVENTS_TTL_SECS \
                 and not set(series_all) - set(read_series):
             events = ev_cache
         else:
@@ -862,6 +909,9 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                                     old_anchors, ts, calm)
         anchors.update(keep)
         st["anchored"] = len(keep)
+        off_book = sorted(t for t, a in keep.items() if a.get("miss"))
+        if off_book:
+            st["off_book"] = off_book       # the model and the book too far apart: no fair
         if not offs:
             missing.append(ev)
             st["error"] = "no anchor yet"
@@ -881,6 +931,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
         json.dump({"generated_at": now.isoformat(), "markets": markets,
                    "event_state": state, "missing": missing, "events": events,
                    "events_at": events_at, "events_series": read_series,
+                   "rules_version": RULES_VERSION if fresh else old.get("rules_version"),
                    "anchors": anchors, "auto_map": auto_map, "fits": fits,
                    "mapped": mapped, "unmapped": unmapped,
                    "model": {"samples": N_SAMPLES, "kernel_sigma": KERNEL_SIGMA,

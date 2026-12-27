@@ -46,6 +46,30 @@ class TestRulesAndEvents(unittest.TestCase):
                          ("Beaver Creek Resort", date(2026, 10, 1), date(2026, 12, 24)))
         self.assertIsNone(rsf.parse_rules("If the high temperature ..."))
 
+    def test_parse_rules_reads_the_season_and_month_wordings(self):
+        """Kalshi's own text, read 12/26: no resort had a fair until these parsed."""
+        season = ("If the total snowfall recorded at {} in the 2026-27 season as of {} at 4 PM "
+                  "ET is above 90 inches, then the market resolves to Yes.")
+        first, jan, apr = date(2026, 10, 1), date(2027, 1, 31), date(2027, 4, 1)
+        for place in [r["place"] for r in rsf.RESORTS.values()] + ["Stevens Pass"]:
+            self.assertEqual(rsf.parse_rules(season.format(place, "Jan 31, 2027")),
+                             (place, first, jan))
+        for place in ("Killington Resort", "Stratton"):
+            self.assertEqual(rsf.parse_rules(season.format(place, "Apr 1, 2027")),
+                             (place, first, apr))
+        self.assertEqual(rsf.parse_rules(season.format("Stratton", "April 1, 2027"))[2], apr)
+        month = ("If the total snowfall recorded at Alta Ski Area in {} is above 50 inches, "
+                 "then the market resolves to Yes.")
+        for m, a, b in (("January 2027", date(2027, 1, 1), jan),
+                        ("December 2026", date(2026, 12, 1), date(2026, 12, 31)),
+                        ("February 2027", date(2027, 2, 1), date(2027, 2, 28))):
+            self.assertEqual(rsf.parse_rules(month.format(m)), ("Alta Ski Area", a, b))
+        # a season that is not two years running, a day outside it, no such day
+        self.assertIsNone(rsf.parse_rules(season.replace("26-27", "26-28").format("X", "Jan 31, 2027")))
+        self.assertIsNone(rsf.parse_rules(season.format("X", "Jan 31, 2028")))
+        self.assertIsNone(rsf.parse_rules(season.format("X", "Feb 30, 2027")))
+        self.assertIsNone(rsf.parse_rules(month.format("Smarch 2027")))
+
     def test_book_cents(self):
         self.assertEqual(rsf.book_cents({"yes_bid_dollars": "0.5700",
                                          "yes_ask_dollars": "0.5800"}), [57, 58])
@@ -188,6 +212,32 @@ class TestAnchor(unittest.TestCase):
         offs, keep = rsf.anchor_offsets(self.S, self.P, {"A-GT60": [80, 82]}, old,
                                         self.T0 + 3600, calm=False)
         self.assertEqual(keep, old)
+
+    def test_a_strike_no_offset_brings_to_its_book_has_none(self):
+        # the proxy calls 40 decided (p 1.0) against a 72/81 book; 60 fits
+        p = {"A-GT40": 1.0, "A-GT60": 0.24, "A-GT80": 0.10}
+        books = {"A-GT40": [72, 81], "A-GT60": [18, 27]}
+        offs, keep = rsf.anchor_offsets(self.S, p, books, {}, 1000.0, True)
+        self.assertTrue(keep["A-GT40"]["miss"])
+        self.assertNotIn("miss", keep["A-GT60"])
+        self.assertEqual(set(offs), {"A-GT60", "A-GT80"})
+        self.assertEqual(offs["A-GT80"], offs["A-GT60"])
+        # still none on a pass with no fresh book, back once the book agrees
+        self.assertNotIn("A-GT40", rsf.anchor_offsets(self.S, p, {}, keep, 1600.0, True)[0])
+        offs, keep = rsf.anchor_offsets(self.S, p, {"A-GT40": [95, 97]}, keep, 4600.0, True)
+        self.assertIn("A-GT40", offs)
+
+    def test_a_strike_the_model_calls_decided_lends_no_offset(self):
+        # Keystone 12/26 23:57Z: 90's book is 13c wide, 105 and 120 are empty
+        strikes = {f"K-GT{k}": float(k) for k in (75, 90, 105, 120, 135)}
+        p = dict(zip(strikes, (1.0, 0.8075, 0.479, 0.2802, 0.1691)))
+        books = {"K-GT75": [93, 98], "K-GT90": [80, 93], "K-GT135": [9, 18]}
+        offs, keep = rsf.anchor_offsets(strikes, p, books, {}, 1000.0, True)
+        self.assertTrue(keep["K-GT75"]["clip"])
+        self.assertEqual(offs["K-GT90"], offs["K-GT135"])
+        self.assertAlmostEqual(rsf._sigmoid(rsf._logit(0.8075) + offs["K-GT90"]), 0.76, places=1)
+        # its own fair stays: the offset still lands on its book
+        self.assertAlmostEqual(rsf._sigmoid(rsf._logit(1.0) + offs["K-GT75"]), 0.96, places=2)
 
     def test_strikes_without_a_book_borrow_their_neighbours(self):
         old = {"A-GT40": {"off": 0.2, "ts": self.T0}, "A-GT80": {"off": -0.6, "ts": self.T0}}
