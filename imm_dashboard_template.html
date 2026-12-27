@@ -519,6 +519,21 @@ footer { color: var(--muted); font-size: 12px; }
       </div>
       <div class="bridge-note" id="shrNote"></div>
     </div>
+    <div class="card chartcard" id="retCard">
+      <div class="cardhead"><h3>What the rewards cost, per day</h3></div>
+      <div class="mini-title"><span>Trading loss as % of rewards, 7 days to each day</span><span class="legend" id="retLegend1"></span></div>
+      <div id="retLoss"></div>
+      <div class="mini-title"><span>Rewards per $1,000 resting</span><span class="legend" id="retLegend2"></span></div>
+      <div id="retRest"></div>
+      <div class="mini-title"><span>Trading P&amp;L by source</span><span class="legend" id="retLegend3"></span></div>
+      <div id="retSrc"></div>
+      <div class="bridge-note" id="retNote"></div>
+    </div>
+    <div class="card chartcard" id="missCard">
+      <div class="cardhead"><h3>Reward dollars we miss, by reason, per day</h3><div class="legend" id="missAll"></div></div>
+      <div id="missBody"></div>
+      <div class="bridge-note" id="missNote"></div>
+    </div>
   </div>
   <div class="tiles" id="tiles"></div>
   <div class="attn" id="attn" aria-label="Needs attention"></div>
@@ -1182,7 +1197,7 @@ function lineChart(host, series, o) {
   if (!xs.length) { host.innerHTML = '<div class="empty">No data in this window.</div>'; return; }
   let lo = 0, hi = 0;
   for (const s of series) for (const p of s.pts) { if (p[1] == null) continue; lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
-  const dom = niceDomain(lo, hi, 5);
+  const dom = niceDomain(lo, Math.max(hi, o.max || 0), o.nticks || 5);
   const x0 = o.x0 != null ? o.x0 : xs[0], x1 = o.x1 != null ? o.x1 : xs[xs.length - 1];
   const X = (v) => m.l + (W0 - m.l - m.r) * (x1 === x0 ? 0.5 : (v - x0) / (x1 - x0));
   const Y = (v) => m.t + (H - m.t - m.b) * (1 - (v - dom.lo) / (dom.hi - dom.lo));
@@ -1562,6 +1577,7 @@ function renderShares() {
   ((sh && sh.f) || []).forEach((k, i) => { at[k] = i; });
   const days = sh ? Object.keys(sh.d).sort().filter((d) => noonOf(d) >= win().start) : [];
   $("shrBody").hidden = !days.length;
+  renderReturns(days, at);
   if (!days.length) {
     note.textContent = wait ? "Loading…" : LITE ? "No share figures in this build: Kalshi's program list or the saved days could not be read."
       : "Only the tailnet page has these: they are worked out when its copy is made.";
@@ -1587,6 +1603,61 @@ function renderShares() {
   draw("shrPool", pool, 150, 1, "The bot's modeled rewards as a share of the liquidity incentive dollars on all events, on the events it quoted and on the markets it quoted, per ET day");
   note.textContent = "Of every market and event a Kalshi liquidity program paid that ET day, those the bot earned modeled rewards on (our events, our markets); and those rewards as a share of the programs' dollars that day: on all events, on every market of our events, and on our markets alone. " +
     "The figures beside the names are for all the days shown. Through " + isoShort(days[days.length - 1]) + ": a day is added the next morning, once Kalshi's program list is read.";
+}
+// Jack 2026-12-27: "Yes", to trading loss as % of rewards, rewards per $1,000 resting,
+// trading P&L by source and, if possible, the reward dollars missed by reason.
+function renderReturns(days, at) {
+  const d = (D.shares || {}).d, get = (iso, k) => at[k] == null ? null : d[iso][at[k]];
+  const all = days.length ? Object.keys(d).sort().filter((iso) => get(iso, "pnl") != null) : [];
+  const book = days.filter((iso) => get(iso, "pnl") != null), miss = days.filter((iso) => get(iso, "miss_never") != null);
+  $("retCard").hidden = !book.length;
+  $("missCard").hidden = !miss.length;
+  const usd = (v) => fmtUSD(v, { dp: 0 }), width = days.length > 45 ? 1.5 : 2;
+  const sum = (list, k) => list.reduce((t, iso) => t + get(iso, k), 0);
+  const draw = (id, list, series, o) => {
+    const isoAt = {};
+    list.forEach((iso) => { isoAt[noonOf(iso)] = iso; });
+    lineChart($(id), series, Object.assign({ height: 130, nticks: 4, xticks: dayTicks($(id), list.map((iso) => ({ d: iso }))), xfmt: (x) => day(isoAt[x]) }, o));
+  };
+  if (book.length) {
+    // one day's ratio swings from under 0 to over 1,000%, so each point takes the 7 days to it
+    const week = (iso) => { const i = all.indexOf(iso); return i < 6 ? null : all.slice(i - 6, i + 1); };
+    const loss = { name: "7 days", color: css("--s-trade"), width,
+      pts: book.map((iso) => { const w = week(iso); return w ? [noonOf(iso), -sum(w, "pnl") / sum(w, "rew_all"), sum(w, "pnl"), sum(w, "rew_all")] : [noonOf(iso), null]; }),
+      fmt: (v, p) => fmtPct(v, 0) + " · " + fmtUSD(p[2], { sign: true, dp: 0 }) + " on " + usd(p[3]) };
+    const rest = { name: "Average", color: css("--s-rew"), width,
+      pts: book.map((iso) => [noonOf(iso), get(iso, "rest") ? 1000 * get(iso, "rew_all") / get(iso, "rest") : null, get(iso, "rew_all"), get(iso, "rest")]),
+      fmt: (v, p) => fmtUSD(v, { dp: 2 }) + " · " + usd(p[2]) + " on " + usd(p[3]) };
+    const src = [["New fills", "--s-trade", (iso) => get(iso, "pnl") - get(iso, "held")], ["Positions already held", "--s-cred", (iso) => get(iso, "held")]]
+      .map(([name, color, f]) => ({ name, color: css(color), width, f, pts: book.map((iso) => [noonOf(iso), f(iso)]), fmt: (v) => fmtUSD(v, { sign: true, dp: 0 }) }));
+    $("retLegend1").innerHTML = keyVal({ name: "All days shown", color: loss.color }, fmtPct(-sum(book, "pnl") / sum(book, "rew_all"), 0));
+    $("retLegend2").innerHTML = keyVal(rest, fmtUSD(1000 * sum(book, "rew_all") / sum(book, "rest"), { dp: 2 }));
+    $("retLegend3").innerHTML = src.map((s) => keyVal(s, fmtUSD(book.reduce((t, iso) => t + s.f(iso), 0) / book.length, { sign: true, dp: 0 }))).join("");
+    draw("retLoss", book, [loss], { yfmt: (v) => fmtPct(v, 0), label: "Trading loss as a share of modeled rewards over the 7 days to each ET day" });
+    draw("retRest", book, [rest], { yfmt: (v) => fmtUSD(v, { dp: v % 1 ? 2 : 0 }), label: "Modeled rewards per $1,000 of resting orders, per ET day" });
+    draw("retSrc", book, src, { label: "Trading P&L per ET day on that day's fills and on positions held at its start" });
+    $("retNote").textContent = "The figures beside the names are for the " + book.length + " full days shown: totals over totals, and averages a day for the P&L. " +
+      "Below 0% trading made money. Resting is the day's average dollars in open orders; rewards are modeled. " +
+      "Positions already held is the day's change in value of what the bot owned at midnight ET; new fills is the rest of the day's trading P&L." +
+      (book[0] === all[0] ? " From " + isoShort(all[0]) + ", the first full day of the position log; the 7-day line starts " + isoShort(all[Math.min(6, all.length - 1)]) + "." : "");
+  }
+  if (miss.length) {
+    const G = [["miss_never", "Never a candidate"], ["miss_extreme", "Price too near 0 or 100"], ["miss_floor", "Would earn under the payout floor"],
+      ["miss_cutoff", "Past the bot's stop time"], ["miss_other", "Everything else"]];
+    const of = (iso) => G.reduce((t, g) => t + get(iso, g[0]), 0), whole = miss.reduce((t, iso) => t + of(iso), 0);
+    const max = Math.max(...G.map(([k]) => Math.max(...miss.map((iso) => get(iso, k)))));
+    $("missAll").innerHTML = "<span>Missed <b>" + usd(whole / miss.length) + "</b> a day, <b>" + fmtPct(whole / sum(miss, "pool"), 0) + "</b> of all</span>";
+    $("missBody").innerHTML = G.map(([k, name]) => '<div class="mini-title"><span>' + esc(name) + '</span><span class="legend"><span><b>' +
+      usd(sum(miss, k) / miss.length) + "</b> a day · <b>" + fmtPct(sum(miss, k) / whole, 0) + '</b> of missed</span></span></div><div id="' + k + '"></div>').join("");
+    for (const [k, name] of G) {
+      draw(k, miss, [{ name, color: css("--s-pool"), width, pts: miss.map((iso) => [noonOf(iso), get(iso, k), of(iso)]),
+        fmt: (v, p) => usd(v) + " · " + fmtPct(v / p[2], 0) + " of missed" }],
+      { height: 84, nticks: 2, max, yfmt: (v) => v >= 1000 ? "$" + v / 1000 + "k" : usd(v), label: "Reward dollars missed per ET day: " + name });
+    }
+    $("missNote").textContent = "The programs' dollars on markets where the bot earned nothing that day, by the reason its selection log gives; a market with more than one reason that day is split between them. All five share one scale. " +
+      "Never a candidate: the market is not in the log at all, usually because its series is one the bot is not set to quote or is told not to; the log does not say which. " +
+      "This is what the programs paid everyone, not what the bot would have earned.";
+  }
 }
 
 /* ======================= attention ======================= */

@@ -98,6 +98,21 @@ settlements.
     day appears the morning after. `imm_dashboard_light.py` calls it, so only the
     tailnet page has this chart; the full page says so.
     `python imm_share_days.py` prints the days.
+  - **What the rewards cost** (Jack 2026-12-27: "Yes", to four more metrics):
+    trading loss as a share of modeled rewards, each point over the 7 days to that
+    day because one day's ratio swings too far to read; modeled rewards per $1,000
+    of the day's average resting dollars; and trading P&L split into that day's
+    fills and the change in value of positions held at midnight ET (the Drivers
+    split). Full days since 2026-09-07. The figures beside the names are totals
+    over totals, and averages a day for the P&L split.
+  - **Reward dollars we miss, by reason:** the programs' dollars on markets the
+    bot earned nothing on that day, by the decision in its selection snapshots
+    (`selection_snapshot_<UTC day>.jsonl`), split by count where a market had more
+    than one: never a candidate (in no snapshot), `extreme_mid`, `payout_floor`,
+    `cutoff`, everything else. The snapshots do not say whether a series that was
+    never a candidate is blocked or was never enrolled. A day's reasons take about
+    15 s to read and are kept in `cache/missed_days.json`; a page build adds at
+    most two days, `python imm_share_days.py --backfill N` adds N.
 - **Needs attention:** stale heartbeat, daily-loss / manual halts, toxic event
   and side halts, risk guards, a morning email that did not send, a stale credit
   ledger, restarts, promising new launches, open pick-off windows.
