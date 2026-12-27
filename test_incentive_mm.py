@@ -61993,6 +61993,11 @@ class TestPresidentialStateFair(unittest.TestCase):
                                   ("bid", 11, 200), ("bid", 14, 400)])
         self.assertEqual(m(-150), [("ask", 17, 300), ("ask", 21, 100), ("bid", 11, 200),
                                    ("bid", 14, 250), ("bid", 15, 150)])
+        # ...and the ask's own bound (ELECTABILITY) the adding ask alone
+        k = lambda pos: sorted((x.book_side, x.price_cents, x.count) for x in imm.psp_clamp_quotes(
+            rungs, 12.16, 16.08, pos, bid=14.12, ask=18.3) if x.book_side == "ask")
+        self.assertEqual(k(0.0), [("ask", 19, 300), ("ask", 21, 100)])
+        self.assertEqual(k(100), [("ask", 13, 100), ("ask", 19, 200), ("ask", 21, 100)])
         # no fair: only what closes the position rests
         self.assertEqual(f(None, None), [])
         self.assertEqual(f(None, None, 350), [("ask", 13, 300), ("ask", 21, 50)])
@@ -62129,6 +62134,194 @@ class TestPresidentialStateFair(unittest.TestCase):
             bot._psp_fair(self.T, m, [imm.Quote(self.T, "bid", 15, 400)], time.time())
         got = [r for n, r in rows if n == "psp_fair"]
         self.assertEqual([(r["lo"], r["bid"], r["hi"]) for r in got], [(12.16, 14.12, 16.08)])
+        self.assertEqual([(r["ask"], r["elect"]) for r in got], [(16.08, 0.0)])
+
+    # ---- ELECTABILITY (Jack 2026-12-26: "Yes build electability adjustment in case of
+    # upcoming renewal") ----
+
+    RUB = "KXPRESSTATEPERSON-WI-28-MRUB"
+    EPX = {"KXRPRESPRIMARY-28WI-MRUB": (18.0, 22.0), "KXPRESNOMR-28-MR": (19.0, 20.0),
+           "KXPRESSTATE-WI-28-R": (40.0, 42.0), "KXPRESPERSON-28-MRUB": (10.0, 11.0),
+           "KXPRESPERSON-28-JDV": (20.0, 21.0), "KXPRESPERSON-28-JOSS": (15.0, 16.0),
+           "KXPRESPARTY-2028-R": (24.0, 25.0)}
+
+    def _eref(self):
+        def mk(*rows):
+            return {"markets": [{"ticker": t, "yes_sub_title": n} for t, n in rows]}
+        return imm.psp_reference(
+            [mk((self.RUB, "Marco Rubio"), ("KXPRESSTATEPERSON-WI-28-JVAN", "J.D. Vance"))],
+            {"D": [], "R": [mk(("KXRPRESPRIMARY-28WI-MRUB", "Marco Rubio"))]},
+            {"D": {"event": mk((self.NAT, "Jon Ossoff"))},
+             "R": {"event": mk(("KXPRESNOMR-28-MR", "Marco Rubio"),
+                               ("KXPRESNOMR-28-JDV", "J.D. Vance"))}},
+            {"event": mk(("KXPRESPERSON-28-MRUB", "Marco Rubio"),
+                         ("KXPRESPERSON-28-JDV", "J.D. Vance"),
+                         ("KXPRESPERSON-28-JOSS", "Jon Ossoff"))})
+
+    def test_electability_reads_how_a_name_does_if_nominated(self):
+        ref = self._eref()
+        self.assertEqual(imm.PSP_ELECT_NAMES,
+                         ("johnmcentee", "marcorubio", "rondesantis", "thomasmassie"))
+        self.assertEqual(imm.psp_elect_names(ref), {"marcorubio": "R"})     # Vance is not one
+        self.assertEqual(imm.psp_elect_sources(ref), [
+            "KXPRESPARTY-2028-R", "KXPRESPERSON-28-JDV", "KXPRESPERSON-28-MRUB"])
+        r = lambda px=None: imm.psp_elect_reading(ref, "marcorubio", dict(self.EPX, **(px or {})))
+        # 10c president / 20c nominee = 50%, over 30c of Republicans against a 25c party (1.2)
+        # = 41.7%; its odds are 2.14 x the party's 25%
+        self.assertAlmostEqual(r(), math.log(0.41667 / 0.58333 * 3), 3)
+        # the party's people under its price: nothing is scaled up
+        self.assertAlmostEqual(r({"KXPRESPERSON-28-JDV": (5.0, 6.0)}), math.log(3), 6)
+        # a price over 100% is no more than 99%; a missing one is no reading
+        self.assertAlmostEqual(r({"KXPRESPERSON-28-MRUB": (30.0, 31.0),
+                                  "KXPRESPERSON-28-JDV": (None, 1.0)}), math.log(99 * 3), 6)
+        for t in ("KXPRESPERSON-28-MRUB", "KXPRESNOMR-28-MR", "KXPRESPARTY-2028-R"):
+            self.assertIsNone(r({t: (None, None)}), t)
+        # the lower of now and the slow one, 0 to PSP_ELECT_MAX; either missing = none
+        f = imm.psp_elect_shift
+        self.assertEqual([f(0.3, 0.2), f(0.2, 0.3), f(-0.4, 0.3), f(0.9, 1.5), f(None, 0.3), f(0.3, None)],
+                         [0.2, 0.2, 0.0, 0.5, 0.0, 0.0])
+
+    def test_electability_reads_the_middle_of_two_weeks(self):
+        ref = self._eref()
+
+        def candles(pres):      # one president bid a day, oldest first
+            out = {}
+            for t, v in self.EPX.items():
+                out[t] = [{"end_period_ts": 86400 * (d + 1),
+                           "yes_bid": {"close_dollars": f"{(p if t.endswith('-MRUB') and 'PERSON' in t else v[0]) / 100:.4f}"},
+                           "yes_ask": {"close_dollars": f"{v[1] / 100:.4f}"}}
+                          for d, p in enumerate(pres)]
+            return out
+        slow = lambda pres: imm.psp_elect_slow(ref, candles(pres))["marcorubio"]
+        at = lambda p: imm.psp_elect_reading(ref, "marcorubio", dict(
+            self.EPX, **{"KXPRESPERSON-28-MRUB": (p, p + 1)}))
+        self.assertAlmostEqual(slow([10.0] * 14), at(10.0), 6)
+        # six days of a jump leave the middle where it was; only the last 14 days count
+        self.assertAlmostEqual(slow([6.0] * 8 + [12.0] * 6), at(6.0), 6)
+        self.assertAlmostEqual(slow([12.0] * 15 + [6.0] * 14), at(6.0), 6)
+        # under a week of readings: none
+        self.assertIsNone(slow([10.0] * 6))
+        self.assertEqual(imm.psp_elect_slow(ref, {}), {"marcorubio": None})
+
+    def test_electability_moves_the_two_adding_bounds_alone(self):
+        ref = self._eref()
+        b0 = imm.psp_band(self.RUB, ref, self.EPX)
+        self.assertEqual((b0["lo"], b0["bid"], b0["ask"], b0["hi"], b0["elect"]),
+                         (7.2, 8.22, 9.24, 9.24, 0.0))
+        # odds x 1.5: the party's 40/42c in the state is 50/52.07c with this person
+        z = math.log(1.5)
+        b = imm.psp_band(self.RUB, ref, self.EPX, {"marcorubio": z})
+        for side, want in (("bid", 10.2273), ("ask", 11.4545), ("elect", 0.4055)):
+            self.assertAlmostEqual(b[side], want, 3)
+        # a long still sells down to 7.2c; a short may pay what an adding bid may
+        self.assertEqual((b["lo"], b["hi"]), (7.2, b["bid"]))
+        # the nominee cap moves with it: 20c x 52.07c
+        over = dict(self.EPX, **{"KXRPRESPRIMARY-28WI-MRUB": (30.0, 34.0)})
+        self.assertEqual(imm.psp_band(self.RUB, ref, over)["bid"], 8.4)
+        self.assertAlmostEqual(imm.psp_band(self.RUB, ref, over, {"marcorubio": z})["bid"], 10.4132, 3)
+        # a primary with no ask: the lifted low end; no party price: nothing, as before
+        b = imm.psp_band(self.RUB, ref, dict(self.EPX, **{"KXRPRESPRIMARY-28WI-MRUB": (18.0, None)}),
+                         {"marcorubio": z})
+        self.assertEqual((b["lo"], b["bid"]), (7.2, 9.0))
+        b = imm.psp_band(self.RUB, ref, {k: v for k, v in self.EPX.items()
+                                         if k != "KXPRESSTATE-WI-28-R"}, {"marcorubio": z})
+        self.assertEqual((b["lo"], b["bid"], b["ask"], b["hi"]), (None,) * 4)
+        # another name's shift, or none: the fair as it was
+        for elect in (None, {}, {"marcorubio": 0.0}, {"jdvance": z}):
+            self.assertEqual(imm.psp_band(self.RUB, ref, self.EPX, elect), b0, elect)
+        # a lopsided state never passes 100c
+        self.assertAlmostEqual(imm.psp_elect_party(95.0, 0.5), 96.906, 2)
+        self.assertEqual([imm.psp_elect_party(v, 0.5) for v in (None, 0.0, 100.0)],
+                         [None, 0.0, 100.0])
+
+    def _elect_bot(self, now, pres=18.0, slow=17.4):
+        """The bot on this class's market with Ossoff as the one name lifted: 24c
+        nominee, a 70c party, `pres` c for president now and `slow` c each of 15 days."""
+        _clean_persist()
+        bot, c, reads = self._bot()
+        base, st = c.get, types.SimpleNamespace(pres=pres, slow=slow, fail=set(), seen=[])
+        man, party = "KXPRESPERSON-28-JOSS", "KXPRESPARTY-2028-D"
+
+        def get(path, params=None):
+            p = params or {}
+            kind = {"/events/KXPRESPERSON-28": "names", "/markets/candlesticks": "daily"}.get(
+                path, "price" if path == "/markets" and party in str(p.get("tickers")) else "")
+            if not kind:
+                return base(path, params)
+            st.seen.append(kind)
+            if kind in st.fail:
+                raise RuntimeError(kind)
+            if kind == "names":
+                return {"event": {"markets": [{"ticker": man, "yes_sub_title": "Jon Ossoff"}]}}
+            if kind == "price":
+                self.assertEqual(p["tickers"], f"{party},{man}")
+                return {"markets": [
+                    {"ticker": t, "status": "active", "yes_bid_dollars": f"{b / 100:.4f}",
+                     "yes_ask_dollars": f"{a / 100:.4f}", "yes_bid_size_fp": "500.00",
+                     "yes_ask_size_fp": "500.00"}
+                    for t, b, a in ((man, st.pres, st.pres + 1), (party, 69.0, 70.0))]}
+            self.assertEqual((p["period_interval"], p["end_ts"] - p["start_ts"]), (1440, 15 * 86400))
+            self.assertEqual(set(p["market_tickers"].split(",")), {man, party, self.NAT})
+            return {"markets": [
+                {"market_ticker": t, "candlesticks": [
+                    {"end_period_ts": int(now) - 86400 * d, "yes_bid": {"close_dollars": f"{b / 100:.4f}"},
+                     "yes_ask": {"close_dollars": f"{a / 100:.4f}"}} for d in range(15)]}
+                for t, b, a in ((man, st.slow, st.slow + 1), (party, 69.0, 70.0), (self.NAT, 23.0, 24.0))]}
+        c.get = get
+        return bot, st
+
+    def test_the_bot_lifts_the_name_and_goes_without_it_on_a_failed_read(self):
+        now = time.time()
+        m = types.SimpleNamespace(series=imm.PSP_SERIES, ticker=self.T)
+        q = [imm.Quote(self.T, "bid", 17, 400), imm.Quote(self.T, "ask", 13, 300)]
+        z = math.log(0.725 / 0.275) - math.log(0.7 / 0.3)       # 17.4c / 24c = 72.5% against 70%
+        lines, rows = [], []
+        on = (mock.patch.object(imm, "PSP_FAIR_MODE", "on"),
+              mock.patch.object(imm, "PSP_ELECT_NAMES", ("jonossoff",)),
+              mock.patch.object(imm, "log", lines.append))
+        with on[0], on[1], on[2]:
+            bot, st = self._elect_bot(now)
+            with mock.patch.object(bot, "_sink", lambda name, row: rows.append(row)):
+                bot._psp_fair(self.T, m, q, now)
+            self.assertAlmostEqual(bot._psp_elect["jonossoff"], z, 6)   # the slow one is lower
+            want = imm.psp_band(self.T, bot._psp_ref, self.PX, {"jonossoff": z})
+            self.assertGreater(want["bid"], 14.12)
+            self.assertGreater(want["ask"], 16.08)
+            self.assertEqual([(r["lo"], r["bid"], r["ask"], r["elect"]) for r in rows if "elect" in r],
+                             [(12.16, want["bid"], want["ask"], round(z, 4))])
+            self.assertTrue(any("electability, log odds" in s and "jonossoff +0.12 (now +0.25, "
+                                "14-day +0.12)" in s for s in lines), lines)
+            self.assertTrue(any("; electability +0.12; primary" in s for s in lines), lines)
+            # now under the slow one: now counts; the daily readings are read once in 6 h
+            st.pres = 17.0
+            bot._psp_refresh(now + 60, force=True)
+            self.assertAlmostEqual(bot._psp_elect["jonossoff"], math.log(17 / 7) - math.log(7 / 3), 6)
+            self.assertEqual(st.seen, ["names", "daily", "price", "price"])
+            # its price read fails: the last shift stands PSP_STALE_SECS, the fair itself goes on
+            st.fail = {"price"}
+            bot._psp_refresh(now + 120, force=True)
+            self.assertGreater(bot._psp_elect["jonossoff"], 0)
+            bot._psp_refresh(now + 61 + imm.PSP_STALE_SECS, force=True)
+            self.assertEqual((bot._psp_elect, bot._psp_px_at), ({}, now + 61 + imm.PSP_STALE_SECS))
+            self.assertEqual([x.price_cents for x in bot._psp_fair(
+                self.T, m, q[:1], now + 62 + imm.PSP_STALE_SECS)], [14])
+            # no names or no daily readings: the fair as it was, the read tried again
+            for kind in ("names", "daily"):
+                bot, st = self._elect_bot(now)
+                st.fail = {kind}
+                self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q[:1], now)], [14], kind)
+                st.fail = set()
+                bot._psp_refresh(now + 601, force=True)
+                self.assertAlmostEqual(bot._psp_elect["jonossoff"], z, 6)
+            # the daily readings a day old: none
+            st.fail = {"daily"}
+            bot._psp_refresh(now + 602 + 86400, force=True)
+            self.assertEqual(bot._psp_elect, {"jonossoff": 0.0})
+            # the switch off: not one read, the fair as it was
+            with mock.patch.object(imm, "PSP_ELECT", False):
+                bot, st = self._elect_bot(now)
+                self.assertEqual([x.price_cents for x in bot._psp_fair(self.T, m, q[:1], now)], [14])
+                self.assertEqual((st.seen, bot._psp_elect, bot._psp_missing), ([], {}, False))
 
     def test_a_fair_bid_under_1c_rests_through_the_whole_cycle(self):
         # Jack 2026-12-22: "under 1c is fine": 2-3c x 33-35c, the middle 0.855c, on a

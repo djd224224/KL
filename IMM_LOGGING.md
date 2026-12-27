@@ -869,10 +869,13 @@ Written by the presidential state fair (`_psp_note`; Jack 2026-12-22: "cross
 check again candidate likelihood to win the state primary, and the party
 likelihood to win the state to determine fair value"). A KXPRESSTATEPERSON YES
 bid rests at most `bid` (at most `lo` before 2026-12-26, when the row had no
-`bid`), a YES ask at least `hi`. One row when what it re-prices
+`bid`), a YES ask at least `ask` (`hi` on a row with no `ask`, before
+electability). One row when what it re-prices
 on a market changes: `ts`, `mode`, `ticker`, `lo` / `hi` (YES cents, the fair's
 two ends; null = that side adds nothing), `bid` (between them: the middle, never
 over the nominee's ask x the party's; IMM_PSP_BID_FRAC, IMM_PSP_BID_NOM_CAP),
+`ask`, `elect` (electability: the log odds on the party's price in the state
+for this person, 0 = none; it moves `bid` and `ask`, never `lo`; IMM_PSP_ELECT),
 `why` (when either end is null), `party`, `src` (primary /
 nominee / party -> [YES bid, YES ask]), `from` / `to` (the rungs before / after:
 side, price, contracts), `own_pos`. `IMM_PSP_FAIR=off` stops it; `dry` logs

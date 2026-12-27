@@ -11913,6 +11913,18 @@ thread: deploy = a bot restart. Test lists gain Charlotte and its live rule.
 
 **Tests:** test_ccl_fair (16), test_incentive_mm `TestFxEventFair` / `TestCorrGroups`, test_risk_daemon (the two lists and the group names).
 
+## 2026-12-26 — Electability in the by-person presidential fair (Jack: "Yes build electability adjustment in case of upcoming renewal")
+
+- **The rule** (`psp_elect_*`, `psp_band(elect=)`): for Rubio, DeSantis, McEntee and Massie the two adding bounds (`bid` with its nominee cap, and the new `ask`) use the party's chance in the state with that person as the nominee.
+  - win-if-nominated = their president bid (KXPRESPERSON-28) / their nominee ask, divided by how far the president bids of all the party's people add up past the party's own ask (at least 1);
+  - the shift = its log odds less the national party ask's (KXPRESPARTY-2028), added to the state party price's log odds;
+  - the lower of now and the median of the last 14 daily readings, from 0 to 0.5: it only raises a bound.
+- **Unchanged:** every other name; `lo`; what a close may pay, except that a short may pay what an adding bid may; the caps and breakers.
+- **Reads:** the president event with the names (6 h), one `/markets` call with the prices (60 s), one batch `/markets/candlesticks` call (6 h). A failed one never stops the fair: the last shift stands 5 min, the daily readings 24 h, then the fair goes without.
+- **On the 12/27 01:16Z prices:** Rubio +0.38, Massie at the cap, DeSantis +0.07, McEntee 0. Four Rubio markets (WI, NC, MI, GA) can bid again; the options are in the market-wave skill's history.md. The rewards end 12/27 05:00Z; nothing more happens until Kalshi renews them.
+- **Back:** `IMM_PSP_ELECT=0` and a restart. Also `IMM_PSP_ELECT_NAMES`, `IMM_PSP_ELECT_DAYS`, `IMM_PSP_ELECT_MAX`.
+- **Tests:** test_incentive_mm `TestPresidentialStateFair` (four `electability` / `lifts_the_name` tests new; the clamp and sink tests extended).
+
 ## 2026-12-26 — By-person presidential bids go to the middle of the fair, never over nominee x party (Jack: "Yes", to raising the by-person limit to the middle of the range)
 
 - **The rule now** (`psp_band`'s `bid`, `psp_clamp_quotes(bid=)`): an adding YES bid on KXPRESSTATEPERSON rests at most lo + `PSP_BID_FRAC` (0.5) x (hi - lo). It was `lo`.

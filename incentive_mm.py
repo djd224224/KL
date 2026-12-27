@@ -22482,6 +22482,7 @@ _CONFIG_CODE_KNOBS = (
     # the presidential state fair (2026-12-22)
     "PSP_FAIR_MODE", "PSP_TTL_SECS", "PSP_STALE_SECS", "PSP_BID_MIN_C",
     "PSP_BID_FRAC", "PSP_BID_NOM_CAP",
+    "PSP_ELECT", "PSP_ELECT_NAMES", "PSP_ELECT_DAYS", "PSP_ELECT_MAX",
     # the name bid cap across a per-state series' states (2026-11-16)
     "NAME_BID_CAP_MODE", "NAME_BID_CAP_USD",
     # heightened bait mode, dry (2026-11-13)
@@ -41303,9 +41304,31 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 # no bid rests no bid, one with no ask is taken at 100c.
 #   * Our own orders never set the fair: where ours are the whole size at a
 #     source's best price, its book is read and ours are taken out.
-#   * The two chances are multiplied as if independent (Jack's rule). A
+#   * The two chances are multiplied as if independent (Jack's rule), so a
 #     candidate stronger or weaker than their party's average in the state is
-#     mispriced by that much.
+#     mispriced by that much: ELECTABILITY below lifts four stronger ones.
+#
+# ELECTABILITY (Jack 2026-12-26: "Yes build electability adjustment in case of
+# upcoming renewal", offered for Rubio, DeSantis, McEntee and Massie). The state
+# party price is an average over whoever the party nominates. For a name of
+# PSP_ELECT_NAMES the fair's two adding bounds use the party's chance in the
+# state WITH THAT PERSON as the nominee:
+#   * win-if-nominated = the YES bid on the person winning the presidency
+#     (KXPRESPERSON-28) / the YES ask on their nomination, over how far the
+#     president bids of all the party's people add up past the party's own ask
+#     (12/27 01:16Z: 34.9c of Republicans against 30c, 16% too much);
+#   * the shift = its log odds less those of the party's ask (KXPRESPARTY-2028),
+#     and that many log odds go on the party's price in the state. Added as
+#     odds, not as a ratio: 1.5x a 63% state would be 95%.
+#   * The LOWER of the shift now and the middle of its last PSP_ELECT_DAYS daily
+#     readings, so one jump in a thin president market moves nothing (McEntee's
+#     win-if-nominated went from a 26% median to 51%); at most PSP_ELECT_MAX,
+#     about the most Rubio's reading came to in the 28 days to 12/27 (0.16 to
+#     0.49); never under 0, so it only raises a bound.
+#   * It moves `bid` (with its nominee cap) and `ask`, the two adding bounds. A
+#     close keeps `lo` and `hi`, but a short may always pay what an adding bid may.
+#   * No president, nominee or party price, or under a week of daily readings:
+#     no shift, the fair as it was.
 # THE NATIONAL FLOW STAND-DOWN reads these names too (one national market per
 # name), so a $10k national sale pulls the name's bids here as in the
 # primaries.
@@ -41314,6 +41337,8 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 #    IMM_PSP_BID_MIN_C=0.1 (1 = no bid when the fair's is under 1c)
 #    IMM_PSP_BID_FRAC=0.5 (0 = bids at most the low end, as before 12/26)
 #    IMM_PSP_BID_NOM_CAP=1 (0 = the plain middle)
+#    IMM_PSP_ELECT=1 (0 = no electability), IMM_PSP_ELECT_NAMES (comma list),
+#    IMM_PSP_ELECT_DAYS=14, IMM_PSP_ELECT_MAX=0.5
 PSP_FAIR_MODE = os.environ.get("IMM_PSP_FAIR", "on").strip().lower()
 if PSP_FAIR_MODE not in ("on", "dry", "off"):
     PSP_FAIR_MODE = "on"
@@ -41330,6 +41355,16 @@ PSP_BID_MIN_C = _env_float("IMM_PSP_BID_MIN_C", 0.1)
 # how far up the band an adding bid may rest (0 = its low end, 1 = its high end)
 PSP_BID_FRAC = min(1.0, max(0.0, _env_float("IMM_PSP_BID_FRAC", 0.5)))
 PSP_BID_NOM_CAP = os.environ.get("IMM_PSP_BID_NOM_CAP", "1").strip() != "0"
+PSP_ELECT = os.environ.get("IMM_PSP_ELECT", "1").strip() != "0"
+PSP_ELECT_NAMES = tuple(sorted({natnom_key(x) for x in os.environ.get(
+    "IMM_PSP_ELECT_NAMES", "Marco Rubio,Ron DeSantis,John McEntee,Thomas Massie").split(",")}
+    - {""}))
+PSP_ELECT_DAYS = int(min(60.0, max(1.0, _env_float("IMM_PSP_ELECT_DAYS", 14.0))))
+PSP_ELECT_MIN_DAYS = min(7, PSP_ELECT_DAYS)
+PSP_ELECT_MAX = max(0.0, _env_float("IMM_PSP_ELECT_MAX", 0.5))     # log odds
+PSP_ELECT_SLOW_STALE_SECS = 24 * 3600.0     # daily readings older than this: no shift
+PSP_PRESIDENT = "KXPRESPERSON-28"                                  # KXPRESPERSON-28-MRUB
+PSP_NAT_PARTY = {"D": "KXPRESPARTY-2028-D", "R": "KXPRESPARTY-2028-R"}
 PSP_NAMES_TTL_SECS = 6 * 3600.0
 PSP_OWN_BOOKS_MAX = 20            # source books read a pass where our order is the whole touch
 _PSP_TICKER_RE = re.compile(r"^KXPRESSTATEPERSON-([A-Z]{2})-(\d{2})-([A-Z]+)$")
@@ -41344,24 +41379,27 @@ def psp_parts(ticker: str) -> Optional[Tuple[str, str]]:
 
 
 def psp_reference(person_events, primary_events: Dict[str, list],
-                  national_events: Dict[str, dict]) -> dict:
+                  national_events: Dict[str, dict], president_event: Optional[dict] = None
+                  ) -> dict:
     """What the fair's prices are looked up by, from nested /events reads:
     "names" (this series' name code -> natnom_key), "states", "nat" (party ->
-    name key -> national ticker) and "prim" (party -> name key -> the primary
-    series' name code). Names match by their YES subtitle, as the codes may
-    differ from series to series."""
+    name key -> national ticker), "prim" (party -> name key -> the primary
+    series' name code) and "pres" (name key -> the ticker of the person winning
+    the presidency). Names match by their YES subtitle, as the codes may differ
+    from series to series."""
+    def by_name(js) -> Dict[str, str]:
+        e = (js or {}).get("event") or {}
+        return {natnom_key(m.get("yes_sub_title")): str(m.get("ticker") or "")
+                for m in (e.get("markets") or (js or {}).get("markets") or [])
+                if m.get("ticker") and natnom_key(m.get("yes_sub_title"))}
+
     states = {p[0] for e in person_events or [] for m in (e.get("markets") or [])
               for p in (psp_parts(m.get("ticker")),) if p}
-    nat: Dict[str, Dict[str, str]] = {}
-    for party, js in (national_events or {}).items():
-        e = (js or {}).get("event") or {}
-        nat[party] = {natnom_key(m.get("yes_sub_title")): str(m.get("ticker") or "")
-                      for m in (e.get("markets") or (js or {}).get("markets") or [])
-                      if m.get("ticker") and natnom_key(m.get("yes_sub_title"))}
+    nat = {party: by_name(js) for party, js in (national_events or {}).items()}
     prim = {party: {k: c for c, k in natnom_names_from_events(evs).items()}
             for party, evs in (primary_events or {}).items()}
     return {"names": natnom_names_from_events(person_events), "states": sorted(states),
-            "nat": nat, "prim": prim}
+            "nat": nat, "prim": prim, "pres": by_name(president_event)}
 
 
 def psp_party(ref: dict, key: str) -> Optional[str]:
@@ -41387,14 +41425,87 @@ def psp_sources(ref: dict) -> List[str]:
     return sorted(out)
 
 
-def psp_band(ticker: str, ref: dict, px: Dict[str, Tuple[Optional[float], Optional[float]]]
-             ) -> dict:
+def psp_elect_names(ref: dict) -> Dict[str, str]:
+    """The PSP_ELECT_NAMES this series lists, in one party's nominee event and
+    in the president event: name key -> party."""
+    keys = set((ref.get("names") or {}).values()) & set(ref.get("pres") or {})
+    got = {k: psp_party(ref, k) for k in PSP_ELECT_NAMES if k in keys}
+    return {k: p for k, p in got.items() if p}
+
+
+def psp_elect_sources(ref: dict) -> List[str]:
+    """What ELECTABILITY reads past psp_sources: the national party market and
+    the president market of every one of the party's people."""
+    parties = set(psp_elect_names(ref).values())
+    return sorted({PSP_NAT_PARTY[p] for p in parties} | {
+        t for k, t in (ref.get("pres") or {}).items() if psp_party(ref, k) in parties})
+
+
+def psp_logit(cents: float) -> float:
+    return math.log(cents / (100.0 - cents))
+
+
+def psp_elect_reading(ref: dict, key: str,
+                      px: Dict[str, Tuple[Optional[float], Optional[float]]]) -> Optional[float]:
+    """ELECTABILITY's shift (log odds) for one name from one set of prices;
+    None with a price missing."""
+    party = psp_party(ref, key)
+    if party is None:
+        return None
+    none, pres = (None, None), ref.get("pres") or {}
+    won = px.get(pres.get(key) or "", none)[0]
+    nom = px.get(ref["nat"][party][key], none)[1]
+    pty = px.get(PSP_NAT_PARTY[party], none)[1]
+    if not won or not nom or not pty or pty >= 100.0:
+        return None
+    people = sum(px.get(t, none)[0] or 0.0 for k, t in pres.items() if psp_party(ref, k) == party)
+    chance = 100.0 * won / nom / max(1.0, people / pty)
+    return psp_logit(min(chance, 99.0)) - psp_logit(pty)
+
+
+def psp_elect_slow(ref: dict, candles: Dict[str, list]) -> Dict[str, Optional[float]]:
+    """The middle of each name's last PSP_ELECT_DAYS daily readings, None under
+    PSP_ELECT_MIN_DAYS of them. `candles`: ticker -> its daily candlesticks."""
+    days: Dict[int, dict] = {}
+    for t, cs in (candles or {}).items():
+        for c in cs or []:
+            bid, ask = (float((c.get(k) or {}).get("close_dollars") or 0.0) * 100.0
+                        for k in ("yes_bid", "yes_ask"))
+            days.setdefault(int(c.get("end_period_ts") or 0), {})[t] = (
+                bid if 0 < bid < 100 else None, ask if 0 < ask < 100 else None)
+    out: Dict[str, Optional[float]] = {}
+    for key in psp_elect_names(ref):
+        got = [r for r in (psp_elect_reading(ref, key, days[d]) for d in sorted(days))
+               if r is not None][-PSP_ELECT_DAYS:]
+        out[key] = statistics.median(got) if len(got) >= PSP_ELECT_MIN_DAYS else None
+    return out
+
+
+def psp_elect_shift(now: Optional[float], slow: Optional[float]) -> float:
+    """The shift ELECTABILITY uses: the lower of the two, 0 to PSP_ELECT_MAX."""
+    if now is None or slow is None:
+        return 0.0
+    return min(PSP_ELECT_MAX, max(0.0, min(now, slow)))
+
+
+def psp_elect_party(cents: Optional[float], shift: float) -> Optional[float]:
+    """A state party price with `shift` log odds on it."""
+    if not shift or cents is None or not 0 < cents < 100:
+        return cents
+    return 100.0 / (1.0 + math.exp(-(psp_logit(cents) + shift)))
+
+
+def psp_band(ticker: str, ref: dict, px: Dict[str, Tuple[Optional[float], Optional[float]]],
+             elect: Optional[Dict[str, float]] = None) -> dict:
     """THE PRESIDENTIAL STATE FAIR of one market: {"lo", "hi" (YES cents; None =
     that side rests nothing new), "bid" (the most an adding bid may rest at, THE
-    BID GOES TO THE MIDDLE; None with `lo`), "why" (when either is None),
-    "party", "src" (each source's name -> (its bid, ask))}. `px`: ticker -> (YES
-    bid, YES ask) in cents, None for a side with no price."""
-    out: dict = {"lo": None, "hi": None, "bid": None, "why": "", "party": None, "src": {}}
+    BID GOES TO THE MIDDLE; None with `lo`), "ask" (the least an adding ask may;
+    `hi` without a shift), "elect" (ELECTABILITY's shift in log odds, 0 = none),
+    "why" (when either end is None), "party", "src" (each source's name -> (its
+    bid, ask))}. `px`: ticker -> (YES bid, YES ask) in cents, None for a side
+    with no price. `elect`: name key -> its shift."""
+    out: dict = {"lo": None, "hi": None, "bid": None, "ask": None, "elect": 0.0, "why": "",
+                 "party": None, "src": {}}
     parts = psp_parts(ticker)
     key = ((ref or {}).get("names") or {}).get(parts[1]) if parts else None
     if not key:
@@ -41419,12 +41530,22 @@ def psp_band(ticker: str, ref: dict, px: Dict[str, Tuple[Optional[float], Option
         out["lo"] = round(min(bids) * pty[0] / 100.0, 4)
     if pty[1] is not None and None not in asks:
         out["hi"] = round(max(asks) * pty[1] / 100.0, 4)
-    out["bid"] = out["lo"]
-    if out["lo"] is not None and out["hi"] is not None and (prim is None or None not in prim):
-        top = out["lo"] + PSP_BID_FRAC * (out["hi"] - out["lo"])
+    lo, hi, cap = out["lo"], out["hi"], pty[1]
+    shift = float((elect or {}).get(key) or 0.0)
+    if shift > 0:
+        out["elect"], cap = round(shift, 4), psp_elect_party(pty[1], shift)
+        if lo is not None:
+            lo = round(min(bids) * psp_elect_party(pty[0], shift) / 100.0, 4)
+        if hi is not None:
+            hi = round(max(asks) * cap / 100.0, 4)
+    out["bid"], out["ask"] = lo, hi
+    if lo is not None and hi is not None and (prim is None or None not in prim):
+        top = lo + PSP_BID_FRAC * (hi - lo)
         if PSP_BID_NOM_CAP:
-            top = min(top, nat[1] * pty[1] / 100.0)
-        out["bid"] = round(max(out["lo"], top), 4)
+            top = min(top, nat[1] * cap / 100.0)
+        out["bid"] = round(max(lo, top), 4)
+    if shift > 0 and out["hi"] is not None and out["bid"] is not None:
+        out["hi"] = max(out["hi"], out["bid"])
     if out["lo"] is None or out["hi"] is None:
         out["why"] = "a source has no " + " or ".join(
             n for n, v in (("bid", out["lo"]), ("ask", out["hi"])) if v is None)
@@ -41445,10 +41566,12 @@ def psp_bid_at(q: "Quote", bound: float) -> Optional["Quote"]:
 
 
 def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[float],
-                     own_pos: float = 0.0, bid: Optional[float] = None) -> List["Quote"]:
+                     own_pos: float = 0.0, bid: Optional[float] = None,
+                     ask: Optional[float] = None) -> List["Quote"]:
     """THE PRESIDENTIAL STATE FAIR on one market's rungs: a YES bid rests at
-    most `bid` (None = `lo`) and a YES ask at least `hi`, re-priced at the bound
-    (psp_bid_at, pvd_clamp_at); None = that side adds nothing. The contracts that close
+    most `bid` (None = `lo`) and a YES ask at least `ask` (None = `hi`),
+    re-priced at the bound (psp_bid_at, pvd_clamp_at); None = that side adds
+    nothing. The contracts that close
     `own_pos` (best price first) may go to the band's other end instead, and
     keep their price where that end is unknown. Rungs landing on one price
     merge; a pad past its bound drops."""
@@ -41470,7 +41593,7 @@ def psp_clamp_quotes(quotes: List["Quote"], lo: Optional[float], hi: Optional[fl
     pos = float(own_pos or 0.0)
     for side, bound, far, left in (
             ("bid", lo if bid is None else bid, hi, int(math.floor(max(0.0, -pos) + 1e-9))),
-            ("ask", hi, lo, int(math.floor(max(0.0, pos) + 1e-9)))):
+            ("ask", hi if ask is None else ask, lo, int(math.floor(max(0.0, pos) + 1e-9)))):
         sgn = 1.0 if side == "bid" else -1.0
         for q in sorted((q for q in quotes if q.book_side == side),
                         key=lambda q: -sgn * px(q)):
@@ -44036,6 +44159,12 @@ class IncentiveMarketMaker:
         self._psp_summary: Optional[tuple] = None
         self._psp_noted: Dict[str, tuple] = {}
         self._psp_err = self._psp_fail_logged = False
+        # ELECTABILITY: name key -> the shift in use, and its slow (daily) reading
+        self._psp_elect: Dict[str, float] = {}
+        self._psp_elect_at = 0.0
+        self._psp_slow: Dict[str, Optional[float]] = {}
+        self._psp_slow_at = self._psp_slow_try_at = self._psp_elect_said = 0.0
+        self._psp_elect_err = False
         # NATIONAL NOMINEE BID CEILING: the national YES asks per paired series,
         # and what it re-prices per market, last logged
         self._natnom_ask: Dict[str, Dict[str, Tuple[str, float]]] = {}
@@ -55819,6 +55948,79 @@ class IncentiveMarketMaker:
                 ask = round(100 - nb, 2) if nb else 0.0
         return (bid if 0 < bid < 100 else None), (ask if 0 < ask < 100 else None)
 
+    def _psp_elect_fail(self, what: str, e: Exception) -> None:
+        if not self._psp_elect_err:
+            self._psp_elect_err = True
+            log(f"{self.tag} ! presidential state fair: electability's {what} read failed ({e!r}); "
+                f"past its last one the fair goes without it (logged once)")
+
+    def _psp_president(self) -> dict:
+        """The event of who wins the presidency, {} where it can't be read."""
+        if not PSP_ELECT:
+            return {}
+        try:
+            return self.client.get(f"/events/{PSP_PRESIDENT}",
+                                   params={"with_nested_markets": "true"}) or {}
+        except Exception as e:  # noqa: BLE001 -- the fair goes without the shift
+            self._psp_elect_fail("names", e)
+            return {}
+
+    def _psp_elect_refresh(self, now_ts: float, ref: dict, px: dict, books: List[int]) -> None:
+        """ELECTABILITY's shifts from this pass's prices (`px`, plus the president
+        and national party markets) and the daily readings (every
+        PSP_NAMES_TTL_SECS, one candlestick call). A failed read keeps the last
+        shifts until PSP_STALE_SECS. Never raises."""
+        names = psp_elect_names(ref) if PSP_ELECT and PSP_ELECT_MAX > 0 else {}
+        if not names:
+            self._psp_elect = {}
+            return
+        src = psp_elect_sources(ref)
+        if (now_ts - self._psp_slow_at >= PSP_NAMES_TTL_SECS
+                and now_ts - self._psp_slow_try_at >= 600.0):
+            self._psp_slow_try_at = now_ts
+            try:
+                want = src + [ref["nat"][p][k] for k, p in names.items()]
+                candles: Dict[str, list] = {}
+                for i in range(0, len(want), 100):
+                    js = self.client.get("/markets/candlesticks", params={
+                        "market_tickers": ",".join(want[i:i + 100]),
+                        "start_ts": int(now_ts - (PSP_ELECT_DAYS + 1) * 86400),
+                        "end_ts": int(now_ts), "period_interval": 1440}) or {}
+                    for m in js.get("markets") or []:
+                        candles[str(m.get("market_ticker") or "")] = m.get("candlesticks") or []
+                if not candles:
+                    raise RuntimeError("no candlesticks")
+                self._psp_slow, self._psp_slow_at = psp_elect_slow(ref, candles), now_ts
+            except Exception as e:  # noqa: BLE001 -- the last readings stand a day
+                self._psp_elect_fail("daily", e)
+        try:
+            got = dict(px)
+            for i in range(0, len(src), 100):
+                js = self.client.get("/markets", params={
+                    "tickers": ",".join(src[i:i + 100]), "limit": 100}) or {}
+                for m in js.get("markets") or []:
+                    if str(m.get("status") or "").lower() in ("active", "open"):
+                        got[str(m.get("ticker") or "")] = self._psp_touch(m, books)
+            fresh = now_ts - self._psp_slow_at <= PSP_ELECT_SLOW_STALE_SECS
+            now = {k: psp_elect_reading(ref, k, got) for k in names}
+            self._psp_elect = {k: psp_elect_shift(now[k], self._psp_slow.get(k) if fresh else None)
+                               for k in names}
+            self._psp_elect_at = now_ts
+        except Exception as e:  # noqa: BLE001
+            if now_ts - self._psp_elect_at > PSP_STALE_SECS:
+                self._psp_elect = {}
+            self._psp_elect_fail("price", e)
+            return
+        if self._psp_slow_at != self._psp_elect_said:
+            self._psp_elect_said, self._psp_elect_err = self._psp_slow_at, False
+
+            def show(v):
+                return "-" if v is None else f"{v:+.2f}"
+            log(f"{self.tag} presidential state fair: electability, log odds on the party's price "
+                f"in the state: " + ", ".join(
+                    f"{k} {show(self._psp_elect[k])} (now {show(now[k])}, {PSP_ELECT_DAYS}-day "
+                    f"{show(self._psp_slow.get(k))})" for k in names))
+
     def _psp_refresh(self, now_ts: float, force: bool = False) -> None:
         """Read THE PRESIDENTIAL STATE FAIR's prices every PSP_TTL_SECS while
         one of its markets is selected (`force`: at once, at most every 15 s),
@@ -55840,9 +56042,11 @@ class IncentiveMarketMaker:
                     self._psp_events(PSP_SERIES),
                     {p: self._psp_events(s) for p, s in PSP_PRIMARY.items()},
                     {p: self.client.get(f"/events/{e}", params={"with_nested_markets": "true"})
-                     for p, e in PSP_NATIONAL.items()})
+                     for p, e in PSP_NATIONAL.items()},
+                    self._psp_president())
+                ref["pres"] = ref["pres"] or self._psp_ref.get("pres") or {}
                 self._psp_ref_at = now_ts
-                self._psp_missing = False
+                self._psp_missing = PSP_ELECT and not ref["pres"]
                 if ref["names"] and ref["states"] and all(ref["nat"].get(p) for p in PSP_NATIONAL):
                     self._psp_ref = ref
             ref = self._psp_ref
@@ -55856,6 +56060,7 @@ class IncentiveMarketMaker:
                     if str(m.get("status") or "").lower() in ("active", "open"):
                         px[str(m.get("ticker") or "")] = self._psp_touch(m, books)
             self._psp_px, self._psp_px_at = px, now_ts
+            self._psp_elect_refresh(now_ts, ref, px, books)
             # THE NATIONAL FLOW STAND-DOWN's view: each name -> its national market
             nat = {k: (t, px[t]) for p in PSP_NATIONAL for k, t in ref["nat"][p].items()
                    if psp_party(ref, k) == p and t in px}
@@ -55889,11 +56094,12 @@ class IncentiveMarketMaker:
                                             or parts[0] not in self._psp_ref["states"]):
                 self._psp_missing = True
             if not self._psp_px_at or now_ts - self._psp_px_at > PSP_STALE_SECS:
-                band = {"lo": None, "hi": None, "bid": None,
+                band = {"lo": None, "hi": None, "bid": None, "ask": None, "elect": 0.0,
                         "why": "no fresh read of its prices", "party": None, "src": {}}
             else:
-                band = psp_band(t, self._psp_ref, self._psp_px)
-            out = psp_clamp_quotes(mq, band["lo"], band["hi"], own_pos, bid=band["bid"])
+                band = psp_band(t, self._psp_ref, self._psp_px, self._psp_elect)
+            out = psp_clamp_quotes(mq, band["lo"], band["hi"], own_pos, bid=band["bid"],
+                                   ask=band["ask"])
             self._psp_note(t, mq, out, band, own_pos)
             if band["why"]:
                 self._gskip(t, "psp_fair", lambda: dict(
@@ -55927,11 +56133,12 @@ class IncentiveMarketMaker:
 
         def show(rs):
             return ", ".join(f"{s} {n:,} @ {p:g}c" for s, p, n in rs) or "nothing"
-        lo, hi, top = band["lo"], band["hi"], band["bid"]
+        lo, hi, top, least = band["lo"], band["hi"], band["bid"], band["ask"]
         log(f"{self.tag} presidential state fair{tag} {t}: {show(b)} -> {show(a)} (bid <= "
             + (f"{top:.2f}c" if top is not None else "none") + ", ask >= "
-            + (f"{hi:.2f}c" if hi is not None else "none")
+            + (f"{least:.2f}c" if least is not None else "none")
             + (f"; low end {lo:.2f}c" if top is not None and top > lo else "")
+            + (f"; electability {band['elect']:+.2f}" if band["elect"] else "")
             + (f"; {band['why']}" if band["why"] else "")
             + "".join(f"; {k} {'-' if v[0] is None else format(v[0], 'g')}/"
                       f"{'-' if v[1] is None else format(v[1], 'g')}"
@@ -55939,7 +56146,8 @@ class IncentiveMarketMaker:
             + f"; position {float(own_pos or 0):+.0f})")
         self._sink("psp_fair", {
             "ts": round(time.time(), 3), "mode": PSP_FAIR_MODE, "ticker": t, "lo": lo, "hi": hi,
-            "bid": top, "why": band["why"], "party": band["party"], "src": band["src"],
+            "bid": top, "ask": least, "elect": band["elect"], "why": band["why"],
+            "party": band["party"], "src": band["src"],
             "from": b, "to": a, "own_pos": own_pos})
 
     # ---- national nominee floor (2026-11-16, NATNOM_FLOOR_MODE) --------------
@@ -69987,6 +70195,8 @@ class IncentiveMarketMaker:
                f"primary and national nominee prices x their party's price in the state, a YES "
                f"bid at most {PSP_BID_FRAC:.0%} of the way there from the lower"
                + (" and never over the nominee's ask x the party's" if PSP_BID_NOM_CAP else "")
+               + (f"; the party's price with up to {PSP_ELECT_MAX:g} log odds of electability for "
+                  + ", ".join(PSP_ELECT_NAMES) if PSP_ELECT and PSP_ELECT_NAMES else "")
                + f" (read every {PSP_TTL_SECS:g}s, nothing new rests "
                f"on a read over {PSP_STALE_SECS:g}s old); a close may go to the other end; "
                f"a fair bid under 1c rests down to {PSP_BID_MIN_C:g}c"

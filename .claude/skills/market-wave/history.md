@@ -521,3 +521,24 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **It also raises the 23 already quoting,** by 0.3c to 3.0c at most: the limit moves, the quotes still follow the book.
 - **Not taken:** the top of the range, the nominee price ("Should I bid up to the persons national nominee price?": it leaves out that the party must win the state too), the book's own bid.
 - **Back:** `IMM_PSP_BID_FRAC=0` in the launcher env and a restart; `IMM_PSP_BID_NOM_CAP=0` = the plain middle.
+
+## 12/26: electability in the by-person fair
+
+- **The question.** The stop at nominee x party treats every nominee as the party's average. Jack: "Is it because certain nominees would have a better shot in the general election?", then **"Yes build electability adjustment in case of upcoming renewal"**, for the four names it was offered for: Rubio, DeSantis, McEntee, Massie.
+- **What the prices say** (12/27 01:16Z). President bid / nominee ask, before scaling: Rubio 45% to win if nominated, DeSantis 39%, McEntee 51%, Massie 66%, against a Republican party at 30c. But the president bids of all the Republicans add up to 34.9c against that 30c, so every one of them reads 16% too high; the fair divides that out.
+- **Now, or over two weeks?** McEntee's middle over 14 days is 26% and DeSantis's is 33%: today's readings are jumps. So the fair takes the lower of the two.
+- **The options** at the wave's own list sizes, rewards MODELLED at \$50 a market a week, "worth" by our own model (the same scaling at mid prices):
+
+| Reading | Markets back | Rewards/day | Cash | If all fill, over what they are worth |
+|---|---|---|---|---|
+| now, not scaled | 14 (Rubio 7, DeSantis 5, McEntee 2) | \$5.86 | \$7,572 | \$186 |
+| lower of now / 14 days, not scaled | 8 (Rubio 7, DeSantis 1) | \$4.58 | \$5,632 | \$17 |
+| **lower of now / 14 days, scaled** | 4 (Rubio WI, NC, MI, GA) | \$1.53 | \$2,390 | none (\$175 under) |
+| the stop alone, now, not scaled | 4 (DeSantis) | \$1.45 | \$2,588 | \$127 |
+
+- **Lifts at 01:16Z:** Rubio +0.38, Massie the 0.5 cap, DeSantis +0.07, McEntee none (scaled, McEntee's 14-day reading is under the party's). Only Rubio's bring markets back. DeSantis's and McEntee's grow by themselves if today's prices hold; Massie's books bid well over even the capped limit.
+- **The cap of 0.5:** Rubio's reading ran 0.16 to 0.49 over the 28 days to 12/27; Massie's reached 0.99, on a nominee price that went from 1.5c to 3.8c in two weeks.
+- **Log odds, not a ratio:** 1.5x the party's price in a 63% state would be 95%.
+- **An adding ask rises with it,** or our own bid could rest over our own lowest ask. Closes keep the plain range.
+- **No exception for an independent run:** the state contract pays only if the person wins the state as the party's nominee.
+- **Back:** `IMM_PSP_ELECT=0` in the launcher env and a restart.
