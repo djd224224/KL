@@ -419,6 +419,12 @@ svg.ch .fdhit:hover, svg.ch .fdhit:focus-visible { fill: color-mix(in srgb, var(
 .stat .s { font-size: 12px; color: var(--muted); }
 
 /* ---------- drawer ---------- */
+.loadbar {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 70;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 999px; padding: 8px 16px;
+  font-size: 13px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16); max-width: calc(100% - 32px); white-space: nowrap;
+}
+.loadbar button { margin-left: 10px; font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
 .scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.28); z-index: 40; }
 .drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(640px, 100%); z-index: 50; background: var(--bg);
@@ -636,6 +642,7 @@ footer { color: var(--muted); font-size: 12px; }
 <div class="scrim" id="scrim" hidden></div>
 <aside class="drawer" id="drawer" hidden aria-label="Market detail"></aside>
 <div class="tip" id="tip" hidden></div>
+<div class="loadbar" id="loadbar" role="status" hidden></div>
 
 <script>
 "use strict";
@@ -708,8 +715,7 @@ function css(name) { return getComputedStyle(document.documentElement).getProper
 // since inception (Jack 2026-11-23: "also add a since inception"): a market only
 // the saved days still hold comes compact (D.inc) and becomes a market with
 // that one window; its event, too, when no other market of it is on the page
-(function () {
-  const I = D && D.inc;
+function foldInc(I) {
   if (!I || !I.m || !D.markets) return;
   const F = I.f || [], fams = I.fam || {};
   D.events = D.events || {};
@@ -724,7 +730,88 @@ function css(name) { return getComputedStyle(document.documentElement).getProper
     const e = D.events[ev] || (D.events[ev] = { ev: ev, fam: fg[0], grp: fg[1], ser: ser, mkts: [], cred: 0, cred7: 0 });
     e.mkts.push(t);
   }
-})();
+}
+foldInc(D && D.inc);
+// THE LIGHT PAGE (Jack 2026-12-26, "Yes" to "have the page open with the summary
+// first, and load the per-day and per-market detail only when you tap into
+// it"): over the tailnet the page comes without most of its detail. D.lite
+// names the parts left out (imm_dashboard_light.py says what each holds), and a
+// view fetches the ones it needs before it draws. The full page has no D.lite:
+// every part counts as here, and nothing is ever fetched.
+const LITE = (D && D.lite) || null;
+const PARTIN = {}, PARTBUSY = {};    // part -> true once in; -> its promise on the way
+const SPF = {};                      // family -> its days' [rewards, trading] by event ("e") and market ("m")
+const STALL_MS = 45000;              // no byte for this long = the link is gone
+function hasPart(n) { return !LITE || !!PARTIN[n] || LITE.parts.indexOf(n) < 0; }
+function winParts(k) {               // the parts a window still needs
+  return (isDay(k) ? ["d" + k.slice(2).replace(/-/g, "")] : k === "30d" || k === "all" ? ["mk", "cold"] : []).filter((n) => !hasPart(n));
+}
+function famOf(t) { const m = D.markets[t]; return m ? m.fam : LITE ? LITE.tfam[t] : undefined; }
+function known(t) { return !!D.markets[t] || !!(LITE && LITE.tfam[t]); }
+function takeMarkets(p) {
+  for (const ev in p.events || {}) if (!D.events[ev]) D.events[ev] = p.events[ev];
+  for (const t in p.markets || {}) if (!D.markets[t]) D.markets[t] = p.markets[t];
+  foldInc(p.inc);
+}
+function takePart(n, p) {
+  if (n === "mk") {
+    for (const t in p.w) if (D.markets[t]) Object.assign(D.markets[t].w, p.w[t]);
+    D.paths = p.paths;
+  } else if (n === "cold") takeMarkets(p);
+  else if (n[0] === "d") {
+    const iso = n.slice(1, 5) + "-" + n.slice(5, 7) + "-" + n.slice(7);
+    D.days[iso].m = p.m; D.days[iso].wc = p.wc;
+    takeMarkets(p);
+  } else for (const f in LITE.spans) if (LITE.spans[f] === n) SPF[f] = p;
+  PARTIN[n] = true;
+}
+async function fetchPart(n) {
+  const ctl = new AbortController();
+  let to = 0;
+  const alive = () => { clearTimeout(to); to = setTimeout(() => ctl.abort(), STALL_MS); };
+  try {
+    alive();
+    const r = await fetch("/imm_dashboard/" + LITE.build + "/" + n + ".json", { signal: ctl.signal });
+    if (r.status === 404 && reloadGone()) return new Promise(() => {});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const rd = r.body.getReader(), got = [];
+    for (;;) { const x = await rd.read(); if (x.done) break; got.push(x.value); alive(); }
+    takePart(n, JSON.parse(await new Blob(got).text()));
+  } finally { clearTimeout(to); delete PARTBUSY[n]; }
+}
+// the box keeps an hour of builds: a page older than that has no parts left to
+// fetch, so it reloads (once a minute at most) and opens where it was
+function reloadGone() {
+  try {
+    if (Date.now() - num(+sessionStorage.getItem("imm.gone")) < 60000) return false;
+    sessionStorage.setItem("imm.gone", String(Date.now()));
+  } catch (e) { return false; }
+  saveOpen(); if (W_NEXT) store("imm.win", W_NEXT);
+  location.reload();
+  return true;
+}
+let BAR = 0;
+function loadbar(text, retry) {      // "" hides it
+  const b = $("loadbar");
+  BAR++;
+  b.hidden = !text; b.textContent = text;
+  if (retry) {
+    const x = document.createElement("button");
+    x.type = "button"; x.textContent = "Retry"; x.addEventListener("click", () => { loadbar(""); retry(); });
+    b.appendChild(x);
+  }
+}
+function getParts(names, what, then) {   // fetch what is missing, say so meanwhile, then go on
+  const lack = names.filter((n) => !hasPart(n));
+  if (!lack.length) { then(); return; }
+  loadbar("Loading " + what + "…");
+  const mine = BAR;
+  Promise.all(lack.map((n) => PARTBUSY[n] || (PARTBUSY[n] = fetchPart(n)))).then(() => true, () => false).then((ok) => {
+    if (BAR === mine) loadbar("");
+    if (ok) then();
+    else { renderHeader(); loadbar("Could not load " + what + ".", () => getParts(names, what, then)); }
+  });
+}
 // a window the data lacks (a page built before "30d" / "all" existed) gets no button
 const WKEYS = ["today", "yesterday", "24h", "7d", "30d", "all"].filter((k) => !!(D && D.windows && D.windows[k]));
 const DAYS = Object.keys((D && D.days) || {}).sort();          // ET days, oldest first
@@ -737,6 +824,10 @@ let W = store("imm.win") || "today";
   if (/^\d{4}-\d{2}-\d{2}$/.test(h) && D && D.days && D.days[h]) W = "d:" + h;
 })();
 if (WKEYS.indexOf(W) < 0 && !isDay(W)) W = "today";
+// the light page draws today first and moves to a saved window once its parts are in
+const W_SAVED = winParts(W).length ? W : null;
+if (W_SAVED) W = "today";
+let W_NEXT = null;                   // the window last asked for, drawn or on its way
 let Q = "";
 let newWin = store("imm.newWin") || "72";
 // the Movers' own window (Jack 2026-10-16: "in 'Movers' section ... i should be
@@ -783,6 +874,11 @@ function dayRec(iso, t) {
   return o;
 }
 function setWin(k, opts) {
+  W_NEXT = k;
+  if (winParts(k).length) {          // W stays on the drawn window until the parts are in
+    getParts(winParts(k), isDay(k) ? day(k.slice(2)) : D.windows[k].label.toLowerCase(), () => { if (W_NEXT === k) setWin(k, opts); });
+    return;
+  }
   W = k;
   store("imm.win", k);
   try {
@@ -1346,7 +1442,8 @@ function famDaily() {
   const iR = DF.indexOf("rew"), iP = DF.indexOf("pnl");
   for (const iso of DAYS) {
     const d = D.days[iso], o = { ok: !!d.ok, s: d.s, e: d.e, f: {} };
-    for (const t in d.m) {
+    if (LITE) o.f = d.ff;            // the same sums, made by the builder
+    else for (const t in d.m) {
       const m = D.markets[t];
       if (!m) continue;
       const a = o.f[m.fam] || (o.f[m.fam] = [0, 0]);
@@ -1402,7 +1499,11 @@ function spanData(n) {
     o.days++; o.len += (d.e - d.s) / 86400;
     if (d.ok) o.pdays++;
     const de = {}, df = {};
-    for (const t in d.m) {
+    if (LITE) for (const f in d.ff) {   // families only; an open family's events and markets are in SPF
+      const r = d.ff[f][0], p = d.ok ? d.ff[f][1] : 0;
+      add(o.f, f, r, p); add(df, f, r, p);
+    }
+    else for (const t in d.m) {
       const m = D.markets[t];
       if (!m) continue;
       const r = num(d.m[t][iR]), p = d.ok ? num(d.m[t][iP]) : 0;
@@ -1414,9 +1515,26 @@ function spanData(n) {
   return (SPANC[key] = o);
 }
 /* a market's ("m"), event's ("e") or family's ("f") spans: {7: {r, p, net, len, rs, ps}, 30: ...},
-   rs / ps = each day's rewards / trading; rewards on the page's basis */
+   rs / ps = each day's rewards / trading; rewards on the page's basis. On the
+   light page an event or market has none (null) until its family's part is in */
 function spanOf(kind, key, fam) {
   const out = {};
+  if (LITE && kind !== "f") {
+    const part = LITE.spans[fam];
+    if (part && !hasPart(part)) { wantSpans(part); return null; }
+    const own = ((SPF[fam] || {})[kind] || {})[key] || {};
+    for (const n of SPANS) {
+      const o = spanData(n), rs = [], ps = [];
+      let r = 0, p = 0;
+      o.isos.forEach((iso) => {
+        const v = own[DAYS.indexOf(iso)] || [0, 0], vp = D.days[iso].ok ? v[1] : 0;
+        rs.push(rewAdj(fam, v[0])); ps.push(vp); r += v[0]; p += vp;
+      });
+      r = rewAdj(fam, r);
+      out[n] = { r, p, net: r + p, len: o.len, rs, ps };
+    }
+    return out;
+  }
   for (const n of SPANS) {
     const o = spanData(n), a = o[kind][key] || [0, 0], r = rewAdj(fam, a[0]), rs = [], ps = [];
     o.isos.forEach((iso, i) => {
@@ -1430,6 +1548,12 @@ function spanOf(kind, key, fam) {
     out[n] = { r, p: a[1], net: r + a[1], len: o.len, rs, ps };
   }
   return out;
+}
+let SPWANT = null;                  // the span parts this draw of the table misses
+function wantSpans(part) {
+  if (SPWANT) { SPWANT.add(part); return; }
+  SPWANT = new Set([part]);
+  setTimeout(() => { const names = [...SPWANT]; SPWANT = null; getParts(names, "the last 7 and 30 days", renderDrivers); }, 0);
 }
 function spanSum(list) {
   const out = {};
@@ -1530,8 +1654,7 @@ function haltsByFam(w) {
   const out = {}, sink = (D.halts || {}).sink || [];
   for (const r of sink) {
     if (r.ts < w.start || r.ts > w.end + 1) continue;
-    const m = r.ticker ? D.markets[r.ticker] : null;
-    const fam = m ? m.fam : (r.event && D.events[r.event] ? D.events[r.event].fam : null);
+    const fam = (r.ticker && famOf(r.ticker)) || (r.event && D.events[r.event] ? D.events[r.event].fam : null);
     if (!fam) continue;
     const a = out[fam] || (out[fam] = { halts: 0, picks: 0 });
     if (r.kind === "pickoff") a.picks++;
@@ -1642,19 +1765,20 @@ function drvCols(eod, na) {
       v: (x) => (x.estNow || x.npos || x.q1 + x.q2) ? x.exp : null, fmt: (x) => (x.estNow || x.npos || x.q1 + x.q2) ? money(x.exp) : dash },
     { k: "wc", g: 4, label: "Worst case", dir: 1, title: "loss to settlement from today's marks if everything goes against the book, netted inside each event",
       v: (x) => x.wc ? x.wc : null, fmt: wcCell });
+  const noSp = '<span class="muted">…</span>';     // the light page: on its way
   const spanCell = (v, f) => Math.abs(v) >= 0.005 ? f(v) : dash;
   for (const n of SPANS) {
     const g = n === 7 ? 5 : 6, k = "l" + n, thru = " over the " + n + " ET days through " + day(spanData(n).end);
     cols.push(
       { k: k + "r", g, sep: 1, label: paid ? "Rewards*" : "Rewards", dir: -1,
         title: (paid ? "modeled rewards × the family's paid rate" : "modeled rewards, before Kalshi's $1-per-market-per-period floor") + thru,
-        v: (x) => x.sp ? x.sp[n].r : null, fmt: (x) => x.sp ? spanCell(x.sp[n].r, fmtUSD) : dash },
+        v: (x) => x.sp ? x.sp[n].r : null, fmt: (x) => x.sp ? spanCell(x.sp[n].r, fmtUSD) : noSp },
       { k: k + "p", g, label: "Trading", dir: 1, title: "trading P&L" + thru + ": realized plus the change in open marks, day by day",
-        v: (x) => x.sp ? x.sp[n].p : null, fmt: (x) => x.sp ? spanCell(x.sp[n].p, money) : dash },
+        v: (x) => x.sp ? x.sp[n].p : null, fmt: (x) => x.sp ? spanCell(x.sp[n].p, money) : noSp },
       { k: k + "n", g, label: paid ? "Net*" : "Net", dir: 1, title: "rewards + trading" + thru + "; per day below (today counts by its hours so far)",
         v: (x) => x.sp ? x.sp[n].net : null,
         fmt: (x) => x.sp && Math.abs(x.sp[n].net) >= 0.005 ? "<b>" + money(x.sp[n].net) + "</b>" +
-          (x.sp[n].len > 0 ? '<span class="sub2n">' + fmtUSD(x.sp[n].net / x.sp[n].len, { sign: true }) + "/day</span>" : "") : dash },
+          (x.sp[n].len > 0 ? '<span class="sub2n">' + fmtUSD(x.sp[n].net / x.sp[n].len, { sign: true }) + "/day</span>" : "") : x.sp ? dash : noSp },
       { k: k + "s", g, label: "Shape", nosort: 1, cls: "spk", title: "cumulative net" + thru + ", day by day; hover a day for its numbers",
         fmt: (x) => x.sp ? spanSpark(x.sp[n], n) : "" });
   }
@@ -2343,7 +2467,7 @@ function renderDark() {
     { k: "ticker", label: "Market", fmt: (m) => mktCell(m.ticker, esc(m.why)) },
     { k: "est_per_day", label: "Est $/day", num: true, fmt: (m) => fmtUSD(m.est_per_day) },
     { k: "pool_per_day", label: "Pool $/day", num: true, fmt: (m) => fmtUSD(m.pool_per_day) },
-  ], g.markets.filter((m) => matchQ(m.ticker, m.why)), { limit: 15, rowAttr: (m, i) => (D.markets[m.ticker] ? ' class="click" data-i="' + i + '"' : ""), onRow: (m) => D.markets[m.ticker] && openMarket(m.ticker), empty: "No market matches the filter." });
+  ], g.markets.filter((m) => matchQ(m.ticker, m.why)), { limit: 15, rowAttr: (m, i) => (known(m.ticker) ? ' class="click" data-i="' + i + '"' : ""), onRow: (m) => known(m.ticker) && openMarket(m.ticker), empty: "No market matches the filter." });
 }
 
 function renderCashTable(M) {
@@ -2684,7 +2808,7 @@ function renderRisk() {
     { k: "since", label: "Since", fmt: (r) => dtET(r.since) },
     { k: "book", label: "Book", num: true, sort: (r) => r.bid, fmt: (r) => (r.bid != null ? r.bid : "—") + "×" + (r.ask != null ? r.ask : "—") },
     { k: "inputs", label: "Inputs", nosort: true, fmt: (r) => '<span class="small ink2 mono">' + esc(Object.entries(r.inputs || {}).slice(0, 4).map((e) => e[0] + "=" + (typeof e[1] === "number" && e[1] > 1e9 ? tET(e[1]) : (typeof e[1] === "number" ? Math.round(e[1] * 100) / 100 : e[1]))).join(" ")) + "</span>" },
-  ], hl.guards.filter((g) => matchQ(g.t, g.guard)), { sortKey: "since", limit: 12, rowAttr: (r, i) => D.markets[r.t] ? ' class="click" data-i="' + i + '"' : "", onRow: (r) => D.markets[r.t] && openMarket(r.t) });
+  ], hl.guards.filter((g) => matchQ(g.t, g.guard)), { sortKey: "since", limit: 12, rowAttr: (r, i) => known(r.t) ? ' class="click" data-i="' + i + '"' : "", onRow: (r) => known(r.t) && openMarket(r.t) });
   // inventory by event
   const inv = {};
   for (const t in D.markets) {
@@ -2711,12 +2835,12 @@ function renderRisk() {
 /* ======================= fills ======================= */
 function renderFills() {
   const w = win();
-  const fl = (D.fills || []).filter((f) => f.ts >= w.start && f.ts < w.end + 1 && !f.pad && !f.taker && matchQ(f.t, (D.markets[f.t] || {}).fam));
+  const fl = (D.fills || []).filter((f) => f.ts >= w.start && f.ts < w.end + 1 && !f.pad && !f.taker && matchQ(f.t, famOf(f.t)));
   const fam = {};
   // per family: contracts x cents at each horizon, over the fills that have it
   const HK = [["ec", "e"], ["m5c", "m5"], ["mkc", "m30"], ["m4c", "m4"], ["mtc", "mt"]];
   for (const f of fl) {
-    const m = D.markets[f.t] || { fam: "?" };
+    const m = D.markets[f.t] || { fam: famOf(f.t) || "?" };
     const a = fam[m.fam] || (fam[m.fam] = { fam: m.fam, n: 0, cts: 0, usd: 0, mk: 0, mkn: 0, mkcts: 0, neg: 0, e: [0, 0], m5: [0, 0], m30: [0, 0], m4: [0, 0], mt: [0, 0] });
     a.n++; a.cts += f.n; a.usd += f.n * (f.side === "bid" ? f.px : 100 - f.px) / 100;
     if (f.mk != null) { a.mk += f.mk; a.mkn++; a.mkcts += f.n; if (f.mkc <= -5) a.neg++; }
@@ -2748,7 +2872,7 @@ function renderFills() {
     { k: "mk", label: "30m", num: true, fmt: (r) => r.mk != null ? money(r.mk) + ' <span class="muted small">' + (r.mkc >= 0 ? "+" : MINUS) + fmtC(Math.abs(r.mkc)) + "</span>" : (r.mk_pending ? '<span class="muted">pending</span>' : '<span class="muted">—</span>') },
     { k: "mtc", label: "To date", num: true, title: "¢ per contract against the market's value now" + " (s = settled)", fmt: (r) => cent(r.mtc) + (r.mts ? ' <span class="muted small">s</span>' : "") },
     { k: "pos1", label: "Pos after", num: true, fmt: (r) => fmtNum(r.pos1) },
-  ], fl, { sortKey: "ts", limit: 25, rowAttr: (r, i) => ' class="click" data-i="' + i + '"', onRow: (r) => D.markets[r.t] && openMarket(r.t), empty: "No maker fills in this window." });
+  ], fl, { sortKey: "ts", limit: 25, rowAttr: (r, i) => ' class="click" data-i="' + i + '"', onRow: (r) => known(r.t) && openMarket(r.t), empty: "No maker fills in this window." });
 }
 
 /* ======================= fills through the day ======================= */
@@ -2807,7 +2931,7 @@ function fdAdd(b, f) {
   if (f.side === "bid") b.bid += f.n; else b.ask += f.n;
   for (const k in b.hz) if (f[k] != null) { b.hz[k][0] += f[k] * f.n; b.hz[k][1] += f.n; }
   if (f.mk != null) { b.mk += f.mk; b.mkn++; }
-  const fam = (D.markets[f.t] || {}).fam || "?";
+  const fam = famOf(f.t) || "?";
   b.fams[fam] = (b.fams[fam] || 0) + f.n;
   const ser = String(f.t).split("-")[0];
   b.sers[ser] = (b.sers[ser] || 0) + f.n;
@@ -3045,6 +3169,7 @@ let fdFam = store("imm.fdFam") || "";
 function fdFamilies() {
   const s = new Set();
   for (const t in D.markets) if (D.markets[t].fam) s.add(D.markets[t].fam);
+  if (LITE) LITE.fams.forEach((f) => s.add(f));
   for (const f in ((D.fday || {}).rest || {})) s.add(f);
   for (const k in (D.fcurves || {})) for (const f in (((D.fcurves || {})[k] || {}).f || {})) s.add(f);
   return [...s].sort();
@@ -3064,7 +3189,7 @@ function renderFillDay() {
   const famHit = fams.some(famOk);
   const maker = (D.fills || []).filter((f) => {
     if (f.pad || f.taker) return false;
-    const fam = (D.markets[f.t] || {}).fam;
+    const fam = famOf(f.t);
     return (!fdFam || fam === fdFam) && matchQ(f.t, fam);
   });
   const scope = fdFam ? " · " + fdFam : "";
@@ -3505,8 +3630,12 @@ function renderHealth() {
 /* ======================= market drawer ======================= */
 function openMarket(t) {
   const m = D.markets[t];
-  if (!m) return;
-  const dr = $("drawer");
+  if (!m) {
+    if (known(t) && !hasPart("cold")) getParts(["cold"], "the market", () => openMarket(t));
+    return;
+  }
+  const dr = $("drawer"), wait = !hasPart("mk");
+  dr.dataset.t = t;
   const c = m.cur, p0 = (D.paths && D.paths.m) ? D.paths.m[t] : null;
   const p = p0 ? { p: p0.p.slice(), r: p0.r.slice(), k: p0.k.slice(), q: p0.q.slice() } : null;
   let h = '<div class="dh"><div><h3 class="mono">' + esc(t) + '</h3><div class="small ink2">' + esc(m.fam) + " · " + esc(m.grp) + ' · event <span class="mono">' + esc(m.ev) + "</span></div></div>" +
@@ -3529,12 +3658,13 @@ function openMarket(t) {
   h += "</dl>";
   // windows table
   h += '<table class="t"><thead><tr><th>Window</th><th class="num">Rewards</th><th class="num" title="the window\'s own fills, marked to its end or the settlement">New fills</th><th class="num" title="the start position: re-marked, or settled">Carry</th><th class="num">Trading</th><th class="num">Net</th><th class="num">Fills</th></tr></thead><tbody>';
-  const wrows = WKEYS.map((k) => ({ label: D.windows[k].label, w: m.w[k] || {}, na: D.windows[k].pnl_na, on: k === W }));
+  const wrows = WKEYS.map((k) => ({ label: D.windows[k].label, w: m.w[k] || {}, na: D.windows[k].pnl_na, on: k === W, wait: wait && !m.w[k] && (k === "30d" || k === "all") }));
   if (isDay(W)) {
     const iso = W.slice(2);
     wrows.unshift({ label: day(iso), w: dayRec(iso, t) || {}, na: !D.days[iso].ok, on: true });
   }
   for (const r of wrows) {
+    if (r.wait) { h += "<tr><td>" + esc(r.label) + "</td>" + '<td class="num"><span class="muted">…</span></td>'.repeat(6) + "</tr>"; continue; }
     const w = r.w, na = r.na, carry = num(w.cr) + num(w.cs), nf = num(w.pnl) - carry;
     const acct = "realized " + fmtUSD(num(w.real), { sign: true }) + " · marks " + fmtUSD(num(w.du) + num(w.xfer), { sign: true }) + (num(w.cs) ? " · settled carry " + fmtUSD(num(w.cs), { sign: true }) : "");
     h += "<tr" + (r.on ? ' style="font-weight:600"' : "") + "><td>" + esc(r.label) + '</td><td class="num">' + fmtUSD(w.rew || 0) + '</td><td class="num">' + (na ? "n/a" : money(nf)) + '</td><td class="num">' + (na ? "n/a" : money(carry)) +
@@ -3546,7 +3676,7 @@ function openMarket(t) {
     h += '<div><div class="mini-title">' + (D.last_from ? "Mark: last trade since " + esc(dtET(D.last_from)) + ", the bot's mid before" : "Mark (mid)") + ', cents</div><div id="dChart2"></div></div>';
     h += '<div><div class="mini-title">Position, contracts</div><div id="dChart3"></div></div>';
   } else {
-    h += '<div class="small muted">No hourly history for this market: only the biggest movers and open positions carry one.</div>';
+    h += wait ? '<div class="small muted">Hourly history: not loaded yet.</div>' : '<div class="small muted">No hourly history for this market: only the biggest movers and open positions carry one.</div>';
   }
   const fl = (D.fills || []).filter((f) => f.t === t);
   h += '<div><div class="mini-title">Fills, last 30 days (' + fl.length + ")</div>";
@@ -3575,6 +3705,7 @@ function openMarket(t) {
     lineChart($("dChart3"), [{ name: "Position", color: css("--s-net"), pts: hrs.map((x, i) => [x, p.q[i]]) }], { height: 110, x0, x1, xticks: timeTicks, yfmt: (v) => fmtNum(v), vfmt: (v) => fmtNum(v) });
   }
   dr.focus && dr.focus();
+  if (wait) getParts(["mk"], "the market's history", () => { if (!dr.hidden && dr.dataset.t === t) openMarket(t); });
 }
 function closeDrawer() { $("drawer").hidden = true; $("scrim").hidden = true; hideTip(); }
 $("scrim").addEventListener("click", closeDrawer);
@@ -3609,6 +3740,7 @@ if (!D) {
   document.getElementById("app").innerHTML = '<div class="empty">No data embedded. Build this page with python imm_dashboard.py.</div>';
 } else {
   renderAll();
+  if (W_SAVED) setWin(W_SAVED);
   let qt = null;
   $("q").addEventListener("input", (e) => { clearTimeout(qt); qt = setTimeout(() => { Q = e.target.value.trim().toLowerCase(); for (const k in TSTATE) if (TSTATE[k] && TSTATE[k].limit) TSTATE[k].limit = Math.max(TSTATE[k].limit, 25); renderAll(); }, 160); });
   let rt = null;
@@ -3628,7 +3760,7 @@ if (!D) {
   // scheduled rebuild -- never while a market's detail is open
   setInterval(renderHeader, 60000);
   const local = location.protocol === "file:" || /^(127\.0\.0\.1|localhost)$/.test(location.hostname) || /\.ts\.net$/.test(location.hostname);
-  if (local) setInterval(() => { if (!$("drawer").hidden) return; saveOpen(); location.reload(); }, 10 * 60000);
+  if (local) setInterval(() => { if (!$("drawer").hidden || Object.keys(PARTBUSY).length) return; saveOpen(); location.reload(); }, 10 * 60000);
   // charts take their colours from the theme when drawn: redraw on a switch
   try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderAll()); } catch (e) { /* old engines */ }
 }

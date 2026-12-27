@@ -6,10 +6,18 @@ It listens on 127.0.0.1 only. `tailscale serve` (HTTPS on the box's
 <name>.<tailnet>.ts.net address) is the one door in, so the page reaches
 Jack's signed-in Tailscale devices and nothing else: no Funnel, no open port.
 
-Only the pages in PAGES are served, never the folder, so cash_samples, logs
-and caches stay on the box.
+Only the pages in PAGES and the light copy's own files are served, never the
+folder, so cash_samples, logs and caches stay on the box.
 
-The page is ~28 MB (99.8% embedded data). The "KL imm dashboard" task writes
+THE LIGHT COPY (Jack 2026-12-26, "Yes" to "have the page open with the summary
+first, and load the per-day and per-market detail only when you tap into it").
+Each new full page is handed to imm_dashboard_light.py in a process of its own.
+/imm_dashboard.html is the newest build that wrote (~1.5 MB gzipped against
+6.8 MB), and /imm_dashboard/<build>/<part>.json is the detail
+that build's page asks for. Without a fresh light copy the full page goes out
+at that address, as before. /imm_dashboard_full.html is always the full page.
+
+The full page is ~28 MB (99.8% embedded data). The "KL imm dashboard" task writes
 it every ~10 min through tmp + os.replace, with no retry. On Windows, a
 reader holding the target open makes that replace fail, so this server holds
 it as briefly as it can (and imm_dashboard.py retries the swap): a request
@@ -28,21 +36,28 @@ import argparse
 import gzip
 import http.server
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from email.utils import formatdate
 
+import imm_dashboard_light as light
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DASH_DIR = os.path.join(HERE, "run-logs", "incentive-mm", "dashboard")
 LOG = os.path.join(DASH_DIR, "serve.log")
 PORT = 8790
-PAGES = {"/imm_dashboard.html": "imm_dashboard.html"}
+PAGES = {"/imm_dashboard.html": "imm_dashboard.html",          # the light copy when there is a fresh one
+         "/imm_dashboard_full.html": "imm_dashboard.html"}
 DEFAULT = "/imm_dashboard.html"
+PART_RE = re.compile(r"^/imm_dashboard/(\d{9,12})/([a-z0-9]{1,12})\.json$")
 READ_TRIES = 5
 GZIP_LEVEL = 1
 WARM_SECS = 20
+LIGHT_TIMEOUT = 240
 LOG_MAX = 5_000_000
 
 _log_path = None
@@ -121,7 +136,41 @@ class Page:
             return self
 
 
-def make_handler(pages: dict):
+class Built:
+    """A file the builder gzipped and will never change: read, not packed."""
+
+    def __init__(self, path: str):
+        st = os.stat(path)
+        self.gz = read_shared(path)
+        self.mtime = st.st_mtime
+        self.etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+class Front:
+    """The page at the plain address: the newest light copy, or the full page
+    when there is none to trust."""
+
+    def __init__(self, dash_dir: str, full: Page):
+        self.dash_dir, self.full, self.path = dash_dir, full, full.path
+        self.built = (None, None)
+
+    def get(self):
+        bid = light.current(self.dash_dir, self.full.path)
+        if bid:
+            have, page = self.built
+            if have == bid:
+                return page
+            try:
+                page = Built(os.path.join(self.dash_dir, light.LIGHT_DIR, bid, light.INDEX))
+            except OSError as e:
+                log(f"! light copy {bid}: {e!r}; serving the full page")
+            else:
+                self.built = (bid, page)
+                return page
+        return self.full.get()
+
+
+def make_handler(pages: dict, dash_dir: str = DASH_DIR):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "imm-dash"
         sys_version = ""
@@ -145,10 +194,10 @@ def make_handler(pages: dict):
             if body:
                 self.wfile.write(data)
 
-        def _common(self, p: Page):
+        def _common(self, p, cache: str = "no-cache"):
             self.send_header("ETag", p.etag)
             self.send_header("Last-Modified", formatdate(p.mtime, usegmt=True))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache)
             self.send_header("Vary", "Accept-Encoding")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -158,6 +207,15 @@ def make_handler(pages: dict):
             path = self.path.split("?", 1)[0].split("#", 1)[0]
             if path in ("", "/"):
                 self._plain(302, "see " + DEFAULT, body, {"Location": DEFAULT})
+                return
+            m = PART_RE.match(path)
+            if m:
+                try:                              # a build's parts never change
+                    p = Built(os.path.join(dash_dir, light.LIGHT_DIR, m.group(1), m.group(2) + ".json.gz"))
+                except OSError:
+                    self._plain(404, "not found", body)
+                    return
+                self._send(path, p, "application/json; charset=utf-8", body, "private, max-age=3600, immutable")
                 return
             page = pages.get(path)
             if page is None:
@@ -172,25 +230,28 @@ def make_handler(pages: dict):
                 log(f"! {path}: {e!r}")
                 self._plain(503, "the page could not be read; try again in a minute", body)
                 return
+            self._send(path, p, "text/html; charset=utf-8", body)
+
+        def _send(self, path: str, p, ctype: str, body: bool, cache: str = "no-cache"):
             who = self.headers.get("Tailscale-User-Login") or self.client_address[0]
             if self.headers.get("If-None-Match") == p.etag:
                 self.send_response(304)
-                self._common(p)
+                self._common(p, cache)
                 self.end_headers()
                 log(f"304 {self.command} {path} {who}")
                 return
             gz_ok = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
             data = p.gz if gz_ok else gzip.decompress(p.gz)
             self.send_response(200)
-            self._common(p)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self._common(p, cache)
+            self.send_header("Content-Type", ctype)
             if gz_ok:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if body:
                 self.wfile.write(data)
-            log(f"200 {self.command} {path} {who} {len(data) / 1e6:.1f} MB{'' if gz_ok else ' (uncompressed)'}")
+            log(f"200 {self.command} {path} {who} {len(data) / 1e6:.2f} MB{'' if gz_ok else ' (uncompressed)'}")
 
         def log_message(self, fmt, *args):     # the default access log goes to stderr
             pass
@@ -199,18 +260,58 @@ def make_handler(pages: dict):
 
 
 def make_server(dash_dir: str, port: int, host: str = "127.0.0.1"):
-    pages = {route: Page(os.path.join(dash_dir, name)) for route, name in PAGES.items()}
-    srv = http.server.ThreadingHTTPServer((host, port), make_handler(pages))
+    full = {name: Page(os.path.join(dash_dir, name)) for name in PAGES.values()}
+    pages = {route: full[name] for route, name in PAGES.items()}
+    pages[DEFAULT] = Front(dash_dir, pages[DEFAULT])
+    srv = http.server.ThreadingHTTPServer((host, port), make_handler(pages, dash_dir))
     srv.daemon_threads = True
     srv.pages = pages
     return srv
 
 
-def start_warm(pages: dict, every: float = WARM_SECS) -> threading.Thread:
-    """Re-gzip each page soon after a new build lands, so no request waits."""
+class Maker:
+    """Writes the light copy of each new full page, once per page."""
+
+    def __init__(self, dash_dir: str, full: str):
+        self.dash_dir, self.full, self.tried = dash_dir, full, None
+
+    def due(self) -> bool:
+        if os.path.exists(os.path.join(self.dash_dir, light.OFF_FILE)):
+            return False
+        st = os.stat(self.full)
+        if st.st_mtime_ns == self.tried:
+            return False
+        self.tried = st.st_mtime_ns
+        have = light.builds(self.dash_dir)
+        return not have or os.stat(os.path.join(self.dash_dir, light.LIGHT_DIR, have[-1],
+                                                light.INDEX)).st_mtime < st.st_mtime
+
+    def run(self) -> None:
+        if not self.due():
+            return
+        r = subprocess.run([sys.executable, os.path.join(HERE, "imm_dashboard_light.py"), self.full],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=LIGHT_TIMEOUT, encoding="utf-8", errors="replace",
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+                           getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+        out = r.stdout.strip()
+        log(out if r.returncode == 0 else f"! no light copy of this build (rc {r.returncode}): {out[-600:]}")
+
+
+def start_warm(pages: dict, every: float = WARM_SECS, maker: Maker = None) -> threading.Thread:
+    """Have the page at the plain address ready soon after a new build lands,
+    so no request waits. The full page is gzipped only when that address needs
+    it or someone opens it."""
     def loop():
         while True:
-            for p in pages.values():
+            if maker:
+                try:
+                    maker.run()
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    log(f"! light copy: {e!r}")
+            for p in [pages[DEFAULT]]:
                 try:
                     p.get()
                 except FileNotFoundError:
@@ -237,7 +338,7 @@ def main() -> int:
         log(f"! cannot listen on 127.0.0.1:{a.port}: {e!r} (another copy running?)")
         return 1
     log(f"serving {a.dir} {sorted(PAGES)} on http://127.0.0.1:{a.port}/ (pid {os.getpid()})")
-    start_warm(srv.pages)
+    start_warm(srv.pages, maker=Maker(a.dir, srv.pages[DEFAULT].path))
     try:
         srv.serve_forever()
     finally:
