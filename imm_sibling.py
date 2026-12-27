@@ -101,7 +101,7 @@ INPUT_FILES: Tuple[str, ...] = (
     "quote_trials_off.txt", "shape_auto_off.txt", "info_risk_gate_off.txt",
     "fallback_cutoff_rule_off.txt",
     # ... the toxic-fill A/Bs' (2026-12-15, TOX_PAUSE / TOX_HALVE)
-    "tox_pause_off.txt", "tox_halve_off.txt",
+    "tox_pause_off.txt", "tox_halve_off.txt", "precip_pull_test_off.txt",
     # the family ceilings (by hand) and the size steps (imm_size_steps.py)
     "size_ceilings.json", "size_steps.json",
     # the info-risk gate's verdicts (imm_info_risk.py) and Jack's keeps
@@ -145,7 +145,7 @@ OWN_FILES: Tuple[str, ...] = (
     "imm_state.json", "imm_order_journal.jsonl", STATUS_FILE,
     "restart_handoff.json", "restart_handoff_request.json",
     "rain_directional_ledger.csv", "comp_hedge_jobs.json", "comp_lead_holds.json",
-    "config_gaps.json", "corr_groups.json", "daily_series.json",
+    "config_gaps.json", "corr_groups.json", "limit_exemptions.json", "daily_series.json",
     "family_series_verdicts.json", "release_pause_map.json",
     "politics_news_fills.json", "book_lead_usual.json",
     "crypto_series.json", "vercel_series.json", "pokemon_products_auto.json",
