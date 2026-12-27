@@ -2,6 +2,7 @@
 import imm_test_sandbox  # never the live run-logs: imm_dashboard reaches incentive_mm
 imm_test_sandbox.install()
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -43,7 +44,7 @@ class Shares(unittest.TestCase):
     def test_markets_and_events_count_once_a_day(self):
         progs = [("KXA-1-X", program((0, 0.5, 10), (0.5, 1, 10))), ("KXA-1-Y", program((0, 1, 5))), ("KXB-1-X", program((0, 1, 5)))]
         out = S.shares(progs, [day(0, KXA_1_X=3.0, KXA_1_Y=1.0)])
-        self.assertEqual(dict(zip(S.FIELDS, out["2026-01-01"])),
+        self.assertEqual(dict(zip(S.SHARES, out["2026-01-01"])),
                          {"mkts": 2, "of_mkts": 3, "evs": 1, "of_evs": 2, "rew": 4.0, "pool": 30.0, "pool_evs": 25.0, "pool_mkts": 25.0})
 
     def test_the_dollars_of_our_events_and_of_our_markets(self):
@@ -52,6 +53,13 @@ class Shares(unittest.TestCase):
                  ("KXA-2-X", program((0, 1, 40)))]
         out = S.shares(progs, [day(0, KXA_1_X=2.0), day(1)])
         self.assertEqual([v[4:] for v in out.values()], [[2.0, 155.0, 15.0, 10.0], [0, 10.0, 0, 0]])
+
+    def test_the_markets_we_earned_nothing_on_for_the_days_asked(self):
+        progs = [("KXA-1-X", program((0, 2, 20))), ("KXB-1-X", program((0, 1, 100))), ("KXA-1-Y", program((0, 1, 5), (1, 2, 7)))]
+        days, missed = [day(0, KXA_1_X=2.0, KXB_1_X=0), day(1, KXA_1_Y=1.0)], {"2026-01-01": {}}
+        out = S.shares(progs, days, missed)
+        self.assertEqual(missed, {"2026-01-01": {"KXB-1-X": 100.0, "KXA-1-Y": 5.0}})
+        self.assertEqual(out, S.shares(progs, days))
 
     def test_a_period_that_ends_at_midnight_is_not_the_next_days(self):
         out = S.shares([("KXA-1-X", program((0, 1, 10))), ("KXB-1-X", program((1, 2, 7)))], [day(0), day(1)])
@@ -79,6 +87,8 @@ class Shares(unittest.TestCase):
 
 
 class Files(unittest.TestCase):
+    NO_BOOK = [None] * (len(S.BOOK) + len(S.MISSED))        # the days here are before the position log
+
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.dash = os.path.join(self.root, "dashboard")
@@ -105,14 +115,15 @@ class Files(unittest.TestCase):
         out = S.share_days(self.dash)
         self.assertEqual(out["f"], list(S.FIELDS))
         self.assertEqual(out["asof"], round(T0 + 2.4 * DAY))
-        self.assertEqual(out["d"], {d: [1, 2, 1, 2, 2.0, 20.0, 10.0, 10.0] for d in ("2026-01-01", "2026-01-02")})
+        self.assertEqual(out["d"], {d: [1, 2, 1, 2, 2.0, 20.0, 10.0, 10.0] + self.NO_BOOK for d in ("2026-01-01", "2026-01-02")})
+        self.assertFalse(os.path.exists(os.path.join(self.dash, S.MISSED_CACHE)))
 
     def test_kept_until_the_list_is_written_again(self):
         first = S.share_days(self.dash)
         with mock.patch.object(S, "shares", side_effect=AssertionError("worked out again")):
             self.assertEqual(S.share_days(self.dash), first)
         self.list({"KXA-1-X": program((0, 4, 40))}, T0 + 3.4 * DAY)
-        self.assertEqual(S.share_days(self.dash)["d"]["2026-01-03"], [1, 1, 1, 1, 2.0, 10.0, 10.0, 10.0])
+        self.assertEqual(S.share_days(self.dash)["d"]["2026-01-03"], [1, 1, 1, 1, 2.0, 10.0, 10.0, 10.0] + self.NO_BOOK)
 
     def test_a_broken_cache_is_worked_out_again(self):
         first = S.share_days(self.dash)
@@ -146,6 +157,123 @@ class Files(unittest.TestCase):
         self.assertEqual(dict(S.programs(raw)), json.loads(raw))
         self.assertEqual(S.shares(S.programs(raw), [day(0, KXA_1_X=1.0), day(1)]),
                          {"2026-01-01": [1, 2, 1, 2, 1.0, 30.0, 10.0, 10.0], "2026-01-02": [0, 2, 0, 2, 0, 50.0, 0, 0]})
+
+
+class Reasons(unittest.TestCase):
+    """The days from 2026-09-07: the book, and why the bot missed the dollars it missed."""
+    A = datetime.fromisoformat("2026-09-08T00:00:00-04:00").timestamp()     # 04:00 UTC
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.dash = os.path.join(self.root, "dashboard")
+        os.makedirs(os.path.join(self.dash, S.ARCHIVE))
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def snap(self, day, *rows, gz=False, tail=""):
+        """A UTC day's snapshot file: rows (time, ticker, decision)."""
+        p = os.path.join(self.root, S.SNAPSHOTS % day)
+        with gzip.open(p + ".gz", "wt") if gz else open(p, "w") as f:
+            for hms, t, why in rows:
+                f.write(json.dumps({"ts": f"{day}T{hms}Z", "ticker": t, "decision": why, "x": 1}) + "\n")
+            f.write(tail)
+
+    def why(self, missed, day=0):
+        return S.reasons(self.root, self.A + day * DAY, self.A + (day + 1) * DAY, missed)
+
+    def dash_days(self, count, usd=30.0):
+        """`count` ET days from 09-08 on, each with KXA earned and KXB and KXC missed, read the morning after."""
+        for n in range(count):
+            rows = {"KXA-1-X": [2.0, -5.0, -3.0, 1.0, 400.0], "KXB-1-X": [0, 1.5], "KXZ-1-X": [0.5, None, None, None, 100.0]}
+            with open(os.path.join(self.dash, S.ARCHIVE, f"2026-09-{8 + n:02d}.json"), "w") as f:
+                json.dump({"s": self.A + n * DAY, "e": self.A + (n + 1) * DAY, "f": ["rew", "pnl", "cr", "cs", "rest"], "m": rows}, f)
+        self.list(count, usd)
+
+    def list(self, count, usd):
+        def rec(w):
+            a, b = self.A, self.A + count * DAY
+            return {"periods": [[iso(a), iso(b), False]], "period_rewards": [w * count * 1e4]}
+        p = os.path.join(self.root, S.PROGRAMS)
+        self.n += 1
+        with open(p, "w") as f:
+            json.dump({t: {"start": iso(self.A), **rec(w)} for t, w in (("KXA-1-X", 10), ("KXB-1-X", usd), ("KXC-1-X", 10))}, f)
+        os.utime(p, (self.A + count * DAY + 3600 + self.n,) * 2)
+
+    def by_name(self, out, iso):
+        return dict(zip(out["f"], out["d"][iso]))
+
+    def test_an_et_day_reads_two_utc_files_and_only_its_own_hours(self):
+        self.snap("2026-09-08", ("03:59:59.9", "KXA", "cutoff"), ("04:00:00", "KXA", "extreme_mid"), ("20:00:00", "KXA", "extreme_mid"), gz=True)
+        self.snap("2026-09-09", ("03:59:59", "KXA", "payout_floor"), ("04:00:00", "KXA", "manual"), tail='{"ts": "2026-09-09T05:00')
+        self.assertEqual(self.why({"KXA": 30.0}), {"extreme_mid": 20.0, "payout_floor": 10.0})
+
+    def test_a_market_in_no_snapshot_was_never_a_candidate(self):
+        self.snap("2026-09-08", ("12:00:00", "KXA", "cutoff"), ("12:00:00", "KXOURS", "selected"))
+        self.assertEqual(self.why({"KXA": 1.0, "KXB": 2.0, "KXC": 4.0}), {"cutoff": 1.0, S.NEVER: 6.0})
+
+    def test_a_day_with_no_snapshot_has_no_reasons(self):
+        self.assertEqual(self.why({"KXA": 1.0}), {})
+        self.snap("2026-09-08", ("01:00:00", "KXA", "cutoff"))       # the evening before, ET
+        self.assertEqual(self.why({"KXA": 1.0}), {})
+
+    def test_the_groups_add_up_to_the_missed_dollars(self):
+        why = {S.NEVER: 10.0, "cutoff": 5.0, "one_sided": 3.0, "a_new_one": 2.0}
+        self.assertEqual(S.grouped(why, 20.0), [10.0, 0, 0, 5.0, 5.0])
+        self.assertEqual(S.grouped(why, 40.0), [20.0, 0, 0, 10.0, 10.0])     # the list shows more for the day than it did
+        for nothing in ({}, None, {"cutoff": 0.0}):
+            self.assertEqual(S.grouped(nothing, 20.0), [None] * 5)
+
+    def test_the_book_and_the_reasons_of_a_day(self):
+        self.dash_days(1)
+        self.snap("2026-09-08", ("12:00:00", "KXB-1-X", "extreme_mid"), ("12:00:00", "KXA-1-X", "selected"))
+        r = self.by_name(S.share_days(self.dash), "2026-09-08")
+        self.assertEqual({k: r[k] for k in S.BOOK}, {"pnl": -3.5, "held": -2.0, "rest": 500.0, "rew_all": 2.5})
+        self.assertEqual({k: r[k] for k in S.MISSED}, {"miss_never": 10.0, "miss_extreme": 30.0, "miss_floor": 0, "miss_cutoff": 0, "miss_other": 0})
+        self.assertAlmostEqual(r["pool"] - r["pool_mkts"], 40.0)
+
+    def test_a_build_works_out_the_newest_days_and_a_backfill_the_rest(self):
+        self.dash_days(5)
+        for n in range(8, 14):
+            self.snap(f"2026-09-{n:02d}", ("12:00:00", "KXB-1-X", "cutoff"))
+        def done(out):
+            return [d for d in sorted(out["d"]) if self.by_name(out, d)["miss_cutoff"] is not None]
+        self.assertEqual(done(S.share_days(self.dash)), ["2026-09-11", "2026-09-12"])
+        with mock.patch.object(S, "reasons", side_effect=AssertionError("the cached answer stands")):
+            self.assertEqual(len(done(S.share_days(self.dash))), 2)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(S.main([self.dash, "--backfill", "2"]), 0)
+        self.assertIn("5 days in", said.getvalue())
+        self.assertEqual(done(S.share_days(self.dash)), ["2026-09-09", "2026-09-10", "2026-09-11", "2026-09-12"])
+
+    def test_a_days_reasons_are_read_once_and_follow_the_lists_dollars(self):
+        self.dash_days(1)
+        self.snap("2026-09-08", ("12:00:00", "KXB-1-X", "cutoff"))
+        S.share_days(self.dash)
+        self.list(1, 70.0)
+        with mock.patch.object(S, "VERSION", S.VERSION + 1), mock.patch.object(S, "reasons", side_effect=AssertionError("read again")):
+            r = self.by_name(S.share_days(self.dash), "2026-09-08")
+        self.assertEqual((r["miss_cutoff"], r["miss_never"]), (60.0, 20.0))     # 80 missed, still 3 to 1
+
+    def test_a_snapshot_file_that_will_not_read_is_tried_again(self):
+        self.dash_days(1)
+        with open(os.path.join(self.root, S.SNAPSHOTS % "2026-09-08" + ".gz"), "wb") as f:
+            f.write(gzip.compress(b"x" * 5000)[:-20])
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            r = self.by_name(S.share_days(self.dash), "2026-09-08")
+        self.assertIn("! no reasons for 2026-09-08", said.getvalue())
+        self.assertEqual((r["mkts"], r["pnl"], r["miss_never"]), (1, -3.5, None))
+        os.remove(os.path.join(self.root, S.SNAPSHOTS % "2026-09-08" + ".gz"))
+        self.snap("2026-09-08", ("12:00:00", "KXB-1-X", "cutoff"))
+        self.list(1, 30.0)
+        self.assertEqual(self.by_name(S.share_days(self.dash), "2026-09-08")["miss_cutoff"], 30.0)
+
+    def test_the_page_asks_for_fields_that_are_there(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(S.__file__)), "imm_dashboard_template.html"), encoding="utf-8") as f:
+            page = f.read()
+        for k in S.FIELDS:
+            self.assertIn(f'"{k}"', page)
 
 
 if __name__ == "__main__":
