@@ -625,6 +625,11 @@ def _utc(iso: Optional[str]) -> Optional[datetime]:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+class NoFit(Exception):
+    """A new resort's event whose books give no median to fit the scale on: no
+    fair until one does -- a state of the books, not a failure (R-261226-04)."""
+
+
 def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES,
                rng: Optional[random.Random] = None) -> Optional[dict]:
     """The model's per-market P(season total > K) ("p", before the anchor)
@@ -632,8 +637,8 @@ def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES
     are unknown, or the window is over. The resort is info["spec"] (a new
     resort's auto_spec) or the six's RESORTS row; a spec without a season
     average takes its scale from info["fit"], else fits one on the event's
-    books (fit_scale) and returns it as "fit" -- ValueError without a book
-    that straddles 50%."""
+    books (fit_scale) and returns it as "fit" -- NoFit, no fair for now, without
+    a book that straddles 50%."""
     spec = info.get("spec") or RESORTS.get(info.get("code") or "")
     try:
         start = date.fromisoformat(str(info["start"]))
@@ -669,7 +674,7 @@ def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES
         if not fit:
             target = book_median(info["strikes"], info.get("books") or {})
             if target is None:
-                raise ValueError("no usable book straddles 50% to fit the scale on")
+                raise NoFit("no usable book straddles 50% to fit the scale on")
             fit = {"scale": round(fit_scale(key, start, end, now, hist, raw, target), 4),
                    "book_median": round(target, 1), "at": now.isoformat()}
             notes.append(f"scale fitted to the book's median {target:.1f}\"")
@@ -881,6 +886,11 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             f = fair_fn(ev, dict(info, last_wet_at=st["last_wet_at"], spec=spec,
                                  fit=old_fits.get(ev)), now) \
                 if spec is not None else None
+        except NoFit as e:
+            st["why"] = str(e)
+            if (old_ev.get(ev) or {}).get("why") != st["why"]:     # once, not every write
+                _log(f"{ev}: no fair yet -- {st['why']}")
+            f = None
         except Exception as e:
             _log(f"! {ev}: {type(e).__name__}: {str(e)[:120]}")
             st["why"] = f"{type(e).__name__}: {str(e)[:160]}"
