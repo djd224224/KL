@@ -198,6 +198,27 @@ class Light(Server):
         self.assertIn("private", r.getheader("Cache-Control"))
         self.assertEqual(self.get(path)[1], b'{"w":{}}')
 
+    def test_the_pages_program(self):
+        self.light()
+        with open(os.path.join(self.d, "light", "app-0123456789ab.js.gz"), "wb") as f:
+            f.write(gzip.compress(b"start();"))
+        path = "/imm_dashboard/app-0123456789ab.js"
+        r, body = self.get(path, {"Accept-Encoding": "gzip"})
+        self.assertEqual((r.status, gzip.decompress(body)), (200, b"start();"))
+        self.assertIn("text/javascript", r.getheader("Content-Type"))
+        self.assertEqual(r.getheader("Cache-Control"), "private, max-age=31536000, immutable")
+        self.assertEqual(self.get("/imm_dashboard.html")[1], b"<p>light</p>")        # the program is no build
+        for bad in ("/imm_dashboard/app-0123456789ac.js", "/imm_dashboard/app-0123456789ab.js.gz", "/imm_dashboard/app-..js"):
+            self.assertEqual(self.get(bad)[0].status, 404, bad)
+
+    def test_how_long_it_took_is_one_line_in_the_log(self):
+        r, body = self.get("/imm_dashboard/seen?build=1798328756&got=900&first=1500&all=0&left=2&note=hi&fail=x%0Ay&off=-1",
+                           {"Tailscale-User-Login": "viewer@example.com"})
+        self.assertEqual((r.status, body), (204, b""))
+        with open(S._log_path, encoding="utf-8") as f:
+            line = f.read().splitlines()[-1]
+        self.assertTrue(line.endswith("seen viewer@example.com build=1798328756 got=900 first=1500 all=0 left=2"), line)
+
     def test_nothing_else_in_the_folder(self):
         self.light()
         b = self.BUILD

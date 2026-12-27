@@ -3,7 +3,7 @@
 <title>IMM Command Center</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
 <style>
 :root {
   color-scheme: light;
@@ -424,6 +424,8 @@ svg.ch .fdhit:hover, svg.ch .fdhit:focus-visible { fill: color-mix(in srgb, var(
   background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 999px; padding: 8px 16px;
   font-size: 13px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16); max-width: calc(100% - 32px); white-space: nowrap;
 }
+section.wait > :not(.shead) { display: none !important; }
+section.wait::after { content: "Loading…"; color: var(--muted); font-size: 13px; padding: 10px 0 18px; }
 .loadbar button { margin-left: 10px; font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
 .scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.28); z-index: 40; }
 .drawer {
@@ -734,18 +736,23 @@ function foldInc(I) {
 foldInc(D && D.inc);
 // THE LIGHT PAGE (Jack 2026-12-26, "Yes" to "have the page open with the summary
 // first, and load the per-day and per-market detail only when you tap into
-// it"): over the tailnet the page comes without most of its detail. D.lite
-// names the parts left out (imm_dashboard_light.py says what each holds), and a
-// view fetches the ones it needs before it draws. The full page has no D.lite:
-// every part counts as here, and nothing is ever fetched.
+// it", then "Make it faster"): over the tailnet the page comes with its first
+// screen only. D.lite names the parts left out (imm_dashboard_light.py says what
+// each holds). The ones in D.lite.bg load by themselves, "base" first, and a
+// section draws when the parts it reads are in (NEEDS); the others wait for the
+// view that needs them. The full page has no D.lite: every part counts as here,
+// and nothing is ever fetched.
 const LITE = (D && D.lite) || null;
+if (LITE) { D.markets = {}; D.events = {}; }
 const PARTIN = {}, PARTBUSY = {};    // part -> true once in; -> its promise on the way
 const SPF = {};                      // family -> its days' [rewards, trading] by event ("e") and market ("m")
 const STALL_MS = 45000;              // no byte for this long = the link is gone
+let BASET = [];                      // the base part's markets: a window part lists its rows in this order
 function hasPart(n) { return !LITE || !!PARTIN[n] || LITE.parts.indexOf(n) < 0; }
-function winParts(k) {               // the parts a window still needs
-  return (isDay(k) ? ["d" + k.slice(2).replace(/-/g, "")] : k === "30d" || k === "all" ? ["mk", "cold"] : []).filter((n) => !hasPart(n));
+function winParts(k) {               // the parts a window needs before the page moves to it
+  return (isDay(k) ? ["base", "d" + k.slice(2).replace(/-/g, "")] : k === "30d" || k === "all" ? ["base", "mk", "cold"] : []).filter((n) => !hasPart(n));
 }
+function winBg(k) { return (LITE && LITE.win[k]) || []; }      // a short window's background part
 function famOf(t) { const m = D.markets[t]; return m ? m.fam : LITE ? LITE.tfam[t] : undefined; }
 function known(t) { return !!D.markets[t] || !!(LITE && LITE.tfam[t]); }
 function takeMarkets(p) {
@@ -753,16 +760,57 @@ function takeMarkets(p) {
   for (const t in p.markets || {}) if (!D.markets[t]) D.markets[t] = p.markets[t];
   foldInc(p.inc);
 }
+// rows packed by column (imm_dashboard_light.pack): {n: rows, at: the ones there,
+// k: {field: [the rows that have it, their values]}}; 0 = all of them, else each
+// row's distance from the one before
+function unpack(p) {
+  const at = p.at || null, rows = Array.from({ length: at ? at.length : p.n }, () => ({}));
+  for (const k in p.k) {
+    const ix = p.k[k][0], v = p.k[k][1];
+    for (let i = 0, j = 0; i < v.length; i++) { j = ix ? j + ix[i] : i; rows[j][k] = v[i]; }
+  }
+  if (!at) return rows;
+  const out = new Array(p.n).fill(null);
+  let j = 0;
+  at.forEach((d, i) => { j += d; out[j] = rows[i]; });
+  return out;
+}
+function takeWin(w) { for (const k in w) unpack(w[k]).forEach((r, i) => { if (r) D.markets[BASET[i]].w[k] = r; }); }
+function takeBase(p) {
+  const rows = unpack(p.m), cur = unpack(p.cur);
+  let i = 0;
+  unpack(p.e).forEach((e, j) => {    // an event, then its markets: the next p.n[j] rows
+    const ev = p.ev[j], ts = [];
+    for (const end = i + (p.n[j] || 0); i < end; i++) {
+      const m = rows[i], s = p.t[i], t = s[0] === "=" ? s.slice(1) : ev + s;
+      m.t = t; m.ev = ev; m.w = {};
+      if (e) for (const k of ["ser", "fam", "grp"]) if (m[k] === undefined) m[k] = e[k];
+      if (cur[i]) m.cur = cur[i];
+      D.markets[t] = m; ts.push(t);
+    }
+    BASET.push(...ts);
+    if (e) { e.ev = ev; e.mkts = e.mkts || ts; D.events[ev] = e; }
+  });
+  D.inc = p.inc;
+  foldInc(p.inc);
+  Object.assign(LITE, p.lite);
+}
 function takePart(n, p) {
+  if (n === "base") takeBase(p);
+  for (const k in p.top || {}) D[k] = p.top[k];                 // whole keys of the page's data
+  for (const iso in p.days || {}) Object.assign(D.days[iso], p.days[iso]);
+  if (p.fills) D.fills = unpack(p.fills);
+  if (p.win) takeWin(p.win);
   if (n === "mk") {
     for (const t in p.w) if (D.markets[t]) Object.assign(D.markets[t].w, p.w[t]);
+    Object.assign(D.curves, p.curves);
     D.paths = p.paths;
   } else if (n === "cold") takeMarkets(p);
-  else if (n[0] === "d") {
+  else if (/^d\d{8}$/.test(n)) {
     const iso = n.slice(1, 5) + "-" + n.slice(5, 7) + "-" + n.slice(7);
-    D.days[iso].m = p.m; D.days[iso].wc = p.wc;
+    for (const k of ["m", "wc", "c", "fc"]) if (p[k] !== undefined) D.days[iso][k] = p[k];
     takeMarkets(p);
-  } else for (const f in LITE.spans) if (LITE.spans[f] === n) SPF[f] = p;
+  } else if (/^s\d+$/.test(n)) for (const f in LITE.spans) if (LITE.spans[f] === n) SPF[f] = p;
   PARTIN[n] = true;
 }
 async function fetchPart(n) {
@@ -776,9 +824,12 @@ async function fetchPart(n) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     const rd = r.body.getReader(), got = [];
     for (;;) { const x = await rd.read(); if (x.done) break; got.push(x.value); alive(); }
-    takePart(n, JSON.parse(await new Blob(got).text()));
+    const p = JSON.parse(await new Blob(got).text());
+    if (n !== "base" && !hasPart("base")) { clearTimeout(to); await load("base"); }      // the others add to its markets
+    takePart(n, p);
   } finally { clearTimeout(to); delete PARTBUSY[n]; }
 }
+function load(n) { return PARTBUSY[n] || (PARTBUSY[n] = fetchPart(n)); }
 // the box keeps an hour of builds: a page older than that has no parts left to
 // fetch, so it reloads (once a minute at most) and opens where it was
 function reloadGone() {
@@ -806,11 +857,86 @@ function getParts(names, what, then) {   // fetch what is missing, say so meanwh
   if (!lack.length) { then(); return; }
   loadbar("Loading " + what + "…");
   const mine = BAR;
-  Promise.all(lack.map((n) => PARTBUSY[n] || (PARTBUSY[n] = fetchPart(n)))).then(() => true, () => false).then((ok) => {
+  Promise.all(lack.map(load)).then(() => true, () => false).then((ok) => {
     if (BAR === mine) loadbar("");
-    if (ok) then();
+    if (ok) { arrived(); then(); pump(); }
     else { renderHeader(); loadbar("Could not load " + what + ".", () => getParts(names, what, then)); }
   });
+}
+// THE BACKGROUND PARTS: base alone, then the window on the screen, then the rest
+// two at a time. A part that fails is tried again (2 s, 4 s ... 30 s), at once
+// when the reader comes back to the page or the network does.
+let BGFAIL = 0, BGWAIT = 0, BGBAR = -1;
+function pump() {
+  if (!LITE || BGWAIT) return;
+  const now = (n) => n === "base" || winBg(W).indexOf(n) >= 0, need = LITE.bg.filter((n) => !hasPart(n));
+  const left = need.filter(now).concat(need.filter((n) => !now(n))), room = hasPart("base") ? 2 : 1;
+  let busy = left.filter((n) => PARTBUSY[n]).length;
+  for (const n of left) {
+    if (busy >= room) break;
+    if (PARTBUSY[n]) continue;
+    busy++;
+    load(n).then(() => { BGFAIL = 0; if (BGBAR === BAR) loadbar(""); arrived(); pump(); }, () => {
+      BGFAIL++; MARKS.fail++;
+      if (BGFAIL >= 3 && $("loadbar").hidden) { loadbar("Slow connection: still loading the rest.", pumpNow); BGBAR = BAR; }
+      clearTimeout(BGWAIT);
+      BGWAIT = setTimeout(pumpNow, Math.min(30000, 1000 * Math.pow(2, BGFAIL)));
+    });
+  }
+}
+function pumpNow() { clearTimeout(BGWAIT); BGWAIT = 0; pump(); }
+// what each section reads: background parts by name, "W" = the page's window's own, "M" = the Movers' window's
+const NEEDS = { drivers: ["base", "W"], movers: ["base", "M"], quoting: ["base", "W"], cash: ["base", "cash"], evq: ["base", "more"],
+  dark: ["base", "more"], opps: ["base", "more"], risk: ["base", "W"], fillday: ["base", "fills"], fills: ["base", "fills"] };
+const WAITING = {};
+function lacks(id) {
+  return NEEDS[id].some((n) => !(n === "W" ? winBg(W) : n === "M" ? winBg(movKey() || W) : [n]).every(hasPart));
+}
+function waits(id) {                 // a section's draw asks first: true = its data is not in yet, and it says so
+  if (!LITE) return false;
+  const no = lacks(id);
+  $(id).classList.toggle("wait", no);
+  if (no) WAITING[id] = 1; else delete WAITING[id];
+  return no;
+}
+function arrived() {                 // parts came in: draw what waited for them
+  keepPlace(() => {
+    if (!AGG.fams && whole()) {
+      const t = AGG.tot;
+      aggregate();
+      if (["rew", "pnl", "u", "risk", "fills", "q1", "q2", "held"].some((k) => Math.abs(t[k] - AGG.tot[k]) > 0.01)) MARKS.off++;
+      renderSummary(); renderAttention();
+    } else if (hasPart("more") && !MARKS.more) { MARKS.more = 1; renderAttention(); }
+    Object.keys(WAITING).filter((id) => !lacks(id)).forEach((id) => DRAW[id]());
+    if (!MARKS.fam && !WAITING.drivers) MARKS.fam = Math.round(performance.now());
+  });
+  if (!MARKS.all && LITE.bg.every(hasPart)) { MARKS.all = Math.round(performance.now()); PLACE = null; report(); }
+}
+// the reader's place: a section filling in above the screen must not move what is
+// on it. After a reload the page is short until its sections are in, so it goes
+// back to where it was as they come, until the reader scrolls.
+let PLACE = null;
+function placeNow() {
+  const s = [...document.querySelectorAll("#app > section")].find((x) => x.getBoundingClientRect().bottom > 150);
+  return s && scrollY > 0 ? { id: s.id, y: s.getBoundingClientRect().top } : null;
+}
+function goPlace(p) {
+  const s = p && p.id && $(p.id);
+  if (!s) return;
+  const d = s.getBoundingClientRect().top - p.y;
+  if (Math.abs(d) >= 1) window.scrollBy({ top: d, behavior: "instant" });
+}
+function keepPlace(fn) { const p = PLACE || placeNow(); fn(); goPlace(p); }
+// how long it took on the reader's device, for serve.log: one line once all is
+// in, or when the page is left before that. No figure of the book is in it.
+const MARKS = { first: 0, fam: 0, all: 0, fail: 0, off: 0, more: 0, sent: 0 };
+function report() {
+  if (!LITE || MARKS.sent) return;
+  MARKS.sent = 1;
+  const nav = (performance.getEntriesByType("navigation") || [])[0] || {};
+  const q = { got: Math.round(num(nav.responseEnd)), first: MARKS.first, fam: MARKS.fam, all: MARKS.all, now: Math.round(performance.now()),
+    fail: MARKS.fail, off: MARKS.off, left: LITE.bg.filter((n) => !hasPart(n)).length };
+  fetch("/imm_dashboard/seen?build=" + LITE.build + Object.keys(q).map((k) => "&" + k + "=" + q[k]).join(""), { keepalive: true }).catch(() => {});
 }
 // a window the data lacks (a page built before "30d" / "all" existed) gets no button
 const WKEYS = ["today", "yesterday", "24h", "7d", "30d", "all"].filter((k) => !!(D && D.windows && D.windows[k]));
@@ -886,6 +1012,7 @@ function setWin(k, opts) {
     else if (/^#\d{4}-\d{2}-\d{2}$/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
   } catch (e) { /* file:// in some browsers */ }
   renderAll();
+  pump();
   if (opts && opts.top) window.scrollTo({ top: 0, behavior: "smooth" });
 }
 function dayIndexOfWindow() {
@@ -916,8 +1043,7 @@ function addM(acc, m) {
     if (w.settled) { acc.nset++; acc.pset += num(w.pnl); }
     if (num(w.rest) > 0) acc.nq++;
   }
-  const w7 = m.w["7d"];
-  if (w7) acc.pnl7 += num(w7.pnl);
+  acc.pnl7 += pnl7(m);
   if (m.fl) { acc.flb += num(m.fl[0]); if (!m.fl[1]) { acc.flu += num(m.fl[0]); acc.fln++; } }
   const c = m.cur;
   if (c) {
@@ -929,8 +1055,12 @@ function addM(acc, m) {
   if (m.pos) { acc.u += num(m.u); acc.risk += num(m.risk); acc.npos++; }
   acc.n++;
 }
+// the light page's base has this one figure of the 7-day window before the window itself is in
+function pnl7(m) { return num(m.w["7d"] ? m.w["7d"].pnl : m.p7); }
 let AGG = null;
+function whole() { return hasPart("base") && winBg(W).every(hasPart); }     // all that the sums below read is in
 function aggregate() {
+  if (!whole()) return (AGG = { fams: null, tot: Object.assign(blank(), LITE.tot[W]) });     // the same sums, made by the builder
   const fams = {}, tot = blank();
   const evSeen = {};
   // the worst case comes from the book at the window's close on a past day,
@@ -1308,7 +1438,7 @@ function renderSummary() {
   const halts = D.halts;
   const nSide = halts.side.length, nEv = halts.event.length, nRiskG = halts.guards.filter((g) => g.risk).length;
   const cpc = (v, n) => n > 0 ? (v / n * 100 >= 0 ? "+" : "") + fmtC(v / n * 100) : "—";
-  let bookWC = 0;
+  let bookWC = hasPart("base") ? 0 : LITE.wc;
   for (const ev in D.events) if (D.events[ev].wc) bookWC += num(D.events[ev].wc[0]);
   const tiles = [
     { lbl: "Fills", val: fmtNum(a.fills), sub: fmtNum(a.cts) + " contracts · " + fmtUSD(a.usd) + " traded",
@@ -1366,8 +1496,9 @@ function attentionItems() {
   if (opp.errors) for (const k in opp.errors) out.push({ s: "warn", t: "Kalshi read for " + k + " failed; showing the last good copy", go: "opps" });
   for (const w of D.warnings || []) out.push({ s: "warn", t: w, go: "health" });
   // movers (info)
-  const mk = Object.values(D.markets).filter(hasW).sort((x, y) => Math.abs(mw(y).pnl || 0) - Math.abs(mw(x).pnl || 0));
-  if (mk[0] && Math.abs(mw(mk[0]).pnl) >= 20) out.push({ s: "info", t: "Biggest move: " + mk[0].t + " " + fmtUSD(mw(mk[0]).pnl, { sign: true }), go: "movers", t2: mk[0].t });
+  let top = whole() ? null : LITE.big[W];      // [market, trading P&L]
+  if (whole()) for (const m of Object.values(D.markets)) if (hasW(m) && (!top || Math.abs(num(mw(m).pnl)) > Math.abs(top[1]))) top = [m.t, num(mw(m).pnl)];
+  if (top && Math.abs(top[1]) >= 20) out.push({ s: "info", t: "Biggest move: " + top[0] + " " + fmtUSD(top[1], { sign: true }), go: "movers", t2: top[0] });
   if (!out.some((x) => x.s === "crit" || x.s === "warn")) out.unshift({ s: "good", t: "No halts, limits or failed jobs need attention", go: "risk" });
   return out;
 }
@@ -1810,6 +1941,7 @@ function whyEv(e, top) {
 }
 
 function renderDrivers() {
+  if (waits("drivers")) return;
   const w = win(), na = w.pnl_na, eod = !!eodIso();
   // controls
   const hseg = $("drvH");
@@ -1896,7 +2028,7 @@ function renderDrivers() {
         x.q1 = m.cur && m.cur.q === 1 ? 1 : 0; x.q2 = m.cur && m.cur.q === 2 ? 1 : 0;
         x.estNow = m.cur ? num(m.cur.est_day) : 0;
         x.npos = m.pos ? 1 : 0;
-        x.pnl7 = num((m.w["7d"] || {}).pnl);
+        x.pnl7 = pnl7(m);
         x.nq = num(x.rest) > 0 ? 1 : 0;
         x.wc = eod ? marketWorst(x.pos1, x.mk1) : num(m.wc);
         x.wcg = x.wc;
@@ -2012,6 +2144,7 @@ function renderDrivers() {
 }
 
 function renderDriverCharts() {
+  if (WAITING.drivers) return;
   renderBridge(DRV_LAST.fams, DRV_LAST.tot);
   renderMoHeat(DRV_LAST.fams, DRV_LAST.tot);
 }
@@ -2199,6 +2332,7 @@ function cashTipRows(M, b) {
   return rows;
 }
 function renderCash() {
+  if (waits("cash")) return;
   const host = $("cashChart");
   host.textContent = "";
   const lg = (bar) => CF.filter((c) => c[3] === bar).map((c) => '<span><i class="key" style="background:var(' + c[2] + ')"></i>' + esc(c[1]) + "</span>").join("");
@@ -2388,6 +2522,7 @@ function whenCell(ts, exact, sub) {
   return '<div class="cell-main"><span' + (exact ? "" : ' title="estimated from the resting time in its first hour (a cycle log read before the exact start was kept)"') + ">" + (exact ? "" : "~") + esc(dtET(ts)) + '</span><span class="t2">' + esc(sub != null ? sub : ago(ts)) + "</span></div>";
 }
 function renderEvq() {
+  if (waits("evq")) return;
   const E = D.evq;
   if (!E) { $("evqLive").innerHTML = '<div class="empty">Not in this build.</div>'; $("evqUp").innerHTML = ""; return; }
   const live = E.live.filter((r) => matchQ(r.ev, r.fam, r.grp, r.what));
@@ -2438,6 +2573,7 @@ function renderEvq() {
 
 let darkSel = null;
 function renderDark() {
+  if (waits("dark")) return;
   const K = D.dark, host = $("darkTable"), mh = $("darkMkts");
   if (!K) {
     $("darkNote").textContent = "";
@@ -2520,6 +2656,7 @@ function cause(r) {
   return bits.join(" · ");
 }
 function renderMovers() {
+  if (waits("movers")) return;
   const key = movKey(), wn = key ? D.windows[key] : win(), na = wn.pnl_na;
   const seg = $("movSeg");
   seg.innerHTML = MOVKEYS.filter((x) => x[0] === "page" || D.windows[x[0]]).map((x) => {
@@ -2564,6 +2701,7 @@ function renderMovers() {
 
 /* ======================= quoting ======================= */
 function renderQuoting() {
+  if (waits("quoting")) return;
   const days = winDays();
   const fams = Object.values(AGG.fams).filter((f) => f.q1 || f.q2 || f.sel || f.held);
   const tot = AGG.tot;
@@ -2631,6 +2769,7 @@ function reasonTag(reason) {
   return '<span class="tag ' + k + '">' + esc(reason) + "</span>";
 }
 function renderOpps() {
+  if (waits("opps")) return;
   const o = D.opp || {};
   const seg = $("newSeg");
   const opts = { "24": "24h", "72": "72h", "168": "7 days" };
@@ -2754,6 +2893,7 @@ function meter(label, val, limit, note) {
     (note ? '<div class="small muted">' + note + "</div>" : "") + "</div>";
 }
 function renderRisk() {
+  if (waits("risk")) return;
   const b = D.bot, hl = D.halts, now = Date.now() / 1000;
   $("meters").innerHTML =
     meter("Bot-day P&amp;L (since 5am CT)", b.pnl_today, b.loss_limit, "The bot's own count of trading P&amp;L (realized plus marks, no rewards). At the limit it cancels every order and stops quoting until the 5am CT reset. Rebuilt for the same span: " + (b.roll_pnl_ours != null ? fmtUSD(b.roll_pnl_ours, { sign: true }) : "n/a") + " trading, " + fmtUSD(b.roll_rew_ours) + " rewards (bot says " + fmtUSD(b.reward_est_today) + "). The counter misses P&amp;L that moves while the bot restarts.") +
@@ -2834,6 +2974,7 @@ function renderRisk() {
 
 /* ======================= fills ======================= */
 function renderFills() {
+  if (waits("fills")) return;
   const w = win();
   const fl = (D.fills || []).filter((f) => f.ts >= w.start && f.ts < w.end + 1 && !f.pad && !f.taker && matchQ(f.t, famOf(f.t)));
   const fam = {};
@@ -3175,6 +3316,7 @@ function fdFamilies() {
   return [...s].sort();
 }
 function renderFillDay() {
+  if (waits("fillday")) return;
   const hz = $("fdHz");
   hz.innerHTML = FD_HZ.map((h) => '<button type="button" data-h="' + h[0] + '" aria-pressed="' + (h[0] === fdHz) + '" title="mark-out horizon">' + h[1] + "</button>").join("");
   hz.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { fdHz = b.dataset.h; store("imm.fdHz", fdHz); renderFillDay(); }));
@@ -3634,6 +3776,7 @@ function openMarket(t) {
     if (known(t) && !hasPart("cold")) getParts(["cold"], "the market", () => openMarket(t));
     return;
   }
+  const lack = LITE ? ["fills", "mk"].concat(...WKEYS.map(winBg)).filter((n) => !hasPart(n)) : [];
   const dr = $("drawer"), wait = !hasPart("mk");
   dr.dataset.t = t;
   const c = m.cur, p0 = (D.paths && D.paths.m) ? D.paths.m[t] : null;
@@ -3658,7 +3801,7 @@ function openMarket(t) {
   h += "</dl>";
   // windows table
   h += '<table class="t"><thead><tr><th>Window</th><th class="num">Rewards</th><th class="num" title="the window\'s own fills, marked to its end or the settlement">New fills</th><th class="num" title="the start position: re-marked, or settled">Carry</th><th class="num">Trading</th><th class="num">Net</th><th class="num">Fills</th></tr></thead><tbody>';
-  const wrows = WKEYS.map((k) => ({ label: D.windows[k].label, w: m.w[k] || {}, na: D.windows[k].pnl_na, on: k === W, wait: wait && !m.w[k] && (k === "30d" || k === "all") }));
+  const wrows = WKEYS.map((k) => ({ label: D.windows[k].label, w: m.w[k] || {}, na: D.windows[k].pnl_na, on: k === W, wait: !m.w[k] && (k === "30d" || k === "all" ? wait : !winBg(k).every(hasPart)) }));
   if (isDay(W)) {
     const iso = W.slice(2);
     wrows.unshift({ label: day(iso), w: dayRec(iso, t) || {}, na: !D.days[iso].ok, on: true });
@@ -3679,8 +3822,9 @@ function openMarket(t) {
     h += wait ? '<div class="small muted">Hourly history: not loaded yet.</div>' : '<div class="small muted">No hourly history for this market: only the biggest movers and open positions carry one.</div>';
   }
   const fl = (D.fills || []).filter((f) => f.t === t);
-  h += '<div><div class="mini-title">Fills, last 30 days (' + fl.length + ")</div>";
-  if (fl.length) {
+  h += '<div><div class="mini-title">Fills, last 30 days' + (hasPart("fills") ? " (" + fl.length + ")" : "") + "</div>";
+  if (!hasPart("fills")) h += '<div class="small muted">Not loaded yet.</div>';
+  else if (fl.length) {
     h += '<table class="t"><thead><tr><th>Time</th><th>Side</th><th class="num">Price</th><th class="num">Qty</th><th class="num" title="¢ per contract against the arrival mid">Edge</th><th class="num">30m</th><th class="num" title="¢ per contract against the value now (s = settled)">To date</th><th class="num">Pos after</th></tr></thead><tbody>';
     const cc = (v) => v != null ? '<span class="' + cls(v, 0.05) + '">' + (v >= 0 ? "+" : "") + fmtC(v) + "</span>" : '<span class="muted">—</span>';
     fl.slice(0, 60).forEach((f) => { h += "<tr><td>" + dtET(f.ts) + "</td><td>" + (f.side === "bid" ? "bought" : "sold") + (f.pad ? " (pad)" : f.taker ? " (taker)" : "") + '</td><td class="num">' + fmtC(f.px) + '</td><td class="num">' + fmtNum(f.n, f.n % 1 ? 1 : 0) + '</td><td class="num">' + cc(f.ec) + '</td><td class="num">' + (f.mk != null ? money(f.mk) : '<span class="muted">' + (f.mk_pending ? "pending" : "—") + "</span>") + '</td><td class="num">' + cc(f.mtc) + (f.mts ? ' <span class="muted small">s</span>' : "") + '</td><td class="num">' + fmtNum(f.pos1) + "</td></tr>"; });
@@ -3705,7 +3849,7 @@ function openMarket(t) {
     lineChart($("dChart3"), [{ name: "Position", color: css("--s-net"), pts: hrs.map((x, i) => [x, p.q[i]]) }], { height: 110, x0, x1, xticks: timeTicks, yfmt: (v) => fmtNum(v), vfmt: (v) => fmtNum(v) });
   }
   dr.focus && dr.focus();
-  if (wait) getParts(["mk"], "the market's history", () => { if (!dr.hidden && dr.dataset.t === t) openMarket(t); });
+  if (lack.length) getParts(lack, "the market's history", () => { if (!dr.hidden && dr.dataset.t === t) openMarket(t); });
 }
 function closeDrawer() { $("drawer").hidden = true; $("scrim").hidden = true; hideTip(); }
 $("scrim").addEventListener("click", closeDrawer);
@@ -3718,28 +3862,36 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ======================= wiring ======================= */
+const DRAW = { drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark,
+  opps: renderOpps, risk: renderRisk, fillday: renderFillDay, fills: renderFills, history: renderHistory, health: renderHealth };
 function renderAll() {
   aggregate();
   renderHeader();
   renderSummary();
   renderAttention();
-  renderDrivers();
-  renderMovers();
-  renderQuoting();
-  renderCash();
-  renderEvq();
-  renderDark();
-  renderOpps();
-  renderRisk();
-  renderFillDay();
-  renderFills();
-  renderHistory();
-  renderHealth();
+  for (const id in DRAW) DRAW[id]();
 }
 if (!D) {
   document.getElementById("app").innerHTML = '<div class="empty">No data embedded. Build this page with python imm_dashboard.py.</div>';
 } else {
   renderAll();
+  if (LITE) {
+    MARKS.first = Math.round(performance.now());
+    try {                            // a reload opens where the page was
+      const nav = performance.getEntriesByType("navigation")[0], was = JSON.parse(sessionStorage.getItem("imm.place") || "null");
+      if (nav && nav.type !== "navigate" && was) { history.scrollRestoration = "manual"; PLACE = was; }
+    } catch (e) { /* private mode */ }
+    document.documentElement.style.overflowAnchor = "none";      // keepPlace does it, and Safari has none
+    ["wheel", "touchstart", "keydown", "pointerdown", "hashchange"].forEach((k) => addEventListener(k, () => { PLACE = null; }, { passive: true }));
+    addEventListener("pagehide", () => {
+      report();
+      try { sessionStorage.setItem("imm.place", JSON.stringify(PLACE || placeNow())); } catch (e) { /* private mode */ }
+    });
+    addEventListener("online", pumpNow);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) pumpNow(); });
+    goPlace(PLACE);
+    pump();
+  }
   if (W_SAVED) setWin(W_SAVED);
   let qt = null;
   $("q").addEventListener("input", (e) => { clearTimeout(qt); qt = setTimeout(() => { Q = e.target.value.trim().toLowerCase(); for (const k in TSTATE) if (TSTATE[k] && TSTATE[k].limit) TSTATE[k].limit = Math.max(TSTATE[k].limit, 25); renderAll(); }, 160); });

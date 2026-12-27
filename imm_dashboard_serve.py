@@ -12,10 +12,18 @@ folder, so cash_samples, logs and caches stay on the box.
 THE LIGHT COPY (Jack 2026-12-26, "Yes" to "have the page open with the summary
 first, and load the per-day and per-market detail only when you tap into it").
 Each new full page is handed to imm_dashboard_light.py in a process of its own.
-/imm_dashboard.html is the newest build that wrote (~1.5 MB gzipped against
-6.8 MB), and /imm_dashboard/<build>/<part>.json is the detail
-that build's page asks for. Without a fresh light copy the full page goes out
-at that address, as before. /imm_dashboard_full.html is always the full page.
+/imm_dashboard.html is the newest build's first screen (~0.05 MB gzipped against
+6.8 MB for the full page), /imm_dashboard/app-<hash>.js is its program, which a
+browser keeps until the template changes, and /imm_dashboard/<build>/<part>.json
+is the rest, a piece at a time. Without a fresh light copy the full page goes
+out at that address, as before. /imm_dashboard_full.html is always the full page.
+
+Each open of the page reports once how long it took on that device, in ms from
+the tap (/imm_dashboard/seen): `got` the page came in, `first` its first screen
+was drawn, `fam` the family table, `all` everything (0 = the reader left before
+that, at `now`), `fail` pieces that had to be asked for again, `left` pieces
+never got, `off` first-screen sums the full data did not confirm (always 0
+unless the two programs disagree). It is a line in serve.log, nothing else.
 
 The full page is ~28 MB (99.8% embedded data). The "KL imm dashboard" task writes
 it every ~10 min through tmp + os.replace, with no retry. On Windows, a
@@ -54,6 +62,9 @@ PAGES = {"/imm_dashboard.html": "imm_dashboard.html",          # the light copy 
          "/imm_dashboard_full.html": "imm_dashboard.html"}
 DEFAULT = "/imm_dashboard.html"
 PART_RE = re.compile(r"^/imm_dashboard/(\d{9,12})/([a-z0-9]{1,12})\.json$")
+APP_RE = re.compile(r"^/imm_dashboard/(app-[0-9a-f]{12}\.js)$")
+SEEN = "/imm_dashboard/seen"
+SEEN_RE = re.compile(r"(build|got|first|fam|all|now|fail|off|left)=(\d{1,12})")
 READ_TRIES = 5
 GZIP_LEVEL = 1
 WARM_SECS = 20
@@ -217,6 +228,22 @@ def make_handler(pages: dict, dash_dir: str = DASH_DIR):
                     return
                 self._send(path, p, "application/json; charset=utf-8", body, "private, max-age=3600, immutable")
                 return
+            m = APP_RE.match(path)
+            if m:
+                try:                              # named by its content: a browser may keep it
+                    p = Built(os.path.join(dash_dir, light.LIGHT_DIR, m.group(1) + ".gz"))
+                except OSError:
+                    self._plain(404, "not found", body)
+                    return
+                self._send(path, p, "text/javascript; charset=utf-8", body, "private, max-age=31536000, immutable")
+                return
+            if path == SEEN:
+                got = [q for q in self.path.partition("?")[2].split("&") if SEEN_RE.fullmatch(q)]
+                log(f"seen {self._who()} {' '.join(got[:9])}")
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             page = pages.get(path)
             if page is None:
                 self._plain(404, "not found", body)
@@ -232,8 +259,11 @@ def make_handler(pages: dict, dash_dir: str = DASH_DIR):
                 return
             self._send(path, p, "text/html; charset=utf-8", body)
 
+        def _who(self) -> str:
+            return self.headers.get("Tailscale-User-Login") or self.client_address[0]
+
         def _send(self, path: str, p, ctype: str, body: bool, cache: str = "no-cache"):
-            who = self.headers.get("Tailscale-User-Login") or self.client_address[0]
+            who = self._who()
             if self.headers.get("If-None-Match") == p.etag:
                 self.send_response(304)
                 self._common(p, cache)

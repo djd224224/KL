@@ -115,6 +115,147 @@ class Split(unittest.TestCase):
             self.assertTrue(S.PART_RE.match(f"/imm_dashboard/{self.page['lite']['build']}/{p}.json"), p)
 
 
+def unpack(p):
+    """The template's unpack(), in Python."""
+    rows = [{} for _ in range(p["n"] if p["at"] == 0 else len(p["at"]))]
+    for k, (ix, vals) in p["k"].items():
+        j = 0
+        for i, v in enumerate(vals):
+            j = i if ix == 0 else j + ix[i]
+            rows[j][k] = v
+    if p["at"] == 0:
+        return rows
+    out, j = [None] * p["n"], 0
+    for i, d in enumerate(p["at"]):
+        j += d
+        out[j] = rows[i]
+    return out
+
+
+class Pack(unittest.TestCase):
+    def test_nothing_is_lost(self):
+        for rows in ([], [None], [None, None], [{}], [{"a": 1}], [{"a": None}, {"b": [1, {"c": 2}]}, {"a": 0, "b": ""}],
+                     [None, {"a": 1}, None, None, {"b": 2, "a": 3}, {"b": 4}, None], [{"a": 1}, {"a": 2}]):
+            self.assertEqual(unpack(json.loads(json.dumps(L.pack(rows)))), rows)
+
+
+class Stage(unittest.TestCase):
+    def setUp(self):
+        self.m = model()
+        a, e = self.m["markets"]["KXA-1-X"], self.m["markets"]["KXE-1-X"]
+        a["w"].update({"today": {"rew": 1, "pnl": -30, "fills": 2}, "yesterday": {"rew": 4, "pnl": 5},
+                       "7d": {"rew": 6, "pnl": 7}, "h1": {"rew": 0.5}})
+        a["cur"] = {"q": 2, "usd": 36.0}
+        e.update({"sel": True, "guard": [], "u": -3, "risk": 8})
+        e["w"]["today"] = {"rew": None, "pnl": 12}
+        self.m["events"]["KXE-1"].update(wc=[-9, -10, "strikes"], fam="Alpha", grp="Other group")
+        self.m["windows"].update({"7d": {}, "h1": {}})
+        self.m["curves"] = {"today": [[1, 2, 3]], "all": [[4, 5, 6]]}
+        self.m["days"]["2026-12-24"]["fc"] = {"f": 1}
+        self.m.update(cash={"path": 1}, evq=[1], fday={"rest": 2}, changes=[3], new_key={"kept": 1},
+                      opp={"new_groups": {"72": [{"ser": "KXN", "flag": "promising", "g_est": 5, "note": "long"}, {"ser": "KXO"}], "24": []},
+                           "unquoted": {"rows": [{"series": "KXU", "x1": 3, "promising": True, "z": 1}, {"series": "KXV"}]}})
+        self.split = L.split(self.m)
+        self.first, self.parts = L.stage(*self.split)
+
+    def test_the_inputs_are_not_changed(self):
+        page, parts = L.split(self.m)
+        self.assertEqual((page, parts), self.split)
+
+    def test_the_first_screen_holds_no_market(self):
+        for k in ("markets", "events", "inc", "fills", "cash", "evq", "fday", "changes"):
+            self.assertNotIn(k, self.first)
+        self.assertEqual(self.first["new_key"], {"kept": 1})         # a key no part names stays
+        self.assertEqual(self.first["curves"], {"today": [[1, 2, 3]]})
+        self.assertEqual(self.first["days"], {"2026-12-24": {"s": 100.0, "e": 200.0, "ok": True},
+                                              "2026-12-25": {"s": 200.0, "e": 300.0, "ok": True}})
+        self.assertEqual(self.first["opp"], {"new_groups": {"72": [{"ser": "KXN", "flag": "promising", "g_est": 5}]},
+                                             "unquoted": {"rows": [{"series": "KXU", "x1": 3, "promising": True}]}, "errors": None})
+
+    def test_the_parts_give_the_page_back(self):
+        page, p = self.split[0], json.loads(json.dumps(self.parts))
+        b = p["base"]
+        events, rows, got = {}, iter(zip(b["t"], unpack(b["m"]))), {}
+        for ev, n, e in zip(b["ev"], b["n"] + [0] * len(b["ev"]), unpack(b["e"])):
+            for s, m in [next(rows) for _ in range(n)]:
+                got[s[1:] if s[:1] == "=" else ev + s] = {**{k: e[k] for k in L.EVENT_KEYS if k in e}, **m, "ev": ev, "w": {}}
+            events[ev] = {"mkts": [t for t in got if got[t]["ev"] == ev], **e}
+        order = list(got)
+        for t, c in zip(order, unpack(b["cur"])):
+            if c:
+                got[t]["cur"] = c
+        p7 = {t: m.pop("p7") for t, m in got.items()}
+        self.assertEqual(p7, {"KXA-1-X": 7, "KXE-1-X": None, "KXE-1-Y": None})
+        for part in p.values():
+            for k, rows in (part.get("win") or {}).items():
+                for t, r in zip(order, unpack(rows)):
+                    if r is not None:
+                        got[t]["w"][k] = r
+        self.assertEqual(got, page["markets"])
+        self.assertEqual(events, page["events"])
+        self.assertEqual(unpack(p["fills"]["fills"]), page["fills"])
+        days = {iso: dict(d) for iso, d in self.first["days"].items()}
+        for n in L.BG:
+            for iso, d in p[n].get("days", {}).items():
+                days[iso].update(d)
+        for iso, d in days.items():
+            d["c"] = p["d" + iso.replace("-", "")]["c"]
+        self.assertEqual(days, json.loads(json.dumps(page["days"])))
+        top = {**self.first, **{k: v for n in L.BG for k, v in p[n].get("top", {}).items()}}
+        for k in ("cash", "evq", "fday", "changes", "opp", "new_key"):
+            self.assertEqual(top[k], self.m[k])
+        self.assertEqual({**top["curves"], **p["mk"]["curves"]}, self.m["curves"])
+
+    def test_an_events_own_list_of_markets_is_sent_when_it_differs(self):
+        self.m["events"]["KXE-1"]["mkts"].reverse()
+        _, parts = L.stage(*L.split(self.m))
+        e = dict(zip(parts["base"]["ev"], unpack(parts["base"]["e"])))
+        self.assertEqual(e["KXE-1"]["mkts"], ["KXE-1-Y", "KXE-1-X"])
+        self.assertNotIn("mkts", e["KXA-1"])
+
+    def test_a_market_repeats_nothing_of_its_event(self):
+        b = self.parts["base"]
+        self.assertEqual((b["ev"], b["n"], b["t"]), (["KXA-1", "KXE-1"], [1, 2], ["-X", "-X", "-Y"]))
+        self.assertEqual(unpack(b["m"])[1], {"grp": "G", "pos": 10, "sel": True, "guard": [], "u": -3, "risk": 8, "p7": None})
+
+    def test_a_ticker_that_is_not_its_events_name_and_more(self):
+        self.m["markets"]["KXODD"] = {"ev": "KXA-1", "fam": "Alpha", "grp": "G", "w": {"today": {"rew": 1}}}
+        self.m["markets"]["KXLONE-1"] = {"ev": "KXLONE-1", "fam": "Alpha", "grp": "G", "w": {"today": {"rew": 1}}}    # no event row
+        b = L.stage(*L.split(self.m))[1]["base"]
+        self.assertEqual(b["t"], ["-X", "=KXODD", "-X", "-Y", ""])
+        self.assertEqual(unpack(b["e"])[2], None)
+
+    def test_the_summarys_sums(self):
+        lite = self.first["lite"]
+        t = lite["tot"]["today"]
+        self.assertEqual({k: v for k, v in t.items() if v}, {"rew": 1, "pnl": -18, "fills": 2, "q2": 1, "qev": 1, "restNow": 36,
+                                                            "held": 1, "u": -3, "risk": 8, "npos": 1})
+        self.assertEqual(lite["tot"]["yesterday"]["rew"], 4)
+        self.assertEqual(lite["big"]["today"], ["KXA-1-X", -30])
+        self.assertEqual(lite["wc"], -9)
+        self.assertNotIn("30d", lite["tot"])
+
+    def test_lite_names_the_parts_and_what_each_window_needs(self):
+        lite = self.first["lite"]
+        self.assertEqual(lite["parts"], sorted(self.parts))
+        self.assertEqual(lite["bg"][0], "base")
+        self.assertTrue(set(lite["bg"]) < set(self.parts))
+        self.assertEqual(lite["win"], {"yesterday": ["wy"], "7d": ["w7"], "h1": ["wm"]})
+
+    def test_an_empty_model(self):
+        first, parts = L.stage(*L.split({"generated": GEN}))
+        self.assertEqual(set(parts), {"mk", "cold"} | set(L.BG))
+        self.assertEqual(first["lite"]["tot"], {})
+
+    def test_every_background_part_is_one_the_page_and_the_server_know(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(D.__file__)), "imm_dashboard_template.html")
+        with open(path, encoding="utf-8") as f:
+            needs = re.search(r"const NEEDS = \{(.*?)\};", f.read(), re.S).group(1)
+        self.assertEqual(set(re.findall(r'"(\w+)"', needs)) - {"W", "M"} - set(L.BG), set())
+        for p in self.parts:
+            self.assertTrue(S.PART_RE.match(f"/imm_dashboard/{GEN}/{p}.json"), p)
+
+
 class Write(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -128,7 +269,10 @@ class Write(unittest.TestCase):
     def write(self, gen=GEN):
         m = model()
         m["generated"] = gen
-        return L.write_light(m, self.d, lambda page: "<p>" + json.dumps(page) + "</p>")
+        return L.write_light(m, self.d, L.open_page(D.render(m))[1])
+
+    def apps(self):
+        return sorted(n for n in os.listdir(os.path.join(self.d, "light")) if n.startswith("app-"))
 
     def off(self):
         with open(os.path.join(self.d, L.OFF_FILE), "w"):
@@ -137,7 +281,7 @@ class Write(unittest.TestCase):
     def test_the_folder_holds_the_page_and_every_part(self):
         r = self.write()
         folder = os.path.join(self.d, "light", str(GEN))
-        _, parts = L.split(model())
+        _, parts = L.stage(*L.split(model()))
         self.assertEqual(set(os.listdir(folder)), {L.INDEX} | {p + ".json.gz" for p in parts})
         self.assertEqual((r["build"], r["parts"]), (str(GEN), len(parts)))
         for name, part in parts.items():
@@ -149,7 +293,35 @@ class Write(unittest.TestCase):
         for i in range(L.KEEP_BUILDS + 2):
             self.write(GEN + i)
         self.assertEqual(sorted(os.listdir(os.path.join(self.d, "light"))),
-                         [str(GEN + i) for i in range(2, L.KEEP_BUILDS + 2)])
+                         [str(GEN + i) for i in range(2, L.KEEP_BUILDS + 2)] + self.apps())
+        self.assertEqual(len(self.apps()), 1)                        # the same program, build after build
+
+    def test_the_page_names_its_program(self):
+        self.write()
+        light = os.path.join(self.d, "light")
+        with gzip.open(os.path.join(light, str(GEN), L.INDEX), "rt", encoding="utf-8") as f:
+            html = f.read()
+        src = re.search(r'<script defer src="([^"]+)" onerror="appAgain\(\)">', html).group(1)
+        self.assertEqual(S.APP_RE.match(src).group(1) + ".gz", self.apps()[0])
+        self.assertLess(html.index(src), html.index("<style>"))
+        self.assertEqual(json.loads(re.search(r"const D = (.*?);\n</script>", html).group(1))["lite"]["build"], str(GEN))
+        with gzip.open(os.path.join(light, self.apps()[0]), "rt", encoding="utf-8") as f:
+            app = f.read()
+        self.assertTrue(app.startswith('"use strict";'))
+        self.assertIn("function renderAll()", app)
+        self.assertNotIn("function renderAll()", html)
+
+    def test_the_last_programs_are_kept_for_pages_still_open(self):
+        root = os.path.join(self.d, "light")
+        os.makedirs(root)
+        shells = [L.Shell("<style>", f"; v{i}()</script>") for i in range(L.KEEP_APPS + 1)]
+        for i, sh in enumerate(shells):
+            L.write_app(root, sh)
+            os.utime(os.path.join(root, f"app-{sh.app_id}.js.gz"), (GEN + i,) * 2)
+        self.assertEqual(self.apps(), sorted(f"app-{sh.app_id}.js.gz" for sh in shells[1:]))
+        L.write_app(root, shells[1])                                 # back to an older one: it is the newest again
+        L.write_app(root, L.Shell("<style>", "; w()</script>"))
+        self.assertIn(f"app-{shells[1].app_id}.js.gz", self.apps())
 
     def test_the_same_second_twice(self):
         self.write()
@@ -172,13 +344,17 @@ class Write(unittest.TestCase):
         m = model()
         m["fills"][0]["note"] = "</script> <!-- \\u00e9"
         html = D.render(m)
-        got, render = L.open_page(html)
+        got, shell = L.open_page(html)
         self.assertEqual(got, json.loads(json.dumps(m)))
-        self.assertEqual(render(got), html)
+        self.assertEqual(shell.full(got), html)
+        data = re.search(r"const D = (.*?);\n</script>", shell.light(got)).group(1)
+        self.assertNotIn("</script>", data)
+        self.assertEqual(json.loads(data.replace("<\\!--", "<!--")), got)
 
     def test_a_page_from_an_older_template_is_refused(self):
-        with self.assertRaises(ValueError):
-            L.open_page('<script>const D = {"generated":1};\nstart();</script>')
+        for code in ("start();", "const LITE = D.lite;"):            # before the light page, and its first version
+            with self.assertRaises(ValueError):
+                L.open_page('<script>const D = {"generated":1};\n' + code + "</script>")
 
     def test_run_on_a_page(self):
         with open(self.full, "w", encoding="utf-8") as f:
