@@ -588,7 +588,10 @@ def main() -> int:
                     help="SERIES:C:N -- a side of SERIES whose fill ties up >= C c a contract rests N "
                          "(0 = off: the bot rests only an order that closes a position, 1b58188). "
                          "TICKER:C:N holds that market alone, before any series' or ALL cap, at exactly N: "
-                         "no multiple, bank step or $ step moves it (Jack 2026-12-26: \"Do 2\")")
+                         "no multiple, bank step or $ step moves it (Jack 2026-12-26: \"Do 2\"). "
+                         "ALL.ask:C:N (or SERIES.ask, .bid) holds that one side of every such market the "
+                         "same way, after a TICKER's own and before any plain cap (Jack 2026-12-27: "
+                         "\"Remove 10c ask but quote at 300 size and cap at 300 size\")")
     ap.add_argument("--pause-at", action="append", default=[],
                     help="SERIES:C -- a market of SERIES at C c+ (bid or last) quotes nothing, or only the "
                          "side that unwinds its position; resumes under C - 2")
@@ -695,6 +698,15 @@ def main() -> int:
         if "-" in cs_:
             tcaps.setdefault(cs_, []).append((cc_, cn_))
     side_caps = [c for c in side_caps if "-" not in c[0]]
+    # ONE SIDE'S OWN CAP ON EVERY MARKET (Jack 2026-12-27: "Remove 10c ask but quote at 300 size and cap at
+    # 300 size"): ALL.ask:C:N / SERIES.ask:C:N (.bid alike) holds that side as a market's own cap does, at
+    # exactly N. ALL:90.01:300 would also rest the 90c+ bids and take each market's side multiple
+    scaps = []
+    for cs_, cc_, cn_ in side_caps:
+        s_, _dot, sd_ = cs_.rpartition(".")
+        if s_ and sd_ in ("bid", "ask"):
+            scaps.append((s_, sd_ + "_size", cc_, cn_))
+    side_caps = [c for c in side_caps if c[0].rpartition(".")[2] not in ("bid", "ask")]
     pins, pin_flat = {}, set()
     for x in a.pin:                 # TICKER:N or TICKER:N:flat
         pp = [s.strip() for s in x.split(":")]
@@ -874,7 +886,7 @@ def main() -> int:
     # the touches are read BEFORE the lock (18 calls for ~1,700 markets), so the
     # lock is held only for the read-modify-write of the list
     touch, missed = {}, 0
-    if a.reanchor is not None or tiers or stiers or side_caps or tcaps or a.twin_block or a.cap_usd > 0:
+    if a.reanchor is not None or tiers or stiers or side_caps or tcaps or scaps or a.twin_block or a.cap_usd > 0:
         pre = json.load(open(LIST, encoding="utf-8")).get("markets") or {}
         touch, missed = read_touches([t for t in pre if in_scope(t)])
     rest_usd, rest_why = None, ""
@@ -973,9 +985,11 @@ def main() -> int:
         M = int(round(a.bank_max * a.size_mult)) if a.bank_max else 0
 
         def tcap_sides(t: str, e: dict) -> dict:
-            """{side key: N} for the sides this market's OWN --side-cap (TICKER:C:N) holds: by the
-            touch, a side with none by its limit on the list (bid_max / ask_min)."""
-            if t not in tcaps:
+            """{side key: N} for the sides this market's OWN --side-cap (TICKER:C:N) holds, then the
+            sides an ALL.ask / SERIES.ask (.bid) one does: by the touch, a side with none by its limit
+            on the list (bid_max / ask_min)."""
+            mine = [x for x in scaps if x[0] in ("ALL", "*", t.split("-")[0])]
+            if t not in tcaps and not mine:
                 return {}
             yb, ya = touch[t][:2] if t in touch else (0.0, 0.0)
             try:
@@ -985,7 +999,9 @@ def main() -> int:
                 return {}
             out = {}
             for k, c in cost.items():
-                n = next((n_ for c_, n_ in tcaps[t] if c >= c_), None)
+                n = next((n_ for c_, n_ in tcaps.get(t, ()) if c >= c_), None)
+                if n is None:
+                    n = next((n_ for _s, k_, c_, n_ in mine if k_ == k and c >= c_), None)
                 if n is not None:
                     out[k] = n
             return out
@@ -1350,7 +1366,7 @@ def main() -> int:
                     if side_n(e, k) > n_:
                         e[k] = n_
                         e["cheap_sides"] = sorted(set(e.get("cheap_sides") or []) | {k})
-            if (tiers or stiers or side_caps or tcaps or a.twin_block or cmults or smults) and t in touch:
+            if (tiers or stiers or side_caps or tcaps or scaps or a.twin_block or cmults or smults) and t in touch:
                 # CHEAP SIDES by tier (--cheap-tiers C:X,...): a side whose fill ties up c
                 # a contract -- a bid at its touch, an ask at 100 - its touch -- rests X x
                 # the market's size for the first tier with c <= C (Jack 2026-11-07:
@@ -1442,7 +1458,8 @@ def main() -> int:
                                                + ((f"(cap: {capwhy[k]})" if k in capwhy else
                                                    "(cap: " + (f"{cost[k]:g}c a contract" if cost[k] is not None
                                                                else "no touch on that side")
-                                                   + (", this market's own" if k in tcap_ else
+                                                   + ((", this market's own" if t in tcaps else
+                                                       f", every such {k.split('_')[0]}'s own") if k in tcap_ else
                                                       f", side x{sx_[k]:g}" if k in sx_ and int(capk[k]) >= 1 else "") + ")")
                                                   if k in capk else
                                                   f"(x{mult[k]:g}" + (f", tier to {tier_ext[t]:g}c" if k in reach else "")

@@ -12272,3 +12272,12 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **It prices no PCE, and leaves CPI alone, when:** a PCE or a CPI release is 8 h ahead to 6 h behind; no upcoming PCE release is listed (KXPCEHEAD); FRED lacks a month already released; the last print is too old; the rules and the ticker name different months; the ranges overlap or do not add up; any read fails with nothing on file.
 - **Off:** `IMM_PCE_FAR_EVENTS=none` (PCE alone; named events also work); `IMM_CPI_FAR_SERIES` without it. Task-level restart.
 - **Tests:** test_cpi_far_fair `TestPce` (13); test_incentive_mm `TestCpiFar.test_headline_pce` (new), `test_wiring`; test_imm_quote_gaps `TestFarCpi.test_headline_pce_reads_its_own_block`; test_send_imm_new_programs `FarCpi.test_headline_pce_reads_its_own_reason`.
+
+## 2026-12-27 — Presidential asks under 10c rest 300 each (Jack: "Remove 10c ask but quote at 300 size and cap at 300 size")
+
+- **What changed:** `--side-cap` takes one side of every market: `ALL.ask:C:N`, `SERIES.ask:C:N` (`.bid` alike). It rests exactly N, as a market's own `TICKER:C:N` does: no size multiple, side multiple, bank step or $ step moves it. Order: the ticker's own, then the one-side cap, then the plain ones. The twin block still wins.
+  - `pvd_wave_tune.py` sizes by it, `pvd_scan.py` judges a listing by it, `pvd_waves.py` lists it in preflight and `verify` ("one-side caps").
+- **Live setting:** w1111-elec2028 gets `ALL.ask:90.01:300`. Its `ALL:90.01:0` stays and now holds only the 90c+ bids. The ask trial's seven caps and the DeSantis buy-back rule are unchanged.
+- **The cap of 300:** the bot's position limit per side is that side's size, so a filled ask does not refill.
+- **Undo:** `python pvd_waves.py setarg w1111-elec2028 side-cap ALL.ask:90.01:300 --unset`. No restart either way: the bot reads the list, and the next 15-minute tune writes it.
+- **Tests:** test_pvd_wave_tune_own_cap `EverySuchAsk`, test_pvd_wave_tune_twin, test_pvd_scan_tiers `test_one_sides_own_cap_on_every_market`, test_pvd_waves `test_90c_side_cap`.

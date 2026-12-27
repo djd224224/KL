@@ -163,7 +163,8 @@ for _v in SERIES_TIERS.values():
 # is capped as the tune caps it (cap_for), its tiers read the touch's own price (touch_costs), and
 # a side capped at 0 earns nothing in the model. PVD_SCAN_SIDE_CAPS: scan_cmd passes the group's
 # --side-cap values, in order (the first that matches a side holds it, as in the tune; a market's
-# own TICKER:C:N before any series' or ALL cap, at exactly N).
+# own TICKER:C:N before any series' or ALL cap, at exactly N, then ALL.ask:C:N / SERIES.ask:C:N, that
+# one side's own cap on every such market).
 SIDE_CAPS = [(s.strip(), float(c), int(float(n))) for s, c, n in (
     p.split(":") for p in os.environ.get("PVD_SCAN_SIDE_CAPS", "").split(",") if p.count(":") == 2)]
 # ...JUDGED AT THE WAVE'S OWN PRICES TOO: a side was "quotable" only at 3-97c and its
@@ -471,19 +472,23 @@ def carry_for(t: str, L: dict, mults: dict, table: dict, cost) -> tuple:
                f"({n} with {how})")
 
 
-def own_cap(t: str, cost):
-    """N where the market's OWN cap (--side-cap TICKER:C:N) holds that side: exactly N, no multiple
-    or $ level moves it (pvd_wave_tune.py, A MARKET'S OWN SIDE CAP); None = none does."""
-    return next((n for s, c, n in SIDE_CAPS if s == t and cost is not None and cost >= c), None)
-
-
-def cap_for(t: str, cost):
-    """N where the wave's --side-cap SERIES:C:N holds a side whose touch ties up `cost` c a
-    contract (its own TICKER:C:N first, then the first cap that matches, as the tune takes them);
-    None = not capped."""
+def own_cap(t: str, cost, side: str = ""):
+    """N where the market's OWN cap (--side-cap TICKER:C:N) holds that side, or else an ALL.ask /
+    SERIES.ask one (.bid alike; side: "bid" / "ask"): exactly N, no multiple or $ level moves it
+    (pvd_wave_tune.py, A MARKET'S OWN SIDE CAP and ONE SIDE'S OWN CAP); None = none does."""
     if cost is None:
         return None
-    n = own_cap(t, cost)
+    every = {f"{s}.{side}" for s in ("ALL", "*", t.split("-")[0])} if side else set()
+    return next((n for names in ({t}, every) for s, c, n in SIDE_CAPS if s in names and cost >= c), None)
+
+
+def cap_for(t: str, cost, side: str = ""):
+    """N where the wave's --side-cap SERIES:C:N holds a side whose touch ties up `cost` c a
+    contract (its own TICKER:C:N first, then that side's ALL.ask / SERIES.ask, then the first cap
+    that matches, as the tune takes them); None = not capped."""
+    if cost is None:
+        return None
+    n = own_cap(t, cost, side)
     if n is not None:
         return n
     for s, c, n in SIDE_CAPS:
@@ -1365,7 +1370,7 @@ def score_and_pick(client, cands, L, now, summary):
             if x_ is not None:
                 qa, sub_a = x_, True
         tb_c, ta_c = touch_costs(ob, bb, 100 - ba)      # the tune's tier / cap prices
-        cap_b, cap_a = cap_for(t, tb_c), cap_for(t, ta_c)
+        cap_b, cap_a = cap_for(t, tb_c, "bid"), cap_for(t, ta_c, "ask")
         last = float(m.get("last_price_dollars") or 0) * 100 or None
         dec = imm.pvd_decided_side(last)
         c = CUSH[kind] if WAVE_CUSHION is None else WAVE_CUSHION
@@ -1418,7 +1423,7 @@ def score_and_pick(client, cands, L, now, summary):
         ser = t.split("-")[0]
         # the tune's per-side multiples on this market (SIDE_MULTS, COST_MULTS)
         xb, xa = SIDE_MULTS.get(t, (1.0, 1.0))
-        own_b, own_a = own_cap(t, tb_c) is not None, own_cap(t, ta_c) is not None
+        own_b, own_a = own_cap(t, tb_c, "bid") is not None, own_cap(t, ta_c, "ask") is not None
         xb, xa = 1.0 if own_b else xb, 1.0 if own_a else xa     # (a market's own cap is exactly N)
         cmb, cma = cost_mult(ser, "bid", tb_c), cost_mult(ser, "ask", ta_c)
 

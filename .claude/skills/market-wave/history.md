@@ -542,3 +542,13 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **An adding ask rises with it,** or our own bid could rest over our own lowest ask. Closes keep the plain range.
 - **No exception for an independent run:** the state contract pays only if the person wins the state as the party's nominee.
 - **Back:** `IMM_PSP_ELECT=0` in the launcher env and a restart.
+
+## 12/27: asks under 10c rest 300
+
+- **Asked for:** "Remove 10c ask but quote at 300 size and cap at 300 size" (Jack), after the dark-market rundown showed that the 10c rule was one reason markets sat dark.
+- **What the rule held off:** 851 asks (662 D primaries, 166 R, 23 state winners) and 18 state-winner bids at 90c+. Jack named the asks, so the bids stay off.
+- **What was missing:** `ALL:90.01:300` is not that. It would have rested the 18 bids, and the side-multiples file would have taken 325 of the asks to 375. So `--side-cap` takes a side: `ALL.ask:90.01:300`, exactly 300, no multiple or $ step.
+- **Before going live:** the wave's real tune on copies of the live list. The new code without the setting changed nothing in 10,013 entries; with it, 849 asks went 0 -> 300, no bid moved and the ask trial's seven caps held.
+- **MODELLED** (18:48Z books, 684 asks that can rest): $324 -> $409 a day, $193k more resting, 88 dark markets back. That is before the ~60% that comes in.
+- **MEASURED at 300 before** (11/11-11/30, opening asks under 10c): 94 fills, 26,347 contracts, $25.4k of cash tied up, -$658 at 12/27 prices, about $33 a day. So the gain is thin and the cash is the limit: a filled ask ties up about $285 until it is bought back or the market settles.
+- **Capped at 300 short:** the bot's limit per side is that side's size, so a filled ask does not refill.
