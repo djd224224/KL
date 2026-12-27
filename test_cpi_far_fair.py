@@ -572,11 +572,11 @@ class TestYearOverYear(unittest.TestCase):
         e = d["events"]["KXCPIYOY-27NOV"]
         self.assertEqual((e["n"], e["first_month"], e["first_from"]), (12, "2026-12", "KXCPI book"))
         self.assertEqual((e["g"], e["first"], e["mu"]), (round(g, 4), round(g1, 4), round(mu, 4)))
-        self.assertEqual((e["loc"], e["scale"]), (0.094, 1.085))
+        self.assertEqual((e["loc"], e["scale"]), (0.0, 1.085))     # no correction (12/27)
         want = ((1 + g1 / 100) * (1 + g / 100) ** 11 - 1) * 100
         self.assertAlmostEqual(e["centre"], want, places=4)
         p = d["markets"]["KXCPIYOY-27NOV-T2.2"]["p"]
-        self.assertAlmostEqual(p, 1 - c.t_cdf((2.25 - want - 0.094) / 1.085, 4.0), places=4)
+        self.assertAlmostEqual(p, 1 - c.t_cdf((2.25 - want) / 1.085, 4.0), places=4)
         self.assertEqual(c.surface_check(d["markets"], d["events"]), [])
         self.assertNotIn("quotes", json.dumps(d))             # read, never kept
         self.assertIn("2026-12 -0.07% (Kalshi's KXCPI book), then 0.22% a month", c.yoy_note(self.out))
@@ -620,17 +620,42 @@ class TestYearOverYear(unittest.TestCase):
             self.assertLess(p, fairs(old, "KXCPIYOY")[t], t)
         self.assertEqual((new["model"]["yoy_blend"], old["model"]["yoy_blend"]), (True, False))
 
-    def test_the_switch_is_an_env_var(self):
+    def test_no_correction_unless_switched_back(self):
+        # Jack 2026-12-27: "Yes", to "Should I drop the correction?"
+        self.assertFalse(c.YOY_BLEND_LOC)
+        new = self.next_month()
+        self.assertEqual([c.yoy_err(n) for n in range(1, 13)],
+                         [(0.0, c.YOY_BLEND_ERR[n][1]) for n in range(1, 13)])
+        with unittest.mock.patch.object(c, "YOY_BLEND", False):
+            self.assertEqual(c.yoy_err(12), c.YOY_ERR[12])         # the trend alone keeps its own
+        with unittest.mock.patch.object(c, "YOY_BLEND_LOC", True):
+            self.assertEqual(c.yoy_err(12), (0.094, 1.085))
+            old = self.next_month()
+        a, b = new["events"]["KXCPIYOY-27NOV"], old["events"]["KXCPIYOY-27NOV"]
+        self.assertEqual((a["loc"], b["loc"]), (0.0, 0.094))
+        self.assertEqual((a["centre"], a["scale"]), (b["centre"], b["scale"]))
+        self.assertEqual((new["model"]["yoy_blend_loc"], old["model"]["yoy_blend_loc"]), (False, True))
+        self.assertEqual(set(new["markets"]), set(old["markets"]))
+        for t, m in new["markets"].items():
+            if t.startswith("KXCPIYOY-"):
+                self.assertLess(m["p"], old["markets"][t]["p"], t)
+            else:
+                self.assertEqual(m["p"], old["markets"][t]["p"], t)
+
+    def test_the_switches_are_env_vars(self):
         import importlib.util
-        for val, on in ((None, True), ("1", True), ("0", False)):
-            with unittest.mock.patch.dict(os.environ):
-                os.environ.pop("IMM_CPI_FAR_YOY_BLEND", None)
-                if val is not None:
-                    os.environ["IMM_CPI_FAR_YOY_BLEND"] = val
-                spec = importlib.util.spec_from_file_location("cpi_far_fair_copy", c.__file__)
-                m = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(m)
-            self.assertIs(m.YOY_BLEND, on)
+        for env, attr, cases in (
+                ("IMM_CPI_FAR_YOY_BLEND", "YOY_BLEND", ((None, True), ("1", True), ("0", False))),
+                ("IMM_CPI_FAR_YOY_LOC", "YOY_BLEND_LOC", ((None, False), ("0", False), ("1", True)))):
+            for val, on in cases:
+                with unittest.mock.patch.dict(os.environ):
+                    os.environ.pop(env, None)
+                    if val is not None:
+                        os.environ[env] = val
+                    spec = importlib.util.spec_from_file_location("cpi_far_fair_copy", c.__file__)
+                    m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(m)
+                self.assertIs(getattr(m, attr), on, (env, val))
 
     def test_parse_both_series(self):
         js = {"Results": {"series": [

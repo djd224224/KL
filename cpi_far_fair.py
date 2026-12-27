@@ -139,6 +139,14 @@ targets at 12 months, overlapping). Brier on the settled KXCPIYOY events 0.249 /
 / 0.137, Kalshi's own book 0.232 -- 13 events from two stretches, 2023 and 2026: thin.
 The monthly fairs (KXCPI, KXECONSTATCPI) keep MU36: there the gain was small.
 IMM_CPI_FAR_YOY_BLEND=0 puts MU36 and YOY_ERR back.
+NO LOC_n since later that day (Jack 2026-12-27: "Yes", to "Should I drop the
+correction?"): the blend's fair adds none, SCALE_n as fitted. LOC_n (+0.02 to +0.11
+points, about 4c on a strike) is the fit's small average miss since 1985, and the eras
+do not agree on it: Brier 4-12 months out without / with it 0.205 / 0.201 on 1985-1999
+targets, 0.218 / 0.218 on 2000-2019 (2012-2019 alone 0.199 / 0.211), 0.265 / 0.247 on
+2020-2022, 0.212 / 0.227 since 2023, 0.216 / 0.215 on all (g alone, strikes within 0.6
+points of the centre). On 12/27's books it was 4c of the 11c our yearly fairs sat over
+Kalshi's. IMM_CPI_FAR_YOY_LOC=1 adds it back; YOY_ERR (the trend alone) keeps its own.
 
 HEADLINE PCE, YEAR OVER YEAR: KXPCEHEADYOY (Jack 2026-12-27: "Yes", to "Should
 I build the PCE fair now, so it's ready if Kalshi renews?"). One event so far,
@@ -231,6 +239,9 @@ YOY_ERR = {1: (0.014, 0.221), 2: (0.028, 0.380), 3: (0.037, 0.494), 4: (0.045, 0
 # KALSHI'S NEXT MONTH, THEN HALF THE TREND (Jack 2026-12-27; the docstring). "0" = the trend
 # for every unprinted month, with YOY_ERR.
 YOY_BLEND = os.environ.get("IMM_CPI_FAR_YOY_BLEND", "1") != "0"
+# the blend's fair adds YOY_BLEND_ERR's LOC only with "1" (Jack 2026-12-27: "Yes", to "Should I
+# drop the correction?"; NO LOC_n in the docstring)
+YOY_BLEND_LOC = os.environ.get("IMM_CPI_FAR_YOY_LOC", "0") == "1"
 YOY_ANCHOR_W = 0.5                   # the weight on YOY_TARGET; the rest on CPI's own trend
 YOY_TARGET = 2.3                     # percent a year
 YOY_BOOK_WIDTH = 0.12                # a KXCPI strike quoted wider than this is not read ($)
@@ -411,8 +422,12 @@ def yoy_centre(month: str, sa: Dict[str, float], nsa: Dict[str, float], mu: floa
 
 
 def yoy_err(n: int) -> Tuple[float, float]:
-    """(LOC, SCALE) of the yearly fair in use, n months unprinted."""
-    return (YOY_BLEND_ERR if YOY_BLEND else YOY_ERR)[n]
+    """(LOC, SCALE) of the yearly fair in use, n months unprinted: the blend adds no LOC
+    unless YOY_BLEND_LOC."""
+    if not YOY_BLEND:
+        return YOY_ERR[n]
+    loc, scale = YOY_BLEND_ERR[n]
+    return (loc if YOY_BLEND_LOC else 0.0), scale
 
 
 def p_yoy(strike: float, centre: float, n: int) -> float:
@@ -1155,7 +1170,8 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                          "pause_after_min": PAUSE_AFTER_MIN, "surface_tol_c": SURFACE_TOL_C,
                          "neighbor_max_c": NEIGHBOR_MAX_C,
                          "yoy_events": list(YOY_EVENTS), "yoy_df": YOY_DF,
-                         "yoy_blend": YOY_BLEND, "yoy_anchor_w": YOY_ANCHOR_W,
+                         "yoy_blend": YOY_BLEND, "yoy_blend_loc": YOY_BLEND_LOC,
+                         "yoy_anchor_w": YOY_ANCHOR_W,
                          "yoy_target": YOY_TARGET, "yoy_book_width": YOY_BOOK_WIDTH},
                "months": sorted({i["month"] for i in info.values()}),
                "releases": [datetime.fromtimestamp(r, timezone.utc).isoformat()

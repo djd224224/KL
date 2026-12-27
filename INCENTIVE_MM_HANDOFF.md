@@ -12302,3 +12302,12 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **What changed:** `pvd_waves.dark_off_reason` reads why a market is sized 0 on both sides from its own record: off for its pace (`pace_off` with a `set`), a 0 multiple, a pin at 0, else a side cap or the twin block. Before, all four read "both sides sized 0 (--side-cap)" in `darkcheck`; `whydark` knew two of them, and its copy moved into the shared function.
 - **Wording only:** the kind stays "off", so which rows alert, and what the bot quotes, are the same. No restart.
 - **Tests:** test_pvd_waves `DarkcheckTests.test_a_market_sized_0_on_both_sides_names_what_sized_it`, test_pvd_wave_pace `WhyDark.test_both_sides_sized_0_name_what_sized_them`.
+
+## 2026-12-27 — The yearly CPI fairs drop their upward correction (Jack: "Yes", to "Should I drop the correction?")
+
+- **Why:** Jack asked why the yearly fairs still differ so much from Kalshi's books (11.3c on average). 4c of it was the error fit's own correction (`LOC` in `YOY_BLEND_ERR`, +0.02 to +0.11 points), its small average miss since 1985.
+- **The history does not agree on it** (Brier 4-12 months out, without / with): 1985-1999 0.205 / 0.201, 2000-2019 0.218 / 0.218, 2012-2019 0.199 / 0.211, 2020-2022 0.265 / 0.247, since 2023 0.212 / 0.227, all 0.216 / 0.215. Close to a tie overall.
+- **What changed (`cpi_far_fair.py`, KXCPIYOY only):** the blend's fair adds no `LOC`; the centre and the error width stay. KXCPI, KXECONSTATCPI and the PCE fairs do not move, and the trend-alone fallback (`IMM_CPI_FAR_YOY_BLEND=0`) keeps its own.
+- **The rest of the gap on 12/27:** about 2.7c is our 2027 monthly rate over Kalshi's own monthly markets, about 4.5c is Kalshi's yearly books under its monthly ones added up.
+- **Back:** `IMM_CPI_FAR_YOY_LOC=1` (task-level restart).
+- **Tests:** test_cpi_far_fair `test_no_correction_unless_switched_back`, `test_the_switches_are_env_vars`.
