@@ -3108,7 +3108,16 @@ def dark_off_reason(e: dict, wave: "str | None", reg: dict) -> "str | None":
     except (TypeError, ValueError):
         pass
     if e.get("bid_size") == 0 and e.get("ask_size") == 0:
-        return "both sides sized 0 (--side-cap)"
+        # one constant text a cause (the alert groups rows by it). The 12/27 20:03Z check called 17
+        # markets the pace rule had switched off "--side-cap"; none was (Jack: "Yes on dark alert")
+        if isinstance(e.get("pace_off"), dict) and "set" in e["pace_off"]:
+            return "earning too little this period to reach the $1 minimum (--pace-off): back at its next relight"
+        if isinstance(e.get("pre_off"), dict):
+            return ("off on purpose: its multiple is 0 in the wave's size-mult file (both sides 0; only a closing "
+                    "order may rest)")
+        if ": 0 a side" in str(e.get("pinned", "")):
+            return "off on purpose: pinned at 0 (both sides; only a closing order may rest)"
+        return "both sides sized 0 on purpose (a side cap or the twin block; only a closing order may rest)"
     w = (reg.get("waves") or {}).get(wave or "")
     if w is not None and not w.get("enabled", True):
         return f"its wave {wave} is off"

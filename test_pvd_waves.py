@@ -817,6 +817,28 @@ class DarkcheckTests(unittest.TestCase):
         self.assertEqual(got["RDES"], ("bot", pw.PERSON_UNWIND_WHY))
         self.assertEqual(got["-JDV"][0], "unexplained")
 
+    def test_a_market_sized_0_on_both_sides_names_what_sized_it(self):
+        """12/27 20:03Z: 17 markets the pace rule had switched off read "both sides sized 0 (--side-cap)"
+        (Jack: "Yes on dark alert")"""
+        L = json.load(open(pw.LIST, encoding="utf-8"))
+        zero = {"stop": self.z(-48), "period_start": self.z(2), "wave_added": self.z(1), "bid_size": 0, "ask_size": 0}
+        off = lambda pc: {"set": {"bid_size": 0, "ask_size": 0}, "proj": pc, "why": f"pacing ${pc} this period"}
+        L["markets"].update({
+            "KXPOFF-28-A": dict(zero, pace_off=off(0.44)), "KXPOFF-28-B": dict(zero, pace_off=off(0.31)),
+            "KXPOFF-28-C": dict(zero, pace_off={"reads": 1}),                       # one read: not the pace rule yet
+            "KXPOFF-28-D": dict(zero, pre_off={"size": 40}), "KXPOFF-28-E": dict(zero, pinned="2026-12-27: 0 a side"),
+            "KXPOFF-28-F": dict(zero, bid_size=300, pace_off={"reads": 1})})        # one side: not off
+        json.dump(L, open(pw.LIST, "w", encoding="utf-8"))
+        got = {r["ticker"][-1]: (r["kind"], r["reason"]) for r in self.scan()["dark_rows"]
+               if r["ticker"].startswith("KXPOFF")}
+        self.assertEqual({k for k, _w in (got[c] for c in "ABCDE")}, {"off"})
+        self.assertIn("--pace-off", got["A"][1])
+        self.assertEqual(got["A"], got["B"])                      # one text a cause: the alert groups by it
+        self.assertIn("a side cap or the twin block", got["C"][1])
+        self.assertIn("its multiple is 0", got["D"][1])
+        self.assertIn("pinned at 0", got["E"][1])
+        self.assertNotEqual(got["F"][0], "off")
+
     def test_it_sorts_every_listed_market_and_names_the_reason(self):
         res = self.scan()
         self.assertIsNone(res["deferred"])

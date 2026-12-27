@@ -1591,12 +1591,6 @@ def side_reason(t: str, sd: str, e: dict, ctx: dict) -> "tuple[str, str]":
     wave_off = ctx.get("wave_off")
     if wave_off:
         return wave_off, "off"
-    if e.get("bid_size") == 0 and e.get("ask_size") == 0:
-        if isinstance(e.get("pre_off"), dict):
-            return ("off on purpose: its multiple is 0 in the wave's size-mult file (both sides 0; only a closing "
-                    "order may rest)"), "off"
-        if ": 0 a side" in str(e.get("pinned", "")):
-            return "off on purpose: pinned at 0 (both sides; only a closing order may rest)", "off"
     off = pw.dark_off_reason(e, None, {"waves": {}})
     if off:
         return off, "off"

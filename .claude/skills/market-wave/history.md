@@ -552,3 +552,8 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **MODELLED** (18:48Z books, 684 asks that can rest): $324 -> $409 a day, $193k more resting, 88 dark markets back. That is before the ~60% that comes in.
 - **MEASURED at 300 before** (11/11-11/30, opening asks under 10c): 94 fills, 26,347 contracts, $25.4k of cash tied up, -$658 at 12/27 prices, about $33 a day. So the gain is thin and the cash is the limit: a filled ask ties up about $285 until it is bought back or the market settles.
 - **Capped at 300 short:** the bot's limit per side is that side's size, so a filled ask does not refill.
+
+## 12/27: the dark check names the pace rule (Jack: "Yes on dark alert")
+
+- **The bug:** `dark_off_reason` called every market sized 0 on both sides `--side-cap`. At 20:03Z it listed 17 that way. All 17 had been switched off by the pace rule, and no live market was held by a true two-sided cap.
+- **The fix:** the reason comes from the entry's own record: `pace_off` with a `set`, then `pre_off` (a 0 multiple), then a pin at 0, and only then "a side cap or the twin block". `whydark` and `darkcheck` now share it. One constant text a cause, because the alert groups rows by text.

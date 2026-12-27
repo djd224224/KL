@@ -1034,6 +1034,15 @@ class WhyDark(unittest.TestCase):
         self.assertEqual(pp.side_reason("T-1", "bid", e, self._ctx(books={"T-1": {"status": "finalized"}}))[1],
                          "closed")
 
+    def test_both_sides_sized_0_name_what_sized_them(self):
+        z = {"bid_size": 0, "ask_size": 0, "stop": LATER}
+        why = lambda **kw: pp.side_reason("T-1", "bid", dict(z, **kw), self._ctx())
+        self.assertEqual({why(**kw)[1] for kw in ({}, {"pre_off": {}}, {"pace_off": {"set": {}}})}, {"off"})
+        self.assertIn("--pace-off", why(pace_off={"set": {"bid_size": 0, "ask_size": 0}})[0])
+        self.assertIn("its multiple is 0", why(pre_off={"size": 40})[0])
+        self.assertIn("pinned at 0", why(pinned="2026-12-27: 0 a side")[0])
+        self.assertIn("a side cap or the twin block", why()[0])
+
     def test_log_lines_set_and_clear_per_side(self):
         p = os.path.join(INC, "incentive-mm-2026-11-14.log")
         now = datetime.now(timezone.utc)

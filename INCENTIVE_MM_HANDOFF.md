@@ -12296,3 +12296,9 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **It does not bring the markets back alone:** 134 of 135 were off for earning under $1 a period.
 - **Off:** `IMM_CPI_FAR_YOY_BLEND=0` (task-level restart) = the old fairs to four decimals.
 - **Tests:** test_cpi_far_fair `TestYearOverYear` (6 new).
+
+## 2026-12-27 — The dark check names the pace rule instead of "--side-cap" (Jack: "Yes on dark alert")
+
+- **What changed:** `pvd_waves.dark_off_reason` reads why a market is sized 0 on both sides from its own record: off for its pace (`pace_off` with a `set`), a 0 multiple, a pin at 0, else a side cap or the twin block. Before, all four read "both sides sized 0 (--side-cap)" in `darkcheck`; `whydark` knew two of them, and its copy moved into the shared function.
+- **Wording only:** the kind stays "off", so which rows alert, and what the bot quotes, are the same. No restart.
+- **Tests:** test_pvd_waves `DarkcheckTests.test_a_market_sized_0_on_both_sides_names_what_sized_it`, test_pvd_wave_pace `WhyDark.test_both_sides_sized_0_name_what_sized_them`.
