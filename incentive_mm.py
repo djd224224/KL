@@ -26638,7 +26638,10 @@ def cpi_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # "yes quote nov'27", then "yes quote the whole upcoming family that is 3M+ out, as part of
 # the CPI far-out family"): the year over year joins on the same path; cpi_far_fair prices
 # every KXCPIYOY event 90+ days from close with 1-12 months unprinted (IMM_CPI_FAR_YOY_EVENTS,
-# default ALL), and a market it does not price stays blocked (no fair, no admission).
+# default ALL), and a market it does not price stays blocked (no fair, no admission). Since
+# 2026-12-27 (Jack: "Yes", to "Should I build the CPI fix for the yearly markets?") its fair
+# takes the next print from Kalshi's own KXCPI book, then half the trend and half 2.3% a year;
+# IMM_CPI_FAR_YOY_BLEND=0 = the trend alone.
 # KXPCEHEADYOY (Jack 2026-12-27: "Yes", to "Should I build the PCE fair now, so it's ready
 # if Kalshi renews?"): headline PCE's 12-month change, ranges, on the same path (gate,
 # clamp, 90-day cutoff, x2, 1-99c), with its own block (PCE_FAR_SERIES), its own model and
@@ -67508,7 +67511,8 @@ class IncentiveMarketMaker:
             # file (every 12 h; retried every 30 min after a release until its
             # month is in). A failed pass keeps the last file, which goes stale at
             # CPI_FAR_TTL_MIN: the markets then leave (fail closed). Headline PCE
-            # (2026-12-27) is priced in the same pass, on its own line (pce_note).
+            # (2026-12-27) is priced in the same pass, on its own line (pce_note); the
+            # yearly CPI fairs' next month has one too (yoy_note).
             def _cpi_far_refresh():
                 try:
                     import cpi_far_fair
@@ -67518,7 +67522,8 @@ class IncentiveMarketMaker:
                 reader = fair_reader()
                 get_all = (cpi_far_fair.paged(reader) if reader is not None
                            else cpi_far_fair._get_all_default)
-                last = last_pce = None
+                last = None
+                last_notes: dict = {}
                 while True:
                     delay = max(60, CPI_FAR_REFRESH_SECS)
                     try:
@@ -67528,10 +67533,12 @@ class IncentiveMarketMaker:
                             log(f"{self.tag} cpi-far-fair refresh: {n_ev} far events, "
                                 f"{n_mk} markets priced" + (f"; none: {why}" if why else ""))
                         last = now_
-                        note = cpi_far_fair.pce_note(CPI_FAR_FILE)
-                        if last_pce != note:
-                            log(f"{self.tag} cpi-far-fair refresh: {note}")
-                        last_pce = note
+                        notes = {"yoy": cpi_far_fair.yoy_note(CPI_FAR_FILE),
+                                 "pce": cpi_far_fair.pce_note(CPI_FAR_FILE)}
+                        for what, note in notes.items():
+                            if last_notes.get(what) != note:
+                                log(f"{self.tag} cpi-far-fair refresh: {note}")
+                        last_notes = notes
                     except Exception as e:
                         err = f"err:{type(e).__name__}:{str(e)[:80]}"
                         if last != err:

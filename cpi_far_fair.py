@@ -80,7 +80,9 @@ SURFACE_TOL_C, a month's bins summing to at most 1, and the same strike on
 neighboring months within NEIGHBOR_MAX_C -- else NO market is priced (the bot
 then quotes none of them). Today every month reads the same distribution (the
 trend carries no month signal), so neighbors are equal; the check holds the
-line for any later model that varies by month. The bot keeps every far CPI
+line for any later model that varies by month. (The yearly fairs read Kalshi's next
+month since 2026-12-27, the monthly ones do not: two models, never checked against
+each other.) The bot keeps every far CPI
 rung, an exit included, at or under floor(fair) / at or over ceil(fair)
 (incentive_mm CPI_FAR_CLAMP), so no mix of our own quotes on one month can be
 traded against us.
@@ -95,7 +97,9 @@ none. KXCPIYOY-<YYMON>-
 T<K> settles on the BLS UNADJUSTED 12-month change for YYMON, published to one
 decimal ("more than K%": the print P > K iff the unrounded Y >= K + 0.05, as
 KXCPI). With L the latest print and n = YYMON - L months still unprinted (1-12):
-    Y = (NSA_L / NSA_B) * (1 + MU36)^n * S - 1 + LOC_n + SCALE_n * t(4),
+    Y = (NSA_L / NSA_B) * GROWTH_n * S - 1 + LOC_n + SCALE_n * t(4),
+    GROWTH_n = what the n unprinted months add (KALSHI'S NEXT MONTH, below;
+    (1 + MU36)^n until 2026-12-27, and with IMM_CPI_FAR_YOY_BLEND=0),
     B = YYMON - 12 (the base), S = last year's seasonal pattern over L -> YYMON
     = (NSA_B / NSA_L-12) / (SA_B / SA_L-12), 1 at n = 12 (a whole year).
 LOC_n / SCALE_n (YOY_ERR) are the Student-t (df 4) fit of this construction's
@@ -112,6 +116,29 @@ A YoY event joins its data month's scope (in or out as one, with KXCPI's month);
 its ladder is checked on its own (non-increasing), apart from the month-over-
 month ladder, and has no neighbor check (each month's window differs). n outside
 1-12 prices nothing. The read below then also carries CUUR0000SA0 (unadjusted).
+
+KALSHI'S NEXT MONTH, THEN HALF THE TREND (the yearly fairs only; Jack 2026-12-27:
+"Yes", to "Should I build the CPI fix for the yearly markets?"). On 12/27 the yearly
+fairs sat about 28c over Kalshi's books, mostly for one number: KXCPI-26DEC's book
+expected -0.07% for the next print, MU36 says +0.25%, and that month is inside every
+2027 window. Now
+    GROWTH_n = (1 + g1) * (1 + g)^(n-1)
+    g  = 0.5 * MU36 + 0.5 * 2.3% a year as a monthly rate    (YOY_ANCHOR_W, YOY_TARGET)
+    g1 = the median of Kalshi's KXCPI book for the first unprinted month, L + 1
+         (book_median: strikes quoted at most YOY_BOOK_WIDTH wide, their mids, the 50%
+         point between two strikes at most 0.2 apart)
+and with no such median (no event, no quotes, a book too wide) g stands in for g1. The
+month read moves on with each print. LOC_n / SCALE_n are then YOY_BLEND_ERR: the t(4)
+fit of the errors with g alone, targets 1985-01 to 2026-11 (499-501 a horizon), used
+with g1 too, as tested (the months with a KXCPI book are too few to fit their own).
+MEASURED 2026-12-27 on FRED's revised indexes and Kalshi's past prices: the book's
+median 14 days before a print missed it by 0.136 points, MU36 by 0.335 (55 months).
+Yearly miss (rmse, points) with MU36 / g alone / g1 then g: 2.34 / 1.82 / 1.64 at 12
+months, 1.96 / 1.69 / 1.50 at 9, 1.43 / 1.32 / 1.14 at 6, 0.82 / 0.79 / 0.62 at 3 (44
+targets at 12 months, overlapping). Brier on the settled KXCPIYOY events 0.249 / 0.156
+/ 0.137, Kalshi's own book 0.232 -- 13 events from two stretches, 2023 and 2026: thin.
+The monthly fairs (KXCPI, KXECONSTATCPI) keep MU36: there the gain was small.
+IMM_CPI_FAR_YOY_BLEND=0 puts MU36 and YOY_ERR back.
 
 HEADLINE PCE, YEAR OVER YEAR: KXPCEHEADYOY (Jack 2026-12-27: "Yes", to "Should
 I build the PCE fair now, so it's ready if Kalshi renews?"). One event so far,
@@ -201,6 +228,18 @@ YOY_DF = 4.0
 YOY_ERR = {1: (0.014, 0.221), 2: (0.028, 0.380), 3: (0.037, 0.494), 4: (0.045, 0.600),
            5: (0.056, 0.707), 6: (0.059, 0.814), 7: (0.052, 0.916), 8: (0.051, 1.019),
            9: (0.046, 1.119), 10: (0.034, 1.218), 11: (0.023, 1.320), 12: (0.023, 1.429)}
+# KALSHI'S NEXT MONTH, THEN HALF THE TREND (Jack 2026-12-27; the docstring). "0" = the trend
+# for every unprinted month, with YOY_ERR.
+YOY_BLEND = os.environ.get("IMM_CPI_FAR_YOY_BLEND", "1") != "0"
+YOY_ANCHOR_W = 0.5                   # the weight on YOY_TARGET; the rest on CPI's own trend
+YOY_TARGET = 2.3                     # percent a year
+YOY_BOOK_WIDTH = 0.12                # a KXCPI strike quoted wider than this is not read ($)
+YOY_BOOK_GAP = 0.21                  # the median lies between strikes no further apart (points)
+# n months unprinted -> (LOC, SCALE) in points, the t(4) fit 1985-2026 (the docstring)
+YOY_BLEND_ERR = {
+    1: (0.023, 0.183), 2: (0.046, 0.305), 3: (0.064, 0.390), 4: (0.081, 0.472),
+    5: (0.095, 0.551), 6: (0.103, 0.628), 7: (0.106, 0.702), 8: (0.112, 0.780),
+    9: (0.112, 0.858), 10: (0.104, 0.930), 11: (0.094, 1.003), 12: (0.094, 1.085)}
 # HEADLINE PCE, YEAR OVER YEAR (Jack 2026-12-27; the docstring). "ALL" (the default) = every
 # KXPCEHEADYOY event, the far rule deciding; or named events; "none" prices none.
 PCE_SERIES = "KXPCEHEADYOY"
@@ -330,10 +369,32 @@ def months_between(a: str, b: str) -> int:
     return (yb * 12 + mb) - (ya * 12 + ma)
 
 
+def yoy_rate(mu: float) -> float:
+    """The monthly growth the yearly fair gives an unprinted month: half the trend, half
+    YOY_TARGET a year (the trend alone with YOY_BLEND off)."""
+    if not YOY_BLEND:
+        return mu
+    target = ((1.0 + YOY_TARGET / 100.0) ** (1.0 / 12.0) - 1.0) * 100.0
+    return (1.0 - YOY_ANCHOR_W) * mu + YOY_ANCHOR_W * target
+
+
+def book_median(quotes: Dict[float, Tuple[float, float]]) -> Optional[float]:
+    """The one-month change (points) a KXCPI book calls even money: {K: (bid, ask) of "above
+    K%", dollars}, "above K" meaning X >= K + 0.05. None when no two neighbouring strikes
+    quoted at most YOY_BOOK_WIDTH wide straddle 50%."""
+    v = [(k, (b + min(a, 1.0)) / 2.0) for k, (b, a) in sorted(quotes.items())
+         if a > 0.0 and a - b <= YOY_BOOK_WIDTH]
+    for (k0, p0), (k1, p1) in zip(v, v[1:]):
+        if p0 >= 0.5 > p1 and k1 - k0 <= YOY_BOOK_GAP:
+            return k0 + ROUND_HALF + (p0 - 0.5) / (p0 - p1) * (k1 - k0)
+    return None
+
+
 def yoy_centre(month: str, sa: Dict[str, float], nsa: Dict[str, float], mu: float,
-               last: str) -> Tuple[Optional[float], int, str]:
+               last: str, first: Optional[float] = None) -> Tuple[Optional[float], int, str]:
     """(centre of the unadjusted 12-month change to `month`, n months unprinted, why none):
-    (NSA_L / NSA_B) * (1 + mu)^n * S - 1, the docstring's construction."""
+    (NSA_L / NSA_B) * (1 + first) * (1 + mu)^(n-1) * S - 1, the docstring's construction;
+    `first` None = mu for the first unprinted month too."""
     n = months_between(last, month)
     if not 1 <= n <= 12:
         return None, n, f"{n} months unprinted (1-12 priced)"
@@ -343,12 +404,20 @@ def yoy_centre(month: str, sa: Dict[str, float], nsa: Dict[str, float], mu: floa
     if miss:
         return None, n, f"no index for {', '.join(miss)}"
     s = 1.0 if n == 12 else (nsa[base] / nsa[lm12]) / (sa[base] / sa[lm12])
-    return ((nsa[last] / nsa[base]) * (1.0 + mu / 100.0) ** n * s - 1.0) * 100.0, n, ""
+    grow = (1.0 + mu / 100.0) ** n
+    if first is not None:
+        grow *= (1.0 + first / 100.0) / (1.0 + mu / 100.0)
+    return ((nsa[last] / nsa[base]) * grow * s - 1.0) * 100.0, n, ""
+
+
+def yoy_err(n: int) -> Tuple[float, float]:
+    """(LOC, SCALE) of the yearly fair in use, n months unprinted."""
+    return (YOY_BLEND_ERR if YOY_BLEND else YOY_ERR)[n]
 
 
 def p_yoy(strike: float, centre: float, n: int) -> float:
     """P(YES) of "more than K%" on the 12-month change: Y >= K + 0.05."""
-    loc, scale = YOY_ERR[n]
+    loc, scale = yoy_err(n)
     return 1.0 - t_cdf((strike + ROUND_HALF - centre - loc) / scale, YOY_DF)
 
 
@@ -450,7 +519,8 @@ def data_month(series: str, event: str, rules: str = "") -> Optional[str]:
 
 def fetch_events(get_all: Callable) -> Dict[str, dict]:
     """Open events of SERIES: event -> {series, kind, month, close, strikes
-    {ticker: K}}. get_all(path, params) -> the paged list of markets."""
+    {ticker: K}}, a KXCPI event also quotes {K: (YES bid, ask), dollars} (book_median).
+    get_all(path, params) -> the paged list of markets."""
     out: Dict[str, dict] = {}
     for s, kind in SERIES.items():
         for m in get_all("/markets", {"series_ticker": s, "status": "open"}) or []:
@@ -475,6 +545,12 @@ def fetch_events(get_all: Callable) -> Dict[str, dict]:
             e = out.setdefault(ev, {"series": s, "kind": kind, "month": month,
                                     "close": m.get("close_time"), "strikes": {}})
             e["strikes"][t] = k
+            if kind == "greater":
+                try:
+                    e.setdefault("quotes", {})[k] = (float(m.get("yes_bid_dollars")),
+                                                     float(m.get("yes_ask_dollars")))
+                except (TypeError, ValueError):
+                    pass                          # no quote: the strike is not read
     if YOY_EVENTS:
         # the year over year (yoy_event_on); a failed read leaves them out, never the rest
         try:
@@ -599,6 +675,15 @@ def month_mu(month: str, mu: float) -> float:
     return mu
 
 
+def next_print(events: Dict[str, dict], last: str) -> Tuple[str, Optional[float]]:
+    """(the first unprinted month, the median Kalshi's KXCPI book gives it or None)."""
+    m = month_add(last, 1)
+    for e in events.values():
+        if e.get("series") == "KXCPI" and e.get("month") == m:
+            return m, book_median(e.get("quotes") or {})
+    return m, None
+
+
 def surface_check(markets: Dict[str, dict], info: Dict[str, dict]) -> List[str]:
     """ONE SURFACE's checks on what build priced: [] when consistent, else the
     problems (nothing is then published)."""
@@ -673,6 +758,7 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict],
         return {}, {}, f"BLS read ends {last}: too old"
     markets: Dict[str, dict] = {}
     info: Dict[str, dict] = {}
+    first_m, first = next_print(events, last) if YOY_BLEND else (month_add(last, 1), None)
     by_month: Dict[str, List[str]] = {}         # ONE SURFACE: a data month is in or out as one
     for ev, e in events.items():
         if _ts(e.get("close")) is not None and e.get("month"):
@@ -685,14 +771,18 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict],
         for ev in sorted(evs):
             e = events[ev]
             if e["kind"] == "yoy":
-                centre, n, no = yoy_centre(m, sa, nsa or {}, mu_m, last)
+                g = yoy_rate(mu_m)
+                centre, n, no = yoy_centre(m, sa, nsa or {}, g, last, first)
                 if centre is None:
                     _log(f"{ev}: no year-over-year fair ({no})")
                     continue
                 info[ev] = {"series": e["series"], "kind": "yoy", "month": m,
                             "close": e["close"], "days": round(days, 1), "last_print": last,
                             "mu": round(mu_m, 4), "centre": round(centre, 4), "n": n,
-                            "loc": YOY_ERR[n][0], "scale": YOY_ERR[n][1]}
+                            "loc": yoy_err(n)[0], "scale": yoy_err(n)[1],
+                            "g": round(g, 4), "first_month": first_m,
+                            "first": round(g if first is None else first, 4),
+                            "first_from": "g" if first is None else "KXCPI book"}
                 for t, k in e["strikes"].items():
                     markets[t] = {"p": round(p_yoy(k, centre, n), 4), "event": ev,
                                   "strike": k, "fetched_at": stamp}
@@ -973,6 +1063,21 @@ def pce_note(path: str) -> str:
             + ", ".join(f"{ev} centre {i['centre']:.2f}%" for ev, i in sorted(evs.items())))
 
 
+def yoy_note(path: str) -> str:
+    """One line on the yearly fairs of the file at `path` (the bot's log): what they give the
+    next print, and where it came from."""
+    evs = [i for i in (_read_json(path).get("events") or {}).values() if i.get("kind") == "yoy"]
+    if not evs:
+        return "far CPI year over year: none priced"
+    i = evs[0]
+    if not YOY_BLEND:
+        return f"far CPI year over year: {len(evs)} events on the trend alone, {i['mu']:.2f}% a month"
+    src = ("Kalshi's KXCPI book" if i["first_from"] == "KXCPI book"
+           else "no readable KXCPI book, so the later months' rate")
+    return (f"far CPI year over year: {len(evs)} events, {i['first_month']} {i['first']:.2f}% "
+            f"({src}), then {i['g']:.2f}% a month")
+
+
 def _read_json(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
@@ -1049,7 +1154,9 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                          "far_days": FAR_DAYS, "pause_before_min": PAUSE_BEFORE_MIN,
                          "pause_after_min": PAUSE_AFTER_MIN, "surface_tol_c": SURFACE_TOL_C,
                          "neighbor_max_c": NEIGHBOR_MAX_C,
-                         "yoy_events": list(YOY_EVENTS), "yoy_df": YOY_DF},
+                         "yoy_events": list(YOY_EVENTS), "yoy_df": YOY_DF,
+                         "yoy_blend": YOY_BLEND, "yoy_anchor_w": YOY_ANCHOR_W,
+                         "yoy_target": YOY_TARGET, "yoy_book_width": YOY_BOOK_WIDTH},
                "months": sorted({i["month"] for i in info.values()}),
                "releases": [datetime.fromtimestamp(r, timezone.utc).isoformat()
                             for r in release_times(events, known)],
@@ -1120,6 +1227,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ps = [(f"{k:g}", p) for k, p in sorted((m["strike"], m["p"]) for m in ms)]
         _log(f"  {ev} ({e['month']}, {e['days']:.0f}d): "
              + " ".join(f"{k}:{p * 100:.0f}" for k, p in ps))
+    _log(yoy_note(a.out))
     _log(pce_note(a.out))
     return 0
 

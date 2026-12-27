@@ -19423,6 +19423,7 @@ class TestCpiFar(unittest.TestCase):
         self.assertIn('name="cpi-far-fair"', src)
         self.assertIn("cpi_far_fair.write_files(CPI_FAR_FILE, None, get_all)", src)
         self.assertIn("cpi_far_fair.pce_note(CPI_FAR_FILE)", src)      # PCE's own log line
+        self.assertIn("cpi_far_fair.yoy_note(CPI_FAR_FILE)", src)      # the yearly CPI's (2026-12-27)
 
     def test_priced_is_the_only_way_in(self):
         B, A = IncentiveMarketMaker._blocked, IncentiveMarketMaker._allowed

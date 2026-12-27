@@ -12281,3 +12281,18 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **The cap of 300:** the bot's position limit per side is that side's size, so a filled ask does not refill.
 - **Undo:** `python pvd_waves.py setarg w1111-elec2028 side-cap ALL.ask:90.01:300 --unset`. No restart either way: the bot reads the list, and the next 15-minute tune writes it.
 - **Tests:** test_pvd_wave_tune_own_cap `EverySuchAsk`, test_pvd_wave_tune_twin, test_pvd_scan_tiers `test_one_sides_own_cap_on_every_market`, test_pvd_waves `test_90c_side_cap`.
+
+## 2026-12-27 — The yearly CPI fairs take the next print from Kalshi's monthly market (Jack: "Yes", to "Should I build the CPI fix for the yearly markets?")
+
+- **Why:** our KXCPIYOY fairs sat about 28c over the books. Most of it was one number: KXCPI-26DEC's book expects -0.07% for the December print, our 36-month trend says +0.25%, and that month is inside every 2027 window.
+- **What changed (`cpi_far_fair.py`, KXCPIYOY only):**
+  - The first unprinted month = the median of its KXCPI book (`book_median`: strikes at most 12c wide, 50% between two strikes at most 0.2 apart). It moves to the next month after each print. No extra read: the quotes come with the `/markets` rows the run already fetches.
+  - The later months = half the trend + half 2.3% a year.
+  - No readable book: the half-and-half rate for that month too.
+  - The error table is the blend's own fit (`YOY_BLEND_ERR`, targets 1985 to 2026).
+  - Each event's info in `cpi_far_fair.json` carries `g`, `first`, `first_month`, `first_from`; the bot logs one line when they change (`yoy_note`).
+- **MEASURED, on revised indexes and Kalshi's past prices:** yearly miss at 12 months 2.34 -> 1.64 points, at 3 months 0.82 -> 0.62; the book's median 14 days before a print missed it by 0.136 against the trend's 0.335. Brier on settled yearly markets 0.249 -> 0.137, Kalshi's book 0.232: 13 events from two stretches, so thin.
+- **On 12/27's books (135 markets):** both sides within our 10c reach on 57 (3 before); mean fair minus mid +11c (+28c before). The shipped fairs match the tested scripts to 0.03c.
+- **It does not bring the markets back alone:** 134 of 135 were off for earning under $1 a period.
+- **Off:** `IMM_CPI_FAR_YOY_BLEND=0` (task-level restart) = the old fairs to four decimals.
+- **Tests:** test_cpi_far_fair `TestYearOverYear` (6 new).

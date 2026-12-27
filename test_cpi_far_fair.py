@@ -408,6 +408,16 @@ def seasonal_nsa(end="2026-11", months=60, level=330.0, mom=0.25):
     return sa, {m: round(v * pat[int(m[5:])], 3) for m, v in sa.items()}
 
 
+# KXCPI-26DEC, the December 2026 change, on 2026-12-27: {K: ("above K%" bid, ask)}
+DEC_BOOK = {-0.3: (0.98, 0.99), -0.2: (0.87, 0.88), -0.1: (0.42, 0.43), 0.0: (0.07, 0.08),
+            0.1: (0.02, 0.03), 0.2: (0.01, 0.02), 0.3: (0.00, 0.01)}
+
+
+def quoted(event, book, close="2027-01-13T13:29:00Z"):
+    return [dict(mk(f"{event}-T{k:.1f}", event, k, close=close),
+                 yes_bid_dollars=f"{b:.4f}", yes_ask_dollars=f"{a:.4f}") for k, (b, a) in book.items()]
+
+
 class TestYearOverYear(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -425,6 +435,7 @@ class TestYearOverYear(unittest.TestCase):
         with open(self.out) as f:
             return r, json.load(f)
 
+    @unittest.mock.patch.object(c, "YOY_BLEND", False)     # the trend alone, until 2026-12-27
     def test_the_centre_and_the_fairs(self):
         last, mu = c.trend(self.sa)
         self.assertEqual(last, "2026-11")
@@ -479,7 +490,7 @@ class TestYearOverYear(unittest.TestCase):
         self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV", "KXCPIYOY-27NOV"])
         self.assertEqual(n_mk, 15 + 15)
         e = d["events"]["KXCPIYOY-27NOV"]
-        self.assertEqual((e["kind"], e["month"], e["n"], e["scale"]), ("yoy", "2027-11", 12, 1.429))
+        self.assertEqual((e["kind"], e["month"], e["n"], e["scale"]), ("yoy", "2027-11", 12, 1.085))
         ks = sorted((m["strike"], m["p"]) for m in d["markets"].values() if m["event"] == "KXCPIYOY-27NOV")
         self.assertTrue(all(a[1] >= b[1] for a, b in zip(ks, ks[1:])))
         self.assertAlmostEqual(dict(ks)[2.2], c.p_yoy(2.2, e["centre"], 12), places=4)
@@ -526,6 +537,100 @@ class TestYearOverYear(unittest.TestCase):
             d = json.load(f)
         self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV"])
         self.assertEqual(r[2], "")
+
+    # KALSHI'S NEXT MONTH, THEN HALF THE TREND (Jack 2026-12-27: "Yes", to "Should I build the
+    # CPI fix for the yearly markets?")
+
+    def next_month(self, book=DEC_BOOK, **kw):
+        """One run with KXCPI-26DEC (the first unprinted month) quoted at `book`."""
+        kw.setdefault("markets", dict(YOY, KXCPI=YOY["KXCPI"] + quoted("KXCPI-26DEC", book)))
+        (_, _, why), d = self.run_at(**kw)
+        self.assertEqual(why, "")
+        return d
+
+    def test_the_books_median(self):
+        # KXCPI-26DEC on 2026-12-27: "above -0.2" at 87.5c, "above -0.1" at 42.5c
+        self.assertAlmostEqual(c.book_median(DEC_BOOK), -0.15 + 0.375 / 0.45 * 0.1, places=12)
+        for what, book in (
+                ("no quotes", {}),
+                ("the strikes at the median wide", {
+                    **DEC_BOOK, -0.1: (0.30, 0.43), -0.2: (0.70, 0.88)}),
+                ("nothing offered", {k: (0.0, 0.0) for k in DEC_BOOK}),
+                ("empty both ways", {k: (0.0, 1.0) for k in DEC_BOOK}),
+                ("all over 50%", {-0.3: (0.98, 0.99), -0.2: (0.87, 0.88)}),
+                ("strikes too far apart", {-0.3: (0.98, 0.99), 0.0: (0.07, 0.08)})):
+            self.assertIsNone(c.book_median(book), what)
+        # one strike not read: its neighbours are 0.2 apart and still straddle the median
+        self.assertAlmostEqual(c.book_median({**DEC_BOOK, -0.1: (0.0, 0.99)}),
+                               -0.15 + 0.375 / 0.80 * 0.2, places=12)
+
+    def test_the_next_month_from_the_book_then_half_the_trend(self):
+        d = self.next_month()
+        _, mu = c.trend(self.sa)
+        g = 0.5 * mu + 0.5 * ((1.023 ** (1 / 12) - 1) * 100)
+        g1 = c.book_median(DEC_BOOK)
+        e = d["events"]["KXCPIYOY-27NOV"]
+        self.assertEqual((e["n"], e["first_month"], e["first_from"]), (12, "2026-12", "KXCPI book"))
+        self.assertEqual((e["g"], e["first"], e["mu"]), (round(g, 4), round(g1, 4), round(mu, 4)))
+        self.assertEqual((e["loc"], e["scale"]), (0.094, 1.085))
+        want = ((1 + g1 / 100) * (1 + g / 100) ** 11 - 1) * 100
+        self.assertAlmostEqual(e["centre"], want, places=4)
+        p = d["markets"]["KXCPIYOY-27NOV-T2.2"]["p"]
+        self.assertAlmostEqual(p, 1 - c.t_cdf((2.25 - want - 0.094) / 1.085, 4.0), places=4)
+        self.assertEqual(c.surface_check(d["markets"], d["events"]), [])
+        self.assertNotIn("quotes", json.dumps(d))             # read, never kept
+        self.assertIn("2026-12 -0.07% (Kalshi's KXCPI book), then 0.22% a month", c.yoy_note(self.out))
+
+    def test_a_missing_or_wide_book_falls_back_to_half_the_trend(self):
+        _, mu = c.trend(self.sa)
+        want = ((1 + c.yoy_rate(mu) / 100) ** 12 - 1) * 100
+        unquoted = [mk("KXCPI-26DEC-T0.1", "KXCPI-26DEC", 0.1, close="2027-01-13T13:29:00Z")]
+        wide = quoted("KXCPI-26DEC", {k: (max(0, b - .1), min(1, a + .1)) for k, (b, a) in DEC_BOOK.items()})
+        for what, rows in (("no event", []), ("no quotes", unquoted), ("too wide", wide)):
+            d = self.next_month(markets=dict(YOY, KXCPI=YOY["KXCPI"] + rows))
+            e = d["events"]["KXCPIYOY-27NOV"]
+            self.assertEqual((e["first_from"], e["first"], e["scale"]), ("g", e["g"], 1.085), what)
+            self.assertAlmostEqual(e["centre"], want, places=4, msg=what)
+            self.assertIn("no readable KXCPI book", c.yoy_note(self.out))
+
+    def test_the_month_read_moves_on_with_each_print(self):
+        # the December print is out and in the read; KXCPI-26DEC, still listed here, is not read
+        self.sa, self.nsa = seasonal_nsa(end="2026-12", months=61)
+        jan = {round(k + 0.3, 1): q for k, q in DEC_BOOK.items()}
+        rows = quoted("KXCPI-26DEC", DEC_BOOK) + quoted("KXCPI-27JAN", jan, "2027-02-10T13:29:00Z")
+        d = self.next_month(markets=dict(YOY, KXCPI=YOY["KXCPI"] + rows),
+                            now=datetime(2027, 1, 14, 23, 0, tzinfo=timezone.utc))
+        e = d["events"]["KXCPIYOY-27NOV"]
+        self.assertEqual((e["n"], e["first_month"], e["first"]),
+                         (11, "2027-01", round(c.book_median(DEC_BOOK) + 0.3, 4)))
+
+    def test_only_the_yearly_fairs_move_and_the_switch_puts_them_back(self):
+        def fairs(d, s):
+            return {t: m["p"] for t, m in d["markets"].items() if t.startswith(s + "-")}
+        new = self.next_month()
+        with unittest.mock.patch.object(c, "YOY_BLEND", False):
+            old = self.next_month()
+            self.assertIn("on the trend alone, 0.25% a month", c.yoy_note(self.out))
+        self.assertEqual(fairs(new, "KXCPI"), fairs(old, "KXCPI"))
+        _, mu = c.trend(self.sa)
+        e = old["events"]["KXCPIYOY-27NOV"]
+        self.assertAlmostEqual(e["centre"], ((1 + mu / 100) ** 12 - 1) * 100, places=4)
+        self.assertEqual((e["loc"], e["scale"]), (0.023, 1.429))
+        for t, p in fairs(new, "KXCPIYOY").items():
+            self.assertLess(p, fairs(old, "KXCPIYOY")[t], t)
+        self.assertEqual((new["model"]["yoy_blend"], old["model"]["yoy_blend"]), (True, False))
+
+    def test_the_switch_is_an_env_var(self):
+        import importlib.util
+        for val, on in ((None, True), ("1", True), ("0", False)):
+            with unittest.mock.patch.dict(os.environ):
+                os.environ.pop("IMM_CPI_FAR_YOY_BLEND", None)
+                if val is not None:
+                    os.environ["IMM_CPI_FAR_YOY_BLEND"] = val
+                spec = importlib.util.spec_from_file_location("cpi_far_fair_copy", c.__file__)
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+            self.assertIs(m.YOY_BLEND, on)
 
     def test_parse_both_series(self):
         js = {"Results": {"series": [
