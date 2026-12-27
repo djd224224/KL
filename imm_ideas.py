@@ -1758,7 +1758,7 @@ _JACK_MORE = re.compile(r'\s*(?:,\s*then|;\s*then|,|;|->|/|\+|\band\b|\bthen\b)\
 _STOP_WORDS = re.compile(
     r"\b(stop|stops|stopped|stopping|don'?t quote|do not quote|not quote|no longer|block|blocks|blocked|"
     r"blocklist|turn \w+ off|turn off|off|pause|paused|pull|pulled|kill|halt|halted|ended|retire|retired|"
-    r"remove|removed|unwind|exit)\b", re.IGNORECASE)
+    r"remove|removed|unwind|exit|decline|declined)\b", re.IGNORECASE)     # "Decline KXACTBLUETOP", 12/27
 _TICKER = re.compile(r"(?<![A-Z0-9])KX[A-Z0-9]{2,}")
 _OUT_WORDS = re.compile(                            # the commit's own words for taking a series out
     r"\b(?:block\w*|cut|out|drop\w*|dark|stop\w*|off|pause\w*|pull\w*|kill\w*|halt\w*|ended|retire\w*|"

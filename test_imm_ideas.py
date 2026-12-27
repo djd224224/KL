@@ -1434,6 +1434,14 @@ class TestStops(unittest.TestCase):
         self.assertEqual(ii._stop_keyword("(?!.*PARTYCOMBO$).*CPI.*", "KXCPIYOY"), "CPI")
         self.assertEqual(ii._stop_keyword("KX[A-Z0-9]+HEADCOUNT", "KXMETAHEADCOUNT"), "HEADCOUNT")
 
+    def test_a_declined_offer_is_a_decision(self):
+        # 12/27: an offer he turned down is not made again
+        c = [("abc1234", "2026-12-27", 'KXACTBLUETOP is not enrolled, and not offered again '
+                                       '(Jack 2026-12-27: "Decline KXACTBLUETOP")')]
+        d = ii.stop_decision("KXACTBLUETOP", None, c)
+        self.assertEqual((d["said"], d["quote"], d["how"]), ("2026-12-27", "Decline KXACTBLUETOP", "names it"))
+        self.assertIsNone(ii.stop_decision("KXACTBLUE", None, c))
+
     def test_a_run_of_quotes_is_read_whole(self):
         # 12/06 (Jack: "Yes, fix it"): only the quote right after "Jack DATE:" was read, so
         # the review offered KXEIACRUDEW, which his second quote had stopped on 11/19
