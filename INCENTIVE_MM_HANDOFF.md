@@ -12311,3 +12311,21 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **The rest of the gap on 12/27:** about 2.7c is our 2027 monthly rate over Kalshi's own monthly markets, about 4.5c is Kalshi's yearly books under its monthly ones added up.
 - **Back:** `IMM_CPI_FAR_YOY_LOC=1` (task-level restart).
 - **Tests:** test_cpi_far_fair `test_no_correction_unless_switched_back`, `test_the_switches_are_env_vars`.
+
+## 2026-12-27 — January rain and snow at 80 a side, New Year's Eve rain 1-99c (Jack: "Rain in X market, or snow in X market should quote at 80 so 4x base size", "Don't wait until December settles")
+
+- **What changed:**
+  - Monthly rain x2 -> x4 (launcher: `IMM_RAIN_MONTHLY_SIZE_MULT=4`): 80 a side by day, 40 from 19:00 to 01:59 ET (the KXRAIN evening halving still applies). This ends the 11/30 hold early: it was to last until the fair accounts for El Nino, which it still does not, or December settles.
+  - `IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=4` with it, so the floor boost still lifts nothing past the family size. Left at the code's x30 it would.
+  - Monthly snow x2 -> x4 (`SNOW_MONTHLY_SIZE_MULT`, code): 80 a side at every hour.
+  - KXRAINNYE quotes 1-99c, as KXSNOWNYE does (`RAIN_DAY_WIDE_SERIES`, code). Every other rain day keeps 5-90c.
+- **Caps that move with x4:** 600 a market, 4,000 an event. **Caps that do not:** monthly rain's 2,000 filled net an event, the rain and snow groups' $1,000 on a 20c move, the New Year's Eve events' 2,500 filled net.
+- **Unchanged:** monthly rain still parks both sides where the bid is 10c+ over the fair, and still keeps our bids under a cheap offer. KXRAINNAPAM stays x2 (the period family).
+- **MODELLED on the 22:24Z 12/27 books, before the fair gate and trading losses, over the program to 1/1:**
+  - Rain, 269 quotable strikes: 111 clear $1 at 40 a side, 185 at 80; $44 -> $108 a day.
+  - Snow, 138 quotable strikes: 110 -> 133; $65 -> $131 a day. At 21:59Z the same model read $149 -> $278: the books grew in 25 minutes.
+  - New Year's Eve rain: 26 of 51 cities passed the price screen before, all 51 now.
+- **Watch:** December's rain asks sold inside the 10c rule lost 9c a contract (9,165 contracts, one wet month).
+- **Live after:** the code change restarts the bot by itself, which brings the snow size and the New Year's Eve band. The rain size needs the launcher restarted: `restart_imm.ps1 -Task` from an elevated PowerShell.
+- **Off:** both launcher entries back to 2 (dropped, they are x15 and x30); `IMM_SNOW_MONTHLY_SIZE_MULT=2`; `IMM_RAIN_DAY_WIDE_SERIES=""`.
+- **Tests:** test_incentive_mm `TestWxDayStopADayBefore.test_new_years_eve_rain_quotes_1_99_and_the_other_rain_days_5_90` and `test_the_rain_band_switch_puts_5_90_back` (new), `TestRainMonthlyGate.test_launcher_rests_monthly_rain_at_80_and_no_boost_past_it` (new), `TestSnowMonthlyGate` (x4).

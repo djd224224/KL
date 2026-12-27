@@ -17746,6 +17746,26 @@ class TestRainMonthlyGate(unittest.TestCase):
         for other in ("KXAPRPOTUS", "KXTRUMPAPPROVE", "KXVHGCB"):
             self.assertFalse(any(other.startswith(b) for b in blocked), other)
 
+    def test_launcher_rests_monthly_rain_at_80_and_no_boost_past_it(self):
+        # Jack 2026-12-27: "should quote at 80 so 4x base size", then "Don't
+        # wait until December settles". The floor boost's cap has to move with
+        # the size: left at the code's x30 it would lift a strike under $1 to 600
+        import re
+        with open(os.path.join(os.path.dirname(os.path.abspath(imm.__file__)),
+                               "run_incentive_mm.ps1"), encoding="utf-8") as f:
+            chunks = re.findall(r'\$ProbeEnv\s*=\s*"(set .*?)"', f.read(), re.S)
+        env = dict(re.findall(r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunks[-1]))
+        mult = float(env["IMM_RAIN_MONTHLY_SIZE_MULT"])
+        self.assertEqual([int(r.split(":")[1]) * mult for r in env["IMM_LEVELS"].split(",")],
+                         [80.0])
+        with mock.patch.object(imm, "RAIN_MONTHLY_SIZE_MULT", mult), \
+                mock.patch.object(imm, "RAIN_MONTHLY_FLOOR_BOOST_MAX",
+                                  float(env["IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX"])):
+            self.assertEqual(imm.rain_monthly_boost_steps(), [])
+        # the 12/26 rule is still on: both sides out at a bid 10c over the fair
+        self.assertEqual((env["IMM_RAIN_MONTHLY_TOL_CENTS"], env["IMM_RAIN_MONTHLY_ONE_SIDE"]),
+                         ("10", "0"))
+
     def test_gate_off_takes_the_family_out(self):
         import subprocess
         import sys
@@ -18063,10 +18083,11 @@ class TestSnowMonthlyGate(unittest.TestCase):
             ov = imm.series_override(s)
             self.assertEqual((ov.price_min_cents, ov.price_max_cents), (5, 90), s)
             self.assertEqual(ov.cutoff_from_close_min, 1560, s)
-            # x2 (Jack 2026-10-04 night: "2x snow markets")
-            self.assertEqual(ov.size_mult, 2.0, s)
-            self.assertEqual(imm.applied_mention_mult(s), 2.0, s)
-            self.assertEqual(imm.series_max_position(s), imm.MAX_POSITION_CONTRACTS * 2, s)
+            # x4 (Jack 2026-12-27: "should quote at 80 so 4x base size"; x2
+            # from 2026-10-04)
+            self.assertEqual(ov.size_mult, 4.0, s)
+            self.assertEqual(imm.applied_mention_mult(s), 4.0, s)
+            self.assertEqual(imm.series_max_position(s), imm.MAX_POSITION_CONTRACTS * 4, s)
             # with the rain monthlies: x1 at every hour, no Saturday/yield
             self.assertTrue(imm.is_daily_series(s), s)
             self.assertFalse(imm.yield_size_eligible(s), s)
@@ -46382,6 +46403,35 @@ class TestWxDayStopADayBefore(unittest.TestCase):
             self.assertEqual((first.date() - local.date()).days, 1, ev)
             # a deliberate stop, so FALLBACK CUTOFFS does not stand it down
             self.assertEqual(imm.cutoff_src_kind(src), "stop", ev)
+
+    def test_new_years_eve_rain_quotes_1_99_and_the_other_rain_days_5_90(self):
+        # Jack 2026-12-27: "Yes", to letting New Year's Eve rain quote 1-99c
+        # (14 of its 51 cities had both touches outside 5-93c: AUS 3x4, SFO 96x97)
+        self.assertEqual(imm.RAIN_DAY_WIDE_SERIES, frozenset({"KXRAINNYE"}))
+        for k in ("RAIN_DAY_WIDE_SERIES", "RAIN_DAY_WIDE_PRICE_MIN", "RAIN_DAY_WIDE_PRICE_MAX"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self._load()
+        for member in (False, True):
+            self.assertEqual(imm.member_price_band("KXRAINNYE", member), (1, 99))
+            self.assertEqual(imm.member_price_band("KXSNOWNYE", member), (1, 99))
+        # the band alone moves: the day series' size and stop stay
+        self.assertEqual(imm.SERIES_OVERRIDES["KXRAINNYE"], imm.replace(
+            imm.SERIES_OVERRIDES["KXRAINCHRISTMAS"], price_min_cents=1, price_max_cents=99))
+        self.assertEqual(imm.SERIES_OVERRIDES["KXRAINNYE"].size_mult, imm.WX_DAY_SIZE_MULT)
+        for s in ("KXRAINXMASEVE", "KXRAINCHRISTMAS", "KXSNOWXMASEVE", "KXRAINWKND"):
+            self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (5, 90), s)
+        # the fair gate is as it was: a bid 10c+ over the fair is capped
+        t, now = "KXRAINNYE-31DEC26-SEA", utc(2026, 12, 27, 22).timestamp()
+        imm._rain_wknd_state["markets"][t] = {"p": 0.51, "ts": now}
+        why, inp, caps = imm.rain_wknd_gate(t, now, 70, 71)
+        self.assertEqual((why, inp["bid_bad"], caps[0]), ("", True, 61))
+
+    def test_the_rain_band_switch_puts_5_90_back(self):
+        with mock.patch.object(imm, "RAIN_DAY_WIDE_SERIES", frozenset()):
+            self._load()
+        self.assertEqual((imm.series_price_min("KXRAINNYE"), imm.series_price_max("KXRAINNYE")),
+                         (5, 90))
+        self.assertEqual(imm.series_price_min("KXSNOWNYE"), 1)     # the snow twin is not its
 
     def test_an_orphan_held_position_takes_the_same_stop(self):
         # _held_meta, the second producer (the 2026-07-29 rain early-stop bug)
