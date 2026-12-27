@@ -78,6 +78,22 @@ settlements.
   pace against the same time yesterday, the cumulative intraday chart, fills
   with per-contract edge / 30-minute / to-date mark-outs, quoting now, open
   inventory with the book's worst case, halts.
+- **By day** (Jack 2026-12-27: "a time series chart showing: rewards, trading
+  PnL, net PnL on a per day basis; % share of quoted markets, quoted events, and
+  kalshi-wide incentive rewards"). On the 7-day, 30-day and since-inception
+  windows only; ET days. It covers the whole book: the filter does not narrow it.
+  - **Rewards, trading and net:** modeled rewards, trading P&L and their sum per
+    day, the same day rows as History. Today so far is dotted and not in the
+    averages. Trading P&L starts 2026-09-07, the first full day of the position
+    log; the averages use the days that have it.
+  - **Share of Kalshi's programs:** markets and events the bot earned modeled
+    rewards on, out of all that a liquidity program paid that day; and the bot's
+    modeled rewards out of the dollars those programs paid for the day (each
+    period's reward spread evenly over its time). `imm_share_days.py` works it
+    out from `reward_programs.json` (read 07:50 ET daily) and the day files, so a
+    day appears the morning after. `imm_dashboard_light.py` calls it, so only the
+    tailnet page has this chart; the full page says so.
+    `python imm_share_days.py` prints the days.
 - **Needs attention:** stale heartbeat, daily-loss / manual halts, toxic event
   and side halts, risk guards, a morning email that did not send, a stale credit
   ledger, restarts, promising new launches, open pick-off windows.

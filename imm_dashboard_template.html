@@ -22,6 +22,8 @@
   --s-trade: #eb6834;
   --s-rew: #1baf7a;
   --s-cred: #4a3aa7;
+  --s-evs: #4a3aa7;
+  --s-mkts: #e87ba4;
   --s-mark: #52514e;
   --div-pos: #2a78d6;
   --div-neg: #e34948;
@@ -65,6 +67,8 @@
     --s-trade: #d95926;
     --s-rew: #199e70;
     --s-cred: #9085e9;
+    --s-evs: #9085e9;
+    --s-mkts: #d55181;
     --s-mark: #c3c2b7;
     --div-pos: #3987e5;
     --div-neg: #e66767;
@@ -100,6 +104,8 @@
   --s-trade: #d95926;
   --s-rew: #199e70;
   --s-cred: #9085e9;
+  --s-evs: #9085e9;
+  --s-mkts: #d55181;
   --s-mark: #c3c2b7;
   --div-pos: #3987e5;
   --div-neg: #e66767;
@@ -438,6 +444,8 @@ section.wait::after { content: "Loading…"; color: var(--muted); font-size: 13p
 .drawer .dh h3 { margin: 0; font-size: 16px; word-break: break-all; }
 .drawer .x { margin-left: auto; border: 1px solid var(--border); background: var(--surface); border-radius: 6px; cursor: pointer; padding: 2px 9px; font-size: 16px; }
 .mini-title { font-size: 12px; color: var(--ink-2); margin: 2px 0; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.byday .mini-title { justify-content: space-between; margin-top: 6px; }
+.byday .bridge-note { margin-bottom: 6px; }
 details.cfg summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 details.cfg pre { font: 12px var(--mono); white-space: pre-wrap; word-break: break-all; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
 footer { color: var(--muted); font-size: 12px; }
@@ -490,6 +498,23 @@ footer { color: var(--muted); font-size: 12px; }
     <div class="card chartcard">
       <div class="cardhead"><h3 id="curveTitle">Cumulative, this window</h3><div class="legend" id="curveLegend"></div></div>
       <div id="curve"></div>
+    </div>
+  </div>
+  <div class="grid2 byday" id="byday" hidden>
+    <div class="card chartcard">
+      <div class="cardhead"><h3 id="bydTitle">Per day</h3><div class="legend" id="bydLegend"></div></div>
+      <div id="bydMoney"></div>
+      <div class="bridge-note" id="bydNote"></div>
+    </div>
+    <div class="card chartcard">
+      <div class="cardhead"><h3>Our share of Kalshi's incentive programs, per day</h3></div>
+      <div id="shrBody">
+        <div class="mini-title"><span>Markets and events quoted</span><span class="legend" id="shrLegend1"></span></div>
+        <div id="shrQuoted"></div>
+        <div class="mini-title"><span>Kalshi-wide incentive rewards</span><span class="legend" id="shrLegend2"></span></div>
+        <div id="shrPool"></div>
+      </div>
+      <div class="bridge-note" id="shrNote"></div>
     </div>
   </div>
   <div class="tiles" id="tiles"></div>
@@ -886,7 +911,7 @@ function pump() {
 }
 function pumpNow() { clearTimeout(BGWAIT); BGWAIT = 0; pump(); }
 // what each section reads: background parts by name, "W" = the page's window's own, "M" = the Movers' window's
-const NEEDS = { drivers: ["base", "W"], movers: ["base", "M"], quoting: ["base", "W"], cash: ["base", "cash"], evq: ["base", "more"],
+const NEEDS = { byday: ["base"], drivers: ["base", "W"], movers: ["base", "M"], quoting: ["base", "W"], cash: ["base", "cash"], evq: ["base", "more"],
   dark: ["base", "more"], opps: ["base", "more"], risk: ["base", "W"], fillday: ["base", "fills"], fills: ["base", "fills"] };
 const WAITING = {};
 function lacks(id) {
@@ -1144,7 +1169,7 @@ function showTip(ev, head, rows) {
 }
 function hideTip() { tip.hidden = true; }
 
-/* line chart: series [{name, color, pts:[[x,y],...]}] sharing x */
+/* line chart: series [{name, color, pts:[[x,y],...]}] sharing x; o.partial = the last point is still running */
 function lineChart(host, series, o) {
   o = o || {};
   host.textContent = "";
@@ -1171,14 +1196,18 @@ function lineChart(host, series, o) {
     const tx = svgEl("text", { x: px, y: H - 6, "text-anchor": "middle" }); tx.textContent = t.label; svg.appendChild(tx);
   }
   for (const s of series) {
-    let d = "", pen = false;
-    for (const p of s.pts) {
-      if (p[1] == null) { pen = false; continue; }
-      d += (pen ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1); pen = true;
-    }
-    svg.appendChild(svgEl("path", { d, fill: "none", stroke: s.color, "stroke-width": s.width || 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    const line = (pts, dash) => {
+      let d = "", pen = false;
+      for (const p of pts) {
+        if (p[1] == null) { pen = false; continue; }
+        d += (pen ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1); pen = true;
+      }
+      svg.appendChild(svgEl("path", { d, fill: "none", stroke: s.color, "stroke-width": s.width || 2, "stroke-linejoin": "round", "stroke-linecap": "round", ...dash }));
+    };
+    line(o.partial ? s.pts.slice(0, -1) : s.pts);
+    if (o.partial) line(s.pts.slice(-2), { "stroke-dasharray": "2 5" });
     const last = [...s.pts].reverse().find((p) => p[1] != null);
-    if (last) svg.appendChild(svgEl("circle", { cx: X(last[0]), cy: Y(last[1]), r: 4, fill: s.color, stroke: css("--surface"), "stroke-width": 2 }));
+    if (last) svg.appendChild(svgEl("circle", { cx: X(last[0]), cy: Y(last[1]), r: 4, fill: o.partial ? css("--surface") : s.color, stroke: o.partial ? s.color : css("--surface"), "stroke-width": 2 }));
   }
   const cross = svgEl("line", { y1: m.t, y2: H - m.b, class: "cross", visibility: "hidden" });
   svg.appendChild(cross);
@@ -1196,7 +1225,7 @@ function lineChart(host, series, o) {
       const p = s.pts[bi];
       if (!p || p[1] == null) { dots[k].setAttribute("visibility", "hidden"); return; }
       dots[k].setAttribute("cx", X(p[0])); dots[k].setAttribute("cy", Y(p[1])); dots[k].setAttribute("visibility", "visible");
-      rows.push({ name: s.name, color: s.color, line: true, value: (s.fmt || o.vfmt || ((v) => fmtUSD(v, { sign: true })))(p[1]) });
+      rows.push({ name: s.name, color: s.color, line: true, value: (s.fmt || o.vfmt || ((v) => fmtUSD(v, { sign: true })))(p[1], p) });
     });
     showTip(evt, (o.xfmt || dtET)(xs[bi]), rows);
   }
@@ -1462,6 +1491,97 @@ function renderSummary() {
   const lp = c[c.length - 1] || [0, 0, 0];
   $("curveLegend").innerHTML = series.map((s, i) => '<span><i class="keyline" style="background:' + s.color + '"></i>' + esc(s.name) + " <b>" + (i < 2 && na ? "n/a" : fmtUSD(i === 0 ? lp[1] + lp[2] : i === 1 ? lp[2] : lp[1], { sign: i < 2 })) + "</b></span>").join("");
   lineChart($("curve"), series, { height: 250, x0: w.start, x1: w.end, xticks: timeTicks, label: "Cumulative net, trading P&L and modeled rewards" });
+}
+
+/* ======================= by day ======================= */
+// Jack 2026-12-27: "a time series chart showing: rewards, trading PnL, net PnL on
+// a per day basis; % share of quoted markets, quoted events, and kalshi-wide
+// incentive rewards. These can be on the last 7D, 30D and the since inception tabs."
+const BYDAY = ["7d", "30d", "all"];
+function noonOf(iso) { return Date.parse(iso + "T17:00:00Z") / 1000; }      // the middle of an ET day, near enough
+// The window's ET days, oldest first: the History section's rows, and before them
+// the steps of the since-inception curve, which has a point at each day's end.
+// `began` is the day the position log started, part-way through: its trading P&L
+// is in the since-inception total but is not a day's, so it is not drawn.
+function byDayRows() {
+  const hs = D.history || [], from = win().start, rows = [];
+  let began = null;
+  if (W === "all" && hs.length) {
+    const c = D.curves.all || [];
+    for (let i = 1; i < c.length; i++) {
+      const iso = fdEt(c[i][0] - 43200).iso;
+      if (iso >= hs[0].d) break;
+      const pnl = c[i][2] - c[i - 1][2];
+      if (!began && c[i][2]) began = { d: iso, pnl };
+      rows.push({ d: iso, rew: c[i][1] - c[i - 1][1], pnl: began && iso > began.d ? pnl : null });
+    }
+  }
+  for (const r of hs) if (noonOf(r.d) >= from) rows.push({ d: r.d, rew: r.rew, pnl: r.pnl == null ? null : r.pnl });
+  return { rows, began };
+}
+function dayTicks(host, rows) {        // day labels that fit the width, counted back from the last day
+  const every = Math.max(1, Math.ceil(rows.length / Math.max(2, Math.floor((Math.max(host.clientWidth || 600, 280) - 68) / 62))));
+  return () => rows.filter((r, i) => (rows.length - 1 - i) % every === 0).map((r) => ({ v: noonOf(r.d), label: isoShort(r.d) }));
+}
+function keyVal(s, v) { return '<span><i class="keyline" style="background:' + s.color + '"></i>' + esc(s.name) + " <b>" + v + "</b></span>"; }
+function renderByDay() {
+  delete WAITING.byday;
+  $("byday").hidden = BYDAY.indexOf(W) < 0;
+  if ($("byday").hidden) return;
+  const { rows, began } = byDayRows();
+  const host = $("bydMoney"), last = rows[rows.length - 1];
+  const live = !!last && last.d === fdEt(D.generated).iso;
+  // the averages: full days that have a trading P&L, the same days for all three, so net is the other two's sum
+  const whole = rows.filter((r) => r.pnl != null && !(live && r === last));
+  const thin = rows.length > 45 ? 1.5 : 2;
+  const mean = (f) => whole.length ? whole.reduce((t, r) => t + f(r), 0) / whole.length : null;
+  const series = [
+    { name: "Net", color: css("--s-net"), f: (r) => r.pnl == null ? null : r.rew + r.pnl, sign: true, width: thin + 0.5 },
+    { name: "Trading P&L", color: css("--s-trade"), f: (r) => r.pnl, sign: true, width: thin },
+    { name: "Modeled rewards", color: css("--s-rew"), f: (r) => r.rew, width: thin },
+  ];
+  for (const s of series) { s.pts = rows.map((r) => [noonOf(r.d), s.f(r)]); s.fmt = (v) => fmtUSD(v, { sign: s.sign }); }
+  $("bydTitle").textContent = "Per day · average of " + whole.length + " full days" + (began && whole.length ? " since " + isoShort(whole[0].d) : "");
+  $("bydLegend").innerHTML = series.map((s) => keyVal(s, fmtUSD(mean(s.f), { sign: s.sign, dp: 0 }))).join("");
+  const isoAt = {};
+  rows.forEach((r) => { isoAt[noonOf(r.d)] = r.d; });
+  lineChart(host, series, { height: 290, partial: live, xticks: dayTicks(host, rows), xfmt: (x) => day(isoAt[x]) + (live && isoAt[x] === last.d ? ", so far" : ""),
+    label: "Net, trading P&L and modeled rewards per ET day" });
+  $("bydNote").textContent = "ET days." + (live ? " Dotted: today so far, not in the averages." : "") +
+    (began && whole.length ? " Trading and net start " + isoShort(whole[0].d) + ": the position log began part-way through " + isoShort(began.d) + ", and that day's " +
+      fmtUSD(began.pnl, { sign: true, dp: 0 }) + " is in the total above but not drawn." : "");
+  renderShares();
+}
+function renderShares() {
+  const wait = LITE && !hasPart("base");
+  if (wait) WAITING.byday = 1;
+  const sh = D.shares, note = $("shrNote"), at = {};
+  ((sh && sh.f) || []).forEach((k, i) => { at[k] = i; });
+  const days = sh ? Object.keys(sh.d).sort().filter((d) => noonOf(d) >= win().start) : [];
+  $("shrBody").hidden = !days.length;
+  if (!days.length) {
+    note.textContent = wait ? "Loading…" : LITE ? "No share figures in this build: Kalshi's program list or the saved days could not be read."
+      : "Only the tailnet page has these: they are worked out when its copy is made.";
+    return;
+  }
+  const rows = days.map((d) => ({ d, v: sh.d[d] })), isoAt = {};
+  rows.forEach((r) => { isoAt[noonOf(r.d)] = r.d; });
+  const mk = (name, color, a, b, dp, f) => {
+    const sum = (k) => rows.reduce((t, r) => t + r.v[at[k]], 0);
+    return { name, color, width: rows.length > 45 ? 1.5 : 2, all: fmtPct(sum(a) / sum(b), dp),
+      pts: rows.map((r) => [noonOf(r.d), r.v[at[b]] ? r.v[at[a]] / r.v[at[b]] : null, r.v[at[a]], r.v[at[b]]]),
+      fmt: (v, p) => fmtPct(v, dp) + " · " + f(p[2]) + " of " + f(p[3]) };
+  };
+  const quoted = [mk("Events", css("--s-evs"), "evs", "of_evs", 0, fmtNum), mk("Markets", css("--s-mkts"), "mkts", "of_mkts", 0, fmtNum)];
+  const pool = [mk("Our modeled rewards", css("--s-rew"), "rew", "pool", 1, (v) => fmtUSD(v, { dp: 0 }))];
+  $("shrLegend1").innerHTML = quoted.map((s) => keyVal(s, s.all)).join("");
+  $("shrLegend2").innerHTML = pool.map((s) => keyVal(s, s.all)).join("");
+  const draw = (id, series, height, dp, label) => lineChart($(id), series,
+    { height, xticks: dayTicks($(id), rows), xfmt: (x) => day(isoAt[x]), yfmt: (v) => fmtPct(v, dp), label });
+  draw("shrQuoted", quoted, 150, 0, "Share of Kalshi's incentive-paying events and markets the bot quoted, per ET day");
+  draw("shrPool", pool, 120, 1, "The bot's modeled rewards as a share of Kalshi's liquidity incentive pool, per ET day");
+  note.textContent = "Of every market and event a Kalshi liquidity program paid that ET day, those the bot earned modeled rewards on; and those rewards as a share of all the programs' dollars that day. " +
+    "The figures beside the names are for all the days shown. Through " + isoShort(days[days.length - 1]) + ": a day is added the next morning, once Kalshi's program list is read.";
 }
 
 /* ======================= attention ======================= */
@@ -3862,7 +3982,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ======================= wiring ======================= */
-const DRAW = { drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark,
+const DRAW = { byday: renderByDay, drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark,
   opps: renderOpps, risk: renderRisk, fillday: renderFillDay, fills: renderFills, history: renderHistory, health: renderHealth };
 function renderAll() {
   aggregate();
@@ -3896,7 +4016,7 @@ if (!D) {
   let qt = null;
   $("q").addEventListener("input", (e) => { clearTimeout(qt); qt = setTimeout(() => { Q = e.target.value.trim().toLowerCase(); for (const k in TSTATE) if (TSTATE[k] && TSTATE[k].limit) TSTATE[k].limit = Math.max(TSTATE[k].limit, 25); renderAll(); }, 160); });
   let rt = null;
-  addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderSummary(); renderDriverCharts(); renderCash(); renderFillDay(); renderHistory(); }, 200); });
+  addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderSummary(); renderByDay(); renderDriverCharts(); renderCash(); renderFillDay(); renderHistory(); }, 200); });
   // nav highlight
   const links = [...document.querySelectorAll("#nav a")];
   const secs = links.map((a) => document.querySelector(a.getAttribute("href")));

@@ -40,6 +40,9 @@ The detail (the page fetches a part when a view needs it):
     s<n>         one family's per-day rewards and trading by event and market
                  (the last 7 / 30 day columns of an open family)
 
+One thing the full page does not carry is worked out here: the bot's share of
+Kalshi's incentive programs per day (imm_share_days.py), which travels in base.
+
 imm_dashboard_serve.py sends the newest build's page to the tailnet, and the
 parts by build, so a page never mixes two builds. The full page stays as it
 was: one file that needs no server.
@@ -70,7 +73,7 @@ WIN_PART = {"yesterday": "wy", "24h": "w24", "7d": "w7", "h3": "wm", "h1": "wm",
 EVENT_KEYS = ("ser", "fam", "grp")          # a market's own only where they differ from its event's
 BG = ("base", "wy", "w24", "w7", "wm", "fills", "cash", "more")
 # the page's top-level data by the part that brings it; a key not here stays on the first screen
-TOP = {"base": ("changes", "fcurves", "realize", "struct_cover"), "fills": ("fday",), "cash": ("cash",),
+TOP = {"base": ("changes", "fcurves", "realize", "struct_cover", "shares"), "fills": ("fday",), "cash": ("cash",),
        "more": ("evq", "dark", "opp", "sizes")}
 # the summary's sums over the window's rows, as the template's addM makes them
 SUMS = ("rew", "pnl", "net", "real", "du", "fills", "cts", "usd", "mk", "mk_n", "mk_cts", "fe", "fe_cts", "mt", "mt_cts", "rest")
@@ -463,11 +466,18 @@ def write_light(model: dict, dash_dir: str, shell: Shell) -> dict:
 def main(argv) -> int:
     """imm_dashboard_light.py PAGE: write PAGE's light copy beside it."""
     import imm_dashboard                            # its fast-cores switch
+    import imm_share_days
     from imm_dashboard_serve import read_shared
     t0 = time.time()
     imm_dashboard.fast_cores()
     page = os.path.abspath(argv[0])
+    shares = None
+    try:                                            # before the page is in memory: the program list is 90 MB
+        shares = imm_share_days.share_days(os.path.dirname(page))
+    except Exception as e:                          # the page says so; the rest of it goes out
+        print(f"! no share of Kalshi's programs: {type(e).__name__}: {e}")
     model, shell = open_page(read_shared(page).decode("utf-8"))
+    model["shares"] = shares
     r = write_light(model, os.path.dirname(page), shell)
     print(f"light copy {r['build']}: first screen {r['page'] / 1e3:.0f} KB gzip, {r['bg'] / 1e3:.0f} KB after it, "
           f"{r['parts']} parts, {r['total'] / 1e6:.1f} MB in all, in {time.time() - t0:.1f}s")

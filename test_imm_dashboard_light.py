@@ -364,6 +364,19 @@ class Write(unittest.TestCase):
         self.assertIn("light copy " + str(GEN), out.call_args[0][0])
         self.assertEqual(L.current(self.d, self.full), str(GEN))
 
+    def test_kalshis_share_goes_out_with_base_and_never_stops_the_page(self):
+        with open(self.full, "w", encoding="utf-8") as f:
+            f.write(D.render(model()))
+        sh = {"f": ["mkts"], "asof": 1, "d": {"2026-12-25": [1]}}
+        for got, want in ({"return_value": sh}, sh), ({"side_effect": OSError("no list")}, None):
+            with mock.patch("builtins.print") as out, mock.patch.object(D, "fast_cores"), \
+                    mock.patch("imm_share_days.share_days", **got):
+                self.assertEqual(L.main([self.full]), 0)
+            with gzip.open(os.path.join(self.d, L.LIGHT_DIR, str(GEN), "base.json.gz")) as f:
+                self.assertEqual(json.load(f)["top"]["shares"], want)
+            said = [c[0][0] for c in out.call_args_list]
+            self.assertEqual(any("no share of Kalshi's programs: OSError: no list" in s for s in said), want is None)
+
     def test_the_real_template_takes_the_light_data(self):
         m = model()
         m["fills"][0]["note"] = "</script>"
