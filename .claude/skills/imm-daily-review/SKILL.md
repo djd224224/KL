@@ -475,7 +475,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **Convergence** (the mid moving toward the model over the day) is the early signal while settlements accumulate. A slope near zero or negative for a week means the market ignores the model, or knows better.
 - **"accumulating" is the honest state for weeks.** Daily families (weekend rain, crypto and FX events) settle fastest; monthly ones take a month. Never call a model on fewer than 8 settled events.
 - **The raw-shaped fair files:** ten are priced by the bot's own functions since 0f537e1: Carbon Arc, Vercel (the model, not the blend), OpenRouter tokens and share, the KXRAIN dailies, the temperature dailies and periods, YouTube #1 and weekly. See IMM_LOGGING.md, "The bot's view".
-  - Still raw only, in `fair_raw_*.jsonl.gz`: datacenter (a count gate, no fair), gasbuddy (retired), Carbon Arc's array shadow, and the per-city rain dailies.
+  - Still raw only, in `fair_raw_*.jsonl.gz`: gasbuddy (retired), Carbon Arc's array shadow, and the per-city rain dailies.
   - A `bot view <family> FAILED` line in the fair-marks task log means that family went unmarked. It is P2 (kind `ops`) the first day, P1 if it persists.
 - **The snapshotter stale or never run** (the section's first line) is P1 (kind `ops`): no model history accrues while it is down.
 

@@ -5507,15 +5507,24 @@ licensing agreement"; keep the pace polite):
   the page's MW stats: live / planned / pipeline / built-out) on the first
   read of a UTC day and whenever the count or breakdown changes. That log is
   the growth history the year-end fair value will be fitted from.
+- FAIR VALUE since 2026-12-26 (Jack: "Build fair for data centers"): the same
+  thread prices every open strike as the chance the count TOUCHES it by the
+  period's end (Kalshi settles on the highest figure shown), off the state's
+  growth since spring 2025 (datacenter_history.json). datacenter_fair.py's
+  docstring has the model, its backtest and its limits. Gate "dc-fair"
+  (dc_fair_gate, through fair_file_gate): a side whose touch is over
+  IMM_DC_PRICE_TOL_CENTS (15) past the fair is held at fair +/- 15c; a strike
+  with no price stands aside, in selection too ("dc_no_price"); in a period's
+  last IMM_DC_PRICE_MIN_DAYS (14) the count gate below works alone. Kalshi's
+  strikes are re-listed every IMM_DC_MARKETS_REFRESH_SECS (900). Off =
+  IMM_DC_PRICE_ENABLE=0.
 - Refresher thread "dc-count" every IMM_DC_REFRESH_SECS (180), states
   IMM_DC_STATES (the nine) + any state with a live program.
 - Gate (dc_gate_reason, guard "dc_count"): stand aside with no read or one
   older than IMM_DC_TTL_SECS (900, fail closed); for IMM_DC_HOLD_SECS (900)
   after the state's count changes; and once count >= strike ("dc_decided",
   also a _screen reason so it never takes one of the event's 3 slots, as are
-  dc_no_read / dc_stale). NO fair-value band yet: with no growth history any
-  fair would be a guess, and the 10/1 gas review found a guessed fair worse
-  than the market's own price. Kill switch IMM_DC_GATE_ENABLE=0 (the family
+  dc_no_read / dc_stale). Kill switch IMM_DC_GATE_ENABLE=0 (the family
   then quotes blind, as Pennsylvania did in the open-scan tier).
 - WATCH: startup line "dc-count gate: ...", "dc-count refresh: 9 states
   read", "dc-count change: TX 537 -> 538 ..." lines, stand-aside/resume lines.
