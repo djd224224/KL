@@ -12207,3 +12207,16 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **The launcher's comment** ("An offer under fair - 10c parks both sides too") is stale. Left as is: any launcher edit needs a launcher restart.
 - **Off:** `IMM_RAIN_MONTHLY_BUY_ONLY=0` in the launcher (parks both sides again).
 - **Tests:** test_incentive_mm `TestRainMonthlyGate.test_each_side_of_the_breach_has_its_own_switch`, `test_the_live_settings_in_the_cycle` (new); `test_the_20c_tolerance`, `test_a_band_breach_quotes_the_other_side_alone`, `test_sells_only_even_where_a_capped_bid_would_earn`, `test_the_estimate_counts_the_one_side_alone` (changed).
+
+## 2026-12-26 — The rewards Kalshi has paid are pulled every morning (Jack: "Yes", to "Should I set up the daily pull of real rewards?")
+
+- **What changed:** the 07:50 ET task (`KL imm program-history`, `imm_reward_recon.py --refresh-programs`, its command unchanged) now also reads `GET /portfolio/credit_history` into `reward_credits.csv` and rewrites `reward_calibration.json`. No statement paste is needed; `--statement` still works. By hand: `--pull-credits`, and `--report` for the calibration.
+- **What it trusts:** it asks from 7 days before the ledger's newest row and reads the list to its end. A page that fails, a repeated cursor, a row without an id, or a ledger row in those 7 days that Kalshi's list lacks: nothing is written, "credit pull FAILED" is logged and the run exits 1. The program refresh and the pull don't stop each other.
+- **What is a reward:** type `incentive`, status `applied`, reason "Liquidity / Volume Incentive for event X", dated in New York. Refunds, interest and one-off credits are left out and counted in the log. On the days both cover, the endpoint and the pasted ledger agree row for row.
+- **`recent` in the calibration:** the last 28 days of credits beside the periods they paid (`paid_units`, `recent_pay`), by series, with the events furthest apart. A period is paid the ET day after its last instant. A day's credits set beside the same day's accrual is wrong by the growth of the book between the two.
+- **Where it shows:** the daily review's section 1, "Paid against estimated", names the series $20 and 5% apart. A credit is the account's, so a series paid more can hold hand quotes or another bot's.
+- **Lighter reads:** the hourly estimate cache is decoded a day at a time, one read of a log serves both caches, and the daily job takes today's log from the digest's 07:10 read instead of reading it again beside the live bot (`read_to`).
+- **The stale-ledger email** fires past 3 days, not 30: it now means the pull is failing. It asks for nothing.
+- **Not the bot:** neither `incentive_mm.py` nor the launcher reads the ledger or the calibration. No restart.
+- **Off:** `IMM_RECON_CREDIT_PULL=0` in the task's command.
+- **Tests:** test_imm_reward_recon `TestCreditPull`, `TestRecentPay`, `TestCompressedCycleLogs` (4 new); test_imm_review `ScorecardTests` (2 new); test_imm_health_alert and test_payout_floor_watch (changed bars).

@@ -411,26 +411,22 @@ def save_state(d: dict) -> None:
 
 
 CREDITS_PATH = os.path.join(STATUS_DIR, "reward_credits.csv")
-# 8, not 3 (review R-261209-06; Jack 2026-12-10: "do the housekeeping"): the statement is
-# pasted about once a week, so at 3 the alert fired every Thursday to Saturday by design (twice in
-# the 5 days to 12/09) and meant nothing. At 8 it fired only when a whole week's paste was missed.
-# 30 since 2026-12-19 (review R-261209-06 again; Jack: "Do audit fix and change reward ledger
-# email"): he is not to be asked for the statement any more (12/18), so the email states the
-# ledger's age and what it means, asks for nothing, and waits until the ledger is a month old.
-CREDIT_STALE_DAYS = 30
+# 3 since 2026-12-26 (Jack: "Yes", to a daily pull of the rewards Kalshi has paid). The recon
+# reads them at 07:50 ET every day, and since 8/1 no two days in a row went without a credit, so a
+# ledger over 3 days behind means the pull is failing. It was 8, then 30, while the ledger grew
+# only when a rewards statement was pasted; he is not asked for one (12/18), and the email still
+# asks for nothing.
+CREDIT_STALE_DAYS = 3
 
 
 def check_credit_staleness(alerter, state: dict, now: str) -> None:
     """Alert when the reward-credit ledger stops being updated.
 
-    reward_credits.csv is the only record of money actually PAID — the whole
-    outcome side of a rent-collection strategy, ~$24k of realized value — and
-    Kalshi exposes no credits endpoint (8 paths checked 2026-08-03). It grows
-    only when a human opens the rewards UI and pastes the statement, and
-    nothing has ever detected when that stops: the digest and the calibration
-    quietly reconcile against an older ledger and the realization factor
-    drifts, with no visible failure. The human IS the archive job here, so
-    the archive job needs a monitor.
+    reward_credits.csv is the record of money actually PAID. The daily pull
+    (imm_reward_recon.pull_credits, task "KL imm program-history") fills it
+    from Kalshi's own credit list, and refuses to write on a read it can't
+    trust. Nothing else would show that it stopped: the digest and the
+    calibration would quietly reconcile against an older ledger.
 
     At most one email per day, and never raises — a health alerter must not
     die on a side check."""
@@ -456,14 +452,14 @@ def check_credit_staleness(alerter, state: dict, now: str) -> None:
         state["credit_alert_date"] = today.isoformat()
         log(f"! credit ledger {behind}d stale (latest {latest})")
         alerter.send_message(
-            f"The IMM reward-credit ledger is {behind} days old as of {now}. Nothing to do: "
-            f"this is how far back the last check against paid rewards goes.\n\n"
+            f"The daily pull of paid rewards is not getting through: the ledger is "
+            f"{behind} days old as of {now}. Nothing to do on your side.\n\n"
             f"  Latest credit in reward_credits.csv: {latest}\n"
-            f"  File: {CREDITS_PATH}\n\n"
-            f"Reward figures since then are the bot's own estimates. The factor "
-            f"that turns them into paid dollars (paid over estimated) still rests "
-            f"on credits up to that date, so the digest and the reward calibration "
-            f"may drift from what Kalshi pays. Quoting is not affected.\n",
+            f"  Why it stopped: the last 'credits:' or 'credit pull FAILED' line of\n"
+            f"  {os.path.join(STATUS_DIR, 'reward-recon-task.log')}\n"
+            f"  (task KL imm program-history, 07:50 ET)\n\n"
+            f"Reward figures since then are the bot's own estimates, not checked "
+            f"against what Kalshi paid. Quoting is not affected.\n",
             subject=f"IMM reward ledger {behind}d stale")
     except Exception as e:
         log(f"! credit staleness check failed ({e}); continuing")

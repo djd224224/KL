@@ -12,9 +12,9 @@ changes on the day it moves, and who decides what: the switch plan, PLAN below
 (the review's moat folder: private, so its $ figures stay off the public repo).
 
 FIVE CHECKS, once a day (task "KL payout-floor watch"):
-  credits    the recon's ledger (reward_credits.csv, filled from Jack's pasted rewards
-             statements): a LIQUIDITY credit under $1.00 is proof the new minimum is
-             live. Status "confirmed".
+  credits    the recon's ledger (reward_credits.csv, read from Kalshi's credit list
+             every morning since 2026-12-26): a LIQUIDITY credit under $1.00 is proof
+             the new minimum is live. Status "confirmed".
   spec       Kalshi's OpenAPI spec: a field added to IncentiveProgram or
              IncentiveSchedule, a new incentive / reward path, or wording about a
              payout minimum in them. Status "signal".
@@ -25,9 +25,8 @@ FIVE CHECKS, once a day (task "KL payout-floor watch"):
   notices    the exchange's public folder of filings and notices: a liquidity document
              posted after the 2026-12-15 amendment that brings the $0.01 minimum in, which
              takes effect "upon exchange notice", on or after 2026-12-31. "signal".
-Kalshi has no reward-credit endpoint (the deposits list's types are payment methods),
-so the credits check is only as fresh as the last pasted statement; the status file
-says how fresh.
+The credits check is as fresh as the ledger's last pull (imm_reward_recon.py, 07:50 ET;
+this runs at 09:20); the status file says how fresh.
 
 A new finding emails Jack once; the state is payout_floor_watch.json in the IMM's
 run-logs folder. payout_floor_status.json says "watching", "signal" or "confirmed" for
@@ -82,7 +81,7 @@ TIMEOUT = 30
 OLD_FLOOR = 1.00              # the exchange minimum to 2026-12 (37,816 liquidity credits, none under it)
 NEW_FLOOR = 0.01              # what Kalshi told Jack it becomes; the date is not known
 BLIND_AFTER = 3               # failed runs of one check in a row before the "blind" email
-LEDGER_STALE_DAYS = 10        # a ledger older than this: the credits check is only that fresh
+LEDGER_STALE_DAYS = 3         # a ledger older than this: the credits check is only that fresh
 SEND_TRIES = 3
 
 CHECKS = ("credits", "spec", "changelog", "programs", "notices")

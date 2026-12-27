@@ -259,11 +259,9 @@ def event_rows(client):
                        "events": len(resting_by_event)}
 
 
-# Rewards actually CREDITED by Kalshi. There is no credits endpoint (verified
-# 2026-08-03 across 8 paths), so the numbers come from the account statement
-# via `imm_reward_recon.py --statement <paste>`, which keeps a permanent
-# per-credit ledger and writes reward_calibration.json. The env vars below are
-# a manual fallback for when the ledger has not been refreshed.
+# Rewards actually CREDITED by Kalshi. imm_reward_recon.pull_credits reads
+# them at 07:50 ET every day (since 2026-12-26; pasted statements before) into
+# a permanent per-credit ledger, and writes reward_calibration.json from it.
 #
 # 2026-08-04: the first COMPLETE statement was reconciled and it retired a
 # large piece of folklore. Every credit this account has ever received is in
@@ -579,7 +577,7 @@ def _calibration_caveat_text():
     validated, _unval, pa = calibration_status()
     if not validated:
         return ["  (REWARD is the bot estimate — no credit ledger yet; run "
-                "imm_reward_recon.py --statement)"]
+                "imm_reward_recon.py --pull-credits --report)"]
     out = ["  REWARD accuracy — measured per family against real credits, not "
            "assumed. Only families whose programs have SETTLED and PAID can be",
            "  checked at all, so this is a statement about part of the column, "
@@ -597,7 +595,7 @@ def _calibration_caveat_html():
     if not validated:
         return ('<div style="color:#b8860b;font-size:12px;margin-top:4px">'
                 'REWARD is the bot estimate — no credit ledger yet; run '
-                '<code>imm_reward_recon.py --statement</code>.</div>')
+                '<code>imm_reward_recon.py --pull-credits --report</code>.</div>')
     rows = "".join(
         "<li><b>{}</b> — {:.3f}x ({} settled events, ${:,.2f} credited)</li>"
         .format(n, f, e, c) for n, f, e, c in validated)

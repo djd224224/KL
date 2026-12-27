@@ -1131,7 +1131,7 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
     cr = (ev.get("scorecard") or {}).get("credits") or {}
     if cr.get("age_days") is not None:
         a = int(rv._f(cr["age_days"]))
-        out.append((f"Rewards statement {a}d old", "green" if a <= 4 else ("amber" if a <= 10 else "red")))
+        out.append((f"Paid rewards {a}d old", "green" if a <= 2 else ("amber" if a <= 4 else "red")))
     w = ((ev.get("self") or {}).get("watches")) or {}
     if w.get("active"):
         nf = len(w.get("firing") or []) + len(w.get("errors") or [])

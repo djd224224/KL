@@ -7,7 +7,8 @@ The facts the runbook (`SKILL.md`) leans on. Sourced from the 11/25 survey of th
 - **Rewards (MODELLED).** The bot's estimator integrated over the window: est_frac x pool_per_day over each gap between full cycles (gaps capped at 900 s). It is before Kalshi's $1-per-market-per-period floor. It equals `imm_reward_recon._scan_cycle_log` and is the dashboard's number.
 - **Credits (MEASURED).**
   - Kalshi's actual payouts, per market per program period, with a hard $1.00 floor. They land 1-2 days after the period ends.
-  - There is no API: Jack pastes the rewards page and `imm_reward_recon.py --statement` writes `reward_credits.csv`.
+  - `imm_reward_recon.py` reads them from Kalshi's credit list at 07:50 ET every day into `reward_credits.csv` (since 12/26; Jack: "Yes"). Never ask him for a statement.
+  - Section 1's "Paid against estimated" line sets the last 28 days of credits beside the periods they paid, and names the series far apart. A series whose estimate runs high (paid under it) earns less than every modelled figure for it says: discount those figures by its ratio. A credit is the account's, so a series paid MORE can hold hand quotes or another bot's.
   - Paid/est was 1.118 overall at the 11/18 statement (earnings mentions 1.11, gas 1.02, other 1.07, other mentions 1.37, rain 1.02, hourly temp 0.99).
 - **Trading (MEASURED).**
   - Mark-to-market on the bot's own book: realized P&L plus the change in unrealized, with exits valued at Kalshi's settlement. It ties to Kalshi's own records to the cent (`imm_dashboard_verify.py`).
@@ -271,5 +272,5 @@ Calibrate: each day's top predictions are logged, and when those events get quot
 | `python imm_feed_audit.py` | the excluded-but-paying sweep; for any selection bug, sweep the class |
 | `send_portfolio_digest.imm_advice` | the 7:00 email's per-family SHRINK / PAUSE / KEEP calls; compare, don't duplicate |
 | `imm_risk_controls.py` | each control TRIPPED / BINDING / CLOSE / SLACK vs its usual level |
-| `imm_reward_recon.py` | the reference reward maths; `--statement` ingests Jack's paste |
+| `imm_reward_recon.py` | the reference reward maths; `--pull-credits` reads what Kalshi paid (daily, 07:50 ET) |
 | Monitor `build_report(day)` functions | toxic halts, lone-ref, join wait, bol, comp lead, rt-settled, cheap. They save their stores, so call them only in apply mode |

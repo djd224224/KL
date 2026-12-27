@@ -1246,12 +1246,11 @@ def build_report(now_utc):
         cum_rows.append(tot_row)
     cum_since = hist["first_day"] or "—"
     today_et = now_utc.astimezone(imm.ET).date()
-    # AS-OF STAMP for the credited columns. reward_credits.csv is a hand-run
-    # statement paste (imm_reward_recon.py --statement; no scheduled task), so
-    # it runs days behind by construction. Without this stamp a CREDITED$ of
-    # 0.00 is indistinguishable from "this event earned nothing" when it
-    # really means "the period has not paid, or the ledger has not been
-    # pasted". The digest guards the same trap with LEDGER_STALE_DAYS.
+    # AS-OF STAMP for the credited columns. reward_credits.csv is pulled from
+    # Kalshi at 07:50 ET every day (imm_reward_recon.pull_credits). Without
+    # this stamp a CREDITED$ of 0.00 is indistinguishable from "this event
+    # earned nothing" when it really means "the period has not paid, or the
+    # pull is failing". The digest guards the same trap with LEDGER_STALE_DAYS.
     cred_through = max((d for d, _e, _a in ledger), default="")
     try:
         cred_lag = (today_et - datetime.strptime(cred_through,
@@ -1352,8 +1351,8 @@ def build_report(now_utc):
     L.append(f"Kalshi-credited on opportunistic events to date: "
              f"${cred_life:,.2f} (actual money; lands 1-2d after each period "
              f"ends; {cred_asof})."
-             + ("  LEDGER STALE — paste a fresh statement through "
-                "imm_reward_recon.py --statement; every CREDITED figure "
+             + ("  LEDGER STALE — the 07:50 ET pull is failing "
+                "(reward-recon-task.log); every CREDITED figure "
                 "above is a floor until then." if cred_stale else ""))
     L.append("")
     L.append("QUOTED = markets the tier is quoting now; HELD = markets it "
@@ -1439,8 +1438,8 @@ def build_report(now_utc):
              f'{cred_asof})</span></div>')
     if cred_stale:
         h.append('<div style="color:#b00;font-size:12px;margin-top:2px">'
-                 '<b>LEDGER STALE</b> &mdash; paste a fresh statement through '
-                 '<code>imm_reward_recon.py --statement</code>; every CREDITED '
+                 '<b>LEDGER STALE</b> &mdash; the 07:50 ET pull is failing '
+                 '(<code>reward-recon-task.log</code>); every CREDITED '
                  'figure above is a floor until then.</div>')
     h.append('<div style="color:#999;font-size:11px;margin-top:10px">'
              'QUOTED = markets the tier is quoting now; HELD = markets it '

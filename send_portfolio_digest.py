@@ -57,7 +57,8 @@ The headline also carries, in parentheses, an ESTIMATE of the value once the
 liquidity rewards already earned are paid out (imm_reward_recon.
 unpaid_estimate: accrual in program periods still running or ended since
 midnight ET yesterday, $1 floor per market per period, x each family's
-paid/modelled ratio). Kalshi has no credits endpoint, so it is a model.
+paid/modelled ratio). Kalshi lists a reward only once it is paid, so it is
+a model.
 Under it, the TOTAL PROFIT (since 2026-10-04): the account value less every
 dollar deposited plus every dollar withdrawn since the account opened
 (fetch_transfers: /portfolio/deposits and /portfolio/withdrawals, read in

@@ -147,6 +147,31 @@ class ScorecardTests(Base):
         self.assertEqual(sc["credits"]["age_days"], 7)
         self.assertAlmostEqual(sc["credits"]["last7_credited"], 5.0)
 
+    def test_paid_against_estimated_names_the_series_far_apart(self):
+        ser = {"KXLOW": (900.0, 1000.0), "KXHIGH": (90.0, 6.0), "KXNEAR": (980.0, 1000.0),
+               "KXSMALL": (1.0, 15.0), "KXBIG": (1030.0, 1000.0)}
+        self.write("reward_calibration.json", json.dumps({
+            "realization_factor": 1.02, "ledger_through": "2026-11-18", "recent": {
+                "from": "2026-10-22", "to": "2026-11-18", "days": 28, "paid": 3001.0, "est": 3021.0,
+                "ratio": 0.9934,
+                "series": {k: {"paid": p, "est": e, "n_paid": 1, "n_est": 1} for k, (p, e) in ser.items()}}}))
+        sc = rv.sec_scorecard(DAY)
+        less, more = rv.paid_gaps(sc["calibration"]["recent"])
+        self.assertEqual([r[0] for r in less], ["KXLOW"])       # KXNEAR is 2% off, KXSMALL $14
+        self.assertEqual([r[0] for r in more], ["KXHIGH"])      # KXBIG is 3% over
+        out = []
+        rv._ev_scorecard({"day": DAY.isoformat(), "scorecard": sc}, out.append)
+        line = next(x for x in out if x.startswith("Paid [M] against"))
+        self.assertIn("$3,001.00 / $3,021.00 = 0.993", line)
+        self.assertIn("ran high: KXLOW $900.00 / $1,000.00.", line)
+        self.assertIn("more than estimated: KXHIGH $90.00 / $6.00 ", line)
+
+    def test_a_calibration_from_before_the_daily_pull_adds_no_line(self):
+        self.write("reward_calibration.json", json.dumps({"realization_factor": 1.02}))
+        out = []
+        rv._ev_scorecard({"day": DAY.isoformat(), "scorecard": rv.sec_scorecard(DAY)}, out.append)
+        self.assertFalse([x for x in out if x.startswith("Paid [M] against")])
+
     def test_not_ok_days_are_left_out_of_windows(self):
         self.archive(DAY - timedelta(days=3), {"KXAAA-1-T1": _row(rew=999)}, ok=False)
         sc = rv.sec_scorecard(DAY)

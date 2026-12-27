@@ -3,8 +3,17 @@
 imm_reward_recon.py — reconcile incentive_mm's reward ESTIMATE against the
 liquidity incentives Kalshi actually CREDITED.
 
-Kalshi exposes no credits endpoint (verified 2026-08-03 across 8 paths), so the
-credit side comes from the account statement. Since 2026-10-15 the UI lists
+THE CREDIT SIDE IS READ FROM KALSHI every morning (Jack 2026-12-26: "Yes" to
+"Should I set up the daily pull of real rewards?"). GET
+/portfolio/credit_history (signed) lists every reward the account was paid.
+pull_credits() reads the last week of it and merges the new ones into the
+ledger; the 07:50 ET task ("KL imm program-history", --refresh-programs) does
+that after the program refresh, then rewrites the calibration. Checked against
+the pasted statements on 12/26: all 37,819 credits to 12/06 match, row for row.
+Off: IMM_RECON_CREDIT_PULL=0.
+
+THE FALLBACK is the account statement, the only source until 12/26 (no credits
+endpoint existed on 2026-08-03, 8 paths tried). Since 2026-10-15 the UI lists
 rewards in a paginated dialog with event titles, not tickers, so select-all +
 paste no longer works. Instead, open kalshi.com/incentives in Chrome and run
 run-logs/incentive-mm/report_tools/kalshi_rewards_export.js, or its bookmarklet
@@ -18,8 +27,8 @@ lines per credit, for --statement:
     Liquidity
 
 Credits are appended to a permanent ledger (reward_credits.csv) so each new
-statement only has to overlap the last one; re-pasting the same rows is a
-no-op. The estimate side is rebuilt from the bot's own cycle logs, whose rows
+pull or statement only has to overlap the last one; reading the same rows
+again is a no-op. The estimate side is rebuilt from the bot's own cycle logs, whose rows
 carry the two terms of the accrual integral (est_frac and pool_per_day) at
 every full cycle, so a market's estimated reward is reproduced exactly rather
 than trusted from a running counter.
@@ -53,16 +62,24 @@ no program metadata keeps the lifetime test. IMM_RECON_FLOOR_PER_PERIOD=0
 restores the lifetime test everywhere.
 
 "Settled" is judged against the LEDGER as well as the clock (2026-10-02):
-credits exist only as pasted, so a program that ended after the last
-statement reads $0 credited however Kalshi has paid it. An event enters the
+the ledger holds nothing past its last pull, so a program that ended after
+it reads $0 credited however Kalshi has paid it. An event enters the
 calibration only once its program ended IMM_RECON_CREDIT_LAG_DAYS (default
 1) days before the ledger's latest credit_date (ET dates); later ones wait
-for the next statement.
+for the next pull.
+
+PAID AGAINST ESTIMATED, PERIOD BY PERIOD (2026-12-26): the calibration's
+`recent` block. Kalshi pays a period the ET morning after its last day (877 of
+902 events with one period end, 11/24-12/26), so each day's credits are held
+against the periods that ended the day before. A day's pay beside the same
+day's accrual mixes in periods still running.
 
 Usage:
+    python imm_reward_recon.py --refresh-programs   # the daily job: the programs, then
+                                                    # the credits and the calibration
+    python imm_reward_recon.py --pull-credits       # the credits only
     python imm_reward_recon.py --statement "C:/Users/jackd/Downloads/10.15.26.txt"
     python imm_reward_recon.py --report
-    python imm_reward_recon.py --report --refresh-programs   # paid_out/periods
     python imm_reward_recon.py --report --since 2026-08-01T19:13
 """
 
@@ -100,6 +117,9 @@ HOURLY_MAX_DATE = None
 # Per-market floor detail from the last reconcile(): ticker -> {"total",
 # "paid", "periods" [accrual per period], "outside", "paid_periods"}.
 LAST_FLOOR_DETAIL = {}
+# What the last reconcile() expects Kalshi to have paid inside recent_window():
+# (event, pay date) -> [estimate, market-periods], recent_pay's estimate side.
+LAST_DUE = {}
 
 # The bot's first live day. Credits dated before this cannot be IMM's, and the
 # digest must not count them (Jack 2026-08-04).
@@ -113,6 +133,16 @@ AMENDMENT_CUTOVER = "2026-08-01T19:13"
 # A period the $0.01 minimum covers (payout_floor.py, dormant until Kalshi's
 # date is set) is floored by the Reward Day instead: payout_floor.pay_units.
 PAYOUT_FLOOR = 1.00
+
+# The daily pull (pull_credits). 0 = the ledger grows only by --statement.
+CREDIT_PULL = os.environ.get("IMM_RECON_CREDIT_PULL", "1") != "0"
+CREDIT_PULL_OVERLAP_DAYS = 7      # re-read this far behind the ledger's last date
+CREDIT_PULL_LIMIT = 1000          # Kalshi's page maximum
+CREDIT_PULL_MAX_PAGES = 500       # 10x the whole history on 12/26 (49 pages)
+CREDIT_REASON_RE = re.compile(
+    r"^(Liquidity|Volume) Incentive for (?:event|market)\s+(\S+)\s*$")
+# Days of credits the calibration's `recent` block covers (4 whole weeks)
+RECENT_DAYS = 28
 
 TITLE_RE = re.compile(r"^(?:Liquidity|Volume) Incentive for (?:event|market)\s+(.+?)\s*$")
 DATE_RE = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2}),\s+(\d{4})$")
@@ -297,8 +327,166 @@ def write_ledger(rows):
 
 
 # ----------------------------------------------------------------------------
+# The credits, read from Kalshi
+# ----------------------------------------------------------------------------
+
+class CreditPullError(RuntimeError):
+    """The pull could not be trusted: the ledger is left as it was."""
+
+
+def _et_zone():
+    import pytz
+    return pytz.timezone("America/New_York")
+
+
+def fetch_credits(min_ts=None, get=None):
+    """Every row of GET /portfolio/credit_history from `min_ts` (epoch seconds,
+    inclusive) on, read to the end of the list. The list runs newest first, so
+    a read that stops early would leave a hole behind the newest credits that
+    no later pull looks for: a page that fails, the page guard, a repeated
+    cursor or a row with no id raises, and nothing is merged."""
+    if get is None:
+        import kalshi_reads
+        get = kalshi_reads.kalshi_get
+    rows, seen, cursors, cursor = [], set(), set(), None
+    for _page in range(CREDIT_PULL_MAX_PAGES):
+        params = {"limit": CREDIT_PULL_LIMIT}
+        if min_ts is not None:
+            params["min_ts"] = int(min_ts)
+        if cursor:
+            params["cursor"] = cursor
+        js = get("/portfolio/credit_history", params)
+        page = js.get("credits") if isinstance(js, dict) else None
+        if not isinstance(page, list):
+            raise CreditPullError(f"credit_history: no `credits` list in the answer ({str(js)[:120]})")
+        for r in page:
+            cid = r.get("credit_id")
+            if not cid:
+                raise CreditPullError(f"credit_history: a credit without an id ({str(r)[:120]})")
+            if cid not in seen:          # a row that slid onto the next page
+                seen.add(cid)
+                rows.append(r)
+        cursor = js.get("cursor")
+        if not cursor:
+            return rows
+        if cursor in cursors:
+            raise CreditPullError("credit_history: the cursor repeated")
+        cursors.add(cursor)
+    raise CreditPullError(f"credit_history: still going after {CREDIT_PULL_MAX_PAGES} pages")
+
+
+def credit_rows(credits):
+    """(ledger rows, Counter of what was left out and why) from the API's
+    credits. The ledger holds rewards PAID: type `incentive`, status `applied`,
+    dated in New York as the statement dates them (31 of 37,819 differ in UTC).
+    Refunds, interest and one-off credits are not rewards."""
+    et = _et_zone()
+    rows, left = [], Counter()
+    for r in credits:
+        if r.get("type") != "incentive":
+            left[f"type {r.get('type')}"] += 1
+            continue
+        if r.get("status") != "applied":
+            left[f"incentive, status {r.get('status')}"] += 1
+            continue
+        m = CREDIT_REASON_RE.match(r.get("reason") or "")
+        if not m:
+            left[f"incentive, reason not a reward's: {str(r.get('reason'))[:60]}"] += 1
+            continue
+        t = datetime.fromisoformat(str(r["created_time"]).replace("Z", "+00:00"))
+        rows.append((t.astimezone(et).date().isoformat(), m.group(2),
+                     float(r["amount_dollars"]), m.group(1)))
+    return rows, left
+
+
+def pull_credits(get=None):
+    """Read the credits since CREDIT_PULL_OVERLAP_DAYS before the ledger's last
+    date (the whole history for an empty ledger) and merge them in. Returns the
+    count added.
+
+    THE OVERLAP IS THE CHECK: every ledger row on a day the pull covers must be
+    among the rows Kalshi returned. One that is not means the two no longer
+    describe a credit the same way (its date, its amount, its title), and
+    merging would count that money twice: CreditPullError, nothing written."""
+    ledger = load_ledger()
+    since, min_ts = None, None
+    if ledger:
+        day = (datetime.strptime(max(r[0] for r in ledger), "%Y-%m-%d")
+               - timedelta(days=CREDIT_PULL_OVERLAP_DAYS))
+        min_ts = _et_zone().localize(day).timestamp()
+        since = day.date().isoformat()
+    rows, left = credit_rows(fetch_credits(min_ts, get=get))
+    if since:
+        lost = Counter(r for r in ledger if r[0] >= since) - Counter(rows)
+        if lost:
+            raise CreditPullError(
+                f"{sum(lost.values())} ledger credits since {since} "
+                f"(${sum(k[2] * n for k, n in lost.items()):,.2f}) are not in Kalshi's list, "
+                f"e.g. {sorted(lost)[0]}: nothing written")
+    merged, added = merge_ledger(ledger, rows)
+    if added:
+        write_ledger(merged)
+    new = Counter(merged) - Counter(ledger)
+    log(f"credits: {len(rows)} read from Kalshi "
+        + (f"since {since}" if since else "(the whole history)")
+        + f", {added} new (${sum(k[2] * n for k, n in new.items()):,.2f}); "
+        f"ledger {len(merged)} credits through {max((r[0] for r in merged), default='-')}")
+    for why, n in sorted(left.items()):
+        log(f"  left out: {n} x {why}")
+    return added
+
+
+# ----------------------------------------------------------------------------
 # Estimate side: replay the cycle logs
 # ----------------------------------------------------------------------------
+
+# One read of a day file serves both caches: rebuild_hourly leaves its per-market
+# totals here, {path: (sig, markets)}, and the next rebuild_estimates takes them.
+_SCANNED = {}
+_CACHE_DAY_KEY = re.compile(r'"(cycle_log_\d{4}-\d{2}-\d{2}\.csv)"\s*:\s*')
+
+
+def _hourly_text():
+    try:
+        with open(HOURLY_CACHE, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, ValueError):
+        return ""
+
+
+def _hourly_days(txt, want=None):
+    """(file key, entry, its start and end in `txt`) for each day of the hourly
+    cache's text, decoded one at a time: decoded whole, the file took 0.9 GB on
+    12/26. A cut or damaged file gives the days before the damage. `want`
+    limits which days are decoded into an entry (the rest are skipped)."""
+    dec, pos = json.JSONDecoder(), 0
+    while True:
+        m = _CACHE_DAY_KEY.search(txt, pos)
+        if not m:
+            return
+        if want is not None and m.group(1) not in want:
+            pos = m.end()
+            continue
+        try:
+            entry, end = dec.raw_decode(txt, m.end())
+        except ValueError:
+            return
+        if isinstance(entry, dict) and isinstance(entry.get("markets"), dict):
+            yield m.group(1), entry, m.end(), end
+        pos = end
+
+
+def _estimates_from_hours(markets):
+    """A day's rebuild_estimates entry made from its hourly one, so the day's
+    log (0.9 GB in late December) is not read again: the same accrual summed,
+    first and last to the hour. cycles and two_sided are not known (0)."""
+    out = {}
+    for t, hs in markets.items():
+        if hs:
+            ks = [int(h) for h in hs]
+            out[t] = [sum(hs.values()), min(ks) * 3600.0, (max(ks) + 1) * 3600.0, 0, 0]
+    return out
+
 
 def rebuild_estimates(max_dt=900.0):
     """{market_ticker: {est, first, last, cycles, two_sided}} from the cycle
@@ -321,9 +509,22 @@ def rebuild_estimates(max_dt=900.0):
     files = imm_logfiles.day_files(STATUS_DIR, "cycle_log", "csv")
     out = defaultdict(lambda: {"est": 0.0, "first": None, "last": None,
                                "cycles": 0, "two_sided": 0})
+    sigs = {imm_logfiles.plain_name(p): imm_logfiles.sig(p) for _day, p in files}
+    # A day this run has read, or the hourly cache holds, is not read again
+    for _day, path in files:
+        key, had = imm_logfiles.plain_name(path), _SCANNED.get(path)
+        if had and (cache.get(key) or {}).get("sig") != sigs[key]:
+            cache[key] = {"sig": had[0], "markets": had[1]}
+            sigs[key] = had[0]         # today's log has grown since: next run's
+    _SCANNED.clear()
+    behind = {k for k, s in sigs.items() if (cache.get(k) or {}).get("sig") != s}
+    if behind:
+        for key, day, _a, _b in _hourly_days(_hourly_text(), want=behind):
+            if day.get("sig") == sigs[key]:
+                cache[key] = {"sig": sigs[key], "markets": _estimates_from_hours(day["markets"])}
     for _day, path in files:
         key = imm_logfiles.plain_name(path)
-        sig = imm_logfiles.sig(path)
+        sig = sigs[key]
         entry = cache.get(key)
         if not entry or entry.get("sig") != sig:
             entry = {"sig": sig, "markets": _scan_cycle_log(path, max_dt)}
@@ -357,7 +558,7 @@ def _scan_cycle_log(path, max_dt, hourly=None):
     day (<0.1% of a day's accrual) and is deliberate — carrying state across
     files would break the per-file caching that makes reruns cheap."""
     res = defaultdict(lambda: [0.0, None, None, 0, 0])
-    prev_ts = cur_ts = None
+    prev_ts = cur_ts = stamp = None
     batch = []
 
     def flush(ts, rows, dt):
@@ -381,8 +582,10 @@ def _scan_cycle_log(path, max_dt, hourly=None):
             if len(row) < 13 or row[0] == "ts":
                 continue
             try:
-                ts = datetime.strptime(row[0], "%Y-%m-%dT%H:%M:%SZ").replace(
-                    tzinfo=timezone.utc).timestamp()
+                if row[0] != stamp:       # a cycle's rows share one time: read it once
+                    ts = datetime.strptime(row[0], "%Y-%m-%dT%H:%M:%SZ").replace(
+                        tzinfo=timezone.utc).timestamp()
+                    stamp = row[0]
                 tkr, frac, sides, pool = row[1], float(row[7]), int(row[8]), float(row[11])
             except (ValueError, IndexError):
                 continue
@@ -402,47 +605,62 @@ def _scan_cycle_log(path, max_dt, hourly=None):
     return {t: v for t, v in res.items()}
 
 
-def rebuild_hourly(max_dt=900.0, max_date=None):
+def rebuild_hourly(max_dt=900.0, max_date=None, read_to=None):
     """{market_ticker: {utc_hour_index: est}} -- rebuild_estimates' accrual
     bucketed by UTC hour, so it can be split at program PERIOD boundaries.
     Cached per source file on the same size:mtime signature (a full rebuild
     reads every cycle log, ~10s per 100 MB; after that only changed files).
-    `max_date` ("YYYY-MM-DD") leaves later day files out of the result."""
-    cache = {}
-    if os.path.exists(HOURLY_CACHE):
-        try:
-            with open(HOURLY_CACHE, encoding="utf-8") as f:
-                cache = json.load(f)
-        except (OSError, ValueError):
-            cache = {}
-    files = imm_logfiles.day_files(STATUS_DIR, "cycle_log", "csv")
+    `max_date` ("YYYY-MM-DD") leaves later day files out of the result.
+    `read_to` (epoch seconds): the newest log, which the bot is still writing,
+    is not read again when the cache already holds it to that instant."""
+    files = {}                   # send_comp_lead_monitor reads these keys
+    for _day, path in imm_logfiles.day_files(STATUS_DIR, "cycle_log", "csv"):
+        files[imm_logfiles.plain_name(path)] = (path, imm_logfiles.sig(path))
     out = defaultdict(lambda: defaultdict(float))
-    dirty = False
-    for _day, path in files:
-        key = imm_logfiles.plain_name(path)   # send_comp_lead_monitor reads this key
-        sig = imm_logfiles.sig(path)
-        entry = cache.get(key)
-        if not entry or entry.get("sig") != sig:
-            hourly = {}
-            _scan_cycle_log(path, max_dt, hourly=hourly)
-            entry = {"sig": sig, "markets": {
-                t: {str(h): round(v, 6) for h, v in hs.items() if v > 0}
-                for t, hs in hourly.items()}}
-            cache[key] = entry
-            dirty = True
-            log(f"  scanned {key} by hour ({imm_logfiles.orig_size(path) / 1e6:.0f} MB)")
+
+    def add(key, markets):
         m = re.match(r"cycle_log_(\d{4}-\d{2}-\d{2})\.csv$", key)
         if max_date and m and m.group(1) > max_date:
-            continue
-        for t, hs in entry["markets"].items():
+            return
+        for t, hs in markets.items():
             d = out[t]
             for h, v in hs.items():
                 d[int(h)] += v
-    if dirty:
+
+    txt = _hourly_text()
+    keep, fresh = {}, {}         # what goes back to the file: text spans, new entries
+    for key, entry, a, b in _hourly_days(txt):
+        if key in files and entry.get("sig") != files[key][1]:
+            if not (read_to and key == max(files) and read_to <= 3600 * max(
+                    (int(h) for hs in entry["markets"].values() for h in hs), default=0)):
+                continue         # its log has changed: read again below
+            _SCANNED[files[key][0]] = (entry.get("sig"), _estimates_from_hours(entry["markets"]))
+        keep[key] = (a, b)
+        if key in files:
+            add(key, entry["markets"])
+    for key, (path, sig) in files.items():
+        if key in keep:
+            continue
+        hourly = {}
+        _SCANNED[path] = (sig, _scan_cycle_log(path, max_dt, hourly=hourly))
+        fresh[key] = {"sig": sig, "markets": {
+            t: {str(h): round(v, 6) for h, v in hs.items() if v > 0}
+            for t, hs in hourly.items()}}
+        add(key, fresh[key]["markets"])
+        log(f"  scanned {key} by hour ({imm_logfiles.orig_size(path) / 1e6:.0f} MB)")
+    if fresh:
         try:
             tmp = HOURLY_CACHE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cache, f, separators=(",", ":"))
+                sep = "{"
+                for key in sorted(set(keep) | set(fresh)):
+                    f.write(f"{sep}{json.dumps(key)}:")
+                    if key in fresh:
+                        json.dump(fresh[key], f, separators=(",", ":"))
+                    else:
+                        f.write(txt[keep[key][0]:keep[key][1]])
+                    sep = ","
+                f.write("}")
             os.replace(tmp, HOURLY_CACHE)
         except OSError as e:
             log(f"  ! hourly cache write failed: {e}")
@@ -1063,8 +1281,8 @@ def _period_bounds(prog):
     return out or None
 
 
-# Credits exist only as pasted statements, so the ledger knows nothing past
-# its latest credit_date: a program that ended later reads $0 credited however
+# The ledger holds nothing past its latest credit_date (its last pull): a
+# program that ended later reads $0 credited however
 # Kalshi has paid it (the 9/29 calibration: the 9/27-28 NFL ladders, $144
 # modelled against $0, took Sports & awards' paid rate from ~0.9 to 0.28).
 # CREDIT_LAG_DAYS is how many days after its program ends (ET dates) an
@@ -1090,12 +1308,83 @@ def ledger_cutoff(ledger, lag_days=None):
     return et.localize(last + timedelta(days=1 - lag)).timestamp()
 
 
-def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None):
+def paid_units(hours, periods, floor=PAYOUT_FLOOR):
+    """[(end, $)] for each stretch Kalshi pays one market on its own (a program
+    period, or a Reward Day under the $0.01 minimum) whose modelled accrual
+    clears the minimum: floored_accrual's rule, unit by unit."""
+    units = payout_floor.pay_units(periods, floor)
+    accs, _outside = split_by_period(hours, [(a, b) for _i, a, b, _f, _d in units])
+    out = []
+    for (_i, _a, b, least, daily), acc in zip(units, accs):
+        got = payout_floor.paid(acc, least, daily)
+        if got >= least:
+            out.append((b, got))
+    return out
+
+
+def recent_window(ledger, days=RECENT_DAYS):
+    """(first, last) credit date of the calibration's `recent` block: the
+    `days` to the ledger's latest credit; None for an empty ledger."""
+    if not ledger:
+        return None
+    last = datetime.strptime(max(r[0] for r in ledger), "%Y-%m-%d").date()
+    return last - timedelta(days=days - 1), last
+
+
+def recent_pay(ledger, due, imm_events, days=RECENT_DAYS):
+    """PAID against ESTIMATED over the last `days` of credits, period by period.
+    `due` is {(event, pay date): [estimate, market-periods]}, a period's pay
+    date being the ET day after its last one (reconcile fills it). Liquidity
+    credits on events the IMM accrued on, by series, with the events furthest
+    apart each way. A credit that posts later than the next morning (3% of
+    events) only blurs the window's two ends."""
+    win = recent_window(ledger, days)
+    if win is None:
+        return None
+    lo, hi = win[0].isoformat(), win[1].isoformat()
+    evs = defaultdict(lambda: [0.0, 0.0, 0, 0])   # paid, estimate, credits, market-periods
+    for d, ev, amt, kind in ledger:
+        if lo <= d <= hi and ev in imm_events and str(kind).lower().startswith("liq"):
+            evs[ev][0] += amt
+            evs[ev][2] += 1
+    for (ev, d), (est, n) in due.items():
+        if lo <= d <= hi:
+            evs[ev][1] += est
+            evs[ev][3] += n
+    ser = defaultdict(lambda: [0.0, 0.0, 0, 0])
+    for ev, v in evs.items():
+        for i in range(4):
+            ser[series_of(ev)][i] += v[i]
+
+    def row(v):
+        return {"paid": round(v[0], 2), "est": round(v[1], 2), "n_paid": v[2], "n_est": v[3]}
+
+    tot = [sum(v[i] for v in evs.values()) for i in range(4)]
+    apart = sorted(evs.items(), key=lambda kv: kv[1][0] - kv[1][1])
+    return dict(row(tot), **{
+        "from": lo, "to": hi, "days": days,
+        "ratio": round(tot[0] / tot[1], 4) if tot[1] > 0.01 else None,
+        "series": {k: row(v) for k, v in sorted(ser.items())},
+        "events_paid_less": [dict(row(v), event=e) for e, v in apart[:15] if v[1] - v[0] >= 1.0],
+        "events_paid_more": [dict(row(v), event=e) for e, v in apart[::-1][:15] if v[0] - v[1] >= 1.0]})
+
+
+def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None, paid_only=False):
+    """`paid_only` (the daily job): what this morning's digest read of today's
+    log is enough, since the ledger pays nothing that ended after its last
+    day's midnight. Reading the log again would cost the live bot's disk and
+    memory for hours no credit covers."""
     ledger = load_ledger()
     _note_ledger(ledger)          # 4+ part markets join to these events
+    et, win = _et_zone(), recent_window(ledger)
+    read_to = (et.localize(datetime(*win[1].timetuple()[:3])).timestamp()
+               if paid_only and win else None)
+    # the hourly read first: a day it scans is not read again for the totals
+    hourly = (rebuild_hourly(max_date=HOURLY_MAX_DATE, read_to=read_to)
+              if FLOOR_PER_PERIOD else {})
     est = rebuild_estimates()
     progs = load_programs(est)           # only a market with an estimate is read
-    hourly = rebuild_hourly(max_date=HOURLY_MAX_DATE) if FLOOR_PER_PERIOD else {}
+    LAST_DUE.clear()
     now = (now_utc or datetime.now(timezone.utc)).timestamp()
     cutoff = ledger_cutoff(ledger)
     LAST_FLOOR_DETAIL.clear()
@@ -1115,8 +1404,17 @@ def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None):
         e = ev_est[event_of(t)]
         e["est"] += v["est"]
         # the exchange's floor, applied per market PER PROGRAM PERIOD
+        bounds = _period_bounds(progs.get(t))
         paid, n_paid, per, outside = floored_accrual(
-            v["est"], hourly.get(t), _period_bounds(progs.get(t)), floor)
+            v["est"], hourly.get(t), bounds, floor)
+        if win and bounds and hourly.get(t):
+            for end, got in paid_units(hourly[t], bounds, floor):
+                # paid the ET day after its last instant (23:59:59 for midnight)
+                on = datetime.fromtimestamp(end - 1, et).date() + timedelta(days=1)
+                if win[0] <= on <= win[1]:
+                    u = LAST_DUE.setdefault((event_of(t), on.isoformat()), [0.0, 0])
+                    u[0] += got
+                    u[1] += 1
         e["est_floor"] += paid
         over[event_of(t)] += n_paid
         LAST_FLOOR_DETAIL[t] = {"total": v["est"], "paid": paid, "periods": per,
@@ -1149,7 +1447,7 @@ def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None):
         elif e and e["last"] is not None:
             settled = e["last"] < now - 3 * 86400
         # ...nor one that ended past the ledger's reach: its credits are not
-        # pasted yet (no program record: the last quote stands in for the end)
+        # in it yet (no program record: the last quote stands in for the end)
         end = (e["p_end"] if e["p_end"] is not None else e["last"]) if e else None
         after_ledger = settled and end is not None and (cutoff is None or end > cutoff)
         settled = settled and not after_ledger
@@ -1163,7 +1461,7 @@ def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None):
             "over_floor": over.get(ev, 0) if e else 0,
             "settled": settled and in_window,
             "settled_any": settled,
-            # ended, but after the ledger's reach: waits for a newer statement
+            # ended, but after the ledger's reach: waits for the next pull
             "after_ledger": after_ledger,
             "first": e["first"] if e else None,
             "imm": bool(e and e["est"] > 0.0),
@@ -1187,7 +1485,7 @@ def _fmt_ratio(c, s):
     return f"{c / s:.3f}" if s > 0.01 else "   n/a"
 
 
-def report(rows, ledger, floor=PAYOUT_FLOOR, verbose=False):
+def report(rows, ledger, floor=PAYOUT_FLOOR, verbose=False, least=5):
     lifetime = sum(a for _d, _e, a, _k in ledger)
     since_imm = sum(a for d, _e, a, _k in ledger if d >= IMM_INCEPTION)
     imm_events = {r["event"] for r in rows if r["imm"]}
@@ -1195,7 +1493,7 @@ def report(rows, ledger, floor=PAYOUT_FLOOR, verbose=False):
                      if d >= IMM_INCEPTION and e in imm_events)
 
     print("=" * 74)
-    print("CREDITED (account statement)")
+    print("CREDITED (the ledger)")
     print("=" * 74)
     print(f"  lifetime, all strategies          ${lifetime:12,.2f}  ({len(ledger)} credits)")
     print(f"  dated >= {IMM_INCEPTION} (IMM live)     ${since_imm:12,.2f}")
@@ -1215,7 +1513,7 @@ def report(rows, ledger, floor=PAYOUT_FLOOR, verbose=False):
               f"{datetime.fromtimestamp(cut, pytz.timezone('America/New_York')):%Y-%m-%d %H:%M} ET"
               f" (CREDIT_LAG_DAYS {CREDIT_LAG_DAYS:g})")
         print(f"  {len(late)} events ended later (est+floor "
-              f"${sum(r['est_floor'] for r in late):,.2f}): they wait for a newer statement")
+              f"${sum(r['est_floor'] for r in late):,.2f}): they wait for the next pull")
     print("=" * 74)
     c = sum(r["credited"] for r in settled)
     s = sum(r["est"] for r in settled)
@@ -1239,7 +1537,7 @@ def report(rows, ledger, floor=PAYOUT_FLOOR, verbose=False):
         a[1] += r["est_floor"]
         a[2] += 1
     for ser, a in sorted(agg.items(), key=lambda kv: -(kv[1][0] + kv[1][1])):
-        if a[0] + a[1] < 5 and not verbose:
+        if a[0] + a[1] < least and not verbose:
             continue
         print(f"  {ser:<26}{a[2]:>4}{a[0]:>11,.2f}{a[1]:>11,.2f}{_fmt_ratio(a[0], a[1]):>9}")
 
@@ -1332,6 +1630,8 @@ def write_calibration(summary, rows, ledger):
                                      / summary["settled_est_floor"], 4)
                                if summary["settled_est_floor"] > 0.01 else None),
         "series": summary["series"],
+        # the last RECENT_DAYS of credits against the periods they paid
+        "recent": recent_pay(ledger, LAST_DUE, imm_set),
         "imm_event_count": len(imm_events),
         # IMM-attributable credit per credit-date. The digest's day/week/MTD
         # windows read this so they are filtered the same way the lifetime
@@ -1371,7 +1671,10 @@ def main(argv=None):
     ap.add_argument("--statement", help="Kalshi UI rewards paste to ingest")
     ap.add_argument("--report", action="store_true", help="print the reconciliation")
     ap.add_argument("--refresh-programs", action="store_true",
-                    help="re-pull incentive program periods / paid_out from the API")
+                    help="the daily job: re-pull incentive program periods / paid_out "
+                         "from the API, then --pull-credits and the calibration")
+    ap.add_argument("--pull-credits", action="store_true",
+                    help="read the rewards Kalshi has paid into the ledger")
     ap.add_argument("--since", help="only calibrate on events first quoted after this "
                                     f"ISO instant (default all; {AMENDMENT_CUTOVER} "
                                     "= post-amendment estimator only)")
@@ -1408,18 +1711,39 @@ def main(argv=None):
         write_ledger(merged)
         log(f"ledger {LEDGER_PATH}: {len(merged)} credits (+{added} new)")
 
+    # Each step on its own: a failed program read keeps the last complete file,
+    # a failed pull keeps the ledger as it was, and neither stops the other.
+    # Programs first: one they call paid then has its credits in the pull.
+    failed, pulled = [], False
     if args.refresh_programs:
-        refresh_programs()
+        try:
+            refresh_programs()
+        except Exception as e:                              # noqa: BLE001
+            failed.append("programs")
+            log(f"! program refresh FAILED: {type(e).__name__}: {e}")
+    if args.pull_credits or args.refresh_programs:
+        if not CREDIT_PULL:
+            log("credits: the pull is off (IMM_RECON_CREDIT_PULL=0)")
+        else:
+            try:
+                pull_credits()
+                pulled = True
+            except Exception as e:                          # noqa: BLE001
+                failed.append("credits")
+                log(f"! credit pull FAILED, ledger unchanged: {type(e).__name__}: {e}")
 
-    if args.report or args.statement:
+    if args.report or args.statement or (args.refresh_programs and pulled):
         if not (os.path.exists(PROGRAM_CACHE) and os.path.getsize(PROGRAM_CACHE) > 2):
             log("note: no program cache — run with --refresh-programs to tell "
                 "'never paid' apart from 'not paid yet'")
-        rec, ledger = reconcile(since=args.since, floor=args.floor)
-        summary = report(rec, ledger, floor=args.floor, verbose=args.verbose)
+        rec, ledger = reconcile(since=args.since, floor=args.floor,
+                                paid_only=args.refresh_programs)
+        # The daily job's log keeps the big series; --report prints them all.
+        summary = report(rec, ledger, floor=args.floor, verbose=args.verbose,
+                         least=5 if args.report or args.statement else 500)
         if not args.no_write:
             write_calibration(summary, rec, ledger)
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
