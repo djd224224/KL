@@ -10943,6 +10943,13 @@ def _bomb_rerun_work() -> str:
         os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "KL-clock-sweep-rerun")
 
 
+# A re-run's tests see the environment a plain terminal gives them (R-261227-04; standing
+# approval S1). The review's launcher exports its Claude sign-in for the analysis and the
+# collector inherits it: on 12/28 test_imm_family_watch read red on main only here, because it
+# asserts that variable is absent, and a real red would have looked the same.
+RERUN_ENV_DROP = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+
 def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MODULES,
                     budget_s: float = BOMB_RERUN_BUDGET_S, all_in: bool = False) -> dict:
     """The real re-run. Tests replace this: it clones the repo and starts test processes.
@@ -10958,6 +10965,7 @@ def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MOD
     logs = os.path.join(REVIEW_DIR, day.isoformat(), "bomb_rerun")
     cfg = sweep.Config(repo=LIVE_REPO, rev="main", work_root=_bomb_rerun_work(), timeout=BOMB_RERUN_TIMEOUT_S)
     copy = None
+    held = {k: os.environ.pop(k) for k in RERUN_ENV_DROP if k in os.environ}    # the runs copy os.environ
     try:
         copy, sha, _ = sweep.prepare_copy(cfg.repo, cfg.rev, cfg.work_root,
                                           datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), lambda _s: None)
@@ -10982,6 +10990,7 @@ def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MOD
             if m not in out["modules"]:
                 out["not_run"].setdefault(m, "the re-run failed before it")
     finally:
+        os.environ.update(held)
         if copy:
             try:
                 sweep.rmtree(copy)

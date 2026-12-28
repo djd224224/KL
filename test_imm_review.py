@@ -6693,6 +6693,36 @@ class TestClockSweepFlags(Base):
         self.assertEqual((out["error"], out["not_run"]),
                          ("RuntimeError: git clone: rc 128", {"test_x": "the re-run failed before it"}))
 
+    def test_the_reruns_see_no_claude_sign_in_and_the_collector_keeps_its_own(self):
+        # R-261227-04: the review's launcher exports the sign-in; a test that asserts it is absent
+        # read red only inside the review
+        from clock_sweep import sweep
+        copy = os.path.join(self.root, "work", "20261228T094100Z-dddddddddd")
+        os.makedirs(copy)
+        open(os.path.join(copy, "test_x.py"), "w").close()
+        seen = []
+        mine = {"CLAUDE_CODE_OAUTH_TOKEN": "tok", "ANTHROPIC_API_KEY": "key", "ANTHROPIC_AUTH_TOKEN": "auth",
+                "IMM_REVIEW_BOMB_RERUN_WORK": os.path.join(self.root, "work")}
+
+        def run(cp, targets, shift, log, cfg):
+            seen.append(sweep.child_env(shift))                # what the real run hands its test process
+            return {"rc": 0, "ran": 1, "secs": 1.0, "failed": {}}
+
+        for prep in ({"return_value": (copy, "d" * 40, [])}, {"side_effect": RuntimeError("git clone: rc 128")}):
+            with mock.patch.dict(os.environ, mine), \
+                    mock.patch.object(sweep, "avail_mb", return_value=4000.0), \
+                    mock.patch.object(sweep, "prepare_copy", **prep), \
+                    mock.patch.object(sweep, "sandbox_first", return_value=[]), \
+                    mock.patch.object(sweep, "run_unittest", side_effect=run), \
+                    mock.patch.object(sweep, "rmtree"):
+                _REAL_BOMB_RERUN(DAY, ["test_x"])
+                for k in rv.RERUN_ENV_DROP:                      # back, also after a re-run that failed
+                    self.assertEqual(os.environ[k], mine[k])
+        self.assertEqual(len(seen), 1)
+        # names only: a failure here must never print the environment, which holds the box's secrets
+        self.assertEqual([k for k in rv.RERUN_ENV_DROP if k in seen[0]], [])
+        self.assertEqual(seen[0]["IMM_REVIEW_BOMB_RERUN_WORK"], mine["IMM_REVIEW_BOMB_RERUN_WORK"])   # the rest stays
+
     def test_the_tests_of_the_days_changed_files_are_named_smallest_first(self):
         for m, n in (("test_foo", 900), ("test_bar", 50), ("test_incentive_mm", 9), ("test_done", 5)):
             with open(os.path.join(self.root, m + ".py"), "w") as fh:
