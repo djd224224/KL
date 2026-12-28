@@ -4482,6 +4482,32 @@ class EmailTests(Base):
         b2 = dict(b, n=4, n_after=1, distinct=3)
         self.assertEqual(rv._sent_txt(b2), "4 (+1 after), 3 different subjects")
 
+    def test_the_wave_pick_off_record_and_the_wave_check_error_have_rules(self):
+        # R-261210-06: the pick-off record read "no rule here knows this alert yet" on every firing
+        # because "stood down" holds the word DOWN; R-261223-05: the wave check's own error too
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        pick = "market-wave pick-off: PICK-OFF: 1 wave mkt -$35 new (1 flagged, -$35 in 6h); 1 stood down"
+        err = "market-wave: WAVE check ERROR: wave_detect: Kalshi 503"
+        self.assertEqual([rv._box_entry(x)[0]["kind"] for x in (pick, err)], ["wave-pick-off", "wave-check-error"])
+        # the record is listed and never flagged, however often it fires
+        rows = [_box(s + 3 * h, pick), _box(e + 3 * h, pick.replace("-$35", "-$41"))]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        self.assertEqual(em["needs"], [])
+        self.assertEqual([b["key"] for b in em["box"]], ["wave-pick-off"])
+        # its round-trips head is the same record
+        self.assertEqual(rv._box_entry("market-wave pick-off: ROUND TRIPS: 1 wave mkt -$30 new")[0]["kind"],
+                         "wave-pick-off")
+        # the check's error is a known kind under its own fingerprint while it keeps firing
+        rows = [_box(s + 20 * h + k * 900, err) for k in range(3)] + [_box(e + 4.4 * h, err)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        n = next(x for x in em["needs"] if x["fp"] == "email:wave-check-error")
+        self.assertEqual(n["sev"], "P3")
+        self.assertNotIn("no rule here knows", json.dumps(n))
+        # the wave alert's other subjects are not swallowed by either rule
+        for other in ("market-wave: WAVE: 12 events listed", "market-wave dark: 3 dark", "market-wave relight: x"):
+            self.assertIsNone(rv._box_entry(other)[0], other)
+
     def test_the_bots_health_alert_is_one_kind_per_instance(self):
         # R-261207-05: "[mirror b] IMM DOWN: ..." (12/07) and the primary's "IMM DOWN: ..." (12/06)
         # read "no rule here knows this alert yet"; each now reads its own instance's

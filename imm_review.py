@@ -10188,6 +10188,18 @@ EMAIL_BOX_KINDS = (
      "do": "find why the reward-credit ledger stopped updating"},
     {"kind": "wave-your-call", "rx": r"^market-wave(?: \w+)?: .*\bYOUR CALL\b", "who": "decide", "sev": "P2",
      "do": "a wave is held for your call: say \"run <SERIES>\" in a session, or leave it"},
+    # the wave alert's pick-off pass (wave_alert.py, "market-wave pick-off: PICK-OFF: N wave mkt
+    # ..."): a record of the fills that went against us on wave markets and the markets the bot
+    # stood down by itself. It read "no rule here knows this alert yet" on every firing since
+    # 12/10 only because "stood down" holds the word DOWN (R-261210-06). Its subject never asks
+    # for a call: turning a market off stays Jack's word, said in the mail's body.
+    {"kind": "wave-pick-off", "rx": r"^market-wave pick-off: ", "who": "fyi", "sev": None,
+     "do": "the wave alert's record of pick-offs and the markets it stood down: the bot acted by itself"},
+    # the 24/7 wave check could not run (wave_alert.py, "market-wave: WAVE check ERROR: <why>").
+    # Inside Kalshi's Thursday 03:00-05:00 ET closure it is the closure (R-261223-05).
+    {"kind": "wave-check-error", "rx": r"^market-wave: WAVE check ERROR\b", "who": "fix", "sev": "P3",
+     "do": "the wave check could not run: read why in its subject (a Kalshi 503 inside the Thursday "
+           "03:00-05:00 ET closure clears by itself)"},
     {"kind": "family-watch-call",
      "rx": r"^IMM watch: .*\|.*(?:(?<!DON'T )\bQUOTE(?: WITH CARE)? \d|FIX, THEN QUOTE \d|YOUR CALL \d)",
      "who": "decide", "sev": "P3", "do": "the family watch called QUOTE / FIX / YOUR CALL: enrol, fix or decline"},
