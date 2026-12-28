@@ -81,6 +81,70 @@ class TestDeltaFound(unittest.TestCase):
             self.assertEqual(fa.delta_for_email(state_path=state, save_state=False), (act, _inf))
 
 
+class TestAStoppedFamilyIsNotAsked(unittest.TestCase):
+    """R-261223-03 (Jack 2026-12-28: "Do 2-11"): on 12/27 the ACTION email asked about the gas
+    monthly KXAAAGASMAXM, which Jack turned off on 11/16 and the bot cuts by hand."""
+    GAS = ('cut by hand in the bot (_CUT_FUEL_PREFIXES prefix KXAAAGAS, incentive_mm.py:8256); '
+           'Jack 2026-11-16: "turn off gas and diesel markets from IMM"')
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.state = os.path.join(self.tmp, "feed_audit_state.json")
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"unearnable": [], "absent": [], "not_allowed": ["KXOLD"]}, f)
+        self.audit = {"unearnable": set(), "absent": [], "miss_lines": [],
+                      "not_allowed": {"KXOLD": 900.0, "KXAAAGASMAXM": 390.0, "KXNEWA": 351.0}}
+
+    def delta(self, facts, save=False):
+        found = {}
+        with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: self.audit), \
+                mock.patch("imm_ideas.stop_facts", facts):
+            act, inf = fa.delta_for_email(state_path=self.state, save_state=save, found=found)
+        return act, inf, found
+
+    def facts(self, reasons, live=None):
+        self.asked = sorted(reasons)
+        return ({s: {"decision": {"said": "2026-11-16"} if s == "KXAAAGASMAXM" else None,
+                     "line": self.GAS if s == "KXAAAGASMAXM" else None} for s in reasons}, {})
+
+    def test_it_is_named_once_with_its_stop_and_is_no_ask(self):
+        act, inf, found = self.delta(self.facts, save=True)
+        self.assertEqual(self.asked, ["KXAAAGASMAXM", "KXNEWA"])           # only the NEW ones are looked up
+        self.assertEqual(found["families"], [("KXNEWA", 351.0)])
+        self.assertEqual(found["stopped"], [("KXAAAGASMAXM", 390.0)])
+        text = "\n".join(act)
+        self.assertIn("new paying family NOT in the allowlist", text)
+        self.assertIn("KXNEWA", text)
+        self.assertNotIn("KXAAAGASMAXM", text)
+        self.assertEqual(inf[-1], "feed-audit: newly paying and already stopped by you, so not asked: "
+                                  "KXAAAGASMAXM $390/day pool -- DON'T QUOTE: " + self.GAS)
+        # the state holds it like any paying family: the next run names it nowhere
+        act, inf, found = self.delta(self.facts)
+        self.assertEqual((act, found["families"], "stopped" in found), ([], [], False))
+        self.assertNotIn("KXAAAGASMAXM", " ".join(inf).replace("(top: KXAAAGASMAXM", ""))
+
+    def test_alone_it_sends_no_action_at_all(self):
+        del self.audit["not_allowed"]["KXNEWA"]
+        act, inf, found = self.delta(self.facts)
+        self.assertEqual((act, found["families"]), ([], []))
+        self.assertIn("so not asked: KXAAAGASMAXM", inf[-1])
+
+    def test_a_long_stop_line_is_cut_and_a_failed_lookup_or_the_switch_asks_as_before(self):
+        long = lambda reasons, live=None: ({s: {"decision": {"said": "x"}, "line": "w" * 500} for s in reasons}, {})
+        _act, inf, _found = self.delta(long)
+        self.assertTrue(inf[-1].endswith("w" * 197 + "..."), inf[-1][-40:])
+
+        def broken(reasons, live=None):
+            raise OSError("no git")
+        for facts, env in ((broken, {}), (self.facts, {"IMM_AUDIT_STOPPED_NOT_ASKED": "0"})):
+            with mock.patch.dict(os.environ, env), mock.patch.object(fa.imm, "log", lambda *a, **k: None):
+                act, inf, found = self.delta(facts)
+            self.assertEqual(found["families"], [("KXAAAGASMAXM", 390.0), ("KXNEWA", 351.0)])
+            self.assertNotIn("stopped", found)
+            self.assertIn("KXAAAGASMAXM", "\n".join(act))
+            self.assertNotIn("so not asked", " ".join(inf))
+
+
 class TestAbsentWaitsBeforeItPings(unittest.TestCase):
     """2026-12-13 (Jack forwarded the Sunday ACTION email "4 enrolled families
     left the feed"): Kalshi pauses the Vercel spend + ZAI ladders from Sunday

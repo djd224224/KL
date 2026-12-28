@@ -343,6 +343,34 @@ def _absent_hold(absent, st, now):
     return since, ping, pinged
 
 
+# A NEW PAYING FAMILY JACK ALREADY STOPPED IS NOT ASKED ABOUT (R-261223-03; Jack 2026-12-28:
+# "Do 2-11"). On 12/27 the ACTION email asked whether to enroll the gas monthly KXAAAGASMAXM
+# ($390/day pool): Jack turned gas and diesel off on 11/16 and the bot cuts it by hand
+# (_CUT_FUEL_PREFIXES). The stop was already on record, in the bot's own source; the email did
+# not read it. imm_ideas.stop_facts is that record (Jack's dated stops in git, the bot's hand
+# cuts with his words): a new paying family it covers is named once in the morning line with
+# its stop, and is no ask -- not in the ACTION lines, not in the subject. A lookup that fails
+# asks as before. IMM_AUDIT_STOPPED_NOT_ASKED=0 asks about every one again.
+STOP_LINE_CHARS = 200
+
+
+def standing_stops(series) -> dict:
+    """{series: its stop, in words} for those of `series` a dated stop of Jack's or a hand cut
+    of the bot covers. {} when off or when the record cannot be read."""
+    series = list(series or [])
+    if not series or os.environ.get("IMM_AUDIT_STOPPED_NOT_ASKED", "1").strip() == "0":
+        return {}
+    try:
+        import imm_ideas
+        facts, _read = imm_ideas.stop_facts({s: "not in allowlist" for s in series})
+    except Exception as e:               # noqa: BLE001 -- the audit asks as before
+        imm.log(f"! feed audit: the stop record was not read ({type(e).__name__}: {str(e)[:120]}); "
+                f"asking about {len(series)} new famil{'y' if len(series) == 1 else 'ies'} as before")
+        return {}
+    return {s: str(f["line"]) for s, f in facts.items()
+            if s in series and isinstance(f, dict) and f.get("decision") and f.get("line")}
+
+
 def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
                     save_state=True, found=None, now=None):
     """(action_lines, info_lines) for the sweeper task's email machinery:
@@ -373,10 +401,15 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
             if d >= NEW_FAMILY_MIN_DPD}
     new_fams = sorted(set(over) - set(st.get("not_allowed", [])),
                       key=lambda s: -over[s])
+    stops = standing_stops(new_fams)
+    stopped = [s for s in new_fams if s in stops]          # named once below, never asked
+    new_fams = [s for s in new_fams if s not in stops]
 
     if isinstance(found, dict):
         found.update(unearnable=list(new_unearn), absent=list(new_absent),
                      families=[(s, over[s]) for s in new_fams])
+        if stopped:
+            found["stopped"] = [(s, over[s]) for s in stopped]
     act = []
     if new_unearn:
         act.append(f"!! FEED AUDIT — UNEARNABLE series: {', '.join(new_unearn)}. "
@@ -414,6 +447,13 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
             f"families >= ${NEW_FAMILY_MIN_DPD:,.0f}/day"
             + (f" (top: {max(over, key=over.get)} "
                f"${over[max(over, key=over.get)]:,.0f}/day)" if over else "")]
+
+    if stopped:
+        info.append("feed-audit: newly paying and already stopped by you, so not asked: "
+                    + "; ".join(f"{s} ${over[s]:,.0f}/day pool -- DON'T QUOTE: "
+                                + (stops[s] if len(stops[s]) <= STOP_LINE_CHARS
+                                   else stops[s][:STOP_LINE_CHARS - 3] + "...")
+                                for s in stopped))
 
     if save_state:
         try:
