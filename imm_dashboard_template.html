@@ -215,6 +215,7 @@ select.fdsel {
   padding: 4px 6px; font: 13px var(--sans); max-width: 210px;
 }
 select.fdsel.on { border-color: var(--ink); font-weight: 600; }
+#nameWhy { max-width: 100%; }
 .daypick .dbtn {
   border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 3px 9px;
   cursor: pointer; color: var(--ink-2); font-size: 12px; line-height: 20px;
@@ -457,7 +458,8 @@ footer { color: var(--muted); font-size: 12px; }
   .hero .big { font-size: 36px; }
   .search { width: 100%; }
   section { scroll-margin-top: 150px; }
-  #movSeg button { padding: 5px 8px; }
+  #movSeg button { padding: 5px 8px; white-space: normal; }      /* its first label is the page's window: "Since inception" is too long for one line */
+  .asof { white-space: normal; }                                  /* longer than the screen when the page is out of date */
 }
 </style>
 
@@ -529,10 +531,23 @@ footer { color: var(--muted); font-size: 12px; }
       <div id="retSrc"></div>
       <div class="bridge-note" id="retNote"></div>
     </div>
+    <div class="card chartcard" id="ctsCard">
+      <div class="cardhead"><h3>Contracts filled and what each cost, per day</h3></div>
+      <div class="mini-title"><span>Contracts filled</span><span class="legend" id="ctsLegend1"></span></div>
+      <div id="ctsFilled"></div>
+      <div class="mini-title"><span>Trading loss per contract, 7 days to each day</span><span class="legend" id="ctsLegend2"></span></div>
+      <div id="ctsLoss"></div>
+      <div class="bridge-note" id="ctsNote"></div>
+    </div>
     <div class="card chartcard" id="missCard">
       <div class="cardhead"><h3>Reward dollars we miss, by reason, per day</h3><div class="legend" id="missAll"></div></div>
       <div id="missBody"></div>
       <div class="bridge-note" id="missNote"></div>
+    </div>
+    <div class="card chartcard" id="nameCard">
+      <div class="cardhead"><h3>Series behind the missed reward dollars</h3><select id="nameWhy" class="fdsel" aria-label="Reason"></select></div>
+      <div class="tw" id="nameTable"></div>
+      <div class="bridge-note" id="nameNote"></div>
     </div>
   </div>
   <div class="tiles" id="tiles"></div>
@@ -930,7 +945,7 @@ function pump() {
 function pumpNow() { clearTimeout(BGWAIT); BGWAIT = 0; pump(); }
 // what each section reads: background parts by name, "W" = the page's window's own, "M" = the Movers' window's
 const NEEDS = { byday: ["base"], drivers: ["base", "W"], movers: ["base", "M"], quoting: ["base", "W"], cash: ["base", "cash"], evq: ["base", "more"],
-  dark: ["base", "more"], opps: ["base", "more"], risk: ["base", "W"], fillday: ["base", "fills"], fills: ["base", "fills"] };
+  names: ["base", "more"], dark: ["base", "more"], opps: ["base", "more"], risk: ["base", "W"], fillday: ["base", "fills"], fills: ["base", "fills"] };
 const WAITING = {};
 function lacks(id) {
   return NEEDS[id].some((n) => !(n === "W" ? winBg(W) : n === "M" ? winBg(movKey() || W) : [n]).every(hasPart));
@@ -1604,13 +1619,15 @@ function renderShares() {
   note.textContent = "Of every market and event a Kalshi liquidity program paid that ET day, those the bot earned modeled rewards on (our events, our markets); and those rewards as a share of the programs' dollars that day: on all events, on every market of our events, and on our markets alone. " +
     "The figures beside the names are for all the days shown. Through " + isoShort(days[days.length - 1]) + ": a day is added the next morning, once Kalshi's program list is read.";
 }
+const MISSWHY = [["miss_never", "Never a candidate"], ["miss_extreme", "Price too near 0 or 100"], ["miss_floor", "Would earn under the payout floor"],
+  ["miss_cutoff", "Past the bot's stop time"], ["miss_other", "Everything else"]];
 // Jack 2026-12-27: "Yes", to trading loss as % of rewards, rewards per $1,000 resting,
 // trading P&L by source and, if possible, the reward dollars missed by reason.
 function renderReturns(days, at) {
   const d = (D.shares || {}).d, get = (iso, k) => at[k] == null ? null : d[iso][at[k]];
   const all = days.length ? Object.keys(d).sort().filter((iso) => get(iso, "pnl") != null) : [];
   const book = days.filter((iso) => get(iso, "pnl") != null), miss = days.filter((iso) => get(iso, "miss_never") != null);
-  $("retCard").hidden = !book.length;
+  $("retCard").hidden = $("ctsCard").hidden = !book.length;
   $("missCard").hidden = !miss.length;
   const usd = (v) => fmtUSD(v, { dp: 0 }), width = days.length > 45 ? 1.5 : 2;
   const sum = (list, k) => list.reduce((t, iso) => t + get(iso, k), 0);
@@ -1619,9 +1636,9 @@ function renderReturns(days, at) {
     list.forEach((iso) => { isoAt[noonOf(iso)] = iso; });
     lineChart($(id), series, Object.assign({ height: 130, nticks: 4, xticks: dayTicks($(id), list.map((iso) => ({ d: iso }))), xfmt: (x) => day(isoAt[x]) }, o));
   };
+  // one day's ratio swings from under 0 to over 1,000%, so each point takes the 7 days to it
+  const week = (iso) => { const i = all.indexOf(iso); return i < 6 ? null : all.slice(i - 6, i + 1); };
   if (book.length) {
-    // one day's ratio swings from under 0 to over 1,000%, so each point takes the 7 days to it
-    const week = (iso) => { const i = all.indexOf(iso); return i < 6 ? null : all.slice(i - 6, i + 1); };
     const loss = { name: "7 days", color: css("--s-trade"), width,
       pts: book.map((iso) => { const w = week(iso); return w ? [noonOf(iso), -sum(w, "pnl") / sum(w, "rew_all"), sum(w, "pnl"), sum(w, "rew_all")] : [noonOf(iso), null]; }),
       fmt: (v, p) => fmtPct(v, 0) + " · " + fmtUSD(p[2], { sign: true, dp: 0 }) + " on " + usd(p[3]) };
@@ -1641,9 +1658,21 @@ function renderReturns(days, at) {
       "Positions already held is the day's change in value of what the bot owned at midnight ET; new fills is the rest of the day's trading P&L." +
       (book[0] === all[0] ? " From " + isoShort(all[0]) + ", the first full day of the position log; the 7-day line starts " + isoShort(all[Math.min(6, all.length - 1)]) + "." : "");
   }
+  // Jack 2026-12-27: "build all 3", to contracts filled a day and trading loss per contract
+  if (book.length) {
+    const n = { name: "Average", color: css("--s-net"), width, pts: book.map((iso) => [noonOf(iso), get(iso, "cts")]), fmt: (v) => fmtNum(v) };
+    const loss = { name: "7 days", color: css("--s-trade"), width,
+      pts: book.map((iso) => { const w = week(iso); return w && sum(w, "cts") ? [noonOf(iso), -100 * sum(w, "pnl") / sum(w, "cts"), sum(w, "pnl"), sum(w, "cts")] : [noonOf(iso), null]; }),
+      fmt: (v, p) => fmtC(v) + " · " + fmtUSD(p[2], { sign: true, dp: 0 }) + " on " + fmtNum(p[3]) + " contracts" };
+    $("ctsLegend1").innerHTML = keyVal(n, fmtNum(sum(book, "cts") / book.length) + "</b> a day<b>");
+    $("ctsLegend2").innerHTML = keyVal({ name: "All days shown", color: loss.color }, sum(book, "cts") ? fmtC(-100 * sum(book, "pnl") / sum(book, "cts")) : "—");
+    draw("ctsFilled", book, [n], { height: 200, yfmt: (v) => v >= 1000 ? v / 1000 + "k" : fmtNum(v), label: "Contracts filled per ET day" });
+    draw("ctsLoss", book, [loss], { height: 200, yfmt: (v) => fmtC(v), label: "Trading loss per contract filled over the 7 days to each ET day, in cents" });
+    $("ctsNote").textContent = "The loss is all trading P&L over all contracts filled, so it takes in the change in value of positions the bot already held. Below 0¢ trading made money." +
+      (book[0] === all[0] ? " The 7-day line starts " + isoShort(all[Math.min(6, all.length - 1)]) + "." : "");
+  }
   if (miss.length) {
-    const G = [["miss_never", "Never a candidate"], ["miss_extreme", "Price too near 0 or 100"], ["miss_floor", "Would earn under the payout floor"],
-      ["miss_cutoff", "Past the bot's stop time"], ["miss_other", "Everything else"]];
+    const G = MISSWHY;
     const of = (iso) => G.reduce((t, g) => t + get(iso, g[0]), 0), whole = miss.reduce((t, iso) => t + of(iso), 0);
     const max = Math.max(...G.map(([k]) => Math.max(...miss.map((iso) => get(iso, k)))));
     $("missAll").innerHTML = "<span>Missed <b>" + usd(whole / miss.length) + "</b> a day, <b>" + fmtPct(whole / sum(miss, "pool"), 0) + "</b> of all</span>";
@@ -1655,9 +1684,46 @@ function renderReturns(days, at) {
       { height: 84, nticks: 2, max, yfmt: (v) => v >= 1000 ? "$" + v / 1000 + "k" : usd(v), label: "Reward dollars missed per ET day: " + name });
     }
     $("missNote").textContent = "The programs' dollars on markets where the bot earned nothing that day, by the reason its selection log gives; a market with more than one reason that day is split between them. All five share one scale. " +
-      "Never a candidate: the market is not in the log at all, usually because its series is one the bot is not set to quote or is told not to; the log does not say which. " +
+      "Never a candidate: the market is not in the log at all, usually because its series is one the bot is not set to quote or is told not to; the list of series below says which. " +
       "This is what the programs paid everyone, not what the bot would have earned.";
   }
+}
+
+// Jack 2026-12-27: "build all 3", to the series behind the missed reward dollars: the
+// largest under each reason, blocked or not enrolled, with the Opportunities section's call.
+let nameWhy = store("imm.nameWhy") || MISSWHY[0][0];
+const STANDING = { blocked: ["Blocked", "crit", "the bot is told not to quote it"], unenrolled: ["Not enrolled", "warn", "on none of the bot's lists of series to quote"],
+  enrolled: ["Enrolled", "", "the bot is set to quote it"] };
+function renderNames() {
+  if (LITE && lacks("names")) WAITING.names = 1; else delete WAITING.names;      // the calls come with Opportunities' part
+  const sh = D.shares || {}, at = (k) => (sh.f || []).indexOf(k), had = at(MISSWHY[0][0]);
+  const all = BYDAY.indexOf(W) < 0 || had < 0 ? [] : Object.keys(sh.d).sort().filter((d) => noonOf(d) >= win().start && sh.d[d][had] != null);
+  // the lists run from their first day to the newest: the window's own, or the oldest worked out in it
+  const from = Object.keys(sh.names || {}).sort().find((d) => d >= all[0]), days = all.filter((d) => d >= from);
+  $("nameCard").hidden = !days.length;
+  if (!days.length) return;
+  const g = Math.max(0, MISSWHY.findIndex((x) => x[0] === nameWhy)), k = at(MISSWHY[g][0]), sel = $("nameWhy");
+  sel.innerHTML = MISSWHY.map(([v, name], i) => '<option value="' + v + '"' + (i === g ? " selected" : "") + ">" + esc(name) + "</option>").join("");
+  sel.onchange = () => { nameWhy = sel.value; store("imm.nameWhy", nameWhy); renderNames(); };
+  const whole = days.reduce((t, d) => t + sh.d[d][k], 0), calls = {};
+  (((D.opp || {}).unquoted || {}).rows || []).forEach((r) => { calls[r.series] = r; });
+  const now = (r) => {
+    const st = STANDING[(sh.st || {})[r.s]], c = calls[r.s];
+    if (!st) return '<span class="muted">' + (sh.st ? "Not listed lately" : "Unknown") + "</span>";
+    return '<span class="tag ' + st[1] + '" title="' + esc(st[2]) + '">' + st[0] + "</span>" + (st === STANDING.unenrolled && c && c.call ? " " + callTag(c.call, c.why) : "");
+  };
+  const rows = sh.names[from][g].map(([name, usd]) => ({ s: name, usd }));
+  table($("nameTable"), [
+    { k: "s", label: "Series", cls: "mono", nosort: true },
+    { k: "st", label: "Now", nosort: true, fmt: now },
+    { k: "usd", label: "$ a day", num: true, nosort: true, fmt: (r) => fmtUSD(r.usd / days.length, { dp: 0 }) },
+    { k: "of", label: "Of this reason", num: true, nosort: true, fmt: (r) => fmtPct(r.usd / whole, 0) },
+  ], rows, { empty: "Nothing missed for this reason." });
+  $("nameNote").innerHTML = (days.length < all.length ? "<b>Only the newest " + days.length + " of " + all.length + " days</b>: the series of the days before are not worked out yet. " : "") +
+    (rows.length ? (rows.length > 1 ? "These " + rows.length + " are " : "This is ") + fmtPct(rows.reduce((t, r) => t + r.usd, 0) / whole, 0) + " of the " + fmtUSD(whole / days.length, { dp: 0 }) + " a day missed for this reason. " : "") +
+    "It is what the programs paid everyone on the markets the bot earned nothing on, not what the bot would have earned. " +
+    (sh.st ? "Now is as of " + dtET(sh.asof) + ", from the scans of what the bot does not quote; Not listed lately is in none for 30 days. " : "") +
+    'The call beside a series that is not enrolled is the one in <a href="#opps">Opportunities</a>.';
 }
 
 /* ======================= attention ======================= */
@@ -4058,7 +4124,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ======================= wiring ======================= */
-const DRAW = { byday: renderByDay, drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark,
+const DRAW = { byday: renderByDay, names: renderNames, drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark,
   opps: renderOpps, risk: renderRisk, fillday: renderFillDay, fills: renderFills, history: renderHistory, health: renderHealth };
 function renderAll() {
   aggregate();

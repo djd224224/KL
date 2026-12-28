@@ -105,14 +105,32 @@ settlements.
     fills and the change in value of positions held at midnight ET (the Drivers
     split). Full days since 2026-09-07. The figures beside the names are totals
     over totals, and averages a day for the P&L split.
+  - **Contracts filled and what each cost** (Jack 2026-12-27: "build all 3"):
+    contracts filled per day, and trading loss per contract, each point over the 7
+    days to that day. The loss is all trading P&L over all contracts filled, so it
+    takes in the change in value of positions already held; it is not the
+    mark-out of the day's fills. Full days since 2026-09-07.
   - **Reward dollars we miss, by reason:** the programs' dollars on markets the
     bot earned nothing on that day, by the decision in its selection snapshots
     (`selection_snapshot_<UTC day>.jsonl`), split by count where a market had more
     than one: never a candidate (in no snapshot), `extreme_mid`, `payout_floor`,
     `cutoff`, everything else. The snapshots do not say whether a series that was
-    never a candidate is blocked or was never enrolled. A day's reasons take about
-    15 s to read and are kept in `cache/missed_days.json`; a page build adds at
-    most two days, `python imm_share_days.py --backfill N` adds N.
+    never a candidate is blocked or was never enrolled; the list below does. A
+    day's reasons take about 15 s to read and are kept by series in
+    `cache/missed_series.json`; a page build adds at most two days,
+    `python imm_share_days.py --backfill N` adds N. A day only in
+    `cache/missed_days.json`, the cache before the series were kept, still has its
+    reasons but no series.
+  - **Series behind the missed reward dollars** (Jack 2026-12-27: "build all 3"):
+    the ten largest series under one reason at a time, over the window's days, and
+    whether the bot is set to quote each now. Blocked (blocklisted, frozen or a
+    never-scan family) and Not enrolled (on none of the bot's lists) come from the
+    last scan of what the bot does not quote to list the series
+    (`gap_scans_<UTC day>.jsonl`, 30 days back); a series the bot has earned on
+    since that scan is Enrolled, and one in no scan is Not listed lately. It is read
+    when Kalshi's program list is, once a day. A series not enrolled shows its call
+    from Opportunities, which has the scores. The list says so when it covers fewer
+    days than the window.
 - **Needs attention:** stale heartbeat, daily-loss / manual halts, toxic event
   and side halts, risk guards, a morning email that did not send, a stale credit
   ledger, restarts, promising new launches, open pick-off windows.

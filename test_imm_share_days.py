@@ -1,6 +1,7 @@
 """imm_share_days: the bot's share of Kalshi's incentive programs per ET day."""
 import imm_test_sandbox  # never the live run-logs: imm_dashboard reaches incentive_mm
 imm_test_sandbox.install()
+import ast
 import contextlib
 import gzip
 import io
@@ -186,9 +187,9 @@ class Reasons(unittest.TestCase):
     def dash_days(self, count, usd=30.0):
         """`count` ET days from 09-08 on, each with KXA earned and KXB and KXC missed, read the morning after."""
         for n in range(count):
-            rows = {"KXA-1-X": [2.0, -5.0, -3.0, 1.0, 400.0], "KXB-1-X": [0, 1.5], "KXZ-1-X": [0.5, None, None, None, 100.0]}
+            rows = {"KXA-1-X": [2.0, -5.0, -3.0, 1.0, 400.0, 70], "KXB-1-X": [0, 1.5], "KXZ-1-X": [0.5, None, None, None, 100.0, 5]}
             with open(os.path.join(self.dash, S.ARCHIVE, f"2026-09-{8 + n:02d}.json"), "w") as f:
-                json.dump({"s": self.A + n * DAY, "e": self.A + (n + 1) * DAY, "f": ["rew", "pnl", "cr", "cs", "rest"], "m": rows}, f)
+                json.dump({"s": self.A + n * DAY, "e": self.A + (n + 1) * DAY, "f": ["rew", "pnl", "cr", "cs", "rest", "cts"], "m": rows}, f)
         self.list(count, usd)
 
     def list(self, count, usd):
@@ -201,17 +202,30 @@ class Reasons(unittest.TestCase):
             json.dump({t: {"start": iso(self.A), **rec(w)} for t, w in (("KXA-1-X", 10), ("KXB-1-X", usd), ("KXC-1-X", 10))}, f)
         os.utime(p, (self.A + count * DAY + 3600 + self.n,) * 2)
 
+    def scan(self, day, *scans, tail=""):
+        """A UTC day's gap scans: (time, {series: [(reason, dollars), ...]}) each."""
+        with open(os.path.join(self.root, f"{S.SCANS}_{day}.jsonl"), "w") as f:
+            for hms, by in scans:
+                rows = [{"event": s + "-1", "series": s, "reason": why, "pool": usd} for s, rs in by.items() for why, usd in rs]
+                f.write(json.dumps({"ts": f"{day}T{hms}Z", "source": "scan", "ctx": {}, "rows": rows}) + "\n")
+            f.write(tail)
+
     def by_name(self, out, iso):
         return dict(zip(out["f"], out["d"][iso]))
 
     def test_an_et_day_reads_two_utc_files_and_only_its_own_hours(self):
         self.snap("2026-09-08", ("03:59:59.9", "KXA", "cutoff"), ("04:00:00", "KXA", "extreme_mid"), ("20:00:00", "KXA", "extreme_mid"), gz=True)
         self.snap("2026-09-09", ("03:59:59", "KXA", "payout_floor"), ("04:00:00", "KXA", "manual"), tail='{"ts": "2026-09-09T05:00')
-        self.assertEqual(self.why({"KXA": 30.0}), {"extreme_mid": 20.0, "payout_floor": 10.0})
+        self.assertEqual(self.why({"KXA": 30.0}), {"extreme_mid": {"KXA": 20.0}, "payout_floor": {"KXA": 10.0}})
 
     def test_a_market_in_no_snapshot_was_never_a_candidate(self):
         self.snap("2026-09-08", ("12:00:00", "KXA", "cutoff"), ("12:00:00", "KXOURS", "selected"))
-        self.assertEqual(self.why({"KXA": 1.0, "KXB": 2.0, "KXC": 4.0}), {"cutoff": 1.0, S.NEVER: 6.0})
+        self.assertEqual(self.why({"KXA": 1.0, "KXB": 2.0, "KXC": 4.0}), {"cutoff": {"KXA": 1.0}, S.NEVER: {"KXB": 2.0, "KXC": 4.0}})
+
+    def test_a_series_markets_add_up_under_each_reason(self):
+        self.snap("2026-09-08", ("12:00:00", "KXA-1-X", "cutoff"), ("12:00:00", "KXA-2-X", "cutoff"), ("13:00:00", "KXA-2-X", "manual"))
+        self.assertEqual(self.why({"KXA-1-X": 1.0, "KXA-2-X": 4.0, "KXA-3-X": 5.0, "KXB-1-X": 7.0}),
+                         {"cutoff": {"KXA": 3.0}, "manual": {"KXA": 2.0}, S.NEVER: {"KXA": 5.0, "KXB": 7.0}})
 
     def test_a_day_with_no_snapshot_has_no_reasons(self):
         self.assertEqual(self.why({"KXA": 1.0}), {})
@@ -219,19 +233,116 @@ class Reasons(unittest.TestCase):
         self.assertEqual(self.why({"KXA": 1.0}), {})
 
     def test_the_groups_add_up_to_the_missed_dollars(self):
-        why = {S.NEVER: 10.0, "cutoff": 5.0, "one_sided": 3.0, "a_new_one": 2.0}
-        self.assertEqual(S.grouped(why, 20.0), [10.0, 0, 0, 5.0, 5.0])
-        self.assertEqual(S.grouped(why, 40.0), [20.0, 0, 0, 10.0, 10.0])     # the list shows more for the day than it did
-        for nothing in ({}, None, {"cutoff": 0.0}):
-            self.assertEqual(S.grouped(nothing, 20.0), [None] * 5)
+        why = {S.NEVER: {"KXA": 6.0, "KXB": 4.0}, "cutoff": {"KXA": 5.0}, "one_sided": {"KXC": 3.0}, "a_new_one": {"KXC": 1.0, "KXD": 1.0}}
+        self.assertEqual(S.grouped(why, 20.0), [{"KXA": 6.0, "KXB": 4.0}, {}, {}, {"KXA": 5.0}, {"KXC": 4.0, "KXD": 1.0}])
+        self.assertEqual([sum(g.values()) for g in S.grouped(why, 40.0)], [20.0, 0, 0, 10.0, 10.0])     # the list shows more for the day than it did
+        for nothing in ({}, None, {"cutoff": {"KXA": 0.0}}, {"cutoff": {}}):
+            self.assertIsNone(S.grouped(nothing, 20.0))
+
+    def test_the_names_run_from_each_day_to_the_newest(self):
+        def split(**never):
+            return [never, {}, {}, {}, {}]
+        days = {"2026-09-08": split(KXA=1.0, KXB=5.0), "2026-09-09": split(KXC=2.0), "2026-09-10": split(KXA=3.0, KXC=0.001)}
+        got = S.names(days)
+        self.assertEqual({k: g[0] for k, g in got.items()},
+                         {"2026-09-10": [["KXA", 3.0]], "2026-09-09": [["KXA", 3.0], ["KXC", 2.0]], "2026-09-08": [["KXB", 5.0], ["KXA", 4.0], ["KXC", 2.0]]})
+        self.assertEqual([g[1:] for g in got.values()], [[[]] * 4] * 3)
+        with mock.patch.multiple(S, TOP=1, STARTS=1):                       # the newest starts, and the first for since inception
+            self.assertEqual({k: g[0] for k, g in S.names(days).items()}, {"2026-09-10": [["KXA", 3.0]], "2026-09-08": [["KXB", 5.0]]})
+        self.assertEqual(S.names({}), {})
+
+    def test_no_names_from_before_a_day_whose_series_are_not_known(self):
+        known, old = [{"KXA": 1.0}, {}, {}, {}, {}], [{S.NO_SERIES: 9.0}, {}, {}, {}, {}]
+        self.assertEqual(list(S.names({"2026-09-08": known, "2026-09-09": old, "2026-09-10": known})), ["2026-09-10"])
+        self.assertEqual(S.names({"2026-09-08": known, "2026-09-09": old}), {})
+
+    def standing(self, *want, days=()):
+        return S.standing(self.root, set(want), list(days))
+
+    def test_standing_is_what_the_newest_scan_to_list_a_series_says(self):
+        self.scan("2026-09-08", ("10:00:00", {"KXA": [("blocklisted", 5)], "KXOLD": [("frozen, under payout floor", 5)]}))
+        self.scan("2026-09-09", ("10:00:00", {"KXA": [("blocklisted", 5)], "KXC": [("excluded family (open-scan)", 1)]}),
+                  ("11:00:00", {"KXA": [("not in allowlist", 5)], "KXB": [("not in allowlist, under payout floor", 5)], "KXD": [("under payout floor", 5)]}),
+                  tail='{"ts":"2026-09-09T12:00:00Z","rows":[{"series":"KXA","rea')
+        self.assertEqual(self.standing("KXA", "KXB", "KXC", "KXD", "KXOLD", "KXNOWHERE"),
+                         {"KXA": "unenrolled", "KXB": "unenrolled", "KXC": "blocked", "KXD": "enrolled", "KXOLD": "blocked"})
+
+    def test_standing_goes_by_the_reason_with_the_most_dollars(self):
+        self.scan("2026-09-08", ("10:00:00", {"KXA": [("not in allowlist", 3), ("blocklisted", 2), ("blocklisted", 2)], "KXB": [("not in allowlist", None), ("frozen", 1)]}))
+        self.assertEqual(self.standing("KXA", "KXB"), {"KXA": "blocked", "KXB": "blocked"})
+
+    def test_a_series_that_earned_since_its_last_scan_is_enrolled(self):
+        self.scan("2026-09-08", ("10:00:00", {"KXA": [("not in allowlist", 5)], "KXB": [("not in allowlist", 5)]}))
+        def earned(n, *tickers):
+            return ("", self.A + n * DAY, self.A + (n + 1) * DAY, dict.fromkeys(tickers, 1.0), [])
+        days = [earned(0, "KXA-1-X", "KXALLQUOTED-1-X"), earned(1, "KXB-1-X")]     # KXA's earning day began before the scan
+        self.assertEqual(self.standing("KXA", "KXB", "KXALLQUOTED", days=days), {"KXA": "unenrolled", "KXB": "enrolled", "KXALLQUOTED": "enrolled"})
+
+    def test_standing_reads_no_scan_older_than_its_days(self):
+        for n in (8, 9, 10):
+            self.scan(f"2026-09-{n:02d}", ("10:00:00", {f"KX{n}": [("blocklisted", 5)]}))
+        with mock.patch.object(S, "SCAN_DAYS", 2):
+            self.assertEqual(self.standing("KX8", "KX9", "KX10"), {"KX9": "blocked", "KX10": "blocked"})
+        self.assertEqual(S.standing(os.path.join(self.root, "none"), {"KXA"}, []), {})
+
+    def test_the_scans_words_are_the_ones_their_writers_use(self):
+        src = {}
+        for n in ("imm_unquoted.py", "imm_quote_gaps.py"):                  # read, not imported: they set the bot's environment
+            with open(os.path.join(os.path.dirname(os.path.abspath(S.__file__)), n), encoding="utf-8") as f:
+                src[n] = f.read()
+        words = next(ast.literal_eval(x.value) for x in ast.parse(src["imm_unquoted.py"]).body
+                     if isinstance(x, ast.Assign) and x.targets[0].id == "BLOCK_WORDS")
+        self.assertEqual(S.BLOCKED, tuple(k for k, _ in words))
+        self.assertIn(f'return "{S.OUTSIDE}"', src["imm_quote_gaps.py"])
 
     def test_the_book_and_the_reasons_of_a_day(self):
         self.dash_days(1)
         self.snap("2026-09-08", ("12:00:00", "KXB-1-X", "extreme_mid"), ("12:00:00", "KXA-1-X", "selected"))
         r = self.by_name(S.share_days(self.dash), "2026-09-08")
-        self.assertEqual({k: r[k] for k in S.BOOK}, {"pnl": -3.5, "held": -2.0, "rest": 500.0, "rew_all": 2.5})
+        self.assertEqual({k: r[k] for k in S.BOOK}, {"pnl": -3.5, "held": -2.0, "rest": 500.0, "rew_all": 2.5, "cts": 75})
         self.assertEqual({k: r[k] for k in S.MISSED}, {"miss_never": 10.0, "miss_extreme": 30.0, "miss_floor": 0, "miss_cutoff": 0, "miss_other": 0})
         self.assertAlmostEqual(r["pool"] - r["pool_mkts"], 40.0)
+
+    def test_the_series_and_their_standing_go_out_with_the_days(self):
+        self.dash_days(2)
+        self.snap("2026-09-08", ("12:00:00", "KXB-1-X", "extreme_mid"))
+        self.snap("2026-09-09", ("12:00:00", "KXB-1-X", "extreme_mid"))
+        self.scan("2026-09-09", ("12:00:00", {"KXB": [("under payout floor", 5)], "KXC": [("blocklisted", 5)], "KXQ": [("blocklisted", 5)]}))
+        out = S.share_days(self.dash)
+        self.assertEqual(out["names"], {"2026-09-09": [[["KXC", 10.0]], [["KXB", 30.0]], [], [], []], "2026-09-08": [[["KXC", 20.0]], [["KXB", 60.0]], [], [], []]})
+        self.assertEqual(out["st"], {"KXB": "enrolled", "KXC": "blocked"})
+        for iso_, groups in out["names"].items():                           # a list's dollars are its days' own
+            for k, g in zip(S.MISSED, groups):
+                self.assertAlmostEqual(sum(v for _, v in g), sum(self.by_name(out, d)[k] for d in out["d"] if d >= iso_))
+
+    def test_scans_that_will_not_read_leave_the_rest(self):
+        self.dash_days(1)
+        self.snap("2026-09-08", ("12:00:00", "KXB-1-X", "cutoff"))
+        with open(os.path.join(self.root, f"{S.SCANS}_2026-09-08.jsonl.gz"), "wb") as f:
+            f.write(gzip.compress(b"x" * 5000)[:-20])
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            out = S.share_days(self.dash)
+        self.assertIn("! no standing for the series named", said.getvalue())
+        self.assertIsNone(out["st"])
+        self.assertEqual(out["names"], {"2026-09-08": [[["KXC", 10.0]], [], [], [["KXB", 30.0]], []]})
+
+    def test_a_day_only_in_the_old_cache_keeps_its_reasons(self):
+        self.dash_days(3)
+        for n in range(8, 12):
+            self.snap(f"2026-09-{n:02d}", ("12:00:00", "KXB-1-X", "cutoff"))
+        os.makedirs(os.path.join(self.dash, "cache"), exist_ok=True)
+        old = {"2026-09-08": {S.NEVER: 1.0, "cutoff": 1.0}, "2026-09-10": {S.NEVER: 1.0}}
+        with open(os.path.join(self.dash, S.MISSED_OLD), "w") as f:
+            json.dump(old, f)
+        out = S.share_days(self.dash)                                       # two days a build: 09-10 and 09-09
+        self.assertEqual([(self.by_name(out, d)["miss_never"], self.by_name(out, d)["miss_cutoff"]) for d in sorted(out["d"])], [(20.0, 20.0), (10.0, 30.0), (10.0, 30.0)])
+        self.assertEqual(sorted(out["names"]), ["2026-09-09", "2026-09-10"])
+        self.assertNotIn(S.NO_SERIES, out["st"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            S.main([self.dash, "--backfill", "9"])
+        out = S.share_days(self.dash)
+        self.assertEqual((self.by_name(out, "2026-09-08")["miss_cutoff"], len(out["names"])), (30.0, 3))
+        self.assertEqual(S.read_json(os.path.join(self.dash, S.MISSED_OLD)), old)
 
     def test_a_build_works_out_the_newest_days_and_a_backfill_the_rest(self):
         self.dash_days(5)
@@ -272,8 +383,8 @@ class Reasons(unittest.TestCase):
     def test_the_page_asks_for_fields_that_are_there(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(S.__file__)), "imm_dashboard_template.html"), encoding="utf-8") as f:
             page = f.read()
-        for k in S.FIELDS:
-            self.assertIn(f'"{k}"', page)
+        for k in S.FIELDS + ("blocked: ", "unenrolled: ", "enrolled: "):
+            self.assertIn(k if k.endswith(" ") else f'"{k}"', page)
 
 
 if __name__ == "__main__":
