@@ -291,6 +291,41 @@ class TestHtmlEmail(_Live):
         self.assertIn("<h2", html)
         self.assertIn("By market, yesterday", body)
 
+    def test_the_scheduled_run_keeps_its_store_and_marker_and_sends_no_email(self):
+        # retired 2026-12-28 (R-261227-06): the review prints the monitor and reads cheap_report.json
+        sent = []
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.append(subject)
+                return True
+
+        today = datetime.now(timezone.utc).astimezone(imm.ET).date()
+        marker = os.path.join(self.dir, f"imm_cheap_report_sent_{today}.marker")
+        store = os.path.join(self.dir, "cheap_report.json")
+        if os.path.exists(store):
+            os.remove(store)
+        with mock.patch.object(rep.slr, "low_priority", lambda: None), mock.patch.dict(os.environ), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            os.environ.pop("IMM_CHEAP_REPORT_EMAIL", None)
+            self.assertEqual(rep.main([]), 0)
+            self.assertEqual(sent, [])
+            self.assertTrue(os.path.exists(store))
+            self.assertTrue(os.path.exists(marker))
+            self.assertEqual(rep.main([]), 0)                           # the marker: once a day
+            self.assertEqual(rep.main(["--test"]), 0)                   # by hand it still sends
+            self.assertEqual(len(sent), 1)
+            os.remove(marker)
+            os.environ["IMM_CHEAP_REPORT_EMAIL"] = "1"                  # the switch brings it back
+            self.assertEqual(rep.main([]), 0)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[1].startswith("Cheap-side books, "), sent[1])
+
     def test_a_broken_page_still_sends_the_text(self):
         sent = []
 

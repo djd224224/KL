@@ -1167,6 +1167,17 @@ def subject(c):
             f"{usd(c['day_rew'], False)} modelled, {fills}) -- {c['verdict']}; since launch {usd(c['net_all'])}")
 
 
+# THE EMAIL IS RETIRED, THE RUN IS NOT (Jack 2026-12-28: "Do 2-11"; R-261227-06, the retirement
+# R-261219-03 printed this monitor in the daily review for). The plan said to disable the task.
+# That would also have stopped what the task's run keeps for others: cheap_report.json (the review's cheap-side row and monitor table read it) and,
+# in the same task, cheap_scan.py --discover (the review's section 6d).
+# The foot traffic trial's email (--trial) is another email and still sends.
+# So the scheduled run still builds everything and keeps its store and its day marker; it only
+# sends no email. A run by hand (--test, --day) still sends. IMM_CHEAP_REPORT_EMAIL=1 sends the scheduled one again.
+def email_retired() -> bool:
+    return os.environ.get("IMM_CHEAP_REPORT_EMAIL", "0").strip() != "1"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--test", action="store_true", help="send now regardless of the sent-marker; no marker")
@@ -1210,22 +1221,26 @@ def main(argv=None) -> int:
         os.replace(tmp, STORE)
     except OSError as e:
         log(f"! {os.path.basename(STORE)} not written ({e!r})")
-    alerter = imm.Alerter(w["tag"], live=True)
-    if not alerter.enabled:
-        log(f"cannot send {w['log']}: alert credentials not configured")
-        return 1
-    attempts = 1 if args.test else 8
-    ok = False
-    for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subj, html=page)
-        if ok:
-            break
-        log(f"{w['log']} send attempt {attempt}/{attempts} failed; retry 5min")
-        if attempt < attempts:
-            time.sleep(300)
-    log(f"{w['log']} send: {'ok' if ok else 'FAILED'}")
-    if not ok:
-        return 1
+    if not (args.test or args.day or args.trial) and email_retired():
+        log(f"{w['log']} NOT SENT: retired 2026-12-28 (R-261227-06), the daily review prints this monitor. "
+            "The store and the day marker are kept. IMM_CHEAP_REPORT_EMAIL=1 sends it again; --test sends one now")
+    else:
+        alerter = imm.Alerter(w["tag"], live=True)
+        if not alerter.enabled:
+            log(f"cannot send {w['log']}: alert credentials not configured")
+            return 1
+        attempts = 1 if args.test else 8
+        ok = False
+        for attempt in range(1, attempts + 1):
+            ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subj, html=page)
+            if ok:
+                break
+            log(f"{w['log']} send attempt {attempt}/{attempts} failed; retry 5min")
+            if attempt < attempts:
+                time.sleep(300)
+        log(f"{w['log']} send: {'ok' if ok else 'FAILED'}")
+        if not ok:
+            return 1
     if not (args.test or args.day):
         try:
             with open(marker, "w") as fh:

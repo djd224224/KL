@@ -937,6 +937,16 @@ def render_html(ctx) -> str:
     return "\n".join(parts)
 
 
+# THE EMAIL IS RETIRED, THE RUN IS NOT (Jack 2026-12-28: "Do 2-11"; R-261227-06, the retirement
+# R-261219-03 printed this monitor in the daily review for). The plan said to disable the task.
+# That would also have stopped what the task's run keeps for others: toxic_halts_profit.json (the review's monitor table and imm_defense_score.py read it)
+# and the day marker the dashboard's task tile reads.
+# So the scheduled run still builds everything and keeps its store and its day marker; it only
+# sends no email. A run by hand (--test, --day) still sends. IMM_TOXIC_HALTS_EMAIL=1 sends the scheduled one again.
+def email_retired() -> bool:
+    return os.environ.get("IMM_TOXIC_HALTS_EMAIL", "0").strip() != "1"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -963,22 +973,27 @@ def main(argv=None) -> int:
     log("toxic-halts body:\n" + text)
     if args.dry:
         return 0
-    attempts = 1 if args.test else 8
-    alerter = imm.Alerter("IMM-TOXIC", live=True)
-    if not alerter.enabled:
-        log("cannot send toxic-halts email: alert credentials not configured")
-        return 1
-    ok = False
-    for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=subject, html=html)
-        if ok:
-            break
-        log(f"toxic-halts send attempt {attempt}/{attempts} failed; retry 5min")
-        if attempt < attempts:
-            time.sleep(300)
-    log(f"toxic-halts send: {'ok' if ok else 'FAILED'}")
-    if not ok:
-        return 1
+    if scheduled and email_retired():
+        log("toxic-halts email NOT SENT: retired 2026-12-28 (R-261227-06), the daily review prints this "
+            "monitor. The store and the day marker are kept. IMM_TOXIC_HALTS_EMAIL=1 sends it again; "
+            "--test sends one now")
+    else:
+        attempts = 1 if args.test else 8
+        alerter = imm.Alerter("IMM-TOXIC", live=True)
+        if not alerter.enabled:
+            log("cannot send toxic-halts email: alert credentials not configured")
+            return 1
+        ok = False
+        for attempt in range(1, attempts + 1):
+            ok = alerter.send_message(text, subject=subject, html=html)
+            if ok:
+                break
+            log(f"toxic-halts send attempt {attempt}/{attempts} failed; retry 5min")
+            if attempt < attempts:
+                time.sleep(300)
+        log(f"toxic-halts send: {'ok' if ok else 'FAILED'}")
+        if not ok:
+            return 1
     if not (args.test or args.day):
         try:
             with open(marker, "w") as f:

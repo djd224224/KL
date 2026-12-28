@@ -256,6 +256,42 @@ class TestToxicHaltsEmail(unittest.TestCase):
             send.assert_not_called()
         self.assertFalse(os.path.exists(th.store_path()))     # only the scheduled run keeps
 
+    def test_the_scheduled_run_keeps_its_store_and_marker_and_sends_no_email(self):
+        # retired 2026-12-28 (R-261227-06): the review prints the monitor; the store feeds the
+        # review and the defense score, the marker the dashboard's task tile
+        sent = []
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.append(subject)
+                return True
+
+        today = datetime.now(timezone.utc).astimezone(imm.ET).date()
+        marker = os.path.join(imm.STATUS_DIR, f"imm_toxic_halts_sent_{today}.marker")
+        self.addCleanup(lambda: os.path.exists(marker) and os.remove(marker))
+        self.addCleanup(lambda: os.path.exists(th.store_path()) and os.remove(th.store_path()))
+        with mock.patch.object(th, "low_priority", lambda: None), mock.patch.dict(os.environ), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            os.environ.pop("IMM_TOXIC_HALTS_EMAIL", None)
+            self.assertEqual(th.main([]), 0)
+            self.assertEqual(sent, [])
+            self.assertTrue(os.path.exists(th.store_path()))
+            self.assertTrue(os.path.exists(marker))
+            self.assertEqual(th.main([]), 0)                            # the marker: once a day
+            self.assertEqual(th.main(["--test"]), 0)                    # by hand it still sends
+            self.assertEqual(len(sent), 1)
+            os.remove(marker)
+            os.environ["IMM_TOXIC_HALTS_EMAIL"] = "1"                   # the switch brings it back
+            self.assertEqual(th.main([]), 0)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[1].startswith("IMM toxic halts "), sent[1])
+        self.assertTrue(os.path.exists(marker))
+
 
 class TestToxicHaltsProfit(unittest.TestCase):
     """Jack 2026-10-19: "in daily toxic halt emil tell me profit"."""
