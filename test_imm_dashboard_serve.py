@@ -3,6 +3,7 @@ import imm_test_sandbox  # never the live run-logs, however the tests run (revie
 imm_test_sandbox.install()
 import gzip
 import http.client
+import json
 import os
 import shutil
 import tempfile
@@ -218,6 +219,11 @@ class Light(Server):
         with open(S._log_path, encoding="utf-8") as f:
             line = f.read().splitlines()[-1]
         self.assertTrue(line.endswith("seen viewer@example.com build=1798328756 got=900 first=1500 all=0 left=2"), line)
+        # since 2026-12-28: when the first screen and its alerts were right, and whether the page was folded
+        self.get("/imm_dashboard/seen?build=1&got=2&first=3&fam=4&ready=5&all=6&now=7&fail=0&off=0&left=0&fold=1&kbps=9")
+        with open(S._log_path, encoding="utf-8") as f:
+            line = f.read().splitlines()[-1]
+        self.assertTrue(line.endswith("build=1 got=2 first=3 fam=4 ready=5 all=6 now=7 fail=0 off=0 left=0 fold=1"), line)
 
     def test_nothing_else_in_the_folder(self):
         self.light()
@@ -284,6 +290,104 @@ class MakeLight(unittest.TestCase):
         self.m.run()
         self.assertIn("light copy 1798328756", self.logged[-1])
         self.assertEqual(S.light.current(self.d, self.p), "1798328756")
+
+
+class LiveStrip(unittest.TestCase):
+    """Jack 2026-12-28: "Do all" -- between two builds the page asks for the
+    newest build's id (a page that is not on it reloads itself) and the bot's
+    own latest cycle. No Kalshi read; only the strip's fields leave the box."""
+    BUILD = "1798328756"
+    STATUS = {"mode": "LIVE", "updated_at": "2026-12-28T15:00:30Z", "pnl_today": -70.11, "halted_until": 0.0,
+              "errors_today": 2, "low_risk": {"on": False}, "reward_paid_lifetime": 1.0, "inventory_contracts": 9,
+              "markets_line": "2079/2287 mkts quoted (3385 quotes), est $1,336.49/day"}
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.status = os.path.join(self.root, "incentive-mm")            # the bot's folder: the one above the dashboard's
+        self.d = os.path.join(self.status, "dashboard")
+        os.makedirs(self.d)
+        self.page = os.path.join(self.d, "imm_dashboard.html")
+        write_atomic(self.page, b"<p>full</p>")
+        S._log_path = os.path.join(self.d, "serve.log")
+        self.srv = S.make_server(self.d, 0)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        S._log_path = None
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def get(self, path, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+        c.request("GET", path, headers=headers or {})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r, body
+
+    def write_status(self, text=None):
+        with open(os.path.join(self.status, S.STATUS_FILE), "w", encoding="utf-8") as f:
+            f.write(json.dumps(self.STATUS) if text is None else text)
+
+    def light(self):
+        folder = os.path.join(self.d, "light", self.BUILD)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "index.html.gz"), "wb") as f:
+            f.write(gzip.compress(b"<p>light</p>"))
+
+    def log_lines(self):
+        if not os.path.exists(S._log_path):
+            return []
+        with open(S._log_path, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_the_build_to_be_on_and_the_bots_latest_cycle(self):
+        self.write_status()
+        self.light()
+        r, body = self.get(S.LIVE, {"Tailscale-User-Login": "viewer@example.com"})
+        got = json.loads(body)
+        self.assertEqual((r.status, r.getheader("Cache-Control")), (200, "no-store"))
+        self.assertEqual({k: v for k, v in got.items() if k != "now"},
+                         {"build": self.BUILD, "at": 1798470030, "mode": "LIVE", "quoted": 2079, "of": 2287, "est": 1336.49,
+                          "pnl": -70.11, "halted": 0.0, "errors": 2, "low_risk": False, "halt_file": False})
+        self.assertFalse([ln for ln in self.log_lines() if "live.json" in ln])     # once a minute a page: no log line each
+
+    def test_a_halt_file_low_risk_mode_and_a_line_it_cannot_read(self):
+        self.STATUS = dict(self.STATUS, low_risk={"on": True}, halted_until=1798480000.0, markets_line="starting",
+                           pnl_today="n/a", errors_today=None)
+        self.write_status()
+        open(os.path.join(self.status, "HALT"), "w").close()
+        got = S.live_state(self.d, self.page, now=5.4)
+        self.assertEqual(got, {"now": 5, "build": "", "at": 1798470030, "mode": "LIVE", "quoted": None, "of": None, "est": None,
+                               "pnl": None, "halted": 1798480000.0, "errors": None, "low_risk": True, "halt_file": True})
+
+    def test_no_status_file_or_half_of_one_still_names_the_build(self):
+        self.light()
+        self.assertEqual(S.live_state(self.d, self.page, now=7), {"now": 7, "build": self.BUILD})
+        for text in ("[1, 2", "[1, 2]", ""):
+            self.write_status(text)
+            self.assertEqual(S.live_state(self.d, self.page, now=7), {"now": 7, "build": self.BUILD}, text)
+
+    def test_one_read_of_the_status_file_answers_for_a_few_seconds(self):
+        live = S.Live(self.d, self.page)
+        with mock.patch.object(S, "live_state", return_value={"n": 1}) as read:
+            self.assertEqual((live.get(), live.get(), live.get()), (b'{"n":1}',) * 3)
+            self.assertEqual(read.call_count, 1)
+            live.at -= S.LIVE_TTL + 1
+            live.get()
+            self.assertEqual(read.call_count, 2)
+
+    def test_a_section_opened_is_one_line_in_the_log(self):
+        who = {"Tailscale-User-Login": "viewer@example.com"}
+        self.assertEqual(self.get("/imm_dashboard/open?s=health", who)[0].status, 204)
+        self.assertTrue(self.log_lines()[-1].endswith("open viewer@example.com health"))
+        n = len(self.log_lines())
+        for bad in ("s=health&x=1", "s=Health", "s=a", "", "s=" + "a" * 13, "s=he%0Alth", "t=health"):
+            r, body = self.get("/imm_dashboard/open?" + bad, who)
+            self.assertEqual((r.status, body), (204, b""), bad)
+        self.assertEqual(len(self.log_lines()), n)       # nothing but a section's name is ever written
 
 
 if __name__ == "__main__":

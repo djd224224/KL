@@ -461,6 +461,58 @@ footer { color: var(--muted); font-size: 12px; }
   #movSeg button { padding: 5px 8px; white-space: normal; }      /* its first label is the page's window: "Since inception" is too long for one line */
   .asof { white-space: normal; }                                  /* longer than the screen when the page is out of date */
 }
+/* THE LIVE STRIP: the bot's own latest cycle, between two builds of the page (/imm_dashboard/live.json) */
+.livebar { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: baseline; font-size: 12.5px; color: var(--ink-2);
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 6px 10px; }
+.livebar[hidden] { display: none; }
+.livebar b { color: var(--ink); font-weight: 600; }
+.livebar .bad { color: var(--crit); font-weight: 600; }
+.livebar.old { border-color: var(--warn); }
+/* THE FARM'S CARDS: where the capital sits, and what waits for a word (imm_dash_cards.py) */
+.farm { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.farm[hidden] { display: none; }
+@media (max-width: 900px) { .farm { grid-template-columns: 1fr; } }
+.farm .card { padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.farm h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.farm h3 .when { font-weight: 400; font-size: 12px; color: var(--ink-2); }
+.farm .bign { font-size: 22px; font-weight: 600; line-height: 1.15; }
+.farm .fine { color: var(--ink-2); font-size: 12px; line-height: 1.35; }
+.capbar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--axis); gap: 1px; }
+.capbar i { display: block; height: 100%; min-width: 2px; }
+.caprow { display: flex; gap: 8px; align-items: baseline; font-size: 13px; min-width: 0; }
+.caprow .cl { flex: 1 1 auto; min-width: 0; }
+.caprow .cv { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.caprow .cp { flex: none; width: 3.2em; text-align: right; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.caprow .pr { flex: none; font-size: 11px; font-weight: 600; color: var(--ink-2); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+.caprow .pr.p1 { color: var(--crit); border-color: var(--crit); }
+/* THE PHONE PAGE (body.phone, set by the script at phone width): one header row, every section folded to its title and one line */
+.winsel { display: none; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 4px 6px; font: 13px var(--sans); max-width: 150px; }
+.shead .sum { display: none; }
+.foldctl { display: flex; justify-content: center; }
+.foldctl[hidden] { display: none; }
+section.fold > :not(.shead) { display: none !important; }
+section.fold::after { content: none !important; }
+body.phone .winsel { display: block; flex: 0 0 auto; }
+body.phone .brand h1, body.phone #winSeg, body.phone #dayPick, body.phone .nav-row, body.phone .bar .grow { display: none; }
+body.phone .bar-in { padding: 6px 12px; }
+body.phone .bar-main { gap: 0; }
+body.phone .bar-row { flex-wrap: nowrap; gap: 8px; }
+body.phone .asof { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body.phone .wrap { gap: 14px; padding-block: 10px 48px; padding-inline: 12px; }
+body.phone .summary { display: contents; }
+body.phone #livebar { order: -6; }
+body.phone #dayBanner { order: -5; }
+body.phone #hero { order: -4; }
+body.phone #attn { order: -3; }
+body.phone main section { scroll-margin-top: 52px; gap: 10px; }
+body.phone .search { width: 100%; }
+body.phone .shead { cursor: pointer; padding: 4px 0 8px; -webkit-tap-highlight-color: transparent; }
+body.phone .shead h2 { font-size: 16px; white-space: nowrap; }
+body.phone .shead h2::before { content: "\25BE"; display: inline-block; width: 1.1em; color: var(--muted); }
+body.phone section.fold .shead h2::before { content: "\25B8"; }
+body.phone section.fold .shead { flex-wrap: nowrap; }
+body.phone section.fold .shead .sum { display: block; flex: 1 1 auto; min-width: 0; text-align: right; color: var(--ink-2); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body.phone section.fold .shead .note, body.phone section.fold .shead .right { display: none; }
 </style>
 
 <a class="acctbox acctm" id="acctBoxM" href="#health" hidden></a>
@@ -470,6 +522,7 @@ footer { color: var(--muted); font-size: 12px; }
     <div class="bar-row">
       <div class="brand"><h1>IMM Command Center</h1><span id="live" class="pill"><span class="dot"></span><span id="liveTxt">Live</span></span></div>
       <span id="asof" class="asof"></span>
+      <select id="winSel" class="winsel" aria-label="Time window"></select>
       <span class="grow"></span>
       <div class="seg" id="winSeg" role="group" aria-label="Time window"></div>
       <div class="daypick" id="dayPick" aria-label="Any day in the history"></div>
@@ -497,6 +550,7 @@ footer { color: var(--muted); font-size: 12px; }
 </header>
 
 <main class="wrap" id="app">
+  <div class="livebar" id="livebar" role="status" hidden></div>
   <div class="banner" id="dayBanner" hidden></div>
   <div class="summary">
     <div class="card hero" id="hero"></div>
@@ -552,6 +606,7 @@ footer { color: var(--muted); font-size: 12px; }
   </div>
   <div class="tiles" id="tiles"></div>
   <div class="attn" id="attn" aria-label="Needs attention"></div>
+  <div class="farm" id="farm" hidden></div>
 
   <section id="drivers">
     <div class="shead"><h2>What drove the window</h2><span class="note">Trading P&amp;L split into the window's own fills and the inventory carried in. Click a row to open it, a market for its detail, a header to sort.</span>
@@ -697,6 +752,7 @@ footer { color: var(--muted); font-size: 12px; }
     <details class="cfg"><summary>Launcher configuration ($ProbeEnv)</summary><pre id="cfg"></pre></details>
     <footer id="foot"></footer>
   </section>
+  <div class="foldctl" id="foldCtl" hidden><button type="button" class="more" id="foldBtn"></button></div>
 </main>
 
 <div class="scrim" id="scrim" hidden></div>
@@ -710,6 +766,10 @@ const D = /*__IMM_DATA__*/null;
 
 /* ======================= utilities ======================= */
 const $ = (id) => document.getElementById(id);
+// what the script check reads (imm_dashboard_script_check.py): data-err = the first
+// error the page threw, data-ok = it drew to the end
+addEventListener("error", (e) => { const r = document.documentElement; if (!r.dataset.err) r.dataset.err = String((e && e.message) || "error").slice(0, 300); });
+addEventListener("unhandledrejection", (e) => { const r = document.documentElement; if (!r.dataset.err) r.dataset.err = "promise: " + String((e && e.reason && e.reason.message) || (e && e.reason) || "").slice(0, 280); });
 const MINUS = "−";
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ESC[c]); }
@@ -888,7 +948,7 @@ async function fetchPart(n) {
   } finally { clearTimeout(to); delete PARTBUSY[n]; }
 }
 function load(n) { return PARTBUSY[n] || (PARTBUSY[n] = fetchPart(n)); }
-// the box keeps an hour of builds: a page older than that has no parts left to
+// the box keeps two hours of builds: a page older than that has no parts left to
 // fetch, so it reloads (once a minute at most) and opens where it was
 function reloadGone() {
   try {
@@ -921,14 +981,19 @@ function getParts(names, what, then) {   // fetch what is missing, say so meanwh
     else { renderHeader(); loadbar("Could not load " + what + ".", () => getParts(names, what, then)); }
   });
 }
-// THE BACKGROUND PARTS: base alone, then the window on the screen, then the rest
-// two at a time. A part that fails is tried again (2 s, 4 s ... 30 s), at once
-// when the reader comes back to the page or the network does.
+// THE BACKGROUND PARTS: base alone, then the window on the screen, then what
+// the alerts read ("more": it came LAST of eight until 2026-12-28, so the
+// alerts were the last thing on a slow link to be right) and what a section
+// the reader opened on the phone reads, then the rest, two at a time. A part
+// that fails is tried again (2 s, 4 s ... 30 s), at once when the reader comes
+// back to the page or the network does.
 let BGFAIL = 0, BGWAIT = 0, BGBAR = -1;
 function pump() {
   if (!LITE || BGWAIT) return;
   const now = (n) => n === "base" || winBg(W).indexOf(n) >= 0, need = LITE.bg.filter((n) => !hasPart(n));
-  const left = need.filter(now).concat(need.filter((n) => !now(n))), room = hasPart("base") ? 2 : 1;
+  const open = FOLD ? [...OPENSEC].reduce((a, id) => a.concat(partsOf(id)), []) : [];
+  const soon = (n) => n === "more" || open.indexOf(n) >= 0;
+  const left = need.filter(now).concat(need.filter((n) => !now(n) && soon(n)), need.filter((n) => !now(n) && !soon(n))), room = hasPart("base") ? 2 : 1;
   let busy = left.filter((n) => PARTBUSY[n]).length;
   for (const n of left) {
     if (busy >= room) break;
@@ -947,9 +1012,80 @@ function pumpNow() { clearTimeout(BGWAIT); BGWAIT = 0; pump(); }
 const NEEDS = { byday: ["base"], drivers: ["base", "W"], movers: ["base", "M"], quoting: ["base", "W"], cash: ["base", "cash"], evq: ["base", "more"],
   names: ["base", "more"], dark: ["base", "more"], opps: ["base", "more"], risk: ["base", "W"], fillday: ["base", "fills"], fills: ["base", "fills"] };
 const WAITING = {};
-function lacks(id) {
-  return NEEDS[id].some((n) => !(n === "W" ? winBg(W) : n === "M" ? winBg(movKey() || W) : [n]).every(hasPart));
+// THE PHONE PAGE (Jack 2026-12-28: "Do all", to "collapse each section to one
+// summary line that opens on tap, shrink the header to one row, show top five
+// rows with show all"). At phone width the page was 50 screens long and its
+// pinned header a quarter of the screen. There (FOLD) every section is its
+// title and one line until tapped; the header is one row (the window and the
+// day are one menu, and the section links go: the folded list is the index);
+// a table opens at 5 rows. A section still draws while folded -- its badge and
+// its line come from the draw -- and is drawn again when opened, at its real
+// width. Sections opened stay open over a reload (imm.sec, this tab). The
+// button at the foot turns the folding off or on for this device (imm.fold).
+const NARROW = (() => { try { return matchMedia("(max-width: 640px)").matches; } catch (e) { return false; } })();
+const FOLD = NARROW && store("imm.fold") !== "0";
+const PHONE_ROWS = 5;
+const SECS = [...document.querySelectorAll("#app > section")].map((x) => x.id);
+const OPENSEC = new Set((() => { try { return JSON.parse(sessionStorage.getItem("imm.sec") || "[]"); } catch (e) { return []; } })());
+function folded(id) { return FOLD && SECS.indexOf(id) >= 0 && !OPENSEC.has(id); }
+function saveSec() { try { sessionStorage.setItem("imm.sec", JSON.stringify([...OPENSEC])); } catch (e) { /* private mode */ } }
+// which sections get read, for serve.log ("open <who> <section>"): a section is cut on evidence. No figure is in it.
+function sawSec(id) { if (LITE && /^https?:$/.test(location.protocol)) fetch("/imm_dashboard/open?s=" + id, { keepalive: true }).catch(() => {}); }
+function unfold(id, quiet) {         // true = it was folded and is open now
+  if (!folded(id)) return false;
+  OPENSEC.add(id); saveSec();
+  $(id).classList.remove("fold");
+  if (DRAW[id]) DRAW[id]();          // again, at its real width
+  if (!quiet) sawSec(id);
+  pump();
+  return true;
 }
+function refold(id) {
+  OPENSEC.delete(id); saveSec();
+  const el = $(id);
+  el.classList.add("fold"); secSum(id);
+  if (el.getBoundingClientRect().top < 0) el.scrollIntoView();
+}
+function badgeN(id, word) { const b = $(id); return b && !b.hidden && b.textContent ? b.textContent + " " + word : ""; }
+const SECSUM = {                     // a folded section's one line, from what its draw already worked out
+  drivers: () => {
+    const f = ((DRV_LAST || {}).fams || []).filter((x) => x && x.name && x.net != null);
+    if (!f.length) return "";
+    const o = f.slice().sort((a, b) => b.net - a.net), hi = o[0], lo = o[o.length - 1];
+    return hi.name + " " + fmtUSD(hi.net, { sign: true, dp: 0 }) + (lo !== hi ? " · " + lo.name + " " + fmtUSD(lo.net, { sign: true, dp: 0 }) : "");
+  },
+  movers: () => { const t = whole() ? null : LITE.big[W]; return t ? t[0] + " " + fmtUSD(t[1], { sign: true, dp: 0 }) : ""; },
+  quoting: () => fmtNum(AGG.tot.q2 + AGG.tot.q1) + " quoted · " + fmtUSD(AGG.tot.restNow, { dp: 0 }) + " resting",
+  dark: () => badgeN("bDark", "to look at"),
+  opps: () => badgeN("bOpp", "to look at"),
+  risk: () => { const h = D.halts, n = h.side.length + h.event.length + h.depth.length; return n + (n === 1 ? " halt" : " halts") + " · " + h.guards.length + " held"; },
+  fills: () => fmtNum(AGG.tot.fills) + " fills · " + fmtNum(AGG.tot.cts) + " contracts",
+  health: () => badgeN("bHealth", "to look at") || "heartbeat " + ago(D.health.updated_at),
+};
+function secSum(id) {
+  const el = document.querySelector("#" + id + " > .shead .sum");
+  if (!el) return;
+  let t = "";
+  try { t = SECSUM[id] ? SECSUM[id]() : ""; } catch (e) { t = ""; }
+  el.textContent = t;
+}
+function secSums() { if (FOLD) SECS.forEach(secSum); }
+if (D && FOLD) {
+  document.body.classList.add("phone");
+  SECS.forEach((id) => {
+    const el = $(id), hd = el.querySelector(".shead"), h2 = hd && hd.querySelector("h2");
+    if (!h2) return;
+    const sum = document.createElement("span");
+    sum.className = "sum"; h2.after(sum);
+    if (!OPENSEC.has(id)) el.classList.add("fold");
+    hd.addEventListener("click", (e) => { if (e.target.closest("button, select, input, a, .right")) return; if (!unfold(id)) refold(id); });
+  });
+  if (SECS.length) $(SECS[0]).before($("q"));        // the filter leaves the pinned header
+}
+function partsOf(id) {               // the background parts a section reads, by name
+  return (NEEDS[id] || []).reduce((a, n) => a.concat(n === "W" ? winBg(W) : n === "M" ? winBg(movKey() || W) : [n]), []);
+}
+function lacks(id) { return !partsOf(id).every(hasPart); }
 function waits(id) {                 // a section's draw asks first: true = its data is not in yet, and it says so
   if (!LITE) return false;
   const no = lacks(id);
@@ -967,7 +1103,9 @@ function arrived() {                 // parts came in: draw what waited for them
     } else if (hasPart("more") && !MARKS.more) { MARKS.more = 1; renderAttention(); }
     Object.keys(WAITING).filter((id) => !lacks(id)).forEach((id) => DRAW[id]());
     if (!MARKS.fam && !WAITING.drivers) MARKS.fam = Math.round(performance.now());
+    secSums();
   });
+  if (!MARKS.ready && whole() && hasPart("more")) MARKS.ready = Math.round(performance.now());     // the first screen and its alerts are right
   if (!MARKS.all && LITE.bg.every(hasPart)) { MARKS.all = Math.round(performance.now()); PLACE = null; report(); }
 }
 // the reader's place: a section filling in above the screen must not move what is
@@ -987,13 +1125,13 @@ function goPlace(p) {
 function keepPlace(fn) { const p = PLACE || placeNow(); fn(); goPlace(p); }
 // how long it took on the reader's device, for serve.log: one line once all is
 // in, or when the page is left before that. No figure of the book is in it.
-const MARKS = { first: 0, fam: 0, all: 0, fail: 0, off: 0, more: 0, sent: 0 };
+const MARKS = { first: 0, fam: 0, ready: 0, all: 0, fail: 0, off: 0, more: 0, sent: 0 };
 function report() {
   if (!LITE || MARKS.sent) return;
   MARKS.sent = 1;
   const nav = (performance.getEntriesByType("navigation") || [])[0] || {};
-  const q = { got: Math.round(num(nav.responseEnd)), first: MARKS.first, fam: MARKS.fam, all: MARKS.all, now: Math.round(performance.now()),
-    fail: MARKS.fail, off: MARKS.off, left: LITE.bg.filter((n) => !hasPart(n)).length };
+  const q = { got: Math.round(num(nav.responseEnd)), first: MARKS.first, fam: MARKS.fam, ready: MARKS.ready, all: MARKS.all, now: Math.round(performance.now()),
+    fail: MARKS.fail, off: MARKS.off, left: LITE.bg.filter((n) => !hasPart(n)).length, fold: FOLD ? 1 : 0 };
   fetch("/imm_dashboard/seen?build=" + LITE.build + Object.keys(q).map((k) => "&" + k + "=" + q[k]).join(""), { keepalive: true }).catch(() => {});
 }
 // a window the data lacks (a page built before "30d" / "all" existed) gets no button
@@ -1348,7 +1486,7 @@ function columns(host, rows, o) {
 function table(host, cols, rows, o) {
   o = o || {};
   const id = host.id;
-  const st = TSTATE[id] || (TSTATE[id] = { sk: o.sortKey || null, dir: o.dir || -1, limit: o.limit || 25 });
+  const st = TSTATE[id] || (TSTATE[id] = { sk: o.sortKey || null, dir: o.dir || -1, limit: FOLD ? Math.min(o.limit || 25, PHONE_ROWS) : (o.limit || 25) });
   let rs = rows;
   if (!st.sk && o.presort) rs = rows.slice().sort(o.presort);
   if (st.sk) {
@@ -1420,7 +1558,13 @@ function renderHeader() {
   const dataAge = (Date.now() / 1000 - D.generated) / 60;
   live.className = "pill" + (h.stale || age > 30 ? " bad" : "");
   txt.textContent = (h.stale || age > 30) ? "Heartbeat stale" : (D.bot.halted_until * 1000 > Date.now() ? "Halted" : (h.mode || "Live"));
-  $("asof").textContent = "Data as of " + D.generated_et + " (" + dur(dataAge * 60) + " ago)" + (dataAge > 30 ? " — page not refreshed" : "");
+  $("asof").textContent = FOLD ? tET(D.generated) + " (" + dur(dataAge * 60) + (dataAge > 30 ? ", not refreshed)" : " ago)")
+    : "Data as of " + D.generated_et + " (" + dur(dataAge * 60) + " ago)" + (dataAge > 30 ? " — page not refreshed" : "");
+  const ws = $("winSel");
+  if (FOLD && document.activeElement !== ws) {       // the phone's one menu: the windows, then every day
+    ws.innerHTML = WKEYS.map((k) => '<option value="' + k + '"' + (k === W ? " selected" : "") + ">" + esc(D.windows[k].label) + "</option>").join("") +
+      (DAYS.length ? '<optgroup label="A day">' + DAYS.slice().reverse().map((d) => '<option value="d:' + d + '"' + (W === "d:" + d ? " selected" : "") + ">" + esc(day(d)) + "</option>").join("") + "</optgroup>" : "");
+  }
   const seg = $("winSeg");
   seg.innerHTML = WKEYS.map((k) => '<button type="button" data-w="' + k + '" aria-pressed="' + (k === W) + '" title="' + esc(D.windows[k].desc) + '">' + esc(D.windows[k].label) + "</button>").join("");
   seg.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => setWin(b.dataset.w)));
@@ -1735,7 +1879,8 @@ function attentionItems() {
   for (const e of hl.event) out.push({ s: "crit", t: "Toxic event halt on " + e.ev + " until " + tET(e.until), go: "risk" });
   const nowET = new Date().toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, hour: "2-digit", minute: "2-digit" });
   for (const l of h.lineup) {
-    if (l.ok === false && l.ever && nowET > addMin(l.at, 30)) out.push({ s: "crit", t: l.label + " did not send today" + (l.note ? ": " + l.note : ""), go: "health" });
+    // l.off: its scheduled task is disabled, so nothing was due (three such jobs read "did not send today" every day until 2026-12-28)
+    if (l.ok === false && l.ever && !l.off && nowET > addMin(l.at, 30)) out.push({ s: "crit", t: l.label + " did not send today" + (l.note ? ": " + l.note : ""), go: "health" });
   }
   if (hl.side.length) out.push({ s: "warn", t: hl.side.length + " toxic side halt" + (hl.side.length > 1 ? "s" : "") + " active: " + hl.side.slice(0, 3).map((x) => x.t + " " + x.side).join(", "), go: "risk" });
   const rg = {};
@@ -1745,7 +1890,7 @@ function attentionItems() {
   if (h.runs_today && h.runs_today.length >= 6) out.push({ s: "warn", t: h.runs_today.length + " bot runs today (restarts cost quoting time)", go: "health" });
   if (h.ledger_max) {
     const lag = (Date.parse(new Date().toISOString().slice(0, 10)) - Date.parse(h.ledger_max)) / 864e5;
-    if (lag > 4) out.push({ s: "warn", t: "Credit ledger last runs to " + h.ledger_max + " (paste the statement)", go: "history" });
+    if (lag > 4) out.push({ s: "warn", t: "Credit ledger last runs to " + h.ledger_max + ": the daily pull from Kalshi has added nothing since", go: "history" });
   }
   const opp = D.opp || {};
   const g72 = (opp.new_groups || {})["72"] || [];
@@ -1770,7 +1915,9 @@ function renderAttention() {
   $("attn").innerHTML = items.map((x, i) => '<button type="button" class="chip ' + x.s + '" data-i="' + i + '">' + ICON[x.s] + "<span>" + esc(x.t) + "</span></button>").join("");
   $("attn").querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => {
     const it = items[+b.dataset.i];
-    if (it.t2 && D.markets[it.t2]) openMarket(it.t2); else location.hash = "#" + it.go;
+    if (it.t2 && D.markets[it.t2]) { openMarket(it.t2); return; }
+    unfold(it.go);
+    if (location.hash === "#" + it.go) $(it.go).scrollIntoView(); else location.hash = "#" + it.go;
   }));
   const cnt = (s, go) => items.filter((x) => (s.indexOf(x.s) >= 0) && x.go === go).length;
   badge("bRisk", cnt(["crit", "warn"], "risk"), items.some((x) => x.s === "crit" && x.go === "risk") ? "crit" : "warn");
@@ -4000,7 +4147,7 @@ function renderHealth() {
     { k: "Errors today", v: h.errors_today != null ? h.errors_today : "—", s: "current run's counter" },
     { k: "Position snapshot", v: ago(h.marks_last), s: "5-minute marks log" },
     { k: "Selection snapshot", v: ago(h.snapshot_ts), s: "hourly candidate scoring" },
-    { k: "Credit ledger", v: h.ledger_max || "—", s: "latest credit pasted in" },
+    { k: "Credit ledger", v: h.ledger_max || "—", s: "latest credit day on record" },
     { k: "Est. rewards, lifetime", v: fmtUSD(D.credits.est_lifetime), s: "credited " + fmtUSD(D.credits.lifetime_imm) + " (IMM, ledger)" },
   ];
   $("healthStats").innerHTML = stats.map((s) => '<div class="card stat"><div class="k">' + esc(s.k) + '</div><div class="v' + (s.bad ? " down" : "") + '">' + esc(s.v) + '</div><div class="s">' + esc(s.s) + "</div></div>").join("");
@@ -4008,7 +4155,7 @@ function renderHealth() {
   table($("lineup"), [
     { k: "at", label: "ET", fmt: (r) => esc(r.at) },
     { k: "label", label: "Job" },
-    { k: "ok", label: "Status", fmt: (r) => r.ok === true ? '<span class="tag good">sent</span>' : r.ok === false ? (!r.ever ? '<span class="tag">never sent yet</span>' : nowET > addMin(r.at, 30) ? '<span class="tag crit">not sent</span>' : '<span class="tag">scheduled</span>') : '<span class="tag">' + (r.log_mtime ? "ran " + ago(r.log_mtime) : "—") + "</span>" },
+    { k: "ok", label: "Status", fmt: (r) => r.ok === true ? '<span class="tag good">sent</span>' : r.off ? '<span class="tag">task disabled' + (r.last ? ", last sent " + esc(r.last) : "") + "</span>" : r.ok === false ? (!r.ever ? '<span class="tag">never sent yet</span>' : nowET > addMin(r.at, 30) ? '<span class="tag crit">not sent</span>' : '<span class="tag">scheduled</span>') : '<span class="tag">' + (r.log_mtime ? "ran " + ago(r.log_mtime) : "—") + "</span>" },
     { k: "note", label: "Last error", nosort: true, fmt: (r) => '<span class="small ink2 mono">' + esc(r.note || "") + "</span>" },
   ], h.lineup || [], { limit: 10 });
   const runs = (h.runs_today || []).slice().reverse();
@@ -4123,6 +4270,85 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowRight" && isDay(W)) { e.preventDefault(); stepDay(1); }
 });
 
+/* ======================= the farm's cards ======================= */
+// From the daily review's own books (imm_dash_cards.py, D.cards; absent on the
+// full page and when IMM_DASH_CARDS=0). Capital: every account position on the
+// portfolio digest's 07:00 ET snapshot at Kalshi's last trade (MEASURED), the
+// IMM's split by whether a program on Kalshi's list pays the market at that
+// hour. Decisions: the review ledger's findings still waiting for Jack's word.
+const CAPC = { imm_pays: "--good", imm_ahead: "--s-rew", imm_none: "--warn", crypto: "--s-net", weather: "--s-mark", other: "--muted" };
+function renderFarm() {
+  const c = D.cards || {}, cap = c.capital, dec = c.decisions;
+  let h = "";
+  if (cap && cap.rows && cap.rows.length) {
+    const tot = cap.rows.reduce((t, r) => t + Math.max(0, num(r.value)), 0) || 1;
+    const col = (r) => "var(" + (CAPC[r.key] || "--muted") + ")";
+    h += '<div class="card"><h3>Where the capital sits <span class="when">positions ' + fmtUSD(tot, { dp: 0 }) + " · " + esc(day(cap.d)) + " 07:00 ET</span></h3>" +
+      '<div class="capbar">' + cap.rows.map((r) => '<i style="width:' + (Math.max(0, num(r.value)) / tot * 100).toFixed(2) + "%;background:" + col(r) + '" title="' + esc(r.label) + '"></i>').join("") + "</div>" +
+      cap.rows.map((r) => '<div class="caprow"><i class="key" style="background:' + col(r) + '"></i><span class="cl">' + esc(r.label) + ' <span class="fine">' + fmtNum(r.markets) + (r.markets === 1 ? " market" : " markets") + '</span></span><span class="cv">' + fmtUSD(r.value, { dp: 0 }) + '</span><span class="cp">' + fmtPct(num(r.value) / tot, 0) + "</span></div>").join("") +
+      ((cap.idle || []).length ? '<div class="fine">Largest with no program: ' + cap.idle.map((x) => esc(x.family) + " " + fmtUSD(x.value, { dp: 0 })).join(", ") + ".</div>" : "") +
+      '<div class="fine">Every account position at Kalshi\'s last trade on the morning snapshot (measured), once a day. "Pays" = a program on Kalshi\'s list covers the market at that hour. From the daily review.</div></div>';
+  }
+  if (dec && dec.n != null) {
+    h += '<div class="card"><h3>Waiting for your word <span class="when">the daily review\'s ledger</span></h3>' +
+      '<div class="bign">' + fmtNum(dec.n) + (dec.n === 1 ? " decision" : " decisions") + (dec.p1 ? ' <span class="fine">' + dec.p1 + " marked P1</span>" : "") + "</div>" +
+      (dec.top || []).map((r) => '<div class="caprow"><span class="pr' + (r.p === "P1" ? " p1" : "") + '">' + esc(r.p || "—") + '</span><span class="cl">' + esc(r.title) + ' <span class="fine mono">' + esc(r.id) + "</span></span></div>").join("") +
+      '<div class="fine">Findings proposed and not yet approved, declined or closed. Answer one by its id in a Claude session.</div></div>';
+  }
+  $("farm").hidden = !h;
+  $("farm").innerHTML = h;
+}
+
+/* ======================= the live strip ======================= */
+// BETWEEN TWO BUILDS (Jack 2026-12-28: "Do all", to "a live strip between
+// builds" and "fix pages left open on the phone"). The page is built every 10
+// minutes; a tab the phone brought back showed a build up to 40 minutes old as
+// if it were now. The server's /imm_dashboard/live.json says, once a minute
+// and whenever the tab comes back: (1) the newest build's id -- when it is not
+// this page's, the page reloads itself (never with a market's detail open or a
+// part on its way, once a minute at most); (2) a few fields of the bot's own
+// status file, written at each cycle's end: no Kalshi read, so no account
+// value. Bot-day P&L is the bot's own day and marks, not the page's window.
+// No answer (the full page, a file, an older server): no strip, and the blind
+// 10-minute reload below stands in.
+const SERVED = !!LITE && /^https?:$/.test(location.protocol);
+let LIVE = null, LIVEBUSY = false;
+function renderLive() {
+  const b = $("livebar");
+  if (!LIVE || !LIVE.at) { b.hidden = true; return; }
+  const now = Date.now() / 1000, age = now - LIVE.at, old = age > 180;
+  const halt = LIVE.halt_file ? "HALT file present" : LIVE.halted > now ? "loss halt until " + tET(LIVE.halted) : "";
+  b.className = "livebar" + (old || halt ? " old" : "");
+  b.innerHTML = "<span><b>Bot now</b> · cycle " + tET(LIVE.at) + (old ? ' <span class="bad">' + dur(age) + " ago</span>" : "") + "</span>" +
+    (LIVE.quoted != null ? "<span>quoting <b>" + fmtNum(LIVE.quoted) + "</b> of " + fmtNum(LIVE.of) + "</span>" : "") +
+    (LIVE.est != null ? '<span title="The bot\'s own estimate of its rewards a day at this cycle\'s size (modeled)">est <b>' + fmtUSD(LIVE.est, { dp: 0 }) + "</b>/day</span>" : "") +
+    (LIVE.pnl != null ? '<span title="The bot\'s own day and marks, the figure its loss halt reads: not the page\'s window">bot-day P&amp;L <b class="' + cls(LIVE.pnl, 0.5) + '">' + fmtUSD(LIVE.pnl, { sign: true, dp: 0 }) + "</b></span>" : "") +
+    "<span>" + (halt ? '<span class="bad">' + esc(halt) + "</span>" : "no halt") + "</span>" +
+    (LIVE.errors ? '<span class="bad">' + fmtNum(LIVE.errors) + (LIVE.errors === 1 ? " error" : " errors") + " this run</span>" : "") +
+    (LIVE.low_risk ? "<span><b>low-risk mode</b></span>" : "");
+  b.hidden = false;
+}
+function freshen() {                 // a newer build is out: this page becomes it
+  if (!$("drawer").hidden || Object.keys(PARTBUSY).length) return;
+  try {
+    if (Date.now() - num(+sessionStorage.getItem("imm.fresh")) < 60000) return;
+    sessionStorage.setItem("imm.fresh", String(Date.now()));
+  } catch (e) { return; }
+  saveOpen();
+  location.reload();
+}
+async function livePoll() {
+  if (!SERVED || document.hidden || LIVEBUSY) return;
+  LIVEBUSY = true;
+  try {
+    const r = await fetch("/imm_dashboard/live.json", { cache: "no-store" });
+    LIVE = r.ok ? await r.json() : null;
+  } catch (e) { LIVE = null; }
+  LIVEBUSY = false;
+  renderLive();
+  if (LIVE && LIVE.build && String(LIVE.build) !== String(LITE.build)) freshen();
+}
+
 /* ======================= wiring ======================= */
 const DRAW = { byday: renderByDay, names: renderNames, drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark,
   opps: renderOpps, risk: renderRisk, fillday: renderFillDay, fills: renderFills, history: renderHistory, health: renderHealth };
@@ -4131,7 +4357,9 @@ function renderAll() {
   renderHeader();
   renderSummary();
   renderAttention();
+  renderFarm();
   for (const id in DRAW) DRAW[id]();
+  secSums();
 }
 if (!D) {
   document.getElementById("app").innerHTML = '<div class="empty">No data embedded. Build this page with python imm_dashboard.py.</div>';
@@ -4150,9 +4378,24 @@ if (!D) {
       try { sessionStorage.setItem("imm.place", JSON.stringify(PLACE || placeNow())); } catch (e) { /* private mode */ }
     });
     addEventListener("online", pumpNow);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) pumpNow(); });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) { pumpNow(); livePoll(); } });
+    addEventListener("pageshow", (e) => { if (e.persisted) livePoll(); });       // the tab came back from the phone's page cache
     goPlace(PLACE);
     pump();
+    if (SERVED) { livePoll(); setInterval(livePoll, 60000); }
+  }
+  // a link or an alert that names a folded section opens it first
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest && e.target.closest('a[href^="#"]'), id = a && a.getAttribute("href").slice(1);
+    if (id && SECS.indexOf(id) >= 0) { if (!unfold(id)) sawSec(id); }
+  }, true);
+  addEventListener("hashchange", () => unfold(location.hash.slice(1)));
+  unfold((location.hash || "").slice(1), true);
+  $("winSel").addEventListener("change", (e) => { if (e.target.value) setWin(e.target.value); });
+  if (NARROW) {
+    $("foldCtl").hidden = false;
+    $("foldBtn").textContent = FOLD ? "Open every section" : "Fold the sections";
+    $("foldBtn").addEventListener("click", () => { store("imm.fold", FOLD ? "0" : "1"); location.reload(); });
   }
   if (W_SAVED) setWin(W_SAVED);
   let qt = null;
@@ -4174,8 +4417,10 @@ if (!D) {
   // scheduled rebuild -- never while a market's detail is open
   setInterval(renderHeader, 60000);
   const local = location.protocol === "file:" || /^(127\.0\.0\.1|localhost)$/.test(location.hostname) || /\.ts\.net$/.test(location.hostname);
-  if (local) setInterval(() => { if (!$("drawer").hidden || Object.keys(PARTBUSY).length) return; saveOpen(); location.reload(); }, 10 * 60000);
+  // (the live strip's check does it sooner and only when a new build is out; this is what is left without it)
+  if (local) setInterval(() => { if (LIVE || !$("drawer").hidden || Object.keys(PARTBUSY).length) return; saveOpen(); location.reload(); }, 10 * 60000);
   // charts take their colours from the theme when drawn: redraw on a switch
   try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderAll()); } catch (e) { /* old engines */ }
+  document.documentElement.dataset.ok = "1";
 }
 </script>

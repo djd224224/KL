@@ -64,7 +64,7 @@ LIGHT_DIR = "light"
 INDEX = "index.html.gz"
 OFF_FILE = "LIGHT_OFF"      # in DASH_DIR: no light copy, the tailnet gets the full page again
 MAX_LAG_SECS = 25 * 60      # a light copy this much older than the full page is not served (two builds missed)
-KEEP_BUILDS = 6             # an hour of builds: a page left open can still fetch its own parts
+KEEP_BUILDS = 12            # two hours of builds (6 until 2026-12-28): a page left open can still fetch its own parts
 KEEP_APPS = 3               # the page's program, now and before the last two changes to it
 GZIP_LEVEL = 5              # 2026-12-26: 3.1 s for a build against 4.3 s at 6, and 3% bigger
 GZIP_FIRST = 9              # the first screen and the parts every open loads
@@ -476,8 +476,15 @@ def main(argv) -> int:
         shares = imm_share_days.share_days(os.path.dirname(page))
     except Exception as e:                          # the page says so; the rest of it goes out
         print(f"! no share of Kalshi's programs: {type(e).__name__}: {e}")
+    cards = None
+    try:                                            # the review's capital map and open decisions (imm_dash_cards)
+        import imm_dash_cards
+        cards = imm_dash_cards.cards(os.path.dirname(page))
+    except Exception as e:                          # the page goes out without them
+        print(f"! no review cards: {type(e).__name__}: {e}")
     model, shell = open_page(read_shared(page).decode("utf-8"))
     model["shares"] = shares
+    model["cards"] = cards
     r = write_light(model, os.path.dirname(page), shell)
     print(f"light copy {r['build']}: first screen {r['page'] / 1e3:.0f} KB gzip, {r['bg'] / 1e3:.0f} KB after it, "
           f"{r['parts']} parts, {r['total'] / 1e6:.1f} MB in all, in {time.time() - t0:.1f}s")

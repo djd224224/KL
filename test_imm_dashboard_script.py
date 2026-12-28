@@ -1,0 +1,120 @@
+"""imm_dashboard_script_check: the page's script, run in a real browser."""
+import imm_test_sandbox  # never the live run-logs
+imm_test_sandbox.install()
+import os
+import re
+import shutil
+import tempfile
+import threading
+import unittest
+
+import imm_dashboard as D
+import imm_dashboard_script_check as K
+import imm_dashboard_serve as S
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PAGE = ('<html lang="en"{html}><head></head><body{body}><main id="app">'
+        '<section id="drivers"{a}></section><section id="health"{b}></section></main></body></html>')
+
+
+def page(html="", body="", a="", b=""):
+    return PAGE.format(html=html, body=body, a=a, b=b)
+
+
+class Marks(unittest.TestCase):
+    def test_what_the_page_said_of_itself(self):
+        m = K.read_marks(page(' data-ok="1"', ' class="phone"', ' class="fold"', ' class="fold wait"'))
+        self.assertEqual(m, {"ok": True, "err": "", "phone": True, "sections": 2, "folded": 2, "waiting": 1})
+        m = K.read_marks(page(' data-err="x is not defined"'))
+        self.assertEqual((m["ok"], m["err"], m["phone"], m["folded"]), (False, "x is not defined", False, 0))
+        self.assertEqual(K.read_marks("")["sections"], 0)
+
+    def test_a_view_passes_only_when_it_drew_whole(self):
+        ok = {"ok": True, "err": "", "phone": False, "sections": 12, "folded": 0, "waiting": 0}
+        self.assertEqual(K.verdict("desktop", "light", ok), [])
+        self.assertEqual(K.verdict("phone", "light", dict(ok, phone=True, folded=12)), [])
+        for view, marks, word in (("desktop", dict(ok, err="boom"), "threw: boom"),
+                                  ("desktop", dict(ok, ok=False), "did not run to the end"),
+                                  ("desktop", dict(ok, sections=0), "no sections"),
+                                  ("desktop", dict(ok, waiting=2), "2 section(s) still waiting"),
+                                  ("desktop", dict(ok, phone=True, folded=12), "the desktop page folded"),
+                                  ("phone", ok, "did not fold"),
+                                  ("phone", dict(ok, phone=True, folded=11), "only 11 of 12")):
+            self.assertTrue(any(word in b for b in K.verdict(view, "light", marks)), (view, marks, word))
+        self.assertEqual(K.verdict("phone", "none", ok), [])          # the no-data page has nothing to fold
+
+    def test_no_browser_or_no_page_checks_nothing(self):
+        said = []
+        self.assertEqual(K.run(os.path.join(HERE, "no-such-page.html"), out=said.append), 2)
+        self.assertTrue(said)
+
+
+class TheTemplateSaysWhatTheCheckReads(unittest.TestCase):
+    """The marks are the page's own: a template that drops them would pass nothing."""
+
+    def test_the_marks_and_the_new_parts_are_in_the_template(self):
+        with open(os.path.join(HERE, "imm_dashboard_template.html"), encoding="utf-8") as f:
+            t = f.read()
+        for word in ('r.dataset.err = ', 'document.documentElement.dataset.ok = "1"', 'id="livebar"', 'id="farm"',
+                     'id="winSel"', "/imm_dashboard/live.json", "/imm_dashboard/open?s=", "const FOLD = ", "!l.off"):
+            self.assertIn(word, t, word)
+        self.assertNotIn("paste the statement", t)       # Jack: never ask for a statement paste
+        # a section the page folds has a draw and a place in the list of what it reads, or needs nothing
+        secs = re.findall(r'<section id="([a-z]+)">', t)
+        draws = re.search(r"const DRAW = \{(.*?)\};", t, re.S).group(1)
+        for s in secs:
+            self.assertRegex(draws, r"\b" + s + r": render")
+
+
+@unittest.skipUnless(K.browser(), "no Chrome or Edge on this box")
+class InARealBrowser(unittest.TestCase):
+    """The template with no data: every line of the script is parsed and its
+    top level runs, at desktop and at phone width. (The page's data is the
+    account's: the whole page on live data is `python
+    imm_dashboard_script_check.py`, run before a template change lands.)"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        with open(os.path.join(self.d, "imm_dashboard.html"), "w", encoding="utf-8", newline="") as f:
+            f.write(self.text())
+        S._log_path = os.path.join(self.d, "serve.log")
+        self.srv = S.make_server(self.d, 0)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        S._log_path = None
+
+    def text(self):
+        with open(os.path.join(HERE, "imm_dashboard_template.html"), encoding="utf-8") as f:
+            return f.read()
+
+    def dom(self, view, w, h):
+        url = f"http://127.0.0.1:{self.srv.server_address[1]}/imm_dashboard_full.html"
+        return K.dump_dom(K.browser(), url, w, h, os.path.join(self.d, "profile-" + view), budget_ms=4000)
+
+    def test_the_script_parses_and_runs_at_both_widths(self):
+        for view, w, h in K.VIEWS:
+            dom = self.dom(view, w, h)
+            marks = K.read_marks(dom)
+            self.assertEqual(marks["err"], "", view)
+            self.assertIn("No data embedded", dom, view)
+            self.assertEqual(marks["sections"], 0, view)             # the no-data page replaces them
+
+
+@unittest.skipUnless(K.browser(), "no Chrome or Edge on this box")
+class ABrokenScriptIsCaught(InARealBrowser):
+    def text(self):
+        return super().text().replace('const MINUS = "', 'const MINUS = nowhere_defined + "', 1)
+
+    def test_the_script_parses_and_runs_at_both_widths(self):
+        marks = K.read_marks(self.dom("desktop", 1400, 900))
+        self.assertIn("nowhere_defined", marks["err"])
+        self.assertFalse(marks["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,11 +38,21 @@ of each new build landing, well clear of the next swap, so no viewer waits on
 it. Every request is answered from that copy, with an ETag, so the page's own
 10-minute reload is a 304 when no new build has landed.
 
+Since 2026-12-28 (Jack: "Do all"):
+  * /imm_dashboard/live.json is the page's one-line strip between builds: the
+    newest build's id (the page reloads itself when it is not the one it
+    shows, so a tab the phone brings back never sits on old numbers) and a
+    few fields of the bot's own status file, re-read at most every
+    LIVE_TTL seconds. No Kalshi read; nothing is logged for it;
+  * /imm_dashboard/open?s=<section> logs "open <who> <section>": which
+    sections get read, so a section is cut on evidence. No figure is in it.
+
     pythonw imm_dashboard_serve.py [--port 8790] [--dir DASH_DIR] [--log PATH]
 """
 import argparse
 import gzip
 import http.server
+import json
 import os
 import re
 import subprocess
@@ -64,7 +74,13 @@ DEFAULT = "/imm_dashboard.html"
 PART_RE = re.compile(r"^/imm_dashboard/(\d{9,12})/([a-z0-9]{1,12})\.json$")
 APP_RE = re.compile(r"^/imm_dashboard/(app-[0-9a-f]{12}\.js)$")
 SEEN = "/imm_dashboard/seen"
-SEEN_RE = re.compile(r"(build|got|first|fam|all|now|fail|off|left)=(\d{1,12})")
+SEEN_RE = re.compile(r"(build|got|first|fam|ready|all|now|fail|off|left|fold)=(\d{1,12})")
+OPEN = "/imm_dashboard/open"
+OPEN_RE = re.compile(r"s=([a-z]{2,12})")
+LIVE = "/imm_dashboard/live.json"
+LIVE_TTL = 5.0                      # seconds one read of the bot's status file answers for
+STATUS_FILE = "status_incentive_mm.json"        # in the bot's status folder, the one above DASH_DIR
+QUOTED_RE = re.compile(r"(\d+)/(\d+) mkts quoted .*?est \$([0-9.,]+)/day")
 READ_TRIES = 5
 GZIP_LEVEL = 1
 WARM_SECS = 20
@@ -88,6 +104,56 @@ def log(msg: str) -> None:
                 f.write(line)
         except OSError:
             pass
+
+
+def _epoch(iso) -> float:
+    try:
+        return datetime.strptime(str(iso), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def live_state(dash_dir: str, full_page: str, now: float = None) -> dict:
+    """What the page's strip shows between builds: the build to be on, and the
+    bot's own latest cycle (its status file, written at each cycle's end).
+    `pnl` is the bot's own day (it rolls at 05:00 CT), not the page's window."""
+    now = time.time() if now is None else now
+    status_dir = os.path.dirname(os.path.abspath(dash_dir))
+    out = {"now": round(now), "build": light.current(dash_dir, full_page) or ""}
+    try:
+        with open(os.path.join(status_dir, STATUS_FILE), encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if not isinstance(st, dict):
+        return out
+    m = QUOTED_RE.search(str(st.get("markets_line") or ""))
+    out.update({
+        "at": round(_epoch(st.get("updated_at"))), "mode": str(st.get("mode") or "")[:12],
+        "quoted": int(m.group(1)) if m else None, "of": int(m.group(2)) if m else None,
+        "est": float(m.group(3).replace(",", "")) if m else None,
+        "pnl": st.get("pnl_today") if isinstance(st.get("pnl_today"), (int, float)) else None,
+        "halted": st.get("halted_until") if isinstance(st.get("halted_until"), (int, float)) else 0,
+        "errors": st.get("errors_today") if isinstance(st.get("errors_today"), int) else None,
+        "low_risk": bool((st.get("low_risk") or {}).get("on")) if isinstance(st.get("low_risk"), dict) else False,
+        "halt_file": os.path.exists(os.path.join(status_dir, "HALT"))})
+    return out
+
+
+class Live:
+    """live_state as bytes, one read every LIVE_TTL seconds however many ask."""
+
+    def __init__(self, dash_dir: str, full_page: str):
+        self.dash_dir, self.full_page = dash_dir, full_page
+        self.lock = threading.Lock()
+        self.at, self.body = 0.0, b"{}"
+
+    def get(self) -> bytes:
+        with self.lock:
+            if time.time() - self.at >= LIVE_TTL:
+                self.body = json.dumps(live_state(self.dash_dir, self.full_page), separators=(",", ":")).encode("utf-8")
+                self.at = time.time()
+            return self.body
 
 
 def read_shared(path: str) -> bytes:
@@ -182,6 +248,8 @@ class Front:
 
 
 def make_handler(pages: dict, dash_dir: str = DASH_DIR):
+    live = Live(dash_dir, pages[DEFAULT].path)
+
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "imm-dash"
         sys_version = ""
@@ -219,6 +287,25 @@ def make_handler(pages: dict, dash_dir: str = DASH_DIR):
             if path in ("", "/"):
                 self._plain(302, "see " + DEFAULT, body, {"Location": DEFAULT})
                 return
+            if path == LIVE:
+                data = live.get()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                if body:
+                    self.wfile.write(data)
+                return
+            if path == OPEN:
+                m = OPEN_RE.fullmatch(self.path.partition("?")[2])
+                if m:
+                    log(f"open {self._who()} {m.group(1)}")
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             m = PART_RE.match(path)
             if m:
                 try:                              # a build's parts never change
@@ -239,7 +326,7 @@ def make_handler(pages: dict, dash_dir: str = DASH_DIR):
                 return
             if path == SEEN:
                 got = [q for q in self.path.partition("?")[2].split("&") if SEEN_RE.fullmatch(q)]
-                log(f"seen {self._who()} {' '.join(got[:9])}")
+                log(f"seen {self._who()} {' '.join(got[:11])}")
                 self.send_response(204)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
