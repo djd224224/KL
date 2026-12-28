@@ -36,6 +36,14 @@ class FakeBQ:
     def line_at(self, t, n):
         return next((r["raw"] for r in self.tables[t] if r["line"] == n), None)
 
+    def day_tail_start(self, t, day):
+        return max((r["line"] for r in self.tables[t] if r.get("day") != day), default=0) + 1
+
+    def move_tail(self, t, first, now):
+        side = self.tables.setdefault(t + bk.REPLACED_SUFFIX, [])
+        side.extend(dict(r, replaced=now) for r in self.tables[t] if r["line"] >= first)
+        self.tables[t] = [r for r in self.tables[t] if r["line"] < first]
+
     def newest_shas(self):
         out = {}
         for r in self.tables["files"]:          # appended in time order: the last per path is the newest
@@ -156,6 +164,122 @@ class BackupTests(unittest.TestCase):
         self.assertIn("rewritten, not appended", st["refused"][0])
         os.remove(os.path.join(self.review, "ledger.jsonl"))
         self.assertIn("gone locally", self.run_()["refused"][0])
+
+    # The program history's writer writes the newest UTC day's rows again on a
+    # re-run (2026-12-27: a 20:53 ET run was copied, then the 07:53 run wrote
+    # the day again and the backup refused the log; Jack 2026-12-28: "Yes").
+    PH_OLD = '{"date":"2026-11-25","series":"KXA","n":1}\n{"date":"2026-11-25","series":"KXB","n":1}\n'
+
+    def ph(self, *rows, run="2026-11-26T12:53:03+00:00"):
+        # every row carries its run's time, as the writer's do: a day written again differs on every line
+        return "".join(json.dumps({"date": d, "series": s, "n": n, "run_ts": run}, separators=(",", ":")) + "\n"
+                       for d, s, n in rows)
+
+    AGAIN = "2026-11-26T18:10:00+00:00"
+
+    def ph_copy(self):
+        return [(r["line"], r["raw"]) for r in sorted(self.bq.tables["program_history_lines"],
+                                                      key=lambda r: r["line"])]
+
+    def ph_file(self):
+        with open(os.path.join(self.status, "program_history.jsonl"), "rb") as fh:
+            return list(enumerate(fh.read().decode("utf-8").split("\n")[:-1], 1))
+
+    def test_the_newest_day_written_again_replaces_that_day(self):
+        first = self.ph(("2026-11-26", "KXA", 1), ("2026-11-26", "KXB", 1))
+        self.write("program_history.jsonl", self.PH_OLD + first)
+        self.run_()
+        again = self.ph(("2026-11-26", "KXA", 2), ("2026-11-26", "KXB", 1), ("2026-11-26", "KXC", 5),
+                        run=self.AGAIN)
+        self.write("program_history.jsonl", self.PH_OLD + again)
+        st = self.run_()
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(st["refused"], [])
+        self.assertEqual(st["added"]["lines"]["program_history_lines"], 3)
+        self.assertEqual(len(st["replaced"]), 1)
+        self.assertIn("2026-11-26 was written again: the copy's 2 line(s) for it (from line 3)", st["replaced"][0])
+        self.assertEqual(self.ph_copy(), self.ph_file())                           # the copy is the file again
+        side = self.bq.tables["program_history_lines" + bk.REPLACED_SUFFIX]
+        self.assertEqual([(r["line"], r["raw"]) for r in side],                    # the old lines are kept
+                         [(3, first.split("\n")[0]), (4, first.split("\n")[1])])
+        self.assertTrue(all(r["replaced"] for r in side))
+        self.assertTrue(bk.verify(bq=self.bq)["ok"])
+        state = rv._load_json(os.path.join(self.review, bk.STATE_NAME))
+        self.assertEqual(state["replaced"], st["replaced"])                        # on record, never silent
+        # the next day appends as usual, and nothing more moves
+        self.write("program_history.jsonl", self.PH_OLD + again + self.ph(("2026-11-27", "KXA", 2)))
+        st = self.run_()
+        self.assertEqual((st["ok"], st["replaced"], st["added"]["lines"]["program_history_lines"]), (True, [], 1))
+        self.assertEqual(len(side), 2)
+
+    def test_a_re_run_with_fewer_rows_replaces_the_day_too(self):
+        self.write("program_history.jsonl", self.PH_OLD + self.ph(("2026-11-26", "KXA", 1), ("2026-11-26", "KXB", 1)))
+        self.run_()
+        self.write("program_history.jsonl", self.PH_OLD + self.ph(("2026-11-26", "KXA", 9), run=self.AGAIN))   # shorter
+        st = self.run_()
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(self.ph_copy(), self.ph_file())
+        self.assertEqual(len(self.bq.tables["program_history_lines" + bk.REPLACED_SUFFIX]), 2)
+
+    def test_a_first_day_written_again_replaces_the_whole_copy(self):
+        self.write("program_history.jsonl", self.ph(("2026-11-26", "KXA", 1)))
+        self.run_()
+        self.write("program_history.jsonl", self.ph(("2026-11-26", "KXA", 1), run=self.AGAIN))   # only the time moved
+        st = self.run_()
+        self.assertTrue(st["ok"], st)
+        self.assertIn("(from line 1)", st["replaced"][0])
+        self.assertEqual(self.ph_copy(), self.ph_file())
+
+    def test_a_rewrite_reaching_an_older_day_is_still_refused(self):
+        day2 = self.ph(("2026-11-26", "KXA", 1), ("2026-11-26", "KXB", 1))
+        self.write("program_history.jsonl", self.PH_OLD + day2)
+        self.run_()
+        before = self.ph_copy()
+        cases = {
+            # the line before the newest day changed as well
+            "older": self.ph(("2026-11-25", "KXA", 1), ("2026-11-25", "KXB", 7)) + self.ph(("2026-11-26", "KXA", 2),
+                                                                                         ("2026-11-26", "KXB", 2)),
+            # the newest day's rows are gone: another day sits where they started
+            "gone": self.PH_OLD + self.ph(("2026-11-27", "KXA", 1), ("2026-11-27", "KXB", 1)),
+            # cut short inside an older day
+            "short": self.PH_OLD.splitlines(True)[0],
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.write("program_history.jsonl", text)
+                st = self.run_()
+                self.assertFalse(st["ok"])
+                self.assertEqual((len(st["refused"]), st["replaced"]), (1, []))
+                self.assertIn("program_history_lines", st["refused"][0])
+                self.assertEqual(self.ph_copy(), before)                           # the copy keeps every line
+                self.assertNotIn("program_history_lines" + bk.REPLACED_SUFFIX, self.bq.tables)
+
+    def test_only_the_program_history_may_replace_its_newest_day(self):
+        self.assertEqual(bk.NEWEST_DAY_REWRITTEN, ("program_history_lines",))
+        self.run_()
+        # the ledger's newest day (2026-11-25, its last line) rewritten in place: refused as ever
+        self.write("daily_review/ledger.jsonl", LEDGER.splitlines(True)[0] + '{"op":"other","id":"R-1","day":"2026-11-25"}\n')
+        st = self.run_()
+        self.assertFalse(st["ok"])
+        self.assertIn("rewritten, not appended", st["refused"][0])
+        self.assertEqual((st["replaced"], len(self.bq.tables["ledger_lines"])), ([], 2))
+        self.assertNotIn("ledger_lines" + bk.REPLACED_SUFFIX, self.bq.tables)
+
+    def test_a_dry_run_says_what_it_would_replace_and_moves_nothing(self):
+        self.write("program_history.jsonl", self.PH_OLD + self.ph(("2026-11-26", "KXA", 1)))
+        self.run_()
+        before, loads = self.ph_copy(), list(self.bq.loads)
+        self.write("program_history.jsonl", self.PH_OLD + self.ph(("2026-11-26", "KXA", 2), ("2026-11-26", "KXB", 2)))
+        st = bk.run(dry=True, bq=self.bq)
+        self.assertEqual((len(st["replaced"]), st["added"]["lines"]["program_history_lines"]), (1, 2))
+        self.assertEqual((self.ph_copy(), self.bq.loads), (before, loads))
+        self.assertNotIn("program_history_lines" + bk.REPLACED_SUFFIX, self.bq.tables)
+
+    def test_the_real_wrapper_refuses_a_day_that_is_not_a_date(self):
+        bq = bk.BQ.__new__(bk.BQ)                                                   # no client: the check is first
+        bq.ds = "p.d"
+        with self.assertRaises(ValueError):
+            bq.day_tail_start("program_history_lines", "2026-11-26' OR 1=1 --")
 
     def test_a_reverted_file_gets_a_new_version(self):
         self.run_()
