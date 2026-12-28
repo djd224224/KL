@@ -194,6 +194,10 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - Tag it in findings.json `incidents` (section 4) with its scope: the series, a series regex, the events or ticker prefixes, and the ET days it covers. Section 0b then reads the tax with and without it.
   - When its rule goes live, mark it `ruled`, with the rule and the day it went live (`rule_live`), and end its scope the day before (`to`). A loss in the same selectors after that is untagged again, so a rule that fails comes back as a candidate marked "recurs".
   - "Ruled" says a rule went live, not that it worked. Section 0b's "Did each incident's rule hold?" line (R-261221-11) reads each one's new fills since: held, recurred or untested. Cite the held ones, never the ruled ones, as the share of the tax that is fixed. One that recurred is a finding, unless a later rule already answers it: name that rule.
+  - **Every untested rule carries the day its flow comes back** (since 2026-12-28, R-261227-10). Set `next_test` (an ET day) and `next_test_what` (one line: what brings the flow back, and how sure the day is) in findings.json `incidents`. Take the day from primary data: Kalshi's program list, the event's own date, the bot's reveal table. Say "unverified" in the line when no program is listed yet.
+    - The line lists an untested rule before its day as waiting, and on or past it as **DUE, still untested**. Each DUE one is a finding: read that flow by hand (its fills around the day), say whether the rule held, then set its next day.
+    - When the incident's own markets are finished (one settled event, a yearly award), also set `test_scope`: the selectors (series, series_re, events, prefixes) of the markets that test the same rule next. The days since the rule then read those markets; the incident's own days and its tax tagging do not change. Keep it to markets the rule itself covers, and say in `next_test_what` why they test it.
+    - "N with no next-test date" on the line is work for this run: date them.
   - Mark one `dropped` when it turns out to be ordinary after all. It stays in the registry and tags nothing.
 - **Judge the review day's untagged losses** (section 0b's tax line). These are series-days at the bar (`TAX_CANDIDATE_USD`) or worse that lost more than their own rewards, in no incident, each split into new fills and carry. The window's largest earlier ones follow for context: they were judged on their own day.
   - Tag each with its mechanism, or say in one line why it is the ordinary cost of the market.
@@ -736,6 +740,7 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
 - **An update** names the `id` and sets any of:
   - `status`: open, ruled or dropped;
   - `rule` and `rule_live`. A ruled incident names its rule;
+  - `next_test`, `next_test_what` and `test_scope` (optional, a ruled incident's): the ET day its flow is next expected, one line on what brings it back, and the selectors of the markets that test the rule when its own are finished (step 4).
   - `mechanism` or `title`;
   - any scope key, at the top level or under `scope`. Each replaces that key; `to` ends the scope.
 - A market-day counts in the first incident whose scope holds it, in registry order. `dropped` ones tag nothing.

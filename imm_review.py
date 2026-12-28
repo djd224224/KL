@@ -12615,6 +12615,20 @@ RULES_SINCE_RECUR_USD = 250.0       # a day since whose new fills lost this much
 RULES_SINCE_RECUR_X = 0.5           # ... of the incident's worst day, is the loss come back
 INCIDENT_STATUSES = ("open", "ruled", "dropped")
 INCIDENT_TAGGING = ("open", "ruled")       # "dropped": judged ordinary after all; kept for the record
+# THE NEXT TEST (R-261227-10; Jack 2026-12-28: "Do 2-11"). An untested rule said nothing about
+# when it could be tested: on 12/27 five of twelve were untested and no line said what would
+# change that. A ruled incident may carry:
+#   next_test       the ET day its flow is next expected;
+#   next_test_what  one line: what brings the flow back, and how sure the day is;
+#   test_scope      the selectors of the markets that test the rule, when the incident's own
+#                   are finished (one settled event, a yearly award): the since-window reads
+#                   these, the incident's own days and its tax tagging are untouched.
+# An untested rule on or past its day is DUE, a finding; before it, waiting; with none, undated.
+# IMM_REVIEW_INCIDENT_NEXT_TEST=0 reads none of the three.
+def _next_test_on() -> bool:
+    return os.environ.get("IMM_REVIEW_INCIDENT_NEXT_TEST", "1").strip() != "0"
+
+
 _SCOPE_LISTS = ("series", "events", "prefixes")
 _SCOPE_KEYS = _SCOPE_LISTS + ("series_re", "from", "to", "carry_to")
 
@@ -12892,6 +12906,7 @@ def rules_since(day: date) -> dict:
     reg, _ = _incident_registry()
     incs, _ = _tagging_incidents(reg)
     end = day.isoformat()
+    nt_on = _next_test_on()
     todo = []
     for x, _, sc in incs:
         live = _et_day_arg(x.get("rule_live"))
@@ -12901,11 +12916,15 @@ def rules_since(day: date) -> dict:
         lo = sc.get("from") or (date.fromisoformat(to) - timedelta(days=RULES_SINCE_REF_DAYS - 1)).isoformat()
         after = (date.fromisoformat(max(live, to)) + timedelta(days=1)).isoformat()
         after = max(after, (day - timedelta(days=RULES_SINCE_DAYS - 1)).isoformat())
-        todo.append((x, _scope_test(dict(sc, **{"from": None, "to": None})), lo, to, after,
+        own = _scope_test(dict(sc, **{"from": None, "to": None}))
+        tsc = x.get("test_scope") if nt_on and isinstance(x.get("test_scope"), dict) else None
+        wide = _scope_test({k: tsc.get(k) for k in _SCOPE_LISTS + ("series_re",)}) if tsc else None
+        todo.append((x, own, lo, to, after,
                      {k: {"new": 0.0, "cts": 0.0, "rew": 0.0, "days": 0, "worst": 0.0, "worst_day": None}
-                      for k in ("then", "since")}))
+                      for k in ("then", "since")}, wide))
     for iso in [d for d in archive_days() if d <= end]:
-        want = [(q[1], q[5]["then" if q[2] <= iso <= q[3] else "since"]) for q in todo
+        # the incident's own days read its own markets; the days since read the test scope when it has one
+        want = [((q[1], q[5]["then"]) if q[2] <= iso <= q[3] else (q[6] or q[1], q[5]["since"])) for q in todo
                 if q[2] <= iso <= q[3] or iso >= q[4]]
         blob = load_archive(iso) if want else None
         if not blob or not blob.get("ok", True):
@@ -12922,13 +12941,19 @@ def rules_since(day: date) -> dict:
             if new < a["worst"]:
                 a["worst"], a["worst_day"] = new, iso
     out = []
-    for x, _, _, _, after, w in todo:
+    for x, _, _, _, after, w, wide in todo:
         then, since = w["then"], w["since"]
         bar = max(RULES_SINCE_RECUR_USD, -RULES_SINCE_RECUR_X * then["worst"])
         verdict = ("recurred" if -since["worst"] >= bar else
                    "untested" if since["cts"] < RULES_SINCE_MIN_CTS or since["rew"] < 1.0 else "held")
+        nt: dict = {}
+        if nt_on:
+            nd = _et_day_arg(x.get("next_test"))
+            nt = {"next_test": nd, "next_test_what": str(x.get("next_test_what") or "").strip()[:200] or None,
+                  "test_scope": bool(wide),
+                  "test": None if verdict != "untested" else "undated" if not nd else "due" if nd <= end else "waiting"}
         out.append({"id": x.get("id"), "title": x.get("title"), "rule_live": x.get("rule_live"), "from": after,
-                    "verdict": verdict,
+                    "verdict": verdict, **nt,
                     **{k: dict(a, new=round(a["new"], 2), cts=round(a["cts"]), rew=round(a["rew"], 2),
                                worst=round(a["worst"], 2),
                                c=round(100 * a["new"] / a["cts"], 1) if a["cts"] else None)
@@ -12978,6 +13003,17 @@ def incidents_ingest(day: date, entries: list, first_time) -> dict:
             why = f"status must be one of {', '.join(INCIDENT_STATUSES)}"
         if why is None and e.get("rule_live") not in (None, "") and not _et_day_arg(e.get("rule_live")):
             why = f"rule_live {e.get('rule_live')!r} is not an ET day (YYYY-MM-DD)"
+        if why is None and e.get("next_test") not in (None, "") and not _et_day_arg(e.get("next_test")):
+            why = f"next_test {e.get('next_test')!r} is not an ET day (YYYY-MM-DD)"
+        tsc = None
+        if why is None and e.get("test_scope") is not None:
+            if not isinstance(e["test_scope"], dict):
+                why = "test_scope is an object of selectors (series, series_re, events, prefixes)"
+            else:
+                tsc, why = _incident_scope({"scope": e["test_scope"]})
+                tsc = {k: v for k, v in tsc.items() if k in _SCOPE_LISTS + ("series_re",) and v}
+                if why is None and not tsc:
+                    why = "test_scope selects nothing: give series, series_re, events or prefixes"
         if why is None and iid and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", iid):
             why = f"id {iid!r}: letters, digits, '-', '_' and '.' only"
         if why is None and cur is None and not str(e.get("title") or "").strip():
@@ -12997,6 +13033,12 @@ def incidents_ingest(day: date, entries: list, first_time) -> dict:
             fields["status"] = st
         if e.get("rule_live"):
             fields["rule_live"] = _et_day_arg(e.get("rule_live"))
+        if e.get("next_test"):
+            fields["next_test"] = _et_day_arg(e.get("next_test"))
+        if str(e.get("next_test_what") or "").strip():
+            fields["next_test_what"] = str(e["next_test_what"]).strip()[:200]
+        if tsc:
+            fields["test_scope"] = tsc
         note = str(e.get("note") or "")[:300]
         if cur is None:
             iid = iid or _next_incident_id(new_sc.get("from") or iso, by_id)
@@ -13766,15 +13808,37 @@ def _ev_rules_since(rs: Optional[dict], a) -> None:
         s, t = r.get("since") or {}, r.get("then") or {}
         return (f"{r['id']} {_cell(r.get('title'), 50)} {c(s)} a contract on {_f(s.get('cts')):,.0f} in {s.get('days')} "
                 f"days ({c(t)} in the incident)"
-                + (f", worst day {_usd(s.get('worst'))} on {s['worst_day']}" if s.get("worst_day") else ""))
+                + (f", worst day {_usd(s.get('worst'))} on {s['worst_day']}" if s.get("worst_day") else "")
+                + (", read on its test scope" if r.get("test_scope") else ""))
+
+    def wait(r: dict) -> str:
+        if r.get("test") != "waiting":
+            return str(r["id"])
+        return (f"{r['id']} (waiting to {r['next_test']}" + (f": {r['next_test_what']}" if r.get("next_test_what") else "")
+                + ")")
+
+    def due(r: dict) -> str:
+        s = r.get("since") or {}
+        return (f"{r['id']} {_cell(r.get('title'), 50)}, due {r['next_test']}"
+                + (f" ({r['next_test_what']})" if r.get("next_test_what") else "")
+                + f": {_f(s.get('cts')):,.0f} contracts and {_usd(s.get('rew'), False)} of rewards since its rule"
+                + (", on its test scope" if r.get("test_scope") else ""))
+
+    dues = [r for r in by["untested"] if r.get("test") == "due"]
+    rest = [r for r in by["untested"] if r.get("test") != "due"]
+    undated = [r for r in rest if r.get("test") == "undated"]
 
     a(f"{head} Its markets' new fills from the day after its rule to {rs.get('to')} [M]: "
       + ", ".join(f"{len(by[v])} {v}" for v in by) + f", of {len(rows)}."
       + (" **RECURRED:** " + "; ".join(one(r) for r in by["recurred"]) + ". A finding, unless a later rule answers it."
          if by["recurred"] else "")
       + (" Held: " + "; ".join(one(r) for r in by["held"]) + "." if by["held"] else "")
+      + (" **DUE, still untested:** " + "; ".join(due(r) for r in dues) + ". A finding each: read that flow by "
+         "hand, then set its next date, or a test_scope when its own markets are finished." if dues else "")
       + (f" Untested (under {RULES_SINCE_MIN_CTS:,.0f} contracts since, or no rewards): "
-         + ", ".join(str(r["id"]) for r in by["untested"]) + "." if by["untested"] else ""))
+         + ", ".join(wait(r) for r in rest) + "." if rest else "")
+      + (f" {len(undated)} of them with no next-test date: set one (findings.json incidents: next_test, "
+         "next_test_what)." if undated else ""))
 
 
 def _ev_tax_split(tx: Optional[dict], a) -> None:

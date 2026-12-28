@@ -7519,6 +7519,89 @@ class RulesSinceTests(Base):
         self.assertIn("Held: INC-HELD ", L[0])
         self.assertIn("no rewards): INC-THIN, INC-GONE.", L[0])
 
+    # ---- the next test (R-261227-10)
+    def test_an_untested_rule_says_when_its_flow_is_due_and_goes_due_past_the_day(self):
+        self.book()
+        reg = rv._load_json(rv.incidents_path())
+        by = {x["id"]: x for x in reg["incidents"]}
+        by["INC-THIN"].update(next_test="2027-01-06", next_test_what="the next reveal on the bot's table")
+        by["INC-GONE"].update(next_test=self.iso(20), next_test_what="its program was to re-list")
+        by["INC-HELD"].update(next_test=self.iso(1))                       # held: its date is not read
+        rv._write_json(rv.incidents_path(), reg)
+        rs = rv.rules_since(self.END)
+        got = {r["id"]: r for r in rs["rows"]}
+        self.assertEqual({k: r["test"] for k, r in got.items()},
+                         {"INC-HELD": None, "INC-BACK": None, "INC-THIN": "waiting", "INC-GONE": "due"})
+        L = []
+        rv._ev_rules_since(rs, L.append)
+        self.assertIn("1 recurred, 1 held, 2 untested, of 4.", L[0])
+        self.assertIn(" **DUE, still untested:** INC-GONE the INC-GONE loss, due 2026-12-20 (its program was to "
+                      "re-list): 5,000 contracts and $0 of rewards since its rule. A finding each: read that flow by "
+                      "hand, then set its next date, or a test_scope when its own markets are finished.", L[0])
+        self.assertIn("no rewards): INC-THIN (waiting to 2027-01-06: the next reveal on the bot's table).", L[0])
+        self.assertNotIn("with no next-test date", L[0])
+        # the day itself is due; no date at all is said once, by count
+        by["INC-GONE"]["next_test"] = self.END.isoformat()
+        del by["INC-THIN"]["next_test"]
+        rv._write_json(rv.incidents_path(), reg)
+        rs = rv.rules_since(self.END)
+        self.assertEqual({r["id"]: r["test"] for r in rs["rows"] if r["verdict"] == "untested"},
+                         {"INC-THIN": "undated", "INC-GONE": "due"})
+        L = []
+        rv._ev_rules_since(rs, L.append)
+        self.assertIn("no rewards): INC-THIN. 1 of them with no next-test date: set one (findings.json incidents: "
+                      "next_test, next_test_what).", L[0])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_INCIDENT_NEXT_TEST": "0"}):
+            rs = rv.rules_since(self.END)
+            self.assertNotIn("test", rs["rows"][0])
+            L = []
+            rv._ev_rules_since(rs, L.append)
+            self.assertIn("no rewards): INC-THIN, INC-GONE.", L[0])
+            self.assertNotIn("DUE", L[0])
+            self.assertNotIn("next-test", L[0])
+
+    def test_a_test_scope_reads_the_markets_that_test_a_rule_whose_own_are_finished(self):
+        # one settled event: nothing of its own trades again, the series' later events do
+        inc = self.inc("INC-EVT", "KXNONE", self.iso(10), to=self.iso(9))
+        inc["scope"] = {"events": ["KXFX-1"], "to": self.iso(9)}
+        self.registry(inc)
+        self.archive(date(2026, 12, 9), {"KXFX-1-A": _row(rew=5, pnl=-600, cts=2000),
+                                         "KXFX-2-A": _row(rew=5, pnl=-5000, cts=2000)})     # not the incident's
+        self.archive(date(2026, 12, 12), {"KXFX-2-A": _row(rew=50, pnl=-40, cts=3000),
+                                          "KXOTHER-1-A": _row(rew=50, pnl=-900, cts=3000)})
+        r = rv.rules_since(self.END)["rows"][0]
+        self.assertEqual((r["verdict"], r["test"], r["test_scope"], r["since"]["cts"]), ("untested", "undated", False, 0))
+        reg = rv._load_json(rv.incidents_path())
+        reg["incidents"][0]["test_scope"] = {"series": ["KXFX"]}
+        rv._write_json(rv.incidents_path(), reg)
+        r = rv.rules_since(self.END)["rows"][0]
+        self.assertEqual((r["verdict"], r["test"], r["test_scope"]), ("held", None, True))
+        self.assertEqual((r["since"]["cts"], r["since"]["new"]), (3000, -40.0))
+        self.assertEqual((r["then"]["cts"], r["then"]["worst"]), (2000, -600.0))           # its own event alone
+        L = []
+        rv._ev_rules_since(rv.rules_since(self.END), L.append)
+        self.assertIn("(-30.0c in the incident), worst day -$40 on 2026-12-12, read on its test scope.", L[0])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_INCIDENT_NEXT_TEST": "0"}):
+            self.assertEqual(rv.rules_since(self.END)["rows"][0]["verdict"], "untested")
+
+    def test_the_review_sets_a_next_test_through_findings_and_a_bad_one_is_refused(self):
+        self.registry(self.inc("INC-A", "KXAAA", self.iso(10), to=self.iso(9)))
+        res = rv.incidents_ingest(self.END, [
+            {"id": "INC-A", "next_test": "2027-01-06", "next_test_what": " SAG nominations ",
+             "test_scope": {"series": "kxsagnom", "from": "2026-12-01"}},
+            {"id": "INC-A", "next_test": "January"},
+            {"id": "INC-A", "test_scope": {"from": "2026-12-01"}},
+            {"id": "INC-A", "test_scope": "KXSAGNOM"}], lambda *a: True)
+        self.assertEqual(res["updated"], ["INC-A"])
+        self.assertEqual([x["why"] for x in res["rejected"]],
+                         ["next_test 'January' is not an ET day (YYYY-MM-DD)",
+                          "test_scope selects nothing: give series, series_re, events or prefixes",
+                          "test_scope is an object of selectors (series, series_re, events, prefixes)"])
+        x = rv._load_json(rv.incidents_path())["incidents"][0]
+        self.assertEqual((x["next_test"], x["next_test_what"], x["test_scope"]),
+                         ("2027-01-06", "SAG nominations", {"series": ["KXSAGNOM"]}))
+        self.assertEqual(x["scope"], {"series": ["KXAAA"], "to": self.iso(9)})           # its own scope untouched
+
     def test_a_small_loss_is_never_the_loss_come_back(self):
         # half of a small incident's worst day is noise: the $250 floor holds
         self.registry(self.inc("INC-S", "KXSML", self.iso(10), to=self.iso(9)))
