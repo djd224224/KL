@@ -10868,6 +10868,7 @@ def email_flags(day: date, em: Optional[dict]) -> List[dict]:
 # With no report there is no flag: the weekly task waits on Jack's yes.
 # IMM_REVIEW_CLOCK_SWEEP=0 turns it off.
 CLOCK_SWEEP_FILE = "clock_sweep.json"
+CLOCK_SWEEP_LOG = "clock_sweep_log.jsonl"     # one row a sweep, written by the sweep beside its report
 CLOCK_SWEEP_STALE_DAYS = 9          # weekly, plus two days' slack
 CLOCK_BOMB_P1_DAYS = 7              # a bomb that trips within this many days (or has tripped) is P1
 _CLOCK_SWEEP_HOW = ("Run it by hand with `python -m clock_sweep.sweep run` (task \"KL clock-sweep\", "
@@ -11223,6 +11224,83 @@ def _rerun_of(rerun: Optional[dict], tid: str) -> Tuple[Optional[bool], str]:
     return (False, f"not re-run this morning: {why}") if why else (None, "")
 
 
+# WHICH BOMBS ARE NEW (R-261227-08, asked for since R-261220-12; standing approval S1). The flag
+# said the sweep saw a test fail twice, never whether the list had changed. On 12/21 five new
+# bombs were the day-old fix of three that left in the same run and the pack printed six either
+# way; on 12/28 two new ones took three calls to tell from stale flags. The sweep keeps one row a
+# run beside its report, so each flag now says whether its test is new in this sweep or since
+# which sweep it has been listed, which tests left the list, and which commits on main since the
+# swept sha touch the test's files. A row with under half the report's modules is a run by hand
+# on a few modules: it is no list to compare with.
+def bomb_history(rep: dict, rows: Optional[List[dict]] = None) -> dict:
+    """{"prev": the run id of the sweep before the report's, or None, "since": {test: (the run id
+    it has been listed since, sweeps running)}, "left": [tests the sweep before listed and this
+    one does not]}. Complete sweeps only, read from the sweep's own log."""
+    out: Dict[str, Any] = {"prev": None, "since": {}, "left": []}
+    if rows is None:
+        try:
+            rows = list(_iter_jsonl(os.path.join(MOAT_DIR, CLOCK_SWEEP_LOG)))
+        except OSError:
+            rows = []
+    me, total = str(rep.get("run_id") or ""), _f(rep.get("modules_total"))
+    if not me or rep.get("status") != "complete":
+        return out
+    before = sorted((r for r in rows if isinstance(r, dict) and r.get("status") == "complete"
+                     and str(r.get("run_id") or "") < me and isinstance(r.get("bombs"), list)
+                     and _f(r.get("modules_total")) >= total / 2.0), key=lambda r: str(r["run_id"]))
+    if not before or total < _f(before[-1].get("modules_total")) / 2.0:     # the report itself is a run by hand
+        return out
+    out["prev"] = str(before[-1]["run_id"])
+    mine = [str(x.get("test") or "") for x in rep.get("bombs") or [] if isinstance(x, dict)]
+    for tid in mine:
+        since, n = me, 1
+        for r in reversed(before):
+            if tid not in r["bombs"]:
+                break
+            since, n = str(r["run_id"]), n + 1
+        out["since"][tid] = (since, n)
+    out["left"] = sorted(t for t in before[-1]["bombs"] if t not in mine)
+    return out
+
+
+def _sweep_day(run_id: str) -> str:
+    """20261228T030001Z -> 12-28."""
+    return f"{run_id[4:6]}-{run_id[6:8]}" if len(run_id) >= 8 and run_id[:8].isdigit() else run_id
+
+
+def _bomb_commits(sha: str, module: str) -> Optional[List[str]]:
+    """main's commits after the swept sha that touch the test module or the module it tests,
+    newest first, at most 3; None when git cannot say (no such sha here)."""
+    files = [module + ".py"] + ([module[5:] + ".py"] if module.startswith("test_") else [])
+    rc, text = _git("log", "-3", "--format=%h %s", f"{sha}..main", "--", *files)
+    if rc != 0:
+        return None
+    return [_one_line(x, 110) for x in text.splitlines() if x.strip()]
+
+
+def _bomb_history_lines(b: dict, hist: dict, sha: str, first: bool) -> List[str]:
+    tid, out = str(b.get("test") or "?"), []
+    since = (hist.get("since") or {}).get(tid)
+    if since and hist.get("prev"):
+        out.append(f"NEW in this sweep: the sweep of {_sweep_day(hist['prev'])} did not list it" if since[1] == 1
+                   else f"listed since the sweep of {_sweep_day(since[0])}, {since[1]} sweeps running")
+    if first and hist.get("left"):
+        left = hist["left"]
+        out.append(f"left the list since the sweep of {_sweep_day(hist['prev'])}: " + ", ".join(left[:4])
+                   + (f" and {len(left) - 4} more" if len(left) > 4 else ""))
+    if _f(b.get("last_pass_shift")) == 0 and 0 < _f(b.get("first_fail_shift")) <= 1:
+        out.append("it fails from the first day of any shift, so no calendar date is behind it: check first for a "
+                   "test that sets the shifted clock beside the box's own (git, a process's start, PowerShell), "
+                   "as on 12/20, 12/26 and 12/28, before pinning anything")
+    mod = str(b.get("module") or tid.split(".")[0])
+    commits = _bomb_commits(sha, mod) if sha else None
+    if commits:
+        out.append(f"on main since the swept sha, touching {mod}: " + "; ".join(commits))
+    elif commits is not None:
+        out.append(f"no commit on main since the swept sha touches {mod}.py or the module it tests")
+    return out
+
+
 def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None,
                       rerun: Optional[dict] = None) -> List[dict]:
     """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json). `rerun`
@@ -11258,6 +11336,7 @@ def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float
                          "30 min, or another test_incentive_mm run for an hour; a failure's error is in the report. "
                          + _CLOCK_SWEEP_HOW + ".",
                          [rep.get("summary") or ""]))
+    hist, first = bomb_history(rep), True
     for b in rep.get("bombs") or []:
         tid = str(b.get("test") or "?")
         by = _utc_ts(b.get("trips_by"))
@@ -11278,7 +11357,9 @@ def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float
                          "breaks as time passes, fix the code. Re-check: `python -m clock_sweep.sweep bisect "
                          f"{tid} {_f(b.get('last_pass_shift')):g} {_f(b.get('first_fail_shift'), 35.0):g}`.",
                          [x for x in (_one_line(b.get("detail") or "", 200),
-                                      f"passes at +{_f(b.get('last_pass_shift')):g}d; fails at {fails}", saw) if x]))
+                                      f"passes at +{_f(b.get('last_pass_shift')):g}d; fails at {fails}", saw) if x]
+                         + _bomb_history_lines(b, hist, str(rep.get("sha") or ""), first)))
+        first = False
     red_all = rep.get("red_today") or []
     seen_red = [(x, *_rerun_of(rerun, str(x.get("test") or ""))) for x in red_all]
     red = [x for x, green, _saw in seen_red if not green]

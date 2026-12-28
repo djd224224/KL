@@ -6585,6 +6585,67 @@ class TestClockSweepFlags(Base):
         with mock.patch.dict(os.environ, {"IMM_REVIEW_CLOCK_SWEEP": "0"}):
             self.assertEqual(rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB]), now=self.NOW), [])
 
+    # ---- which bombs are new since the sweep before (R-261227-08)
+    def log_rows(self):
+        a, b_, c = "test_a.T.test_1", "test_b.T.test_2", "test_c.T.test_3"
+        return [{"run_id": "20261116T030000Z", "status": "complete", "modules_total": 190, "bombs": [b_]},
+                {"run_id": "20261123T030000Z", "status": "complete", "modules_total": 192, "bombs": [a, b_]},
+                {"run_id": "20261126T120000Z", "status": "complete", "modules_total": 2, "bombs": []},      # by hand
+                {"run_id": "20261130T030000Z", "status": "complete", "modules_total": 193, "bombs": [a, b_, c]},
+                {"run_id": "20261203T030000Z", "status": "stopped", "modules_total": 193, "bombs": []},
+                {"run_id": "20261207T030000Z", "status": "complete", "modules_total": 194, "bombs": [a, "test_x.TestY.test_z"]},
+                {"run_id": "20261214T030000Z", "status": "complete", "modules_total": 194, "bombs": []}]     # a later one
+
+    def test_the_sweeps_own_log_says_which_bombs_are_new_which_stayed_and_which_left(self):
+        a = dict(self.BOMB, test="test_a.T.test_1", module="test_a")
+        h = rv.bomb_history(self.rep(bombs=[self.BOMB, a]), self.log_rows())
+        self.assertEqual(h["prev"], "20261130T030000Z")                  # not the stopped sweep, nor the later one
+        self.assertEqual(h["since"], {"test_x.TestY.test_z": ("20261207T030000Z", 1),      # new in this sweep
+                                      "test_a.T.test_1": ("20261123T030000Z", 3)})         # the 2-module run is no gap
+        self.assertEqual(h["left"], ["test_b.T.test_2", "test_c.T.test_3"])
+        # no earlier sweep, a report that did not finish, no log: nothing to compare with
+        for rep, rows in ((self.rep(bombs=[a]), self.log_rows()[:0]),
+                          (self.rep(bombs=[a], status="stopped"), self.log_rows()),
+                          (self.rep(bombs=[a], run_id="20261101T030000Z"), self.log_rows())):
+            self.assertEqual(rv.bomb_history(rep, rows), {"prev": None, "since": {}, "left": []})
+        self.assertEqual(rv.bomb_history(self.rep(bombs=[a])), {"prev": None, "since": {}, "left": []})   # no file
+        # a report on a few modules by hand is no list either: nothing "left" it
+        self.assertEqual(rv.bomb_history(self.rep(bombs=[], modules_total=2), self.log_rows()),
+                         {"prev": None, "since": {}, "left": []})
+
+    def test_a_bomb_flag_says_new_or_since_when_what_left_and_what_main_did_since(self):
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_LOG), "w") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in self.log_rows()) + "{torn\n")
+        a = dict(self.BOMB, test="test_a.T.test_1", module="test_a")
+        asked = []
+
+        def git(*args, **kw):
+            asked.append(args)
+            return (0, "abc1234 pin the clock\n") if "test_a.py" in args else (0, "")
+        with mock.patch.object(rv, "_git", git):
+            fl = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB, a]), now=self.NOW)
+        self.assertEqual(fl[0]["evidence"][2:],
+                         ["NEW in this sweep: the sweep of 11-30 did not list it",
+                          "left the list since the sweep of 11-30: test_b.T.test_2, test_c.T.test_3",
+                          "no commit on main since the swept sha touches test_x.py or the module it tests"])
+        self.assertEqual(fl[1]["evidence"][2:],
+                         ["listed since the sweep of 11-23, 3 sweeps running",        # what left is said once
+                          "on main since the swept sha, touching test_a: abc1234 pin the clock"])
+        self.assertEqual(asked[0], ("log", "-3", "--format=%h %s", "a" * 40 + "..main", "--", "test_x.py", "x.py"))
+        # git cannot say (the sha is not here): no line about commits, and nothing else changes
+        with mock.patch.object(rv, "_git", lambda *a_, **k: (128, "fatal: bad revision")):
+            fl = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB]), now=self.NOW)
+        self.assertEqual(len(fl[0]["evidence"]), 4)
+        self.assertNotIn("commit", " ".join(fl[0]["evidence"]))
+
+    def test_a_bomb_that_fails_from_the_first_day_of_any_shift_is_called_a_likely_harness_mix(self):
+        # 12/20, 12/26 and 12/28: each such "bomb" was a test setting the shifted clock beside the box's own
+        mix = dict(self.BOMB, last_pass_shift=0.0, first_fail_shift=1.0)
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[mix, self.BOMB]), now=self.NOW)
+        self.assertIn("it fails from the first day of any shift, so no calendar date is behind it", fl[0]["evidence"][-1])
+        self.assertEqual(len(fl[1]["evidence"]), 2)                      # passes at +3d: a date may be behind it
+
     def test_section_0_reads_the_report_where_the_sweep_writes_it(self):
         from clock_sweep import sweep
         self.assertEqual(os.path.relpath(sweep.DEFAULT_REPORT, sweep.STATUS_DIR),
