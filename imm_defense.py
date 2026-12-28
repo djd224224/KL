@@ -107,8 +107,8 @@ def defense_class(series: str) -> str:
         cls = "live_price"
     else:
         try:
-            import imm_dashboard                      # noqa: WPS433 (lazy: heavy-ish)
-            fam, grp = imm_dashboard.family_of(s)
+            import imm_families                       # noqa: WPS433 (lazy; the dashboard's families, without its page builder)
+            fam, grp = imm_families.family_of(s)
             cls = ("live_price" if grp in _LIVE_PRICE_GROUPS
                    else FAMILY_CLASS.get(fam, "other"))
         except Exception:                             # the class never stops the bot

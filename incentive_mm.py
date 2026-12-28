@@ -29178,23 +29178,25 @@ FAMILY_SIDE_LEANS = _family_lean_spec(os.environ.get("IMM_FAMILY_SIDE_LEANS",
                                                      _DEFAULT_FAMILY_SIDE_LEANS))
 FAMILY_LEAN_TTL_SECS = 6 * 3600
 _family_cache: Dict[str, Tuple[float, str]] = {}
-_family_mod_failed = 0.0           # when importing imm_dashboard last failed
+_family_mod_failed = 0.0           # when importing imm_families last failed
 
 
 def _dashboard_family(series: str) -> str:
-    """imm_dashboard.family_of's family for a series, '' when the module will
+    """imm_families.family_of's family for a series (the dashboard's families; in
+    imm_families.py since 2026-12-28, so an edit of the page builder no longer
+    restarts this bot), '' when the module will
     not import (tried again after an hour) or the lookup raises."""
     global _family_mod_failed
     if time.time() - _family_mod_failed < 3600:
         return ""
     try:
-        import imm_dashboard
+        import imm_families
     except Exception as e:
         _family_mod_failed = time.time()
-        log(f"[IMM] ! family side leans off for an hour: imm_dashboard: {e}")
+        log(f"[IMM] ! family side leans off for an hour: imm_families: {e}")
         return ""
     try:
-        return str(imm_dashboard.family_of(series)[0] or "")
+        return str(imm_families.family_of(series)[0] or "")
     except Exception:
         return ""
 

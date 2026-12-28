@@ -2861,5 +2861,75 @@ class AccountReadAheadTests(unittest.TestCase):
                 b.acct_read.thread.join(10)
         self.assertIs(sys.stdout, self.stdout0)
 
+class TestLineupReadsTheTaskState(unittest.TestCase):
+    """Jack 2026-12-28: "Do all", to "remove the false alerts". Three jobs
+    whose scheduled tasks are disabled read "did not send today" in red every
+    day; a row now knows its task's state and a disabled one is not late."""
+
+    CSV = ('"\\KL imm new-programs","N/A","Disabled"\r\n"\\KL imm toxic-halts","12/29/2026 7:15:00 AM","Ready"\r\n'
+           '"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag","N/A","Ready"\r\n"TaskName","Next Run Time","Status"\r\n\r\n')
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm_lineup_test_")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(setattr, dash, "STATUS_DIR", dash.STATUS_DIR)
+        dash.STATUS_DIR = self.dir
+        self.now = datetime(2026, 12, 28, 15, 0, tzinfo=timezone.utc).timestamp()      # 10:00 ET
+
+    def touch(self, name, text=""):
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def rows(self, states):
+        return {r["label"]: r for r in dash.lineup_rows(self.now, states)}
+
+    def test_one_schtasks_call_gives_every_tasks_state(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout=self.CSV)
+        self.assertEqual(dash.task_states(run), {"KL imm new-programs": "Disabled", "KL imm toxic-halts": "Ready",
+                                                "Microsoft\\Windows\\Defrag\\ScheduledDefrag": "Ready"})
+        self.assertEqual(calls, [["schtasks", "/query", "/fo", "csv", "/nh"]])
+
+    def test_a_read_that_fails_or_is_switched_off_gives_nothing(self):
+        def boom(cmd, **kw):
+            raise OSError("no schtasks")
+        with mock.patch.object(dash, "log") as said:
+            self.assertEqual(dash.task_states(boom), {})
+        self.assertIn("task states not read (OSError)", said.call_args[0][0])
+        with mock.patch.object(dash, "TASK_STATES_ON", False):
+            self.assertEqual(dash.task_states(lambda *a, **k: self.fail("read while off")), {})
+
+    def test_a_disabled_task_is_off_with_its_last_send_and_a_live_one_is_not(self):
+        self.touch("imm_new_programs_sent_2026-11-20.marker")
+        self.touch("imm_new_programs_sent_2026-11-27.marker")
+        self.touch("new-programs-task.log", "Traceback (most recent call last):\nValueError: old trouble\n")
+        self.touch("imm_quote_gaps_sent_2026-10-11.marker")
+        self.touch("quote-gaps-task.log", "RuntimeError: still broken\n")
+        self.touch("imm_toxic_halts_sent_2026-12-28.marker")
+        rows = self.rows({"KL imm new-programs": "Disabled", "KL imm quote-gaps": "Ready", "KL imm toxic-halts": "Ready"})
+        new = rows["New programs email"]
+        self.assertEqual((new["ok"], new["ever"], new.get("off"), new.get("last"), new["note"]),
+                         (False, True, True, "2026-11-27", ""))                # an old error of a stopped job is no news
+        gaps = rows["Quotes & overrides"]                                         # its task is live: late is late
+        self.assertEqual((gaps["ok"], gaps["ever"], gaps.get("off"), gaps["note"]),
+                         (False, True, None, "RuntimeError: still broken"))
+        tox = next(r for k, r in rows.items() if k.startswith("Toxic-halts run"))
+        self.assertEqual((tox["ok"], tox.get("off")), (True, None))
+        self.assertIsNone(rows["Portfolio + IMM digest"].get("off"))              # no task named: as before
+
+    def test_an_unread_state_alerts_as_before(self):
+        self.touch("imm_new_programs_sent_2026-11-27.marker")
+        row = self.rows({})["New programs email"]
+        self.assertEqual((row["ok"], row["ever"], row.get("off")), (False, True, None))
+
+    def test_every_job_names_a_time_and_at_most_one_task(self):
+        for label, marker, logname, at, task in dash.LINEUP:
+            self.assertRegex(at, r"^\d\d:\d\d$", label)
+            self.assertTrue(task is None or task.startswith("KL "), label)
+
+
 if __name__ == "__main__":
     unittest.main()
