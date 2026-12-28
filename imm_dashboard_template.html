@@ -4508,13 +4508,16 @@ function stripPnl() {
     return { v: num(t.pnl) + num(LIVE.pnl) - num(b.status_pnl), et: true };
   return { v: num(LIVE.pnl), et: false };
 }
-function liveAcct(now) {              // the risk daemon's reading of the account, every 30 s (Jack 2026-12-28: "1-5")
+// The risk daemon's reading of the account (Jack 2026-12-28: "1-5"). Its log gets a line every 5 minutes (measured
+// 2026-12-28: 300 s between lines), so the figure says its own time, and is marked late past two missed lines.
+const ACCT_LATE_S = 660;
+function liveAcct(now) {
   const a = LIVE.acct;
   if (!a || a.usd == null) return "";
-  return '<span title="The risk daemon\'s reading, taken every 30 seconds: cash plus positions at Kalshi\'s last trade on the main account (measured; the other accounts are in the Account box above, once a build). The change is since the bot\'s 5am CT roll, deposits and withdrawals netted; rewards credited count in it. Resting = the resting orders\' cost as a multiple of the account' + (a.warn ? "; the daemon warns at " + num(a.warn) + "×" : "") + '.">account <b>' + fmtUSD(a.usd, { dp: 0 }) + "</b>" +
+  return '<span title="The risk daemon\'s reading, logged every 5 minutes: cash plus positions at Kalshi\'s last trade on the main account (measured; the other accounts are in the Account box above, once a build). The change is since the bot\'s 5am CT roll, deposits and withdrawals netted; rewards credited count in it. Resting = the resting orders\' cost as a multiple of the account' + (a.warn ? "; the daemon warns at " + num(a.warn) + "×" : "") + '.">account <b>' + fmtUSD(a.usd, { dp: 0 }) + "</b>" +
     (a.chg != null ? ' <span class="' + cls(a.chg) + '">' + fmtUSD(a.chg, { sign: true, dp: 0 }) + "</span> since 5am CT" : "") +
     (a.x != null ? " · resting " + num(a.x).toFixed(1) + "×" : "") +
-    (now - a.at > 180 ? ' <span class="bad">read ' + dur(now - a.at) + " ago</span>" : "") + "</span>";
+    (now - a.at > ACCT_LATE_S ? ' <span class="bad">read ' + dur(now - a.at) + " ago</span>" : ' <span class="muted">at ' + tET(a.at) + "</span>") + "</span>";
 }
 function renderLive() {
   const b = $("livebar");

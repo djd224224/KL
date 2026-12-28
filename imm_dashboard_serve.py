@@ -147,8 +147,8 @@ def live_state(dash_dir: str, full_page: str, now: float = None) -> dict:
 
 def live_account(status_dir: str, now: float):
     """The account between builds (Jack 2026-12-28: "1-5", to "the strip has no
-    account figure"): the risk daemon's newest reading, which it takes every
-    30 s -- cash + positions at Kalshi's last trade on the main account, its
+    account figure"): the risk daemon's newest logged reading (a line every 5
+    minutes, so "at" goes with it) -- cash + positions at Kalshi's last trade on the main account, its
     change since the 5am CT roll (deposits and withdrawals netted), and the
     resting orders as a multiple of it. None with no reading under 30 minutes
     old; never an error to the page."""

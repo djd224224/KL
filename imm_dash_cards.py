@@ -192,7 +192,7 @@ def limits_card(risk_dir: str, now: float = None, tail: int = LIMITS_TAIL_BYTES)
     warning line, and the account itself (limit 1: cash + positions at Kalshi's
     last trade on the main account, and its change since the 5am CT roll with
     deposits and withdrawals netted). None when there is no line, or it is over
-    LIMITS_MAX_AGE_S old (the daemon reads every 30 s)."""
+    LIMITS_MAX_AGE_S old (the daemon's log gets a line every 5 minutes)."""
     now = time.time() if now is None else now
     files = sorted(glob.glob(os.path.join(risk_dir, "shadow_*.jsonl")))
     if not files:
