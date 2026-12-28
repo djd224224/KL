@@ -384,10 +384,10 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - **A row is a KIND of alert, not one email** (R-261208-05, 12/09). "Sent" counts every mail of the kind and the subject shown is the latest; "each a different subject" or "N different subjects" means new counts, not a repeat. A span that crosses an ET day carries both dates. Before calling an alert a repeat, read `run-logs/pvd-scan/alerts_sent.jsonl` (wave alerts) or the sender's own log: on 12/08 nine different wave "your call" mails over 24 h were called one email sent nine times in six minutes.
   - **An alert no rule knows** (`email:alert-<subject>`, P3) has a failure word in its subject. Read its sender's code and name what it means. If it is real, propose adding it to `EMAIL_BOX_KINDS` in imm_review.py.
   - **Mail from outside: the system's own only.** A GitHub workflow that failed 2+ times (`email:gh-failing-<workflow>`): GitHub mails failures only, so check the latest run with `gh run list --workflow "<name>" -L 5` before calling it fixed. Also a GitHub security alert or review request, a Kalshi notice that asks for something, or cron-job.org's "Cronjob failed: <job>" (the outside monitor that dispatches the KXHIGH logger), while it is still in the inbox unanswered (`email:thr-<thread>`). Archived counts as handled.
-  - **Personal mail is out of the review** (Jack 2026-12-13, of the line "Two emails: an AXS email verification and one personal email from Saturday are still unanswered.": "remove anything in the review about personal emails"). Mail from a person, a sign-in or verification code, a receipt or a bill, an invitation, a newsletter: the collector never counts, lists or flags it, and the review never mentions it, in any section or in "Still waiting on you".
+  - **Personal mail is out of the review** (Jack 2026-12-13, of the line "Two emails: an AXS email verification and one personal email from Saturday are still unanswered.": "remove anything in the review about personal emails"). Mail from a person, a sign-in or verification code, a receipt or a bill, an invitation, a newsletter: the collector never counts, lists or flags it, and the review never mentions it, in any section or in the "Waiting on you" list.
   - **The answer for each flag:** what it is, whether it is still true now, who acts, and the one thing to do.
   - **An alert that fires for days with nobody acting is a finding itself.** Fix its cause, or propose silencing it (Jack's call): alert fatigue hides the next real one. On 12/05, 27 of the box's 54 alerts were out of the inbox and unread when the review read them (the section's second line counts them).
-  - **What only Jack can do** (a login, money, a token) goes in "Still waiting on you" every day it stays open, with the exact command.
+  - **What only Jack can do** (a login, money, a token) goes in findings.json `waiting` as a to-do every day it stays open, with the exact command (section 3).
   - **`ops:email-pass-failed` (P2):** the inbox could not be read (credentials, IMAP, Gmail). The section says why.
   - `IMM_REVIEW_EMAIL=0` turns the section off.
 - **(c4) The cheap-side books' series for Jack's OK** (section 6d, since 12/06; Jack: "bring 'cheap book suggestions for you to approve' into the daily review email so its centralized"). The daily check (`cheap_scan.py --discover`, 08:30 ET) lists the far-dated series outside the cheap-side list where a 1-2c rung would pay. The email shows them mechanically in their own block under the decisions, from evidence.json, and a real send marks them shown in `run-logs/cheap-scan/series.json`. Never make one a decision card or a finding. Do raise a STALE or missing check (the 08:30 task failed: `ops:cheap-discover-stale`, P3). Approving stays Jack's call: "approve <series> for the cheap-side books" (`cheap_scan.py --approve`). `IMM_REVIEW_CHEAP=0` turns the section off.
@@ -578,7 +578,7 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 **Step 9. Prioritise.**
 - Score = expected $/day (risk-adjusted, after the realisation factor) x confidence. P0/P1 ops go first.
 - **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers, step 5b's `ideas` and step 2b's `northstar` steps sit outside the 3, each in its own block (ideas: no cap since 2026-11-30, Jack: "yes the review email should allow unlimited ideas").
-- A finding already in the ledger does not get repeated in the body. It reappears only if its severity rose, or as one line in "Still waiting on you" once it has waited 3+ days.
+- A finding already in the ledger does not get repeated in the body. It reappears only if its severity rose. The "Waiting on you" list at the top of the email shows every item still waiting on Jack, so review.md does not list them again.
 - Everything else goes in the ledger only.
 
 **Step 10. Write and ingest.**
@@ -701,7 +701,9 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 }
 ```
 
-Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises to look again (step 7); `"compound": true` is set for you on `compound` entries.
+Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises to look again (step 7); `"compound": true` is set for you on `compound` entries; `decide_by` and `decide_why` on anything that asks Jack for a yes and stops being worth it on a known day.
+- `"decide_by": "2026-12-31"` is the last day his answer still helps; `"decide_why": "the programs end that night"` says what happens then, in at most 80 characters.
+- Take the day from a real source: an event's time, a program's end, a test's last day, a notice. Leave both out when there is none. Never guess one, and never copy `recheck_on` into it: that is the day the review looks again, not the day Jack runs out of time.
 
 **`ideas`** (step 5b) take the same fields as a finding. Ingest makes each a ledger item of kind `idea` that waits on Jack's yes (`decision_needed` defaults to true). Their block in the email, "Farming ideas", sits under the decision cards and is never one of the 3. Write `email.fix` as the pilot in one sentence and `email.value` as the floor-checked modelled net over what is left of the program.
 
@@ -751,6 +753,18 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
 
   It never overwrites a registry it cannot read.
 
+**`waiting`** (Jack 2026-12-28: one "waiting on you" list at the top, sorted by deadline, then dollars) holds what the "Waiting on you" list needs beyond the ledger:
+```json
+"waiting": [
+  {"id": "R-261226-14", "decide_by": "2026-12-31", "why": "the current programs end that night"},
+  {"todo": "Sign the Remote Control login back in", "how": "run `claude auth login`", "decide_by": null}
+]
+```
+- **An entry with an `id`** dates an item that was already waiting. Evidence section 9 prints each waiting item with its deadline or "no deadline". Read that line every day, and date an item once a real deadline is known (same rule as `decide_by` on a finding). `"decide_by": null` takes a wrong day off.
+- **An entry with a `todo`** is something only Jack can do that no ledger item holds: a login, money, a token (step 6c's open email flags). `how` is the exact command. It shows only on the day it is written, so write it every day until it is done. Never personal mail (Jack 2026-12-13).
+- Ingest rejects these and says why (`ledger ingest` prints them under `waiting`): an unknown id, an item that is already decided, a day that does not parse, a day before the review's day, an entry with neither `id` nor `todo`.
+- The rest of the list builds itself: every item with status `proposed`, today's cards, ideas and steps, and new cheap-side series. The subject counts the list, so a flag you want counted needs a finding or a to-do.
+
 **Watch types** (all read-only; paths are relative to `run-logs`; bounds are `min` and/or `max`; one watch looks at one ET day):
 
 | type | fields | value |
@@ -773,7 +787,7 @@ At most 5 new watches a run and 60 active. A missing input fires (the file is go
 
 Ingest rejects an unknown key or a bad verdict and says why. The same entry ingested twice is written once. By hand: `python imm_review.py changes list | show KEY | readout KEY | scope KEY --series A,B --metric pnl | verdict KEY worked --note "..." | skip KEY --note "..." | add SHA`.
 
-**The top of the email comes from this file:** your `verdict` under the big number; the north-star block under the flags (section 0b's numbers, review.md's "The north star" section and the `northstar` step cards); up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Farming ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
+**The top of the email comes from this file:** the "Waiting on you" list (every open ask, by deadline, then dollars a day, then severity; a row's dollars come from `email.value` or `impact`); your `verdict` under the big number; the north-star block under the flags (section 0b's numbers, review.md's "The north star" section and the `northstar` step cards); up to 3 "Today's decisions" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Farming ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
 
 So write the short fields for a phone:
 - **`verdict`:** one or two plain sentences, at most 240 characters. How the day went in risk-adjusted terms, and the one thing that matters.
@@ -823,7 +837,7 @@ The `metric.recipe` must be a command or a precise evidence-pack reading.
 
 ## 5. review.md (the body of the email)
 
-Jack 11/25: "make the email comprehensive, but just make it easy to read and legible". The email shows review.md in full, section by section, each section in its own card. Above it sit the big number, your `verdict`, and the decision cards (from findings.json). Below it come a table of every finding, the numbers, the edge watch and the health checks.
+Jack 11/25: "make the email comprehensive, but just make it easy to read and legible". The email shows review.md in full, section by section, each section in its own card. Above it sit the big number, your `verdict`, the "Waiting on you" list and the decision cards (from findings.json). Below it come a table of every finding, the numbers, the edge watch and the health checks.
 
 So review.md carries the whole analysis, written to be read on a phone.
 
@@ -883,10 +897,9 @@ Step 8, in 3-6 bullets: what the lenses turned up (misses caught first / late / 
 
 ## Data and logging
 One bullet per gap and what to log.
-
-## Still waiting on you
-One bullet per item proposed 3+ days ago. Then one bullet for each open email flag only Jack can act on (section 6c: the box's or the system's mail, such as a login, money, a token), with its command. Never personal mail (Jack 2026-12-13).
 ```
+
+There is no "Still waiting on you" section: the list at the top of the email holds every open ask, and what only Jack can do goes in findings.json `waiting`.
 
 The email's numbers card comes from evidence.json, so don't paste the scorecard. Cite the numbers you argue from.
 
@@ -912,7 +925,7 @@ The email's numbers card comes from evidence.json, so don't paste the scorecard.
   - misses over the week, caught first / late / missed, against the week before;
   - the run's cost and minutes over the week;
   - the watches: retire those that never fired in 30 days (`retire_watches`, listed in section 11), and tighten any that fire on noise.
-  - The compound backlog is a decision list for Jack like any other. An item waiting 14 days gets one line in "Still waiting on you".
+  - The compound backlog is a decision list for Jack like any other. Its items sit in the "Waiting on you" list like the rest; say in the week's section which have waited 14 days and whether each is still worth asking.
 - **The change registry's week** (evidence section 12's board):
   - how many changes went live, how many were measured, and the verdicts;
   - which kinds of change worked (size-ups, stand-downs, fair gates, enrolments, cutoffs), by family. A pattern that held on 3+ readouts becomes a playbook rule; one that failed on 3+ becomes a raise rule;

@@ -13,8 +13,10 @@ legible").
 THE EMAIL carries the whole review, laid out to be read on a phone:
   1. the day's net in one big number, rewards / trading / the 7-day average, and
      the verdict -- then the write-up's opening paragraph;
-  2. NEEDS YOUR OK: up to three cards (headline, why, fix, worth, the exact text
-     that approves it), from findings.json;
+  1b. WAITING ON YOU: one list of everything that needs Jack, sorted by deadline,
+     then dollars; the subject counts the same rows (2026-12-28);
+  2. TODAY'S DECISIONS: up to three cards (headline, why, fix, worth, the exact
+     text that approves it), from findings.json;
   3. THE FULL REVIEW: every section of the model's review.md, each in its own card,
      rendered for reading -- short paragraphs, real tables, bullets, gains in green
      and losses in red, ledger ids as small tags (nothing is cut);
@@ -31,7 +33,7 @@ below) until it fits, and every folded part rides along whole in a second
 attachment, IMM-review-full-<D>.html (the page before any fold). A line under
 the verdict names what was folded. Never folded: the header and verdict, the
 flags, the decision cards and every "do R-..." line, the cheap-side series for
-an OK, and the waiting lines.
+an OK, and the "Waiting on you" list.
 
 Reads run-logs/incentive-mm/daily_review/<D>/: evidence.json, evidence.md,
 findings.json, review.md, ids.json, ingested.json, and the ledger. Writes
@@ -52,7 +54,7 @@ import smtplib
 import sys
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Dict, List, Optional, Tuple
@@ -73,6 +75,7 @@ except Exception:
 SEND_TRIES = 4
 SEND_WAIT = 90
 MAX_DECISIONS = 3
+WAITLIST = os.environ.get("IMM_REVIEW_WAITLIST", "1") != "0"   # 0 = no list: each block names its own waiting items
 
 # palette and type (inline styles: Gmail keeps those)
 FONT = "-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
@@ -417,8 +420,16 @@ def load_ctx(day: date) -> dict:
                      **email_fields(f)})
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     rows.sort(key=lambda r: (order[r["sev"]], -r["usd"]))
+    waitlist = None                 # None = the list is off or failed: the layout before 2026-12-28
+    if WAITLIST:
+        try:
+            waitlist = wait_rows(day, ledger, rows, findings, ev)
+        except Exception as e:      # noqa: BLE001 -- never fail the email over it
+            print(f"waiting list failed, the old lines stand in: {type(e).__name__}: {e}")
+    listed = waitlist is not None
     decisions = [r for r in rows if r["decision"] and not r["compound"] and not r["idea"]
-                 and not r["northstar"] and r["status"] not in rv.TERMINAL][:MAX_DECISIONS]
+                 and not r["northstar"] and r["status"] not in rv.TERMINAL
+                 and not (listed and answered(day, ledger.get(r["id"])))][:MAX_DECISIONS]
     compound = [r for r in rows if r["compound"]]
     ideas = [r for r in rows if r["idea"]]
     northstar = [r for r in rows if r["northstar"]]
@@ -453,18 +464,164 @@ def load_ctx(day: date) -> dict:
                       it.get("email"), dict) else None) or it.get("title"), 80),
                    "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
                   for iid, it in sorted(ledger.items())
-                  if it.get("kind") == "northstar" and it.get("status") in ("proposed", "approved")
-                  and iid not in today_ids]
+                  if it.get("kind") == "northstar" and iid not in today_ids
+                  and it.get("status") in (("approved",) if listed else ("proposed", "approved"))]
+    if listed:                      # each of them is a row of the list
+        waiting, backlog, idea_backlog = [], [], []
     return {"day": day, "ev": ev, "findings": findings, "rows": rows, "decisions": decisions,
             "northstar": northstar, "northstar_backlog": ns_backlog[:8], "ns_section": ns_section,
             "compound": compound, "compound_backlog": backlog[:6], "change_rows": change_rows(day, ev),
             # every idea, today's and the ones still waiting: no cap since 2026-11-30 (Jack:
             # "yes the review email should allow unlimited ideas")
             "ideas": ideas, "idea_backlog": idea_backlog,
-            "waiting": waiting[:8], "review": review_md, "title": title, "intro": intro,
+            "waiting": waiting[:8], "waitlist": waitlist, "review": review_md, "title": title, "intro": intro,
             "sections": sections,
             "open": sum(1 for it in ledger.values() if it.get("status") not in rv.TERMINAL),
             "verdict": _short(findings.get("verdict") or findings.get("headline") or title or "", 300)}
+
+
+# ---------------------------------------------------------------------------
+# WAITING ON YOU (Jack 2026-12-28: "one 'waiting on you' list at the top. Sort by
+# deadline, then dollars, and match the subject count"). Before it, what waited on
+# Jack sat in six places: the cards, three "Earlier ... still waiting" lines, the
+# cheap-side block and a block near the bottom; the subject counted only the cards.
+# A row is an item the ledger holds as proposed, a finding of today that needs a
+# decision, a cheap-side series, or a to-do only Jack can do (findings.json
+# "waiting"). A deadline is one the review wrote (decide_by) or a cheap-side
+# program's end; a recheck day is not a deadline. IMM_REVIEW_WAITLIST=0 = off.
+# ---------------------------------------------------------------------------
+
+_SEV_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+
+def answered(day: date, it: Optional[dict]) -> bool:
+    """True once an item needs nothing more from Jack: decided, or shipped after
+    the review's day (an item raised again after it shipped still asks)."""
+    st = (it or {}).get("status")
+    return (st in rv.TERMINAL or st == "approved" or st == "shipped"
+            and (rv._ts_of((it.get("ship") or {}).get("at")) or float("inf")) >= rv.et_bounds(day)[1])
+
+
+def wait_rows(day: date, ledger: dict, rows: List[dict], findings: dict, ev: dict) -> List[dict]:
+    """Every row of the list, in its order: {headline, how, value, usd, by, why,
+    since, new, sev, n}."""
+    iso, out = day.isoformat(), []
+
+    def add(headline, how, usd=0.0, value="", by=None, why="", since=None, new=False, sev="P3", n=1):
+        out.append({"headline": headline, "how": how, "usd": abs(rv._f(usd)), "value": value, "by": by,
+                    "why": why or "", "since": since, "new": bool(new), "sev": sev, "n": n})
+
+    def worth(value, imp) -> str:
+        usd = abs(rv._f((imp or {}).get("usd_day")))
+        return value if "$" in value or not usd else f"~{money(usd, False)}/day ({imp.get('basis') or 'modelled'})"
+
+    today = {r["id"]: r for r in rows if r["id"]}
+    for iid, it in sorted(ledger.items()):
+        r = today.get(iid)
+        asks = r and r["decision"] and not answered(day, it)
+        if not asks and (it.get("status") != "proposed" or (it.get("first_seen") or "") > iso):
+            continue
+        imp = it.get("impact") if isinstance(it.get("impact"), dict) else {}
+        f = r or email_fields(it)
+        sev = str(it.get("severity") or "P3").upper()
+        add(f["headline"], f"do {iid}", imp.get("usd_day"), worth(f["value"], imp), rv._iso_day(it.get("decide_by")),
+            it.get("decide_why"), it.get("first_seen"), it.get("first_seen") == iso,
+            sev if sev in _SEV_ORDER else "P3")
+    for r in rows:
+        if r["decision"] and not r["id"]:                   # ingest did not file it: no id to text
+            add(r["headline"], "not in the ledger yet: ask for it by name", r["usd"], r["value"], since=iso,
+                new=True, sev=r["sev"])
+    ca = (ev or {}).get("cheap") or {}
+    waiting = ca.get("waiting") or []
+    for new, cs in ((True, ca.get("new") or []), (False, waiting)):
+        for c in cs:
+            usd = rv._f(c.get("usd_day"))
+            by = rv._iso_day(c.get("program_end"))
+            add(_short(f'Cheap-side books: {c.get("title") or c.get("series")}', 90),
+                f'approve {c.get("series")} for the cheap-side books', usd, f"${usd:.2f}/day (modelled)",
+                by if by and by >= iso else None, "its program ends", c.get("first_seen"), new)
+    more = int(rv._f(ca.get("n_waiting"))) - len(waiting)
+    if more > 0:
+        add(f"{more} more cheap-side series", "see run-logs/cheap-scan/discover.json", n=more)
+    for w in rv.waiting_todos(findings, day):
+        add(w["todo"], w["how"], by=w["decide_by"], why=w["decide_why"])
+    out.sort(key=lambda r: (r["by"] is None, r["by"] or "", -r["usd"], _SEV_ORDER[r["sev"]], str(r["since"] or iso)))
+    return out
+
+
+def wait_counts(wl: List[dict]) -> Tuple[int, int, int]:
+    """(rows, new today, with a deadline): the subject and the list say the same."""
+    return (sum(r["n"] for r in wl), sum(r["n"] for r in wl if r["new"]), sum(r["n"] for r in wl if r["by"]))
+
+
+def _wait_parts(ctx: dict, r: dict) -> Tuple[str, str, str]:
+    """(the deadline, its colour, how long it has waited) of a row. The email is
+    read the morning after its day."""
+    day: date = ctx["day"]
+    due, col = "", INK
+    if r["by"]:
+        d, read = date.fromisoformat(r["by"]), day + timedelta(days=1)
+        due = ("was due " if d < read else "today, " if d == read else "by ") + _dow(d)
+        col = RED if d <= read else AMBER if d <= read + timedelta(days=3) else INK
+    age = (day - date.fromisoformat(str(r["since"])[:10])).days if rv._iso_day(r["since"]) else 0
+    return due, col, "new" if r["new"] else f'{age} day{"s" if age != 1 else ""}' if age > 0 else ""
+
+
+def wait_line(wl: List[dict]) -> str:
+    n, new, dated = wait_counts(wl)
+    if not n:
+        return "Nothing is waiting on you."
+    return (f"{new} new. " if new else "None new. ") + (
+        f"{dated} with a deadline, soonest first; then the most dollars a day." if dated
+        else "None has a deadline on file; the most dollars a day first.")
+
+
+def render_waitlist(ctx: dict) -> str:
+    wl = ctx.get("waitlist")
+    if wl is None:
+        return ""
+    P = [_h2("Waiting on you", wait_counts(wl)[0]),
+         f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{esc(wait_line(wl))}</div>']
+    t = []
+    for i, r in enumerate(wl):
+        due, col, age = _wait_parts(ctx, r)
+        sep = f";border-top:1px solid {LINE}" if i else ""
+        sev = " " + _sev(r["sev"]) if r["sev"] in ("P0", "P1") else ""
+        t.append(f'<div style="padding:6px 0{sep}">'
+                 + (f'<b style="color:{col}">{esc(due)}</b>' + (f' ({esc(r["why"])})' if r["why"] else "") + ": "
+                    if due else "")
+                 + f'{esc(r["headline"])}{sev}<div style="font-size:13px;color:{MUTED}">'
+                 + " &middot; ".join(x for x in (
+                     f'<b style="color:{BLUE}">{esc(r["how"])}</b>' if r["how"] else "",
+                     esc(r["value"]), f'<b style="color:{GREEN}">new</b>' if age == "new" else age) if x)
+                 + '</div></div>')
+    if t:
+        P.append(_card("".join(t), BLUE))
+    return "".join(P)
+
+
+def waitlist_text(ctx: dict) -> List[str]:
+    wl = ctx.get("waitlist")
+    if wl is None:
+        return []
+    L = ["", f"WAITING ON YOU ({wait_counts(wl)[0]})", wait_line(wl)]
+    for r in wl:
+        due, _col, age = _wait_parts(ctx, r)
+        L.append("- " + (due + (f" ({r['why']})" if r["why"] else "") + ": " if due else "") + r["headline"])
+        L.append("   " + "; ".join(x for x in (f'"{r["how"]}"' if r["how"] else "", r["value"], age) if x))
+    return L
+
+
+def cards_title(ctx: dict) -> str:
+    """The decision cards' heading: the list above them has the count that waits."""
+    return "Today's decisions" if ctx.get("waitlist") is not None else "Needs your OK"
+
+
+def section_title(ctx: dict, head: str) -> str:
+    """A review.md section's heading as the email shows it."""
+    if ctx.get("waitlist") is not None and "waiting" in _section_key(head):
+        return "Notes on what is waiting"
+    return SECTION_RENAME.get(_section_key(head), head)
 
 
 def _change_title(subject: str, n: int = 90) -> str:
@@ -805,7 +962,8 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
     if not steps and not fallback:
         P.append(_card(f'<span style="color:{AMBER}">The review set no step toward the north star today.</span>', AMBER))
     if ctx.get("northstar_backlog"):
-        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">Earlier steps still waiting: '
+        lab = "Approved, not built yet" if ctx.get("waitlist") is not None else "Earlier steps still waiting"
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{lab}: '
                  + "; ".join(f'{esc(b["headline"])} ({esc(b["id"])}, {b["age"]}d)' for b in ctx["northstar_backlog"])
                  + '</div>')
     return "".join(P)
@@ -1582,6 +1740,7 @@ def render_cheap(ctx: dict) -> str:
                        f'is missing (task KL cheap-report, 08:30 ET).</span>', AMBER))
         return "".join(P)
     head = (f'{len(new)} new, {int(rv._f(ca.get("n_waiting")))} waiting'
+            + (" (in the list at the top)" if waiting and ctx.get("waitlist") is not None else "")
             + (f', {len(out_new)} left out as able to settle soon' if out_new else "")
             + f' &middot; checked {esc(_cheap_at(ca.get("at")))} ET, {int(rv._f(ca.get("books"))):,} '
               f'far books outside the list\'s {int(rv._f(ca.get("watching")))} series'
@@ -1627,7 +1786,7 @@ def render_cheap(ctx: dict) -> str:
                      f'<div style="font-size:12px;color:{MUTED}">or <span style="white-space:nowrap">reject {s}</span> '
                      f'to stop seeing it</div>')
         P.append(_card("".join(inner), BLUE))
-    if waiting:
+    if waiting and ctx.get("waitlist") is None:             # else each is a row of the list at the top
         more = int(rv._f(ca.get("n_waiting"))) - len(waiting)
         P.append(_card(f'<div style="font-size:13px;font-weight:600;margin-bottom:4px">Still waiting on you</div>'
                        + "".join(f'<div style="padding:2px 0">{esc(c.get("series"))} <span style="color:{MUTED};'
@@ -1850,8 +2009,8 @@ def render_since_live(sl: dict) -> str:
 #   8. last, "Decisions for you" -- the decision cards above keep every decision
 # A fallback page (no analysis) first folds the evidence pack's sections from
 # the end: the pack is attached whole anyway. Never folded: the header and
-# verdict, the flags, the decision cards, the cheap-side series for an OK and
-# the waiting lines ("Still waiting on you"). A page still over the budget after
+# verdict, the "Waiting on you" list, the flags, the decision cards and the
+# cheap-side series for an OK. A page still over the budget after
 # every fold says so in red at the top.
 FOLD_SECTIONS_FIRST = ("the moat", "data and logging", "how the review gets better", "did past changes work",
                        "farming ideas", "trading ideas", "this week", "missed markets", "bugs and system health")
@@ -1980,7 +2139,7 @@ def _fold_section(ctx: dict, head: str) -> bool:
     if head in fs:
         return False
     fs.append(head)
-    names = [SECTION_RENAME.get(_section_key(h), h) for h in fs]
+    names = [section_title(ctx, h) for h in fs]
     return _fold(ctx, "sections", f"{len(fs)} of the review's sections ({', '.join(names)})")
 
 
@@ -2087,6 +2246,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
         a(render_fold_note(ctx))              # THE BUDGET: what this page left to the attachments
+        a(render_waitlist(ctx))               # deterministic: the ledger's and the cheap-side series
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
         a(render_northstar(ctx, fallback=True))   # deterministic: the firm against its milestone (section 0b)
         a(render_cheap(ctx))          # deterministic: the cheap-side series for your OK (section 6d)
@@ -2098,6 +2258,8 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         if ctx["intro"]:
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
         a(render_fold_note(ctx))              # THE BUDGET: what this page left to the attachments
+        # 1a. everything that needs Jack, in one list (Jack 2026-12-28)
+        a(render_waitlist(ctx))
         # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
         a(render_flags(ctx))
         # 1c. the north star: the firm against its milestone, the gap and the day's steps (Jack 2026-12-06:
@@ -2105,7 +2267,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(render_northstar(ctx))
         # 2. decisions
         dec = ctx["decisions"]
-        a(_h2("Needs your OK", len(dec)))
+        a(_h2(cards_title(ctx), len(dec)))
         if not dec:
             a(f'<div style="color:{MUTED}">Nothing today.</div>')
         for i, r in enumerate(dec, 1):
@@ -2149,11 +2311,11 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             if head in (ctx.get("fold_sections") or ()):
                 folded_secs.append((head, body))
                 continue
-            a(_h2(SECTION_RENAME.get(head.strip().lower(), head)))
+            a(_h2(section_title(ctx, head)))
             a(_card(md_html(body)))
         if folded_secs:
             a(_h2("In the attached full review", len(folded_secs)))
-            a(_card("".join(f'<div style="padding:3px 0"><b>{esc(SECTION_RENAME.get(h.strip().lower(), h))}</b>'
+            a(_card("".join(f'<div style="padding:3px 0"><b>{esc(section_title(ctx, h))}</b>'
                             + (f': {inline(_teaser(b))}' if _teaser(b) else "") + '</div>'
                             for h, b in folded_secs)))
         if ctx["waiting"] and not any("waiting" in h.lower() for h, _ in ctx["sections"]):
@@ -2274,6 +2436,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
                  f"7-day avg {money(w7.get('mean'))}/day.")
     if fallback_reason:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
+        L += waitlist_text(ctx)
         L += flag_text(ctx, fallback=True)
         L += northstar_text(ctx, fallback=True)
         L += cheap_text(ctx)
@@ -2281,9 +2444,10 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
     else:
         if ctx["verdict"]:
             L.append(ctx["verdict"])
+        L += waitlist_text(ctx)
         L += flag_text(ctx)
         L += northstar_text(ctx)
-        L += ["", f"NEEDS YOUR OK ({len(ctx['decisions'])})"]
+        L += ["", f"{cards_title(ctx).upper()} ({len(ctx['decisions'])})"]
         for i, r in enumerate(ctx["decisions"], 1):
             L.append(f"{i}. {r['headline']} [{r['sev']}]")
             for k, lab in (("why", ""), ("fix", "Fix: "), ("value", "Worth: ")):
@@ -2343,20 +2507,32 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
 # build + send
 # ---------------------------------------------------------------------------
 
+def _missed_flags(ctx: dict) -> str:
+    missed = [r for r in flag_rows(ctx) if not r["today"] and not r["held"]]
+    return f" | {len(missed)} flag{'s' if len(missed) != 1 else ''} not raised" if missed else ""
+
+
 def subject_for(ctx: dict, fallback_reason: str = "") -> str:
     day: date = ctx["day"]
     d = ((ctx["ev"].get("scorecard") or {}).get("day_totals") or {})
     net = f"{money(d.get('net'))} net" if d else "no numbers"
     nc = cheap_counts(ctx["ev"])[0]
     cheap = f" | {nc} cheap-side series to approve" if nc else ""
+    wl = ctx.get("waitlist")
+    if wl is not None:                        # the list's own count, the cheap-side series in it
+        n, new, _dated = wait_counts(wl)
+        waits = (f"{n} waiting on you" + (f", {new} new" if new else "")) if n else "nothing waiting on you"
+        cheap = f" | {waits}"
     if fallback_reason:
         return f"IMM review {_dow(day)}: {net} | numbers only, analysis did not run" + cheap
+    if wl is not None:
+        s = f"IMM review {_dow(day)}: {net} | {waits}" + _missed_flags(ctx)
+        # the first row that is new or has a deadline: never the same old headline every morning
+        top = next((r["headline"] for r in wl if r["new"] or r["by"]), "")
+        return s + (f" | {top}" if top and len(s) + len(top) + 3 <= 110 else "")
     n = len(ctx["decisions"])
     s = f"IMM review {_dow(day)}: {net} | " + (f"{n} need{'s' if n == 1 else ''} your OK" if n else "nothing needs you")
-    s += cheap
-    missed = [r for r in flag_rows(ctx) if not r["today"] and not r["held"]]
-    if missed:
-        s += f" | {len(missed)} flag{'s' if len(missed) != 1 else ''} not raised"
+    s += cheap + _missed_flags(ctx)
     if ctx["decisions"]:
         top = ctx["decisions"][0]["headline"]
         if len(s) + len(top) + 3 <= 110:

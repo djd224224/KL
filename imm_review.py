@@ -5870,7 +5870,8 @@ def ledger_state() -> Dict[str, dict]:
                 it["seen_days"].append(d)
             it["last_seen"] = d
             for k in ("severity", "title", "summary", "impact", "evidence", "ask", "plan", "metric", "email",
-                      "recheck_on", "compound", "self_apply", "idea", "northstar", "workstream", "milestone"):
+                      "recheck_on", "decide_by", "decide_why", "compound", "self_apply", "idea", "northstar",
+                      "workstream", "milestone"):
                 if ev.get(k):
                     it[k] = ev[k]
             if ev.get("status"):
@@ -5916,6 +5917,7 @@ def _iso_day(v) -> Optional[str]:
 
 
 SELF_APPLY = ("watch", "lesson", "playbook")
+DECIDE_WHY_MAX = 80      # what happens on an item's decide_by day, in the email's list
 
 
 def _clean_finding(f: dict) -> dict:
@@ -5943,6 +5945,10 @@ def _clean_finding(f: dict) -> dict:
             # enforces: ledger_due lists the item on that day, shipped or not
             "recheck_on": _iso_day(f.get("recheck_on") or (
                 f["metric"].get("recheck_on") if isinstance(f.get("metric"), dict) else None)),
+            # the day Jack's answer stops being worth anything, and what happens then (the email's
+            # "Waiting on you" list sorts on it): never the same thing as recheck_on
+            "decide_by": _iso_day(f.get("decide_by")),
+            "decide_why": str(f.get("decide_why") or "").strip()[:DECIDE_WHY_MAX] or None,
             "compound": bool(f.get("compound")),
             "idea": bool(f.get("idea")),
             # a north-star step (section 0b): the workstream and milestone of moat/northstar.json it moves
@@ -6005,6 +6011,48 @@ def _clean_northstar(c: dict) -> dict:
     return c
 
 
+def waiting_todos(findings: dict, day: date) -> List[dict]:
+    """findings.json "waiting": the things only Jack can do that no ledger item
+    holds (a login, money, a token), [{"todo", "how", "why", "decide_by"}]."""
+    out, rows = [], (findings or {}).get("waiting")
+    for w in rows if isinstance(rows, list) else []:
+        if not isinstance(w, dict) or w.get("id") or not str(w.get("todo") or "").strip():
+            continue
+        by = _iso_day(w.get("decide_by"))
+        out.append({"todo": str(w["todo"]).strip()[:120], "how": str(w.get("how") or "").strip()[:160],
+                    "decide_by": by if by and by >= day.isoformat() else None,
+                    "decide_why": str(w.get("why") or "").strip()[:DECIDE_WHY_MAX]})
+    return out
+
+
+def waiting_ingest(day: date, rows, items: Dict[str, dict], first_time) -> dict:
+    """findings.json "waiting" (Jack 2026-12-28: "one 'waiting on you' list at
+    the top, sorted by deadline, then dollars"): the decide-by day of an item
+    that has been waiting, [{"id", "decide_by", "why"}]. A null decide_by takes
+    a day off that turned out wrong. The to-dos in the same list stay in
+    findings.json; the email reads them there."""
+    out: dict = {"dated": [], "rejected": []}
+    for w in rows if isinstance(rows, list) else []:
+        if not isinstance(w, dict) or not (w.get("id") or str(w.get("todo") or "").strip()):
+            out["rejected"].append(f"{str(w)[:60]}: needs an id or a todo")
+            continue
+        iid, raw = w.get("id"), w.get("decide_by")
+        by = _iso_day(raw)
+        bad = ("no such item" if iid and iid not in items
+               else f"{items[iid].get('status')}, so it no longer waits" if iid and items[iid].get("status") in TERMINAL
+               else "decide_by missing (null takes the day off)" if iid and "decide_by" not in w
+               else f"decide_by {raw} is not a day" if raw and not by
+               else f"decide_by {by} is before the review's day" if by and by < day.isoformat() else "")
+        if bad:
+            out["rejected"].append(f"{iid or str(w['todo'])[:60]}: {bad}")
+            continue
+        if iid and first_time("waiting", w):
+            ledger_append({"op": "update", "id": iid, "note": "waiting", "fields": {
+                "decide_by": by, "decide_why": (str(w.get("why") or "").strip()[:DECIDE_WHY_MAX] or None) if by else None}})
+            out["dated"].append(iid)
+    return out
+
+
 def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     iso = day.isoformat()
     path = path or os.path.join(REVIEW_DIR, iso, "findings.json")
@@ -6035,9 +6083,16 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     raws += [_clean_compound(c) for c in data.get("compound") or [] if isinstance(c, dict)]
     raws += [_clean_idea(c) for c in data.get("ideas") or [] if isinstance(c, dict)]
     raws += [_clean_northstar(c) for c in data.get("northstar") or [] if isinstance(c, dict)]
-    optional = ("recheck_on", "compound", "self_apply", "idea", "northstar", "workstream", "milestone")
+    optional = ("recheck_on", "decide_by", "decide_why", "compound", "self_apply", "idea", "northstar",
+                "workstream", "milestone")
+    past = []
     for raw in raws:
         f = _clean_finding(raw)
+        if f["decide_by"] and f["decide_by"] < iso:
+            past.append(f"{f['fingerprint']}: decide_by {f['decide_by']} is before the review's day")
+            f["decide_by"] = None
+        if not f["decide_by"]:
+            f["decide_why"] = None
         iid = f["ledger_id"] if f["ledger_id"] in items else by_fp.get(f["fingerprint"])
         body = {k: f[k] for k in ("kind", "severity", "fingerprint", "title", "summary",
                                   "evidence", "impact", "ask", "plan", "metric", "email") + optional
@@ -6098,6 +6153,9 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     nres = northstar_ingest(day, data.get("northstar_milestones") or [], first_time)
     # the incident registry: losses tagged by their mechanism, for the tax read both ways (section 0b)
     ires = incidents_ingest(day, data.get("incidents") or [], first_time)
+    # the decide-by days of items that have been waiting (the email's "Waiting on you" list)
+    dres = waiting_ingest(day, data.get("waiting") or [], items, first_time)
+    dres["rejected"] = past + dres["rejected"]
     lessons = [str(x).strip() for x in data.get("lessons") or [] if str(x).strip()]
     lessons = [l for l in lessons[:5] if first_time("lessons", l)]
     if lessons:
@@ -6126,6 +6184,8 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                  "incidents": {k: (list(dict.fromkeys(((prev.get("incidents") or {}).get(k) or []) + ires[k]))
                                    if k != "rejected" else ires[k])
                                for k in ("added", "updated", "rejected")},
+                 "waiting": {"dated": list(dict.fromkeys(((prev.get("waiting") or {}).get("dated") or [])
+                                                         + dres["dated"])), "rejected": dres["rejected"]},
                  "done": {k: sorted(v) for k, v in done.items()}})
     if rules:
         os.makedirs(MOAT_DIR, exist_ok=True)
@@ -6138,7 +6198,7 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                 fh.write(f"- {iso} [{str(p.get('evidence') or '')[:40]}] "
                          f"{str(p.get('applies_to') or 'all')[:80]}: {str(p['rule']).strip()[:400]}\n")
     return {"created": created, "seen": seen, "evals": evals, "closes": closes, "ids": ids,
-            "watches": wres, "changes": cres, "northstar": nres, "incidents": ires}
+            "watches": wres, "changes": cres, "northstar": nres, "incidents": ires, "waiting": dres}
 
 
 def ledger_due(day: date) -> List[dict]:
@@ -6201,6 +6261,9 @@ def _is_false_positive(it: dict) -> bool:
     return it.get("status") in TERMINAL and bool(_FP_NOTE.search(note))
 
 
+AWAITING_SHOW = 60       # the items waiting on Jack that section 9 lists (21 on 2026-12-28)
+
+
 def sec_ledger(day: date, commits: List[dict]) -> dict:
     items = ledger_state()
     shipped_now = []
@@ -6214,10 +6277,13 @@ def sec_ledger(day: date, commits: List[dict]) -> dict:
     items = ledger_state()
     open_items = [it for it in items.values() if it.get("status") not in TERMINAL]
     awaiting = [{"id": it["id"], "title": it.get("title"), "since": it.get("first_seen"),
-                 "severity": it.get("severity")}
+                 "severity": it.get("severity"), "decide_by": it.get("decide_by"),
+                 "decide_why": it.get("decide_why")}
                 for it in open_items if it.get("status") == "proposed"]
-    awaiting.sort(key=lambda x: (x["severity"], x["since"] or ""))
-    return {"open": len(open_items), "awaiting_decision": awaiting[:20],
+    awaiting.sort(key=lambda x: (x["severity"] or "P9", x["since"] or ""))
+    # all of them: the email lists every one, and the review dates the ones that have a deadline
+    return {"open": len(open_items), "awaiting_decision": awaiting[:AWAITING_SHOW],
+            "awaiting_n": len(awaiting),
             "due": ledger_due(day), "shipped_detected": shipped_now, "stats": ledger_stats(),
             "open_list": [{"id": it["id"], "status": it.get("status"), "kind": it.get("kind"),
                            "severity": it.get("severity"), "title": it.get("title"),
@@ -15170,8 +15236,12 @@ def _ev_ledger(ev: dict, a) -> None:
                     else f"recheck due {x.get('due')}, status {x.get('status')}")
             a(f"- {x.get('id')} {x.get('title')} ({when}): metric {json.dumps(x.get('metric'))[:300]}")
     if lg2.get("awaiting_decision"):
-        a("Awaiting Jack's decision: " + "; ".join(f"{x['id']} {x['severity']} {x['title']} (since {x['since']})"
-                                                     for x in lg2["awaiting_decision"]))
+        aw = lg2["awaiting_decision"]
+        a(f"Awaiting Jack's decision ({lg2.get('awaiting_n') or len(aw)}; a \"no deadline\" that has a real one: "
+          "date it in findings.json \"waiting\"): "
+          + "; ".join(f"{x['id']} {x['severity']} {x['title']} (since {x['since']}, "
+                      + (f"decide by {x['decide_by']}" + (f": {x['decide_why']}" if x.get("decide_why") else "")
+                         if x.get("decide_by") else "no deadline") + ")" for x in aw))
     if lg2.get("open_list"):
         a("Open: " + "; ".join(f"{x['id']} [{x['status']}/{x['severity']}/{x['kind']}] {x['title']} (fp {x['fingerprint']}, seen {x['seen']}d)"
                                for x in lg2["open_list"]))

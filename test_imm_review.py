@@ -1529,8 +1529,9 @@ class CollectAndSendTests(Base):
         self._collect()
         d = self._write_review()
         subject, page, text, attach = sr.build(DAY)
-        self.assertEqual(subject, "IMM review Tue 11/24: +$40 net | 1 needs your OK | The repo sync is stuck")
-        self.assertIn("Needs your OK", page)
+        self.assertEqual(subject, "IMM review Tue 11/24: +$40 net | 1 waiting on you, 1 new | The repo sync is stuck")
+        self.assertIn("Today&#x27;s decisions", page)
+        self.assertIn("WAITING ON YOU (1)", text)
         self.assertIn("The repo sync is stuck", page)
         self.assertIn("do R-261124-01", page)
         self.assertIn("A very long technical title", page)          # in Everything found today
@@ -1574,7 +1575,8 @@ class CollectAndSendTests(Base):
     def test_fallback_when_no_review(self):
         self._collect()
         subject, page, text, attach = sr.build(DAY, fallback=True, reason="claude exit 1")
-        self.assertEqual(subject, "IMM review Tue 11/24: +$40 net | numbers only, analysis did not run")
+        self.assertEqual(subject, "IMM review Tue 11/24: +$40 net | numbers only, analysis did not run | "
+                                  "nothing waiting on you")
         self.assertIn("The analysis did not run", page)
         self.assertIn("claude exit 1", page)
         self.assertNotIn("Needs your OK", page)
@@ -1910,6 +1912,90 @@ def time_now() -> float:
     return _t.time()
 
 
+class WaitingIngestTests(Base):
+    """findings.json "waiting" and a finding's decide_by (Jack 2026-12-28: "one 'waiting on you'
+    list at the top ... sort by deadline, then dollars")."""
+    ASK = {"fingerprint": "ops:a", "kind": "ops", "severity": "P2", "title": "Sync stuck", "decision_needed": True}
+
+    def ingest(self, day, findings=(), waiting=()):
+        d = os.path.join(self.review, day.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"findings": list(findings), "waiting": list(waiting)}, fh)
+        return rv.ledger_ingest(day)
+
+    def dated(self, iid="R-261124-01"):
+        it = rv.ledger_state()[iid]
+        return it.get("decide_by"), it.get("decide_why")
+
+    def test_a_finding_brings_its_own_deadline(self):
+        self.ingest(DAY, [dict(self.ASK, decide_by="2026-11-28", decide_why="the program ends " + "x" * 200)])
+        by, why = self.dated()
+        self.assertEqual(by, "2026-11-28")
+        self.assertEqual(len(why), rv.DECIDE_WHY_MAX)
+        # seen again the next day without one: the day on file stays
+        self.ingest(DAY + timedelta(days=1), [self.ASK])
+        self.assertEqual(self.dated()[0], "2026-11-28")
+
+    def test_a_past_or_bad_day_on_a_finding_is_left_out(self):
+        res = self.ingest(DAY, [dict(self.ASK, decide_by="2026-11-20", decide_why="w"),
+                                dict(self.ASK, fingerprint="ops:b", decide_by="soon", decide_why="w")])
+        self.assertEqual(self.dated(), (None, None))
+        self.assertEqual(self.dated("R-261124-02"), (None, None))
+        self.assertEqual(res["waiting"]["rejected"], ["ops-a: decide_by 2026-11-20 is before the review's day"])
+
+    def test_an_earlier_item_gets_a_day_once_and_can_lose_it(self):
+        self.ingest(DAY, [self.ASK])
+        d2 = DAY + timedelta(days=1)
+        w = [{"id": "R-261124-01", "decide_by": "2026-11-30", "why": "the test ends"}]
+        self.assertEqual(self.ingest(d2, waiting=w)["waiting"], {"dated": ["R-261124-01"], "rejected": []})
+        self.assertEqual(self.dated(), ("2026-11-30", "the test ends"))
+        n = len(list(rv._iter_jsonl(rv.ledger_path())))
+        self.ingest(d2, waiting=w)                              # the same file again writes nothing
+        self.assertEqual(len(list(rv._iter_jsonl(rv.ledger_path()))), n)
+        self.ingest(DAY + timedelta(days=2), waiting=[{"id": "R-261124-01", "decide_by": None}])
+        self.assertEqual(self.dated(), (None, None))
+
+    def test_what_it_rejects_and_why(self):
+        self.ingest(DAY, [self.ASK, dict(self.ASK, fingerprint="ops:b")])
+        rv.ledger_append({"op": "decide", "id": "R-261124-02", "status": "rejected", "by": "jack"})
+        res = self.ingest(DAY + timedelta(days=1), waiting=[
+            {"id": "R-990101-01", "decide_by": "2026-11-30"}, {"id": "R-261124-02", "decide_by": "2026-11-30"},
+            {"id": "R-261124-01"}, {"id": "R-261124-01", "decide_by": "Friday"},
+            {"id": "R-261124-01", "decide_by": "2026-11-24"}, {"why": "x"}, "text",
+            {"todo": "Sign the login back in", "how": "run it"}])["waiting"]
+        self.assertEqual(res["dated"], [])
+        self.assertEqual([r.rsplit(": ", 1)[1] for r in res["rejected"]], [
+            "no such item", "rejected, so it no longer waits", "decide_by missing (null takes the day off)",
+            "decide_by Friday is not a day", "decide_by 2026-11-24 is before the review's day",
+            "needs an id or a todo", "needs an id or a todo"])
+        self.assertEqual(self.dated(), (None, None))
+
+    def test_the_todos_are_read_from_the_file(self):
+        fj = {"waiting": [{"todo": "Sign the login back in", "how": "run `claude auth login`", "decide_by": "2026-11-26",
+                           "why": "the token dies"}, {"todo": "Late one", "decide_by": "2026-11-01"},
+                          {"id": "R-261124-01", "decide_by": None}, {"todo": " "}, "text"]}
+        self.assertEqual(rv.waiting_todos(fj, DAY), [
+            {"todo": "Sign the login back in", "how": "run `claude auth login`", "decide_by": "2026-11-26",
+             "decide_why": "the token dies"},
+            {"todo": "Late one", "how": "", "decide_by": None, "decide_why": ""}])
+        self.assertEqual(rv.waiting_todos({"waiting": "x"}, DAY), [])
+        self.assertEqual(rv.waiting_todos({}, DAY), [])
+
+    def test_section_9_prints_each_with_its_deadline(self):
+        self.ingest(DAY, [dict(self.ASK, decide_by="2026-11-28", decide_why="the program ends"),
+                          dict(self.ASK, fingerprint="ops:b", title="Another")])
+        lg = rv.sec_ledger(DAY, [])
+        self.assertEqual(lg["awaiting_n"], 2)
+        L = []
+        rv._ev_ledger({"ledger": lg}, L.append)
+        line = next(x for x in L if x.startswith("Awaiting Jack's decision"))
+        self.assertIn("Awaiting Jack's decision (2;", line)
+        self.assertIn("Sync stuck (since 2026-11-24, decide by 2026-11-28: the program ends)", line)
+        self.assertIn("Another (since 2026-11-24, no deadline)", line)
+        line.encode("cp1252", errors="strict")
+
+
 class CompoundEmailTests(Base):
     def setUp(self):
         super().setUp()
@@ -1939,7 +2025,8 @@ class CompoundEmailTests(Base):
                           "email": {"headline": "The review watches state saves itself"}}],
             "watches": [{"type": "json", "title": "errors today", "path": "incentive-mm/status_incentive_mm.json",
                          "key": "errors_today", "max": 5}]})
-        self.assertIn("1 needs your OK", subject)                        # the compound item is not a card
+        self.assertIn("| 2 waiting on you, 2 new |", subject)            # the list holds the compound item...
+        self.assertIn("TODAY'S DECISIONS (1)", text)                     # ...which is not a card
         self.assertIn("Making the review better", page)
         self.assertIn("Give the review a market timeline", page)
         self.assertIn("Build it: text", page)
@@ -3085,7 +3172,8 @@ class IdeasTests(Base):
         it = next(x for x in rv.ledger_state().values() if x["fingerprint"] == "idea-kxgood-nights")
         self.assertEqual((it["kind"], it["idea"], it["status"]), ("idea", True, "proposed"))
         subject, page, text, _ = sr.build(DAY)
-        self.assertIn("1 needs your OK", subject)                        # the idea is not one of the cards
+        self.assertIn("| 2 waiting on you, 2 new |", subject)            # the list holds the idea...
+        self.assertIn("TODAY'S DECISIONS (1)", text)                     # ...which is not one of the cards
         self.assertIn("Farming ideas", page)                          # Jack 2026-12-10: "propose farming ideas"
         self.assertNotIn("Trading ideas", page)
         self.assertIn("Quote the Good series at night", page)
@@ -3097,7 +3185,9 @@ class IdeasTests(Base):
             json.dump({"verdict": "ok", "findings": [], "ideas": []}, fh)
         _, page, text, _ = sr.build(DAY)
         self.assertIn("No farming idea worth a pilot today.", page)
-        self.assertIn("Earlier ideas still waiting", page)               # the 11/24 one, still proposed
+        self.assertIn(f"do {it['id']}</b>", page)                        # the 11/24 one, still proposed
+        with mock.patch.object(sr, "WAITLIST", False):
+            self.assertIn("Earlier ideas still waiting", sr.build(DAY)[1])
 
     def test_every_idea_and_every_waiting_one_reaches_the_email(self):
         # Jack 2026-11-30: "yes the review email should allow unlimited ideas" -- the review wrote 2
@@ -3130,6 +3220,12 @@ class IdeasTests(Base):
         for i in range(9, 14):
             self.assertIn(f"Quote series {i:02d} at night", page)
             self.assertIn(f"Quote series {i:02d} at night", text)
+        lst = page[page.index("Waiting on you <span"):page.index("The north star")] \
+            if "The north star" in page else page[page.index("Waiting on you <span"):page.index("Today&#x27;s decisions")]
+        for i in range(14):                                       # the list has every one, a row each
+            self.assertEqual(lst.count(f"Quote series {i:02d} at night"), 1)
+        with mock.patch.object(sr, "WAITLIST", False):
+            _, page, _, _ = sr.build(DAY)
         w0 = page.index("Earlier ideas still waiting")
         waiting = page[w0:page.index("</div>", w0)]                # the backlog line alone
         for i in range(9):
@@ -4897,7 +4993,9 @@ class CheapApprovalsTests(Base):
         self.assertIn("Kalshi dates it Nov 7, 2028; 1 more with your orders there", h)
         self.assertIn("SCHEDULED", h)
         self.assertIn("Timing check: NOT CHECKED", h)
-        self.assertIn("Still waiting on you", h)
+        self.assertNotIn("Still waiting on you", h)           # KXOLD is a row of the list at the top
+        self.assertIn("2 new, 1 waiting (in the list at the top)", h)
+        self.assertIn("Still waiting on you", sr.render_cheap(dict(ctx, waitlist=None)))
         self.assertIn("Left out by the timing check", h)
         self.assertIn("KXPROOF", h)
         self.assertIn("2 approved or rejected since", h)
@@ -4906,11 +5004,13 @@ class CheapApprovalsTests(Base):
         text = "\n".join(sr.cheap_text(ctx))
         self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK (2 new, 1 waiting)", text)
         self.assertIn('Approve: tell Claude "approve KXNEW for the cheap-side books"', text)
-        self.assertTrue(sr.subject_for(ctx).endswith("nothing needs you | 2 cheap-side series to approve"))
+        self.assertIn("| 3 waiting on you, 2 new", sr.subject_for(ctx))
+        self.assertTrue(sr.subject_for(dict(ctx, waitlist=None)).endswith(
+            "nothing needs you | 2 cheap-side series to approve"))
         page = sr.render_html(ctx)
-        self.assertLess(page.index("Needs your OK"), page.index("Cheap-side books: series for your OK"))
+        self.assertLess(page.index("Today&#x27;s decisions"), page.index("Cheap-side books: series for your OK"))
         subject, page, text, _ = sr.build(DAY)               # no review.md: the fallback email shows them too
-        self.assertTrue(subject.endswith("analysis did not run | 2 cheap-side series to approve"))
+        self.assertTrue(subject.endswith("analysis did not run | 3 waiting on you, 2 new"))
         self.assertIn("approve KXNEW for the cheap-side books", page)
         self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK", text)
 
@@ -6557,20 +6657,34 @@ class NorthStarTests(Base):
         it = rv.ledger_state()[iid]
         self.assertEqual((it["kind"], it["status"], it["workstream"], it["milestone"]),
                          ("northstar", "proposed", "risk", "R1"))
-        self.assertIn("1 needs your OK", subject)              # the step is not one of the 3 cards
+        self.assertIn("| 2 waiting on you, 2 new |", subject)  # the list holds the step...
+        self.assertIn("TODAY'S DECISIONS (1)", text)           # ...which is not one of the 3 cards
         self.assertIn("Add one loss limit across every bot", page)
         self.assertIn(f"do {iid}", page)
-        self.assertLess(page.index("The gap is capacity"), page.index("Needs your OK"))
+        self.assertLess(page.index("The gap is capacity"), page.index("Today&#x27;s decisions"))
         self.assertEqual(page.count("The gap is capacity"), 1)  # not again among review.md's sections
-        self.assertLess(page.index("Add one loss limit"), page.index("The sync is stuck"))
+        block = page[page.index("The north star: 2x"):page.index("Today&#x27;s decisions")]
+        self.assertIn("Add one loss limit", block)             # its card, above the decision cards
+        self.assertNotIn("The sync is stuck", block)
         self.assertIn("THE NORTH STAR: 2X THE FIRM'S PROFIT FIRST, 100X IN TIME", text)
         self.assertIn("The north star: 2x the firm&#x27;s profit first, 100x in time", page)
         self.assertIn("2.00x of the baseline", text)
         self.assertIn(f'Do it: text "do {iid}"', text)
-        # the next day it waits in the block's backlog, not in "Still waiting on you"
-        ctx = sr.load_ctx(self.END + timedelta(days=1))
+        # the next day it waits in the list; approved, it moves to the block's "not built yet" line
+        nxt = self.END + timedelta(days=1)
+        ctx = sr.load_ctx(nxt)
+        self.assertIn(f"do {iid}", [w["how"] for w in ctx["waitlist"]])
+        self.assertEqual(ctx["northstar_backlog"], [])
+        with mock.patch.object(sr, "WAITLIST", False):
+            ctx = sr.load_ctx(nxt)
         self.assertEqual([b["id"] for b in ctx["northstar_backlog"]], [iid])
         self.assertNotIn(iid, [w["id"] for w in ctx["waiting"]])
+        rv.ledger_append({"op": "decide", "id": iid, "status": "approved", "by": "jack"})
+        ctx = sr.load_ctx(nxt)
+        self.assertNotIn(f"do {iid}", [w["how"] for w in ctx["waitlist"]])
+        self.assertEqual([b["id"] for b in ctx["northstar_backlog"]], [iid])
+        page = sr.render_northstar(dict(sr.load_ctx(self.END), northstar_backlog=ctx["northstar_backlog"]))
+        self.assertIn("Approved, not built yet: Add one loss limit", page)
 
     def test_a_day_without_a_step_or_a_gap_review_says_so(self):
         self.plan()

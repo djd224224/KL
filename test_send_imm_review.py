@@ -143,9 +143,9 @@ class BudgetTests(unittest.TestCase):
             self.assertIn(f"do {rid}</b>", page)            # ...and every other ask
         self.assertIn("A switch file flipped OFF and back ON", page)    # every flag
         self.assertIn("Uncommitted code the box runs", page)
-        self.assertIn("Still waiting on you", page)                     # every waiting line
+        self.assertIn("Waiting on you <span", page)                     # the list, an earlier day's ask in it
         self.assertIn("The repo sync is still stuck", page)
-        self.assertIn("R-261123-01", page)
+        self.assertIn("do R-261123-01</b>", page)
 
     def test_a_page_past_the_budget_folds_to_fit_and_loses_nothing(self):
         self._review()
@@ -220,13 +220,53 @@ class BudgetTests(unittest.TestCase):
         self.assertLessEqual(sr.page_bytes(page), len(full))
 
     def test_the_waiting_block_stays_when_the_review_wrote_no_waiting_section(self):
+        # the layout before the list (IMM_REVIEW_WAITLIST=0)
         self._review(waiting=False)
-        ctx = sr.load_ctx(DAY)
+        with mock.patch.object(sr, "WAITLIST", False):
+            ctx = sr.load_ctx(DAY)
+        self.assertIsNone(ctx["waitlist"])
         self.assertEqual([w["id"] for w in ctx["waiting"]], ["R-261123-01"])
         page, _f = sr.fit_page(ctx, "", budget=1)
+        self.assertNotIn("Waiting on you <span", page)
+        self.assertIn("| 3 need your OK | ", sr.subject_for(ctx))
         self.assertIn("Still waiting on you", page)
         self.assertIn("The repo sync is still stuck", page)
         self.assertIn("text do R-261123-01", page)
+
+    def test_the_list_holds_every_ask_and_the_subject_counts_the_same(self):
+        self._review()
+        subject, page, text, _a = sr.build(DAY)
+        ctx = sr.load_ctx(DAY)
+        ids = self._ids()
+        asks = {f"do {ids[k]}" for k in ("loss-decision-0", "loss-decision-1", "loss-decision-2",
+                                         "review-make-it-better", "idea-pilot-one", "northstar-step-one")}
+        self.assertEqual({r["how"] for r in ctx["waitlist"]}, asks | {"do R-261123-01"})
+        self.assertIn("| 7 waiting on you, 6 new", subject)
+        self.assertIn("WAITING ON YOU (7)", text)
+        self.assertLess(page.index("Waiting on you <span"), page.index("Flagged by rule"))   # at the top
+        self.assertIn("Today&#x27;s decisions", page)
+        self.assertNotIn("Earlier ", page)                              # no second list lower down
+        # a section the review still writes under the old name says what it is
+        self.assertNotIn("Still waiting on you", page)
+        self.assertIn("Notes on what is waiting", page)
+
+    def test_the_fallback_page_has_the_list_too(self):
+        d = self._review()
+        os.remove(os.path.join(d, "review.md"))
+        subject, page, text, _a = sr.build(DAY)
+        self.assertIn("analysis did not run | 7 waiting on you, 6 new", subject)
+        self.assertIn("do R-261123-01</b>", page)
+        self.assertIn("WAITING ON YOU (7)", text)
+
+    def test_a_list_that_fails_brings_the_old_lines_back(self):
+        self._review(waiting=False)
+        out = io.StringIO()
+        with mock.patch.object(sr, "wait_rows", side_effect=KeyError("x")), redirect_stdout(out):
+            subject, page, _t, _a = sr.build(DAY)
+        self.assertIn("waiting list failed, the old lines stand in: KeyError", out.getvalue())
+        self.assertIn("Still waiting on you", page)
+        self.assertIn("text do R-261123-01", page)
+        self.assertIn("| 3 need your OK | ", subject)
 
     def test_the_fallback_page_folds_the_evidence_pack_from_the_end(self):
         d = self._review()
@@ -261,6 +301,99 @@ class BudgetTests(unittest.TestCase):
                          "First point.")
         self.assertEqual(sr._teaser("### Heading\n\n---\n\nPlain words here! More."), "Plain words here!")
         self.assertEqual(sr._teaser(""), "")
+
+
+class WaitingListTests(unittest.TestCase):
+    """The list's rows, order and words (Jack 2026-12-28: "Sort by deadline, then dollars, and
+    match the subject count"), on ledgers built here."""
+
+    @staticmethod
+    def item(title, usd=0.0, sev="P2", first="2026-11-20", status="proposed", **kw):
+        return dict({"title": title, "status": status, "severity": sev, "first_seen": first,
+                     "impact": {"usd_day": usd, "basis": "modelled"}}, **kw)
+
+    def rows(self, ledger, rows=(), findings=None, ev=None):
+        return sr.wait_rows(DAY, ledger, list(rows), findings or {}, ev or {})
+
+    def heads(self, *a, **k):
+        return [r["headline"] for r in self.rows(*a, **k)]
+
+    def test_deadline_then_dollars_then_severity_then_age(self):
+        led = {"R-1": self.item("old small", 5, first="2026-11-01"), "R-2": self.item("big", 50),
+               "R-3": self.item("a leak", -80), "R-4": self.item("no dollars, P1", sev="P1"),
+               "R-5": self.item("no dollars, newer", first="2026-11-22"), "R-6": self.item("no dollars, older"),
+               "R-7": self.item("due later", decide_by="2026-12-20"),
+               "R-8": self.item("due first", 1, decide_by="2026-11-26", decide_why="the test ends"),
+               "R-9": self.item("due first, bigger", 9, decide_by="2026-11-26")}
+        self.assertEqual(self.heads(led), ["due first, bigger", "due first", "due later", "a leak", "big", "old small",
+                                           "no dollars, P1", "no dollars, older", "no dollars, newer"])
+
+    def test_only_what_still_needs_an_answer(self):
+        led = {f"R-{s}": self.item(s, status=s) for s in ("proposed", "approved", "rejected", "shipped", "verified",
+                                                          "open", "deferred")}
+        led["R-later"] = self.item("raised after this day", first="2026-11-25")
+        self.assertEqual(self.heads(led), ["proposed"])
+        # today's own card: until it is answered. A fix that shipped before and came back still asks
+        row = {"id": "R-1", "decision": True, "headline": "Today's card", "value": "", "usd": 0, "sev": "P2"}
+        for status, ship, want in (("proposed", None, 1), ("deferred", None, 1), ("approved", None, 0),
+                                   ("closed", None, 0), ("shipped", "2026-11-25T14:00:00Z", 0),
+                                   ("shipped", "2026-11-22T14:00:00Z", 1), ("shipped", None, 0)):
+            it = self.item("t", status=status, ship={"at": ship})
+            self.assertEqual(len(self.rows({"R-1": it}, [row])), want, (status, ship))
+        self.assertEqual(self.rows({"R-1": self.item("t", status="open")}, [dict(row, decision=False)]), [])
+
+    def test_a_finding_ingest_did_not_file_is_still_a_row(self):
+        row = {"id": None, "decision": True, "headline": "No id", "value": "", "usd": 3.0, "sev": "P1"}
+        r, = self.rows({}, [row, dict(row, decision=False)])
+        self.assertEqual((r["headline"], r["how"], r["new"]), ("No id", "not in the ledger yet: ask for it by name", True))
+
+    def test_cheap_series_and_todos_are_rows(self):
+        ev = {"cheap": {"new": [{"series": "KXNEW", "title": "New one", "usd_day": 3.0, "first_seen": "2026-11-24",
+                                 "program_end": "2026-11-27T05:00:00Z"}],
+                        "waiting": [{"series": "KXOLD", "usd_day": 1.5, "first_seen": "2026-11-20",
+                                     "program_end": "2026-11-01"}], "n_waiting": 4}}
+        fj = {"waiting": [{"todo": "Sign the login back in", "how": "run it", "decide_by": "2026-11-25",
+                           "why": "the token dies"}]}
+        wl = self.rows({}, findings=fj, ev=ev)
+        self.assertEqual([(r["headline"], r["by"]) for r in wl], [
+            ("Sign the login back in", "2026-11-25"), ("Cheap-side books: New one", "2026-11-27"),
+            ("Cheap-side books: KXOLD", None), ("3 more cheap-side series", None)])
+        self.assertEqual(wl[1]["how"], "approve KXNEW for the cheap-side books")
+        self.assertEqual(sr.wait_counts(wl), (6, 1, 2))                 # the "3 more" count as three
+        t = "\n".join(sr.waitlist_text({"day": DAY, "waitlist": wl}))
+        self.assertIn("WAITING ON YOU (6)", t)
+        self.assertIn("- today, Wed 11/25 (the token dies): Sign the login back in", t)
+        self.assertIn("- by Fri 11/27 (its program ends): Cheap-side books: New one", t)
+        self.assertIn('   "approve KXOLD for the cheap-side books"; $1.50/day (modelled); 4 days', t)
+
+    def test_the_words_of_a_deadline(self):
+        def due(by):
+            return sr._wait_parts({"day": DAY}, {"by": by, "since": "2026-11-23", "new": False})
+        self.assertEqual(due("2026-11-24"), ("was due Tue 11/24", sr.RED, "1 day"))
+        self.assertEqual(due("2026-11-25"), ("today, Wed 11/25", sr.RED, "1 day"))      # the morning it is read
+        self.assertEqual(due("2026-11-28"), ("by Sat 11/28", sr.AMBER, "1 day"))
+        self.assertEqual(due("2026-11-29"), ("by Sun 11/29", sr.INK, "1 day"))
+        self.assertEqual(due(None), ("", sr.INK, "1 day"))
+        self.assertEqual(sr._wait_parts({"day": DAY}, {"by": None, "since": None, "new": True})[2], "new")
+
+    def test_an_empty_list_says_so(self):
+        ctx = {"day": DAY, "waitlist": [], "ev": {}, "decisions": []}
+        self.assertIn("Nothing is waiting on you.", sr.render_waitlist(ctx))
+        self.assertIn("| nothing waiting on you", sr.subject_for(ctx))
+        self.assertEqual(sr.render_waitlist({"day": DAY}), "")          # off: no block at all
+        self.assertEqual(sr.waitlist_text({"day": DAY}), [])
+
+    def test_the_subject_names_a_new_or_dated_row_only(self):
+        ctx = {"day": DAY, "ev": {}, "decisions": [], "waitlist": self.rows({"R-1": self.item("Old one", 90)})}
+        self.assertTrue(sr.subject_for(ctx).endswith("| 1 waiting on you"))
+        ctx["waitlist"] = self.rows({"R-1": self.item("Old one", 90), "R-2": self.item("New one", first="2026-11-24")})
+        self.assertTrue(sr.subject_for(ctx).endswith("| 2 waiting on you, 1 new | New one"))
+
+    def test_text_is_escaped(self):
+        h = sr.render_waitlist({"day": DAY, "waitlist": self.rows({"R-1": self.item("a <b> & c", decide_by="2026-11-30",
+                                                                                   decide_why="<x>")})})
+        self.assertIn("a &lt;b&gt; &amp; c", h)
+        self.assertIn("(&lt;x&gt;)", h)
 
 
 class NorthstarPoolLineTests(unittest.TestCase):
