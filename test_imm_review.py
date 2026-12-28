@@ -6387,6 +6387,27 @@ class NorthStarTests(Base):
     def test_it_reads_the_test_tree_never_the_live_one(self):
         self.assertTrue(rv.BALANCE_CSV.startswith(self.root))
 
+    def test_the_dashboards_brief_is_the_sections_own_numbers(self):
+        """Jack 2026-12-28: "Build all", to "progress to 2x" and "risk line" on the dashboard."""
+        self.assertEqual(rv.firm_brief(self.END), {})                       # no rows yet
+        levels = [100.0 * i for i in range(60)]
+        levels[50:] = [x - 900.0 for x in levels[50:]]                      # one bad morning, ten days back
+        self.firm(levels)
+        self.plan()
+        ns, b = rv.sec_northstar(self.END, {}), rv.firm_brief(self.END)
+        self.assertEqual((b["as_of"], b["window_days"], b["account_value"]),
+                         (ns["firm"]["as_of"], ns["window_days"], ns["firm"]["account_value"]))
+        self.assertEqual(b["rate"], ns["firm"]["rates"]["30d"])
+        self.assertEqual((b["multiple"], b["baseline"], b["milestone"]),
+                         (ns["multiple"], {"usd_day": 50.0, "source": "plan"},
+                          {"multiple": 2.0, "usd_day": 100.0, "reached": ns["milestone"]["reached"]}))
+        self.assertEqual((b["drawdown_now"], b["peak"]), (ns["firm"]["drawdown_now"], {"d": ns["firm"]["peak"]["d"]}))
+        self.assertEqual(b["risk"], {"days": 30, "worst": -800.0, "worst_day": "2026-12-01", "max_dd": -800.0,
+                                     "green": 29, "mean": 70.0})
+        self.assertEqual(rv.firm_brief(self.END, risk_days=5)["risk"]["worst"], 100.0)
+        os.remove(rv.northstar_path())                                      # no plan: a provisional baseline or none
+        self.assertNotEqual(rv.firm_brief(self.END).get("baseline", {}).get("source"), "plan")
+
     def test_profit_is_kalshis_valuation_less_deposits_never_our_marks(self):
         self.firm([100.0 * i for i in range(40)], deposits={20: 5000.0})
         rows = rv.firm_rows(self.END.isoformat())

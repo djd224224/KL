@@ -12576,6 +12576,54 @@ def sec_northstar(day: date, ev: dict) -> dict:
     return out
 
 
+def firm_brief(day: date, risk_days: int = 30) -> dict:
+    """The dashboard scoreboard's two firm lines (imm_dash_cards; Jack
+    2026-12-28: "Build all", to "progress to 2x" and "risk line"), on
+    sec_northstar's own rows and rules so the page and the review cannot
+    disagree: the profit run-rate over the plan's window against the baseline
+    and the working milestone, and the risk: the drawdown from the peak now and,
+    over the last `risk_days` mornings, the worst day, the deepest drawdown and
+    the days green. MEASURED (the portfolio digest's 07:00 ET rows; profit =
+    account - deposits + withdrawals). {} without rows."""
+    plan, _err = _northstar_plan()
+    target = _f((plan or {}).get("target_multiple"), NORTHSTAR_TARGET) or NORTHSTAR_TARGET
+    ms = _ns_milestone(plan, target)
+    win = _ns_window(plan)
+    rows = firm_rows(day.isoformat())
+    if not rows:
+        return {}
+    last = rows[-1]
+    out: dict = {"as_of": last["d"], "window_days": win, "account_value": last["av"]}
+    rw = firm_rate(rows, "profit", win) or {}
+    bl = (plan or {}).get("baseline")
+    if isinstance(bl, dict) and bl.get("usd_day") is not None:
+        base, src = _f(bl.get("usd_day")), "plan"
+    else:
+        b = firm_rate(rows, "profit", win, end=NORTHSTAR_BASELINE_DAY)
+        base, src = (b["usd_day"] if b else None), "provisional"
+    if rw:
+        out["rate"] = {k: rw[k] for k in ("usd_day", "days", "from", "to", "full")}
+    if base and base > 0:
+        out["baseline"] = {"usd_day": round(base, 2), "source": src}
+        out["milestone"] = {"multiple": ms, "usd_day": round(base * ms, 2)}
+        if rw:
+            out["multiple"] = round(rw["usd_day"] / base, 3)
+            out["milestone"]["reached"] = out["multiple"] >= ms
+    daily = firm_daily(rows, "profit")
+    vals = [v for _, v in daily][-risk_days:]
+    if vals:
+        st = window_stats(vals)
+        worst_day = min(daily[-risk_days:], key=lambda x: x[1])[0]
+        out["risk"] = {"days": st["n"], "worst": st["worst"], "worst_day": worst_day, "max_dd": st["max_dd"],
+                       "green": st["green"], "mean": st["mean"]}
+    rec = [r for r in rows if r["profit"] is not None]
+    if rec:
+        peak = max(rec, key=lambda r: r["profit"])
+        out["peak"] = {"d": peak["d"]}
+        out["drawdown_now"] = round(rec[-1]["profit"] - peak["profit"], 2)
+    return out
+
+
 def northstar_ingest(day: date, entries: list, first_time) -> dict:
     """findings.json "northstar_milestones": milestones moved or added in
     moat/northstar.json. An entry names its "workstream" and "milestone" and sets

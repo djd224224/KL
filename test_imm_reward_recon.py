@@ -1432,6 +1432,20 @@ class TestRecentPay(unittest.TestCase):
         self.assertEqual([r["event"] for r in got["events_paid_more"]], ["KXB-1"])
         self.assertIsNone(rec.recent_pay([], {}, set()))
 
+    def test_the_newest_pay_day_and_the_last_week_are_totals_only(self):
+        """Jack 2026-12-28: "Build all" -- the dashboard's scoreboard reads these."""
+        ledger = [("2026-12-22", "KXA-1", 1.0, "Liquidity"), ("2026-12-20", "KXA-1", 2.0, "Liquidity"),
+                  ("2026-12-10", "KXA-1", 8.0, "Liquidity")]
+        due = {("KXA-1", "2026-12-22"): [1.5, 1], ("KXA-1", "2026-12-20"): [2.5, 2],
+               ("KXA-1", "2026-12-10"): [9.0, 1]}
+        self.assertEqual(rec.recent_short(ledger, due, {"KXA-1"}), [
+            {"days": 1, "from": "2026-12-22", "to": "2026-12-22", "paid": 1.0, "est": 1.5, "n_paid": 1, "n_est": 1,
+             "ratio": 0.6667},
+            {"days": 7, "from": "2026-12-16", "to": "2026-12-22", "paid": 3.0, "est": 4.0, "n_paid": 2, "n_est": 3,
+             "ratio": 0.75}])
+        self.assertEqual(rec.recent_short([], {}, set()), [])
+        self.assertEqual(rec.RECENT_SHORT_DAYS, (1, 7))
+
 
 PAGE_FAILS_ONCE = 1
 

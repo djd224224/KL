@@ -360,7 +360,7 @@ class Write(unittest.TestCase):
         with open(self.full, "w", encoding="utf-8") as f:
             f.write(D.render(model()))
         with mock.patch("builtins.print") as out, mock.patch.object(D, "fast_cores"), \
-                mock.patch("imm_dash_cards.cards", return_value=None):
+                mock.patch("imm_dash_cards.cards", return_value=None), mock.patch("imm_dash_cards.scoreboard", return_value=None):
             self.assertEqual(L.main([self.full]), 0)
         self.assertIn("light copy " + str(GEN), out.call_args[0][0])
         self.assertEqual(L.current(self.d, self.full), str(GEN))
@@ -374,6 +374,7 @@ class Write(unittest.TestCase):
                  "decisions": {"n": 2, "p1": 1, "top": []}}
         for got, want in ({"return_value": cards}, cards), ({"side_effect": OSError("no ledger")}, None):
             with mock.patch("builtins.print") as out, mock.patch.object(D, "fast_cores"), \
+                    mock.patch("imm_dash_cards.scoreboard", return_value=None), \
                     mock.patch("imm_dash_cards.cards", **got) as read:
                 self.assertEqual(L.main([self.full]), 0)
             self.assertEqual(read.call_args[0][0], self.d)
@@ -382,6 +383,27 @@ class Write(unittest.TestCase):
             self.assertEqual(first["cards"], want)
             said = [c[0][0] for c in out.call_args_list]
             self.assertEqual(any("no review cards: OSError: no ledger" in s for s in said), want is None)
+
+    def test_the_scoreboard_joins_the_cards_and_either_goes_out_without_the_other(self):
+        """Jack 2026-12-28: "Build all" -- paid, tax, firm, limits and the sections opened."""
+        with open(self.full, "w", encoding="utf-8") as f:
+            f.write(D.render(model()))
+        cap, board = {"capital": {"d": "2026-12-28"}, "decisions": None}, {"paid": {"wins": []}, "tax": None}
+        for cards, sb, want, word in (
+                ({"return_value": cap}, {"return_value": board}, dict(cap, **board), None),
+                ({"side_effect": OSError("no ledger")}, {"return_value": board}, board, "no review cards: OSError"),
+                ({"return_value": cap}, {"side_effect": ValueError("bad csv")}, cap, "no scoreboard: ValueError: bad csv")):
+            with mock.patch("builtins.print") as out, mock.patch.object(D, "fast_cores"), \
+                    mock.patch("imm_dash_cards.cards", **cards), mock.patch("imm_dash_cards.scoreboard", **sb) as read:
+                self.assertEqual(L.main([self.full]), 0)
+            self.assertEqual(read.call_args[0][0], self.d)
+            with gzip.open(os.path.join(self.d, L.LIGHT_DIR, str(GEN), "index.html.gz"), "rt", encoding="utf-8") as f:
+                first = json.loads(re.search(r"const D = (.*?);\n</script>", f.read(), re.S).group(1))
+            self.assertEqual(first["cards"], want)
+            said = [c[0][0] for c in out.call_args_list]
+            mine = [x for x in said if "review cards" in x or "scoreboard" in x]
+            self.assertEqual(len(mine), 0 if word is None else 1, said)
+            self.assertTrue(word is None or word in mine[0], said)
 
     def test_a_page_left_open_for_two_hours_still_finds_its_parts(self):
         self.assertEqual(L.KEEP_BUILDS, 12)              # 6 until 2026-12-28: one hour of 10-minute builds
@@ -392,7 +414,7 @@ class Write(unittest.TestCase):
         sh = {"f": ["mkts"], "asof": 1, "d": {"2026-12-25": [1]}}
         for got, want in ({"return_value": sh}, sh), ({"side_effect": OSError("no list")}, None):
             with mock.patch("builtins.print") as out, mock.patch.object(D, "fast_cores"), \
-                    mock.patch("imm_dash_cards.cards", return_value=None), \
+                    mock.patch("imm_dash_cards.cards", return_value=None), mock.patch("imm_dash_cards.scoreboard", return_value=None), \
                     mock.patch("imm_share_days.share_days", **got):
                 self.assertEqual(L.main([self.full]), 0)
             with gzip.open(os.path.join(self.d, L.LIGHT_DIR, str(GEN), "base.json.gz")) as f:
