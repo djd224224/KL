@@ -2210,6 +2210,9 @@ def is_daily_series(series: str) -> bool:
     # ... and Big Sky's resort snowfall (2026-10-13), quoted with no fair
     if series in globals().get("BIGSKY_SERIES", ()) and globals().get("BIGSKY_ENABLE"):
         return True
+    # ... and Lake Mead's month-end level (2026-12-28), the same
+    if series == globals().get("MEAD_SERIES"):
+        return True
     # ... and the monthly cold thresholds (2026-10-30), quoted the same way
     _tts = globals().get("temp_threshold_series")
     if _tts is not None and _tts(series):
@@ -11468,8 +11471,41 @@ register_close_cutoff_days(CPI_PILOT_CUTOFF_BEFORE_CLOSE_DAYS,
 # this exact list), each with safe-join, under the FIRST SNOW GUARD on the
 # snow-day row of the station its own rules name (FIRST_SNOW_STATION; a new
 # city's station is read from its rules). IMM_FIRST_SNOW_FAMILY=0 admits none.
+# LAKE MEAD (Jack 2026-12-28: "Quote it at 4x", after the family watch's
+# new-family alert). KXMEAD-<YYMON>-A<feet>: is the lake's end-of-month
+# elevation at Hoover Dam strictly above the strike (Bureau of Reclamation,
+# read hourly in public)? One event a month, 13 one-foot strikes for 27JAN; its
+# first program is $60 a market, 12/29 16:00Z - 1/01 05:00Z, target 1,000.
+#   * size: x4 (MEAD_SIZE_MULT, the size_mult wire: 80 a side, 600 a market,
+#     4,000 an event) and the same at every hour (is_daily_series), as the rain
+#     and snow monthlies' x4 is: the quiet hours' x3 would rest 240;
+#   * safe-join, and no lead: no fair of ours stands behind the price;
+#   * out MEAD_STOP_HOURS (26, the rain and snow monthlies' line) before the
+#     TICKER's month ends (mead_cutoff), not before the close: 26DEC trades to
+#     1/07, a week after its reading is public. No month in the ticker -> stood
+#     down.
+# Exact series, no prefix. IMM_MEAD_SIZE_MULT sets the size; market_stop.json
+# takes it out without a restart.
+MEAD_SERIES = "KXMEAD"
+MEAD_SIZE_MULT = _env_float("IMM_MEAD_SIZE_MULT", 4.0)
+MEAD_STOP_HOURS = _env_float("IMM_MEAD_STOP_HOURS", 26.0)
+SERIES_OVERRIDES[MEAD_SERIES] = SeriesOverride(safe_join=True, size_mult=MEAD_SIZE_MULT)
+
+
+def mead_cutoff(event_ticker: str) -> datetime:
+    """MEAD_STOP_HOURS before the end of the event's month (KXMEAD-27JAN ->
+    2027-01-30 22:00 ET), or RELEASE_GUARD_UNKNOWN (stand down) when the
+    ticker names no month."""
+    first = parse_event_month(event_ticker)
+    if first is None:
+        return RELEASE_GUARD_UNKNOWN
+    d = first.astimezone(ET)
+    end = datetime(d.year + d.month // 12, d.month % 12 + 1, 1)
+    return ET.localize(end - timedelta(hours=MEAD_STOP_HOURS)).astimezone(timezone.utc)
+
+
 _DEFAULT_WEATHER_SERIES = ",".join(["KXRAINWKND", *sorted(RAIN_DAY_SERIES), "KXHURCAT",
-                                    "KXGTEMP", "KXRAINCOACHELLA"])
+                                    "KXGTEMP", "KXRAINCOACHELLA", MEAD_SERIES])
 COACHELLA_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_COACHELLA_CUTOFF_FROM_CLOSE_MIN",
                                            3 * 1440 + 4 * 60)
 # The first-snow ladders' stations, read from each one's rules by hand (CHI
@@ -22411,6 +22447,7 @@ _CONFIG_CODE_KNOBS = (
     "GOPSIX_SIZE_MULT",           # KXGOPSIXSENATE x4, forced (2026-11-02)
     "SPRLVLDATE_SIZE_MULT",       # KXSPRLVLDATE x2 (2026-11-10)
     "GTEMP_SIZE_MULT",            # KXGTEMP x3 (2026-11-24)
+    "MEAD_SIZE_MULT", "MEAD_STOP_HOURS",   # KXMEAD x4 (2026-12-28)
     "ART_PRICE_MIN", "ART_PRICE_MAX",                    # KXART 2-98c (2026-11-11)
     "OSCAR_PRICE_MIN", "OSCAR_PRICE_MAX",                # KXOSCAR* 1-99c (2026-11-13)
     "GOODREADS_PRICE_MIN", "GOODREADS_PRICE_MAX",        # KXGOODREADS 1-99c (2026-11-26)
@@ -37845,6 +37882,16 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"(<YYMON>) -- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
     _moved("stop", "Big Sky's stop before its month", "no month in its ticker")
+    if series == MEAD_SERIES:
+        # LAKE MEAD (2026-12-28): out before its month's last reading; no month
+        # in the ticker -> stood down (fail closed), logged once
+        stop = mead_cutoff(event_ticker)
+        if stop == RELEASE_GUARD_UNKNOWN:
+            _config_gap(series, event_ticker,
+                        f"Lake Mead's stop needs the month in {event_ticker} "
+                        f"(<YYMON>) -- standing it down (fail closed)")
+        cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "Lake Mead's stop before its month ends", "no month in its ticker")
     if first_snow_series(series):
         # FIRST SNOW (2026-12-09): the guard's station, from the ladder's rules
         note_first_snow_station(series, market)

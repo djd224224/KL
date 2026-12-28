@@ -3837,6 +3837,52 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
             self.assertEqual(imm.applied_mention_mult("KXGTEMP"), 3.0)
         self.assertIn("GTEMP_SIZE_MULT", imm._CONFIG_CODE_KNOBS)
 
+    def test_mead_allowed_with_safe_join_and_out_before_its_month_ends(self):
+        # Jack 2026-12-28: "Quote it at 4x" -- exact series; the stop reads the
+        # ticker's month, since 26DEC trades to 1/07, past its public reading
+        a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
+        for t in ("KXMEAD-27JAN-A1043", "KXMEAD-26DEC-A1040"):
+            self.assertFalse(b(t), t)
+            self.assertTrue(a(t), t)
+        self.assertFalse(a("KXMEADX-27JAN-A1043"))            # exact series only
+        self.assertIn("KXMEAD", imm.ALLOW_SERIES)
+        self.assertTrue(imm.series_override("KXMEAD").safe_join)
+
+        def cut(ev, close):
+            why = []
+            return imm.apply_series_cutoff_adjustments(
+                "KXMEAD", ev, None, close_time=close, moved_by=why), why
+        for ev, close, want in (
+                ("KXMEAD-27JAN", utc(2027, 2, 1, 4, 59), datetime(2027, 1, 30, 22)),
+                ("KXMEAD-26DEC", utc(2027, 1, 7, 15), datetime(2026, 12, 30, 22))):
+            got, why = cut(ev, close)
+            self.assertEqual(got, imm.ET.localize(want).astimezone(timezone.utc), ev)
+            self.assertEqual(why, [("stop", "Lake Mead's stop before its month ends")])
+        early = utc(2027, 1, 5)                               # an earlier cutoff wins
+        self.assertEqual(imm.apply_series_cutoff_adjustments("KXMEAD", "KXMEAD-27JAN", early), early)
+        got, why = cut("KXMEAD-LOW", utc(2027, 2, 1, 4, 59))
+        self.assertEqual(got, imm.RELEASE_GUARD_UNKNOWN)      # no month: stood down
+        self.assertEqual(why, [("unknown", "no month in its ticker")])
+
+    def test_mead_rests_four_times_the_base_at_every_hour(self):
+        # 80 a side on the live 0:20 ladder: no quiet-hours x3, evening x1.5,
+        # Saturday or yield size on top; the caps move with the x4
+        self.assertEqual(imm.SERIES_OVERRIDES["KXMEAD"],
+                         imm.SeriesOverride(safe_join=True, size_mult=4.0))
+        self.assertTrue(imm.is_daily_series("KXMEAD"))
+        self.assertFalse(imm.yield_size_eligible("KXMEAD"))
+        fri = imm.ET.localize(datetime(2027, 1, 1)).astimezone(timezone.utc)
+        with mock.patch.object(imm, "size_test_mult", return_value=1.0), \
+                mock.patch.object(imm, "HOUR_SIZE_MULTS", {h: 3.0 for h in range(9)}), \
+                mock.patch.object(imm, "SAT_SIZE_MULT", 1.5), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]):
+            self.assertEqual(imm.applied_mention_mult("KXMEAD"), 4.0)
+            for h in range(48):                               # Friday and Saturday
+                self.assertEqual(imm.hour_scaled_levels("KXMEAD", fri + timedelta(hours=h)),
+                                 [(0, 80)], h)
+        for k in ("MEAD_SIZE_MULT", "MEAD_STOP_HOURS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
     def test_first_snow_and_coachella_join_the_weather_family(self):
         # Jack 2026-12-07: "quote" KXFIRSTSNOWCHI and KXRAINCOACHELLA (the family
         # watch's "a weather series no family takes"): safe-join (first snow by name since 12/09)

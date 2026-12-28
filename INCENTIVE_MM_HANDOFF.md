@@ -12352,3 +12352,15 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Limits:** a blocked family still lists, and so does one Jack said to leave out in words only. A family parked before this landed carries no markets and is read by series.
 - **Checked on the real 12/28 list:** those four leave, the other 16 stay.
 - **Tests:** test_imm_family_watch `TestYourCallsWeekly` (five new), `TestUpcomingAlerts` (one assertion).
+
+## 2026-12-28 — Lake Mead's month-end level at 80 a side (Jack: "Quote it at 4x")
+
+- **What:** KXMEAD-<YYMON>-A<feet>: is the lake's end-of-month elevation at Hoover Dam strictly above the strike (Bureau of Reclamation, read hourly in public). Exact series, in the weather family.
+- **Size:** x4 (`MEAD_SIZE_MULT`), 80 a side at every hour: no quiet hours, evening, Saturday or yield size (`is_daily_series`), as the rain and snow monthlies. 600 a market, 4,000 an event. The usual x1.5 for a market about to reach the $1 payout floor still applies (120). Usual price band, 5-90c to join.
+- **Placement:** safe-join, no lead. No fair of ours stands behind the price.
+- **Stop:** 26 hours before the TICKER's month ends (`mead_cutoff`; 27JAN = 22:00 ET Jan 30). Not before the close: 26DEC trades to 1/07, a week after its reading is public. No month in the ticker stands it down.
+- **First program:** 27JAN, 13 strikes, $60 each, 12/29 11:00 ET through the end of 12/31 ET, target 1,000.
+- **MODELLED on the 12:47 ET 12/28 books, before trading losses:** $33.82 over the program at 80 a side, $10.72 at 20, counting only markets with 1,000 on both sides: A1043 (75/83) and A1044 (32/41). The other strikes were near 95-99c or 3c.
+- **Watch:** those two are the uncertain strikes. The lake read 1,042.40 ft on 12/27 and rose 0.94 ft or more from 12/28 to 1/31 in each of the last 22 years, which makes 1,043 at 75/83 look low; the book may know this year's water plan better.
+- **Off:** `market_stop.json` (no restart), or `IMM_MEAD_SIZE_MULT=1` for the base size.
+- **Tests:** test_incentive_mm `test_mead_allowed_with_safe_join_and_out_before_its_month_ends`, `test_mead_rests_four_times_the_base_at_every_hour`.
