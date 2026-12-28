@@ -197,7 +197,8 @@ UNQUOTED_TTL_MIN = float(os.environ.get("IMM_DASH_UNQUOTED_TTL_MIN", "180"))
 # whose x1 over the next 90 days' listed pool (imm_unquoted.price_90d, the
 # review's own figure, MODELLED) clears this. 0 = the old rule (every
 # promising series). IMM_DASH_UNQUOTED_90D=0 skips the 90-day read (Kalshi's
-# 90 MB program list, once per scan): then nothing clears a bar above 0.
+# 90 MB program list, once per scan): a series with no 90-day figure stays
+# in the alert at today's figure, marked "90 days not read".
 UNQUOTED_ALERT_90D = float(os.environ.get("IMM_DASH_UNQUOTED_ALERT_90D", "5.0"))
 UNQUOTED_90D = os.environ.get("IMM_DASH_UNQUOTED_90D", "1").strip() != "0"
 # "At this hour" on the Net card: this many ET days before today, each read
