@@ -12031,6 +12031,152 @@ _FIRM_COLS = ("cash", "positions_value", "cash_plus_own_marks", "equity", "kalsh
               "perps_equity", "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
 
 
+# THE CAPITAL MAP (north star C2, R-261227-09; Jack 2026-12-28: "Do 2-11"). The capital line
+# said what the account is worth and nothing about where it sits. The map splits every account
+# position in the portfolio digest's 07:00 ET snapshot (pf_snapshot_<day>.json: each market's
+# position and cost, valued at Kalshi's last trade as the digest values it, so the rows sum to
+# the digest's own positions value) by engine, and the IMM's by whether Kalshi's program list
+# pays the market at that hour:
+#   - the IMM's book = the markets in the bot's own position snapshot (the marks sink) nearest
+#     after 07:00; the rest go by the digest's rule (crypto assets, weather prefixes, other);
+#   - "pays now" = a period of the market's record in reward_programs.json covers 07:00;
+#     "a program ahead" = none does and one starts later; else nothing now or ahead.
+# Read-only: three files already on the box, no Kalshi read. IMM_REVIEW_CAPITAL_MAP=0 drops it.
+CAPITAL_MAP_FAMILIES = 6        # the families holding the most capital no program pays, named
+CAPITAL_MAP_ROWS = (("imm_pays", "IMM: a program pays the market now"),
+                    ("imm_ahead", "IMM: none now, a program ahead on Kalshi's list"),
+                    ("imm_none", "IMM: no program now or ahead"),
+                    ("crypto", "Crypto fleet"), ("weather", "Weather bots"),
+                    ("other", "Other (in no bot's book)"))
+
+
+def capital_map(d_iso: str) -> dict:
+    """Where the account's capital sits on the digest's 07:00 ET row of `d_iso` (above)."""
+    if os.environ.get("IMM_REVIEW_CAPITAL_MAP", "1").strip() == "0":
+        return {"off": True}
+    pf = _load_json(os.path.join(os.path.dirname(BALANCE_CSV), f"pf_snapshot_{d_iso}.json"))
+    if not isinstance(pf, dict) or not isinstance(pf.get("tickers"), dict):
+        return {"error": f"pf_snapshot_{d_iso}.json has no positions by market"}
+    asof = _ts_of(pf.get("created_utc"))
+    if asof is None:
+        return {"error": f"pf_snapshot_{d_iso}.json has no time"}
+    held: Dict[str, dict] = {}
+    for rows in pf["tickers"].values():
+        for t, r in (rows or {}).items() if isinstance(rows, dict) else ():
+            if isinstance(r, dict) and _f(r.get("pos")):
+                held[t] = r
+    import imm_quoted_windows as qw
+    snap, snap_at = qw.latest_snapshot(STATUS_DIR, asof)
+    imm_book = {t for t, r in (snap or {}).items() if _f((r or {}).get("pos"))}
+    pays, ahead = set(), set()
+
+    def on(t: str, rec: dict) -> None:
+        if t not in held:
+            return
+        for per in rec.get("periods") or []:
+            a, b = (_ts_of(per[0]), _ts_of(per[1])) if isinstance(per, (list, tuple)) and len(per) >= 2 else (None, None)
+            if a is None or b is None:
+                continue
+            if a <= asof < b:
+                pays.add(t)
+            elif a > asof:
+                ahead.add(t)
+    try:
+        n_prog, _bad = stream_programs(programs_path(), on)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    groups = {k: {"key": k, "label": lab, "markets": 0, "contracts": 0.0, "cost": 0.0, "value": 0.0}
+              for k, lab in CAPITAL_MAP_ROWS}
+    fam: Dict[str, dict] = {}
+    unmarked = 0
+    for t, r in held.items():
+        pos, cost = _f(r.get("pos")), _f(r.get("cost"))
+        px = r.get("last") if r.get("last") is not None else r.get("mark")
+        if px is None:
+            unmarked += 1
+            value = cost
+        else:
+            value = pos * _f(px) if pos > 0 else -pos * (1.0 - _f(px))
+        s = series_of(t)
+        if t in imm_book:
+            k = "imm_pays" if t in pays else "imm_ahead" if t in ahead else "imm_none"
+        else:
+            k = pc_engine(s).lower()
+        g = groups[k]
+        g["markets"] += 1
+        g["contracts"] += abs(pos)
+        g["cost"] += cost
+        g["value"] += value
+        if k in ("imm_ahead", "imm_none"):
+            f = fam.setdefault(family_of(s)[0], {"markets": 0, "cost": 0.0, "value": 0.0})
+            f["markets"] += 1
+            f["cost"] += cost
+            f["value"] += value
+    for g in groups.values():
+        g["contracts"], g["cost"], g["value"] = round(g["contracts"]), round(g["cost"], 2), round(g["value"], 2)
+    total = round(sum(g["value"] for g in groups.values()), 2)
+    pv = pf.get("positions_value")
+    idle = [{"family": k, "markets": v["markets"], "cost": round(v["cost"], 2), "value": round(v["value"], 2)}
+            for k, v in sorted(fam.items(), key=lambda kv: -kv[1]["value"])]
+    return {"d": d_iso, "asof": asof, "bot_snapshot": snap_at, "imm_book": len(imm_book), "programs": n_prog,
+            "rows": [groups[k] for k, _lab in CAPITAL_MAP_ROWS], "value": total,
+            "positions_value": None if pv is None else round(_f(pv), 2),
+            "gap": None if pv is None else round(total - _f(pv), 2), "unmarked": unmarked,
+            "cash": pf.get("cash"), "released": pf.get("collateral_returned"),
+            "account_value": pf.get("account_value"), "idle_families": idle[:CAPITAL_MAP_FAMILIES],
+            "idle_families_n": len(idle)}
+
+
+def _capital_map_lines(cm: Optional[dict], a) -> None:
+    if not isinstance(cm, dict) or cm.get("off"):
+        return
+    if cm.get("error"):
+        a(f"- **Where the capital sits:** not read ({cm['error']}).")
+        return
+    tot = _f(cm.get("value"))
+    snap = cm.get("bot_snapshot")
+    a(f"- **Where the capital sits [M]** (north star C2): every account position on the digest's "
+      f"{et_str(cm.get('asof'))} ET snapshot, valued at Kalshi's last trade as the digest values it. The IMM's "
+      "book is the bot's own position snapshot "
+      + (f"of {et_str(snap)} ET" if snap else "(NOT READ: every position falls to the other rows)")
+      + f" ({cm.get('imm_book', 0):,} markets held); \"pays\" is a period on Kalshi's program list covering the "
+        "snapshot's hour. Cost is the cash paid for the position.")
+    a("")
+    a("| Where | Markets | Contracts | Cost | Value | Share of positions |")
+    a("|---|---:|---:|---:|---:|---:|")
+    for g in cm.get("rows") or []:
+        if not g.get("markets"):
+            continue
+        a(f"| {g['label']} | {g['markets']:,} | {g['contracts']:,} | {_usd(g['cost'], False)} | "
+          f"{_usd(g['value'], False)} | {(g['value'] / tot * 100 if tot else 0):.1f}% |")
+    a(f"| **All positions** | {sum(g['markets'] for g in cm.get('rows') or []):,} | "
+      f"{sum(g['contracts'] for g in cm.get('rows') or []):,} | "
+      f"{_usd(sum(g['cost'] for g in cm.get('rows') or []), False)} | {_usd(tot, False)} | 100.0% |")
+    a("")
+    gap, pv = cm.get("gap"), cm.get("positions_value")
+    tie = ("the digest gave no positions value to tie to" if pv is None else
+           f"ties to the digest's positions value {_usd(pv, False)}" + ("" if abs(_f(gap)) < 1.0 else
+                                                                         f" with a gap of {_usd(gap)}: a data finding"))
+    cash, rel = cm.get("cash"), cm.get("released")
+    a(f"  {tie}"
+      + (f"; {cm['unmarked']} market(s) had no last trade or mark and are valued at cost" if cm.get("unmarked") else "")
+      + (f". Cash {_usd(cash, False)}" if cash is not None else "")
+      + (f", of which {_usd(rel, False)} is collateral Kalshi released early and takes back" if rel is not None else "")
+      + (f"; Kalshi's own valuation of the account, net of it, is {_usd(cm.get('account_value'), False)}"
+         if cm.get("account_value") is not None else "") + ".")
+    idle = cm.get("idle_families") or []
+    if idle:
+        rows = {g["key"]: g for g in cm.get("rows") or []}
+        no_pay = _f(rows.get("imm_ahead", {}).get("value")) + _f(rows.get("imm_none", {}).get("value"))
+        more = cm.get("idle_families_n", 0) - len(idle)
+        a(f"  The IMM's {_usd(no_pay, False)} that no program pays now ({(no_pay / tot * 100 if tot else 0):.1f}% of "
+          "positions), by family: "
+          + "; ".join(f"{x['family']} {_usd(x['value'], False)} in {x['markets']:,} markets (cost {_usd(x['cost'], False)})"
+                      for x in idle)
+          + (f"; and {more} more" if more > 0 else "")
+          + ". Section 2 (the exit book) and 2c (what closing it frees) judge them.")
+
+
 def northstar_path() -> str:
     return os.path.join(MOAT_DIR, "northstar.json")
 
@@ -12262,6 +12408,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
         snap = _load_json(os.path.join(os.path.dirname(BALANCE_CSV), f"pf_snapshot_{last['d']}.json"))
         if isinstance(snap, dict) and snap.get("collateral_returned") is not None:
             firm["collateral_returned"] = round(_f(snap.get("collateral_returned")), 2)
+        try:                # where it sits (C2); never fail the section over it
+            firm["capital_map"] = capital_map(last["d"])
+        except Exception as e:      # noqa: BLE001
+            firm["capital_map"] = {"error": f"{type(e).__name__}: {e}"}
         bl = (plan or {}).get("baseline")
         if isinstance(bl, dict) and bl.get("usd_day") is not None:
             base = {"usd_day": _f(bl.get("usd_day")), "day": bl.get("day"), "basis": bl.get("basis") or "profit",
@@ -13921,6 +14071,7 @@ def _ev_northstar(ev: dict, a) -> None:
           + (f"; cash {_usd(cash, False)} counts {_usd(coll, False)} of collateral Kalshi released early and takes "
              f"back as the positions change or settle (net of it {_usd(_f(cash) - _f(coll), False)})"
              if coll is not None and cash is not None else "") + ".")
+        _capital_map_lines(f.get("capital_map"), a)
         daily = f.get("daily") or []
         if daily:
             a("- **Day by day [M]** (07:00 to 07:00 ET): " + ", ".join(f"{d[5:]} {_usd(v)}" for d, v in daily[-10:]))

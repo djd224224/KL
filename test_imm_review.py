@@ -6437,6 +6437,88 @@ class NorthStarTests(Base):
         rv._ev_northstar({"northstar": rv.sec_northstar(self.END, {})}, L.append)
         self.assertIn("counts $12,346 of collateral Kalshi released early", "\n".join(L))
 
+    # ---- the capital map (north star C2, R-261227-09)
+    def capital(self, positions_value=225.0, **kw):
+        pf = {"created_utc": f"{self.END.isoformat()}T12:00:00Z", "cash": 1000.0, "collateral_returned": 300.0,
+              "account_value": 925.0, "positions_value": positions_value, "tickers": {
+                  "KXA-1": {"KXA-1-T1": {"pos": 100, "cost": 30.0, "mark": 0.5, "last": 0.4}},       # 100 x 40c
+                  "KXB-1": {"KXB-1-T1": {"pos": -200, "cost": 150.0, "mark": 0.3, "last": 0.2}},     # 200 NO x 80c
+                  "KXC-1": {"KXC-1-T1": {"pos": 50, "cost": 20.0, "mark": 0.1, "last": None},        # no last: the mark
+                            "KXC-1-T2": {"pos": 0, "cost": 0.0, "mark": 0.5, "last": 0.5}},          # flat: not held
+                  "KXBTCD-1": {"KXBTCD-1-T1": {"pos": 10, "cost": 5.0, "mark": 0.5, "last": 0.6}},
+                  "KXHIGHNY-1": {"KXHIGHNY-1-B1": {"pos": -10, "cost": 4.0, "mark": None, "last": None}},
+                  "KXZ-1": {"KXZ-1-T1": {"pos": 20, "cost": 10.0, "mark": 0.5, "last": 0.5}}}}
+        pf.update(kw)
+        os.makedirs(os.path.join(self.root, "portfolio_daily"), exist_ok=True)
+        with open(os.path.join(self.root, "portfolio_daily", f"pf_snapshot_{self.END.isoformat()}.json"), "w") as fh:
+            json.dump(pf, fh)
+        day = lambda n: (self.END + timedelta(days=n)).isoformat() + "T05:00:00Z"      # noqa: E731
+        self.write("reward_programs.json", json.dumps({
+            "KXA-1-T1": {"periods": [[day(-1), day(6), False]]},                                  # pays at 12:00Z
+            "KXB-1-T1": {"periods": [[day(-9), day(-2), True], [day(2), day(9), False]]},        # one ahead
+            "KXC-1-T1": {"periods": [[day(-9), day(-2), True]]},                                  # ended
+            "KXZ-1-T1": {"periods": [[day(-1), day(6), False]]},                                  # pays, in no bot's book
+            "KXNOTHELD-1-T1": {"periods": [[day(-1), day(6), False]]}}))
+        book = {"KXA-1-T1": {"pos": 100}, "KXB-1-T1": {"pos": -200}, "KXC-1-T1": {"pos": 50}, "KXGONE-1-T1": {"pos": 5}}
+        import imm_quoted_windows
+        self.snap_at = _ts(self.END, 19, 0)
+        p = mock.patch.object(imm_quoted_windows, "latest_snapshot", lambda status, now: (book, self.snap_at))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_capital_map_splits_every_position_by_engine_and_by_what_pays(self):
+        self.capital()
+        cm = rv.capital_map(self.END.isoformat())
+        got = {g["key"]: (g["markets"], g["contracts"], g["cost"], g["value"]) for g in cm["rows"]}
+        self.assertEqual(got, {"imm_pays": (1, 100, 30.0, 40.0), "imm_ahead": (1, 200, 150.0, 160.0),
+                               "imm_none": (1, 50, 20.0, 5.0), "crypto": (1, 10, 5.0, 6.0),
+                               "weather": (1, 10, 4.0, 4.0), "other": (1, 20, 10.0, 10.0)})
+        self.assertEqual((cm["value"], cm["positions_value"], cm["gap"], cm["unmarked"]), (225.0, 225.0, 0.0, 1))
+        self.assertEqual((cm["imm_book"], cm["programs"], cm["bot_snapshot"]), (4, 5, self.snap_at))
+        fam = {x["family"]: (x["markets"], x["value"]) for x in cm["idle_families"]}
+        want = {}
+        for s_, v in (("KXB", 160.0), ("KXC", 5.0)):
+            k = rv.family_of(s_)[0]
+            want[k] = (want.get(k, (0, 0.0))[0] + 1, want.get(k, (0, 0.0))[1] + v)
+        self.assertEqual(fam, want)
+        self.firm([0, 500, 1000])
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["firm"]["capital_map"]["value"], 225.0)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("| IMM: a program pays the market now | 1 | 100 | $30 | $40 | 17.8% |", text)
+        self.assertIn("| IMM: none now, a program ahead on Kalshi's list | 1 | 200 | $150 | $160 | 71.1% |", text)
+        self.assertIn("| IMM: no program now or ahead | 1 | 50 | $20 | $5 | 2.2% |", text)
+        self.assertIn("| Other (in no bot's book) | 1 | 20 | $10 | $10 | 4.4% |", text)
+        self.assertIn("| **All positions** | 6 | 390 | $219 | $225 | 100.0% |", text)
+        self.assertIn("ties to the digest's positions value $225; 1 market(s) had no last trade or mark and are "
+                      "valued at cost. Cash $1,000, of which $300 is collateral Kalshi released early", text)
+        self.assertIn("The IMM's $165 that no program pays now (73.3% of positions), by family: ", text)
+        self.assertLess(text.index("**Capital [M]:**"), text.index("**Where the capital sits [M]**"))
+        self.assertLess(text.index("**Where the capital sits [M]**"), text.index("**Day by day [M]**"))
+
+    def test_the_capital_map_says_a_gap_an_unread_file_and_obeys_its_switch(self):
+        self.capital(positions_value=300.0)
+        L = []
+        rv._capital_map_lines(rv.capital_map(self.END.isoformat()), L.append)
+        self.assertIn("ties to the digest's positions value $300 with a gap of -$75: a data finding", "\n".join(L))
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CAPITAL_MAP": "0"}):
+            self.assertEqual(rv.capital_map(self.END.isoformat()), {"off": True})
+            L = []
+            rv._capital_map_lines(rv.capital_map(self.END.isoformat()), L.append)
+            self.assertEqual(L, [])
+        os.remove(os.path.join(self.status, "reward_programs.json"))
+        self.assertIn("reward_programs.json unreadable", rv.capital_map(self.END.isoformat())["error"])
+        self.capital(tickers=None)
+        cm = rv.capital_map(self.END.isoformat())
+        self.assertEqual(cm, {"error": f"pf_snapshot_{self.END.isoformat()}.json has no positions by market"})
+        L = []
+        rv._capital_map_lines(cm, L.append)
+        self.assertEqual(L, [f"- **Where the capital sits:** not read (pf_snapshot_{self.END.isoformat()}.json has no "
+                             "positions by market)."])
+        self.assertEqual(rv.capital_map("2020-01-01")["error"], "pf_snapshot_2020-01-01.json has no positions by market")
+
     def test_no_history_and_no_plan_say_so_and_never_raise(self):
         ns = rv.sec_northstar(self.END, {})
         self.assertEqual(ns["firm"]["rows"], 0)
