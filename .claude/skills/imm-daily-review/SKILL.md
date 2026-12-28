@@ -343,6 +343,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 
 **Step 6. System scan** (bugs and errors anywhere):
 - **(a)** Each NEW signature and SPIKE: Grep the message text in incentive_mm.py or the emitting script, read the code, then decide: bug, expected, or external. Root-cause it and write the fix. Sweep the class: ask what else the same mechanism breaks (Jack 7/19: "be more diligent").
+  - **Read when it fired before calling it open** (12/28, R-261226-04). Each listed signature ends with its first and last time in the ET day and, when the day ran 3+ hours without it, "none in the day's last N h" and the bot starts since its last line. One that stopped hours before the day ended, with a bot start after it, has probably been fixed already: find the fix in git log and grep the log after it went live before raising it. On 12/27 the review raised the resort snow fair's error at x41 as still firing after that morning's fix; all 41 lines were before the 06:50 ET restart onto it.
 - **(b)** Chronic signatures that hide degradation: 429s skipping the balance-floor check; `state save failed` WinError 5; `unmarkable (valued at cost)`; muted sinks.
 - **(c)** Failing scheduled tasks and task-log errors: map each to its cause. Is it new or chronic? Is it IMM-relevant?
   - Each failing task carries the line from its own log that says why ("says why"), and the day it was first seen failing ("failing since", tracked from 11/27). Read that line before you name a severity.

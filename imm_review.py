@@ -4117,7 +4117,7 @@ def scan_bot_logs(days: List[date]) -> Dict[str, dict]:
     fingerprints by severity, examples, starts/exits and traceback heads."""
     days = sorted(set(days))
     bounds = {d.isoformat(): et_bounds(d) for d in days}
-    res = {iso: {"fp": Counter(), "sev": {}, "ex": {}, "starts": 0, "start_ts": [],
+    res = {iso: {"fp": Counter(), "sev": {}, "ex": {}, "span": {}, "starts": 0, "start_ts": [],
                  "exits": Counter(), "incident": []}
            for iso in bounds}
     files = sorted(set(p for d in days for p in _bot_log_files(d)))
@@ -4164,6 +4164,7 @@ def scan_bot_logs(days: List[date]) -> Dict[str, dict]:
                         r["fp"][fp] += 1
                         r["sev"][fp] = "TB"
                         r["ex"].setdefault(fp, msg[:300])
+                        _sig_span(r, fp, cur_ts)
                     continue
                 if not m:
                     continue
@@ -4203,7 +4204,53 @@ def scan_bot_logs(days: List[date]) -> Dict[str, dict]:
                 r["fp"][fp] += 1
                 r["sev"][fp] = sev
                 r["ex"].setdefault(fp, msg[:300])
+                _sig_span(r, fp, cur_ts)
     return res
+
+
+# WHEN IN THE DAY A SIGNATURE FIRED (R-261226-04's follow-up, Jack 2026-12-28: "Do 2-11").
+# The lists gave a count for the ET day and nothing else. On 12/27 the resort snow fair's
+# error read x41 and the review raised it as still firing after the fix of that morning; all
+# 41 lines were before 06:50 ET, when the bot restarted onto the fix, and none came in the 17
+# hours after. Each listed signature now carries its first and last time, how long the day ran
+# on without it, and the bot starts since its last line. IMM_REVIEW_SIG_SPANS=0 drops it.
+SIG_QUIET_H = 3.0           # say "none in the day's last N h" from this many hours
+
+
+def _sig_span(r: dict, fp: str, ts: float) -> None:
+    s = r["span"].setdefault(fp, [ts, ts])
+    s[0], s[1] = min(s[0], ts), max(s[1], ts)
+
+
+def signature_spans(day: date, r: dict, fps, now: Optional[float] = None) -> Dict[str, dict]:
+    """{fp: {"first", "last", "quiet_h", "starts_after"}} for the day's signatures in `fps`:
+    quiet_h runs from its last line to the day's end, or to now on a day still running."""
+    if os.environ.get("IMM_REVIEW_SIG_SPANS", "1").strip() == "0":
+        return {}
+    end = min(et_bounds(day)[1], time.time() if now is None else now)
+    out = {}
+    for fp in fps:
+        s = (r.get("span") or {}).get(fp)
+        if s:
+            out[fp] = {"first": s[0], "last": s[1], "quiet_h": round(max(0.0, end - s[1]) / 3600.0, 1),
+                       "starts_after": sum(1 for t in r.get("start_ts") or [] if s[1] < t <= end)}
+    return out
+
+
+def _sig_when(lg: dict, fp: str) -> str:
+    """' -- 00:05-06:50 ET; none in the day's last 17.2 h (5 bot starts since)' for a listed signature."""
+    s = (lg.get("spans") or {}).get(fp)
+    if not s:
+        return ""
+    hm = lambda t: datetime.fromtimestamp(t, ET).strftime("%H:%M")      # noqa: E731
+    span = hm(s["first"]) if hm(s["first"]) == hm(s["last"]) else f"{hm(s['first'])}-{hm(s['last'])}"
+    quiet = ""
+    if _f(s.get("quiet_h")) >= SIG_QUIET_H:
+        n = int(s.get("starts_after") or 0)
+        quiet = (f"; none in the day's last {s['quiet_h']:g} h"
+                 + (f" ({n} bot start{'' if n == 1 else 's'} since: check git log for a fix before raising it)" if n
+                    else " (no bot start since)"))
+    return f" -- {span} ET{quiet}"
 
 
 def fold_signature_keys(db: dict) -> dict:
@@ -4324,6 +4371,10 @@ def sec_system(day: date, bootstrap_days: int = 14, reruns: Optional[dict] = Non
     out["log"] = {"files": [os.path.basename(p) for p in _bot_log_files(day)],
                   "by_severity": dict(sev_tot), "starts": r["starts"], "exits": dict(r["exits"]),
                   **classify_signatures(db, day)}
+    lg = out["log"]
+    listed = ([x[0] for x in lg["top"]] + [x["fp"] for x in lg["new"] + lg["spikes"]]
+              + [g["top"]["fp"] for g in lg["new_groups"]])
+    lg["spans"] = signature_spans(day, r, dict.fromkeys(listed))
     out["runs"] = config_runs(day)
     out["tasks"] = scheduled_tasks()
     out["task_logs"] = task_log_errors(day)
@@ -14629,21 +14680,21 @@ def _ev_system(ev: dict, a) -> None:
                 x = g["top"]
                 more = (f" -- and {g['variants'] - 1} more variant(s) of the same line, x{g['n']:,} in all"
                         if g["variants"] > 1 else "")
-                a(f"- [{x['sev']}] x{x['n']}: {x['fp']}{more}\n  e.g. {x.get('example')}")
+                a(f"- [{x['sev']}] x{x['n']}: {x['fp']}{more}{_sig_when(lg, x['fp'])}\n  e.g. {x.get('example')}")
             if lg.get("new_groups_n", 0) > len(ng):
                 a(f"- and {lg['new_groups_n'] - len(ng)} more NEW line(s)")
         elif lg.get("new"):
             a("NEW signatures (not seen in the prior 14 days):")
             for x in lg["new"]:
-                a(f"- [{x['sev']}] x{x['n']}: {x['fp']}\n  e.g. {x.get('example')}")
+                a(f"- [{x['sev']}] x{x['n']}: {x['fp']}{_sig_when(lg, x['fp'])}\n  e.g. {x.get('example')}")
         if lg.get("spikes"):
             a("SPIKES (>= 3x the 14-day median):")
             for x in lg["spikes"]:
-                a(f"- [{x['sev']}] x{x['n']} (median {x['median_14d']}): {x['fp']}")
+                a(f"- [{x['sev']}] x{x['n']} (median {x['median_14d']}): {x['fp']}{_sig_when(lg, x['fp'])}")
         if lg.get("top"):
             a("Top signatures (severity first):")
             for fp, n, sev in lg["top"][:20]:
-                a(f"- [{sev}] x{n}: {fp}")
+                a(f"- [{sev}] x{n}: {fp}{_sig_when(lg, fp)}")
         if lg.get("gone"):
             a("Gone (seen most days before, absent now): " + "; ".join(f"{x['fp'][:80]} (last {x['last']})" for x in lg["gone"][:8]))
     rn = sy.get("runs") or {}

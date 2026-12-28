@@ -423,6 +423,47 @@ class FingerprintAndLogTests(Base):
         os.utime(p, None)
         return p
 
+    def test_a_listed_signature_says_when_it_fired_and_how_long_the_day_ran_without_it(self):
+        # 12/27: x41 of the resort snow fair's error, all before the 06:50 ET restart onto its fix,
+        # read as "still raises 41 times a day" (R-261226-04's follow-up)
+        z = lambda d, hh, mm: datetime.fromtimestamp(_ts(d, hh, mm), timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        err = " [resort-snow-fair] ! KXALTASNOW-26DEC: ValueError: no usable book straddles 50% to fit the scale on"
+        self._log(DAY, [z(DAY, 0, 1) + " [IMM] kalshi account: key abc",
+                        z(DAY, 0, 5) + err, z(DAY, 3, 10) + err, z(DAY, 6, 50) + err,
+                        z(DAY, 6, 52) + " [IMM] kalshi account: key abc",
+                        z(DAY, 9, 0) + " [IMM] kalshi account: key abc",
+                        z(DAY, 23, 30) + " [IMM] ! balance read failed (HttpError(429 Too Many Requests))",
+                        z(DAY, 23, 50) + " [IMM] ! balance read failed (HttpError(429 Too Many Requests))"])
+        r = rv.scan_bot_logs([DAY])[DAY.isoformat()]
+        snow = next(fp for fp in r["fp"] if "resort-snow-fair" in fp)
+        bal = next(fp for fp in r["fp"] if "balance read failed" in fp)
+        sp = rv.signature_spans(DAY, r, [snow, bal, "not in the day"], now=_ts(DAY, 23, 59) + 10 * 86400)
+        self.assertEqual(sorted(sp), sorted([snow, bal]))
+        self.assertEqual((sp[snow]["first"], sp[snow]["last"]), (_ts(DAY, 0, 5), _ts(DAY, 6, 50)))
+        self.assertEqual((sp[snow]["quiet_h"], sp[snow]["starts_after"]), (17.2, 2))
+        self.assertEqual((sp[bal]["quiet_h"], sp[bal]["starts_after"]), (0.2, 0))
+        lg = {"spans": sp}
+        self.assertEqual(rv._sig_when(lg, snow), " -- 00:05-06:50 ET; none in the day's last 17.2 h "
+                                                 "(2 bot starts since: check git log for a fix before raising it)")
+        self.assertEqual(rv._sig_when(lg, bal), " -- 23:30-23:50 ET")
+        self.assertEqual(rv._sig_when(lg, "not listed"), "")
+        self.assertEqual(rv._sig_when({}, snow), "")                    # a pack built before 12/28
+        # a day still running is quiet only to now, and one line is one time
+        early = rv.signature_spans(DAY, r, [snow], now=_ts(DAY, 8, 50))
+        self.assertEqual((early[snow]["quiet_h"], early[snow]["starts_after"]), (2.0, 1))
+        self.assertEqual(rv._sig_when({"spans": early}, snow), " -- 00:05-06:50 ET")
+        one = {"spans": {"x": {"first": _ts(DAY, 4, 0), "last": _ts(DAY, 4, 0), "quiet_h": 20.0, "starts_after": 0}}}
+        self.assertEqual(rv._sig_when(one, "x"), " -- 04:00 ET; none in the day's last 20 h (no bot start since)")
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SIG_SPANS": "0"}):
+            self.assertEqual(rv.signature_spans(DAY, r, [snow]), {})
+        # the pack's lists carry it, and the section prints it
+        sy = rv.sec_system(DAY, bootstrap_days=0, reruns={})
+        self.assertEqual(sy["log"]["spans"][snow]["starts_after"], 2)
+        out = []
+        rv._ev_system({"system": sy}, out.append)
+        text = "\n".join(out)
+        self.assertIn("x3: " + snow + " -- 00:05-06:50 ET; none in the day's last 17.2 h (2 bot starts since", text)
+
     def test_scan_buckets_by_et_day(self):
         z = lambda d, hh, mm: datetime.fromtimestamp(_ts(d, hh, mm), timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
         self._log(DAY, [
