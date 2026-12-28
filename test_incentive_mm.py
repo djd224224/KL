@@ -12039,10 +12039,10 @@ class TestFamilySideLeans(unittest.TestCase):
             real_import = builtins.__import__
 
             def no_dash(name, *a, **k):
-                if name == "imm_dashboard":
+                if name == "imm_families":
                     raise ImportError("gone")
                 return real_import(name, *a, **k)
-            with mock.patch.dict(sys.modules, {"imm_dashboard": None}), \
+            with mock.patch.dict(sys.modules, {"imm_families": None}), \
                     mock.patch.object(builtins, "__import__", side_effect=no_dash):
                 self.assertEqual(real("KXRT"), "")
                 self.assertGreater(imm._family_mod_failed, 0)
