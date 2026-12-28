@@ -191,6 +191,20 @@ PROMISING_LEFT = float(os.environ.get("IMM_DASH_PROMISING_LEFT", "500"))
 # UNQUOTED_TAPE_SERIES new tapes a pass (the weekly email reads the rest;
 # both keep the tapes in CACHE_DIR).
 UNQUOTED_TTL_MIN = float(os.environ.get("IMM_DASH_UNQUOTED_TTL_MIN", "180"))
+# The "worth adding" alert's bar (Jack 2026-12-28: "Build all", to "it fires
+# at $1/day; the review's bar for an enrolment is $5/day over 90 days"). The
+# Opportunities table keeps every promising series; the alert names only those
+# whose x1 over the next 90 days' listed pool (imm_unquoted.price_90d, the
+# review's own figure, MODELLED) clears this. 0 = the old rule (every
+# promising series). IMM_DASH_UNQUOTED_90D=0 skips the 90-day read (Kalshi's
+# 90 MB program list, once per scan): then nothing clears a bar above 0.
+UNQUOTED_ALERT_90D = float(os.environ.get("IMM_DASH_UNQUOTED_ALERT_90D", "5.0"))
+UNQUOTED_90D = os.environ.get("IMM_DASH_UNQUOTED_90D", "1").strip() != "0"
+# "At this hour" on the Net card: this many ET days before today, each read
+# from its own midnight to the same time of day (Jack 2026-12-28: "Build
+# all", to "compare with the 7-day median at this hour; one day is noise").
+SAME_TIME_DAYS = 7
+SAME_TIME_SNAP_S = 1800.0             # a day counts when a 5-minute snapshot is this near both its ends
 # the Events section (Jack 2026-11-14: "add a section of running events quoted
 # chronologically by recency, and upcoming events that expect to be quoted"):
 # a run of quoting survives this many idle hours (the Thursday pause is 2)
@@ -255,7 +269,14 @@ RISK_GUARDS = frozenset((
 # IMM_DASH_TASK_STATES=0 skips the read. The toxic-halts email was retired on
 # 2026-12-28 (R-261227-06): its task still runs, builds its store and writes
 # the day marker this row reads, so the row is the run's.
+#
+# 2026-12-28 (Jack: "Build all", to "the 04:30 daily review and the 07:50
+# rewards pull are not rows"): both join. A marker with {prev} or {day} in it
+# is a path of its own (the review's is daily_review/<the day reviewed>/
+# sent.marker, the day reviewed being yesterday's), as is such a log.
 LINEUP = (
+    ("Daily review email", os.path.join("daily_review", "{prev}", "sent"),
+     os.path.join("daily_review", "{prev}", "run.log"), "06:45", "KL imm daily-review"),
     ("Earnings overrides", None, "overrides_last_runs.json", "06:45", "KL imm earnings-overrides"),
     ("New programs email", "imm_new_programs_sent", "new-programs-task.log", "06:45", "KL imm new-programs"),
     ("Portfolio + IMM digest", os.path.join("..", "portfolio-digest", "digest_sent"),
@@ -264,7 +285,9 @@ LINEUP = (
      "KL imm toxic-halts"),
     ("Quotes & overrides", "imm_quote_gaps_sent", "quote-gaps-task.log", "07:20", "KL imm quote-gaps"),
     ("Opportunistic email", "opportunistic_imm_sent", "opportunistic-task.log", "07:25", "KL imm opportunistic"),
+    ("Rewards pull from Kalshi", None, "reward-recon-task.log", "07:50", "KL imm program-history"),
 )
+_DAY_RE = re.compile(r"\d{4}-\d\d-\d\d")
 TASK_STATES_ON = os.environ.get("IMM_DASH_TASK_STATES", "1").strip() != "0"
 
 
@@ -289,20 +312,25 @@ def lineup_rows(now: float, states: dict = None) -> list:
     "off" (its task is disabled), "last" (its newest send, when off),
     "log_mtime", "note" (the last error line of its log, when not sent)}."""
     states = task_states() if states is None else states
-    today = datetime.fromtimestamp(now, ET).date().isoformat()
+    day = datetime.fromtimestamp(now, ET).date()
+    today, prev = day.isoformat(), (day - timedelta(days=1)).isoformat()
     lineup = []
     for label, marker, logname, at, task in LINEUP:
         row = {"label": label, "at": at, "ok": None, "note": ""}
         if task and states.get(task) == "Disabled":
             row["off"] = True               # nothing was due: no "did not send today"
         if marker:
-            row["ok"] = os.path.exists(os.path.join(STATUS_DIR, f"{marker}_{today}.marker"))
+            own = "{" in marker             # a path of its own, not <marker>_<day>.marker
+            one = marker.format(day=today, prev=prev) + ".marker" if own else f"{marker}_{today}.marker"
+            every = marker.format(day="*", prev="*") + ".marker" if own else f"{marker}_*.marker"
+            row["ok"] = os.path.exists(os.path.join(STATUS_DIR, one))
             # a job that has never sent (just registered) is not a failure
-            sent = glob.glob(os.path.join(STATUS_DIR, f"{marker}_*.marker"))
+            sent = glob.glob(os.path.join(STATUS_DIR, every))
             row["ever"] = bool(sent)
-            if row.get("off") and sent:
-                row["last"] = max(os.path.basename(p)[len(os.path.basename(marker)) + 1:-len(".marker")]
-                                  for p in sent)
+            days = [m[-1] for m in (_DAY_RE.findall(p[len(STATUS_DIR):]) for p in sent) if m]
+            if row.get("off") and days:
+                row["last"] = max(days)
+        logname = logname.format(day=today, prev=prev)
         logp = os.path.join(STATUS_DIR, logname)
         try:
             row["log_mtime"] = os.path.getmtime(logp)
@@ -323,6 +351,24 @@ def lineup_rows(now: float, states: dict = None) -> list:
 def log(msg: str) -> None:
     print(f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')} [DASH] {msg}",
           flush=True)
+
+
+def payout_floor_now(now: float) -> dict:
+    """{"usd": the least a period that starts now must reach to be paid, "from":
+    when the $0.01 rule takes effect (epoch) or None, "text"} from the bot's own
+    switch file (payout_floor.py; set only on Kalshi's notice), so the page's
+    wording about "the $1 floor" follows the rule in force (Jack 2026-12-28:
+    "Build all"). The $1.00 rule when the switch cannot be read."""
+    try:
+        import payout_floor as pf
+        pf.load(STATUS_DIR)
+        at = datetime.fromtimestamp(now, timezone.utc)
+        sw = pf.current()
+        return {"usd": pf.floor_of(at, at=at), "from": sw.effective.timestamp() if sw else None,
+                "text": pf.describe()}
+    except Exception as e:                      # noqa: BLE001
+        log(f"payout floor not read ({type(e).__name__}: {e})")
+        return {"usd": 1.0, "from": None, "text": ""}
 
 
 def _f(v, default=0.0) -> float:
@@ -2446,6 +2492,12 @@ def fetch_unquoted(gaps, imm, now_utc, rows):
         r["tape_c"] = iu.tape_cents(r.get("tape"))
         r["tape_txt"] = iu.tape_text(r.get("tape"))
         r["promising"] = iu.promising(r)
+    prom = [r for r in res["rows"] if r.get("promising")]
+    if UNQUOTED_90D and prom:
+        t0 = time.time()
+        iu.price_90d(prom, STATUS_DIR, t0)      # its own failure leaves "x1_90d" None
+        log(f"unquoted: {sum(1 for r in prom if r.get('x1_90d') is not None)} of {len(prom)} promising series "
+            f"priced over 90 days in {time.time() - t0:.1f}s")
     return res
 
 
@@ -3979,6 +4031,31 @@ class Builder:
             self._rew_h = rh
         return self._rew_h
 
+    def same_time(self, days: int = SAME_TIME_DAYS) -> list:
+        """[{"d", "rew", "pnl"}], newest first: for each of the `days` ET days
+        before today that the position log covers, modeled rewards and trading
+        P&L from that day's midnight to the same time of day as now (curve's
+        own rule, so yesterday's row is the Yesterday curve's point). A day with
+        no snapshot within SAME_TIME_SNAP_S of either end is left out."""
+        today = datetime.fromtimestamp(self.now, ET).date()
+        off = self.now - et_midnight(today)
+        out = []
+        for i in range(1, days + 1):
+            d = today - timedelta(days=i)
+            w0 = et_midnight(d)
+            w1 = min(w0 + off, et_midnight(d + timedelta(days=1)))
+            if w1 <= w0:
+                continue
+            # total_u_at takes the nearest snapshot it has: a day the position log does not
+            # reach (or a long stop at either end) would read as a flat $0, so it is left out
+            ends = [self.total_u_at(w) for w in (w0, w1)]
+            if any(e is None or abs(e[0] - w) > SAME_TIME_SNAP_S for e, w in zip(ends, (w0, w1))):
+                continue
+            pts = self.curve(w0, w1, w1 - w0)
+            if len(pts) >= 2:
+                out.append({"d": d.isoformat(), "rew": pts[-1][1], "pnl": pts[-1][2]})
+        return out
+
     def curve(self, w0: float, w1: float, step: float):
         """[[ts, cum modeled rewards, cum trading P&L]] every `step` seconds
         from w0 to w1. P&L at each point uses the first 5-minute snapshot at
@@ -4455,6 +4532,11 @@ class Builder:
             curves[key] = self.curve(w["start"], w["end"], step)
         if inc_meta:
             curves["all"] = self.inception_curve(inc_days, curves.get("30d") or [])
+        try:
+            same_time = self.same_time()
+        except Exception as e:                  # noqa: BLE001 -- a comparison line, never the page
+            log(f"same time of day on earlier days not read ({type(e).__name__}: {e})")
+            same_time = []
 
         # fills for the fills table, newest first, as far back as the day history
         fills_from = min([d["s"] for d in days.values()] + [self.windows["7d"]["start"]])
@@ -4519,6 +4601,7 @@ class Builder:
             "decisions": self._decision_mix(),
             "markets": markets, "events": events, "paths": per_market_paths,
             "curves": curves, "history": hist, "ledger_max": ledger_max,
+            "same_time": same_time, "floor": payout_floor_now(self.now),
             "days": days, "day_fields": list(DAY_FIELDS), "fx_keys": list(FX_KEYS),
             "fcurves": fcurves, "changes": changes, "realize": realize, "proj": proj,
             "struct_cover": self._struct_cover(held),
@@ -4534,6 +4617,10 @@ class Builder:
                 "reward_est_today": _f(st.get("reward_est_today")),
                 "reward_paid_today": _f(st.get("reward_paid_today")),
                 "pnl_today": _f(st.get("pnl_today_carry")),
+                # the status file's own figure at this build: the live strip adds the
+                # bot's change since to the page's ET-day trading P&L
+                "status_pnl": (_f(stat.get("pnl_today")) if stat.get("pnl_today") is not None else None),
+                "status_at": iso_ts(stat.get("updated_at")),
                 "day_key": st.get("halt_day_key"),
                 "roll_rew_ours": round(roll_rew, 2),
                 "roll_pnl_ours": (round(roll_pnl, 2) if roll_pnl is not None else None),
@@ -5101,7 +5188,8 @@ class Builder:
         out["new_groups"] = {str(h): new_event_groups(new_rows, self.now - h * 3600, self.now,
                                                       calls)
                              for h in (24, 72, 168)}
-        out["params"] = {"promising_est": PROMISING_EST, "promising_left": PROMISING_LEFT}
+        out["params"] = {"promising_est": PROMISING_EST, "promising_left": PROMISING_LEFT,
+                         "unquoted_alert_90d": UNQUOTED_ALERT_90D}
         if gap:
             out["gaps"] = sorted(gap["rows"], key=lambda d: (
                 -(d["yld"] if d.get("yld") is not None else -1),

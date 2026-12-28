@@ -472,6 +472,12 @@ footer { color: var(--muted); font-size: 12px; }
 .farm { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .farm[hidden] { display: none; }
 @media (max-width: 900px) { .farm { grid-template-columns: 1fr; } }
+.farm .card.board { grid-column: 1 / -1; }
+.sb { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 18px; }
+.sb .cell { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sb .k { font-size: 12px; color: var(--ink-2); }
+.sb .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.sb .s { font-size: 12px; color: var(--ink-2); line-height: 1.35; }
 .farm .card { padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .farm h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .farm h3 .when { font-weight: 400; font-size: 12px; color: var(--ink-2); }
@@ -729,14 +735,15 @@ body.phone section.fold .shead .note, body.phone section.fold .shead .right { di
     </div>
     <div class="statgrid" id="healthStats"></div>
     <div class="grid2">
-      <div><div class="sub-h">Morning lineup (today)</div><div class="tw" id="lineup"></div></div>
+      <div><div class="sub-h">Morning lineup (today)<span class="note" id="lineupNote"></span></div><div class="tw" id="lineup"></div></div>
       <div><div class="sub-h">Runs today<span class="note">each code deploy or crash restarts the bot</span></div><div class="tw" id="runs"></div></div>
     </div>
     <div class="grid2">
-      <div><div class="sub-h">Data freshness</div><div class="tw" id="sinks"></div></div>
+      <div><div class="sub-h">Data freshness</div><div class="tw" id="sinks"></div>
+        <div class="sub-h">Sections opened<span class="note" id="opensNote"></span></div><div class="tw" id="opens"></div></div>
       <div><div class="sub-h">How the numbers are built</div>
         <p class="explain"><b>Account</b> is the 7am portfolio email's read of the whole Kalshi account (every bot and hand trade), made live each build: account value = cash + Kalshi's valuation of the open positions + the perpetuals account + the numbered subaccounts (API-only, so the Kalshi app shows the account less them); total profit = account value less every deposit, plus every withdrawal. <b>Account value by shard</b>: Kalshi holds cash per exchange shard (0 default, 1 combos, 2 crypto &amp; commodities, 3 tennis, baseball, basketball), and each shard's open positions are its markets' at Kalshi's valuation; the shards add up to the main account, the perps make the Kalshi app's figure, and the subaccounts the account value. <b>Net by bot</b> splits the change since the newest 7am snapshot as the email does: each event's trading at Kalshi's last trade goes to the bot that holds it (the IMM when this page's book has it, else crypto by asset, weather for the temperature dailies, else other), plus each bot's own cash lines: reward credits to the IMM, perps to crypto, subaccount 1 (NFL sniper) to other and 2 (hourly temps) to weather. <i>Kalshi</i> is the gap between Kalshi's valuation and the rows', no bot's. So the IMM line is cash and last trades, not this page's modeled rewards and mid marks. The email columns are each morning's email, 7am to 7am. <b>By event</b> opens crypto, weather or other (click its row, or the switch) into the events behind its trading line, each the email's row for it, with the bot's own lines (perps, subaccounts) and <i>the rest</i> (events past the top 20, a day's smaller events past its 30 kept) closing each column to the bot's line; days the email kept through 12/11 were rebuilt from the cash chart's cached replay of the day and the 7am snapshots, and their gap to the email's line is in the rest.</p>
-        <p class="explain"><b>Modeled rewards</b> integrate the bot's own reward estimate (est_frac × pool $/day) over every gap between full cycles, capped at 15 minutes, from the cycle logs. It is a model and sits before Kalshi's $1-per-market-per-period floor; credits land 1–2 days after a period ends and show up in the history as <i>credited</i>.</p>
+        <p class="explain"><b>Modeled rewards</b> integrate the bot's own reward estimate (est_frac × pool $/day) over every gap between full cycles, capped at 15 minutes, from the cycle logs. It is a model and sits before Kalshi's <span class="floorw">$1-per-market-per-period floor</span>; credits land 1–2 days after a period ends and show up in the history as <i>credited</i>.</p>
         <p class="explain"><b>Trading P&amp;L</b> is mark-to-market on the bot's own book: realized in the window (closing fills and settlements) plus the change in open positions valued at Kalshi's last trade, as the portfolio email and Kalshi value them (a market that never traded at the bot's own mark), from the 5-minute position snapshots<span id="basisFrom"></span>. Before that the snapshots carried the bot's mark alone, the mid (the last trade when a book is empty or 50¢+ wide), so earlier days stay on it; a window that spans the change leaves the change of basis out of its P&amp;L. Mark-outs stay on the bot's mark. Exits the bot does not book itself are valued at Kalshi's actual settlement: scalar settlements (sports ladders and escalators, which the bot logs as "manual offsets") and positions that leave its book with no record. Only an exit Kalshi has not settled counts as a transfer at its last mark. Audited 9/29 against a replay of Kalshi's own fills and settlement results: equal to the cent for 9/16, 9/22, 9/27, 9/28, 9/29 and the 7-day window.</p>
         <p class="explain"><b>Net</b> is the two added together. Days are ET calendar days; the bot's own halt counter rolls at 5am CT and is shown under Risk. Kalshi fees are not deducted; the IMM digest's fee total runs $0–0.60 a day.</p>
         <p class="explain"><b>P&amp;L explain</b> (Drivers). Trading P&amp;L splits exactly into three parts. <i>Carry: marks</i> is the position held at the window's start, re-marked from its start mark to its end mark (or to its last mark before it left the book). <i>Carry: settled</i> is that start position in a market Kalshi settled during the window, from its start mark to the settlement. <i>New fills</i> is the rest: the window's own fills, marked to the window's end or to the settlement.</p>
@@ -746,7 +753,7 @@ body.phone section.fold .shead .note, body.phone section.fold .shead .right { di
         <p class="explain"><b>Events</b>: <i>quoting now</i> lists every event with an order resting in the bot's last cycle (pad orders aside), newest first. <i>Quoting since</i> is the start of its current run: the first cycle with something resting after any idle gap of 3+ hours (shorter gaps, like Kalshi's Thursday pause, carry the run over); a time marked ~ is estimated from the resting time in its first hour, for days the page read before it kept exact starts. <i>First quoted</i> is its first quote in the 30 days of cycle logs the page reads. <i>Starting soon</i> is Kalshi's upcoming-programs feed as the 7am new-programs email judges it (imm_upcoming), re-read every 30 minutes: one row per series, named in words (Kalshi's event title, or the series title when it lists several events) above its ticker, its verdict as of the program start (<i>yes</i> = allowlisted, the screens pass and the projection clears the payout bar, though the fair gates in the quote loop still apply; <i>maybe</i> = allowed, but the book, a Carbon Arc check or the open-market check can only be settled at the start), and <i>Est $</i> = the bot's estimator on today's book over its quotable days, which leans high because books fill once a program starts.</p>
         <p class="explain"><b>Exp. net/day</b> is a model: the rewards the bot's estimator gives the quotes resting now, plus the family's average trading P&amp;L per day over the last 7 days. <b>Typical day</b> is the family's mean net per complete ET day over the 7 and 30 days before the window. The σ mark flags a window 1.5+ standard deviations from that mean, pro-rated to the window's length.</p>
         <p class="explain"><b>Worst case</b> is the loss from today's marks to settlement if everything goes against the book. It is netted inside an event: across its strikes when every market prices the same number (greater / less / between), and across names when Kalshi marks the event mutually exclusive. Mention words and anything whose structure has not been read count in full. Summed across events, it assumes every event goes wrong at once. On a past day it is the book at that day's close.</p>
-        <p class="explain"><b>Paid rate</b> is what Kalshi credited per dollar of modeled reward on settled events (imm_reward_recon's calibration). The <i>raw</i> basis covers the $1 per-market-per-period floor and the model error together. The older <i>floored</i> basis covers the model error only. Account credits include other bots quoting the same markets, which can push a family above 1×.</p>
+        <p class="explain"><b>Paid rate</b> is what Kalshi credited per dollar of modeled reward on settled events (imm_reward_recon's calibration). The <i>raw</i> basis covers the <span class="floorw">$1-per-market-per-period floor</span> and the model error together. The older <i>floored</i> basis covers the model error only. Account credits include other bots quoting the same markets, which can push a family above 1×.</p>
       </div>
     </div>
     <details class="cfg"><summary>Launcher configuration ($ProbeEnv)</summary><pre id="cfg"></pre></details>
@@ -1597,6 +1604,23 @@ function renderHeader() {
     bn.hidden = true;
   }
 }
+// THE FLOOR'S NAME follows the rule in force (Jack 2026-12-28: "Build all", to
+// "the $1-floor wording once Kalshi moves the floor to $0.01"): the builder
+// reads the bot's own switch (payout_floor.py), set only on Kalshi's notice.
+function floorW(short) {
+  const low = D.floor && num(D.floor.usd) < 1;
+  return short ? (low ? "$0.01 minimum" : "$1 floor") : (low ? "$0.01-per-market-per-Reward-Day minimum" : "$1-per-market-per-period floor");
+}
+// AT THIS HOUR (Jack 2026-12-28: "Build all", to "compare with the 7-day median
+// at this hour; one day is noise"): D.same_time is each earlier ET day read
+// from its own midnight to this time of day, newest first.
+function sameHour() {
+  if (W !== "today") return null;
+  const rows = (D.same_time || []).map((r) => num(r.rew) + num(r.pnl));
+  if (rows.length < 3) return null;
+  const v = rows.slice().sort((a, b) => a - b), m = v.length >> 1;
+  return { n: v.length, med: v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2, lo: v[0], hi: v[v.length - 1], yday: rows[0], ydayIs: D.same_time[0].d };
+}
 function sameTimeYesterday() {
   if (W !== "today") return null;
   const cy = D.curves.yesterday || [], off = D.generated - D.windows.today.start;
@@ -1617,17 +1641,36 @@ function projLine(w, rew) {
     fmtNum(p.markets) + " markets the bot quotes now keeps its share of its pool (" + fmtUSD(p.rate) + "/day at this cycle's size), " +
     (p.sched ? "rescaled hour by hour to the size the bot quotes then (the quiet-hours and Saturday multipliers), "
       : "at its current size (the bot's size schedule was not loaded), ") +
-    "until its cutoff or program end (" + fmtNum(p.stopping) + " stop before midnight). A model, before Kalshi's $1-per-market floor; new markets and changes in competition are not in it.";
+    "until its cutoff or program end (" + fmtNum(p.stopping) + " stop before midnight). A model, before Kalshi's " + floorW() + "; new markets and changes in competition are not in it.";
   return '<div class="s" title="' + esc(tip) + '">projected full day ' + fmtUSD(rew + p.rest) + "</div>";
+}
+// "$ resting" beside what limits it (Jack 2026-12-28: "Build all"): the risk
+// daemon's own reading of every resting order on the account over the account
+// value, and the line it warns at. Resting orders are not cash set aside.
+function restX() {
+  const r = ((D.cards || {}).limits || {}).resting;
+  if (!r || r.value == null) return "";
+  return ' · <span title="The risk daemon\'s reading: ' + esc(fmtUSD(r.resting_usd, { dp: 0 })) + " resting on the whole account over an account of " + esc(fmtUSD(r.account_usd, { dp: 0 })) +
+    ". It warns at " + num(r.warn) + "× and calls a breach at " + num(r.trip) + '×. It never cancels."' + (num(r.value) >= num(r.warn) && r.warn ? ' class="bad"' : "") + ">" +
+    num(r.value).toFixed(1) + "× the account (warns at " + num(r.warn) + "×)</span>";
+}
+// time with no quoting cycle around today's restarts: each run's first cycle less the run before's last
+function restartGaps() {
+  const runs = (D.health.runs_today || []).slice().sort((a, b) => a.start - b.start), gaps = [];
+  for (let i = 1; i < runs.length; i++) gaps.push(Math.max(0, runs[i].start - runs[i - 1].end));
+  return { n: gaps.length, sum: gaps.reduce((t, g) => t + g, 0), max: gaps.length ? Math.max.apply(null, gaps) : 0 };
 }
 function renderSummary() {
   const a = AGG.tot, w = win(), na = w.pnl_na;
   const rew = a.rew, pnl = a.pnl, net = rew + pnl;
   const hist = D.history || [];
   const last14 = hist.slice(-14);
-  const yd = sameTimeYesterday();
+  const yd = sameTimeYesterday(), sh = sameHour();
   let cmp = "";
-  if (yd) {
+  if (sh) {
+    cmp = '<div class="sub" title="Each of the last ' + sh.n + ' ET days from its own midnight to this time of day: modeled rewards plus trading P&amp;L. One day is noise, so the median leads.">At this hour, last ' + sh.n + " days: median net " + money(sh.med) +
+      ' <span class="muted">(' + fmtUSD(sh.lo, { sign: true, dp: 0 }) + " to " + fmtUSD(sh.hi, { sign: true, dp: 0 }) + ")</span> · yesterday " + fmtUSD(sh.yday, { sign: true, dp: 0 }) + "</div>";
+  } else if (yd) {
     const ynet = yd[1] + yd[2];
     cmp = '<div class="sub">At this time yesterday: net ' + money(ynet) + " (rewards " + fmtUSD(yd[1]) + ", trading " + fmtUSD(yd[2], { sign: true }) + ")</div>";
   }
@@ -1650,7 +1693,7 @@ function renderSummary() {
     { lbl: "Fills", val: fmtNum(a.fills), sub: fmtNum(a.cts) + " contracts · " + fmtUSD(a.usd) + " traded",
       sub2: a.mk_n ? "30m mark-out " + money(a.mk) + " · per contract: edge " + cpc(a.fe, a.fe_cts) + ", 30m " + cpc(a.mk, a.mk_cts) + ", to date " + cpc(a.mt, a.mt_cts) : "mark-outs pending" },
     { lbl: "Quoting now", val: fmtNum(a.q2 + a.q1) + ' mkts <span class="vs">in ' + fmtNum(a.qev) + (a.qev === 1 ? " event" : " events") + "</span>", sub: fmtNum(a.q2) + " two-sided · " + fmtNum(a.q1) + " one-sided · " + fmtNum(a.held) + " held",
-      sub2: fmtUSD(a.restNow) + " resting · yield " + (yieldC != null ? yieldC.toFixed(1) + "¢ per $1 per day" : "—") },
+      sub2: fmtUSD(a.restNow) + " resting" + restX() + " · yield " + (yieldC != null ? yieldC.toFixed(1) + "¢ per $1 per day" : "—") },
     { lbl: "Open inventory", val: fmtUSD(a.u, { sign: true }), valCls: cls(a.u, 0.5), sub: fmtNum(a.npos) + " positions · " + fmtUSD(a.risk) + " at cost",
       sub2: "worst case to settlement " + money(bookWC) + " (netted per event) · unrealized at " + (D.last_from ? "Kalshi's last trade" : "mid") + ", bot's own book" },
     { lbl: "Halts & guards", val: (nSide + nEv + halts.depth.length) + (nSide + nEv + halts.depth.length === 1 ? " halt" : " halts"), sub: nSide + " toxic side · " + nEv + " toxic event · " + halts.depth.length + " mention-gate",
@@ -1887,7 +1930,7 @@ function attentionItems() {
   hl.guards.filter((g) => g.risk).forEach((g) => { rg[g.guard] = (rg[g.guard] || 0) + 1; });
   for (const k in rg) out.push({ s: "warn", t: rg[k] + " markets held by " + k, go: "risk" });
   if (b.pnl_today != null && b.loss_limit && b.pnl_today < -0.5 * b.loss_limit) out.push({ s: "warn", t: "Bot-day P&L " + fmtUSD(b.pnl_today, { sign: true }) + " is " + Math.round(-b.pnl_today / b.loss_limit * 100) + "% of the " + fmtUSD(-b.loss_limit) + " halt", go: "risk" });
-  if (h.runs_today && h.runs_today.length >= 6) out.push({ s: "warn", t: h.runs_today.length + " bot runs today (restarts cost quoting time)", go: "health" });
+  if (h.runs_today && h.runs_today.length >= 6) out.push({ s: "warn", t: h.runs_today.length + " bot runs today: " + dur(restartGaps().sum) + " with no quoting cycle", go: "health" });
   if (h.ledger_max) {
     const lag = (Date.parse(new Date().toISOString().slice(0, 10)) - Date.parse(h.ledger_max)) / 864e5;
     if (lag > 4) out.push({ s: "warn", t: "Credit ledger last runs to " + h.ledger_max + ": the daily pull from Kalshi has added nothing since", go: "history" });
@@ -1896,16 +1939,16 @@ function attentionItems() {
   const g72 = (opp.new_groups || {})["72"] || [];
   const prom = g72.filter((r) => r.flag === "promising");
   if (prom.length) out.push({ s: "info", t: prom.length + " promising new launch" + (prom.length > 1 ? "es" : "") + " not quoted (72h): " + prom.slice(0, 3).map((r) => r.ser + " " + fmtUSD(r.g_est) + "/day").join(", "), go: "opps" });
-  const uqp = ((opp.unquoted || {}).rows || []).filter((r) => r.promising);
-  if (uqp.length) out.push({ s: "info", t: uqp.length + " unquoted series worth adding: " + uqp.slice().sort((x, y) => (y.x1 || 0) - (x.x1 || 0)).slice(0, 3).map((r) => r.series + " " + fmtUSD(r.x1) + "/day").join(", "), go: "opps" });
+  // the review's bar for an enrolment: x1 over the next 90 days' listed pool (it fired at $1/day until 2026-12-28)
+  const bar90 = num((opp.params || {}).unquoted_alert_90d);
+  const uqp = ((opp.unquoted || {}).rows || []).filter((r) => r.promising && (!bar90 || num(r.x1_90d) >= bar90));
+  const uqv = (r) => num(bar90 ? r.x1_90d : r.x1);
+  if (uqp.length) out.push({ s: "info", t: uqp.length + " unquoted series worth adding" + (bar90 ? " at " + fmtUSD(bar90, { dp: 0 }) + "+/day over 90 days" : "") + ": " + uqp.slice().sort((x, y) => uqv(y) - uqv(x)).slice(0, 3).map((r) => r.series + " " + fmtUSD(uqv(r)) + "/day").join(", "), go: "opps" });
   const big = g72.filter((r) => r.flag === "unestimated pool" && !r.routine);
   if (big.length) out.push({ s: "info", t: big.length + " new series with " + fmtUSD(big.reduce((a, r) => a + r.left, 0)) + " in unquoted pools (72h, not estimated yet)", go: "opps" });
   if (opp.errors) for (const k in opp.errors) out.push({ s: "warn", t: "Kalshi read for " + k + " failed; showing the last good copy", go: "opps" });
   for (const w of D.warnings || []) out.push({ s: "warn", t: w, go: "health" });
-  // movers (info)
-  let top = whole() ? null : LITE.big[W];      // [market, trading P&L]
-  if (whole()) for (const m of Object.values(D.markets)) if (hasW(m) && (!top || Math.abs(num(mw(m).pnl)) > Math.abs(top[1]))) top = [m.t, num(mw(m).pnl)];
-  if (top && Math.abs(top[1]) >= 20) out.push({ s: "info", t: "Biggest move: " + top[0] + " " + fmtUSD(top[1], { sign: true }), go: "movers", t2: top[0] });
+  // (the "Biggest move" chip left 2026-12-28: information, not an alert; the Movers section leads with it)
   if (!out.some((x) => x.s === "crit" || x.s === "warn")) out.unshift({ s: "good", t: "No halts, limits or failed jobs need attention", go: "risk" });
   return out;
 }
@@ -2267,7 +2310,7 @@ function drvCols(eod, na) {
   const pnl = (v) => na ? '<span class="muted">n/a</span>' : money(v);
   const cols = [
     { k: "rew", g: 1, label: paid ? "Rewards*" : "Rewards", dir: -1,
-      title: paid ? "modeled rewards × the family's paid rate (credited ÷ modeled on its settled events)" : "modeled rewards: the bot's estimator, before Kalshi's $1-per-market-per-period floor",
+      title: paid ? "modeled rewards × the family's paid rate (credited ÷ modeled on its settled events)" : "modeled rewards: the bot's estimator, before Kalshi's " + floorW(),
       v: (x) => x.rewA, fmt: (x) => fmtUSD(x.rewA) },
     { k: "nf", g: 1, label: "New fills", dir: 1, title: "the window's own fills, marked to its end (or to the settlement)",
       v: (x) => na ? null : x.nf, fmt: (x) => pnl(x.nf) },
@@ -2311,7 +2354,7 @@ function drvCols(eod, na) {
     const g = n === 7 ? 5 : 6, k = "l" + n, thru = " over the " + n + " ET days through " + day(spanData(n).end);
     cols.push(
       { k: k + "r", g, sep: 1, label: paid ? "Rewards*" : "Rewards", dir: -1,
-        title: (paid ? "modeled rewards × the family's paid rate" : "modeled rewards, before Kalshi's $1-per-market-per-period floor") + thru,
+        title: (paid ? "modeled rewards × the family's paid rate" : "modeled rewards, before Kalshi's " + floorW()) + thru,
         v: (x) => x.sp ? x.sp[n].r : null, fmt: (x) => x.sp ? spanCell(x.sp[n].r, fmtUSD) : noSp },
       { k: k + "p", g, label: "Trading", dir: 1, title: "trading P&L" + thru + ": realized plus the change in open marks, day by day",
         v: (x) => x.sp ? x.sp[n].p : null, fmt: (x) => x.sp ? spanCell(x.sp[n].p, money) : noSp },
@@ -2336,7 +2379,7 @@ function whyFam(f, top, hb, w, eod) {
   const hh = hb && hb[f.name];
   if (hh && (hh.halts || hh.picks)) bits.push((hh.halts ? hh.halts + " halt" + (hh.halts > 1 ? "s" : "") : "") + (hh.halts && hh.picks ? ", " : "") + (hh.picks ? hh.picks + " pick-off" + (hh.picks > 1 ? "s" : "") : ""));
   if (!eod && f.held) bits.push(f.held + " held by guards");
-  if (!eod && f.flu >= 1) bits.push(fmtUSD(f.flu) + " in " + f.fln + " mkt" + (f.fln > 1 ? "s" : "") + " under the $1 floor");
+  if (!eod && f.flu >= 1) bits.push(fmtUSD(f.flu) + " in " + f.fln + " mkt" + (f.fln > 1 ? "s" : "") + " under the " + floorW(1));
   if (f.chg && f.chg.length) bits.push('<span class="chg" data-chg="' + esc(f.name) + '">' + f.chg.length + " change" + (f.chg.length > 1 ? "s" : "") + "</span>");
   return bits.join(" · ");
 }
@@ -3238,7 +3281,7 @@ function renderUnquoted(o) {
     { k: "series", label: "Series", fmt: (r) => '<div class="cell-main"><span class="mono">' + esc(r.series) + '</span><span class="t2">' + esc(r.title || "") + "</span></div>" +
       '<div class="small muted">' + esc([r.fam, r.category, r.frequency].filter(Boolean).join(" · ")) + "</div>" },
     { k: "call", label: "Call", sort: (r) => -CALL_RANK[r.call], fmt: (r) => callTag(r.call) + '<div class="small ink2">' + esc(r.why || "") + "</div>" },
-    { k: "x1", label: "Est x1 $/day", num: true, title: "the bot's estimator on the live books at its own size (what extra_allow_series.json gives), no $1 floor", fmt: (r) => fmtUSD(r.x1) + (r.partial ? "+" : "") },
+    { k: "x1", label: "Est x1 $/day", num: true, title: "the bot's estimator on the live books at its own size (what extra_allow_series.json gives), no " + floorW(1), fmt: (r) => fmtUSD(r.x1) + (r.partial ? "+" : "") },
     { k: "x3", label: "Est x3 $/day", num: true, title: "the same at x3, a code override's size (as KXTRUMPVH)", fmt: (r) => fmtUSD(r.x3) + (r.partial ? "+" : "") },
     { k: "pool", label: "Pool $/day", num: true, fmt: (r) => fmtUSD(r.pool) },
     { k: "tape_c", label: "Tape", num: true, title: "makers' P&L to settlement on the last 75 days of public trades priced 5-95c, per contract (negative = makers were picked off)",
@@ -4157,7 +4200,19 @@ function renderHealth() {
     { k: "label", label: "Job" },
     { k: "ok", label: "Status", fmt: (r) => r.ok === true ? '<span class="tag good">sent</span>' : r.off ? '<span class="tag">task disabled' + (r.last ? ", last sent " + esc(r.last) : "") + "</span>" : r.ok === false ? (!r.ever ? '<span class="tag">never sent yet</span>' : nowET > addMin(r.at, 30) ? '<span class="tag crit">not sent</span>' : '<span class="tag">scheduled</span>') : '<span class="tag">' + (r.log_mtime ? "ran " + ago(r.log_mtime) : "—") + "</span>" },
     { k: "note", label: "Last error", nosort: true, fmt: (r) => '<span class="small ink2 mono">' + esc(r.note || "") + "</span>" },
-  ], h.lineup || [], { limit: 10 });
+  ], (h.lineup || []).filter((r) => !r.off), { limit: 12 });
+  document.querySelectorAll(".floorw").forEach((x) => { x.textContent = floorW(); });
+  const offs = (h.lineup || []).filter((r) => r.off);
+  $("lineupNote").textContent = offs.length ? "not shown, task disabled: " + offs.map((r) => r.label + (r.last ? " (last sent " + r.last + ")" : "")).join(", ") : "";
+  const op = (D.cards || {}).opens;
+  if (op) {
+    const secs = [...document.querySelectorAll("#app > section[id]")].map((x) => ({ id: x.id, name: (x.querySelector("h2") || {}).textContent || x.id, n: num(op.by[x.id]) }));
+    $("opensNote").textContent = "last " + op.days + " days · " + fmtNum(op.pages) + " pages drawn" + (op.first ? " · counted since " + op.first : " · none opened yet");
+    table($("opens"), [
+      { k: "name", label: "Section" },
+      { k: "n", label: "Opened", num: true, fmt: (r) => r.n ? fmtNum(r.n) : '<span class="muted">never</span>' },
+    ], secs, { sortKey: "n", limit: 12 });
+  } else { $("opensNote").textContent = "no count yet"; $("opens").innerHTML = ""; }
   const runs = (h.runs_today || []).slice().reverse();
   table($("runs"), [
     { k: "run", label: "Run", fmt: (r) => '<span class="mono">' + esc(r.run) + "</span>" },
@@ -4277,9 +4332,52 @@ document.addEventListener("keydown", (e) => {
 // IMM's split by whether a program on Kalshi's list pays the market at that
 // hour. Decisions: the review ledger's findings still waiting for Jack's word.
 const CAPC = { imm_pays: "--good", imm_ahead: "--s-rew", imm_none: "--warn", crypto: "--s-net", weather: "--s-mark", other: "--muted" };
+// THE SCOREBOARD (Jack 2026-12-28: "Build all", to the metrics the page
+// lacked): paid against modeled by period, the trading tax with and without
+// tagged incidents, the firm's run-rate against the 2x milestone, its risk,
+// and the time with no quoting cycle at today's restarts. imm_dash_cards.
+function scoreCells() {
+  const c = D.cards || {}, out = [], md = (iso) => iso ? +iso.slice(5, 7) + "/" + +iso.slice(8, 10) : "";
+  const pd = c.paid, pc = (x) => x == null ? "—" : Math.round(x * 100) + "%";
+  if (pd && pd.wins && pd.wins.length) {
+    const big = pd.wins[pd.wins.length - 1];
+    const line = (w) => (w.days === 1 ? "pay day " + md(w.to) : w.days + " days") + ": " + fmtUSD(w.paid, { dp: 0 }) + " paid, " + fmtUSD(w.est, { dp: 0 }) + " modeled" + (w.days === big.days ? "" : " (" + pc(w.ratio) + ")");
+    out.push({ k: "Paid against modeled, " + big.days + " days", v: pc(big.ratio),
+      s: pd.wins.slice().reverse().map(line).join(" · ") + " · ledger to " + md(pd.through),
+      t: "Kalshi's credits (measured) over the bot's estimate (modeled) for the same program periods, matched by period: a period is paid the ET day after it ends. One pay day is all edge, so read it beside the longer windows." });
+  }
+  const tx = c.tax;
+  if (tx && tx.wins && tx.wins.length) {
+    const a = tx.wins[0], ex = (w) => w.incidents && w.tax_ex != null && w.tax_ex !== w.tax ? ", " + pc(w.tax_ex) + " without " + w.incidents + " tagged incident" + (w.incidents === 1 ? "" : "s") + " (" + fmtUSD(w.incident_usd, { sign: true, dp: 0 }) + ")" : (w.incidents ? "" : ", no tagged incident");
+    out.push({ k: "Trading tax, " + a.days + " days to " + md(tx.to), v: pc(a.tax),
+      s: fmtUSD(a.pnl_day, { sign: true, dp: 0 }) + "/day trading on " + fmtUSD(a.rew_day, { dp: 0 }) + "/day rewards" + ex(a) + tx.wins.slice(1).map((w) => " · " + w.days + " days: " + pc(w.tax) + ex(w)).join(""),
+      t: "Trading loss as a share of rewards: what farming costs. Rewards modeled, trading measured at the last trade. Without the tagged incidents = the run-rate of making markets (the daily review's registry)." });
+  }
+  const f = c.firm;
+  if (f && f.rate && f.baseline) {
+    const wk = f.rate.days % 7 ? f.rate.days + " days" : f.rate.days / 7 + " weeks";
+    out.push({ k: "To " + num(f.milestone.multiple) + "x, the whole firm", v: num(f.multiple).toFixed(2) + "x",
+      s: fmtUSD(f.rate.usd_day, { dp: 0 }) + "/day over " + wk + " · baseline " + fmtUSD(f.baseline.usd_day, { dp: 0 }) + " · " + num(f.milestone.multiple) + "x = " + fmtUSD(f.milestone.usd_day, { dp: 0 }) + "/day",
+      t: "Measured: every account on Kalshi's valuation at 07:00 ET, deposits and withdrawals netted, as of " + f.as_of + ". The same figures as the daily review's north-star section." });
+  }
+  if (f && f.risk) {
+    const r = f.risk, dd = num(f.drawdown_now);
+    out.push({ k: "Risk, " + r.days + " days, the whole firm", v: dd < -0.5 ? fmtUSD(dd, { dp: 0 }) + " from the peak" : "at the peak",
+      s: "worst day " + fmtUSD(r.worst, { sign: true, dp: 0 }) + " (" + md(r.worst_day) + ") · deepest drawdown " + fmtUSD(r.max_dd, { dp: 0 }) + " · " + r.green + " of " + r.days + " days green",
+      t: "Measured, 07:00 ET to 07:00 ET, deposits and withdrawals netted. The peak is the highest profit on record (" + ((f.peak || {}).d || "") + ")." });
+  }
+  const g = restartGaps(), nr = (D.health.runs_today || []).length;
+  if (nr) out.push({ k: "No quoting cycle at restarts, today", v: g.n ? dur(g.sum) : "none",
+    s: g.n ? g.n + (g.n === 1 ? " restart" : " restarts") + " · longest " + dur(g.max) : "one run since midnight ET",
+    t: "Each restart's gap: the new run's first cycle less the run before's last. Every code landing or crash restarts the bot." });
+  return out;
+}
 function renderFarm() {
   const c = D.cards || {}, cap = c.capital, dec = c.decisions;
   let h = "";
+  const cells = scoreCells();
+  if (cells.length) h += '<div class="card board"><h3>Scoreboard <span class="when">the farm\'s own numbers</span></h3><div class="sb">' +
+    cells.map((x) => '<div class="cell" title="' + esc(x.t) + '"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(x.v) + '</div><div class="s">' + esc(x.s) + "</div></div>").join("") + "</div></div>";
   if (cap && cap.rows && cap.rows.length) {
     const tot = cap.rows.reduce((t, r) => t + Math.max(0, num(r.value)), 0) || 1;
     const col = (r) => "var(" + (CAPC[r.key] || "--muted") + ")";
@@ -4313,16 +4411,31 @@ function renderFarm() {
 // 10-minute reload below stands in.
 const SERVED = !!LITE && /^https?:$/.test(location.protocol);
 let LIVE = null, LIVEBUSY = false;
+// The strip's P&L ON THE PAGE'S DAY (Jack 2026-12-28: "Build all", to "put it
+// on the ET day so it matches the page"): the page's ET-day trading P&L at its
+// build plus the change in the bot's own figure since. Only while both of the
+// bot's readings are in one bot day (it resets at 5am CT) and the page was
+// built today; otherwise the bot-day figure, named as such.
+function botDay(ts) { return new Date((ts - 5 * 3600) * 1000).toLocaleDateString("en-CA", { timeZone: "America/Chicago" }); }
+function etDay(ts) { return new Date(ts * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" }); }
+function stripPnl() {
+  if (!LIVE || LIVE.pnl == null) return null;
+  const b = D.bot || {}, t = LITE && LITE.tot && LITE.tot.today, w = D.windows.today || {};
+  if (t && !w.pnl_na && b.status_pnl != null && b.status_at && botDay(b.status_at) === botDay(LIVE.at) && etDay(D.generated) === etDay(LIVE.at))
+    return { v: num(t.pnl) + num(LIVE.pnl) - num(b.status_pnl), et: true };
+  return { v: num(LIVE.pnl), et: false };
+}
 function renderLive() {
   const b = $("livebar");
   if (!LIVE || !LIVE.at) { b.hidden = true; return; }
-  const now = Date.now() / 1000, age = now - LIVE.at, old = age > 180;
+  const now = Date.now() / 1000, age = now - LIVE.at, old = age > 180, sp = stripPnl();
   const halt = LIVE.halt_file ? "HALT file present" : LIVE.halted > now ? "loss halt until " + tET(LIVE.halted) : "";
   b.className = "livebar" + (old || halt ? " old" : "");
   b.innerHTML = "<span><b>Bot now</b> · cycle " + tET(LIVE.at) + (old ? ' <span class="bad">' + dur(age) + " ago</span>" : "") + "</span>" +
     (LIVE.quoted != null ? "<span>quoting <b>" + fmtNum(LIVE.quoted) + "</b> of " + fmtNum(LIVE.of) + "</span>" : "") +
     (LIVE.est != null ? '<span title="The bot\'s own estimate of its rewards a day at this cycle\'s size (modeled)">est <b>' + fmtUSD(LIVE.est, { dp: 0 }) + "</b>/day</span>" : "") +
-    (LIVE.pnl != null ? '<span title="The bot\'s own day and marks, the figure its loss halt reads: not the page\'s window">bot-day P&amp;L <b class="' + cls(LIVE.pnl, 0.5) + '">' + fmtUSD(LIVE.pnl, { sign: true, dp: 0 }) + "</b></span>" : "") +
+    (sp ? '<span title="' + (sp.et ? "ET day: the page\'s trading P&amp;L at its build plus the bot\'s own change since (the bot\'s marks). The bot\'s own day, since 5am CT, reads " + esc(fmtUSD(LIVE.pnl, { sign: true, dp: 0 })) + ": the figure its loss halt reads."
+      : "The bot\'s own day (since 5am CT) and marks, the figure its loss halt reads: the page\'s ET-day figure could not be carried forward") + '">' + (sp.et ? "trading today" : "bot-day P&amp;L") + ' <b class="' + cls(sp.v, 0.5) + '">' + fmtUSD(sp.v, { sign: true, dp: 0 }) + "</b></span>" : "") +
     "<span>" + (halt ? '<span class="bad">' + esc(halt) + "</span>" : "no halt") + "</span>" +
     (LIVE.errors ? '<span class="bad">' + fmtNum(LIVE.errors) + (LIVE.errors === 1 ? " error" : " errors") + " this run</span>" : "") +
     (LIVE.low_risk ? "<span><b>low-risk mode</b></span>" : "");

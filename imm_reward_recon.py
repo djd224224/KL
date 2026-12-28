@@ -143,6 +143,12 @@ CREDIT_REASON_RE = re.compile(
     r"^(Liquidity|Volume) Incentive for (?:event|market)\s+(\S+)\s*$")
 # Days of credits the calibration's `recent` block covers (4 whole weeks)
 RECENT_DAYS = 28
+# The same comparison over shorter stretches, totals only, for the dashboard's
+# scoreboard (Jack 2026-12-28: "Build all", to "put Kalshi's credited dollars
+# for the last settled period beside the estimate for the same period"): the
+# newest pay day and the last week. One day is all edge (a credit that posts a
+# day late moves it), so it is read beside the week and the 28 days.
+RECENT_SHORT_DAYS = (1, 7)
 
 TITLE_RE = re.compile(r"^(?:Liquidity|Volume) Incentive for (?:event|market)\s+(.+?)\s*$")
 DATE_RE = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2}),\s+(\d{4})$")
@@ -1375,6 +1381,17 @@ def recent_pay(ledger, due, imm_events, days=RECENT_DAYS):
         "events_paid_more": [dict(row(v), event=e) for e, v in apart[::-1][:15] if v[0] - v[1] >= 1.0]})
 
 
+def recent_short(ledger, due, imm_events, spans=RECENT_SHORT_DAYS):
+    """[recent_pay's totals over each of `spans` days], without its by-series
+    and by-event lists; [] for an empty ledger."""
+    out = []
+    for n in spans:
+        r = recent_pay(ledger, due, imm_events, days=n)
+        if r:
+            out.append({k: r[k] for k in ("days", "from", "to", "paid", "est", "n_paid", "n_est", "ratio")})
+    return out
+
+
 def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None, paid_only=False):
     """`paid_only` (the daily job): what this morning's digest read of today's
     log is enough, since the ledger pays nothing that ended after its last
@@ -1638,6 +1655,7 @@ def write_calibration(summary, rows, ledger):
         "series": summary["series"],
         # the last RECENT_DAYS of credits against the periods they paid
         "recent": recent_pay(ledger, LAST_DUE, imm_set),
+        "recent_short": recent_short(ledger, LAST_DUE, imm_set),
         "imm_event_count": len(imm_events),
         # IMM-attributable credit per credit-date. The digest's day/week/MTD
         # windows read this so they are filtered the same way the lifetime

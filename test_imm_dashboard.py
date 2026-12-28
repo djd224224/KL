@@ -1694,6 +1694,17 @@ class BuilderIntegrationTests(unittest.TestCase):
             for r in rows:
                 f.write(json.dumps(r) + "\n")
 
+    def test_the_model_carries_what_the_scoreboard_and_the_strip_read(self):
+        """Jack 2026-12-28: "Build all"."""
+        with open(os.path.join(self.dir, "status_incentive_mm.json"), "w", encoding="utf-8") as f:
+            json.dump({"updated_at": "2026-09-28T19:59:00Z", "mode": "LIVE", "pnl_today": -12.5}, f)
+        m = dash.Builder(self.NOW, api=False, api_force=False).build()
+        self.assertEqual(m["same_time"], [])                       # the position log starts today: no earlier day
+        self.assertEqual((m["floor"]["usd"], m["floor"]["from"]), (1.0, None))
+        self.assertEqual((m["bot"]["status_pnl"], m["bot"]["status_at"]), (-12.5, _ts("2026-09-28T19:59:00Z")))
+        os.remove(os.path.join(self.dir, "status_incentive_mm.json"))
+        self.assertIsNone(dash.Builder(self.NOW, api=False, api_force=False).build()["bot"]["status_pnl"])
+
     def test_today_window(self):
         b = dash.Builder(self.NOW, api=False, api_force=False)
         m = b.build()
@@ -2929,6 +2940,134 @@ class TestLineupReadsTheTaskState(unittest.TestCase):
         for label, marker, logname, at, task in dash.LINEUP:
             self.assertRegex(at, r"^\d\d:\d\d$", label)
             self.assertTrue(task is None or task.startswith("KL "), label)
+
+
+class TestTheNewLineupRows(unittest.TestCase):
+    """Jack 2026-12-28: "Build all", to "the 04:30 daily review and the 07:50
+    rewards pull are not rows". The review's marker is a path of its own:
+    daily_review/<the day reviewed>/sent.marker."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm_lineup2_test_")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(setattr, dash, "STATUS_DIR", dash.STATUS_DIR)
+        dash.STATUS_DIR = self.dir
+        self.now = datetime(2026, 12, 28, 15, 0, tzinfo=timezone.utc).timestamp()      # 10:00 ET
+
+    def touch(self, *parts, text=""):
+        p = os.path.join(self.dir, *parts)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def row(self, label, states=None):
+        return next(r for r in dash.lineup_rows(self.now, states or {}) if r["label"] == label)
+
+    def test_the_review_is_sent_when_yesterdays_folder_holds_its_marker(self):
+        r = self.row("Daily review email")
+        self.assertEqual((r["ok"], r["ever"], r["at"], r["log_mtime"]), (False, False, "06:45", None))
+        self.touch("daily_review", "2026-12-26", "sent.marker")
+        self.touch("daily_review", "2026-12-27", "run.log", text="Traceback (most recent call last):\nRuntimeError: Claude login\n")
+        r = self.row("Daily review email")                          # sent before, not today: late, with its error
+        self.assertEqual((r["ok"], r["ever"], r["note"]), (False, True, "RuntimeError: Claude login"))
+        self.assertIsNotNone(r["log_mtime"])
+        self.touch("daily_review", "2026-12-28", "sent.marker")     # today's folder is tomorrow's review
+        self.assertFalse(self.row("Daily review email")["ok"])
+        self.touch("daily_review", "2026-12-27", "sent.marker")
+        r = self.row("Daily review email")
+        self.assertEqual((r["ok"], r["note"]), (True, ""))
+        off = self.row("Daily review email", {"KL imm daily-review": "Disabled"})
+        self.assertEqual((off.get("off"), off.get("last")), (True, "2026-12-28"))
+
+    def test_the_rewards_pull_is_a_row_by_its_log(self):
+        r = self.row("Rewards pull from Kalshi")
+        self.assertEqual((r["ok"], r["at"], r["log_mtime"]), (None, "07:50", None))
+        self.touch("reward-recon-task.log", text="wrote reward_calibration.json\n")
+        self.assertIsNotNone(self.row("Rewards pull from Kalshi")["log_mtime"])
+
+    def test_the_older_rows_read_as_before(self):
+        self.touch("imm_new_programs_sent_2026-12-28.marker")
+        self.touch("imm_quote_gaps_sent_2026-10-11.marker")
+        self.assertTrue(self.row("New programs email")["ok"])
+        r = self.row("Quotes & overrides", {"KL imm quote-gaps": "Disabled"})
+        self.assertEqual((r["ok"], r["off"], r["last"]), (False, True, "2026-10-11"))
+        self.assertEqual([x[3] for x in dash.LINEUP], sorted(x[3] for x in dash.LINEUP))     # in the day's order
+
+
+class TestTheFloorTheSameHourAndThe90DayBar(unittest.TestCase):
+    """Jack 2026-12-28: "Build all"."""
+
+    def test_the_floor_follows_the_bots_own_switch(self):
+        import payout_floor as pf
+        d = tempfile.mkdtemp(prefix="imm_floor_test_")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(setattr, dash, "STATUS_DIR", dash.STATUS_DIR)
+        keep = (pf._sw, pf._seen, pf.error)
+        self.addCleanup(lambda: [setattr(pf, k, v) for k, v in zip(("_sw", "_seen", "error"), keep)])
+        dash.STATUS_DIR = d
+        now = datetime(2027, 1, 5, tzinfo=timezone.utc).timestamp()
+        got = dash.payout_floor_now(now)
+        self.assertEqual((got["usd"], got["from"]), (1.0, None))
+        self.assertIn("$1.00", got["text"])
+        with open(os.path.join(d, pf.FILE), "w", encoding="utf-8") as f:
+            json.dump({"effective_at": "2027-01-02T05:00:00Z", "running_periods": True}, f)
+        got = dash.payout_floor_now(now)
+        self.assertEqual((got["usd"], got["from"]), (0.01, datetime(2027, 1, 2, 5, tzinfo=timezone.utc).timestamp()))
+        before = dash.payout_floor_now(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp())
+        self.assertEqual((before["usd"], before["from"]), (1.0, got["from"]))       # a date set, not yet in force
+        with mock.patch.object(pf, "load", side_effect=OSError("disk")), mock.patch.object(dash, "log") as said:
+            self.assertEqual(dash.payout_floor_now(now), {"usd": 1.0, "from": None, "text": ""})
+        self.assertIn("payout floor not read (OSError: disk)", said.call_args[0][0])
+
+    class Book:
+        """What same_time reads of the builder: the clock, the snapshots' reach and the curve."""
+        def __init__(self, now, first_snap, hole=None):
+            self.now, self.first, self.hole, self.asked = now, first_snap, hole, []
+
+        def total_u_at(self, t):
+            if t < self.first:
+                return (self.first, 0.0)                 # the nearest it has: far from t
+            if self.hole and self.hole[0] <= t < self.hole[1]:
+                return (self.hole[1], 0.0)               # the bot was down: the next snapshot is hours on
+            return (t + 120.0, 0.0)
+
+        def curve(self, w0, w1, step):
+            self.asked.append((w0, w1, step))
+            d = datetime.fromtimestamp(w0, dash.ET).day
+            return [[round(w0), 0.0, 0.0], [round(w1), 10.0 * d, -1.0 * d]]
+
+    def test_each_earlier_day_is_read_from_its_own_midnight_to_this_time_of_day(self):
+        now = datetime(2026, 12, 28, 15, 30, tzinfo=timezone.utc).timestamp()       # 10:30 ET
+        mid = lambda day: dash.et_midnight(datetime(2026, 12, day).date())
+        b = self.Book(now, first_snap=mid(24) - 600, hole=(mid(26) + 10 * 3600, mid(26) + 14 * 3600))
+        got = dash.Builder.same_time(b)
+        self.assertEqual(got, [{"d": "2026-12-27", "rew": 270.0, "pnl": -27.0},      # newest first
+                               {"d": "2026-12-25", "rew": 250.0, "pnl": -25.0},
+                               {"d": "2026-12-24", "rew": 240.0, "pnl": -24.0}])     # 12/26: down at 10:30; 12/23-: no log
+        self.assertEqual(b.asked[0], (mid(27), mid(27) + 10.5 * 3600, 10.5 * 3600))
+        self.assertEqual(len(dash.Builder.same_time(self.Book(now, first_snap=0.0), days=3)), 3)
+        self.assertEqual(dash.Builder.same_time(self.Book(mid(28), first_snap=0.0)), [])        # at midnight: nothing yet
+
+    def test_the_promising_series_are_priced_over_90_days_for_the_alerts_bar(self):
+        import imm_unquoted as iu
+        rows = [{"series": "KXGOOD", "x1": 9.0, "x3": 20.0, "call": "ADD"}, {"series": "KXDULL", "x1": 0.1, "x3": 0.2, "call": "PASS"}]
+        res = {"rows": [dict(r) for r in rows], "blocked": [{"series": "KXSTOP", "x1": 50.0, "x3": 90.0, "call": "DON'T QUOTE"}]}
+
+        def price(rs, status_dir, now_ts):
+            for r in rs:
+                r["x1_90d"] = 6.5
+        with mock.patch.object(iu, "score_all", return_value=res), mock.patch.object(iu, "price_90d", side_effect=price) as p90, \
+                mock.patch.object(iu, "promising", side_effect=lambda r: r["call"] == "ADD"), mock.patch.object(dash, "log"):
+            out = dash.fetch_unquoted(None, None, datetime(2026, 12, 28, tzinfo=timezone.utc), [{"series": "KXGOOD"}])
+            self.assertEqual([r["series"] for r in p90.call_args[0][0]], ["KXGOOD"])            # only what the alert could name
+            self.assertEqual(p90.call_args[0][1], dash.STATUS_DIR)
+            self.assertEqual([r.get("x1_90d") for r in out["rows"]], [6.5, None])
+            self.assertNotIn("x1_90d", out["blocked"][0])
+            with mock.patch.object(dash, "UNQUOTED_90D", False):
+                dash.fetch_unquoted(None, None, datetime(2026, 12, 28, tzinfo=timezone.utc), [{"series": "KXGOOD"}])
+            self.assertEqual(p90.call_count, 1)
+        self.assertEqual(dash.UNQUOTED_ALERT_90D, 5.0)             # the review's bar for an enrolment
+
 
 
 if __name__ == "__main__":

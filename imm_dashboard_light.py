@@ -482,6 +482,13 @@ def main(argv) -> int:
         cards = imm_dash_cards.cards(os.path.dirname(page))
     except Exception as e:                          # the page goes out without them
         print(f"! no review cards: {type(e).__name__}: {e}")
+    try:                                            # the scoreboard: paid, tax, firm, limits, sections opened
+        import imm_dash_cards
+        board = imm_dash_cards.scoreboard(os.path.dirname(page))
+        if board:
+            cards = dict(cards or {}, **board)
+    except Exception as e:
+        print(f"! no scoreboard: {type(e).__name__}: {e}")
     model, shell = open_page(read_shared(page).decode("utf-8"))
     model["shares"] = shares
     model["cards"] = cards
