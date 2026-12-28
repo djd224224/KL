@@ -12,14 +12,15 @@ legible").
 
 THE EMAIL carries the whole review, laid out to be read on a phone:
   1. the day's net in one big number, rewards / trading / the 7-day average, and
-     the verdict -- then the write-up's opening paragraph;
+     the verdict;
   1b. WAITING ON YOU: one list of everything that needs Jack, sorted by deadline,
      then dollars; the subject counts the same rows (2026-12-28);
-  2. TODAY'S DECISIONS: up to three cards (headline, why, fix, worth, the exact
-     text that approves it), from findings.json;
-  3. THE FULL REVIEW: every section of the model's review.md, each in its own card,
-     rendered for reading -- short paragraphs, real tables, bullets, gains in green
-     and losses in red, ledger ids as small tags (nothing is cut);
+  2. TODAY'S DECISIONS: up to three cards (headline, the full reasoning from
+     review.md's "Decisions for you", worth, the exact text that approves it);
+  3. THE FULL REVIEW: every other section of the model's review.md, each in its own
+     card, rendered for reading -- short paragraphs, real tables, bullets, gains in
+     green and losses in red, ledger ids as small tags (nothing is cut). Its opening
+     paragraph heads "What happened";
   4. EVERYTHING FOUND TODAY: one row per finding, so nothing is missed;
   5. THE NUMBERS from evidence.json (day / 7d / 30d, best and worst families, the
      rewards Kalshi paid against modelled, the edge watch) and the green / amber /
@@ -80,6 +81,7 @@ SEND_WAIT = 90
 MAX_DECISIONS = 3
 WAITLIST = os.environ.get("IMM_REVIEW_WAITLIST", "1") != "0"   # 0 = no list: each block names its own waiting items
 PAID = os.environ.get("IMM_REVIEW_PAID", "1") != "0"           # 0 = no "Rewards paid against modelled"
+ONCE = os.environ.get("IMM_REVIEW_ONCE", "1") != "0"           # 0 = the repeats are back (EVERYTHING ONCE, below)
 
 # palette and type (inline styles: Gmail keeps those)
 FONT = "-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
@@ -371,6 +373,108 @@ def split_review(md: str) -> Tuple[str, str, List[Tuple[str, str]]]:
 
 
 # ---------------------------------------------------------------------------
+# EVERYTHING ONCE (Jack 2026-12-28, "Build all": "cut repeats and label profit").
+# Before it the verdict printed three times (a hidden preview line, the line under
+# the big number, the opening paragraph) and every decision twice (its card, then
+# "Decisions in detail"); the toxic-fill A/Bs' results came in this email and in
+# the 7:05 portfolio digest; and "Profit to date" named neither its day nor its
+# source. Now the opening paragraph heads "What happened", a decision's reasoning
+# sits in its card, the A/B rows point to the digest and the profit line says what
+# it is. An item no card took stays under "Decisions in detail".
+# IMM_REVIEW_ONCE=0 = the old page.
+# ---------------------------------------------------------------------------
+DECISIONS_HEAD = "decisions for you"
+OPENING_HEAD = "what happened"
+DIGEST_TESTS = ("tox-pause", "tox-halve")      # the digest's Live A/B tests block prints their results
+_ITEM = re.compile(r"^\d{1,3}[.)]\s+(.*)$")
+_APPROVE = re.compile(r'\s*Text "do R-\d{6}-\d{2}" to approve\.')     # the card has its own approve line
+
+
+def _item_end(lines: List[str], at: int) -> int:
+    """Where the numbered item at lines[at] ends: at the next one, or at a paragraph
+    of the section's own after a blank line."""
+    for j in range(at + 1, len(lines)):
+        l = lines[j]
+        if _ITEM.match(l) or (l.strip() and not _indent(l) and not lines[j - 1].strip()
+                              and not _LIST.match(l) and not l.startswith("|")):
+            return j
+    return len(lines)
+
+
+def _item_detail(lines: List[str]) -> str:
+    """One item's reasoning for its card: without the bold headline and the closing
+    'Text "do R-..." to approve.', which the card prints itself."""
+    head = _ITEM.match(lines[0]).group(1).strip()
+    lead = re.sub(r"^\*\*.+?\*\*[.:]?\s*", "", head) if head.startswith("**") else _RID.sub("", head)
+    body = "\n".join(([lead.strip(), ""] if lead.strip() else []) + _dedent(lines[1:]))
+    return _APPROVE.sub("", body).strip()
+
+
+def split_decisions(body: str, cards: List[dict]) -> Tuple[Dict[str, str], str]:
+    """({ledger id: that card's reasoning}, what no card took) of the "Decisions for
+    you" section, matched on the ledger id in an item's first line."""
+    lines = body.split("\n")
+    want = {r["id"] for r in cards if r["id"]}
+    took, left, i = {}, [], 0
+    while i < len(lines):
+        if not _ITEM.match(lines[i]):
+            left.append(lines[i])
+            i += 1
+            continue
+        end = _item_end(lines, i)
+        rid = next(iter(_RID.findall(lines[i])), "")
+        detail = _item_detail(lines[i:end]) if rid in want and rid not in took else ""
+        if detail:
+            took[rid] = detail
+        else:
+            left += lines[i:end]
+        i = end
+    return took, "\n".join(left).strip()
+
+
+def once_layout(sections: List[Tuple[str, str]], cards: List[dict]) -> Tuple[Dict[str, str], list, str]:
+    """(each card's reasoning, the sections without it, the section the opening heads)."""
+    took: Dict[str, str] = {}
+    out, opening = [], ""
+    for h, b in sections:
+        if _section_key(h) == DECISIONS_HEAD and not took:
+            took, b = split_decisions(b, cards)
+        if not opening and _section_key(h).startswith(OPENING_HEAD) and b.strip():
+            opening = h
+        out.append((h, b))
+    return took, out, opening
+
+
+def card_parts(ctx: dict, r: dict) -> Tuple[str, str, str]:
+    """(why, reasoning, fix) as a decision card prints them: the short why and fix
+    stand in for a part the reasoning lacks, and for all of it once the budget
+    folded it."""
+    detail = "" if ctx.get("fold_decisions") else r.get("detail") or ""
+    return ("" if "**What is wrong" in detail else r["why"], detail,
+            "" if "**The fix" in detail else r["fix"])
+
+
+def with_opening(ctx: dict, head: str, body: str) -> str:
+    """A section's body, under the write-up's opening paragraph where it goes."""
+    return f"{ctx['intro']}\n\n{body}" if ctx.get("intro") and head == ctx.get("opening_in") else body
+
+
+def review_text(ctx: dict) -> str:
+    """review.md for the text part: whole, less what the cards above already print."""
+    if not ctx.get("once"):
+        return ctx["review"]
+    out = [ctx["intro"]] if ctx["intro"] and not ctx.get("opening_in") else []
+    rest = iter(ctx["sections"])
+    for h, b in split_review(ctx["review"])[2]:
+        if not _is_ns_section(h):
+            h, b = next(rest)
+            b = with_opening(ctx, h, b)
+        if b.strip():
+            out.append(f"## {section_title(ctx, h)}\n\n{b}")
+    return "\n\n".join(out)
+
+
+# ---------------------------------------------------------------------------
 # context
 # ---------------------------------------------------------------------------
 
@@ -454,6 +558,15 @@ def load_ctx(day: date) -> dict:
     # review.md's "## The north star" reads inside the north-star block at the top, not with the rest
     ns_section = "\n\n".join(b for h, b in sections if _is_ns_section(h) and b.strip())
     sections = [(h, b) for h, b in sections if not _is_ns_section(h)]
+    once, opening_in = False, ""
+    if ONCE:
+        try:
+            took, sections, opening_in = once_layout(sections, decisions)
+            for r in decisions:
+                r["detail"] = took.get(r["id"], "")
+            once = True
+        except Exception as e:      # noqa: BLE001 -- never fail the email over it
+            print(f"the once-only layout failed, the old one stands in: {type(e).__name__}: {e}")
     backlog = [{"id": iid, "headline": _short(((it.get("email") or {}).get("headline") if isinstance(
                     it.get("email"), dict) else None) or it.get("title"), 80),
                 "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
@@ -479,7 +592,7 @@ def load_ctx(day: date) -> dict:
             # "yes the review email should allow unlimited ideas")
             "ideas": ideas, "idea_backlog": idea_backlog,
             "waiting": waiting[:8], "waitlist": waitlist, "review": review_md, "title": title, "intro": intro,
-            "sections": sections,
+            "sections": sections, "once": once, "opening_in": opening_in,
             "open": sum(1 for it in ledger.values() if it.get("status") not in rv.TERMINAL),
             "verdict": _short(findings.get("verdict") or findings.get("headline") or title or "", 300)}
 
@@ -807,6 +920,16 @@ def _ns_pool_line(ps: Optional[dict]) -> str:
                if late > 3 else "") + ".")
 
 
+def _ns_asof(firm: dict) -> str:
+    """Which morning's figure the profit is, and whose: the review runs before the
+    day's digest, so it is the morning before's."""
+    try:
+        when = f"at 7am {_dow(date.fromisoformat(str(firm.get('as_of'))))}, "
+    except ValueError:
+        when = ""
+    return f" ({when}the portfolio digest's Total profit)"
+
+
 def _ns_lines(ns: dict) -> dict:
     """The block's sentences, shared by the page and the plain text."""
     f = ns.get("firm") or {}
@@ -840,7 +963,8 @@ def _ns_lines(ns: dict) -> dict:
     risk = f.get("risk_window") or {}
     bits = []
     if f.get("profit") is not None:
-        bits.append(f"Profit to date {money(f.get('profit'))}")
+        bits.append(f"Account profit to date {money(f.get('profit'))}{_ns_asof(f)}" if ONCE else
+                    f"Profit to date {money(f.get('profit'))}")
     if r7:
         bits.append(f"last week {money(r7.get('usd_day'))}/day")
     if risk.get("n"):
@@ -1628,6 +1752,8 @@ def tests_view(ctx: dict) -> Tuple[List[dict], dict, Optional[str]]:
                 f" against {money(r['per_day_before'])}/day before" if r.get("per_day_before") is not None else "")
         if r.get("record"):           # a live A/B's own score (imm_tox_ab_report.review_rows)
             rec = str(r["record"])
+        if ONCE and r["key"] in DIGEST_TESTS:
+            rec = "results: the 7:05 portfolio digest, Live A/B tests"
         c = calls.get(r["key"])
         idea = rv._slug(str((c or {}).get("idea") or ""))
         rows.append({"label": r["label"], "status": r.get("status") or "?",
@@ -2054,7 +2180,8 @@ def render_since_live(sl: dict) -> str:
 #   7. the why / change / worth lines of the review-improvement items, then of
 #      the farming ideas, then of the north-star steps (with the gap review cut
 #      to its first sentence) -- every headline and "do R-..." line stays
-#   8. last, "Decisions for you" -- the decision cards above keep every decision
+#   8. last, "Decisions for you", then the reasoning in the decision cards: each
+#      card keeps its headline, its short why and fix, and its "do R-..." line
 # A fallback page (no analysis) first folds the evidence pack's sections from
 # the end: the pack is attached whole anyway. Never folded: the header and
 # verdict, the "Waiting on you" list, the flags, the decision cards and the
@@ -2215,6 +2342,13 @@ def _fold_detail(ctx: dict, key: str, what: str) -> bool:
     return _fold(ctx, key, what)
 
 
+def _fold_decisions(ctx: dict) -> bool:
+    if ctx.get("fold_decisions") or not any(r.get("detail") for r in ctx.get("decisions") or []):
+        return False
+    ctx["fold_decisions"] = True
+    return _fold(ctx, "decisions", "the decision cards' reasoning, to a short why and fix")
+
+
 def _fold_northstar(ctx: dict) -> bool:
     steps = ctx.get("northstar") or []
     if ctx.get("fold_northstar") or not (ctx.get("ns_section") or any(
@@ -2262,6 +2396,7 @@ def fold_steps(ctx: dict, fallback: bool):
     yield _fold_northstar
     for h in dec:
         yield lambda c, h=h: _fold_section(c, h)
+    yield _fold_decisions
 
 
 def fit_page(ctx: dict, why: str = "", budget: int = EMAIL_BUDGET) -> Tuple[str, str]:
@@ -2298,8 +2433,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
     w7, w30 = sc.get("7d") or {}, sc.get("30d") or {}
     P = []
     a = P.append
-    pre = ctx["verdict"] or (f"Net {money(d.get('net'))} on {_dow(day)}" if d else "")
-    a(f'<div style="display:none;max-height:0;overflow:hidden;opacity:0">{esc(pre)}</div>')
+    if not ctx.get("once"):                   # else the inbox preview reads the day, its net and the verdict
+        pre = ctx["verdict"] or (f"Net {money(d.get('net'))} on {_dow(day)}" if d else "")
+        a(f'<div style="display:none;max-height:0;overflow:hidden;opacity:0">{esc(pre)}</div>')
     a(f'<div style="background:{PAGE};padding:16px 0;font-family:{FONT};color:{INK};font-size:15px;line-height:1.5">')
     a('<div style="max-width:680px;margin:0 auto;padding:0 12px">')
     # 1. header
@@ -2324,7 +2460,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
     else:
         if ctx["verdict"]:
             a(f'<div style="margin:12px 0 0;font-size:17px;font-weight:600;line-height:1.4">{inline(ctx["verdict"])}</div>')
-        if ctx["intro"]:
+        if ctx["intro"] and not ctx.get("opening_in"):
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
         a(render_fold_note(ctx))              # THE BUDGET: what this page left to the attachments
         # 1a. everything that needs Jack, in one list (Jack 2026-12-28)
@@ -2342,18 +2478,22 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         for i, r in enumerate(dec, 1):
             idt = r["id"] or "(not filed)"
             inner = [f'<div style="font-size:16px;font-weight:700;margin-bottom:6px">{i}. {esc(r["headline"])} {_sev(r["sev"])}</div>']
-            if r["why"]:
-                inner.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
-            if r["fix"]:
-                inner.append(f'<div style="margin-bottom:6px"><b>Fix:</b> {inline(r["fix"])}</div>')
+            why, detail, fix = card_parts(ctx, r)
+            if why:
+                inner.append(f'<div style="margin-bottom:6px">{inline(why)}</div>')
+            if detail:
+                inner.append(f'<div style="margin-bottom:6px">{md_html(detail)}</div>')
+            if fix:
+                inner.append(f'<div style="margin-bottom:6px"><b>Fix:</b> {inline(fix)}</div>')
             if r["value"]:
                 inner.append(f'<div style="margin-bottom:8px"><b>Worth:</b> {esc(r["value"])}</div>')
             inner.append(plan_check_html(r))
+            more = ("" if detail else " &middot; details below" if not ctx.get("once") else
+                    " &middot; the reasoning: the attached full review" if r.get("detail") else "")
             inner.append(f'<div style="font-size:14px;color:{BLUE}">Approve: text '
                          f'<b style="white-space:nowrap">do {esc(idt)}</b></div>'
                          f'<div style="font-size:12px;color:{MUTED}">or text '
-                         f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it '
-                         f'&middot; details below</div>')
+                         f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it{more}</div>')
             a(_card("".join(inner), SEV_STYLE[r["sev"]][1]))
         # 2. the cheap-side books' far-dated series for your OK (evidence section 6d; Jack
         # 2026-12-06: "bring 'cheap book suggestions for you to approve' into the daily review
@@ -2384,7 +2524,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                 folded_secs.append((head, body))
                 continue
             a(_h2(section_title(ctx, head)))
-            a(_card(md_html(body)))
+            a(_card(md_html(with_opening(ctx, head, body))))
         if folded_secs:
             a(_h2("In the attached full review", len(folded_secs)))
             a(_card("".join(f'<div style="padding:3px 0"><b>{esc(section_title(ctx, h))}</b>'
@@ -2526,9 +2666,11 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
         L += ["", f"{cards_title(ctx).upper()} ({len(ctx['decisions'])})"]
         for i, r in enumerate(ctx["decisions"], 1):
             L.append(f"{i}. {r['headline']} [{r['sev']}]")
-            for k, lab in (("why", ""), ("fix", "Fix: "), ("value", "Worth: ")):
-                if r[k]:
-                    L.append(f"   {lab}{r[k]}")
+            why, detail, fix = card_parts({}, r)          # the text part is never folded
+            L += [f"   {why}"] if why else []
+            L += [f"   {x}" if x.strip() else "" for x in detail.split("\n")] if detail else []
+            L += [f"   Fix: {fix}"] if fix else []
+            L += [f"   Worth: {r['value']}"] if r["value"] else []
             L.append(f"   Approve: text \"do {r['id']}\"")
         if not ctx["decisions"]:
             L.append("Nothing today.")
@@ -2570,7 +2712,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
         if not comp:
             L.append("The review did not answer its daily question today.")
         if ctx["review"]:
-            L += ["", ctx["review"]]
+            L += ["", review_text(ctx)]
     L += paid_text(ctx)
     edge = edge_line(ctx["ev"])
     if edge:

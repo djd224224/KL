@@ -6,9 +6,9 @@ portfolio ... email") it rides inside the 7:00 portfolio email, which runs
 this script with --section-out. Run with no arguments (the old 7:10 task) it
 does nothing; --test still sends the section as an email of its own.
 
-Layout: lifetime net, the PICK-OFF block, the P&L windows (yesterday, 7 days,
-lifetime), the last 30 days' daily P&L, the cutoff audit and a one-line
-health check. The risk controls (every halt, cap and guard: what fired, what
+Layout: the PICK-OFF block, the P&L windows (yesterday, 7 days, lifetime by
+the bot's own counters), the last 30 days' daily P&L, the cutoff audit and a
+one-line health check. The risk controls (every halt, cap and guard: what fired, what
 binds, what has slack — see imm_risk_controls) are built here but placed by
 the portfolio email under its chart; the finecon / open-scan tracker was
 removed 2026-10-03. So is the Live A/B tests block (imm_live_tests, since
@@ -22,7 +22,10 @@ summary it writes beside its page (imm_dashboard_summary.json): trading P&L
 marked to market and modeled rewards per ET calendar day, so the email and the
 page cannot disagree. Lifetime comes from the bot's persisted counters
 (imm_state.json realized_lifetime + its own book at mid; status reward
-estimate).
+estimate), so it is not the account's profit: the portfolio email leads with
+that one (Total profit), and the lifetime row says which it is (Jack
+2026-12-28: "Lead with the account figure and label the others").
+PF_PROFIT_LABEL=0 = the bold "Lifetime net" line and the bare label again.
 
 Credentials (--test): ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD from the
 environment, falling back to HKCU\Environment (Task Scheduler's stripped env).
@@ -379,6 +382,7 @@ import imm_live_tests as live_tests                                 # noqa: E402
 # the Live A/B tests block (Jack 2026-11-05: "in the daily portfolio email,
 # add section on live A/B and results right after the risk controls")
 LIVE_TESTS_ENABLED = os.environ.get("PF_LIVE_TESTS", "1") != "0"
+PROFIT_LABEL = os.environ.get("PF_PROFIT_LABEL", "1") != "0"     # 0 = "Lifetime net" as a headline, unlabelled
 
 
 def live_tests_section(now_utc: datetime):
@@ -1592,6 +1596,9 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
                 "days, 7 days = since {} through its {} build; lifetime is the "
                 "bot's own counters".format(_et_label(w["week"]["since"]),
                                             dw["built"] or "last"))
+    if PROFIT_LABEL:
+        win_note += (" for its own book, rewards as modelled, not as paid. The "
+                     "account's profit is Total profit, at the top of this email")
     # TOTAL only over the days with a RAW, so the row adds up
     tot_days = [r for r in dw["daily"] if r[1] is not None]
     t_raw = sum(r[1] for r in tot_days)
@@ -1660,11 +1667,12 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
              ' <span style="color:#888;font-weight:400">— the IMM bot&rsquo;s '
              'own book, {}</span></div>'.format(today_et))
     nl = net_of("life")
-    h.append('<div style="font-size:18px;font-weight:700;margin:6px 0 2px">'
-             'Lifetime net: {}<span style="font-size:13px;font-weight:400;'
-             'color:#999"> &nbsp;= trading {:+,.2f} + rewards {:,.2f}</span>'
-             '</div>'.format(_pnl_span(nl) if nl is not None else "n/a",
-                             w["life"]["raw"], w["life"]["reward"]))
+    if not PROFIT_LABEL:
+        h.append('<div style="font-size:18px;font-weight:700;margin:6px 0 2px">'
+                 'Lifetime net: {}<span style="font-size:13px;font-weight:400;'
+                 'color:#999"> &nbsp;= trading {:+,.2f} + rewards {:,.2f}</span>'
+                 '</div>'.format(_pnl_span(nl) if nl is not None else "n/a",
+                                 w["life"]["raw"], w["life"]["reward"]))
     if _banner:
         h.append('<div style="background:#fdecea;border-left:4px solid #c0392b;'
                  'color:#8e2b21;padding:8px 10px;margin:8px 0;font-weight:600">'
@@ -1675,7 +1683,8 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
              '<td style="{1}">REWARD</td><td style="{1}">NET</td></tr>'
              .format(TDL, TD))
     for i, (key, lbl) in enumerate((("day", "Yesterday"), ("week", "7 days"),
-                                    ("life", "Lifetime"))):
+                                    ("life", "Lifetime, by the bot's own counters"
+                                     if PROFIT_LABEL else "Lifetime"))):
         bg = "#fafafa" if i % 2 else "#fff"
         x, n = w[key]["raw"], net_of(key)
         h.append('<tr style="background:{0}"><td style="{1}">{2}</td>'

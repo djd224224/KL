@@ -14182,7 +14182,7 @@ def _ev_northstar(ev: dict, a) -> None:
               f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
         elif p or need:
             a(f"- **Pace [M]:** the {span} to {p.get('to')} ran {_usd(p.get('usd_day'))}/day{need}.")
-        a(f"- **Profit to date [M]:** {_usd(f.get('profit'))} (account {_usd(f.get('account_value'), False)} - "
+        a(f"- **Account profit to date, the digest's Total profit [M]:** {_usd(f.get('profit'))} (account {_usd(f.get('account_value'), False)} - "
           f"deposits {_usd(f.get('deposited'), False)} + withdrawals {_usd(f.get('withdrawn'), False)}); "
           f"{_usd(f.get('est'))} with the {_usd(f.get('unpaid'), False)} of rewards not yet paid [MOD].")
         ra = f.get("risk_all") or {}

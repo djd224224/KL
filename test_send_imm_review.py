@@ -17,6 +17,7 @@ from unittest import mock
 import imm_test_sandbox  # noqa: E402  never the live run-logs
 imm_test_sandbox.install()  # before any KL import
 import imm_review as rv  # noqa: E402
+import imm_tox_ab_report  # noqa: E402
 import send_imm_review as sr  # noqa: E402
 
 DAY = date(2026, 11, 24)
@@ -172,7 +173,7 @@ class BudgetTests(unittest.TestCase):
             r["status"] = "shipped"                         # rows the found-today fold may take
         page, full = sr.fit_page(ctx, "", budget=1)        # no page fits: every fold runs
         self.assertEqual(list(ctx["fold_labels"]), ["books", "health", "found", "edge", "changes", "sections",
-                                                    "compound", "ideas", "northstar"])
+                                                    "compound", "ideas", "northstar", "decisions"])
         self.assertEqual(ctx["fold_sections"],
                          ["The moat", "Data and logging", "How the review gets better", "Did past changes work?",
                           "Farming ideas", "Missed markets", "Bugs and system health", "Mystery section",
@@ -600,17 +601,155 @@ class RunningTestsBlockTests(unittest.TestCase):
         self.assertEqual(sr.tests_text({"ev": {}, "findings": {}}), [])
 
     def test_a_live_ab_shows_its_own_record(self):
-        """A toxic-fill A/B row (imm_tox_ab_report.review_rows) carries its score as its record."""
-        c = self.ctx({})
-        c["ev"]["tests"]["tests"].append(
-            {"key": "tox-pause", "label": "Toxic-fill pause A/B", "kind": "ab", "status": "RUNNING",
-             "until": rv._ts_of("2027-01-13T00:00:00Z"), "since_from": "2026-12-16",
-             "since": {"net": -1.0, "rew": -0.2, "pnl": None, "days": 1}, "per_day_7": None,
-             "per_day_before": None, "record": "day 1 of 28; 1 treated / 1 control units"})
-        h = sr.render_tests(c)
-        self.assertIn("day 1 of 28; 1 treated / 1 control units", h)
-        self.assertNotIn("over 1 days since 12-16", h)
-        self.assertIn("day 1 of 28; 1 treated / 1 control units", "\n".join(sr.tests_text(c)))
+        """An A/B row (imm_tox_ab_report.review_rows) carries its score as its record. The two the
+        portfolio digest scores point there (Jack 2026-12-28: "cut repeats"); their call stays."""
+        rec, there = "day 1 of 28; 1 treated / 1 control units", "results: the 7:05 portfolio digest, Live A/B tests"
+
+        def shown(key):
+            c = self.ctx({"tests": [{"key": key, "call": "keep", "why": "too early to read"}]})
+            c["ev"]["tests"]["tests"].append(
+                {"key": key, "label": "Some A/B", "kind": "ab", "status": "RUNNING",
+                 "until": rv._ts_of("2027-01-13T00:00:00Z"), "since_from": "2026-12-16",
+                 "since": {"net": -1.0, "rew": -0.2, "pnl": None, "days": 1}, "per_day_7": None,
+                 "per_day_before": None, "record": rec})
+            for words in (sr.render_tests(c), "\n".join(sr.tests_text(c))):
+                self.assertNotIn("over 1 days since 12-16", words)
+                self.assertIn("too early to read", words)
+                yield rec in words, there in words
+        self.assertEqual(sorted(sr.DIGEST_TESTS), sorted(imm_tox_ab_report.KEY.values()))
+        self.assertEqual(list(shown("other-ab")), [(True, False)] * 2)
+        for key in sr.DIGEST_TESTS:
+            self.assertEqual(list(shown(key)), [(False, True)] * 2)
+            with mock.patch.object(sr, "ONCE", False):          # IMM_REVIEW_ONCE=0
+                self.assertEqual(list(shown(key)), [(True, False)] * 2)
+
+
+class OnceTests(unittest.TestCase):
+    """The review says each thing once and names its profit (Jack 2026-12-28, "Build all": "cut
+    repeats and label profit")."""
+    BODY = """Two need you.
+
+1. **Stop the thing (R-261224-01)**
+   - **What is wrong:** it breaks.
+
+   | a | b |
+   |---|---|
+   | 1 | 2 |
+
+   - **The fix:** patch it. Text "do R-261224-01" to approve.
+
+2. **Move the other R-261224-02.** Lead words.
+   More of it.
+
+3. **A fourth R-261224-09**
+   Its reason.
+
+A closing sentence."""
+    MD = """# Verdict
+
+The opening paragraph.
+
+## Decisions for you
+
+1. **Decision zero [[fp:loss:decision-0]]**
+   - **What is wrong:** the zero reason.
+   - **The fix:** the zero fix.
+
+2. **Decision one [[fp:loss:decision-1]]**
+   Only the one evidence.
+
+## What happened
+
+The day went by.
+
+## The moat
+
+It holds.
+"""
+
+    def setUp(self):
+        self.b = BudgetTests()
+        self.b.setUp()
+        self.addCleanup(self.b.tearDown)
+
+    def day(self, md=MD):
+        self.b._day(DAY, _findings(), md, _evidence())
+        return sr.load_ctx(DAY)
+
+    def test_an_item_goes_to_its_card_and_the_rest_stays(self):
+        cards = [{"id": "R-261224-01"}, {"id": "R-261224-02"}, {"id": ""}]
+        took, left = sr.split_decisions(self.BODY, cards)
+        self.assertEqual(took, {
+            "R-261224-01": "- **What is wrong:** it breaks.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+                           "- **The fix:** patch it.",
+            "R-261224-02": "Lead words.\n\nMore of it."})
+        self.assertEqual(left, "Two need you.\n\n3. **A fourth R-261224-09**\n   Its reason.\n\nA closing sentence.")
+        self.assertEqual(sr.split_decisions(self.BODY, []), ({}, self.BODY))        # no card: nothing moves
+        self.assertEqual(sr.split_decisions("Nothing today.", cards), ({}, "Nothing today."))
+
+    def test_each_thing_prints_once_on_the_page_and_in_the_text(self):
+        ctx = self.day()
+        page, text = sr.render_html(ctx), sr.render_text(ctx)
+        for words in ("A test day; three things need you.", "The opening paragraph.", "the zero reason.",
+                      "the zero fix.", "Only the one evidence.", "The day went by."):
+            self.assertEqual((page.count(words), text.count(words)), (1, 1), words)
+        for gone in ("Decisions in detail", "details below", "# Verdict"):
+            self.assertNotIn(gone, page + text)
+        self.assertLess(page.index("What happened"), page.index("The opening paragraph."))
+        self.assertLess(page.index("the zero reason."), page.index("What happened"))       # in its card
+        # the short why and fix stand in only for what the reasoning does not say
+        self.assertEqual([sr.card_parts(ctx, r)[::2] == (r["why"], r["fix"]) for r in ctx["decisions"]],
+                         [False, True, True])
+        self.assertEqual(sr.card_parts(ctx, ctx["decisions"][0])[::2], ("", ""))
+        self.b.assertNothingLost(page)
+
+    def test_the_reasoning_folds_last_to_the_short_why_and_fix(self):
+        ctx = self.day()
+        page, full = sr.fit_page(ctx, "", budget=1)
+        self.assertEqual(list(ctx["fold_labels"])[-1], "decisions")
+        self.assertFalse(sr._fold_decisions(ctx))                                     # once
+        self.assertNotIn("the zero reason.", page)
+        self.assertEqual(page.count("the reasoning: the attached full review"), 2)      # the third had none
+        self.assertIn("What the fix does.", page)
+        self.assertIn("the zero reason.", full)
+        self.assertIn("the zero reason.", sr.render_text(ctx))                         # the text part never folds
+        self.b.assertNothingLost(page)
+
+    def test_an_item_with_no_card_and_an_opening_with_no_home_still_show(self):
+        ctx = self.day(self.MD.replace("## What happened", "## Something else").replace(
+            "## Something else", "3. **A fourth one**\n   Its reason.\n\n## Something else"))
+        page, text = sr.render_html(ctx), sr.render_text(ctx)
+        self.assertEqual(ctx["opening_in"], "")
+        for words in ("Its reason.", "The opening paragraph."):
+            self.assertEqual((page.count(words), text.count(words)), (1, 1), words)
+        self.assertIn("Decisions in detail", page)
+        self.assertLess(page.index("The opening paragraph."), page.index("Waiting on you <span"))
+
+    def test_off_or_failed_is_the_old_page(self):
+        with mock.patch.object(sr, "ONCE", False):                                     # IMM_REVIEW_ONCE=0
+            ctx = self.day()
+            old, text = sr.render_html(ctx), sr.render_text(ctx)
+        for words in ("Decisions in detail", "details below", "the zero reason.", "What the fix does."):
+            self.assertIn(words, old)
+        self.assertEqual(old.count("A test day; three things need you."), 2)            # the hidden line too
+        self.assertLess(old.index("The opening paragraph."), old.index("Waiting on you <span"))
+        self.assertIn("# Verdict", text)
+        out = io.StringIO()
+        with mock.patch.object(sr, "once_layout", side_effect=KeyError("x")), redirect_stdout(out):
+            ctx = self.day()
+        self.assertIn("the once-only layout failed, the old one stands in: KeyError", out.getvalue())
+        self.assertEqual(sr.render_html(ctx), old)
+
+    def test_the_profit_line_says_whose_and_when(self):
+        def line(**firm):
+            ns = {"firm": dict({"profit": 1234.0}, **firm)}
+            return sr.render_northstar({"ev": {"northstar": ns}}, fallback=True)
+        self.assertIn("Account profit to date +$1,234 (at 7am Tue 11/24, the portfolio digest&#x27;s Total profit)",
+                      line(as_of="2026-11-24"))
+        self.assertIn("Account profit to date +$1,234 (the portfolio digest&#x27;s Total profit)", line())
+        with mock.patch.object(sr, "ONCE", False):
+            self.assertIn("Profit to date +$1,234", line(as_of="2026-11-24"))
+            self.assertNotIn("Total profit", line(as_of="2026-11-24"))
 
 
 if __name__ == "__main__":

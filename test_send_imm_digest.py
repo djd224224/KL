@@ -249,6 +249,17 @@ class DashboardWindowsTests(_DigestTest):
                 mock.patch.object(sd.imm_pickoff, "html_block", return_value=""), \
                 mock.patch.object(sd.imm_pickoff, "error_text", return_value=""):
             text, html, risk_text, risk_html = sd.build_digest(now)
+            with mock.patch.object(sd, "PROFIT_LABEL", False):      # PF_PROFIT_LABEL=0
+                old_text, old_html = sd.build_digest(now)[:2]
+        # Jack 2026-12-28: "Lead with the account figure and label the others"
+        note = "The account's profit is Total profit, at the top of this email"
+        self.assertIn("Lifetime, by the bot's own counters</td>", html)
+        self.assertNotIn("Lifetime net", html)
+        self.assertIn(note, text)
+        self.assertIn(note, html)
+        self.assertIn("Lifetime net: ", old_html)
+        self.assertIn(">Lifetime</td>", old_html)
+        self.assertNotIn(note, old_text + old_html)
         row = "{:10s} {:>11s} {:>11s} {:>11s}"
         self.assertIn(row.format("yesterday", "-317.39", "+897.48", "+580.09"), text)
         self.assertIn(row.format("7 days", "-1,574.46", "+3,940.24", "+2,365.78"), text)
