@@ -174,10 +174,36 @@ if (Test-Path $TokenFile) {
     Remove-Variable raw, m, tok -ErrorAction SilentlyContinue
 }
 
+# SECOND TRY ON THE STORED LOGIN (R-261227-01; Jack 2026-12-28: "Do 2-11").
+# On 12/27 the token file's token was rejected (a password change revoked it)
+# and the scheduled runs stopped there. When claude fails on a login error
+# while running on the token file's token, the run goes once more without it,
+# so claude uses the stored login (`claude`, then /login). The API-key
+# variables stay dropped. claude_login.py holds the same rule for the Python
+# jobs, and the hourly phone-link check still emails that the token needs
+# replacing. KL_CLAUDE_TOKEN_FALLBACK=0 turns the second try off.
+$LoginError = 'failed to authenticate|oauth (session|token)|not logged in|run /login|invalid api key'
+$AuthFellBack = "stored login (the token file's token was rejected)"
+$LoginFixBoth = " The stored login was tried next and failed too: run 'claude', then /login, to bring that back as well."
+function Use-StoredLogin {
+    if ($script:Auth -ne "token file") { return $false }
+    if ("$env:KL_CLAUDE_TOKEN_FALLBACK".Trim() -eq "0") { return $false }
+    Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+    $script:Auth = $script:AuthFellBack
+    return $true
+}
+# END OF THE SECOND TRY BLOCK (the same text in all five launchers: test_claude_login.py)
+
 if ($CheckLogin) {
     $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -eq 0 -and $out -match 'OK') { "review login OK via $Auth"; exit 0 }
     "review login FAILED via ${Auth}: $out"
+    if (Use-StoredLogin) {
+        # the token is what this check is for: a working fallback is not a pass
+        $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $out -match 'OK') { "the stored login works, so a run falls back to it. Replace the token." }
+        else { "the stored login FAILED too: $out" }
+    }
     exit 1
 }
 
@@ -347,7 +373,9 @@ Finish with at most 5 lines: the verdict, the decisions, and anything that block
 "@
     $quoted = ($Deny | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $ClaudeArgs = "-p --model $Model --permission-mode bypassPermissions --strict-mcp-config --no-session-persistence --output-format stream-json --verbose --disallowedTools $quoted"
-    for ($try = 1; $try -le 2; $try++) {
+    $MaxTry = 2
+    $FellBack = 0      # 1 once a try was spent finding the token rejected
+    for ($try = 1; $try -le $MaxTry; $try++) {
         $r = Invoke-Proc $Claude $ClaudeArgs $ClaudeTimeoutMin $prompt
         $suffix = ""
         if ($try -gt 1) { $suffix = "_try$try" }
@@ -362,14 +390,23 @@ Finish with at most 5 lines: the verdict, the decisions, and anything that block
         Log "claude try $try exit=$($r.ExitCode) timedout=$($r.TimedOut); stderr: $(($r.Err).Trim() -replace '\s+', ' ')"
         if ($result) { Log "claude says: $($result -replace '\s+', ' ')" }
         $tail = (($r.Err + "`n" + $result).Trim())
-        if ($tail -match $LoginError) {
+        # a FAILED run only: a finished review's last lines may themselves say "oauth token"
+        if ($r.ExitCode -ne 0 -and $tail -match $LoginError) {
+            $was = $Auth
+            if (Use-StoredLogin) {
+                Log "claude login failed via $was; trying once more on the stored login (KL_CLAUDE_TOKEN_FALLBACK=0 turns this off)"
+                $FellBack = 1
+                $MaxTry = 3
+                continue
+            }
+            $both = if ($Auth -eq $AuthFellBack) { $LoginFixBoth } else { "" }
             $Reason = "Claude Code login failed ($Auth)"
-            Send-Alert "IMM review $Day FAILED: Claude login" ("The review's analysis could not log in ($Auth).`n`nLOGIN: run 'claude setup-token' in a terminal and paste the token into $TokenFile (one-year login), then test: powershell -File $PSCommandPath -CheckLogin`n`n" + $tail + "`n`nLog: $LogPath")
+            Send-Alert "IMM review $Day FAILED: Claude login" ("The review's analysis could not log in ($Auth).`n`nLOGIN: run 'claude setup-token' in a terminal and paste the token into $TokenFile (one-year login), then test: powershell -File $PSCommandPath -CheckLogin.$both`n`n" + $tail + "`n`nLog: $LogPath")
             break
         }
         if (Test-Path $Review) { break }
         $elapsed = ((Get-Date) - $Started).TotalMinutes
-        if ($try -eq 1 -and $elapsed -lt 50) {
+        if (($try - $FellBack) -eq 1 -and $elapsed -lt 50) {
             Log "no review.md after try 1 ($([int]$elapsed) min in); retrying in 5 min"
             Start-Sleep -Seconds 300
         } else {

@@ -134,6 +134,26 @@ if (Test-Path $TokenFile) {
     Remove-Variable raw, m, tok -ErrorAction SilentlyContinue
 }
 
+# SECOND TRY ON THE STORED LOGIN (R-261227-01; Jack 2026-12-28: "Do 2-11").
+# On 12/27 the token file's token was rejected (a password change revoked it)
+# and the scheduled runs stopped there. When claude fails on a login error
+# while running on the token file's token, the run goes once more without it,
+# so claude uses the stored login (`claude`, then /login). The API-key
+# variables stay dropped. claude_login.py holds the same rule for the Python
+# jobs, and the hourly phone-link check still emails that the token needs
+# replacing. KL_CLAUDE_TOKEN_FALLBACK=0 turns the second try off.
+$LoginError = 'failed to authenticate|oauth (session|token)|not logged in|run /login|invalid api key'
+$AuthFellBack = "stored login (the token file's token was rejected)"
+$LoginFixBoth = " The stored login was tried next and failed too: run 'claude', then /login, to bring that back as well."
+function Use-StoredLogin {
+    if ($script:Auth -ne "token file") { return $false }
+    if ("$env:KL_CLAUDE_TOKEN_FALLBACK".Trim() -eq "0") { return $false }
+    Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+    $script:Auth = $script:AuthFellBack
+    return $true
+}
+# END OF THE SECOND TRY BLOCK (the same text in all five launchers: test_claude_login.py)
+
 if ($CheckLogin) {
     $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -eq 0 -and $out -match 'OK') {
@@ -141,6 +161,12 @@ if ($CheckLogin) {
         exit 0
     }
     "yt re-score login FAILED via ${Auth}: $out"
+    if (Use-StoredLogin) {
+        # the token is what this check is for: a working fallback is not a pass
+        $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $out -match 'OK') { "the stored login works, so a run falls back to it. Replace the token." }
+        else { "the stored login FAILED too: $out" }
+    }
     exit 1
 }
 
@@ -304,7 +330,13 @@ try {
         } catch {
             $err = $_.Exception.Message
             Log "! attempt ${attempt}: $err"
-            if (((Get-Content $LogPath -Tail 15) -join "`n") -match $LoginError) { break }   # a retry will not fix the login
+            if (((Get-Content $LogPath -Tail 15) -join "`n") -match $LoginError) {
+                $was = $Auth
+                if (-not (Use-StoredLogin)) { break }      # a retry on the same login will not fix it
+                Log "claude login failed via $was; trying once more on the stored login (KL_CLAUDE_TOKEN_FALLBACK=0 turns this off)"
+                $attempt--                                  # the rejected token costs no attempt
+                continue
+            }
         }
         $verdict = Get-Item $verdictPath -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $t0 }
         if ($verdict) { break }
@@ -320,6 +352,7 @@ try {
         $fix = ""
         if ($tail -match $LoginError) {
             $fix = "`n`nLOGIN ($Auth): run 'claude setup-token' in a terminal and paste the token over the contents of $TokenFile."
+            if ($Auth -eq $AuthFellBack) { $fix += $LoginFixBoth }
         }
         $answer = if ($res) { "`n`nclaude's answer:`n" + $res.Out.Trim() } else { "" }
         Send-Alert "IMM YouTube re-score FAILED" "run_yt_rescore.ps1 got no verdict.md in $OutDir ($(if ($err) { $err } else { 'claude finished without writing it' })). Partial outputs stay in that folder. To run it again: powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Force`n`nLog: $LogPath`n`n$tail$fix$answer"

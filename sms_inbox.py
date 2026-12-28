@@ -53,6 +53,7 @@ from email.utils import parseaddr, parsedate_to_datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import claude_login  # noqa: E402  (the stored login when the token is rejected, R-261227-01)
 import sms_alert  # noqa: E402  (setting(): env, else HKCU\Environment; never printed)
 
 NUMBER = "9729713381"
@@ -279,16 +280,18 @@ def claude_call(prompt: str, model: str, timeout: int, deny=None, persist: bool 
         cmd += ["--disallowedTools"] + list(deny)
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", cwd=HERE, env=claude_env(), timeout=timeout)
+        p, fell = claude_login.run(cmd, claude_env(), input=prompt, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", cwd=HERE, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout // 60} min"
     secs = time.time() - t0
     out = (p.stdout or "").strip()
     if p.returncode != 0 or not out:
         tail = " ".join((p.stderr or p.stdout or "").split())[-300:]
-        return None, f"claude exit {p.returncode} after {secs:.0f}s: {tail}"
-    return out, f"claude ({model}) ok in {secs:.0f}s"
+        return None, (f"claude exit {p.returncode} after {secs:.0f}s"
+                      + (" (the token file's token was rejected and the stored login failed too)" if fell else "")
+                      + f": {tail}")
+    return out, f"claude ({model}) ok in {secs:.0f}s" + (f" ({fell})" if fell else "")
 
 
 def parse_answer(out: str) -> tuple:

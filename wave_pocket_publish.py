@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 
+import claude_login  # the stored login when the token is rejected (R-261227-01)
 import imm_pocket_publish
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,16 +79,16 @@ def publish():
            "--strict-mcp-config", "--tools", "Read", "Artifact",
            "--allowedTools", "Read", "Artifact"]
     try:
-        p = subprocess.run(cmd, cwd=OUT_DIR, env=env, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=TIMEOUT_SECS,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        p, fell = claude_login.run(cmd, env, cwd=OUT_DIR, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=TIMEOUT_SECS,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as e:
         return "", 0.0, f"{type(e).__name__}: {e}"
     got = imm_pocket_publish.outcome(p.stdout, URL)
     if got is None:
         return "", 0.0, f"exit {p.returncode}: non-JSON output {(p.stdout or p.stderr or '')[:200]!r}"
     err = "" if p.returncode == 0 else f"exit {p.returncode}: {(p.stderr or '')[:200]}"
-    return got[0], got[1], err
+    return got[0], got[1], " ".join(x for x in (f"({fell})" if fell else "", err) if x)
 
 
 def main(argv=None):

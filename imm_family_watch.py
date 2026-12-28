@@ -93,6 +93,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
+import claude_login  # the stored login when the token is rejected (R-261227-01)
 import imm_quote_gaps  # noqa: F401  (launcher env, then incentive_mm)
 import incentive_mm as imm
 import imm_earnings_overrides as ieo
@@ -2667,8 +2668,15 @@ def research_env() -> Dict[str, str]:
     return env
 
 
+RESEARCH_FELL_BACK = False      # the last run_research went through on the stored login
+
+
 def run_research(prompt: str) -> Tuple[str, float, str]:
-    """(result text, cost USD, error) from one headless Claude Code run."""
+    """(result text, cost USD, error) from one headless Claude Code run. A run
+    the token file's token fails to log in goes once more on the stored login
+    (claude_login.run, R-261227-01); RESEARCH_FELL_BACK says the last one did."""
+    global RESEARCH_FELL_BACK
+    RESEARCH_FELL_BACK = False
     exe = shutil.which("claude") or CLAUDE_FALLBACK
     # --restricted: no user hooks / settings, only the tools --tools names;
     # --strict-mcp-config: no MCP servers. Probed 10/08: a python write and a
@@ -2678,17 +2686,19 @@ def run_research(prompt: str) -> Tuple[str, float, str]:
            "--strict-mcp-config",
            "--tools", *RESEARCH_TOOLS, "--allowedTools", *RESEARCH_ALLOWED]
     try:
-        p = subprocess.run(cmd, cwd=KL_DIR, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace",
-                           timeout=RESEARCH_TIMEOUT_SECS, env=research_env())
+        p, fell = claude_login.run(cmd, research_env(), cwd=KL_DIR, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace",
+                                   timeout=RESEARCH_TIMEOUT_SECS)
     except (OSError, subprocess.TimeoutExpired) as e:
         return "", 0.0, f"{type(e).__name__}: {e}"
+    RESEARCH_FELL_BACK = bool(fell)
+    both = "the token file's token was rejected and the stored login failed too; " if fell else ""
     try:
         js = json.loads(p.stdout or "{}")
     except ValueError:
-        return p.stdout or "", 0.0, f"exit {p.returncode}: non-JSON output"
+        return p.stdout or "", 0.0, f"{both}exit {p.returncode}: non-JSON output"
     return (js.get("result") or ""), float(js.get("total_cost_usd") or 0.0), (
-        "" if p.returncode == 0 else f"exit {p.returncode}: {(p.stderr or '')[:200]}")
+        "" if p.returncode == 0 else f"{both}exit {p.returncode}: {(p.stderr or '')[:200]}")
 
 
 def research_login_failure(text: str, err: str) -> str:
@@ -2722,6 +2732,9 @@ def alert_login_failure(state: dict, why: str, due: List[str], est: Dict[str, fl
         fix = ("Fix: the research token in " + RESEARCH_TOKEN_FILE + " was rejected "
                "(expired or revoked). In a terminal run `claude setup-token`, sign "
                "in, and paste the new token over the file's contents.")
+        if RESEARCH_FELL_BACK:
+            fix += (" The stored login was tried next and failed too: run `claude`, "
+                    "then /login, to bring that back as well.")
     else:
         fix = ("Fix: open a terminal, run `claude`, and sign in again with /login. "
                "Sturdier: run `claude setup-token` and paste its one-year token into "
@@ -2781,6 +2794,11 @@ def check_login() -> int:
     if err or "OK" not in (text or ""):
         why = research_login_failure(text, err) or err or (text or "")[-200:]
         print(f"research login FAILED via {auth}: {why}")
+        return 1
+    if RESEARCH_FELL_BACK:
+        # the token is what this check is for: a working fallback is not a pass
+        print(f"research login: the token file's token was REJECTED; the stored login works, "
+              f"so runs fall back to it (${cost:.2f}). Replace the token.")
         return 1
     print(f"research login OK via {auth} (${cost:.2f})")
     return 0
@@ -2938,6 +2956,8 @@ def research_pass(client, gaps: dict, state: dict, dry: bool,
         auth = research_auth()
         text, cost, err = run_research(research_prompt(items))
         res = parse_research(text)
+        if RESEARCH_FELL_BACK:
+            notes.append("research: " + claude_login.FELL_BACK)
         login = "" if res else research_login_failure(text, err)
         if login:
             # nothing was researched: no target spends a try, all stay due

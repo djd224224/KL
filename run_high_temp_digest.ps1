@@ -132,6 +132,26 @@ if (Test-Path $TokenFile) {
     Remove-Variable raw, m, tok -ErrorAction SilentlyContinue
 }
 
+# SECOND TRY ON THE STORED LOGIN (R-261227-01; Jack 2026-12-28: "Do 2-11").
+# On 12/27 the token file's token was rejected (a password change revoked it)
+# and the scheduled runs stopped there. When claude fails on a login error
+# while running on the token file's token, the run goes once more without it,
+# so claude uses the stored login (`claude`, then /login). The API-key
+# variables stay dropped. claude_login.py holds the same rule for the Python
+# jobs, and the hourly phone-link check still emails that the token needs
+# replacing. KL_CLAUDE_TOKEN_FALLBACK=0 turns the second try off.
+$LoginError = 'failed to authenticate|oauth (session|token)|not logged in|run /login|invalid api key'
+$AuthFellBack = "stored login (the token file's token was rejected)"
+$LoginFixBoth = " The stored login was tried next and failed too: run 'claude', then /login, to bring that back as well."
+function Use-StoredLogin {
+    if ($script:Auth -ne "token file") { return $false }
+    if ("$env:KL_CLAUDE_TOKEN_FALLBACK".Trim() -eq "0") { return $false }
+    Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+    $script:Auth = $script:AuthFellBack
+    return $true
+}
+# END OF THE SECOND TRY BLOCK (the same text in all five launchers: test_claude_login.py)
+
 if ($CheckLogin) {
     $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -eq 0 -and $out -match 'OK') {
@@ -139,6 +159,12 @@ if ($CheckLogin) {
         exit 0
     }
     "digest login FAILED via ${Auth}: $out"
+    if (Use-StoredLogin) {
+        # the token is what this check is for: a working fallback is not a pass
+        $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $out -match 'OK') { "the stored login works, so a run falls back to it. Replace the token." }
+        else { "the stored login FAILED too: $out" }
+    }
     exit 1
 }
 
@@ -397,14 +423,22 @@ try {
             "the evening BigQuery load had not run by $((Get-EtNow).ToString('h:mm tt')) ET (settlements last pulled $($st.LastPull) UTC), so D's settlements are probably not in BigQuery. Use the SKILL.md's pending estimates, mark them (est.), and say in the header that this digest was written before the load."
         }
         try {
-            $r = Invoke-Digest $day $loadNote
+            try {
+                $r = Invoke-Digest $day $loadNote
+            } catch {
+                $was = $Auth
+                if (-not ((((Get-Content $LogPath -Tail 12) -join "`n") -match $LoginError) -and (Use-StoredLogin))) { throw }
+                Log "${ds}: claude login failed via $was; running once more on the stored login (KL_CLAUDE_TOKEN_FALLBACK=0 turns this off)"
+                $r = Invoke-Digest $day $loadNote
+            }
         } catch {
             $failed++
             Log "! ${ds}: FAILED: $($_.Exception.Message)"
             $tail = (Get-Content $LogPath -Tail 12) -join "`n"
             $fix = ""
-            if ($tail -match 'failed to authenticate|oauth (session|token)|not logged in|run /login|invalid api key') {
+            if ($tail -match $LoginError) {
                 $fix = "`n`nLOGIN ($Auth): run 'claude setup-token' in a terminal and paste the token over the contents of $TokenFile."
+                if ($Auth -eq $AuthFellBack) { $fix += $LoginFixBoth }
             }
             Send-Alert "high-temp digest FAILED for $ds" "run_high_temp_digest.ps1 wrote no digest for $ds ($($_.Exception.Message)). Log: $LogPath`n`n$tail$fix"
             continue

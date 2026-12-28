@@ -83,6 +83,26 @@ if (Test-Path $TokenFile) {
     }
 }
 
+# SECOND TRY ON THE STORED LOGIN (R-261227-01; Jack 2026-12-28: "Do 2-11").
+# On 12/27 the token file's token was rejected (a password change revoked it)
+# and the scheduled runs stopped there. When claude fails on a login error
+# while running on the token file's token, the run goes once more without it,
+# so claude uses the stored login (`claude`, then /login). The API-key
+# variables stay dropped. claude_login.py holds the same rule for the Python
+# jobs, and the hourly phone-link check still emails that the token needs
+# replacing. KL_CLAUDE_TOKEN_FALLBACK=0 turns the second try off.
+$LoginError = 'failed to authenticate|oauth (session|token)|not logged in|run /login|invalid api key'
+$AuthFellBack = "stored login (the token file's token was rejected)"
+$LoginFixBoth = " The stored login was tried next and failed too: run 'claude', then /login, to bring that back as well."
+function Use-StoredLogin {
+    if ($script:Auth -ne "token file") { return $false }
+    if ("$env:KL_CLAUDE_TOKEN_FALLBACK".Trim() -eq "0") { return $false }
+    Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+    $script:Auth = $script:AuthFellBack
+    return $true
+}
+# END OF THE SECOND TRY BLOCK (the same text in all five launchers: test_claude_login.py)
+
 if ($CheckLogin) {
     $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -eq 0 -and $out -match 'OK') {
@@ -90,6 +110,12 @@ if ($CheckLogin) {
         exit 0
     }
     "recap login FAILED via ${Auth}: $out"
+    if (Use-StoredLogin) {
+        # the token is what this check is for: a working fallback is not a pass
+        $out = (& $Claude -p "Reply with the single word OK." --output-format text 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $out -match 'OK') { "the stored login works, so a run falls back to it. Replace the token." }
+        else { "the stored login FAILED too: $out" }
+    }
     exit 1
 }
 
@@ -101,12 +127,26 @@ Add-LogLine $LogPath "auth: $Auth"
 # approve tool calls; the workflow only touches this repo and localhost.
 $Prompt = "Run the kalshi-daily-recap scheduled task exactly as defined in C:\Users\jackd\.claude\scheduled-tasks\kalshi-daily-recap\SKILL.md. Follow every step. When done, print the narrative and the four dashboard-location lines as your final response."
 
+$LinesBefore = @(Get-Content $LogPath -ErrorAction SilentlyContinue).Count
 & $Claude -p $Prompt `
     --permission-mode bypassPermissions `
     --output-format text `
     2>&1 | Tee-Object -FilePath $LogPath -Append
 
 $ExitCode = $LASTEXITCODE
+# this run's own output only: yesterday's login error is still in the log
+$RunOut = @(Get-Content $LogPath -ErrorAction SilentlyContinue | Select-Object -Skip $LinesBefore) -join "`n"
+if ($ExitCode -ne 0 -and $RunOut -match $LoginError) {
+    $was = $Auth
+    if (Use-StoredLogin) {
+        Add-LogLine $LogPath "claude login failed via $was; running once more on the stored login (KL_CLAUDE_TOKEN_FALLBACK=0 turns this off)"
+        & $Claude -p $Prompt `
+            --permission-mode bypassPermissions `
+            --output-format text `
+            2>&1 | Tee-Object -FilePath $LogPath -Append
+        $ExitCode = $LASTEXITCODE
+    }
+}
 Add-LogLine $LogPath "=== $(Get-Date -Format 'u') kalshi-daily-recap exit=$ExitCode ==="
 
 # Never fail silently (the 7/6-7/8 "Not logged in" streak went unnoticed for
@@ -119,8 +159,11 @@ if ($ExitCode -ne 0) {
     }
     $tail = (Get-Content $LogPath -Tail 8) -join "`n"
     $fix = ""
-    if ($tail -match 'failed to authenticate|oauth (session|token)|not logged in|run /login|invalid api key') {
-        $fix = if ($Auth -eq "token file") {
+    if ($tail -match $LoginError) {
+        $fix = if ($Auth -eq $AuthFellBack) {
+            "`n`nLOGIN: the token in $TokenFile was rejected (expired or revoked). " +
+            "Run 'claude setup-token' in a terminal and paste the new token over the file's contents." + $LoginFixBoth
+        } elseif ($Auth -eq "token file") {
             "`n`nLOGIN: the token in $TokenFile was rejected (expired or revoked). " +
             "Run 'claude setup-token' in a terminal and paste the new token over the file's contents."
         } else {
