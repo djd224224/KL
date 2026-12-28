@@ -24,8 +24,14 @@ expiration. Three kinds of table, none of which a bad local file can damage:
                 lines past the copy's last are added, after checking that the
                 copy's last line still matches the file. A file shorter than
                 its copy (truncated, replaced) or rewritten in place is refused
-                and alerts; the copy keeps every line.
-  files         every other file under daily_review/: the moat folder, config
+                and alerts; the copy keeps every line. One exception (Jack
+                2026-12-28: "Yes"): the program history's writer writes the
+                newest UTC day's rows again on a re-run, so when the rewrite
+                is confined to the copy's newest day, that day's lines move
+                to <log>_lines_replaced (none is lost) and the file's load in
+                their place; the run says so under "replaced". A change
+                reaching an older day is refused as before.
+  files        every other file under daily_review/: the moat folder, config
                 versions, each day's evidence pack, findings, review and email.
                 One row per version, added when a path's content differs from
                 its newest copy. A corrupt rewrite only adds a version; old ones
@@ -85,6 +91,17 @@ LINE_LOGS = (
     # what the allocation model proposed each day (imm_allocation.py, 11/26)
     ("allocation_lines", "review", "moat/allocation.jsonl"),
 )
+# The logs whose writer writes the newest day's rows AGAIN on a re-run
+# (imm_reward_recon._append_program_history drops the UTC day's rows and
+# appends them anew). 2026-12-27: a run at 20:53 ET on 12/26, already 12/27 in
+# UTC, was copied at 05:35 and written again by the scheduled 07:53 run; the
+# backup then refused the whole log every morning. For these logs alone a
+# rewrite confined to the copy's newest day replaces that day's lines, and the
+# old ones move to <table>_replaced (Jack 2026-12-28: "Yes").
+NEWEST_DAY_REWRITTEN = ("program_history_lines",)
+REPLACED_SUFFIX = "_replaced"
+_DAY_RX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 # under daily_review/, never copied: a cache the collect rebuilds, this file's
 # own state, other sessions' uncommitted-file copies, temp files
 SKIP_RX = re.compile(r"^(archive_totals_cache\.json|backup_state\.json|uncommitted_backups/.*|.*\.tmp|.*\.lock)$")
@@ -163,6 +180,28 @@ class BQ:
     def line_at(self, table: str, line: int) -> Optional[str]:
         r = self._q(f"SELECT raw FROM `{self.ds}.{table}` WHERE line = {int(line)} LIMIT 1")
         return r[0]["raw"] if r else None
+
+    def day_tail_start(self, table: str, day: str) -> int:
+        """The first line of the run of `day` lines the copy ends in: one past
+        the last line of any other day."""
+        if not _DAY_RX.match(day or ""):
+            raise ValueError(f"not a day: {day!r}")
+        r = self._q(f"SELECT IFNULL(MAX(line), 0) + 1 AS k FROM `{self.ds}.{table}` "
+                    f"WHERE day IS NULL OR day != '{day}'")[0]
+        return int(r["k"])
+
+    def move_tail(self, table: str, first: int, now: str) -> None:
+        """Lines `first` and after leave `table` for <table>_replaced, stamped
+        with when: copied there before they are deleted, so none is lost. The
+        side table is made on first use and never expires (the dataset has no
+        default expiration: dataset_problem)."""
+        side = f"`{self.ds}.{table}{REPLACED_SUFFIX}`"
+        self._q(f"CREATE TABLE IF NOT EXISTS {side} (line INT64, raw STRING, op STRING, id STRING, "
+                f"day STRING, backed_up TIMESTAMP, replaced TIMESTAMP)")
+        self._q(f"INSERT INTO {side} (line, raw, op, id, day, backed_up, replaced) "
+                f"SELECT line, raw, op, id, day, backed_up, TIMESTAMP('{now}') "
+                f"FROM `{self.ds}.{table}` WHERE line >= {int(first)}")
+        self._q(f"DELETE FROM `{self.ds}.{table}` WHERE line >= {int(first)}")
 
     def newest_shas(self) -> Dict[str, str]:
         return {r["path"]: r["sha"] for r in self._q(
@@ -285,6 +324,22 @@ def _guard_target() -> str:
     return ""
 
 
+def _newest_day_rewrite(bq, table: str, lines: List[str], m: int) -> Tuple[int, str]:
+    """(first line, day) of the copy's newest day when the file's rewrite is
+    confined to it: the copy ends in a run of that day's lines, the file holds
+    the same day at the place the run starts, and the line before the run is
+    unchanged (the check an append gets). (0, "") otherwise: refused."""
+    day = _line_meta(bq.line_at(table, m) or "")["day"] or ""
+    if not _DAY_RX.match(day):
+        return 0, ""
+    k = bq.day_tail_start(table, day)
+    if not 1 <= k <= m or len(lines) < k or _line_meta(lines[k - 1])["day"] != day:
+        return 0, ""
+    if k > 1 and bq.line_at(table, k - 1) != lines[k - 2]:
+        return 0, ""
+    return k, day
+
+
 def backup_lines(bq, table: str, root: str, rel: str, now: str, dry: bool, st: dict) -> int:
     lines = complete_lines(os.path.join(_root(root), rel))
     if lines is None:
@@ -294,13 +349,24 @@ def backup_lines(bq, table: str, root: str, rel: str, now: str, dry: bool, st: d
     n, m = bq.line_stats(table) if bq.exists(table) else (0, 0)
     if n != m:
         st["errors"].append(f"{table}: {n} rows but lines up to {m} in the copy (a gap)")
+    bad = ""
     if len(lines) < m:
-        st["refused"].append(f"{table}: {_rel_out(root, rel)} has {len(lines)} lines, the copy {m}: "
-                             "truncated or replaced? nothing loaded")
-        return 0
-    if m and bq.line_at(table, m) != lines[m - 1]:
-        st["refused"].append(f"{table}: line {m} of {_rel_out(root, rel)} differs from the copy: the file was "
-                             "rewritten, not appended; nothing loaded")
+        bad = (f"{table}: {_rel_out(root, rel)} has {len(lines)} lines, the copy {m}: "
+               "truncated or replaced? nothing loaded")
+    elif m and bq.line_at(table, m) != lines[m - 1]:
+        bad = (f"{table}: line {m} of {_rel_out(root, rel)} differs from the copy: the file was "
+               "rewritten, not appended; nothing loaded")
+    if bad and table in NEWEST_DAY_REWRITTEN:
+        k, day = _newest_day_rewrite(bq, table, lines, m)
+        if k:
+            st.setdefault("replaced", []).append(
+                f"{table}: {day} was written again: the copy's {m - k + 1} line(s) for it (from line {k}) "
+                f"moved to {table}{REPLACED_SUFFIX}, the file's loaded in their place")
+            if not dry:
+                bq.move_tail(table, k, now)
+            m, bad = k - 1, ""
+    if bad:
+        st["refused"].append(bad)
         return 0
     new = [dict(line=i + 1, raw=lines[i], backed_up=now, **_line_meta(lines[i])) for i in range(m, len(lines))]
     if new and not dry:
@@ -365,7 +431,7 @@ def _write_state(st: dict) -> None:
 def run(dry: bool = False, bq=None) -> dict:
     t0 = time.time()
     st: dict = {"at": rv._now_iso(), "dataset": f"{PROJECT}:{dataset_name()}", "dry": dry, "ok": False,
-                "errors": [], "refused": [], "added": {}, "totals": {}}
+                "errors": [], "refused": [], "replaced": [], "added": {}, "totals": {}}
     if os.environ.get("IMM_REVIEW_BQ", "1") == "0":
         st.update(ok=True, off=True)
         if not dry:
