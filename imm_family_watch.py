@@ -945,9 +945,16 @@ def enrolled_since(series: str, entry: dict) -> bool:
 
 def open_calls(yc: Dict[str, dict]) -> Tuple[Dict[str, dict], List[str]]:
     """(the parked YOUR CALL items still Jack's to make, the series enrolled
-    since). One that can't be checked stays on the list."""
+    since). One that can't be checked stays on the list. One the info-risk gate
+    holds since it was parked leaves it too (Jack 2026-12-28, KXSNAPELECTIONGRC:
+    parked at 16:21Z, blocked that day): the same email lists what the gate
+    holds, with how to keep one."""
     keep, enrolled = {}, []
     for s_, e in yc.items():
+        if info_risk_hold(s_) is not None:
+            log(f"[WATCH] YOUR CALL: {s_} is held by the info-risk gate since first seen, "
+                f"left off the YOUR CALL list")
+            continue
         try:
             done = enrolled_since(s_, e)
         except Exception as ex:                                 # noqa: BLE001

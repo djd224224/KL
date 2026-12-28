@@ -3589,6 +3589,27 @@ class TestYourCallsWeekly(unittest.TestCase):
         self.assertNotIn("YOUR CALL", subject + body)
         self.assertNotIn("Your call: new paying families", html)
 
+    def test_a_call_the_gate_now_holds_leaves_the_list(self):
+        # Jack 2026-12-28: "Yes on all 3", to "Block both snap elections?" --
+        # KXSNAPELECTIONGRC was parked at 16:21Z that day, before its hold
+        yc = {s: {"title": s, "why": "no record", "markets": [f"{s}-27-A"]}
+              for s in ("KXSNAPELECTIONGRC", "KXZQMINE")}
+        held = {"KXSNAPELECTIONGRC": {"verdict": "hold", "kind": "calling an election"}}
+        with mock.patch.dict(imm.INFO_RISK_HELD, held), \
+                mock.patch.object(imm, "INFO_RISK_GATE", True):
+            subject, body, html, logs, state = self._monday(dict(yc))
+        self.assertTrue(subject.endswith("; YOUR CALL 1"), subject)
+        self.assertIn("- KXZQMINE: KXZQMINE", body)
+        self.assertNotIn("KXSNAPELECTIONGRC", body + html)
+        self.assertIn("[WATCH] YOUR CALL: KXSNAPELECTIONGRC is held by the info-risk gate since "
+                      "first seen, left off the YOUR CALL list", logs)
+        self.assertEqual(state["your_calls"], {})
+        # one Jack kept is still his call, not the gate's
+        with mock.patch.dict(imm.INFO_RISK_HELD, held), \
+                mock.patch.object(imm, "INFO_RISK_KEEP", {"KXSNAPELECTIONGRC": {}}), \
+                mock.patch.object(imm, "INFO_RISK_GATE", True):
+            self.assertIn("KXSNAPELECTIONGRC", fw.open_calls(yc)[0])
+
     def test_a_series_stays_while_one_of_its_events_is_not_enrolled(self):
         # a named event enrolls that event alone
         both = {"markets": ["KXMPOXCOUNT-28JAN01-A40", "KXMPOXCOUNT-31JAN01-A40"]}

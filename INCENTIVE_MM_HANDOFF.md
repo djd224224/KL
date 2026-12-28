@@ -12364,3 +12364,24 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Watch:** those two are the uncertain strikes. The lake read 1,042.40 ft on 12/27 and rose 0.94 ft or more from 12/28 to 1/31 in each of the last 22 years, which makes 1,043 at 75/83 look low; the book may know this year's water plan better.
 - **Off:** `market_stop.json` (no restart), or `IMM_MEAD_SIZE_MULT=1` for the base size.
 - **Tests:** test_incentive_mm `test_mead_allowed_with_safe_join_and_out_before_its_month_ends`, `test_mead_rests_four_times_the_base_at_every_hour`.
+
+## 2026-12-28 — US test scores at 120 a side, out 2/01; snap elections out (Jack: "Yes on all 3", to "Quote both test-score series at 100 a side, stopping 2/01?" and "Block both snap elections?"; then "Increase size to 120")
+
+**The test scores**
+- **What:** KXUSTESTSREADING-26 and KXUSTESTSMATH-26: did the 2026 Nation's Report Card rise, fall or hold against 2024 (-SI / -SD / -NSD, one of the three)? Exact series.
+- **Size:** x6 (`TESTSCORES_SIZE_MULT`), 120 a side at every hour: no quiet hours, evening, Saturday or yield size (`is_daily_series`). 900 a market, 6,000 an event. The usual x1.5 for a market about to reach the $1 payout floor still applies (180). Usual price band, 5-90c to join.
+- **Placement:** safe-join, no lead. No fair of ours stands behind the price.
+- **Stop:** 00:00 ET 2/01/2027 (`TESTSCORES_STOPS`, "26" -> 2027-02-01), over three weeks before the results due 2/25, against a leak ahead of them. The markets close 12/31/2027. An event the table does not name (the next test year) is stood down until its day is added.
+- **Off:** `market_stop.json` (no restart), or `IMM_TESTSCORES_SIZE_MULT=1` for the base size.
+
+**The snap elections**
+- **What:** KXSNAPELECTIONGRC and KXSNAPELECTIONMYS are blocked by name (`SNAP_ELECTION_BLOCK_SERIES`, full match). A prime minister decides, any day, and the answer lands in one jump.
+- **Why they were offered:** the info-risk gate read them "open", as a public vote (Greece) and as a legislature's process (Malaysia, from "its national legislature" in the rules).
+- **The gate's new class, "calling an election"** (`imm_info_risk.HOLD_CLASSES`, last in the list): someone calls, announces or triggers a snap, early or extraordinary election, or picks the day of the next one. Not the vote's result, and not a newsroom calling a race.
+- **MEASURED on Kalshi's 16,868 open events (5,448 series), 12/28:** 19 series change, all from open to hold, and all 19 are election-calling markets. Every verdict is read again under the new rules, 150 a watch run.
+- **Still quoted:** KXSNAPELECTIONSWE and KXUKBYELECTION, which Jack listed by hand on 10/05. `ELECTION_SERIES` now counts as a hand list (`info_risk_hand_listed`); its name patterns and category file do not.
+- **Now held, enrolled by file:** KXSNAPELECTIONARM and KXALBERTASNAP. Neither has a live program. A keep brings one back (`info_risk_keep.json`).
+- **Monday's YOUR CALL list** (`imm_family_watch.open_calls`) drops a parked family the gate holds since it was first seen, with a log line. The same email lists what the gate holds.
+- **Off:** `IMM_SNAP_ELECTION_BLOCK=0` lifts the name block; the gate's hold stays.
+
+- **Tests:** test_incentive_mm `test_scores_allowed_with_safe_join_and_out_weeks_before_the_release`, `test_scores_rest_120_a_side_at_every_hour`, `TestSnapElectionBlock`; test_imm_info_risk `TestClassify.test_calling_an_election_is_held`, `test_what_the_election_call_class_leaves_open`; test_imm_family_watch `TestYourCallsWeekly.test_a_call_the_gate_now_holds_leaves_the_list`.

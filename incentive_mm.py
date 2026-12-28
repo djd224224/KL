@@ -2213,6 +2213,9 @@ def is_daily_series(series: str) -> bool:
     # ... and Lake Mead's month-end level (2026-12-28), the same
     if series == globals().get("MEAD_SERIES"):
         return True
+    # ... and the Nation's Report Card test scores (2026-12-28), the same
+    if series in globals().get("TESTSCORES_SERIES", ()):
+        return True
     # ... and the monthly cold thresholds (2026-10-30), quoted the same way
     _tts = globals().get("temp_threshold_series")
     if _tts is not None and _tts(series):
@@ -9032,6 +9035,21 @@ LEADER_VOTES_STOP_SERIES: Tuple[str, ...] = ("KXSCHUMERVOTES", "KXVANHOLLENVOTES
 if LEADER_VOTES_STOP:
     SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + tuple(
         re.compile(s) for s in LEADER_VOTES_STOP_SERIES)
+# SNAP ELECTIONS IN GREECE AND MALAYSIA (Jack 2026-12-28: "Yes on all 3", to
+# "Block both snap elections?"). "Will Greece call an early election before Mar
+# 1, 2027?", "Will Malaysia call a snap election before Jul 1, 2027?": a prime
+# minister (or the King on his advice) decides, any day, and the answer lands in
+# one jump. The family watch raised both on 12/28 as families to quote, because
+# the info-risk gate read them as a public vote and as a legislature's process;
+# its new class "calling an election" (imm_info_risk) holds the rest of the
+# shape. These two are out by name as well, so no list or trial can bring them
+# in. Not taken: KXSNAPELECTIONSWE and KXUKBYELECTION, which Jack listed by hand
+# on 10/05. IMM_SNAP_ELECTION_BLOCK=0 lifts it (the gate's hold stays).
+SNAP_ELECTION_BLOCK = os.environ.get("IMM_SNAP_ELECTION_BLOCK", "1") == "1"
+SNAP_ELECTION_BLOCK_SERIES: Tuple[str, ...] = ("KXSNAPELECTIONGRC", "KXSNAPELECTIONMYS")
+if SNAP_ELECTION_BLOCK:
+    SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + tuple(
+        re.compile(s) for s in SNAP_ELECTION_BLOCK_SERIES)
 # ENDORSEMENTS (Jack 2026-11-26: "going forward, endorsements like
 # KXMACRONENDORSE27-27APR18 should not quote as part of politics since they
 # can be picked off easily"). An endorsement is one announcement -- a post, a
@@ -11587,6 +11605,43 @@ _DEFAULT_POLITICS_SERIES = "KXTRUMPAPPROVE,KXAPRPOTUS,KXTRUMPVH"
 # day is published (~4h before the 03:59Z close), a hold after each new
 # day. IMM_ALLOW_AI_USAGE_SERIES="" removes them.
 _DEFAULT_AI_USAGE_SERIES = "KXTOKENUSE,KXTOKENUSEM"
+# US TEST SCORES (Jack 2026-12-28: "Yes on all 3", to "Quote both test-score
+# series at 100 a side, stopping 2/01?"; then "Increase size to 120" before it
+# landed). KXUSTESTSREADING-26 / KXUSTESTSMATH-26:
+# did the 2026 Nation's Report Card move against 2024 -- significant increase,
+# significant decrease or no significant difference (-SI / -SD / -NSD, one of
+# the three)? Its results are due 2/25/2027; the markets close 12/31/2027.
+#   * size: x6 (TESTSCORES_SIZE_MULT, the size_mult wire: 120 a side, 900 a
+#     market, 6,000 an event) and the same at every hour (is_daily_series), as
+#     Lake Mead's x4 is;
+#   * safe-join, and no lead: no fair of ours stands behind the price;
+#   * out at 00:00 ET on the event's day in TESTSCORES_STOPS ("26" -> 2/01),
+#     over three weeks before the results, against a leak ahead of them. An
+#     event the table does not name (the next test year) is stood down until
+#     its day is added.
+# Exact series, no prefix. IMM_TESTSCORES_SIZE_MULT sets the size,
+# IMM_TESTSCORES_STOPS the days (<event suffix>=<YYYY-MM-DD>, comma-separated);
+# market_stop.json takes one out without a restart.
+TESTSCORES_SERIES: Tuple[str, ...] = ("KXUSTESTSREADING", "KXUSTESTSMATH")
+TESTSCORES_SIZE_MULT = _env_float("IMM_TESTSCORES_SIZE_MULT", 6.0)
+TESTSCORES_STOPS: Dict[str, str] = dict(
+    p.strip().split("=", 1) for p in
+    os.environ.get("IMM_TESTSCORES_STOPS", "26=2027-02-01").split(",") if "=" in p)
+for _s in TESTSCORES_SERIES:
+    SERIES_OVERRIDES[_s] = SeriesOverride(safe_join=True, size_mult=TESTSCORES_SIZE_MULT)
+
+
+def testscores_cutoff(event_ticker: str) -> datetime:
+    """00:00 ET on the event's day in TESTSCORES_STOPS (KXUSTESTSMATH-26 ->
+    2027-02-01), or RELEASE_GUARD_UNKNOWN (stand down) for an event the table
+    does not name or a day that does not read."""
+    try:
+        day = datetime.strptime(TESTSCORES_STOPS[event_ticker.split("-")[1]].strip(), "%Y-%m-%d")
+    except (IndexError, KeyError, ValueError):
+        return RELEASE_GUARD_UNKNOWN
+    return ET.localize(day).astimezone(timezone.utc)
+
+
 # USGS EARTHQUAKES (Jack 2026-09-27: "yes build the USGS bid-only gate").
 # KXBIGGESTQUAKE settles on the biggest USGS-displayed magnitude of a UTC day
 # -- a live public feed the open-scan tier rejects on `usgs.gov`. This
@@ -12208,6 +12263,8 @@ ALLOW_SERIES = frozenset(
                 # Ramp AI Index family (2026-09-12); env IMM_ALLOW_RAMP_AI_SERIES
                 # is honored where RAMP_AI_SERIES is built, next to its guard
                 + "," + ",".join(RAMP_AI_SERIES)
+                # US test scores (2026-12-28, TESTSCORES_SERIES)
+                + "," + ",".join(TESTSCORES_SERIES)
                 # open-scan graduates (2026-10-03, SCAN_GRADUATE_SERIES)
                 + "," + ",".join(sorted(SCAN_GRADUATE_SERIES))
                 ).split(",") if s) | FINECON_SERIES
@@ -18007,10 +18064,15 @@ def info_risk_hand_listed(series: str) -> Optional[str]:
     VoteHub, MLB next team and the nights family -- not the daily picks, which
     imm_astest_picks.py makes), the Trump weekly pilot (KXEOWEEK bids only
     2026-10-11, the monthly TRUMPSAY series 11/01), the YouTube weekly pilot,
-    the CPI pilot and the MLB MVP rounds. (The replay of 2026-12-03 found the
-    gate holding four of his pilots when it read the allowlist alone.)"""
+    the CPI pilot, the MLB MVP rounds and the election family's exact list,
+    ELECTION_SERIES (2026-12-28: "calling an election" would else have dropped
+    KXSNAPELECTIONSWE, which Jack added on 10/05) -- not its name patterns or
+    its category file. (The replay of 2026-12-03 found the gate holding four of
+    his pilots when it read the allowlist alone.)"""
     if series in ALLOW_SERIES or any(series.startswith(p) for p in ALLOW_SERIES_PREFIXES):
         return "hand list"
+    if series in ELECTION_SERIES:
+        return "election family's hand list"
     fam = astest_member_family(series)
     if fam in ("BB", "VH", "MLB"):
         return f"AS test {fam} family"
@@ -22356,6 +22418,8 @@ _CONFIG_CODE_KNOBS = (
     "VERCEL_OSS_STOP",
     # the Senate Democratic leader vote counts stopped (2026-11-30)
     "LEADER_VOTES_STOP", "LEADER_VOTES_STOP_SERIES",
+    # snap elections in Greece and Malaysia blocked (2026-12-28)
+    "SNAP_ELECTION_BLOCK", "SNAP_ELECTION_BLOCK_SERIES",
     # correlated exposure groups (2026-11-29)
     "CORR_GROUPS_MODE", "CORR_KINDS", "CORR_GROUP_CAPS",
     # endorsements blocked (2026-11-26)
@@ -22448,6 +22512,7 @@ _CONFIG_CODE_KNOBS = (
     "SPRLVLDATE_SIZE_MULT",       # KXSPRLVLDATE x2 (2026-11-10)
     "GTEMP_SIZE_MULT",            # KXGTEMP x3 (2026-11-24)
     "MEAD_SIZE_MULT", "MEAD_STOP_HOURS",   # KXMEAD x4 (2026-12-28)
+    "TESTSCORES_SIZE_MULT", "TESTSCORES_STOPS",   # KXUSTESTS* x6, out 2/01 (2026-12-28)
     "ART_PRICE_MIN", "ART_PRICE_MAX",                    # KXART 2-98c (2026-11-11)
     "OSCAR_PRICE_MIN", "OSCAR_PRICE_MAX",                # KXOSCAR* 1-99c (2026-11-13)
     "GOODREADS_PRICE_MIN", "GOODREADS_PRICE_MAX",        # KXGOODREADS 1-99c (2026-11-26)
@@ -37892,6 +37957,16 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"(<YYMON>) -- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
     _moved("stop", "Lake Mead's stop before its month ends", "no month in its ticker")
+    if series in TESTSCORES_SERIES:
+        # US TEST SCORES (2026-12-28): out weeks before the results; an event
+        # with no day in the table -> stood down (fail closed), logged once
+        stop = testscores_cutoff(event_ticker)
+        if stop == RELEASE_GUARD_UNKNOWN:
+            _config_gap(series, event_ticker,
+                        f"{event_ticker} has no day in IMM_TESTSCORES_STOPS "
+                        f"-- standing it down (fail closed)")
+        cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the test scores' stop before their release", "no stop day for its event")
     if first_snow_series(series):
         # FIRST SNOW (2026-12-09): the guard's station, from the ladder's rules
         note_first_snow_station(series, market)

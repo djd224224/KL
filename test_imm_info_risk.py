@@ -705,11 +705,101 @@ class TestClassify(unittest.TestCase):
                 self.assertEqual(verdict(cat, title, [m]), ("open", kind))
 
     def test_the_release_class_changes_no_other_class(self):
-        # last in the list: a verdict another class gives keeps its label
-        self.assertEqual(ir.HOLD_CLASSES[-1][0], "a release of records")
+        # at the end of the list (one newer class after it): a verdict another
+        # class gives keeps its label
+        self.assertEqual([c[0] for c in ir.HOLD_CLASSES[-2:]],
+                         ["a release of records", "calling an election"])
         pardon = mk("Will Trump pardon X and release the files before 2028?",
                     "If X is pardoned before Jan 1, 2028, then the market resolves to Yes.")
         self.assertEqual(verdict("Politics", "Pardons", [pardon]), ("hold", "an executive act"))
+
+    def test_calling_an_election_is_held(self):
+        # Jack 2026-12-28: "Yes on all 3", to "Block both snap elections? ... Our
+        # risk file wrongly marks them as not decided by one person" -- Kalshi's
+        # own terms; before the class they read "vote" or "legislature"
+        early = "This market will close and expire early if a snap election is officially announced."
+        occurs = "This market will close and expire early if the event occurs."
+        grc = mk("Will Greece call an early election before Mar 1, 2027?",
+                 "If Greece officially announces a snap election for the Hellenic Parliament after "
+                 "Issuance and before Mar 1, 2027 (ET), then the market resolves to Yes.",
+                 sub="Before Mar 1, 2027", strike=None, early=early)
+        v = ir.classify({"title": "Greece early election", "category": "Politics"}, [grc],
+                        [{"title": "Will Greece call an early election?",
+                          "sub_title": "Greece early election"}], "KXSNAPELECTIONGRC")
+        self.assertEqual((v["verdict"], v["kind"], v["word"], v["source"]),
+                         ("hold", "calling an election", "call an early election",
+                          "2026-12-28 snap elections (KXSNAPELECTIONGRC, KXSNAPELECTIONMYS)"))
+        same = (
+            # "its national legislature" in the rules does not reopen it
+            ("Malaysia snap election", mk(
+                "Will Malaysia call a snap election before Jul 1, 2027?",
+                "If Malaysia officially announces a snap election for its national legislature or "
+                "head of government after Issuance and before Jul 1, 2027 (ET), then the market "
+                "resolves to Yes.", sub="Before Jul 1, 2027", strike=None, early=early)),
+            ("Sweden snap election", mk(
+                "Will Sweden announce a snap election before Jul 1, 2028?",
+                sub="Before Jul 1, 2028", strike=None, early=early)),
+            ("Wales snap election", mk(
+                "Will it be reported by any of the Source Agencies that an extraordinary general "
+                "election to the Senedd is called before Jan 1, 2028?",
+                "If an extraordinary general election to the Senedd is called after Issuance and "
+                "before Jan 1, 2028 (ET), then the market resolves to Yes.",
+                sub="Before Jan 1, 2028", strike="custom",
+                custom={"Deadline": "2028-01-01T00:00:00-05:00"}, early=occurs)),
+            ("Saskatchewan snap election", mk(
+                "Will it be reported by any of the Source Agencies that the government of "
+                "Saskatchewan calls a snap provincial election before Jan 1, 2028?",
+                sub="Before Jan 1, 2028", strike="custom", early=occurs)),
+            ("Venezuela presidential election call", mk(
+                "Will Venezuela call its next presidential election before Feb 1, 2027?",
+                sub="Before Feb 1, 2027", strike="custom", early=occurs)),
+            ("U.K. election call", mk(
+                "Will a new U.K. election be called before Jan 1, 2026?",
+                "If the U.K. parliament has been dissolved a new general election has been called "
+                "before Jan 1, 2026, then the market resolves to Yes.",
+                sub="Before Jan 1, 2026", strike=None, early=occurs)),
+            ("Bahamas snap election", mk(
+                "Will there be a snap election in The Bahamas this year?",
+                "If The Bahamas has a snap election before Jan 1, 2026, then the market resolves "
+                "to Yes.", sub="In 2026", strike=None, early=occurs)),
+        )
+        for title, m in same:
+            with self.subTest(title=title):
+                self.assertEqual(verdict("Politics", title, [m]), ("hold", "calling an election"))
+
+    def test_what_the_election_call_class_leaves_open(self):
+        opens = (
+            # a newsroom calls a race
+            ("Elections", "When will AP call the Texas U.S. Senate election?", mk(
+                "Will AP call the 2026 Texas U.S. Senate election before 12:00 AM ET on Nov 5, "
+                "2026?", "If the Associated Press makes its first definitive call of a winner for "
+                "the 2026 Texas U.S. Senate election before 12:00 AM ET on Nov 5, 2026, then the "
+                "market resolves to Yes.", sub="Before Nov 5", strike="custom")),
+            ("Elections", "Election called on election day", mk(
+                "Will the election be called on election day?",
+                "If AP, Fox News, and NBC call the election on election day, then the market "
+                "resolves to Yes.", strike=None)),
+            # a snap election's result
+            ("Elections", "How many seats will the LDP win in the Japanese snap election?", mk(
+                "Will LDP win below 240 seats in the 2026 Japanese general election?",
+                "If LDP has won below 240 seats in the 2026 Japanese general election, then the "
+                "market resolves to Yes.", strike="less")),
+            ("Elections", "Spanish snap election: second place", mk(
+                "Will Vox finish 2nd in the 2026 Spanish general election?", strike="custom",
+                custom={"Party": "Vox"})),
+            # a parliament's vote to dissolve itself
+            ("Politics", "Knesset dissolution", mk(
+                "Will the Israeli parliament be dissolved before Jul 1, 2027?",
+                "If the Israeli Knesset is dissolved after Issuance and before Jul 1, 2027 (ET), "
+                "then the market resolves to Yes.", strike=None,
+                early="This market will close and expire early if the event occurs.")),
+            # early voting is no early election
+            ("Elections", "Early voting", mk(
+                "Will early votes in the Georgia Senate election pass 3 million?", strike="greater")),
+        )
+        for cat, title, m in opens:
+            with self.subTest(title=title):
+                self.assertEqual(verdict(cat, title, [m])[0], "open")
 
     def test_a_first_name_bill_is_no_bill_and_a_subject_strike_is_a_who(self):
         # KXDOJEPSTEINLIST 2026-12-21: "If Bill Gates is named ..." read as a

@@ -201,6 +201,27 @@ _HOLD_CLASSES: Tuple[Tuple[str, str, str], ...] = (
      r"(?:files|records|documents|tapes|transcripts|footage|memos|emails|logs)\b"
      r"[^.?!]{0,80}?\b(?:(?:publicly\s+)?released|made\s+public|declassified|unsealed)\b)",
      "2026-12-21 a release of records (KXDOJEPSTEINLIST)"),
+    # CALLING AN ELECTION (Jack 2026-12-28: "Yes on all 3", to "Block both snap
+    # elections? ... Our risk file wrongly marks them as not decided by one
+    # person"): a head of government calls, announces or triggers a snap, early
+    # or extraordinary election -- "Will Greece call an early election before Mar
+    # 1, 2027?" (KXSNAPELECTIONGRC), "... that an extraordinary general election
+    # to the Senedd is called" (KXWALESSNAPPROV) -- or picks the day of the next
+    # one ("Will Serbia call its presidential election before ...", which Jack
+    # left out of the election family on 9/28). They read "open: a public vote"
+    # on the word election, or "a legislature's process" on their rules. Not the
+    # vote's result, and not a race CALLED by a newsroom ("Will AP call the 2026
+    # Texas U.S. Senate election", "Will the election be called on election
+    # day?"): those take "the" and no snap word. Last in the list, as above.
+    ("calling an election",
+     r"\b(?:(?:call|announc|trigger|hold)\w*\s+(?:for\s+)?(?:an?\s+|the\s+|its\s+|their\s+)?"
+     r"(?:new\s+|next\s+)?(?:snap|early|extraordinary)\s+(?:[\w.-]+\s+){0,3}?elections?|"
+     r"there\s+be\s+an?\s+(?:snap|early|extraordinary)\s+(?:[\w.-]+\s+){0,3}?elections?|"
+     r"(?:snap|early|extraordinary)\s+(?:[\w.-]+\s+){0,3}?elections?\b[^.?!]{0,80}?"
+     r"\b(?:is|are|be|gets?)\s+(?:called|announced)|"
+     r"call(?:s|ed|ing)?\s+(?:an|its|their)\s+(?:next\s+|new\s+)?(?:[\w.-]+\s+){0,2}?elections?|"
+     r"will\s+an?\s+(?:new\s+)?(?:[\w.-]+\s+){0,2}?elections?\s+be\s+called)\b",
+     "2026-12-28 snap elections (KXSNAPELECTIONGRC, KXSNAPELECTIONMYS)"),
 )
 HOLD_CLASSES = tuple((label, re.compile(p, re.I), src) for label, p, src in _HOLD_CLASSES)
 # classes whose words are names in a strike label (a show, a company, an album)

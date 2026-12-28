@@ -3883,6 +3883,57 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         for k in ("MEAD_SIZE_MULT", "MEAD_STOP_HOURS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
 
+    def test_scores_allowed_with_safe_join_and_out_weeks_before_the_release(self):
+        # Jack 2026-12-28: "Yes on all 3", to "Quote both test-score series at
+        # 100 a side, stopping 2/01?" -- the results are due 2/25/2027, the
+        # markets close at the end of the year
+        a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
+        self.assertEqual(imm.TESTSCORES_SERIES, ("KXUSTESTSREADING", "KXUSTESTSMATH"))
+        close, stop = utc(2027, 12, 31, 15), utc(2027, 2, 1, 5)       # 00:00 ET 2/01
+        for s in imm.TESTSCORES_SERIES:
+            for side in ("SI", "SD", "NSD"):
+                self.assertFalse(b(f"{s}-26-{side}"), s)
+                self.assertTrue(a(f"{s}-26-{side}"), s)
+            self.assertFalse(a(f"{s}X-26-SI"), s)             # exact series only
+            self.assertIn(s, imm.ALLOW_SERIES)
+            why = []
+            self.assertEqual(imm.apply_series_cutoff_adjustments(
+                s, f"{s}-26", None, close_time=close, moved_by=why), stop)
+            self.assertEqual(why, [("stop", "the test scores' stop before their release")])
+            early = utc(2027, 1, 5)                           # an earlier cutoff wins
+            self.assertEqual(imm.apply_series_cutoff_adjustments(s, f"{s}-26", early), early)
+            why = []                                          # the next test year: no day yet
+            self.assertEqual(imm.apply_series_cutoff_adjustments(
+                s, f"{s}-28", None, close_time=utc(2029, 12, 31), moved_by=why),
+                imm.RELEASE_GUARD_UNKNOWN)
+            self.assertEqual(why, [("unknown", "no stop day for its event")])
+        with mock.patch.dict(imm.TESTSCORES_STOPS, {"28": "2029-02-01", "30": "Feb 1"}):
+            self.assertEqual(imm.testscores_cutoff("KXUSTESTSMATH-28"), utc(2029, 2, 1, 5))
+            for ev in ("KXUSTESTSMATH-30", "KXUSTESTSMATH-32", "KXUSTESTSMATH"):
+                self.assertEqual(imm.testscores_cutoff(ev), imm.RELEASE_GUARD_UNKNOWN, ev)
+
+    def test_scores_rest_120_a_side_at_every_hour(self):
+        # Jack 2026-12-28: "Increase size to 120" (from the 100 he had approved):
+        # x6 on the live 0:20 ladder, no quiet-hours x3, evening x1.5, Saturday
+        # or yield size on top; the event cap moves with the x6
+        fri = imm.ET.localize(datetime(2027, 1, 1)).astimezone(timezone.utc)
+        for s in imm.TESTSCORES_SERIES:
+            self.assertEqual(imm.SERIES_OVERRIDES[s],
+                             imm.SeriesOverride(safe_join=True, size_mult=6.0))
+            self.assertTrue(imm.is_daily_series(s))
+            self.assertFalse(imm.yield_size_eligible(s))
+            with mock.patch.object(imm, "size_test_mult", return_value=1.0), \
+                    mock.patch.object(imm, "HOUR_SIZE_MULTS", {h: 3.0 for h in range(9)}), \
+                    mock.patch.object(imm, "SAT_SIZE_MULT", 1.5), \
+                    mock.patch.object(imm, "LEVELS", [(0, 20)]):
+                self.assertEqual(imm.applied_mention_mult(s), 6.0)
+                self.assertEqual(imm.event_cap_static(f"{s}-26"), 6 * imm.MAX_EVENT_CONTRACTS)
+                for h in range(48):                           # Friday and Saturday
+                    self.assertEqual(imm.hour_scaled_levels(s, fri + timedelta(hours=h)),
+                                     [(0, 120)], h)
+        for k in ("TESTSCORES_SIZE_MULT", "TESTSCORES_STOPS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
     def test_first_snow_and_coachella_join_the_weather_family(self):
         # Jack 2026-12-07: "quote" KXFIRSTSNOWCHI and KXRAINCOACHELLA (the family
         # watch's "a weather series no family takes"): safe-join (first snow by name since 12/09)
@@ -30808,6 +30859,60 @@ class TestLeaderVotesStop(unittest.TestCase):
         with mock.patch.object(imm, "SERIES_BLOCK_PATTERNS", pats):
             for s in imm.LEADER_VOTES_STOP_SERIES:
                 self.assertFalse(imm.series_pattern_blocked(s), s)
+            for t in self.MARKETS:
+                self.assertFalse(IncentiveMarketMaker._blocked(t), t)
+
+
+class TestSnapElectionBlock(unittest.TestCase):
+    """Snap elections in Greece and Malaysia BLOCKED by name (Jack 2026-12-28:
+    "Yes on all 3", to "Block both snap elections?"). Full match: the Swedish one
+    and the UK by-elections, which Jack listed by hand on 10/05, still quote --
+    also with the gate's "calling an election" verdict on them.
+    IMM_SNAP_ELECTION_BLOCK=0 lifts it."""
+
+    MARKETS = ("KXSNAPELECTIONGRC-27APR04-27MAR02", "KXSNAPELECTIONMYS-27NOV06-27JUL02")
+    HAND = ("KXSNAPELECTIONSWE", "KXUKBYELECTION")
+
+    def test_both_are_blocked(self):
+        self.assertTrue(imm.SNAP_ELECTION_BLOCK)
+        self.assertEqual(imm.SNAP_ELECTION_BLOCK_SERIES,
+                         ("KXSNAPELECTIONGRC", "KXSNAPELECTIONMYS"))
+        for k in ("SNAP_ELECTION_BLOCK", "SNAP_ELECTION_BLOCK_SERIES"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        for s in imm.SNAP_ELECTION_BLOCK_SERIES:
+            self.assertTrue(imm.series_pattern_blocked(s), s)
+        with mock.patch.object(imm, "EXTRA_ALLOW_SERIES", set(imm.SNAP_ELECTION_BLOCK_SERIES)), \
+                mock.patch.object(imm, "ELECTION_EXTRA_SERIES",
+                                  set(imm.SNAP_ELECTION_BLOCK_SERIES)):
+            for t in self.MARKETS:                            # whatever file names them
+                self.assertTrue(IncentiveMarketMaker._blocked(t), t)
+
+    def test_the_two_jack_listed_by_hand_still_quote(self):
+        hold = {s: {"verdict": "hold", "kind": "calling an election"} for s in self.HAND}
+        with mock.patch.dict(imm.INFO_RISK_HELD, hold), \
+                mock.patch.object(imm, "INFO_RISK_GATE", True), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            for s in self.HAND:
+                self.assertFalse(imm.series_pattern_blocked(s), s)
+                self.assertIn(s, imm.ELECTION_SERIES)
+                self.assertEqual(imm.info_risk_hand_listed(s), "election family's hand list")
+                self.assertFalse(IncentiveMarketMaker._blocked(f"{s}-27JAN01-27JUL01"), s)
+                self.assertTrue(IncentiveMarketMaker._allowed(f"{s}-27JAN01-27JUL01"), s)
+
+    def test_a_name_pattern_or_the_category_file_is_no_hand_list(self):
+        with mock.patch.object(imm, "ELECTION_EXTRA_SERIES", {"KXSNAPELECTIONARM"}), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(IncentiveMarketMaker._allowed("KXSNAPELECTIONARM-28-28JAN01"))
+            self.assertIsNone(imm.info_risk_hand_listed("KXSNAPELECTIONARM"))
+            with mock.patch.dict(imm.INFO_RISK_HELD, {"KXSNAPELECTIONARM": {
+                    "verdict": "hold", "kind": "calling an election"}}), \
+                    mock.patch.object(imm, "INFO_RISK_GATE", True):
+                self.assertFalse(IncentiveMarketMaker._allowed("KXSNAPELECTIONARM-28-28JAN01"))
+
+    def test_the_switch_lifts_it(self):
+        pats = tuple(p for p in imm.SERIES_BLOCK_PATTERNS
+                     if p.pattern not in imm.SNAP_ELECTION_BLOCK_SERIES)
+        with mock.patch.object(imm, "SERIES_BLOCK_PATTERNS", pats):
             for t in self.MARKETS:
                 self.assertFalse(IncentiveMarketMaker._blocked(t), t)
 
