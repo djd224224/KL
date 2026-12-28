@@ -12340,3 +12340,15 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Not measured:** monthly rain's evening fills against its day fills. Worth a read once a few January evenings are in.
 - **Off:** `IMM_RAIN_MONTHLY_EVENING_HALF=1`.
 - **Tests:** test_incentive_mm `TestRainMonthlyGate.test_monthly_rain_holds_one_size_at_every_hour` (new); `TestRainPeriodGate` and `TestWxDayRules1201` updated.
+
+## 2026-12-28 — Monday's YOUR CALL list drops a family enrolled since it was first seen (Jack: "Build and land", to "have the Monday email drop anything already enrolled")
+
+- **Why:** the 12/28 list had 20 series, and four were already enrolled: KXMPOXCOUNT, KXTBCOUNT, KXCYCLOCOUNT and KXMXDATACENTERS. A new family is parked in `your_calls` when first seen and goes out on Monday; nothing took out one enrolled in between.
+- **What changed (`imm_family_watch.py`):** the Monday list asks the bot's own admission test (`_allowed`) about each parked family. One it admits is left off, and the log names it: `[WATCH] YOUR CALL: N enrolled since first seen, left off the Monday list: ...`.
+- **By event, not only by series:** a parked item now keeps one market of each event it was raised for, because a `NAMED_EVENTS` row admits one event. The family leaves the list only when every one of those events is enrolled.
+- **Counts as enrolled:** an event Jack listed by hand, also while a news move stands it down; a series on an enabled wave. **Does not:** a blocked series.
+- **A check that fails** is logged and the family stays on the list.
+- **Unchanged:** when the list goes out, its other sections, the TODAY emails, and what the bot quotes.
+- **Limits:** a blocked family still lists, and so does one Jack said to leave out in words only. A family parked before this landed carries no markets and is read by series.
+- **Checked on the real 12/28 list:** those four leave, the other 16 stay.
+- **Tests:** test_imm_family_watch `TestYourCallsWeekly` (five new), `TestUpcomingAlerts` (one assertion).

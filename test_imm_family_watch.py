@@ -2813,6 +2813,7 @@ class TestUpcomingAlerts(unittest.TestCase):
                       g["what"])
         self.assertEqual(g["upcoming_start"], (self.NOW + timedelta(hours=6)).timestamp())
         self.assertIn("not on the allowlist", items["new:KXNEWFAM"]["what"])
+        self.assertEqual(items["new:KXNEWFAM"]["markets"], ["KXNEWFAM-26DEC01-T1"])
         self.assertEqual(fw.upcoming_alert_items(None, [], {}, {}, {}, set(), self.NOW), {})
 
     def test_research_at_work_holds_the_item_and_a_give_up_alerts_it(self):
@@ -3544,6 +3545,98 @@ class TestYourCallsWeekly(unittest.TestCase):
         self.assertIn("Your call: new paying families", htmls[0])          # the HTML part's table
         self.assertIn("<b>KXZQMINE</b>", htmls[0])
         self.assertEqual(state["your_calls"], {})
+
+    # what the 12/28 list asked about though Jack had enrolled it: three named
+    # events (12/22) and the data center family (12/26)
+    ENROLLED = {"KXMPOXCOUNT": "KXMPOXCOUNT-28JAN01-A40", "KXTBCOUNT": "KXTBCOUNT-28JAN01-A8000",
+                "KXCYCLOCOUNT": "KXCYCLOCOUNT-28JAN01-A1000",
+                "KXMXDATACENTERS": "KXMXDATACENTERS-27DEC31-T90"}
+
+    def _monday(self, yc, waves=()):
+        """(subject, body, html, logs, state) of a Monday list with `yc` parked."""
+        sent, logs = [], []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject, html=None):
+                sent.append((body, html))
+                return True
+        state = {"your_calls": yc}
+        monday = datetime(2026, 12, 28, 12, 20, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts", lambda *a, **k: {}),                 mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}),                 mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {}),                 mock.patch.object(fw, "wave_listed_series", lambda *a: set(waves)),                 mock.patch.object(imm, "Alerter", _Alerter),                 mock.patch.object(fw, "log", logs.append):
+            subject = fw.info_risk_weekly({}, state, False, monday)
+        return subject, sent[0][0], sent[0][1], logs, state
+
+    def test_a_call_enrolled_before_monday_leaves_the_list(self):
+        # Jack 2026-12-28: "why does mpox, tv cases, mx data centers not
+        # quote? I thought those shapes were enrolled"
+        yc = {s: {"title": s, "why": "a one-off", "markets": [t]} for s, t in self.ENROLLED.items()}
+        yc["KXZQMINE"] = {"title": "Zq mine", "why": "no record", "markets": ["KXZQMINE-27-A"]}
+        subject, body, html, logs, state = self._monday(yc)
+        self.assertTrue(subject.endswith("; YOUR CALL 1"), subject)
+        self.assertIn("- KXZQMINE: Zq mine", body)
+        for s in self.ENROLLED:
+            self.assertNotIn(s, body)
+            self.assertNotIn(s, html)
+        self.assertIn("[WATCH] YOUR CALL: 4 enrolled since first seen, left off the Monday list: "
+                      "KXCYCLOCOUNT, KXMPOXCOUNT, KXMXDATACENTERS, KXTBCOUNT", logs)
+        self.assertEqual(state["your_calls"], {})
+        # every one of them enrolled: no YOUR CALL section at all
+        yc.pop("KXZQMINE")
+        subject, body, html, _logs, _state = self._monday(yc)
+        self.assertNotIn("YOUR CALL", subject + body)
+        self.assertNotIn("Your call: new paying families", html)
+
+    def test_a_series_stays_while_one_of_its_events_is_not_enrolled(self):
+        # a named event enrolls that event alone
+        both = {"markets": ["KXMPOXCOUNT-28JAN01-A40", "KXMPOXCOUNT-31JAN01-A40"]}
+        with mock.patch.object(fw, "wave_listed_series", lambda *a: set()):
+            self.assertTrue(fw.enrolled_since("KXMPOXCOUNT", {"markets": both["markets"][:1]}))
+            self.assertFalse(fw.enrolled_since("KXMPOXCOUNT", both))
+            # an item parked before its markets were kept is read by its series
+            self.assertFalse(fw.enrolled_since("KXMPOXCOUNT", {}))
+            self.assertTrue(fw.enrolled_since("KXMXDATACENTERS", {}))
+
+    def test_a_news_stand_down_is_still_enrolled_and_a_block_is_not(self):
+        e = {"markets": [self.ENROLLED["KXMPOXCOUNT"]]}
+        with mock.patch.object(fw, "wave_listed_series", lambda *a: {"KXZQWAVE"}):
+            with mock.patch.object(imm, "named_event_news_out", lambda *a, **k: {"why": "news"}):
+                self.assertFalse(imm.IncentiveMarketMaker._allowed(e["markets"][0]))
+                self.assertTrue(fw.enrolled_since("KXMPOXCOUNT", e))
+            wave = {"markets": ["KXZQWAVE-27-A"]}
+            self.assertTrue(fw.enrolled_since("KXZQWAVE", wave))
+            with mock.patch.object(imm.IncentiveMarketMaker, "_blocked", staticmethod(lambda t: True)):
+                self.assertFalse(fw.enrolled_since("KXMPOXCOUNT", e))
+                self.assertFalse(fw.enrolled_since("KXZQWAVE", wave))
+
+    def test_a_call_that_cannot_be_checked_stays_on_the_list(self):
+        def boom(*a):
+            raise RuntimeError("no file")
+        with mock.patch.object(fw, "enrolled_since", boom):
+            subject, body, _html, logs, _state = self._monday(
+                {"KXMPOXCOUNT": {"title": "mpox", "why": "a one-off", "markets": []}})
+        self.assertTrue(subject.endswith("; YOUR CALL 1"), subject)
+        self.assertIn("- KXMPOXCOUNT: mpox", body)
+        self.assertTrue(any("kept as YOUR CALL" in x for x in logs), logs)
+
+    def test_a_new_familys_item_keeps_a_market_of_each_event_it_is_about(self):
+        prog = {"period_reward": 1000000, "start_date": "2026-12-01T00:00:00Z",
+                "end_date": "2026-12-11T00:00:00Z"}
+        progs = {t: prog for t in ("KXZQMINE-27-A", "KXZQMINE-27-B", "KXZQMINE-28-A",
+                                   "KXZQOTHER-27-A", "KXMPOXCOUNT-28JAN01-A40",
+                                   "KXMPOXCOUNT-31JAN01-A40")}
+        items = fw.gap_items(progs, {}, {"KXZQMINE": 30.0, "KXMPOXCOUNT": 10.0}, set())
+        self.assertEqual(items["new:KXZQMINE"]["markets"], ["KXZQMINE-27-A", "KXZQMINE-28-A"])
+        # the event already enrolled is not what the item asks about
+        self.assertEqual(items["new:KXMPOXCOUNT"]["markets"], ["KXMPOXCOUNT-31JAN01-A40"])
+        state = {}
+        with mock.patch.object(fw, "quote_call", lambda key, it, track: ("YOUR CALL", "no record")):
+            fw.park_new_calls([("new:KXZQMINE", items["new:KXZQMINE"], 0.0)], set(), {}, state,
+                              now_ts=self.NOW)
+        self.assertEqual(state["your_calls"]["KXZQMINE"]["markets"],
+                         ["KXZQMINE-27-A", "KXZQMINE-28-A"])
 
     def test_a_page_that_fails_to_build_sends_the_text(self):
         sent = []

@@ -338,6 +338,17 @@ def gap_fix(ev: str, msg: str) -> str:
     return GAP_FIX_OTHER
 
 
+def not_allowed_markets(series: str, progs: Dict[str, dict]) -> List[str]:
+    """One paying market the bot does not admit from each event of `series`:
+    what a new family's item is about (enrolled_since reads them again)."""
+    out: Dict[str, str] = {}
+    for t in sorted(progs):
+        if (imm.series_of(t) == series and event_key(t) not in out
+                and not imm.IncentiveMarketMaker._allowed(t)):
+            out[event_key(t)] = t
+    return list(out.values())
+
+
 def gap_items(progs: Dict[str, dict], gaps: dict, not_allowed: Dict[str, float],
               baseline: set, starts: Dict[str, dict] = None) -> Dict[str, dict]:
     """What is dark for want of admission or a row, keyed for the alert state:
@@ -364,7 +375,8 @@ def gap_items(progs: Dict[str, dict], gaps: dict, not_allowed: Dict[str, float],
         items[f"new:{s}"] = {
             "est": round(dpd * GAP_CAPTURE, 2),
             "what": f"{s}: newly paying (${dpd:,.0f}/day pool) and not on the allowlist",
-            "fix": "your call: enroll the family, or leave it out"}
+            "fix": "your call: enroll the family, or leave it out",
+            "markets": not_allowed_markets(s, progs)}
         if WEATHER_NAME_RE.search(s):
             # Jack 2026-10-31: "make sure new markets with 'RAIN', 'TEMP',
             # etc are always considered for auto-quoting as part of these
@@ -910,6 +922,44 @@ def drop_info_risk_held(items: Dict[str, dict]) -> List[str]:
     return out
 
 
+# A YOUR CALL ITEM ENROLLED BEFORE MONDAY LEAVES THE LIST (Jack 2026-12-28, of
+# "YOUR CALL 20": "why does mpox, tv cases, mx data centers not quote? I
+# thought those shapes were enrolled"; "Build and land"). An item is parked
+# when its family is first seen and stayed until the Monday list went, so the
+# 12/28 list still asked about KXMPOXCOUNT, KXTBCOUNT, KXCYCLOCOUNT (named
+# events since 12/22) and KXMXDATACENTERS (12/26). Read by EVENT: a named
+# event enrolls that event alone, so a series stays listed while any event it
+# was parked for is not enrolled.
+def enrolled_since(series: str, entry: dict) -> bool:
+    """Does the bot now take the parked YOUR CALL item `entry`: a registry wave
+    lists the series, or every market it was parked for (entry["markets"]) is
+    admitted, or is in an event Jack listed by hand -- which stays enrolled
+    while a news move stands it down. A blocked one is not enrolled."""
+    markets = entry.get("markets") or [f"{series}-X"]
+    bot = imm.IncentiveMarketMaker
+    if any(bot._blocked(t) for t in markets):
+        return False
+    return series in wave_listed_series() or all(
+        _listed_by_hand(event_key(t)) or bot._allowed(t) for t in markets)
+
+
+def open_calls(yc: Dict[str, dict]) -> Tuple[Dict[str, dict], List[str]]:
+    """(the parked YOUR CALL items still Jack's to make, the series enrolled
+    since). One that can't be checked stays on the list."""
+    keep, enrolled = {}, []
+    for s_, e in yc.items():
+        try:
+            done = enrolled_since(s_, e)
+        except Exception as ex:                                 # noqa: BLE001
+            log(f"[WATCH] ! {s_}: enrolled or not is unread ({ex!r}); kept as YOUR CALL")
+            done = False
+        if done:
+            enrolled.append(s_)
+        else:
+            keep[s_] = e
+    return keep, sorted(enrolled)
+
+
 def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
                      now_ts: Optional[float] = None) -> Optional[str]:
     """THE INFO-RISK GATE'S MONDAY LIST (2026-12-03): from 07:00 ET each Monday,
@@ -919,7 +969,10 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
     if not imm_info_risk.weekly_due(state.get("info_risk_weekly_at"), now_ts):
         return None
     per_day = imm_info_risk.pools_per_day(progs)
-    yc = state.get("your_calls") or {}
+    yc, enrolled = open_calls(state.get("your_calls") or {})
+    if enrolled:
+        log(f"[WATCH] YOUR CALL: {len(enrolled)} enrolled since first seen, left off the "
+            f"Monday list: {', '.join(enrolled)}")
     html = None
     if imm.info_risk_gate_on():
         verdicts, keeps = imm_info_risk.load_verdicts(), imm_info_risk.load_keeps()
@@ -940,7 +993,8 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
                 f"{imm.INFO_RISK_OFF_NAME} in {imm.STATUS_DIR}): no series is held out of "
                 f"automatic quoting. Delete the file to turn the gate back on.")
     # THE WEEK'S YOUR CALL ITEMS (P2, 2026-12-03: "What stays yours: YOUR CALL
-    # items come to you as one weekly list"): parked by park_new_calls
+    # items come to you as one weekly list"): parked by park_new_calls, less
+    # the ones enrolled since (open_calls)
     if yc:
         subject += f"; YOUR CALL {len(yc)}"
         body += "\n\n" + your_calls_text(yc, per_day)
@@ -1553,7 +1607,7 @@ def park_new_calls(due: List[Tuple[str, dict, float]], on_trial: set,
         call, why = quote_call(key, it, track)
         if calls_ok and call == "YOUR CALL" and not it.get("always"):
             yc[s_] = {"title": it.get("title") or "", "why": why, "est": it.get("est"),
-                      "at": at}
+                      "at": at, "markets": it.get("markets") or []}
             notes.append(f"{s_}: YOUR CALL, left to the Monday list ({why})")
             continue
         keep.append((key, it, dark))
@@ -2153,7 +2207,7 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
     rstate = state.get("research") or {}
     dark: Dict[str, dict] = {}
     new: Dict[str, dict] = {}
-    for r in (up.get("markets") or {}).values():
+    for t, r in (up.get("markets") or {}).items():
         start = r["info"]["start"]
         if start > horizon or r.get("kind") != "no":
             continue
@@ -2177,10 +2231,10 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
             d["start"] = min(d["start"], start)
             d["whys"][r["why"]] += 1
         elif r.get("why") == "not allowlisted" and s not in baseline and s not in waves:
-            n = new.setdefault(s, {"dpd": 0.0, "start": start, "events": set()})
+            n = new.setdefault(s, {"dpd": 0.0, "start": start, "events": {}})
             n["dpd"] += float(r["info"]["dollars_per_day"])
             n["start"] = min(n["start"], start)
-            n["events"].add(r["event"])
+            n["events"].setdefault(r["event"], t)
     items: Dict[str, dict] = {}
     for s, d in sorted(dark.items()):
         why = d["whys"].most_common(1)[0][0]
@@ -2211,7 +2265,8 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
               "what": (f"{s}: paying from {_fmt_et(n['start'].timestamp())} "
                        f"(${n['dpd']:,.0f}/day pool) and not on the allowlist"),
               "fix": "your call: enroll the family before its programs start, or leave it out",
-              "upcoming_start": n["start"].timestamp()}
+              "upcoming_start": n["start"].timestamp(),
+              "markets": [t for _ev, t in sorted(n["events"].items())]}
         if WEATHER_NAME_RE.search(s):
             it.update(always=True,
                       fix="a weather series no family takes: your call (enroll it into "
