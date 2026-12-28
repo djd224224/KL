@@ -2159,6 +2159,89 @@ class FitTests(unittest.TestCase):
         self.assertEqual(plain.get_content_type(), "multipart/related")
 
 
+class Next7Tests(unittest.TestCase):
+    """Jack 2026-12-28 ("Build all"): "add a 'next 7 days' block. Cover settlements with
+    dollars at risk, test read dates and program end dates"."""
+    NOW = "2026-12-28T12:05:00+00:00"
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        for name, kw in (("log", {}), ("load_event_titles", {"return_value": {"KXRT-A": "A film"}}),
+                         ("family_and_group", {"side_effect": lambda ev: ("Fam", "Group " + ev[2:4])}),
+                         ("review_evidence", {"side_effect": AssertionError("the caller's evidence is used")})):
+            p = mock.patch.object(pf, name, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def rec(self, ev, day, strike):
+        return pf.imm_next7.market_record({
+            "event_ticker": ev, "title": "m", "close_time": f"2026-12-{day}T20:00:00Z",
+            "strike_type": "greater", "floor_strike": strike})
+
+    def pf_dict(self):
+        return {"open_positions": {"KXRT-A-50": {"pos": 100.0, "cost": 40.0}, "KXRT-A-60": {"pos": -100.0, "cost": 30.0},
+                                   "KXZZ-B-1": {"pos": 10.0, "cost": 5.0}},
+                "settle_inputs": {"now": pf.imm_next7.parse_ts(self.NOW),
+                                  "lasts": {"KXRT-A-50": 0.7, "KXRT-A-60": 0.5, "KXZZ-B-1": 0.5},
+                                  "refunds": {"KXRT-A": 90.0},
+                                  "when": {"KXRT-A-50": self.rec("KXRT-A", 29, 50), "KXRT-A-60": self.rec("KXRT-A", 29, 60),
+                                           "KXZZ-B-1": self.rec("KXZZ-B", 30, 1)}}}
+
+    REVIEW = {"next7": {"programs": {"at": 1798462380.0, "on": "2026-12-27", "listed": 3, "last_end": "2026-12-31",
+                                     "days": [{"day": "2026-12-31", "markets": 2, "usd": 7.0, "rolling": 0.0,
+                                               "families": [["Elections", 7.0]]}]},
+                        "dates": [{"day": "2026-12-30", "kind": "test", "id": "ls", "what": "The longshot trial"}]}}
+
+    def block(self, review=("2026-12-27", REVIEW), **kw):
+        return pf.next7_block(dict(self.pf_dict(), **kw), "2026-12-28", review=review)
+
+    def test_the_whole_account_less_kalshis_own_refund(self):
+        n7 = self.block()
+        s = n7["settle"]
+        # 100 YES at 70c and 100 NO at 50c are worth $120, $90 of it returned whatever happens
+        self.assertEqual([(d["day"], d["worth"], d["risk"]) for d in s["days"]],
+                         [("2026-12-29", 30.0, 30.0), ("2026-12-30", 5.0, 5.0)])
+        self.assertEqual(s["days"][0]["rows"][0]["top"], "A film")
+        text = "\n".join(pf.imm_next7.text(n7) + [pf.next7_source(n7)])
+        self.assertIn("$35 at risk on 3 markets that settle by Sun 1/3, of $35 they are worth now.", text)
+        self.assertIn("Thu 12/31: the last program of 2 markets that earned a modelled $7 on Sun 12/27", text)
+        self.assertIn("Test ends: The longshot trial (ls)", text)
+        self.assertIn("Programs and dates: the Sun 12/27 daily review.", text)
+
+    def test_a_part_that_cannot_be_read_says_so_and_leaves_the_others(self):
+        text = "\n".join(pf.imm_next7.text(self.block(settle_inputs=None)))
+        self.assertIn("Settlements not read: KeyError", text)
+        self.assertIn("The longshot trial", text)
+        for review, why in ((("2026-12-27", {}), "the 2026-12-27 review did not collect them"),
+                            (("2026-12-27", {"next7": {"error": "boom"}}), "boom"),
+                            ((None, {}), "no daily review evidence from the last")):
+            text = "\n".join(pf.imm_next7.text(self.block(review=review)))
+            self.assertIn("Program ends not read: " + why, text)
+            self.assertIn("  not read: " + why, text)
+            self.assertIn("$35 at risk", text)
+
+    def test_the_block_sits_before_the_movers_and_folds(self):
+        p = dict(self.pf_dict(), today="2026-12-28", rows=[_row("KXRT-A", value_d=1.0, value_now=5.0)], first_run=False,
+                 prior={"equity_kalshi": 23000.0}, equity_kalshi=22500.0, cash=10000.0,
+                 kalshi_positions_value=12500.0, equity=22900.0, positions_value=12900.0)
+        n7 = self.block()
+        _s, text, page = pf.build_email(p, [], True, None, next7=n7)[:3]
+        for body in (text, page):
+            self.assertLess(body.index("The next 7 days"), body.index("Biggest movers"))
+        self.assertIn("Group RT: A film</td>", page)
+        brief = pf.build_email(p, [], True, None, next7=n7, fold=("next7",))[2]
+        self.assertIn("mostly Group RT: A film", brief)
+        self.assertNotIn("Group RT: A film</td>", brief)
+        self.assertNotIn("The next 7 days", pf.build_email(p, [], True, None)[2])
+        self.assertIn("next7", [k for k, _w in pf.FOLDS])
+        # the settlements fold is one of the budget's (a day long enough for it to save bytes)
+        n7["settle"]["days"][0]["rows"] = [dict(n7["settle"]["days"][0]["rows"][0], risk=200.0)] * 4
+        full = pf.fit_email(p, [], True, None, budget=10, next7=n7)
+        self.assertIn("mostly Group RT: A film", full[2])
+        self.assertIn("Group RT: A film</td>", full[3])
+
+
 class AdviceMonthTests(unittest.TestCase):
     """Jack 2026-10-25: "Make sure shrink/double down decisions are also
     contemplating 30D of data not just 7"."""

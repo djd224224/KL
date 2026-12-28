@@ -63,6 +63,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import imm_next7  # noqa: E402
 import imm_review as rv  # noqa: E402
 import md_report_email as mdr  # noqa: E402
 
@@ -1720,6 +1721,27 @@ def cheap_counts(ev: dict) -> Tuple[int, int, int]:
     return len(ca.get("new") or []), int(rv._f(ca.get("n_waiting"))), len(ca.get("out_new") or [])
 
 
+def render_next7(ctx: dict) -> str:
+    """The next 7 days (evidence section 1d, imm_next7.py; Jack 2026-12-28): what
+    settles in the bot's book with the dollars at risk, the programs that end, the
+    dated tests and re-checks. Mechanical, from evidence.json. Nothing when the
+    section was not collected."""
+    n7 = (ctx.get("ev") or {}).get("next7")
+    if n7 is None:
+        return ""
+    head = _h2("The next 7 days")
+    if n7.get("error"):
+        return head + _card(f'<span style="color:{AMBER}">Not built ({esc(n7["error"])}).</span>', AMBER)
+    return head + _card(imm_next7.html(n7, brief=bool(ctx.get("fold_next7")), muted=MUTED, line=LINE, zebra=ZEBRA))
+
+
+def next7_text(ctx: dict) -> List[str]:
+    n7 = (ctx.get("ev") or {}).get("next7")
+    if n7 is None:
+        return []
+    return ["", "THE NEXT 7 DAYS"] + ([f"Not built ({n7['error']})."] if n7.get("error") else imm_next7.text(n7))
+
+
 def render_cheap(ctx: dict) -> str:
     """The cheap-side books' far-dated series for Jack's OK (evidence section
     6d; Jack 2026-12-06: "bring 'cheap book suggestions for you to approve'
@@ -1996,7 +2018,8 @@ def render_since_live(sl: dict) -> str:
 # measured in UTF-8 bytes against EMAIL_BUDGET and folds, in this order, until
 # it fits -- the parts a phone read needs least first, each folded part whole in
 # the attached full review:
-#   1. the strategy card's family and hour tables (also in the evidence pack, 1b)
+#   1. the strategy card's family and hour tables (also in the evidence pack, 1b),
+#      then the next 7 days' settlements, to one row a day (1d)
 #   2. the green health checks, as one chip
 #   3. the found-today rows already shipped, fixed or closed
 #   4. the edge-watch table, as one line
@@ -2097,6 +2120,14 @@ def _fold_books(ctx: dict) -> bool:
     return _fold(ctx, "books", "the strategy card's family and hour tables")
 
 
+def _fold_next7(ctx: dict) -> bool:
+    days = (((ctx.get("ev") or {}).get("next7") or {}).get("settle") or {}).get("days")
+    if ctx.get("fold_next7") or not days:
+        return False
+    ctx["fold_next7"] = True
+    return _fold(ctx, "next7", "the next 7 days' settlements, to one row a day")
+
+
 def _fold_health(ctx: dict) -> bool:
     greens = sum(1 for _t, c in health_checks(ctx.get("ev") or {}) if c == "green")
     if ctx.get("fold_health") or greens < 2:
@@ -2174,12 +2205,14 @@ def fold_steps(ctx: dict, fallback: bool):
         for _ in range(len(evidence_sections(ctx))):
             yield _fold_evidence
         yield _fold_books
+        yield _fold_next7
         yield _fold_health
         yield _fold_edge
         yield _fold_changes
         yield _fold_northstar
         return
     yield _fold_books
+    yield _fold_next7
     yield _fold_health
     yield _fold_found
     yield _fold_edge
@@ -2250,6 +2283,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
         a(render_northstar(ctx, fallback=True))   # deterministic: the firm against its milestone (section 0b)
         a(render_cheap(ctx))          # deterministic: the cheap-side series for your OK (section 6d)
+        a(render_next7(ctx))          # deterministic: what settles, ends and comes due (section 1d)
         a(render_books(ctx))          # deterministic: the collector's partition of the day
         a(render_changes(ctx))        # deterministic: the readouts stand without the analysis
     else:
@@ -2290,6 +2324,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         # 2026-12-06: "bring 'cheap book suggestions for you to approve' into the daily review
         # email so its centralized"): their own block, never one of the 3 cards
         a(render_cheap(ctx))
+        # 2. the next 7 days: settlements, program ends, dated tests (evidence section 1d; Jack
+        # 2026-12-28)
+        a(render_next7(ctx))
         # 2. every strategy, then every family, then the hours (evidence section 1b; Jack
         # 2026-11-29: "it should ideally capture the entire IMM bot")
         a(render_books(ctx))
@@ -2440,6 +2477,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
         L += flag_text(ctx, fallback=True)
         L += northstar_text(ctx, fallback=True)
         L += cheap_text(ctx)
+        L += next7_text(ctx)
         L += books_text(ctx)
     else:
         if ctx["verdict"]:
@@ -2457,6 +2495,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
         if not ctx["decisions"]:
             L.append("Nothing today.")
         L += cheap_text(ctx)
+        L += next7_text(ctx)
         L += books_text(ctx)
         crs = ctx.get("change_rows") or []
         if crs:

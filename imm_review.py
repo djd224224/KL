@@ -14398,6 +14398,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # counts it reads; IMM_REVIEW_NORTHSTAR=0 turns it off
     if want("northstar") and os.environ.get("IMM_REVIEW_NORTHSTAR", "1") != "0":
         ev["northstar"] = _section("northstar", sec_northstar, day, ev)
+    # 1d. the next 7 days (Jack 2026-12-28): settlements with the dollars at risk, program ends, dated
+    # tests and re-checks; after 1c and 0b, whose dates it reads; IMM_REVIEW_NEXT7=0 turns it off
+    if want("next7") and os.environ.get("IMM_REVIEW_NEXT7", "1") != "0":
+        ev["next7"] = _section("next7", sec_next7, day, ev)
     if want("self"):          # last: it reads the other sections' times and the ledger
         ev["self"] = _section("self", sec_self, day, ev)
     ev["secs"] = round(time.time() - t0, 1)
@@ -15303,6 +15307,170 @@ def _ev_moat(ev: dict, a) -> None:
                 a("- A failed or late backup leaves the moat on one unbacked disk: raise it as P1 (kind ops).")
 
 
+# ---------------------------------------------------------------------------
+# 1d. The next 7 days (imm_next7.py; Jack 2026-12-28)
+# ---------------------------------------------------------------------------
+# What settles in the bot's book with the dollars at risk, the reward programs that end and the
+# dated tests and re-checks, for the 7 ET days after the review day. The email prints the block as
+# it is (send_imm_review.render_next7); the portfolio digest takes the programs and the dates from it.
+NEXT7_READS = 120              # at most this many /markets reads of 50 tickers (the book took 45 on 12/28)
+
+
+def next7_dates_path() -> str:
+    return os.path.join(MOAT_DIR, "market_dates.json")
+
+
+def _next7_records(tickers: Iterable[str], get=None) -> Tuple[Dict[str, dict], dict]:
+    """({ticker: imm_next7.market_record}, how the read went): one /markets read per 50
+    tickers, two failed in a row end the reads. A market not read keeps the last run's
+    record: Kalshi's Thursday closure, 03:00-05:00 ET, covers the 04:30 collect."""
+    import imm_next7
+    get = get or _kalshi_get
+    want = sorted(set(tickers))
+    out: Dict[str, dict] = {}
+    info: dict = {"reads": 0}
+    fails = 0
+    for i in range(0, len(want), 50):
+        if fails >= 2 or info["reads"] >= NEXT7_READS:
+            break
+        chunk = want[i:i + 50]
+        info["reads"] += 1
+        try:
+            js = get("/markets", {"tickers": ",".join(chunk), "limit": len(chunk)}) or {}
+        except Exception as e:                 # noqa: BLE001 -- a read, reported in the block
+            fails += 1
+            info["error"] = f"{type(e).__name__}: {e}"[:200]
+            continue
+        fails = 0
+        mine = set(chunk)
+        out.update({m["ticker"]: imm_next7.market_record(m) for m in js.get("markets") or []
+                    if m.get("ticker") in mine})
+    kept = {}
+    if len(out) < len(want):
+        old = _load_json(next7_dates_path(), {}) or {}
+        kept = {t: old[t] for t in want if t not in out and isinstance(old.get(t), dict)}
+    info["kept"] = len(kept)
+    if out:
+        _write_json(next7_dates_path(), {**kept, **out})
+    return {**kept, **out}, info
+
+
+def _next7_programs(day: date) -> dict:
+    """When Kalshi's program list stops, and by the ET day of its last listed program what
+    the markets that earned on the review day earned then (MODELLED)."""
+    import imm_next7
+    e_day = et_bounds(day)[1]
+    blob = load_archive(day.isoformat())
+    earned = {t: _f(v.get("rew")) for t, v in market_rows(blob) if _f(v.get("rew")) > 0} if blob else {}
+    last, listed = 0.0, 0
+    periods: Dict[str, list] = {}
+
+    def on_record(t: str, rec: dict) -> None:
+        nonlocal last, listed
+        ps = [(a, b) for a, b, _usd_ in program_periods(rec)]
+        end = max((b for _a, b in ps), default=0.0)
+        if end > e_day:
+            listed += 1
+            last = max(last, end)
+        if ps and t in earned:
+            periods.setdefault(t, []).extend(ps)
+    try:
+        at = os.path.getmtime(programs_path())
+        stream_programs(programs_path(), on_record)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    days: Dict[str, dict] = {}
+    for t, ps in periods.items():
+        p = event_program(e_day, {t: ps})
+        if p["end"] <= e_day:
+            continue
+        d = days.setdefault(imm_next7.et_day(p["end"]), {"markets": 0, "usd": 0.0, "rolling": 0.0,
+                                                         "fam": defaultdict(float)})
+        d["markets"] += 1
+        d["usd"] += earned[t]
+        d["rolling"] += earned[t] if p["rolling"] else 0.0
+        d["fam"][family_of(series_of(t))[0]] += earned[t]
+    return {"at": at, "on": day.isoformat(), "listed": listed, "last_end": imm_next7.et_day(last) if listed else None,
+            "earned": round(sum(earned.values()), 2), "earned_markets": len(earned),
+            "days": [{"day": k, "markets": d["markets"], "usd": round(d["usd"], 2), "rolling": round(d["rolling"], 2),
+                      "families": [[f, round(v, 2)] for f, v in sorted(d["fam"].items(), key=lambda x: -x[1])[:3]]}
+                     for k, d in sorted(days.items())]}
+
+
+def _next7_dates(ev: dict, lo: str, hi: str) -> List[dict]:
+    """The dated tests (section 1c), incident rules' next tests (section 0b) and open
+    re-checks (the ledger) in the window."""
+    import imm_next7
+    rows = [{"day": imm_next7.et_day(t["until"]), "kind": "test", "id": t.get("key"), "what": t.get("label")}
+            for t in (ev.get("tests") or {}).get("tests") or [] if t.get("until")]
+    rows += [{"day": _iso_day(r.get("next_test")), "kind": "rule", "id": r.get("id"),
+              "what": r.get("next_test_what") or r.get("title")}
+             for r in ((ev.get("northstar") or {}).get("rules") or {}).get("rows") or [] if r.get("next_test")]
+    rows += [{"day": _iso_day(it.get("recheck_on")), "kind": "recheck", "id": iid, "what": it.get("title")}
+             for iid, it in ledger_state().items() if it.get("recheck_on") and it.get("status") not in TERMINAL]
+    return imm_next7.dates_in([{**r, "what": imm_next7.plain(r["what"])} for r in rows], lo, hi)
+
+
+def sec_next7(day: date, ev: dict, now: Optional[float] = None, get=None) -> dict:
+    """1d: {"from", "to", "settle": imm_next7.settlements of the bot's newest position
+    snapshot, "programs", "dates"}; a part that fails says so and leaves the others."""
+    import imm_next7
+    import imm_quoted_windows as qw
+    now = time.time() if now is None else now
+    lo, hi = imm_next7.window((day + timedelta(days=1)).isoformat())
+
+    def settle() -> dict:
+        snap, at = qw.latest_snapshot(STATUS_DIR, now)
+        if not snap:
+            raise ValueError("no position snapshot in the last 2 days")
+        pos = {}
+        for t, r in snap.items():
+            n, avg = _f(r.get("pos")), _f(r.get("avg_cents"))
+            px = qw._fn(r.get("last_cents"))
+            px = qw._fn(r.get("mark_cents")) if px is None else px
+            if n:
+                pos[t] = {"pos": n, "px": None if px is None else px / 100.0,
+                          "paid": abs(n) * (avg if n > 0 else 100.0 - avg) / 100.0}
+        recs, info = _next7_records(pos, get=get)
+        titles = _load_json(os.path.join(CACHE_DIR, "event_titles.json"), {}) or {}
+        s = imm_next7.settlements(pos, recs, now, lo, lambda e: imm_next7.group_name(family_of(series_of(e))),
+                                  lambda e, m: imm_next7.plain(titles.get(e) or m or e))
+        return {**s, "at": at, "kept": info["kept"], "reads": info["reads"], "read_error": info.get("error")}
+
+    out: dict = {"from": lo, "to": hi}
+    for key, fn in (("settle", settle), ("programs", lambda: _next7_programs(day)),
+                    ("dates", lambda: _next7_dates(ev, lo, hi))):
+        try:
+            out[key] = fn()
+        except Exception as e:                 # noqa: BLE001 -- a part of the block, reported in it
+            err = f"{type(e).__name__}: {e}"[:200]
+            out.update({"dates": [], "dates_error": err} if key == "dates" else {key: {"error": err}})
+    return out
+
+
+def _ev_next7(ev: dict, a) -> None:
+    n7 = ev.get("next7")
+    if n7 is None:
+        return
+    import imm_next7
+    a("\n## 1d. The next 7 days: what settles, which programs end, which tests and re-checks come due")
+    if n7.get("error"):
+        a(f"FAILED: {n7['error']} -- a finding of kind review.")
+        return
+    a("Jack 2026-12-28, of: \"add a 'next 7 days' block. Cover settlements with dollars at risk, test read dates and "
+      "program end dates\": \"Build all\". The email prints this block as it is, so don't repeat it in review.md; "
+      "raise a finding only for something here that needs a decision before its day. The bot's own book at the last "
+      "trade [M]; the at-risk rule and its limits are in imm_next7.py's module doc.")
+    a("```")
+    for x in imm_next7.text(n7):
+        a(x)
+    a("```")
+    s = n7.get("settle") or {}
+    if s.get("read_error"):
+        a(f"Market dates: {s.get('reads')} reads, the last error {s['read_error']}; {s.get('kept')} kept from the "
+          "last run.")
+
+
 # The pack's sections in order. render_evidence_parts runs each on its own,
 # so a section that raises leaves a FAILED TO RENDER line under its name and
 # the rest of the pack renders (11/27: one missing key in section 9 left
@@ -15313,6 +15481,7 @@ EV_SECTIONS = (
     ("1. Scorecard", _ev_scorecard),
     ("1b. Every strategy", _ev_books),
     ("1c. Running tests", _ev_tests),
+    ("1d. The next 7 days", _ev_next7),
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
     ("2c. Exit book priced", _ev_exit_value),

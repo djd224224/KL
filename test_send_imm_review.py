@@ -303,6 +303,51 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(sr._teaser(""), "")
 
 
+class Next7Tests(unittest.TestCase):
+    """The next 7 days in the review (Jack 2026-12-28, "Build all"): the evidence's section 1d
+    as it is, one row a day once folded, on the page, the fallback and the text part."""
+    ROW = {"group": "Rain", "events": 1, "markets": 2, "worth": 300.0, "risk": 200.0, "top": "Rain in Austin?"}
+    N7 = {"from": "2026-11-25", "to": "2026-12-01", "programs": {"error": "x"}, "dates": [
+              {"day": "2026-11-26", "kind": "recheck", "id": "R-1", "what": "Look again"}],
+          "settle": {"to": "2026-12-01", "markets": 2, "worth": 300.0, "risk": 200.0,
+                     "late": {"markets": 0, "worth": 0.0}, "unread": {"markets": 0, "worth": 0.0},
+                     "days": [{"day": "2026-11-26", "markets": 2, "events": 1, "worth": 300.0, "risk": 200.0,
+                               "rows": [ROW]}]}}
+
+    def test_the_block_whole_folded_failed_and_absent(self):
+        ctx = {"ev": {"next7": self.N7}}
+        page = sr.render_next7(ctx)
+        self.assertIn("$200 at risk on 2 markets that settle by Tue 12/1, of $300 they are worth now.", page)
+        self.assertIn("Rain: Rain in Austin?</td>", page)
+        self.assertIn("Re-check: Look again (R-1)", page)
+        self.assertTrue(sr._fold_next7(ctx))
+        self.assertFalse(sr._fold_next7(ctx))                  # once
+        brief = sr.render_next7(ctx)
+        self.assertIn("mostly Rain: Rain in Austin?", brief)
+        self.assertNotIn("Rain: Rain in Austin?</td>", brief)
+        self.assertIn("Re-check: Look again (R-1)", brief)      # dates never fold
+        self.assertIn("    $200 of $300  Rain: Rain in Austin?", "\n".join(sr.next7_text(ctx)))
+        for n7, words in (({"error": "boom"}, "Not built (boom)."), (None, "")):
+            ctx = {"ev": {"next7": n7}}
+            self.assertFalse(sr._fold_next7(ctx))
+            self.assertIn(words, sr.render_next7(ctx))
+            self.assertIn(words, "\n".join(sr.next7_text(ctx)))
+        self.assertEqual((sr.render_next7({"ev": {}}), sr.next7_text({"ev": {}})), ("", []))
+
+    def test_both_pages_and_both_fold_orders_have_it(self):
+        b = BudgetTests()
+        b.setUp()
+        self.addCleanup(b.tearDown)
+        b._review(kb=1.0)
+        ctx = sr.load_ctx(DAY)
+        ctx["ev"]["next7"] = self.N7
+        for why in ("", "the review run failed"):
+            page, full = sr.fit_page(dict(ctx), why)
+            self.assertIn("The next 7 days", page)
+            self.assertIn("Rain: Rain in Austin?</td>", full)
+        self.assertIn("THE NEXT 7 DAYS", sr.render_text(ctx))
+
+
 class WaitingListTests(unittest.TestCase):
     """The list's rows, order and words (Jack 2026-12-28: "Sort by deadline, then dollars, and
     match the subject count"), on ledgers built here."""

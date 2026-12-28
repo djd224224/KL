@@ -35,7 +35,8 @@ with the dashboard's yesterday / 7-day / 30-day figures; its PICK-OFF WINDOW
 flag goes onto this subject, and its risk block (risk_text / risk_html) is
 the one placed under the chart. Right under the risk block goes its Live A/B
 tests block (ab_text / ab_html, since 2026-11-05; imm_live_tests: one card
-per randomized test running, kill PF_LIVE_TESTS=0). A failed section is one
+per randomized test running, kill PF_LIVE_TESTS=0). Then the next 7 days
+(next7_block, since 2026-12-28, kill PF_NEXT7=0). A failed section is one
 line saying so, never a held email. Kill: PF_IMM_SECTION=0 or --no-imm.
 
 Day P&L per event (since 2026-09-29, replay_day): every fill and settlement
@@ -136,6 +137,7 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 import pytz  # noqa: E402
 from crypto_touch_mm import build_client, log  # noqa: E402
 import imm_dashboard as dash  # noqa: E402  (family_of: stdlib-only import)
+import imm_next7  # noqa: E402
 
 ET = pytz.timezone("US/Eastern")
 KL_DIR = r"C:\Users\jackd\Documents\KL"
@@ -801,8 +803,8 @@ def replay_day(start, fills, settlements, end, ev_of, flows=None):
 
 def fetch_market_info(client, tickers):
     """ticker -> {"event": ..., "yes_bid": $, "yes_ask": $, "last": $,
-    "shard": exchange_index} in chunks. Missing tickers just aren't in the
-    result."""
+    "shard": exchange_index, "when": imm_next7's record} in chunks. Missing
+    tickers just aren't in the result."""
     info = {}
     tickers = sorted(set(tickers))
     for i in range(0, len(tickers), 50):
@@ -819,6 +821,7 @@ def fetch_market_info(client, tickers):
                 "yes_ask": _f(m.get("yes_ask_dollars")),
                 "last": _f(m.get("last_price_dollars")),
                 "shard": m.get("exchange_index"),
+                "when": imm_next7.market_record(m),      # its dates and strike (next7_block)
             }
     return info
 
@@ -1482,7 +1485,54 @@ def build_portfolio(now_utc: datetime, prior_before: str = None, with_unpaid: bo
                                for tk, rec in mkt_pos.items()},
             "event_exposure": {ev: e["exposure"] for ev, e in ev_roll.items()
                                if e.get("exposure") is not None},
+            # what next7_block reads beside open_positions
+            "settle_inputs": {"now": now_utc.timestamp(), "lasts": lasts, "refunds": refunds,
+                              "when": {tk: m["when"] for tk, m in mark_info.items() if m.get("when")}},
             "first_run": prior is None}
+
+
+# ----------------------------------------------------------------------------
+# The next 7 days (Jack 2026-12-28: "add a 'next 7 days' block. Cover
+# settlements with dollars at risk, test read dates and program end dates")
+# ----------------------------------------------------------------------------
+# imm_next7 has the date and at-risk rules and the words. The settlements are
+# the whole account's, off this run's own market read; the program ends and the
+# dated tests and re-checks come from the daily review's evidence (section 1d).
+NEXT7_ENABLED = os.environ.get("PF_NEXT7", "1") != "0"
+
+
+def next7_block(pf: dict, today_str: str, review=None) -> dict:
+    """What imm_next7 prints for the 7 ET days from today, plus "review": the ET
+    day of the evidence the programs and dates come from. `review`:
+    review_evidence's (day, evidence), read here when None."""
+    lo, hi = imm_next7.window(today_str)
+    out = {"from": lo, "to": hi}
+    x = pf.get("settle_inputs") or {}
+    titles = load_event_titles()
+    try:
+        out["settle"] = imm_next7.settlements(
+            {tk: {"pos": p["pos"], "paid": p["cost"], "px": (x.get("lasts") or {}).get(tk)}
+             for tk, p in pf["open_positions"].items()},
+            x["when"], x["now"], lo, lambda ev: imm_next7.group_name(family_and_group(ev)),
+            lambda ev, m: titles.get(ev) or imm_next7.plain(m or ev), floors=x["refunds"])
+    except Exception as e:                        # the programs and dates still print
+        out["settle"] = {"error": f"{type(e).__name__}: {e}"[:200]}
+        log(f"! next 7 days, settlements: {e!r}")
+    day, ev = review if review is not None else review_evidence(today_str)
+    n7 = (ev or {}).get("next7") or {}
+    why = n7.get("error") or (None if n7 else "no daily review evidence from the last "
+                              f"{ADVICE_DD_EV_DAYS} days" if day is None
+                              else f"the {day} review did not collect them")
+    out.update(review=day, programs={"error": why} if why else n7.get("programs"),
+               dates=n7.get("dates") or [], dates_error=why or n7.get("dates_error"))
+    return out
+
+
+def next7_source(n7: dict) -> str:
+    """The line that says whose book and whose dates these are."""
+    return ("Settlements: the whole account at Kalshi's last trades, this morning's read. "
+            + (f"Programs and dates: the {imm_next7.day_label(n7['review'])} daily review."
+               if n7.get("review") else "Programs and dates: no daily review to read."))
 
 
 # ----------------------------------------------------------------------------
@@ -2203,7 +2253,7 @@ def load_event_titles(dash_html: str = IMM_DASH_HTML) -> dict:
         if isinstance(js, dict):
             for k, v in js.items():
                 if isinstance(v, str) and v.strip() and k not in out:
-                    out[k] = _ascii(v)
+                    out[k] = imm_next7.plain(v)     # as _ascii, a curly apostrophe kept
     return out
 
 
@@ -3554,6 +3604,7 @@ EMAIL_BUDGET = int(os.environ.get("PF_EMAIL_BUDGET", "95000"))
 FOLDS = (
     ("lines", "Every line, down to each family's totals"),
     ("days", "the daily P&L table past its last 7 days"),
+    ("next7", "the next 7 days' settlements, to one row a day"),
     ("events", "the event rows of the biggest movers"),
     ("movers", "the biggest movers past the top 10 families"),
     ("all_lines", "Every line's family totals"),
@@ -3630,14 +3681,15 @@ def full_attachment(today: str, page: str, chart_png=None):
 
 
 def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=None,
-                fold=(), over: bool = False):
+                fold=(), over: bool = False, next7=None):
     """(subject, text, html). `imm` is imm_section()'s result: the IMM bot's
     section goes after the movers table, and its PICK-OFF flag onto the
     subject; None leaves the email as it was before 2026-10-02. `advice` is
     imm_advice()'s result (or {"error": why}): the What-to-do block, under
     the day change; None leaves it out. `imm_events` is imm_book_events():
     the day-by-bot block under the day change; None leaves it out. `fold`:
-    the FOLDS keys the html leaves to the attached digest (fit_email)."""
+    the FOLDS keys the html leaves to the attached digest (fit_email).
+    `next7` is next7_block()'s: before the movers; None leaves it out."""
     today = pf["today"]
     # The "Settled since yesterday, by series" table is gone (Jack
     # 2026-09-29: "remove 'Settled since yesterday, by series'"); settled
@@ -3804,6 +3856,9 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     if imm and imm.get("ab_text"):
         lines.append("")
         lines.append(imm["ab_text"])
+    # what settles, ends and comes due (Jack 2026-12-28)
+    if next7:
+        lines += ["", "The next 7 days:"] + imm_next7.text(next7) + [next7_source(next7)]
     lines.append("")
     lines.append(f"Biggest movers since yesterday, by family / event, grouped "
                  f"as on the IMM dashboard (settled + unrealized at {at}; top {len(movers)} of "
@@ -3944,6 +3999,12 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     # the live A/B tests right after the risk controls (Jack 2026-11-05)
     if imm and imm.get("ab_html"):
         h.append(imm["ab_html"])
+    # what settles, ends and comes due (Jack 2026-12-28)
+    if next7:
+        h.append(f'<div style="font-size:15px;font-weight:600;margin:16px 0 4px">The next 7 days</div>'
+                 f'<div style="max-width:760px">{imm_next7.html(next7, brief="next7" in fold)}'
+                 f'<div style="color:{C_MUTED};font-size:12px;margin-top:6px">'
+                 f'{_esc(next7_source(next7))}</div></div>')
 
     h.append(f'<div style="font-size:15px;font-weight:600;margin:16px 0 4px">'
              f'Biggest movers since yesterday, by family / event'
@@ -4212,8 +4273,15 @@ def main(argv=None) -> int:
         except Exception as e:                    # never holds the email
             log(f"! day by bot unavailable: {e!r}")
 
+    next7 = None
+    if NEXT7_ENABLED:
+        try:
+            next7 = next7_block(pf, today_str)
+        except Exception as e:                    # never holds the email
+            log(f"! next 7 days unavailable: {e!r}")
+
     subject, text, html, full = fit_email(pf, history_preview, chart_ok, imm, advice=advice,
-                                          imm_events=imm_events)
+                                          imm_events=imm_events, next7=next7)
     if not (args.test or args.dry_run):
         try:        # the IMM dashboard's account card shows each morning's day
             record_day_by_bot(today_str, account_summary(pf, day_split(pf, imm_events)))

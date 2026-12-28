@@ -8707,6 +8707,105 @@ class LosersAheadTests(Base):
         self.assertIn("IMM_REVIEW_LOSERS_AHEAD=0", "\n".join(L))
 
 
+class Next7Tests(Base):
+    """1d. The next 7 days (Jack 2026-12-28: "add a 'next 7 days' block. Cover settlements with
+    dollars at risk, test read dates and program end dates"; "Build all")."""
+
+    def setUp(self):
+        super().setUp()
+        self.end = rv.et_bounds(DAY)[1]
+        self.now = self.end + 4.5 * 3600
+        self.calls = []
+        utc = datetime.fromtimestamp(self.now, timezone.utc)
+        self.jsonl(f"marks_{utc:%Y-%m-%d}.jsonl", [
+            {"ts": self.iso(4.4), "ticker": t, "pos": q, "avg_cents": avg, "last_cents": last, "mark_cents": mark}
+            for t, q, avg, last, mark in (("KXRTA-X-50", 100, 40.0, 70.0, 65.0), ("KXRTB-Y-1", -10, 90.0, None, 80.0),
+                                          ("KXRTC-Z-1", 50, 99.0, 98.0, 98.0))])
+
+    def iso(self, h):
+        return datetime.fromtimestamp(self.end + h * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def get(self, path, params):
+        self.calls.append((path, params["tickers"]))
+        when = {"KXRTA-X-50": 30, "KXRTB-Y-1": 60, "KXRTC-Z-1": 60}
+        return {"markets": [{"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "title": "T " + t,
+                             "close_time": self.iso(when[t])} for t in params["tickers"].split(",")]}
+
+    def programs(self):
+        def prog(*pers):
+            return {"periods": [[self.iso(a), self.iso(b), False] for a, b in pers], "reward": 10000}
+        self.write("reward_programs.json", json.dumps({
+            "KXRTA-X-50": prog((-24, 0), (0, 24), (24, 48), (48, 72)), "KXRTB-Y-1": prog((-24, 48)),
+            "KXRTC-Z-1": prog((-24, -1)), "KXNOTOURS-1-1": prog((0, 24 * 9))}))
+        F = {k: 0 for k in rv.DAY_FIELDS}
+        self.archive(DAY, {t: [dict(F, rew=v)[k] for k in rv.DAY_FIELDS]
+                           for t, v in (("KXRTA-X-50", 8), ("KXRTB-Y-1", 2), ("KXRTC-Z-1", 1), ("KXGONE-1-1", 4))})
+
+    def test_settlements_programs_and_dates(self):
+        self.programs()
+        d1, d2 = ((DAY + timedelta(days=n)).isoformat() for n in (2, 3))
+        ev = {"tests": {"tests": [{"key": "nights", "label": "Nights pilot", "until": self.end + 47 * 3600},
+                                  {"key": "open", "label": "No end"}]},
+              "northstar": {"rules": {"rows": [{"id": "INC-1", "title": "a rule", "next_test": d2}]}}}
+        led = {"R-1": {"title": "look again", "recheck_on": d1, "status": "proposed"},
+               "R-2": {"title": "done", "recheck_on": d1, "status": "rejected"}}
+        with mock.patch.object(rv, "ledger_state", return_value=led):
+            n7 = rv.sec_next7(DAY, ev, now=self.now, get=self.get)
+        self.assertEqual((n7["from"], n7["to"]), ((DAY + timedelta(days=1)).isoformat(),
+                                                  (DAY + timedelta(days=7)).isoformat()))
+        s = n7["settle"]
+        self.assertEqual(self.calls, [("/markets", "KXRTA-X-50,KXRTB-Y-1,KXRTC-Z-1")])
+        # 100 YES at 70c; 10 NO at a mark of 80c, no last trade; 50 YES at 98c: as good as decided
+        self.assertEqual([(d["day"], d["markets"], d["worth"], d["risk"]) for d in s["days"]],
+                         [(d1, 1, 70.0, 70.0), (d2, 2, 51.0, 2.0)])
+        p = n7["programs"]
+        self.assertEqual((p["listed"], p["last_end"], p["earned"], p["earned_markets"]),
+                         (3, (DAY + timedelta(days=9)).isoformat(), 15.0, 4))
+        self.assertEqual([(d["day"], d["markets"], d["usd"], d["rolling"]) for d in p["days"]],
+                         [(d1, 1, 2.0, 0.0), (d2, 1, 8.0, 8.0)])
+        self.assertEqual([(r["day"], r["kind"], r["id"]) for r in n7["dates"]],
+                         [(d1, "test", "nights"), (d1, "recheck", "R-1"), (d2, "rule", "INC-1")])
+        L = []
+        rv._ev_next7({"next7": n7}, L.append)
+        md = "\n".join(L)
+        md.encode("cp1252")
+        self.assertIn("## 1d. The next 7 days", md)
+        self.assertIn("$72 at risk on 3 markets", md)
+        self.assertNotIn("Market dates:", md)
+
+    def test_a_failed_read_keeps_the_last_runs_dates(self):
+        # Kalshi's Thursday closure covers the 04:30 collect
+        rv.sec_next7(DAY, {}, now=self.now, get=self.get)
+        down = mock.Mock(side_effect=OSError("closed"))
+        with mock.patch.object(rv, "ledger_state", return_value={}):
+            n7 = rv.sec_next7(DAY, {}, now=self.now, get=down)
+        s = n7["settle"]
+        self.assertEqual((s["risk"], s["kept"], s["reads"], s["read_error"]), (72.0, 3, 1, "OSError: closed"))
+        self.assertIn("unreadable", n7["programs"]["error"])        # no program list here: the rest stands
+        L = []
+        rv._ev_next7({"next7": n7}, L.append)
+        self.assertIn("Market dates: 1 reads, the last error OSError: closed; 3 kept from the last run.", L)
+        self.assertIn("3 dates from an earlier read (today's failed).", "\n".join(L))
+
+    def test_two_failures_in_a_row_end_the_reads(self):
+        down = mock.Mock(side_effect=OSError("closed"))
+        recs, info = rv._next7_records([f"KXA-1-{i}" for i in range(400)], get=down)
+        self.assertEqual((recs, info["reads"], down.call_count, info["kept"]), ({}, 2, 2, 0))
+        self.assertFalse(os.path.exists(rv.next7_dates_path()))
+
+    def test_collect_the_switch_and_a_missing_snapshot(self):
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_NEXT7": "0"}):
+            self.assertNotIn("next7", rv.collect(DAY, bootstrap_days=0, only=["next7"]))
+        with mock.patch("imm_quoted_windows.latest_snapshot", return_value=({}, None)):
+            n7 = rv.collect(DAY, bootstrap_days=0, only=["next7"])["next7"]
+        self.assertIn("no position snapshot", n7["settle"]["error"])
+        self.assertEqual(n7["dates"], [])
+        L = []
+        rv._ev_next7({"next7": {"error": "boom"}}, L.append)
+        self.assertIn("FAILED: boom", L[1])
+        self.assertIn("1d. The next 7 days", [h for h, _f in rv.EV_SECTIONS])
+
+
 class ExitValueTests(Base):
     """2c. The exit book priced (imm_exit_value, R-261214-09; Jack 2026-12-15: "yes"): the
     block is collected after the moat, rendered after 2b, switched off by its env, and a
