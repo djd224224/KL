@@ -193,6 +193,7 @@ def review_rows(status_dir: str, day: date) -> list:
         both.update(s[h])
     return [{
         "key": KEY, "label": LABEL, "kind": "ab", "status": s["verdict"],
+        "series": sorted(series_set(status_dir)),
         "how": "15 of 33 cities pull at 10c from the fair, the rest at 20c (a hash of the city; "
                "imm_precip_pull_report.py)",
         "until": rv.et_bounds(end)[0], "days_left": float(max(0, DAYS - s["n_days"])),

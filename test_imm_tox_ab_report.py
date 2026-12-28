@@ -321,6 +321,7 @@ class TestReviewAndReport(_Dir):
                          ("ab", "RUNNING", "2026-12-16", 27))
         self.assertIn("treating all would add", r["record"])
         self.assertIn("STOP:", r["stop_rule"])
+        self.assertTrue(all(r["book_wide"] for r in rows))   # the digest's size gate: on no one line
         self.assertEqual(json.loads(json.dumps(rows))[0]["key"], "tox-pause")
 
     def test_main_writes_the_report(self):

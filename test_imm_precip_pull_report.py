@@ -86,6 +86,8 @@ class PrecipPullTests(unittest.TestCase):
         self.assertAlmostEqual(r["day"]["net"], 27.0 + 30.0 - 6.0)
         self.assertEqual(r["day"]["markets"], 6)
         self.assertEqual(r["until"], rv.et_bounds(date(2027, 1, 21))[0])
+        self.assertEqual(r["series"], sorted(p.series_set(self.status)))
+        self.assertIn("KXPRECIPDAYSWEEKDAYS", r["series"])
         self.assertIn("day 1 of 28; 4 h mark-out a contract: 10c half -2.3c (600 contracts), 20c half -5.7c "
                       "(600 contracts), 90% range of the gap ", r["record"])
         self.assertIn("; rewards per $1k 10c/20c 0.90x", r["record"])

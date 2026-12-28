@@ -715,7 +715,7 @@ def review_rows(d: str, day: date) -> list:
         end_ts = datetime(ends.year, ends.month, ends.day, tzinfo=timezone.utc).timestamp()
         y = s["daily"][-1] if s["daily"] else {}
         rows.append({
-            "key": s["key"], "label": s["label"], "kind": "ab", "status": s["verdict"],
+            "key": s["key"], "label": s["label"], "kind": "ab", "status": s["verdict"], "book_wide": True,
             "how": "live A/B, a coin flip per unit (PREREGISTRATION_TOX_AB.md)",
             "until": end_ts, "days_left": round(s["min_days"] - s["n_days"], 1),
             "since_from": s["first"].isoformat(),

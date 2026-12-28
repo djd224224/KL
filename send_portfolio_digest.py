@@ -22,8 +22,9 @@ already held -- and says what moved yesterday, then numbered
 recommendations with their why: SHRINK a family, PAUSE / SHRINK a series
 or a specific event whose quoting loses persistently, HOLD / TRIM a
 family's open losers by what is left to lose, NO CHANGE on one bad day,
-DOUBLE DOWN (x1.5) on a line that earns with light fills and was not just
-sized up (since 2026-10-29), KEEP what works;
+DOUBLE DOWN (x1.5) on a line that earns with light fills, was not just
+sized up (since 2026-10-29) and passes the daily review's measured size
+results (since 2026-12-28; kill PF_DD_GATE=0), KEEP what works;
 then what is NEW THIS WEEK (lines, series and events first seen) and, at
 the end of the email, EVERY LINE (MLB, Red Rocks, ...: a league, a group
 or a series) with its call (since 2026-10-25). Kill: PF_ADVICE=0.
@@ -1721,6 +1722,23 @@ def _mover_tag(r) -> str:
 #     DOWN names the line's size now and after (x3 -> x4.5). Sizes: the
 #     dashboard's D.sizes (the bot's ladder x its family multiplier);
 #     series_sizes.json keeps the day each series last went up.
+#     THE GATE (Jack 2026-12-28: "Build all", to "only show a size call if
+#     the review's measured size results support it, no test is running on
+#     that line, and it clears a minimum dollar gain. Show the record of past
+#     calls beside it"): the size study above is a model, so a line that
+#     clears the bar is called only when (a) the daily review proposes the
+#     same x1.5 step on the line's FAMILY (its section 14: past size-ups'
+#     measured results, the 10th percentile above $0 and the median $5 a day
+#     or more, nothing making it wait), (b) no dated test covers a series of
+#     the line (the review's section 1c tests with an end date, and the QUOTE
+#     trials inside their 14 days; the two toxic-fill A/Bs run on the whole
+#     book, so they would block every line and do not count, and a pilot or
+#     book with no end is how the line is quoted, not a test), and (c) the
+#     gain is ADVICE_DD_MIN_USD a day or more. The rest are named as held
+#     back, with why; no evidence, no call. double_down_calls.json keeps each
+#     call: the line's net a day in the 7 days before its first call and in
+#     up to ADVICE_DD_SCORE_DAYS after. Kill switch: PF_DD_GATE=0 (the calls
+#     as before 12/28, no record).
 #   KEEP the families whose rewards beat their fills.
 # Below the family (Jack 2026-10-25: "How about mlb, red rocks, etc? Also give
 # suggestions on where to double down. Also explicitly callout performance
@@ -1803,6 +1821,24 @@ ADVICE_DD_UP_SHARE_30 = 0.6    #   its quoting up on this share of those, and up
 ADVICE_MAX_DD = 3
 ADVICE_DD_RESIZE_DAYS = 14     # ... and not within this many days of a size-up
 ADVICE_MAX_DD_HELD = 5         # sized-up lines named in the context line
+DD_GATE_ENABLED = os.environ.get("PF_DD_GATE", "1") != "0"
+ADVICE_DD_MIN_USD = float(os.environ.get("PF_DD_MIN_USD", "5"))   # the review's own minimum
+ADVICE_DD_EV_DAYS = 2          # the review's evidence is read up to this many days old
+ADVICE_DD_SCORE_DAYS = 14      # a call is scored over this many days from its first morning
+ADVICE_DD_RECORD_DAYS = 45     # calls first made within this many days are shown,
+ADVICE_DD_RECORD_MAX = 8       #   this many at most
+IMM_STATUS_DIR = os.path.join(KL_DIR, "run-logs", "incentive-mm")
+DD_CALLS_PATH = os.path.join(LOG_DIR, "double_down_calls.json")
+# the calls of the archived digests from before the file: family, line, the
+# first and last morning, how many mornings
+ADVICE_DD_SEED = (
+    ("Weather & quakes", "Where will it ...", "2026-12-14", "2026-12-25", 11),
+    ("Sports & awards", "NHL", "2026-12-14", "2026-12-18", 5),
+    ("Weather & quakes", "KXPRECIPDAYSWEEKDAYS", "2026-12-14", "2026-12-28", 5),
+    ("Econ & rates", "Housing & mortgage", "2026-12-19", "2026-12-19", 1),
+    ("Econ & rates", "Treasury yields", "2026-12-20", "2026-12-24", 5),
+    ("Rotten Tomatoes", "KXRT", "2026-12-21", "2026-12-22", 2),
+    ("Econ & rates", "CPI & inflation", "2026-12-26", "2026-12-28", 3))
 # the size-ups from before series_sizes.json kept them: series -> (ET day it
 # went live, size before, size after), used only while the dashboard reads
 # that size after
@@ -1869,6 +1905,213 @@ def write_size_history(hist: dict, path: str = SIZE_HISTORY_PATH) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(hist, f, indent=1, sort_keys=True)
     os.replace(tmp, path)
+
+
+def _md_ts(ts: float) -> str:
+    d = datetime.fromtimestamp(ts, ET)
+    return f"{d.month}/{d.day}"
+
+
+def _dollars(v) -> str:
+    """$1,234, no sign: a stock, not a gain."""
+    return f"${_f(v):,.0f}"
+
+
+def review_evidence(today_str: str, status_dir: str = IMM_STATUS_DIR):
+    """(ET day, evidence) of the daily review's newest evidence.json, at most
+    ADVICE_DD_EV_DAYS old, or (None, None)."""
+    floor = (datetime.strptime(today_str, "%Y-%m-%d")
+             - timedelta(days=ADVICE_DD_EV_DAYS)).strftime("%Y-%m-%d")
+    paths = glob.glob(os.path.join(status_dir, "daily_review", "20??-??-??", "evidence.json"))
+    for day, p in sorted(((os.path.basename(os.path.dirname(p)), p) for p in paths), reverse=True):
+        if day >= today_str:
+            continue
+        if day < floor:
+            break
+        try:
+            with open(p, encoding="utf-8") as f:
+                ev = json.load(f)
+        except (OSError, ValueError):         # half written, or a bad file: the day before
+            continue
+        if isinstance(ev, dict):
+            return day, ev
+    return None, None
+
+
+def size_evidence(day, ev, now_utc: datetime, trials=None) -> dict:
+    """What the DOUBLE DOWN gate reads (above): {"day", "families": {family:
+    (None or why no size call, the family's measured text)}, "tests": {series:
+    the dated test running on it}, "adds": the past size-ups' totals}, or
+    {"error": why there is none}. `trials`: imm_quote_trials' file, None when
+    it will not read."""
+    if not ev:
+        return {"error": f"no daily review evidence from the last {ADVICE_DD_EV_DAYS} days"}
+    al, te = ev.get("allocation"), ev.get("tests")
+    if not al or al.get("error"):
+        return {"error": f"the {day} review has no size results "
+                         f"({(al or {}).get('error') or 'not collected'})"}
+    if not te or te.get("error") or te.get("pull_error"):
+        return {"error": f"the {day} review does not list its running tests "
+                         f"({(te or {}).get('error') or (te or {}).get('pull_error') or 'not collected'})"}
+    if trials is None:
+        return {"error": "the QUOTE trials file will not read"}
+    now = now_utc.timestamp()
+    tests = {}
+    for r in te.get("tests") or []:
+        if (r.get("status") not in ("live", "RUNNING") or r.get("until") is None
+                or _f(r["until"]) <= now or r.get("book_wide")):
+            continue
+        if r.get("series") is None:
+            return {"error": f"the {day} review does not say which series {r.get('label')} covers"}
+        for s in r["series"]:
+            tests.setdefault(s, f"{r.get('label')}, to {_md_ts(_f(r['until']) - 1)}")
+    import imm_quote_trials
+    for s, e in trials.items():
+        if imm_quote_trials.in_read(e, now_utc):
+            start = imm_quote_trials.et_day(e.get("since"))
+            end = start + timedelta(days=imm_quote_trials.READ_DAYS - 1) if start else None
+            tests[s] = "its QUOTE trial" + (f", to {end.month}/{end.day}" if end else "")
+    ru = al.get("rules") or {}
+    n_adds = {r.get("family"): int(_f(r.get("n")))
+              for r in ((al.get("track") or {}).get("adds") or {}).get("by_family") or []}
+    kinds = {}
+    for kind in ("proposals", "holdouts", "waits"):
+        for c in al.get(kind) or []:
+            if c.get("kind") == "add" or kind == "holdouts":
+                kinds.setdefault(c.get("family"), (kind, c))
+    fams = {}
+    for r in al.get("families") or []:
+        fam, q = r.get("family"), r.get("add") or {}
+        if q.get("p50") is None:
+            fams[fam] = (f"{fam} has too little history to measure a step", "")
+            continue
+        k = n_adds.get(fam, 0)
+        rng = (f"{_usd0(_f(q['p50']))} a day ({_usd0(_f(q.get('p10')))} to "
+               f"{_usd0(_f(q.get('p90')))})")
+        txt = (f"The review backs it for the family: x{ADVICE_DD_MULT:g} on all of {fam} is "
+               f"worth {rng}, from {k} past size-up{'' if k == 1 else 's'} of its own"
+               f"{'' if k >= 5 else ' and the other families'}")
+        kind, c = kinds.get(fam) or (None, {})
+        if kind == "proposals":
+            why = None
+        elif kind == "holdouts":
+            why = f"the review wants {fam} split half and half first, to measure the step"
+        elif kind == "waits" and (c.get("live") or {}).get("no_fills"):
+            why = f"the review holds {fam}: no fills in the last {ru.get('live_days') or 3} days"
+        elif kind == "waits" and c.get("live"):
+            why = (f"the review holds {fam}: {_dollars(c['live'].get('rest3'))} resting a day now "
+                   f"against {_dollars(c['live'].get('rest30'))} over its 30 days")
+        elif kind == "waits":
+            why = (f"the review holds {fam}: changed in the last {ru.get('recent_days') or 7} days, "
+                   f"not yet measured")
+        elif _f(q.get("p10")) <= -0.5:
+            why = f"a step on {fam} measures {rng}, so it could lose"
+        else:
+            why = f"a step on {fam} measures {rng}, under the review's bar"
+        fams[fam] = (why, txt)
+    return {"day": day, "families": fams, "tests": tests,
+            "adds": (al.get("track") or {}).get("adds") or {}}
+
+
+def load_size_evidence(today_str: str, now_utc: datetime,
+                       status_dir: str = IMM_STATUS_DIR) -> dict:
+    """size_evidence() on the live files; an {"error"} on anything unread."""
+    try:
+        import imm_quote_trials
+        day, ev = review_evidence(today_str, status_dir)
+        return size_evidence(day, ev, now_utc, imm_quote_trials.load_checked(status_dir))
+    except Exception as e:                        # noqa: BLE001 -- no evidence, no size call
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def load_dd_calls(path: str = DD_CALLS_PATH) -> list:
+    """The past DOUBLE DOWN calls, one entry a line and run of mornings:
+    {"family", "line", "first", "last", "n", "series", "before" ($ a day),
+    "since" ($ a day), "days"}. ADVICE_DD_SEED until the file exists; a file
+    that will not read raises (a save would write over the record)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)["calls"]
+    except FileNotFoundError:
+        return [dict(zip(("family", "line", "first", "last", "n"), c)) for c in ADVICE_DD_SEED]
+
+
+def write_dd_calls(calls: list, path: str = DD_CALLS_PATH) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"calls": calls}, f, indent=1)
+    os.replace(tmp, path)
+
+
+def _dd_open(c: dict, days: list) -> bool:
+    """A call's score still moves: the days after it are not all in."""
+    end = (datetime.strptime(c["first"], "%Y-%m-%d")
+           + timedelta(days=ADVICE_DD_SCORE_DAYS)).strftime("%Y-%m-%d")
+    return int(c.get("days") or 0) < ADVICE_DD_SCORE_DAYS or days[-1] <= end
+
+
+def score_dd_calls(calls: list, called: dict, ser_day: dict, days: list, line_sers: dict,
+                   today_str: str) -> list:
+    """The calls with today's (`called`: {(family, line): its series}) added
+    and each scored on the dashboard's full `days`: its series' net a day in
+    the ADVICE_DAYS before the first call, and from that morning on over up to
+    ADVICE_DD_SCORE_DAYS. A figure is kept once its days leave the dashboard.
+    Another call within ADVICE_DD_SCORE_DAYS of the last is the same entry."""
+    out = [dict(c) for c in calls]
+    near = (datetime.strptime(today_str, "%Y-%m-%d")
+            - timedelta(days=ADVICE_DD_SCORE_DAYS)).strftime("%Y-%m-%d")
+    for key, ss in called.items():
+        same = [c for c in out if (c["family"], c["line"]) == key and c["last"] >= near]
+        if not same:
+            out.append({"family": key[0], "line": key[1], "first": today_str, "last": today_str,
+                        "n": 1, "series": sorted(ss)})
+        elif same[-1]["last"] < today_str:
+            same[-1]["last"], same[-1]["n"] = today_str, same[-1]["n"] + 1
+
+    def per_day(ss, ds):
+        return round(sum(_net(ser_day[s][d]) for s in ss if s in ser_day
+                         for d in ds if d in ser_day[s]) / len(ds), 2)
+    for c in out:
+        ss = c.get("series") or sorted(line_sers.get((c["family"], c["line"])) or ())
+        if not ss:
+            continue
+        c["series"] = list(ss)
+        pre = [d for d in days if d < c["first"]][-ADVICE_DAYS:]
+        if c.get("before") is None and len(pre) == ADVICE_DAYS:
+            c["before"] = per_day(ss, pre)
+        post = [d for d in days if d >= c["first"]][:ADVICE_DD_SCORE_DAYS]
+        # `pre`: the dashboard still holds the first day
+        if pre and post and _dd_open(c, days):
+            c["since"], c["days"] = per_day(ss, post), len(post)
+    return out
+
+
+def dd_record(calls: list, hist: dict, today_str: str):
+    """The record shown beside the size calls: {"head", "rows": [{"line",
+    "called", "before", "since", "days", "sized"}]}, newest first, or None."""
+    lo = (datetime.strptime(today_str, "%Y-%m-%d")
+          - timedelta(days=ADVICE_DD_RECORD_DAYS)).strftime("%Y-%m-%d")
+    got = [c for c in calls if c["first"] >= lo and c.get("before") is not None and c.get("days")]
+    if not got:
+        return None
+
+    def md(d):
+        return f"{int(d[5:7])}/{int(d[8:10])}"
+    rows = []
+    for c in sorted(got, key=lambda c: (c["first"], c["last"]), reverse=True):
+        ups = sorted(h["up"] for h in (hist.get(s) or {} for s in c["series"])
+                     if h.get("up") and h["up"] >= c["first"])
+        rows.append({"line": c["line"], "before": _f(c["before"]), "since": _f(c["since"]),
+                     "days": int(c["days"]), "sized": md(ups[0]) if ups else "",
+                     "called": md(c["first"]) + (f" to {md(c['last'])}" if c["last"] != c["first"]
+                                                 else "")})
+    up = sum(1 for r in rows if r["since"] > r["before"])
+    sized = sum(1 for r in rows if r["sized"])
+    head = (f"{up} of the {len(rows)} line{'' if len(rows) == 1 else 's'} called earned more a day "
+            f"after the call than in "
+            f"the {ADVICE_DAYS} days before it; {sized or 'none'} had been sized up since. Before "
+            f"and after only, no control; rewards as modelled.")
+    return {"head": head, "rows": rows[:ADVICE_DD_RECORD_MAX]}
 
 
 def _xg(v: float) -> str:
@@ -2086,7 +2329,8 @@ def _early_read(a: dict) -> str:
     return f"{parts}: earning, the rewards cover the fills"
 
 
-def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
+def imm_advice(D: dict, today_str: str, titles=None, sizes=None, size_ev=None,
+               dd_calls=None) -> dict:
     """The What-to-do block from the dashboard data object (see the comment
     above): {"title", "basis", "headline", "drivers": [str], "recs": [(verb,
     text)], "context": [str], "new_head": str, "new": [str], "lines":
@@ -2095,7 +2339,10 @@ def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
     the dashboard's last day is the one still running. `titles`: {event:
     title}, read from the dashboard's caches when None. `sizes`:
     size_history()'s result; None reads the dashboard's sizes with no history
-    but ADVICE_SIZE_SEED."""
+    but ADVICE_SIZE_SEED. `size_ev`: load_size_evidence()'s result, the DOUBLE
+    DOWN gate; None leaves the gate off. `dd_calls`: load_dd_calls()'s list;
+    with it the result also has "dd_calls" (today's added and scored, for
+    write_dd_calls) and "dd_record" (dd_record())."""
     titles = load_event_titles() if titles is None else titles
     dsz = D.get("sizes") or {}                    # series -> [size now, the size test's part]
     hist = size_history(dsz, {}, today_str) if sizes is None else sizes
@@ -2519,7 +2766,25 @@ def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
         if not ss:
             return None, False
         return max(_f(dsz[s][0]) for s in ss), any(_f(dsz[s][1]) > 1.0 for s in ss)
-    picked, dd_held = [], []
+
+    def gate_holds(key, gain):
+        """Why the gate (above) lets no size call on this line, [] when it does."""
+        out = []
+        ts = defaultdict(list)
+        for s in sorted(line_sers[key]):
+            if s in size_ev["tests"]:
+                ts[size_ev["tests"][s]].append(s)
+        for txt, ss in sorted(ts.items()):
+            out.append(f"in a test, {txt}"
+                       + (f" (on {len(ss)} of its {len(line_sers[key])} series)"
+                          if len(ss) < len(line_sers[key]) else ""))
+        why = size_ev["families"].get(key[0], (f"the review has no size result for {key[0]}", ""))[0]
+        if why:
+            out.append(why)
+        if gain < ADVICE_DD_MIN_USD:
+            out.append(f"its {_signed_usd(gain)} a day is under the ${ADVICE_DD_MIN_USD:g} minimum")
+        return out
+    picked, dd_held, dd_gated = [], [], []
     for c in dd_cands:
         su = sized_up(c[1])
         now, in_test = size_now(c[1])
@@ -2529,6 +2794,10 @@ def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
                                   f"{fmt(su[0])} (judged again from {again:%a %m/%d})"))
         elif in_test:                 # the size test sizes it up already
             dd_held.append((False, f"{lname(c[1])} (in the size test's x1.5 half)"))
+        elif size_ev is not None and size_ev.get("error"):
+            dd_gated.append(lname(c[1]))
+        elif size_ev is not None and gate_holds(c[1], c[0]):
+            dd_gated.append(f"{lname(c[1])}: " + "; ".join(gate_holds(c[1], c[0])))
         elif len(picked) < ADVICE_MAX_DD:
             picked.append((c, now))
     dd_recs = []
@@ -2542,7 +2811,9 @@ def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
             f"{_usd0(tr7)} over the {n} days and {_usd0(tr30)} over {nl}, against rewards "
             f"{_usd0(w['rew'])} and {_usd0(l['rew'])}: light enough that x{ADVICE_DD_MULT:g} "
             f"adds about {_usd0(gain)} a day earning at either pace (the 10/11 size study: "
-            f"rewards +{r_up:.0%}, fill losses +{f_up:.0%})."))))
+            f"rewards +{r_up:.0%}, fill losses +{f_up:.0%})."
+            + (f" {size_ev['families'][key[0]][1]}: the family's result, not this line's own."
+               if size_ev else "")))))
     dd_keys = {key for key, _ in dd_recs}
     if not any(verb in ("PAUSE", "SHRINK", "HOLD", "TRIM") for verb, _ in recs):
         recs.insert(0, ("NO CUTS" if dd_recs else "NO CHANGES",
@@ -2739,10 +3010,23 @@ def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
                        + (f"; and {more} more" if more > 0 else "") + "."
                        + (f" A size-up runs {ADVICE_DD_RESIZE_DAYS} days at its new size before "
                           f"it is judged again." if any(c[0] for c in dd_held) else ""))
+    if dd_gated and size_ev.get("error"):
+        context.append(f"No size calls today: {size_ev['error']}. Clearing the 10/11 size "
+                       f"study's bar alone: {', '.join(dd_gated[:ADVICE_MAX_DD_HELD])}.")
+    elif dd_gated:
+        more = len(dd_gated) - ADVICE_MAX_DD_HELD
+        context.append("Held back, no size call: " + ". ".join(dd_gated[:ADVICE_MAX_DD_HELD])
+                       + (f". And {more} more" if more > 0 else "") + ".")
+    adds = (size_ev or {}).get("adds") or {}
+    if (dd_gated or dd_recs) and adds.get("n") and adds.get("marginal_per_1k") is not None:
+        context.append(f"Measured over {adds['n']} past size-ups, all families: each extra "
+                       f"$1,000 resting moved net {_f(adds['marginal_per_1k']):+.2f} a day, "
+                       f"against {_f(adds.get('average_per_1k')):+.2f} for the $1,000s already "
+                       f"there (before and after, no control).")
     tests = [txt for end, txt in ADVICE_SIZE_TESTS if today_str <= end]
     if dd_recs and tests:
         context.append("Before doubling down: " + "; ".join(tests) + ".")
-    if not dd_recs and not dd_held:
+    if not dd_recs and not dd_held and not dd_gated:
         context.append(f"Double down: no line clears the bar today. Size pays only where fills "
                        f"stay light next to the rewards (fill losses grow about "
                        f"{ADVICE_DD_FILL_ELAST:.2f} per unit of size, rewards "
@@ -2757,9 +3041,16 @@ def imm_advice(D: dict, today_str: str, titles=None, sizes=None) -> dict:
         basis += (f"; the dashboard was last built "
                   f"{datetime.fromtimestamp(gen, ET):%m/%d %H:%M} ET, so yesterday may be "
                   f"partial")
-    return {"title": f"What to do -- {ydate:%a %m/%d}", "basis": basis, "headline": head,
-            "drivers": drivers, "recs": recs, "context": context, "new_head": new_head,
-            "new": new, "lines": lines, "long_days": nl}
+    out = {"title": f"What to do -- {ydate:%a %m/%d}", "basis": basis, "headline": head,
+           "drivers": drivers, "recs": recs, "context": context, "new_head": new_head,
+           "new": new, "lines": lines, "long_days": nl}
+    if dd_calls is not None:
+        out["dd_calls"] = score_dd_calls(dd_calls, {k: line_sers[k] for k in dd_keys}, ser_day,
+                                         days, line_sers, today_str)
+        # beside a size call, or the lines held back
+        out["dd_record"] = (dd_record(out["dd_calls"], hist, today_str)
+                            if dd_recs or dd_gated else None)
+    return out
 
 
 def advice_text(advice) -> list:
@@ -2774,6 +3065,13 @@ def advice_text(advice) -> list:
         out += [f"    - {t}" for t in advice["drivers"]]
     out.append("  Recommendations:")
     out += [f"    {i}. {verb} {t}" for i, (verb, t) in enumerate(advice["recs"], 1)]
+    rec = advice.get("dd_record")
+    if rec:
+        out.append(f"  Past size calls (net a day, {ADVICE_DAYS} days before -> since): "
+                   f"{rec['head']}")
+        out += [f"    - {r['line']}, called {r['called']}: {_usd0(r['before'])} -> "
+                f"{_usd0(r['since'])} ({r['days']} day{'' if r['days'] == 1 else 's'})"
+                + (f", sized up {r['sized']}" if r["sized"] else "") for r in rec["rows"]]
     if advice.get("new"):
         out.append(f"  New this week: {advice['new_head']}")
         out += [f"    - {t}" for t in advice["new"]]
@@ -2829,6 +3127,22 @@ def advice_html(advice) -> str:
                    f'{_esc(t)}</li>')
     out.append(f'<div {sub}>Recommendations</div>'
                f'<ol style="margin:2px 0;padding-left:20px">{"".join(lis)}</ol>')
+    rec = advice.get("dd_record")
+    if rec:
+        def money(v):
+            color = C_POS if v > 0.5 else C_NEG if v < -0.5 else C_INK2
+            return f'<td align="right" style="color:{color}">{_esc(_usd0(v))}</td>'
+        out.append(f'<div {sub}>Past size calls</div>'
+                   f'<div style="color:{C_INK2};font-size:12px">{_esc(rec["head"])}</div>'
+                   f'<table cellpadding="3" cellspacing="0" style="border-collapse:collapse;'
+                   f'font-size:12px;margin:2px 0"><tr bgcolor="#f0f0f0"><th align="left">Line</th>'
+                   f'<th align="left">Called</th><th align="right">{ADVICE_DAYS} days before, '
+                   f'a day</th><th align="right">Since, a day</th><th align="right">Days</th></tr>'
+                   + "".join(f'<tr><td>{_esc(r["line"])}'
+                             + (f' (sized up {_esc(r["sized"])})' if r["sized"] else "")
+                             + f'</td><td>{_esc(r["called"])}</td>{money(r["before"])}'
+                               f'{money(r["since"])}<td align="right">{r["days"]}</td></tr>'
+                             for r in rec["rows"]) + "</table>")
     if advice.get("new"):
         out.append(f'<div {sub}>New this week</div>'
                    f'<div style="color:{C_INK2};font-size:12px">{_esc(advice["new_head"])}</div>'
@@ -3765,7 +4079,21 @@ def main(argv=None) -> int:
                     write_size_history(sizes)
                 except OSError as e:              # tomorrow reads today's sizes again
                     log(f"! series sizes not saved: {e!r}")
-            advice = imm_advice(dash, today_str, sizes=sizes)
+            size_ev, dd_calls = None, None
+            if DD_GATE_ENABLED:
+                size_ev = load_size_evidence(today_str, now_utc)
+                if size_ev.get("error"):
+                    log(f"! no size calls: {size_ev['error']}")
+                try:
+                    dd_calls = load_dd_calls()
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    log(f"! past size calls not read: {e!r}")
+            advice = imm_advice(dash, today_str, sizes=sizes, size_ev=size_ev, dd_calls=dd_calls)
+            if advice.get("dd_calls") is not None and not (args.test or args.dry_run):
+                try:
+                    write_dd_calls(advice["dd_calls"])
+                except OSError as e:              # tomorrow scores them again
+                    log(f"! past size calls not saved: {e!r}")
         except Exception as e:                    # never holds the email
             advice = {"error": f"{type(e).__name__}: {e}"}
             log(f"! what-to-do block unavailable: {e!r}")

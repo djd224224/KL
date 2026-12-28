@@ -1799,6 +1799,10 @@ def sec_books(day: date) -> dict:
                      "how": sp.get("how"), "until": sp.get("until"), "day": _book_round(today), "d7": wk,
                      "since": since,
                      "since_from": first, "also_later": also.get(k, 0), "capped": capped})
+        if sp["kind"] in TEST_KINDS:         # what a running test covers (section 1c)
+            rows[-1]["series"] = sorted(
+                {str(x) for key_ in ("series", "own_series") for x in sp.get(key_) or ()}
+                | {series_of(str(x)) for key_ in ("events", "markets") for x in sp.get(key_) or ()})
     # a strategy that ends within BOOK_ENDING_DAYS: whether its programs pay past the end
     s_day, e_day = et_bounds(day)
     spk = {sp["key"]: sp for sp in specs}
@@ -2075,6 +2079,9 @@ SAT_OUT_TOP = 12                  # the sat-out-on-price series listed
 # (imm_precip_pull_report), not from section 1b's books, each row with its
 # record and stop rule. Until its read day an A/B runs as written: the review's
 # call on it is keep or end (tests_checks), never a change mid-run.
+# Each row names the series it covers ("series"), or says it runs on the whole book
+# ("book_wide", the two toxic-fill tests): the portfolio digest makes no size call on a
+# line a dated test is running on (Jack 2026-12-28: "Build all").
 AB_KIND = "ab"
 
 
@@ -2170,7 +2177,7 @@ def sec_tests(day: date, ev: dict) -> dict:
                      "per_day_7": round(_f(w.get("net")) / n7, 2) if n7 else None,
                      "per_day_before": (round((_f(si.get("net")) - _f(w.get("net"))) / (nd - n7), 2)
                                         if nd > n7 and n7 else None),
-                     "stop_rule": TEST_STOP_RULES.get(r["key"], "")})
+                     "stop_rule": TEST_STOP_RULES.get(r["key"], ""), "series": r.get("series")})
     ab_error = None
     try:
         import imm_tox_ab_report

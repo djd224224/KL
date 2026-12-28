@@ -1862,6 +1862,195 @@ class AdviceResizeTests(unittest.TestCase):
         self.assertFalse([c for c in adv["context"] if c.startswith("Double down: no line")])
 
 
+def _size_ev(**over):
+    """A review's evidence the DOUBLE DOWN gate reads: TRUMP mentions
+    proposed, AI & tech waiting, one dated test on KXZZZ."""
+    until = pf.ET.localize(datetime(2026, 11, 1)).timestamp()
+    q = {"p10": 11.4, "p50": 34.2, "p90": 53.5}
+    ev = {"allocation": {
+              "families": [{"family": "TRUMP mentions", "add": q}, {"family": "AI & tech", "add": q},
+                           {"family": "Esports", "add": {"p10": -20.0, "p50": 9.0, "p90": 30.0}},
+                           {"family": "Gas & diesel", "add": {"p10": 0.0, "p50": 0.4, "p90": 1.0}},
+                           {"family": "Crypto", "add": q}, {"family": "NFL", "add": None}],
+              "proposals": [dict(q, family="TRUMP mentions", kind="add")],
+              "waits": [{"family": "AI & tech", "kind": "add",
+                         "live": {"low": True, "rest3": 3335.0, "rest30": 70325.0}},
+                        {"family": "TRUMP mentions", "kind": "cut", "recent": [{"key": "x"}]},
+                        {"family": "Crypto", "kind": "add", "live": None, "recent": [{"key": "x"}]}],
+              "holdouts": [], "rules": {"recent_days": 7, "live_days": 3},
+              "track": {"adds": {"n": 27, "marginal_per_1k": -0.12, "average_per_1k": 1.13,
+                                 "by_family": [{"family": "TRUMP mentions", "n": 3}]}}},
+          "tests": {"tests": [
+              {"label": "Nights pilot", "status": "live", "until": until, "series": ["KXZZZ"]},
+              {"label": "CPI pilot", "status": "live", "until": None, "series": ["KXTM"]},
+              {"label": "Toxic-fill pause A/B", "status": "RUNNING", "until": until,
+               "book_wide": True},
+              {"label": "Old test", "status": "10C WINS", "until": until, "series": ["KXTM"]},
+              {"label": "Over", "status": "RUNNING", "until": until - 40 * 86400,
+               "series": ["KXTM"]}]}}
+    ev.update(over)
+    return ev
+
+
+class SizeGateTests(unittest.TestCase):
+    """Jack 2026-12-28 ("Build all"): "only show a size call if the review's
+    measured size results support it, no test is running on that line, and it
+    clears a minimum dollar gain. Show the record of past calls beside it"."""
+    NOW = pf.ET.localize(datetime(2026, 10, 19, 7, 5))
+
+    def setUp(self):
+        from unittest import mock
+        p = mock.patch.object(pf, "load_event_titles", return_value={})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def ev(self, trials=None, **over):
+        return pf.size_evidence("2026-10-18", _size_ev(**over), self.NOW, trials or {})
+
+    def advice(self, size_ev, calls=None):
+        return pf.imm_advice(_dash(bad_week=False), "2026-10-19", size_ev=size_ev, dd_calls=calls)
+
+    @staticmethod
+    def dd(adv):
+        return [t for v, t in adv["recs"] if v == "DOUBLE DOWN"]
+
+    @staticmethod
+    def held(adv):
+        return [c for c in adv["context"] if c.startswith("Held back, no size call: ")]
+
+    def test_only_a_backed_line_is_called(self):
+        self.assertEqual(len(self.dd(self.advice(None))), 2)       # no gate: KXTM and KXAI
+        adv = self.advice(self.ev())
+        dd, = self.dd(adv)
+        self.assertTrue(dd.startswith("KXTM, TRUMP mentions: x1.5"), dd)
+        self.assertTrue(dd.endswith("The review backs it for the family: x1.5 on all of TRUMP "
+                                    "mentions is worth +$34 a day (+$11 to +$54), from 3 past "
+                                    "size-ups of its own and the other families: the family's "
+                                    "result, not this line's own."), dd)
+        self.assertEqual(self.held(adv), [
+            "Held back, no size call: KXAI: the review holds AI & tech: $3,335 resting a day now "
+            "against $70,325 over its 30 days; its +$4.59 a day is under the $5 minimum."])
+        self.assertIn("Measured over 27 past size-ups, all families: each extra $1,000 resting "
+                      "moved net -0.12 a day, against +1.13 for the $1,000s already there (before "
+                      "and after, no control).", adv["context"])
+
+    def test_a_running_test_or_a_small_gain_holds_a_line(self):
+        from unittest import mock
+        e = self.ev(trials={"KXTM": {"since": "2026-10-15T12:00:00Z", "state": "on"}})
+        self.assertEqual(e["tests"], {"KXZZZ": "Nights pilot, to 10/31",
+                                      "KXTM": "its QUOTE trial, to 10/28"})
+        adv = self.advice(e)
+        self.assertEqual(self.dd(adv), [])
+        self.assertIn("KXTM: in a test, its QUOTE trial, to 10/28", self.held(adv)[0])
+        self.assertFalse([c for c in adv["context"] if c.startswith("Double down: no line")])
+        ev = _size_ev()
+        ev["tests"]["tests"][0]["series"] = ["KXTM"]
+        adv = self.advice(pf.size_evidence("2026-10-18", ev, self.NOW, {}))
+        self.assertIn("KXTM: in a test, Nights pilot, to 10/31", self.held(adv)[0])
+        with mock.patch.object(pf, "ADVICE_DD_MIN_USD", 8.0):      # KXTM's gain is +$7
+            self.assertIn("KXTM: its +$7.08 a day is under the $8 minimum",
+                          self.held(self.advice(self.ev()))[0])
+
+    def test_why_a_family_has_no_size_call(self):
+        f = {k: v[0] for k, v in self.ev()["families"].items()}
+        self.assertIsNone(f["TRUMP mentions"])                     # a cut waiting is no add waiting
+        self.assertEqual(f["Esports"], "a step on Esports measures +$9 a day (-$20 to +$30), so it "
+                                       "could lose")
+        self.assertIn("under the review's bar", f["Gas & diesel"])
+        self.assertIn("changed in the last 7 days", f["Crypto"])
+        self.assertIn("too little history", f["NFL"])
+
+    def test_no_evidence_no_call_and_the_email_says_why(self):
+        ev = _size_ev()
+        del ev["tests"]["tests"][0]["series"]                      # evidence from before the field
+        for e, why in ((pf.size_evidence(None, None, self.NOW, {}), "no daily review evidence"),
+                       (self.ev(allocation={"error": "boom"}), "has no size results (boom)"),
+                       (self.ev(tests={"error": "boom"}), "does not list its running tests (boom)"),
+                       (self.ev(tests={"tests": [], "pull_error": "x"}), "running tests (x)"),
+                       (pf.size_evidence("2026-10-18", _size_ev(), self.NOW, None),
+                        "the QUOTE trials file will not read"),
+                       (pf.size_evidence("2026-10-18", ev, self.NOW, {}),
+                        "does not say which series Nights pilot covers")):
+            self.assertIn(why, e["error"])
+            adv = self.advice(e)
+            self.assertEqual(self.dd(adv), [])
+            line, = [c for c in adv["context"] if c.startswith("No size calls today: ")]
+            self.assertIn(why, line)
+            self.assertIn("KXTM", line)
+
+    def test_the_evidence_is_the_newest_and_at_most_two_days_old(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+
+        def put(day, txt):
+            os.makedirs(os.path.join(d, "daily_review", day))
+            with open(os.path.join(d, "daily_review", day, "evidence.json"), "w") as f:
+                f.write(txt)
+        self.assertEqual(pf.review_evidence("2026-10-19", d), (None, None))
+        put("2026-10-16", '{"n": 16}')
+        self.assertEqual(pf.review_evidence("2026-10-19", d), (None, None))
+        put("2026-10-17", '{"n": 17}')
+        put("2026-10-19", '{"n": 19}')                             # today: not a finished day
+        self.assertEqual(pf.review_evidence("2026-10-19", d), ("2026-10-17", {"n": 17}))
+        put("2026-10-18", '{"n": ')                                # half written
+        self.assertEqual(pf.review_evidence("2026-10-19", d), ("2026-10-17", {"n": 17}))
+        self.assertIn("error", pf.load_size_evidence("2026-10-19", self.NOW, d))
+
+    def test_past_calls_are_scored_once_and_kept(self):
+        calls = [{"family": "TRUMP mentions", "line": "KXTM", "first": "2026-10-12",
+                  "last": "2026-10-13", "n": 2},
+                 {"family": "Gone", "line": "KXGONE", "first": "2026-08-01", "last": "2026-08-01",
+                  "n": 1, "series": ["KXGONE"], "before": 9.0, "since": 1.0, "days": 14}]
+        adv = self.advice(self.ev(), calls)
+        got = adv["dd_calls"]
+        self.assertEqual(got[0], {"family": "TRUMP mentions", "line": "KXTM", "first": "2026-10-12",
+                                  "last": "2026-10-19", "n": 3, "series": ["KXTM"],
+                                  "before": 50.0, "since": 40.0, "days": 7})
+        self.assertEqual(got[1], calls[1])                         # its days have left the dashboard
+        self.assertEqual(calls[0]["n"], 2)                         # the input is not changed
+        self.assertEqual(self.advice(self.ev(), got)["dd_calls"], got)   # the same morning again
+        self.assertEqual(adv["dd_record"]["rows"], [
+            {"line": "KXTM", "before": 50.0, "since": 40.0, "days": 7, "sized": "",
+             "called": "10/12 to 10/19"}])
+        text = "\n".join(pf.advice_text(adv))
+        self.assertIn("Past size calls (net a day, 7 days before -> since): 0 of the 1 line called "
+                      "earned more a day after the call", text)
+        self.assertIn("    - KXTM, called 10/12 to 10/19: +$50 -> +$40 (7 days)", text)
+        text.encode("ascii")
+        self.assertIn("<td>KXTM</td><td>10/12 to 10/19</td>", pf.advice_html(adv))
+        # a new line: its first morning, no score yet, so no row
+        new = self.advice(self.ev(), [])
+        self.assertEqual((new["dd_calls"][0]["first"], new["dd_calls"][0].get("since")),
+                         ("2026-10-19", None))
+        self.assertIsNone(new["dd_record"])
+
+    def test_a_score_stops_at_14_days_and_a_later_call_is_a_new_entry(self):
+        days = [f"2026-10-{d:02d}" for d in range(1, 31)]
+        ser_day = {"KXA": {d: dict(pf._zero(), rew=float(d[-2:])) for d in days}}
+        key = ("Fam", "KXA")
+        c = [{"family": "Fam", "line": "KXA", "first": "2026-10-08", "last": "2026-10-08", "n": 1}]
+        got = pf.score_dd_calls(c, {}, ser_day, days, {key: {"KXA"}}, "2026-10-31")
+        self.assertEqual((got[0]["before"], got[0]["since"], got[0]["days"]), (4.0, 14.5, 14))
+        # the first days gone from the dashboard: the figures stay
+        late = pf.score_dd_calls(got, {key: {"KXA"}}, ser_day, days[10:], {key: {"KXA"}},
+                                 "2026-10-31")
+        self.assertEqual(late[0], got[0])
+        self.assertEqual((len(late), late[1]["first"]), (2, "2026-10-31"))
+
+    def test_the_file_round_trips_and_a_bad_one_raises(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "double_down_calls.json")
+        seed = pf.load_dd_calls(path)
+        self.assertEqual(len(seed), len(pf.ADVICE_DD_SEED))
+        self.assertEqual(sum(c["n"] for c in seed), 32)            # the archived digests' calls
+        pf.write_dd_calls(seed, path)
+        self.assertEqual(pf.load_dd_calls(path), seed)
+        with open(path, "w") as f:
+            f.write("{")
+        self.assertRaises(ValueError, pf.load_dd_calls, path)
+
+
 class AdviceMonthTests(unittest.TestCase):
     """Jack 2026-10-25: "Make sure shrink/double down decisions are also
     contemplating 30D of data not just 7"."""

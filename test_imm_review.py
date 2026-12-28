@@ -8385,6 +8385,9 @@ class RunningTestsSectionTests(BooksTests):
         self.assertIn("cheap", keys)
         n = next(x for x in te["tests"] if x["key"] == "nights")
         self.assertEqual((n["since"]["net"], n["per_day_7"], n["stop_rule"][:20]), (3.0, 1.5, "the family's $100/da"))
+        # each test names the series it covers: the digest makes no size call on them
+        self.assertTrue(n["series"])
+        self.assertTrue(all(isinstance(x, str) and "-" not in x for t in te["tests"] for x in t["series"]))
         so = te["sat_out"]
         self.assertEqual((so["markets"], so["n_series"], so["pool"], so["covered"], so["pool_covered"]),
                          (4, 3, 170.0, 1, 10.0))
