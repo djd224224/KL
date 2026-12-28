@@ -274,7 +274,10 @@ class TestTheRealReads(unittest.TestCase):
             git("add", "-A")
             git("commit", "-q", "-m", "x")
             time.sleep(2.1)                       # the history is read to the second
-            return time.time() - 1
+            # git stamps its history, and Windows a process's start, on the box's own clock, and the
+            # weekly clock sweep shifts only this process's: read the clock the shift wraps, or a
+            # shifted run looks like a date bomb (R-261227-03; test_restart_imm does the same)
+            return getattr(time.time, "__wrapped__", time.time)() - 1
         git("init", "-q", "-b", "main")
         names = [*g.kl_ship.LAUNCHER_FILES, "incentive_mm.py", "m1.py", "m2.py", "tool.py"]
         t_launcher = commit({n: "1\n" for n in names})
