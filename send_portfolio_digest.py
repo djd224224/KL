@@ -36,7 +36,8 @@ flag goes onto this subject, and its risk block (risk_text / risk_html) is
 the one placed under the chart. Right under the risk block goes its Live A/B
 tests block (ab_text / ab_html, since 2026-11-05; imm_live_tests: one card
 per randomized test running, kill PF_LIVE_TESTS=0). Then the next 7 days
-(next7_block, since 2026-12-28, kill PF_NEXT7=0). A failed section is one
+(next7_block, since 2026-12-28, kill PF_NEXT7=0) and the rewards paid against
+modelled (imm_rewards_paid, same day, kill PF_PAID=0). A failed section is one
 line saying so, never a held email. Kill: PF_IMM_SECTION=0 or --no-imm.
 
 Day P&L per event (since 2026-09-29, replay_day): every fill and settlement
@@ -138,6 +139,7 @@ import pytz  # noqa: E402
 from crypto_touch_mm import build_client, log  # noqa: E402
 import imm_dashboard as dash  # noqa: E402  (family_of: stdlib-only import)
 import imm_next7  # noqa: E402
+import imm_rewards_paid  # noqa: E402
 
 ET = pytz.timezone("US/Eastern")
 KL_DIR = r"C:\Users\jackd\Documents\KL"
@@ -1533,6 +1535,22 @@ def next7_source(n7: dict) -> str:
     return ("Settlements: the whole account at Kalshi's last trades, this morning's read. "
             + (f"Programs and dates: the {imm_next7.day_label(n7['review'])} daily review."
                if n7.get("review") else "Programs and dates: no daily review to read."))
+
+
+# Rewards paid against modelled (Jack 2026-12-28: "compare them by finished
+# program period"): imm_rewards_paid has the words, imm_reward_recon wrote the
+# figures at 07:50 ET the day before.
+PAID_ENABLED = os.environ.get("PF_PAID", "1") != "0"
+
+
+def rewards_paid() -> dict:
+    """reward_calibration.json's `recent` block; {} when it cannot be read."""
+    try:
+        with open(os.path.join(IMM_STATUS_DIR, "reward_calibration.json"), encoding="utf-8") as f:
+            return json.load(f).get("recent") or {}
+    except (OSError, ValueError, AttributeError) as e:
+        log(f"! rewards paid against modelled not read: {e!r}")
+        return {}
 
 
 # ----------------------------------------------------------------------------
@@ -3605,6 +3623,7 @@ FOLDS = (
     ("lines", "Every line, down to each family's totals"),
     ("days", "the daily P&L table past its last 7 days"),
     ("next7", "the next 7 days' settlements, to one row a day"),
+    ("paid", "rewards paid against modelled, to the totals"),
     ("events", "the event rows of the biggest movers"),
     ("movers", "the biggest movers past the top 10 families"),
     ("all_lines", "Every line's family totals"),
@@ -3681,7 +3700,7 @@ def full_attachment(today: str, page: str, chart_png=None):
 
 
 def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=None,
-                fold=(), over: bool = False, next7=None):
+                fold=(), over: bool = False, next7=None, paid=None):
     """(subject, text, html). `imm` is imm_section()'s result: the IMM bot's
     section goes after the movers table, and its PICK-OFF flag onto the
     subject; None leaves the email as it was before 2026-10-02. `advice` is
@@ -3689,7 +3708,8 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     the day change; None leaves it out. `imm_events` is imm_book_events():
     the day-by-bot block under the day change; None leaves it out. `fold`:
     the FOLDS keys the html leaves to the attached digest (fit_email).
-    `next7` is next7_block()'s: before the movers; None leaves it out."""
+    `next7` is next7_block()'s: before the movers; None leaves it out. `paid`
+    is rewards_paid()'s, after it; None leaves it out."""
     today = pf["today"]
     # The "Settled since yesterday, by series" table is gone (Jack
     # 2026-09-29: "remove 'Settled since yesterday, by series'"); settled
@@ -3859,6 +3879,9 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     # what settles, ends and comes due (Jack 2026-12-28)
     if next7:
         lines += ["", "The next 7 days:"] + imm_next7.text(next7) + [next7_source(next7)]
+    # Kalshi's credits beside the model (Jack 2026-12-28)
+    if paid is not None:
+        lines += ["", "Rewards paid against modelled:"] + imm_rewards_paid.text(paid, today)
     lines.append("")
     lines.append(f"Biggest movers since yesterday, by family / event, grouped "
                  f"as on the IMM dashboard (settled + unrealized at {at}; top {len(movers)} of "
@@ -4005,6 +4028,11 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
                  f'<div style="max-width:760px">{imm_next7.html(next7, brief="next7" in fold)}'
                  f'<div style="color:{C_MUTED};font-size:12px;margin-top:6px">'
                  f'{_esc(next7_source(next7))}</div></div>')
+    # Kalshi's credits beside the model (Jack 2026-12-28)
+    if paid is not None:
+        h.append(f'<div style="font-size:15px;font-weight:600;margin:16px 0 4px">Rewards paid against modelled</div>'
+                 f'<div style="max-width:760px">'
+                 f'{imm_rewards_paid.html(paid, today, brief="paid" in fold, muted=C_MUTED)}</div>')
 
     h.append(f'<div style="font-size:15px;font-weight:600;margin:16px 0 4px">'
              f'Biggest movers since yesterday, by family / event'
@@ -4281,7 +4309,8 @@ def main(argv=None) -> int:
             log(f"! next 7 days unavailable: {e!r}")
 
     subject, text, html, full = fit_email(pf, history_preview, chart_ok, imm, advice=advice,
-                                          imm_events=imm_events, next7=next7)
+                                          imm_events=imm_events, next7=next7,
+                                          paid=rewards_paid() if PAID_ENABLED else None)
     if not (args.test or args.dry_run):
         try:        # the IMM dashboard's account card shows each morning's day
             record_day_by_bot(today_str, account_summary(pf, day_split(pf, imm_events)))

@@ -22,7 +22,8 @@ THE EMAIL carries the whole review, laid out to be read on a phone:
      and losses in red, ledger ids as small tags (nothing is cut);
   4. EVERYTHING FOUND TODAY: one row per finding, so nothing is missed;
   5. THE NUMBERS from evidence.json (day / 7d / 30d, best and worst families, the
-     edge watch) and the green / amber / red health checks.
+     rewards Kalshi paid against modelled, the edge watch) and the green / amber /
+     red health checks.
 The numbers in 1 and 5 come from evidence.json, never from the model. The
 evidence pack rides along as an attachment for deep dives.
 
@@ -64,6 +65,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import imm_next7  # noqa: E402
+import imm_rewards_paid  # noqa: E402
 import imm_review as rv  # noqa: E402
 import md_report_email as mdr  # noqa: E402
 
@@ -77,6 +79,7 @@ SEND_TRIES = 4
 SEND_WAIT = 90
 MAX_DECISIONS = 3
 WAITLIST = os.environ.get("IMM_REVIEW_WAITLIST", "1") != "0"   # 0 = no list: each block names its own waiting items
+PAID = os.environ.get("IMM_REVIEW_PAID", "1") != "0"           # 0 = no "Rewards paid against modelled"
 
 # palette and type (inline styles: Gmail keeps those)
 FONT = "-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
@@ -1742,6 +1745,27 @@ def next7_text(ctx: dict) -> List[str]:
     return ["", "THE NEXT 7 DAYS"] + ([f"Not built ({n7['error']})."] if n7.get("error") else imm_next7.text(n7))
 
 
+def _paid(ctx: dict) -> Optional[Tuple[Optional[dict], str]]:
+    """(the calibration's `recent` block, the day this email goes out), or None when
+    switched off or the evidence has no calibration at all."""
+    cal = ((ctx.get("ev") or {}).get("scorecard") or {}).get("calibration")
+    return (cal.get("recent"), (ctx["day"] + timedelta(days=1)).isoformat()) if PAID and cal else None
+
+
+def render_paid(ctx: dict) -> str:
+    """Rewards paid against modelled, by finished program period (evidence section 1,
+    imm_rewards_paid.py; Jack 2026-12-28)."""
+    p = _paid(ctx)
+    return "" if p is None else (_h2("Rewards paid against modelled")
+                                 + _card(imm_rewards_paid.html(*p, brief=bool(ctx.get("fold_paid")), muted=MUTED,
+                                                               line=LINE)))
+
+
+def paid_text(ctx: dict) -> List[str]:
+    p = _paid(ctx)
+    return [] if p is None else ["", "REWARDS PAID AGAINST MODELLED"] + imm_rewards_paid.text(*p)
+
+
 def render_cheap(ctx: dict) -> str:
     """The cheap-side books' far-dated series for Jack's OK (evidence section
     6d; Jack 2026-12-06: "bring 'cheap book suggestions for you to approve'
@@ -2019,7 +2043,8 @@ def render_since_live(sl: dict) -> str:
 # it fits -- the parts a phone read needs least first, each folded part whole in
 # the attached full review:
 #   1. the strategy card's family and hour tables (also in the evidence pack, 1b),
-#      then the next 7 days' settlements, to one row a day (1d)
+#      then the next 7 days' settlements, to one row a day (1d), then the rewards
+#      paid against modelled, to their totals (1)
 #   2. the green health checks, as one chip
 #   3. the found-today rows already shipped, fixed or closed
 #   4. the edge-watch table, as one line
@@ -2128,6 +2153,14 @@ def _fold_next7(ctx: dict) -> bool:
     return _fold(ctx, "next7", "the next 7 days' settlements, to one row a day")
 
 
+def _fold_paid(ctx: dict) -> bool:
+    p = _paid(ctx)
+    if ctx.get("fold_paid") or p is None or not (p[0] or {}).get("ratio"):
+        return False
+    ctx["fold_paid"] = True
+    return _fold(ctx, "paid", "rewards paid against modelled, to the totals")
+
+
 def _fold_health(ctx: dict) -> bool:
     greens = sum(1 for _t, c in health_checks(ctx.get("ev") or {}) if c == "green")
     if ctx.get("fold_health") or greens < 2:
@@ -2206,6 +2239,7 @@ def fold_steps(ctx: dict, fallback: bool):
             yield _fold_evidence
         yield _fold_books
         yield _fold_next7
+        yield _fold_paid
         yield _fold_health
         yield _fold_edge
         yield _fold_changes
@@ -2213,6 +2247,7 @@ def fold_steps(ctx: dict, fallback: bool):
         return
     yield _fold_books
     yield _fold_next7
+    yield _fold_paid
     yield _fold_health
     yield _fold_found
     yield _fold_edge
@@ -2412,6 +2447,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             if worst:
                 extra.append(f'<div><b style="color:{RED}">Worst:</b> {inline(", ".join(worst))}</div>')
         a(_card("".join(t) + "".join(extra)))
+        a(render_paid(ctx))           # deterministic: Kalshi's credits beside the model (section 1)
         edge = (ev.get("moat") or {}).get("edge") or []
         if edge and ctx.get("fold_edge"):     # THE BUDGET: the table as one line
             a(_h2("Edge watch (last 7 days vs the 21 before)"))
@@ -2433,6 +2469,8 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                           f'<td style="{S_TD};{bg}text-align:right;color:{col};font-weight:600">{(lead - 1) * 100:+.0f}%</td></tr>')
             et.append("</table>")
             a(_card("".join(et)))
+    else:
+        a(render_paid(ctx))
     checks = health_checks(ev)
     if checks:
         a(_h2("Health checks"))
@@ -2533,6 +2571,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
             L.append("The review did not answer its daily question today.")
         if ctx["review"]:
             L += ["", ctx["review"]]
+    L += paid_text(ctx)
     edge = edge_line(ctx["ev"])
     if edge:
         L += ["", "EDGE WATCH: " + edge]

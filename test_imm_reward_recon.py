@@ -1422,6 +1422,12 @@ class TestRecentPay(unittest.TestCase):
         self.assertEqual((got["paid"], got["est"], got["ratio"], got["n_paid"], got["n_est"]),
                          (4.5, 5.0, 0.9, 2, 2))
         self.assertEqual(got["series"], {"KXA": {"paid": 4.5, "est": 5.0, "n_paid": 2, "n_est": 2}})
+        # by credit date, every day of the window, a day nothing was due or paid too
+        self.assertEqual((len(got["by_day"]), min(got["by_day"]), max(got["by_day"])), (28, "2026-11-25", "2026-12-22"))
+        self.assertEqual({d: v for d, v in got["by_day"].items() if v["n_paid"] or v["n_est"]}, {
+            "2026-12-20": {"paid": 2.1, "est": 2.0, "n_paid": 1, "n_est": 1},
+            "2026-12-22": {"paid": 2.4, "est": 3.0, "n_paid": 1, "n_est": 1}})
+        self.assertEqual(got["by_day"]["2026-12-21"], {"paid": 0.0, "est": 0.0, "n_paid": 0, "n_est": 0})
 
     def test_the_events_furthest_apart_are_named_each_way(self):
         ledger = [("2026-12-22", "KXA-1", 1.0, "Liquidity"), ("2026-12-22", "KXB-1", 9.0, "Liquidity"),

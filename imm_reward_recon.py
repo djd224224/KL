@@ -1337,20 +1337,25 @@ def recent_pay(ledger, due, imm_events, days=RECENT_DAYS):
     date being the ET day after its last one (reconcile fills it). Liquidity
     credits on events the IMM accrued on, by series, with the events furthest
     apart each way. A credit that posts later than the next morning (3% of
-    events) only blurs the window's two ends."""
+    events) only blurs the window's two ends. `by_day` has the same by credit
+    date, every day of the window: that morning's credits beside the periods
+    that ended the day before."""
     win = recent_window(ledger, days)
     if win is None:
         return None
     lo, hi = win[0].isoformat(), win[1].isoformat()
     evs = defaultdict(lambda: [0.0, 0.0, 0, 0])   # paid, estimate, credits, market-periods
+    by_day = {(win[0] + timedelta(days=i)).isoformat(): [0.0, 0.0, 0, 0] for i in range(days)}
     for d, ev, amt, kind in ledger:
         if lo <= d <= hi and ev in imm_events and str(kind).lower().startswith("liq"):
-            evs[ev][0] += amt
-            evs[ev][2] += 1
+            for v in (evs[ev], by_day[d]):
+                v[0] += amt
+                v[2] += 1
     for (ev, d), (est, n) in due.items():
         if lo <= d <= hi:
-            evs[ev][1] += est
-            evs[ev][3] += n
+            for v in (evs[ev], by_day[d]):
+                v[1] += est
+                v[3] += n
     ser = defaultdict(lambda: [0.0, 0.0, 0, 0])
     for ev, v in evs.items():
         for i in range(4):
@@ -1364,6 +1369,7 @@ def recent_pay(ledger, due, imm_events, days=RECENT_DAYS):
     return dict(row(tot), **{
         "from": lo, "to": hi, "days": days,
         "ratio": round(tot[0] / tot[1], 4) if tot[1] > 0.01 else None,
+        "by_day": {d: row(v) for d, v in by_day.items()},
         "series": {k: row(v) for k, v in sorted(ser.items())},
         "events_paid_less": [dict(row(v), event=e) for e, v in apart[:15] if v[1] - v[0] >= 1.0],
         "events_paid_more": [dict(row(v), event=e) for e, v in apart[::-1][:15] if v[0] - v[1] >= 1.0]})

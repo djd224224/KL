@@ -348,6 +348,53 @@ class Next7Tests(unittest.TestCase):
         self.assertIn("THE NEXT 7 DAYS", sr.render_text(ctx))
 
 
+class PaidTests(unittest.TestCase):
+    """Rewards paid against modelled in the review (Jack 2026-12-28, "Build all"): the
+    evidence's calibration as it is, on the page, the fallback and the text part."""
+    RECENT = {"from": "2026-11-19", "to": "2026-11-25", "days": 7, "paid": 210.0, "est": 200.0, "ratio": 1.05,
+              "series": {"KXA": {"paid": 210.0, "est": 180.0}},
+              "by_day": {f"2026-11-{d}": {"paid": 30.0, "est": 200.0 / 7} for d in range(19, 26)}}
+    HEAD = "Kalshi paid $210 for the program periods that ended Wed 11/18 to Tue 11/24; the model had $200"
+
+    @staticmethod
+    def ctx(cal):
+        return {"day": DAY, "ev": {"scorecard": {"calibration": cal}}}
+
+    def test_the_block_whole_folded_unread_absent_and_off(self):
+        ctx = self.ctx({"recent": self.RECENT})
+        page = sr.render_paid(ctx)
+        self.assertIn(self.HEAD, page)
+        self.assertIn("Tue 11/24</td>", page)
+        self.assertIn(self.HEAD, "\n".join(sr.paid_text(ctx)))
+        self.assertTrue(sr._fold_paid(ctx))
+        self.assertFalse(sr._fold_paid(ctx))                   # once
+        self.assertIn(self.HEAD, sr.render_paid(ctx))           # the totals stay
+        self.assertNotIn("Tue 11/24</td>", sr.render_paid(ctx))
+        bare = self.ctx({"ledger_through": "2026-11-25"})       # a calibration without the block
+        self.assertFalse(sr._fold_paid(bare))
+        self.assertIn("Not read: no paid-against-modelled figures", sr.render_paid(bare))
+        for c in (self.ctx(None), {"day": DAY, "ev": {}}):
+            self.assertEqual((sr.render_paid(c), sr.paid_text(c), sr._fold_paid(c)), ("", [], False))
+        with mock.patch.object(sr, "PAID", False):              # IMM_REVIEW_PAID=0
+            ctx = self.ctx({"recent": self.RECENT})
+            self.assertEqual((sr.render_paid(ctx), sr.paid_text(ctx), sr._fold_paid(ctx)), ("", [], False))
+
+    def test_every_page_has_it_with_or_without_the_days_numbers(self):
+        b = BudgetTests()
+        b.setUp()
+        self.addCleanup(b.tearDown)
+        b._review(kb=1.0)
+        ctx = sr.load_ctx(DAY)
+        ctx["ev"].setdefault("scorecard", {})["calibration"] = {"recent": self.RECENT}
+        for totals in (True, False):
+            if not totals:
+                ctx["ev"]["scorecard"].pop("day_totals", None)
+            for why in ("", "the review run failed"):
+                page, full = sr.fit_page(dict(ctx), why)
+                self.assertEqual((page.count(self.HEAD), full.count(self.HEAD)), (1, 1))
+        self.assertIn("REWARDS PAID AGAINST MODELLED", sr.render_text(ctx))
+
+
 class WaitingListTests(unittest.TestCase):
     """The list's rows, order and words (Jack 2026-12-28: "Sort by deadline, then dollars, and
     match the subject count"), on ledgers built here."""

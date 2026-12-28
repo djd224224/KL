@@ -652,18 +652,15 @@ def sec_scorecard(day: date) -> dict:
     return out
 
 
-# A series is named beside the paid / estimated total when the two are this far
-# apart: $20 over the 28 days, and 5% of its estimate.
-PAID_GAP_USD, PAID_GAP_FRAC, PAID_GAP_ROWS = 20.0, 0.05, 6
+PAID_GAP_ROWS = 6         # the series named each way beside the paid / estimated total
 
 
 def paid_gaps(recent: dict) -> tuple:
     """(series paid less than estimated, series paid more), widest first, each
-    (series, paid, est), from the calibration's `recent` block."""
-    rows = [(k, _f(v.get("paid")), _f(v.get("est"))) for k, v in (recent.get("series") or {}).items()]
-    far = [r for r in rows if abs(r[1] - r[2]) >= max(PAID_GAP_USD, PAID_GAP_FRAC * r[2])]
-    return (sorted((r for r in far if r[1] < r[2]), key=lambda r: r[1] - r[2]),
-            sorted((r for r in far if r[1] > r[2]), key=lambda r: r[2] - r[1]))
+    (series, paid, est), from the calibration's `recent` block: imm_rewards_paid
+    has the rule, for this and the two emails."""
+    from imm_rewards_paid import gaps
+    return gaps(recent)
 
 
 def credit_ledger(day: date) -> dict:

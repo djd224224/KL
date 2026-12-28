@@ -2159,6 +2159,46 @@ class FitTests(unittest.TestCase):
         self.assertEqual(plain.get_content_type(), "multipart/related")
 
 
+class PaidTests(unittest.TestCase):
+    """Jack 2026-12-28 ("Build all"): "show rewards paid against modelled ... compare them by
+    finished program period"."""
+    RECENT = {"from": "2026-12-21", "to": "2026-12-27", "days": 7, "paid": 210.0, "est": 200.0, "ratio": 1.05,
+              "series": {"KXA": {"paid": 210.0, "est": 180.0}},
+              "by_day": {f"2026-12-{d}": {"paid": 30.0, "est": 200.0 / 7} for d in range(21, 28)}}
+    HEAD = "Kalshi paid $210 for the program periods that ended Sun 12/20 to Sat 12/26; the model had $200"
+
+    def test_the_bots_calibration_file_is_read_and_a_bad_one_is_empty(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pf, "IMM_STATUS_DIR", d), \
+                mock.patch.object(pf, "log") as log:
+            path = os.path.join(d, "reward_calibration.json")
+            for body, want in ((None, {}), ("not json", {}), ("[]", {}), ('{"recent": null}', {}),
+                               (json.dumps({"recent": self.RECENT}), self.RECENT)):
+                if body is not None:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(body)
+                self.assertEqual(pf.rewards_paid(), want)
+            self.assertEqual(log.call_count, 3)            # absent, not json, not a dict
+
+    def test_the_block_sits_before_the_movers_folds_and_can_be_left_out(self):
+        p = {"today": "2026-12-28", "rows": [_row("KXRT-A", value_d=1.0, value_now=5.0)], "first_run": False,
+             "prior": {"equity_kalshi": 23000.0}, "equity_kalshi": 22500.0, "cash": 10000.0,
+             "kalshi_positions_value": 12500.0, "equity": 22900.0, "positions_value": 12900.0}
+        _s, text, page = pf.build_email(p, [], True, None, paid=self.RECENT)[:3]
+        for body in (text, page):
+            self.assertLess(body.index(self.HEAD), body.index("Biggest movers"))
+        text[text.index("Rewards paid against"):text.index("Biggest movers")].encode("ascii")
+        self.assertIn("Sat 12/26</td>", page)
+        brief = pf.build_email(p, [], True, None, paid=self.RECENT, fold=("paid",))[2]
+        self.assertIn(self.HEAD, brief)
+        self.assertNotIn("Sat 12/26</td>", brief)
+        self.assertIn("paid", dict(pf.FOLDS))
+        self.assertIn("Not read:", pf.build_email(p, [], True, None, paid={})[2])
+        for body in pf.build_email(p, [], True, None)[1:3]:     # PF_PAID=0
+            self.assertNotIn("Rewards paid against modelled", body)
+
+
 class Next7Tests(unittest.TestCase):
     """Jack 2026-12-28 ("Build all"): "add a 'next 7 days' block. Cover settlements with
     dollars at risk, test read dates and program end dates"."""
