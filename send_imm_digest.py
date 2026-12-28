@@ -1461,6 +1461,12 @@ def _cutoff_audit_html(a: dict) -> str:
 DASH_DIR = os.environ.get("IMM_DASH_DIR", os.path.join(STATUS_DIR, "dashboard"))
 DASH_SUMMARY_PATH = os.path.join(DASH_DIR, "imm_dashboard_summary.json")
 DASH_SUMMARY_STALE_MIN = 45
+# The HTML's rows past this many days sit between two comments, which
+# send_portfolio_digest cuts on when the email is over its size budget (the
+# full table is then in the attached digest). Jack 2026-12-28: "attach the
+# long tables".
+DAILY_TABLE_KEEP = 7
+OLDER_DAYS = ("<!--older-days-->", "<!--/older-days-->")
 DAILY_TABLE_DAYS = 30           # "show Daily P&L (raw) going back 1 month" (Jack 2026-10-02)
 
 
@@ -1686,28 +1692,26 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
     h.append('<div style="font-size:15px;font-weight:600;margin:10px 0 4px">'
              'Daily P&amp;L &mdash; the last {} days, as on the dashboard</div>'
              .format(DAILY_TABLE_DAYS))
-    h.append('<table style="border-collapse:collapse">')
-    h.append('<tr style="background:#f0f0f0;font-weight:600">'
-             '<td style="{0}">DATE</td><td style="{1}">RAW$</td>'
-             '<td style="{1}">REWARD$</td><td style="{1}">NET$</td>'
-             '<td style="{1}">CONTRACTS</td></tr>'.format(TDL, TD))
+    # attributes over repeated inline styles: a third of the bytes
+    h.append('<table border="1" bordercolor="#dddddd" cellpadding="5" cellspacing="0" '
+             'style="border-collapse:collapse">')
+    h.append('<tr bgcolor="#f0f0f0" align="right"><th align="left">DATE</th><th>RAW$</th>'
+             '<th>REWARD$</th><th>NET$</th><th>CONTRACTS</th></tr>')
     for i, (day, raw, reward, contracts) in enumerate(dw["daily"]):
-        bg = "#fafafa" if i % 2 else "#fff"
+        if i == DAILY_TABLE_KEEP:
+            h.append(OLDER_DAYS[0])
         net = (raw + reward) if (raw is not None and reward is not None) else None
-        h.append('<tr style="background:{0}"><td style="{1}">{2}</td>'
-                 '<td style="{3}">{4}</td><td style="{3}">{5}</td>'
-                 '<td style="{3};font-weight:600">{6}</td>'
-                 '<td style="{3}">{7:,.0f}</td></tr>'.format(
-                     bg, TDL, day, TD,
-                     _pnl_span(raw) if raw is not None else "n/a",
+        h.append('<tr align="right"><td align="left">{}</td><td>{}</td><td>{}</td>'
+                 '<td><b>{}</b></td><td>{:,.0f}</td></tr>'.format(
+                     day, _pnl_span(raw) if raw is not None else "n/a",
                      money(reward),
                      _pnl_span(net) if net is not None else "n/a", contracts))
+    if len(dw["daily"]) > DAILY_TABLE_KEEP:
+        h.append(OLDER_DAYS[1])
     if dw["daily"]:
-        h.append('<tr style="background:#f0f0f0;font-weight:700">'
-                 '<td style="{0}">TOTAL</td><td style="{1}">{2}</td>'
-                 '<td style="{1}">{3}</td><td style="{1}">{4}</td>'
-                 '<td style="{1}"></td></tr>'.format(
-                     TDL, TD, _pnl_span(t_raw), money(t_rew), _pnl_span(t_raw + t_rew)))
+        h.append('<tr bgcolor="#f0f0f0" align="right"><td align="left"><b>TOTAL</b></td>'
+                 '<td><b>{}</b></td><td><b>{}</b></td><td><b>{}</b></td><td></td></tr>'.format(
+                     _pnl_span(t_raw), money(t_rew), _pnl_span(t_raw + t_rew)))
     h.append("</table>")
     if not dw["daily"]:
         h.append('<div style="color:#c0392b;font-size:12px">No days: {}.</div>'.format(

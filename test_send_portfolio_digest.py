@@ -2051,6 +2051,114 @@ class SizeGateTests(unittest.TestCase):
         self.assertRaises(ValueError, pf.load_dd_calls, path)
 
 
+class FitTests(unittest.TestCase):
+    """Jack 2026-12-28 ("Build all"): "get it under Gmail's cutoff ... use the
+    review's size limit and attach the long tables"."""
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        p = mock.patch.object(pf, "log")
+        p.start()
+        self.addCleanup(p.stop)
+        self.rows = [_row(e, value_d=v, value_now=5.0) for e, v in (
+            ("KXBTCD-26SEP30", 40.0), ("KXHIGHNY-26SEP22", 30.0), ("KXCPIYOY-26NOV", -20.0),
+            ("KXRT-YOUC", 5.0))]
+        self.imm = {"text": "IMM", "html": "<table>" + "<tr><td>day</td></tr>" * 7
+                    + pf.OLDER_DAYS[0] + "<tr><td>old day</td></tr>" * 23 + pf.OLDER_DAYS[1]
+                    + "</table>"}
+        self.advice = {"title": "What to do", "basis": "b", "headline": "h", "drivers": [],
+                       "recs": [("KEEP", "x")], "context": [], "lines": [
+                           {"fam": "FAM ONE", "y": 1.0, "w": 2.0, "l": 3.0, "rest": None,
+                            "rows": [{"name": f"LINE {i}", "y": 1.0, "w": 2.0, "l": 3.0,
+                                      "call": "KEEP", "why": "it pays " * 9} for i in range(30)]}]}
+
+    def fit(self, budget):
+        p = {"today": "2026-09-22", "rows": self.rows, "first_run": False,
+             "prior": {"equity_kalshi": 23000.0}, "equity_kalshi": 22500.0, "cash": 10000.0,
+             "kalshi_positions_value": 12500.0, "equity": 22900.0, "positions_value": 12900.0}
+        return pf.fit_email(p, [], True, self.imm, budget=budget, advice=self.advice)
+
+    def test_the_budget_is_the_reviews(self):
+        import send_imm_review
+        self.assertEqual(pf.EMAIL_BUDGET, send_imm_review.EMAIL_BUDGET)
+
+    def test_a_page_that_fits_is_whole_with_nothing_attached(self):
+        _s, _t, page, full = self.fit(10 ** 6)
+        self.assertIsNone(full)
+        self.assertIn("LINE 29", page)
+        self.assertIn("at the end of this email.", page)
+        self.assertNotIn("Shortened", page)
+
+    def test_folds_go_in_order_and_stop_when_it_fits(self):
+        whole = self.fit(10 ** 6)[2]
+        size = pf.page_bytes(whole)
+        _s, text, page, full = self.fit(size - 1)
+        self.assertEqual(full, whole)                      # the attached page is the whole one
+        self.assertLessEqual(pf.page_bytes(page), size - 1)
+        self.assertIn("Shortened to stay under Gmail's size clip: Every line, down to each "
+                      "family's totals. The attached full digest has everything.", page)
+        self.assertNotIn("LINE 0", page)
+        self.assertIn("FAM ONE", page)
+        self.assertIn("the lines in the attached full digest.", page)
+        self.assertIn("old day", page)                     # the next fold was not needed
+        self.assertIn("KXBTCD-26SEP30", page)
+        self.assertIn("LINE 29", text)                     # the text part is always whole
+        # nothing fits: every fold that saves bytes, and the red line
+        page = self.fit(10)[2]
+        for gone in ("LINE 0", "FAM ONE", "old day", "KXBTCD-26SEP30"):
+            self.assertNotIn(gone, page)
+        self.assertIn("+23 earlier days, in the attached full digest", page)
+        self.assertIn("Still over the size budget", page)
+        self.assertNotIn("past the top 10 families", page)          # it had only a few families
+        self.assertIn("ALL FAMILIES", page)
+        self.assertIn("What to do", page)
+
+    def test_the_switch_and_a_failing_fold_send_the_page_anyway(self):
+        with self.mock.patch.object(pf, "FIT_ENABLED", False):
+            self.assertEqual(self.fit(10)[3], None)
+            self.assertIn("LINE 29", self.fit(10)[2])
+        with self.mock.patch.object(pf, "cut_older_days", side_effect=ValueError("x")):
+            _s, _t, page, full = self.fit(10)
+        self.assertNotIn("LINE 0", page)                   # the fold before it held
+        self.assertIn("old day", page)
+        self.assertIn("LINE 0", full)
+
+    def test_the_full_digest_is_attached_with_its_chart_inside(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        png = os.path.join(d, "c.png")
+        with open(png, "wb") as f:
+            f.write(b"\x89PNG\r\n")
+        full = self.fit(10)[3]
+        name, body = pf.full_attachment("2026-09-22", full, png)
+        self.assertEqual(name, "portfolio-digest-full-2026-09-22.html")
+        self.assertIn('src="data:image/png;base64,iVBORw0K"', body)
+        self.assertNotIn("cid:", body)
+        sent = []
+
+        class Smtp:
+            def __init__(self, *a, **k): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def login(self, *a): pass
+            def sendmail(self, frm, to, msg): sent.append(msg)
+        import email
+        env = {"ALERT_EMAIL_FROM": "a@example.com", "ALERT_EMAIL_PASSWORD": "x"}
+        with self.mock.patch.dict(os.environ, env), \
+                self.mock.patch.object(pf.smtplib, "SMTP_SSL", Smtp):
+            self.assertTrue(pf.send_email("s", "t", "<b>h</b>", png, [(name, body)]))
+            self.assertTrue(pf.send_email("s", "t", "<b>h</b>", png))
+        m, plain = (email.message_from_string(x) for x in sent)
+        self.assertEqual((m.get_content_type(), m["Subject"]), ("multipart/mixed", "s"))
+        self.assertEqual(m.get_all("From"), ["a@example.com"])
+        inner, att = m.get_payload()
+        self.assertEqual((inner.get_content_type(), inner["Subject"]), ("multipart/related", None))
+        self.assertEqual(att.get_filename(), name)
+        self.assertEqual(att.get_payload(decode=True).decode("utf-8"), body)
+        self.assertEqual(plain.get_content_type(), "multipart/related")
+
+
 class AdviceMonthTests(unittest.TestCase):
     """Jack 2026-10-25: "Make sure shrink/double down decisions are also
     contemplating 30D of data not just 7"."""

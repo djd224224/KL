@@ -266,6 +266,16 @@ class DashboardWindowsTests(_DigestTest):
         self.assertEqual(len(dated), 30)
         self.assertTrue(dated[0].startswith("2026-10-01"))
         self.assertIn("-317.39", html)
+        # the rows past 7 days sit between the marks the portfolio email cuts on
+        import send_portfolio_digest as pf
+        self.assertEqual((sd.OLDER_DAYS, sd.DAILY_TABLE_KEEP), (pf.OLDER_DAYS, 7))
+        a, b = (html.index(m) for m in sd.OLDER_DAYS)
+        self.assertEqual(html[a:b].count("<tr"), 23)
+        short = pf.cut_older_days(html)
+        self.assertIn("2026-09-25", short)
+        self.assertNotIn("2026-09-24", short)
+        self.assertIn("+23 earlier days, in the attached full digest", short)
+        self.assertIn("<b>TOTAL</b>", short)
         # TOTAL over the 26 days with a RAW: Sep 6 .. Oct 1
         n = [d for d in range(6, 31)] + [1]
         self.assertIn("{:12s} {:>11s}".format("TOTAL", "{:+,.2f}".format(-sum(n))), text)

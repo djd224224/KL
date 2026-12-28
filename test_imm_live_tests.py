@@ -205,6 +205,47 @@ class RenderTests(unittest.TestCase):
         self.assertIn("* Base size x1.5 split test: RUNNING, day 10 of 14", txt)
         self.assertLess(txt.index("Tape trigger"), txt.index("Base size"))
 
+    @staticmethod
+    def trial(series, status="RUNNING", **kw):
+        c = {"name": f"QUOTE trial: {series}", "status": status, "day": 5, "of": 14,
+             "ends": date(2026, 11, 22), "what": "Widgets: called QUOTE", "est": 2.4, "lo": -1.2,
+             "hi": 6.0, "arm": "quoting", "est_note": "net", "range_note": "+/- 1 SE",
+             "facts": [], "stop_frac": 0.1, "next": "Quoting at x1",
+             "trial": {"series": series, "title": "Widgets & co", "budget": 100.0, "yday": 3.0,
+                       "tot": 12.0, "rew": 20.0, "pnl": -8.0}}
+        c.update(kw)
+        return c
+
+    def test_quote_trials_are_one_table_a_row_each(self):
+        """Jack 2026-12-28: "Give each QUOTE trial one row; the 10 now take 132 lines"."""
+        cards = [tape(tape_ctx())] + [self.trial(f"KXQT{i}") for i in range(8)] + [
+            self.trial("KXNEAR", stop_frac=0.8), self.trial("KXDAY1", est=None, lo=None, hi=None),
+            self.trial("KXP1", "PAUSED", next="Not quoting."),
+            self.trial("KXP2", "PAUSED", next="Not quoting.")]
+        L = lt.text_lines(cards)
+        "\n".join(L).encode("ascii")
+        i = next(i for i, ln in enumerate(L) if ln.startswith("* QUOTE trials (12): "))
+        rows = L[i + 2:]
+        self.assertEqual(len(rows), 13)                       # 12 trials, one shared note
+        self.assertEqual(rows[0].split(), ["KXQT0", "5", "of", "14", "11/22", "+$3", "+$12", "+$20",
+                                           "/", "-$8", "+$2", "-$1", "to", "+$6", "-$100"])
+        self.assertTrue(rows[8].endswith("near its stop"))
+        self.assertIn("one day", rows[9])
+        self.assertTrue(rows[10].endswith("PAUSED"))
+        self.assertEqual(rows[12], "    PAUSED KXP1, KXP2: Not quoting.")
+        self.assertIn("* Tape trigger A/B: RUNNING", "\n".join(L[:i]))
+        h = lt.html(cards)
+        self.assertEqual(h[h.index("QUOTE trials</b>"):].count("<tr"), 13)      # and its head
+        self.assertEqual(h.count("Not quoting."), 1)
+        self.assertIn("Widgets &amp; co", h)
+        # the switch brings the cards back; a card from before the field stays a card
+        with mock.patch.object(lt, "TRIAL_TABLE", False):
+            self.assertIn("* QUOTE trial: KXQT0: RUNNING", "\n".join(lt.text_lines(cards)))
+            self.assertNotIn("QUOTE trials</b>", lt.html(cards))
+        old = self.trial("KXOLD")
+        del old["trial"]
+        self.assertIn("* QUOTE trial: KXOLD: RUNNING", "\n".join(lt.text_lines([old])))
+
     def test_nothing_running_is_no_block(self):
         self.assertEqual(lt.text_lines([]), [])
         self.assertEqual(lt.html([]), "")

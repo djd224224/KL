@@ -102,6 +102,10 @@ class TestCard(unittest.TestCase):
         self.assertEqual((c["status"], c["day"]), ("RUNNING", 2))
         self.assertAlmostEqual(c["est"], 2.0)
         self.assertEqual(c["facts"][1]["value"], "+$4")
+        # the email's one row per trial (Jack 2026-12-28)
+        t = c["trial"]
+        self.assertEqual((t["series"], t["budget"], t["yday"], t["tot"], t["rew"], t["pnl"]),
+                         ("KXQT", qtr.budget_of(ON), 2.0, 4.0, 5.0, -1.0))
         self.assertEqual(qtr.card("KXQT", ON, D, at(2026, 12, 15))["status"], "KEEP")
         lost = dash({"2026-12-01": {"KXQT-1": (1.0, -30.0)}})
         w = qtr.card("KXQT", ON, lost, at(2026, 12, 15))

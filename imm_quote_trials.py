@@ -397,6 +397,10 @@ def card(series: str, e: dict, D: dict, now_utc: datetime,
     used = max(0.0, -tot) / budget if budget else None
     return {
         "name": f"QUOTE trial: {series}", "status": status,
+        # the email's one row per trial (imm_live_tests.trial_rows)
+        "trial": {"series": series, "title": e.get("title") or "", "budget": budget,
+                  "yday": last[1] if last else None, "tot": tot, "rew": sc["rew"],
+                  "pnl": sc["pnl"]},
         "day": min(day, READ_DAYS) if status != "STOPPED" else day, "of": READ_DAYS,
         "ends": ends,
         "what": (f"{e.get('title') or series}: the family watch called it "

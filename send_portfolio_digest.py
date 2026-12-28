@@ -48,6 +48,12 @@ exactly into that trading, the cash with no trade or settlement behind it
 old event-rollup diff (positions endpoint realized + settlement lifetime
 totals) double-counted events traded both ways that then settled.
 
+Size (since 2026-12-28, Jack: "use the review's size limit and attach the
+long tables"): Gmail shows about 102 KB of a message, so an email over
+EMAIL_BUDGET is shortened, its reference tables first (FOLDS), and the whole
+digest goes along as an attached file; a line at the top names what was
+shortened. The plain-text part is always whole. Kill: PF_FIT=0.
+
 Account value = cash + Kalshi's valuation of the open event contracts +
 the perpetual-futures account's equity (the margin API, Jack 2026-09-28) +
 the numbered subaccounts (10/9 on). The subaccounts are API-only, so the
@@ -93,6 +99,7 @@ Recipient: PF_DIGEST_TO (default the sending Gmail, ALERT_EMAIL_FROM) — email 
 """
 
 import argparse
+import base64
 import csv
 import glob
 import json
@@ -3104,7 +3111,10 @@ _VERB_COLOR = {"PAUSE": C_NEG, "SHRINK": C_NEG, "TRIM": C_NEG, "HOLD": "#9a6a00"
                "IDLE": C_MUTED}
 
 
-def advice_html(advice) -> str:
+LINES_WHERE = "at the end of this email."
+
+
+def advice_html(advice, lines_where: str = LINES_WHERE) -> str:
     if advice is None:
         return ""
     if advice.get("error"):
@@ -3151,18 +3161,18 @@ def advice_html(advice) -> str:
                    + "</ul>")
     context = list(advice["context"])
     if advice.get("lines"):
-        context.append("Every line (MLB, Red Rocks, ...): at the end of this email.")
+        context.append(f"Every line (MLB, Red Rocks, ...): {lines_where}")
     if context:
         out.append(f'<div style="color:{C_MUTED};font-size:12px;margin-top:6px">'
                    + "<br>".join(_esc(t) for t in context) + "</div>")
     return "".join(out) + "</div>"
 
 
-def advice_lines_html(advice) -> str:
+def advice_lines_html(advice, families_only: bool = False) -> str:
     """EVERY LINE: one table, a family's totals over its lines, each line's
     call and why under its name (four columns: a phone reads it). Lean
     markup -- attributes over repeated inline styles -- as the email runs
-    near Gmail's ~102 KB clip."""
+    near Gmail's ~102 KB clip. `families_only`: the totals alone (FOLDS)."""
     if not advice or advice.get("error") or not advice.get("lines"):
         return ""
     nl = advice.get("long_days", 30)
@@ -3182,6 +3192,8 @@ def advice_lines_html(advice) -> str:
     for f in advice["lines"]:
         out.append(f'<tr bgcolor="#f6f6f4" valign="top" style="font-weight:600"><td>'
                    f'{_esc(f["fam"])}</td>{cells((f["y"], f["w"], f["l"]))}</tr>')
+        if families_only:
+            continue
         for r in f["rows"]:
             color = _VERB_COLOR.get(r["call"], "#555555")
             out.append(f'<tr valign="top"><td style="padding-left:12px">{_esc(r["name"])}<br>'
@@ -3531,13 +3543,101 @@ def record_day_by_bot(day: str, summary: dict, path: str = DAY_BY_BOT_PATH) -> N
     os.replace(path + ".tmp", path)
 
 
-def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=None):
+# THE SIZE BUDGET (Jack 2026-12-28: "use the review's size limit and attach
+# the long tables"). Gmail cuts a message near 102 KB of HTML (a community
+# figure); the digests of 12/14 to 12/28 ran 179 to 208 KB, so it cut off
+# inside Biggest movers on 13 of those 15 mornings. EMAIL_BUDGET is the
+# review's (send_imm_review). Over it, these folds go one at a time, in this
+# order, until the page fits; the whole digest is then attached.
+FIT_ENABLED = os.environ.get("PF_FIT", "1") != "0"
+EMAIL_BUDGET = int(os.environ.get("PF_EMAIL_BUDGET", "95000"))
+FOLDS = (
+    ("lines", "Every line, down to each family's totals"),
+    ("days", "the daily P&L table past its last 7 days"),
+    ("events", "the event rows of the biggest movers"),
+    ("movers", "the biggest movers past the top 10 families"),
+    ("all_lines", "Every line's family totals"),
+)
+FOLD_MOVERS = 10                  # the families "movers" keeps
+OLDER_DAYS = ("<!--older-days-->", "<!--/older-days-->")     # send_imm_digest's daily table
+
+
+def page_bytes(page: str) -> int:
+    """What Gmail's clip counts: bytes of the HTML (UTF-8), not characters."""
+    return len(page.encode("utf-8"))
+
+
+def cut_older_days(html: str) -> str:
+    """The IMM section with its daily table's older rows left out."""
+    a, b = html.find(OLDER_DAYS[0]), html.find(OLDER_DAYS[1])
+    if a < 0 or b < a:
+        return html
+    n = html[a:b].count("<tr")
+    return (html[:a] + f'<tr><td colspan="5" style="color:{C_MUTED}">+{n} earlier day'
+            f'{"" if n == 1 else "s"}, in the attached full digest</td></tr>'
+            + html[b + len(OLDER_DAYS[1]):])
+
+
+def fold_note(fold, over: bool) -> str:
+    """The line at the top that names what was shortened."""
+    if not fold:
+        return ""
+    names = [lab for key, lab in FOLDS if key in fold]
+    out = (f'<div style="color:{C_MUTED};font-size:12px;margin:2px 0">Shortened to stay under '
+           f"Gmail's size clip: {_esc('; '.join(names))}. The attached full digest has "
+           f'everything.</div>')
+    if over:
+        out += (f'<div style="color:{C_NEG};font-size:12px;font-weight:600;margin:2px 0">Still over '
+                f'the size budget: if Gmail cuts it off, read the attached full digest.</div>')
+    return out
+
+
+def fit_email(*args, budget: int = None, **kw):
+    """build_email's (subject, text, html) plus the whole page when it had to
+    be shortened, else None. A fold that saves nothing is skipped, one that
+    fails ends the folding with the page as it was."""
+    budget = EMAIL_BUDGET if budget is None else budget
+    subject, text, full = build_email(*args, **kw)
+    page, fold = full, ()
+    if not FIT_ENABLED or page_bytes(full) <= budget:
+        return subject, text, full, None
+    try:
+        for key, _lab in FOLDS:
+            shorter = build_email(*args, fold=fold + (key,), **kw)[2]
+            if page_bytes(shorter) < page_bytes(page):
+                page, fold = shorter, fold + (key,)
+            if page_bytes(page) <= budget:
+                break
+        if page_bytes(page) > budget and fold:
+            page = build_email(*args, fold=fold, over=True, **kw)[2]
+    except Exception as e:                        # never holds the email
+        log(f"! digest not shortened any further: {e!r}")
+    log(f"digest size: {page_bytes(full):,} -> {page_bytes(page):,} bytes (budget {budget:,}); "
+        f"shortened: {', '.join(fold) or 'nothing'}")
+    return subject, text, page, full if fold else None
+
+
+def full_attachment(today: str, page: str, chart_png=None):
+    """(name, html file) of the whole digest, its chart inside the file."""
+    if chart_png and os.path.exists(chart_png):
+        with open(chart_png, "rb") as f:
+            page = page.replace("cid:balancechart", "data:image/png;base64,"
+                                + base64.b64encode(f.read()).decode("ascii"))
+    return (f"portfolio-digest-full-{today}.html",
+            '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" '
+            'content="width=device-width,initial-scale=1">'
+            f'<title>Kalshi portfolio {today} (full)</title></head><body>{page}</body></html>')
+
+
+def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=None,
+                fold=(), over: bool = False):
     """(subject, text, html). `imm` is imm_section()'s result: the IMM bot's
     section goes after the movers table, and its PICK-OFF flag onto the
     subject; None leaves the email as it was before 2026-10-02. `advice` is
     imm_advice()'s result (or {"error": why}): the What-to-do block, under
     the day change; None leaves it out. `imm_events` is imm_book_events():
-    the day-by-bot block under the day change; None leaves it out."""
+    the day-by-bot block under the day change; None leaves it out. `fold`:
+    the FOLDS keys the html leaves to the attached digest (fit_email)."""
     today = pf["today"]
     # The "Settled since yesterday, by series" table is gone (Jack
     # 2026-09-29: "remove 'Settled since yesterday, by series'"); settled
@@ -3613,7 +3713,8 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     # the cash that came in with no trade or settlement behind it (reward
     # credits; deposits apart when the transfer reads work), and Kalshi's
     # valuation of the open positions against the mids these rows use.
-    movers, mv_tot, (mv_hidden_n, mv_hidden_net) = family_movers(pf["rows"])
+    movers, mv_tot, (mv_hidden_n, mv_hidden_net) = family_movers(
+        pf["rows"], **({"top_n": FOLD_MOVERS} if "movers" in fold else {}))
     px_why = ("Kalshi's value of the positions vs ours, both at last trades: "
               "a market that never traded sits at its mid" if at == "last trade" else
               "a gap between two valuations, no bot's")
@@ -3749,6 +3850,7 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
          f'color:{C_INK};max-width:820px">']
     h.append(f'<div style="font-size:17px;font-weight:600">Kalshi portfolio'
              f' <span style="color:#888;font-weight:400">— {today} (7am ET)</span></div>')
+    h.append(fold_note(fold, over))
     h.append(f'<div style="font-size:22px;font-weight:700;margin:8px 0 2px">'
              f'Account value ${acct:,.2f}'
              + ("" if unpaid_total is None else
@@ -3826,7 +3928,9 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     if first:
         h.append(f'<div style="color:{C_INK2};margin-bottom:6px">First run — '
                  f'baseline saved; day-over-day starts tomorrow.</div>')
-    h.append(advice_html(advice))
+    h.append(advice_html(advice, "in the attached full digest." if "all_lines" in fold else
+                         "each family's totals at the end of this email, the lines in the "
+                         "attached full digest." if "lines" in fold else LINES_WHERE))
     if chart_ok:
         h.append('<div style="margin:10px 0"><img src="cid:balancechart" '
                  'alt="Daily profit, realized and estimated after rewards" width="760" '
@@ -3847,73 +3951,66 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
              f'grouped as on the IMM dashboard &middot; settled + unrealized at {at} '
              f'&middot; top {len(movers)} of {mv_tot["n_families"]} families</span></div>')
     if movers:
-        mono = "font-family:Consolas,Menlo,monospace;font-size:12px"
-        h.append('<table style="border-collapse:collapse;font-size:13px">')
-        h.append(f'<tr style="background:#f0f0f0;font-weight:600">'
-                 f'<td style="{TDL}">Family / event</td>'
-                 f'<td style="{TD}">Day P&amp;L $</td>'
-                 f'<td style="{TD}">Realized $</td><td style="{TD}">Unrealized $</td>'
-                 f'<td style="{TD}">Open now $</td><td style="{TDL}">Why</td></tr>')
+        # attributes over repeated inline styles: a third of the bytes
+        grey = f'style="color:{C_MUTED};font-size:11px"'
+        h.append('<table border="1" bordercolor="#dddddd" cellpadding="4" cellspacing="0" '
+                 'style="border-collapse:collapse;font-size:13px">'
+                 '<tr bgcolor="#f0f0f0" align="right" style="font-weight:600">'
+                 '<td align="left">Family / event</td><td>Day P&amp;L $</td><td>Realized $</td>'
+                 '<td>Unrealized $</td><td>Open now $</td><td align="left">Why</td></tr>')
         for name, g in movers:
             n = len(g["rows"])
-            h.append(f'<tr style="background:#f6f6f4">'
-                     f'<td style="{TDL}font-weight:700">{_esc(name)} '
-                     f'<span style="color:{C_MUTED};font-weight:400;font-size:11px">'
-                     f'{n} event{"s" if n != 1 else ""}</span></td>'
-                     f'<td style="{TD}font-weight:700">{_pnl_span(g["day"])}</td>'
-                     f'<td style="{TD}">{_pnl_span(g["realized"])}</td>'
-                     f'<td style="{TD}">{_pnl_span(g["unreal"])}</td>'
-                     f'<td style="{TD}">{g["value_now"]:,.2f}</td>'
-                     f'<td style="{TDL}"></td></tr>')
+            h.append(f'<tr bgcolor="#f6f6f4" align="right">'
+                     f'<td align="left"><b>{_esc(name)}</b> '
+                     f'<span {grey}>{n} event{"s" if n != 1 else ""}</span></td>'
+                     f'<td><b>{_pnl_span(g["day"])}</b></td><td>{_pnl_span(g["realized"])}</td>'
+                     f'<td>{_pnl_span(g["unreal"])}</td><td>{g["value_now"]:,.2f}</td>'
+                     f'<td></td></tr>')
+            if "events" in fold:
+                continue
             for r in g["top"]:
                 sub = mover_group(r)
-                lab = f'<span style="{mono}">{_esc(r["event"])}</span>'
-                if sub:
-                    lab += f' <span style="color:{C_MUTED};font-size:11px">{_esc(sub)}</span>'
-                h.append(f'<tr>'
-                         f'<td style="{TDL}padding-left:22px;">{lab}</td>'
-                         f'<td style="{TD}">{_pnl_span(r["day"])}</td>'
-                         f'<td style="{TD}">{_pnl_span(r["realized"])}</td>'
-                         f'<td style="{TD}">{_pnl_span(r["value_d"])}</td>'
-                         f'<td style="{TD}">{r["value_now"]:,.2f}</td>'
-                         f'<td style="{TDL}color:{C_MUTED};font-size:12px">'
-                         f'{_esc(_mover_tag(r))}</td></tr>')
+                h.append(f'<tr align="right"><td align="left" style="padding-left:16px">'
+                         f'<code>{_esc(r["event"])}</code>'
+                         + (f' <span {grey}>{_esc(sub)}</span>' if sub else "")
+                         + f'</td><td>{_pnl_span(r["day"])}</td>'
+                         f'<td>{_pnl_span(r["realized"])}</td><td>{_pnl_span(r["value_d"])}</td>'
+                         f'<td>{r["value_now"]:,.2f}</td>'
+                         f'<td align="left" {grey}>{_esc(_mover_tag(r))}</td></tr>')
             more = n - len(g["top"])
             if more > 0:
-                h.append(f'<tr><td style="{TDL}padding-left:22px;color:{C_MUTED};font-size:11px" '
-                         f'colspan="6">+{more} more event{"s" if more != 1 else ""}</td></tr>')
+                h.append(f'<tr><td colspan="6" style="padding-left:16px"><span {grey}>+{more} more '
+                         f'event{"s" if more != 1 else ""}</span></td></tr>')
         if mv_hidden_n:
-            h.append(f'<tr style="color:{C_MUTED}">'
-                     f'<td style="{TDL}">+{mv_hidden_n} more families</td>'
-                     f'<td style="{TD}">{_pnl_span(mv_hidden_net)}</td>'
-                     f'<td style="{TD}" colspan="4"></td></tr>')
-        h.append(f'<tr style="background:#f0f0f0;font-weight:700">'
-                 f'<td style="{TDL}">ALL FAMILIES</td>'
-                 f'<td style="{TD}">{_pnl_span(mv_tot["day"])}</td>'
-                 f'<td style="{TD}">{_pnl_span(mv_tot["realized"])}</td>'
-                 f'<td style="{TD}">{_pnl_span(mv_tot["unreal"])}</td>'
-                 f'<td style="{TD}">{mv_tot["value_now"]:,.2f}</td>'
-                 f'<td style="{TDL}font-weight:400;color:{C_INK2}">'
-                 f'{mv_tot["n_events"]} events</td></tr>')
-        h.append('</table>')
+            h.append(f'<tr align="right" style="color:{C_MUTED}">'
+                     f'<td align="left">+{mv_hidden_n} more families</td>'
+                     f'<td>{_pnl_span(mv_hidden_net)}</td><td colspan="4"></td></tr>')
+        h.append(f'<tr bgcolor="#f0f0f0" align="right" style="font-weight:700">'
+                 f'<td align="left">ALL FAMILIES</td><td>{_pnl_span(mv_tot["day"])}</td>'
+                 f'<td>{_pnl_span(mv_tot["realized"])}</td><td>{_pnl_span(mv_tot["unreal"])}</td>'
+                 f'<td>{mv_tot["value_now"]:,.2f}</td>'
+                 f'<td align="left" style="font-weight:400;color:{C_INK2}">'
+                 f'{mv_tot["n_events"]} events</td></tr></table>')
     else:
         h.append(f'<div style="color:{C_INK2}">Nothing moved since the prior '
                  f'morning.</div>')
 
     if imm is not None:
         if imm.get("html"):
-            h.append(imm["html"])
+            h.append(cut_older_days(imm["html"]) if "days" in fold else imm["html"])
         else:
             why = str(imm.get("error", "?")).replace("&", "&amp;").replace("<", "&lt;")
             h.append(f'<div style="border-top:2px solid #ddd;margin-top:22px;'
                      f'padding-top:12px;color:{C_NEG};font-weight:600">'
                      f'Incentive MM section unavailable: {why}</div>')
-    h.append(advice_lines_html(advice))
+    if "all_lines" not in fold:
+        h.append(advice_lines_html(advice, families_only="lines" in fold))
     h.append('</div>')
     return subject, text, "".join(h)
 
 
-def send_email(subject: str, text: str, html: str, chart_png) -> bool:
+def send_email(subject: str, text: str, html: str, chart_png, attach=()) -> bool:
+    """Send to RECIPIENTS; `attach`: (name, html) files."""
     frm = os.environ.get("ALERT_EMAIL_FROM", "")
     pw = os.environ.get("ALERT_EMAIL_PASSWORD", "")
     if not frm or not pw:
@@ -3934,6 +4031,17 @@ def send_email(subject: str, text: str, html: str, chart_png) -> bool:
         img.add_header("Content-Disposition", "inline",
                        filename=os.path.basename(chart_png))
         root.attach(img)
+    if attach:
+        page = root
+        root = MIMEMultipart("mixed")
+        for k in ("Subject", "From", "To"):
+            root[k] = page[k]
+            del page[k]
+        root.attach(page)
+        for name, content in attach:
+            part = MIMEText(content, "html", "utf-8")
+            part.add_header("Content-Disposition", "attachment", filename=name)
+            root.attach(part)
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
             server.login(frm, pw)
@@ -4104,8 +4212,8 @@ def main(argv=None) -> int:
         except Exception as e:                    # never holds the email
             log(f"! day by bot unavailable: {e!r}")
 
-    subject, text, html = build_email(pf, history_preview, chart_ok, imm, advice=advice,
-                                      imm_events=imm_events)
+    subject, text, html, full = fit_email(pf, history_preview, chart_ok, imm, advice=advice,
+                                          imm_events=imm_events)
     if not (args.test or args.dry_run):
         try:        # the IMM dashboard's account card shows each morning's day
             record_day_by_bot(today_str, account_summary(pf, day_split(pf, imm_events)))
@@ -4117,6 +4225,17 @@ def main(argv=None) -> int:
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html)
     log(f"digest built: {len(pf['rows'])} event rows; html -> {html_path}")
+    attach = []
+    if full:
+        try:
+            attach = [full_attachment(today_str, full, chart_png if chart_ok else None)]
+            with open(os.path.join(LOG_DIR, f"digest_full_{today_str}.html"), "w",
+                      encoding="utf-8") as f:
+                f.write(attach[0][1])
+        except OSError as e:                      # never holds the email
+            log(f"! full digest file: {e!r}")
+            if not attach:                        # nothing to point at: the whole page then
+                html = full
 
     if args.dry_run:
         log("dry run: not sending")
@@ -4125,7 +4244,7 @@ def main(argv=None) -> int:
 
     ok = False
     for attempt in range(1, attempts + 1):
-        ok = send_email(subject, text, html, chart_png if chart_ok else None)
+        ok = send_email(subject, text, html, chart_png if chart_ok else None, attach)
         if ok:
             break
         if attempt < attempts:

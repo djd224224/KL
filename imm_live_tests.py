@@ -14,7 +14,9 @@ yesterday:
   base size split    x1.5 on the "test" half of the series.
                      imm_size_test_report.score, by ET day, each half against
                      its own 14 days before (family watch pass 7 emails it).
-  QUOTE trials       one card per trial (P2, 2026-12-03): a new family the
+  QUOTE trials       one row per trial (Jack 2026-12-28: "Give each QUOTE
+                     trial one row"; a card each before, IMM_TRIAL_TABLE=0
+                     brings them back) (P2, 2026-12-03): a new family the
                      family watch called QUOTE, quoted at x1 on its own loss
                      budget, read at day 14 (imm_quote_trials.card).
   toxic-fill A/Bs    IMM_TOX_PAUSE / IMM_TOX_HALVE=ab (Jack 2026-12-15: "Yes,
@@ -48,6 +50,7 @@ SHOW_AFTER_END_DAYS = 3          # a finished test's verdict shows this many mor
 TAPE_SINCE = date(2026, 11, 2)   # the tape A/B was built that day: nothing before it
 TAPE_QUIET_DAYS = 7              # no tape window in this many days: the A/B is off
 NEAR_STOP = 0.5                  # this far to its stop line, a test is flagged
+TRIAL_TABLE = os.environ.get("IMM_TRIAL_TABLE", "1") != "0"   # 0: a card per QUOTE trial
 TOX_QUIET_DAYS = 7               # no toxic-fill unit in this many days: that A/B is off
 
 INK, MUTED, TRACK = "#222", "#888", "#e3e3e3"
@@ -361,12 +364,101 @@ def summary(cards: list):
     return f"{head}, none near its stop line", MUTED
 
 
+def split_trials(cards: list):
+    """(the cards, the QUOTE trials that go one to a row)."""
+    trials = [c for c in cards if c.get("trial")] if TRIAL_TABLE else []
+    return [c for c in cards if c not in trials], trials
+
+
+def trial_note(trials: list) -> str:
+    """What every running trial does next, said once under the table."""
+    of = trials[0]["of"]
+    return (f"New families quoted at x1, net $ (rewards + P&L, carried positions marked). Each stops "
+            f"by itself at its stop, counted from its start; the read is day {of}, its end date.")
+
+
+def trial_rows(trials: list) -> list:
+    """The QUOTE trials table's cells, a dict of strings per trial; `next` only
+    for a trial that is not simply running."""
+    out = []
+    for c in trials:
+        t = c["trial"]
+        out.append({
+            "series": t["series"], "title": t["title"], "status": c["status"],
+            "day": f"{c['day']} of {c['of']}", "ends": f"{c['ends'].month}/{c['ends'].day}",
+            "yday": usd(t["yday"]), "tot": usd(t["tot"]),
+            "split": f"{usd(t['rew'])} / {usd(t['pnl'])}",
+            "est": usd(c["est"]) if c["est"] is not None else "",
+            "range": (f"{usd(c['lo'])} to {usd(c['hi'])}" if c["est"] is not None else "one day"),
+            "stop": usd(-t["budget"]), "near": (c.get("stop_frac") or 0) >= NEAR_STOP,
+            "next": "" if c["status"] == "RUNNING" else c["next"]})
+    return out
+
+
+def trial_notes(trials: list) -> list:
+    """[(STATUS, "KXA, KXB", what comes next)] of the trials not simply running,
+    a note that several share said once."""
+    got = {}
+    for r in trial_rows(trials):
+        if r["next"]:
+            got.setdefault((r["status"], r["next"]), []).append(r["series"])
+    return [(st, ", ".join(ss), nxt) for (st, nxt), ss in got.items()]
+
+
+def trials_text(trials: list) -> list:
+    if not trials:
+        return []
+    fmt = "    {:26s} {:>8s} {:>6s} {:>7s} {:>8s} {:>15s} {:>7s} {:>15s} {:>7s}"
+    L = [f"* QUOTE trials ({len(trials)}): {trial_note(trials)}",
+         fmt.format("SERIES", "DAY", "ENDS", "YDAY", "TO DATE", "REWARDS / P&L", "A DAY",
+                    "RANGE (1 SE)", "STOP")]
+    for r in trial_rows(trials):
+        L.append(fmt.format(r["series"][:26], r["day"], r["ends"], r["yday"], r["tot"], r["split"],
+                            r["est"], r["range"], r["stop"])
+                 + ("" if r["status"] == "RUNNING" else "  " + r["status"])
+                 + ("  near its stop" if r["near"] and r["status"] == "RUNNING" else ""))
+    return L + [f"    {st} {ss}: {nxt}" for st, ss, nxt in trial_notes(trials)]
+
+
+def trials_html(trials: list) -> str:
+    """One table, a row per trial: attributes over repeated inline styles, as
+    the email runs near Gmail's clip."""
+    if not trials:
+        return ""
+    grey = f'style="font-size:11px;color:{MUTED}"'
+
+    def num(s, extra=""):
+        col = GREEN if s.startswith("+") else RED if s.startswith("-") else "#555"
+        return f'<td align="right"><span style="color:{col}">{_esc(s)}</span>{extra}</td>'
+
+    h = [f'<div style="margin:10px 0 2px"><b style="font-size:14px">QUOTE trials</b> '
+         f'<span {grey}>{_esc(trial_note(trials))}</span></div>'
+         f'<table border="1" bordercolor="#dddddd" cellpadding="4" cellspacing="0" '
+         f'style="border-collapse:collapse;font-size:12px"><tr bgcolor="#f0f0f0">'
+         f'<th align="left">Series</th><th align="right">Day</th><th align="right">Ends</th>'
+         f'<th align="right">Yday</th><th align="right">To date (rewards / P&amp;L)</th>'
+         f'<th align="right">A day (+/- 1 SE)</th><th align="right">Stop</th></tr>']
+    for r in trial_rows(trials):
+        pill = "" if r["status"] == "RUNNING" else " " + _pill(r["status"])
+        title = f' <span {grey}>{_esc(r["title"])}</span>' if r["title"] else ""
+        stop = f'<b style="color:{RED}">{_esc(r["stop"])}, near</b>' if r["near"] else _esc(r["stop"])
+        h.append(f'<tr><td>{_esc(r["series"])}{pill}{title}</td><td align="right">{r["day"]}</td>'
+                 f'<td align="right">{r["ends"]}</td>{num(r["yday"])}'
+                 + num(r["tot"], f' <span {grey}>{_esc(r["split"])}</span>')
+                 + num(r["est"], f' <span {grey}>{_esc(r["range"])}</span>')
+                 + f'<td align="right">{stop}</td></tr>')
+    return "".join(h) + "</table>" + "".join(
+        f'<div style="font-size:12px;margin:3px 0">{_pill(st)} {_esc(ss)}: {_esc(nxt)}</div>'
+        for st, ss, nxt in trial_notes(trials))
+
+
 def text_lines(cards: list) -> list:
     """The plain-text block (ASCII: the task console is cp1252)."""
     if not cards:
         return []
     words, _col = summary(cards)
     L = [f"LIVE A/B TESTS -- results through yesterday; {words}"]
+    cards, trials = split_trials(cards)
     for c in cards:
         if c.get("error"):
             L.append(f"* {c['name']}: not available ({c['error']})")
@@ -381,7 +473,7 @@ def text_lines(cards: list) -> list:
         L.append("    " + " | ".join(f"{f['label']} {f['value']} ({f['sub']})"
                                      for f in c["facts"]))
         L.append(f"    Next: {c['next']}")
-    return L
+    return L + trials_text(trials)
 
 
 def _pill(status: str) -> str:
@@ -480,11 +572,12 @@ def html(cards: list) -> str:
     if not cards:
         return ""
     words, col = summary(cards)
+    cards, trials = split_trials(cards)
     return ('<div style="font-size:15px;font-weight:600;margin:16px 0 4px">Live A/B tests '
             f'<span style="color:#888;font-weight:400;font-size:12px">results through '
             f'yesterday &middot; </span><span style="color:{col};font-weight:'
             f'{"600" if col != MUTED else "400"};font-size:12px">{_esc(words)}</span></div>'
-            + "".join(_card_html(c) for c in cards))
+            + "".join(_card_html(c) for c in cards) + trials_html(trials))
 
 
 def main(argv=None) -> int:
