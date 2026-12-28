@@ -478,6 +478,11 @@ footer { color: var(--muted); font-size: 12px; }
 .sb .k { font-size: 12px; color: var(--ink-2); }
 .sb .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
 .sb .s { font-size: 12px; color: var(--ink-2); line-height: 1.35; }
+.sbd { border-top: 1px solid var(--border); padding-top: 7px; min-width: 0; }
+.sbd summary { cursor: pointer; font-size: 13px; }
+.sbd summary .when { font-weight: 400; font-size: 12px; color: var(--ink-2); }
+.sbd .tw { margin-top: 8px; }
+.sbd .fine { margin-top: 6px; }
 .farm .card { padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .farm h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .farm h3 .when { font-weight: 400; font-size: 12px; color: var(--ink-2); }
@@ -1937,10 +1942,14 @@ function attentionItems() {
   }
   const opp = D.opp || {};
   const g72 = (opp.new_groups || {})["72"] || [];
-  const prom = g72.filter((r) => r.flag === "promising");
-  if (prom.length) out.push({ s: "info", t: prom.length + " promising new launch" + (prom.length > 1 ? "es" : "") + " not quoted (72h): " + prom.slice(0, 3).map((r) => r.ser + " " + fmtUSD(r.g_est) + "/day").join(", "), go: "opps" });
-  // the review's bar for an enrolment: x1 over the next 90 days' listed pool (it fired at $1/day until 2026-12-28)
+  // the review's bar for an enrolment: the estimate over the next 90 days' listed pool (the unquoted alert fired at $1/day
+  // until 2026-12-28, and the launches alert on today's pool, often a listing boost). A launch or series whose 90-day
+  // figure was not read stays in at today's figure, and says so.
   const bar90 = num((opp.params || {}).unquoted_alert_90d);
+  const l90 = (r) => !bar90 || r.g_est_90d == null;
+  const prom = g72.filter((r) => r.flag === "promising" && (l90(r) || num(r.g_est_90d) >= bar90));
+  if (prom.length) out.push({ s: "info", t: prom.length + " promising new launch" + (prom.length > 1 ? "es" : "") + " not quoted (72h)" + (bar90 ? " at " + fmtUSD(bar90, { dp: 0 }) + "+/day over 90 days" : "") + ": " +
+    prom.slice(0, 3).map((r) => r.ser + " " + fmtUSD(l90(r) ? r.g_est : r.g_est_90d) + "/day" + (bar90 && l90(r) ? " today (90 days not read)" : "")).join(", "), go: "opps" });
   // a series whose 90-day figure was not read (an older scan, or the read failed) stays in, at today's figure, and says so
   const no90 = (r) => !bar90 || r.x1_90d == null;
   const uqp = ((opp.unquoted || {}).rows || []).filter((r) => r.promising && (no90(r) || num(r.x1_90d) >= bar90));
@@ -4379,7 +4388,7 @@ function renderFarm() {
   let h = "";
   const cells = scoreCells();
   if (cells.length) h += '<div class="card board"><h3>Scoreboard <span class="when">the farm\'s own numbers</span></h3><div class="sb">' +
-    cells.map((x) => '<div class="cell" title="' + esc(x.t) + '"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(x.v) + '</div><div class="s">' + esc(x.s) + "</div></div>").join("") + "</div></div>";
+    cells.map((x) => '<div class="cell" title="' + esc(x.t) + '"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(x.v) + '</div><div class="s">' + esc(x.s) + "</div></div>").join("") + "</div>" + scoreMore() + "</div>";
   if (cap && cap.rows && cap.rows.length) {
     const tot = cap.rows.reduce((t, r) => t + Math.max(0, num(r.value)), 0) || 1;
     const col = (r) => "var(" + (CAPC[r.key] || "--muted") + ")";
@@ -4397,6 +4406,78 @@ function renderFarm() {
   }
   $("farm").hidden = !h;
   $("farm").innerHTML = h;
+  drawScoreMore();
+}
+// BEHIND THE SCOREBOARD (Jack 2026-12-28: "1-5"): which families the tax comes from, which series Kalshi paid furthest
+// from the estimate, and where our share of the pool is moving. Each is one line that says its headline and opens to
+// its table: the tax's is open at desktop width, all are closed on a phone, and each stays as left for the tab's life (imm.sb).
+const SBOPEN = new Set((() => {
+  try { const v = sessionStorage.getItem("imm.sb"); return v == null ? (NARROW ? [] : ["tax"]) : JSON.parse(v); } catch (e) { return []; }
+})());
+const sbDay = (iso) => iso ? +iso.slice(5, 7) + "/" + +iso.slice(8, 10) : "";
+function scoreMore() {
+  const c = D.cards || {}, fam = c.fam, gp = (c.paid || {}).gaps, out = [];
+  if (fam && fam.fams && fam.fams.length) {
+    const worst = fam.fams.filter((r) => r.pnl < 0).slice(0, 3).map((r) => r.family + " " + fmtUSD(r.pnl, { sign: true, dp: 0 }));
+    out.push({ k: "tax", h: "Where the tax comes from", s: fam.days + " days to " + sbDay(fam.to) + (fam.days_read < fam.days ? " (" + fam.days_read + " read)" : "") + (worst.length ? " · " + worst.join(", ") : ""),
+      f: "Trading by family (measured at each day's marks), split into the day's new fills and the carry (positions held from before, re-marked or settled), beside the rewards it earned (modeled). Tax = trading loss over rewards. From the daily review's family file, written each morning." });
+  }
+  if (gp && gp.n) {
+    const one = (r) => r.series + " " + fmtUSD(r.gap, { sign: true, dp: 0 });
+    out.push({ k: "paid", h: "Paid against modeled, by series", s: gp.days + " days · " + fmtNum(gp.n) + " series, " + fmtNum(gp.within) + " within $5" +
+        (gp.less.length ? " · most under: " + one(gp.less[0]) : "") + (gp.more.length ? " · most over: " + one(gp.more[0]) : ""),
+      f: "Kalshi's credits (measured) less the bot's estimate (modeled) for the same program periods, by series: the largest dollar gaps each way. Periods = those credited / those the estimate expected a credit for." });
+  }
+  if (fam && fam.edge && fam.edge.length) {
+    const er = fam.edge.filter((e) => e.verdict === "eroding"), up = fam.edge.filter((e) => e.verdict === "strengthening"), ed = fam.edge_days || [7, 21];
+    out.push({ k: "share", h: "Pool share by family", s: "last " + ed[0] + " days against the " + ed[1] + " before, to " + sbDay(fam.to) + " · " +
+        (er.length ? er.length + " eroding: " + er.map((e) => e.family).join(", ") : "none eroding") + (up.length ? " · " + up.length + " strengthening" : ""),
+      f: "Our share of the reward pool on the markets we quote (the cycle log's own estimate, modeled), and rewards per $1,000 resting. Eroding = the leading ratio down 25% or more, strengthening = up 33% or more: the daily review's edge watch. A family needs 4 recent and 10 earlier days with orders resting to be read." });
+  }
+  return out.map((x) => '<details class="sbd" data-k="' + x.k + '"' + (SBOPEN.has(x.k) ? " open" : "") + "><summary><b>" + esc(x.h) + '</b> <span class="when">' + esc(x.s) + '</span></summary><div class="tw" id="sb_' + x.k + '"></div><div class="fine">' + esc(x.f) + "</div></details>").join("");
+}
+function drawScoreMore() {
+  const c = D.cards || {}, fam = c.fam || {}, gp = (c.paid || {}).gaps;
+  const usd = (k) => (r) => r[k] == null ? '<span class="muted">—</span>' : '<span class="' + cls(r[k]) + '">' + fmtUSD(r[k], { sign: true, dp: 0 }) + "</span>";
+  if ($("sb_tax")) {
+    const b = fam.book || {};
+    table($("sb_tax"), [
+      { k: "family", label: "Family" },
+      { k: "pnl", label: "Trading", num: true, fmt: usd("pnl") },
+      { k: "pnl_new", label: "New fills", num: true, fmt: usd("pnl_new"), title: "The day's own fills, marked at the day's end" },
+      { k: "pnl_carry", label: "Carry", num: true, fmt: usd("pnl_carry"), title: "Positions held from before the day, re-marked or settled" },
+      { k: "rew", label: "Rewards", num: true, fmt: (r) => fmtUSD(r.rew, { dp: 0 }), title: "Modeled" },
+      { k: "net", label: "Net", num: true, fmt: usd("net") },
+      { k: "tax", label: "Tax", num: true, fmt: (r) => r.tax == null ? '<span class="muted">—</span>' : r.tax < 0 ? '<span class="muted">gain</span>' : fmtPct(r.tax, 0), title: "Trading loss over rewards" },
+    ], fam.fams, { sortKey: "pnl", dir: 1, limit: 8,
+      totalRow: { family: "All families", pnl: fmtUSD(b.pnl, { sign: true, dp: 0 }), rew: fmtUSD(b.rew, { dp: 0 }), net: fmtUSD(b.net, { sign: true, dp: 0 }), tax: b.tax == null ? "" : fmtPct(b.tax, 0) } });
+  }
+  if ($("sb_paid")) {
+    table($("sb_paid"), [
+      { k: "series", label: "Series", fmt: (r) => '<span class="mono">' + esc(r.series) + "</span>" },
+      { k: "gap", label: "Paid less modeled", num: true, fmt: usd("gap") },
+      { k: "paid", label: "Paid", num: true, fmt: (r) => fmtUSD(r.paid, { dp: 0 }) },
+      { k: "est", label: "Modeled", num: true, fmt: (r) => fmtUSD(r.est, { dp: 0 }) },
+      { k: "ratio", label: "Paid / modeled", num: true, sort: (r) => r.est > 0 ? r.paid / r.est : null, fmt: (r) => r.est > 0 ? fmtPct(r.paid / r.est, 0) : '<span class="muted">—</span>' },
+      { k: "n_paid", label: "Periods", num: true, fmt: (r) => fmtNum(r.n_paid) + " / " + fmtNum(r.n_est), title: "Periods credited / periods the estimate expected a credit for" },
+    ], gp.less.concat(gp.more.slice().reverse()), { limit: 8, empty: "Every series was paid within $5 of its estimate." });
+  }
+  if ($("sb_share")) {
+    const chg = (v) => v == null ? '<span class="muted">—</span>' : '<span class="' + cls(v - 1, 0.05) + '">' + (v >= 1 ? "+" : "−") + Math.abs((v - 1) * 100).toFixed(0) + "%</span>";
+    table($("sb_share"), [
+      { k: "family", label: "Family" },
+      { k: "share", label: "Share now", num: true, fmt: (r) => r.share == null ? '<span class="muted">—</span>' : fmtPct(r.share, 1) },
+      { k: "share_base", label: "Before", num: true, fmt: (r) => r.share_base == null ? '<span class="muted">—</span>' : fmtPct(r.share_base, 1) },
+      { k: "share_ratio", label: "Share change", num: true, fmt: (r) => chg(r.share_ratio) },
+      { k: "rew_per_1k_ratio", label: "Reward per $1k resting", num: true, fmt: (r) => chg(r.rew_per_1k_ratio), title: "Rewards per $1,000 resting, the last days against the earlier ones" },
+      { k: "rew", label: "Rewards", num: true, fmt: (r) => fmtUSD(r.rew, { dp: 0 }), title: "Modeled, the recent days" },
+      { k: "verdict", label: "Read", sort: (r) => r.lead, fmt: (r) => '<span class="' + (r.verdict === "eroding" ? "down" : r.verdict === "strengthening" ? "up" : "muted") + '">' + esc(r.verdict) + "</span>" },
+    ], fam.edge, { sortKey: "verdict", dir: 1, limit: 8 });
+  }
+  $("farm").querySelectorAll("details.sbd").forEach((d) => d.addEventListener("toggle", () => {
+    if (d.open) SBOPEN.add(d.dataset.k); else SBOPEN.delete(d.dataset.k);
+    try { sessionStorage.setItem("imm.sb", JSON.stringify([...SBOPEN])); } catch (e) { /* private mode */ }
+  }));
 }
 
 /* ======================= the live strip ======================= */
@@ -4427,6 +4508,14 @@ function stripPnl() {
     return { v: num(t.pnl) + num(LIVE.pnl) - num(b.status_pnl), et: true };
   return { v: num(LIVE.pnl), et: false };
 }
+function liveAcct(now) {              // the risk daemon's reading of the account, every 30 s (Jack 2026-12-28: "1-5")
+  const a = LIVE.acct;
+  if (!a || a.usd == null) return "";
+  return '<span title="The risk daemon\'s reading, taken every 30 seconds: cash plus positions at Kalshi\'s last trade on the main account (measured; the other accounts are in the Account box above, once a build). The change is since the bot\'s 5am CT roll, deposits and withdrawals netted; rewards credited count in it. Resting = the resting orders\' cost as a multiple of the account' + (a.warn ? "; the daemon warns at " + num(a.warn) + "×" : "") + '.">account <b>' + fmtUSD(a.usd, { dp: 0 }) + "</b>" +
+    (a.chg != null ? ' <span class="' + cls(a.chg) + '">' + fmtUSD(a.chg, { sign: true, dp: 0 }) + "</span> since 5am CT" : "") +
+    (a.x != null ? " · resting " + num(a.x).toFixed(1) + "×" : "") +
+    (now - a.at > 180 ? ' <span class="bad">read ' + dur(now - a.at) + " ago</span>" : "") + "</span>";
+}
 function renderLive() {
   const b = $("livebar");
   if (!LIVE || !LIVE.at) { b.hidden = true; return; }
@@ -4434,6 +4523,7 @@ function renderLive() {
   const halt = LIVE.halt_file ? "HALT file present" : LIVE.halted > now ? "loss halt until " + tET(LIVE.halted) : "";
   b.className = "livebar" + (old || halt ? " old" : "");
   b.innerHTML = "<span><b>Bot now</b> · cycle " + tET(LIVE.at) + (old ? ' <span class="bad">' + dur(age) + " ago</span>" : "") + "</span>" +
+    liveAcct(now) +
     (LIVE.quoted != null ? "<span>quoting <b>" + fmtNum(LIVE.quoted) + "</b> of " + fmtNum(LIVE.of) + "</span>" : "") +
     (LIVE.est != null ? '<span title="The bot\'s own estimate of its rewards a day at this cycle\'s size (modeled)">est <b>' + fmtUSD(LIVE.est, { dp: 0 }) + "</b>/day</span>" : "") +
     (sp ? '<span title="' + (sp.et ? "ET day: the page\'s trading P&amp;L at its build plus the bot\'s own change since (the bot\'s marks). The bot\'s own day, since 5am CT, reads " + esc(fmtUSD(LIVE.pnl, { sign: true, dp: 0 })) + ": the figure its loss halt reads."

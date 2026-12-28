@@ -57,6 +57,13 @@ class Rv:
         self.briefs += 1
         return dict(self.brief, asked=day.isoformat()) if self.brief else {}
 
+    fams = 0
+    fam = {"days": 7, "fams": [{"family": "A", "pnl": -3.0}], "edge": []}
+
+    def family_brief(self, day):
+        self.fams += 1
+        return dict(self.fam, to=day.isoformat()) if self.fam else {}
+
 
 class Cards(unittest.TestCase):
     def setUp(self):
@@ -190,6 +197,23 @@ class Scoreboard(unittest.TestCase):
         for bad in (None, {}, {"recent": None}, {"recent": {"days": 28}}):
             self.assertIsNone(C.paid_card(bad), bad)
 
+    def test_the_series_paid_furthest_from_the_estimate_each_way(self):
+        """Jack 2026-12-28: "1-5", to "the 102% is one number over 594 series"."""
+        s = lambda paid, est, n=1: {"paid": paid, "est": est, "n_paid": n, "n_est": n + 1}
+        series = {"KXA": s(50.0, 80.0), "KXB": s(0.0, 12.5), "KXC": s(9.0, 10.0), "KXD": s(40.0, 20.0, 4),
+                  "KXE": s(7.0, 0.0), "KXF": s(3.0, 3.0), "KXG": {"paid": None, "est": 1.0}, "KXH": "junk"}
+        got = C.paid_gaps(series, rows=2, least=5.0)
+        self.assertEqual((got["n"], got["within"]), (6, 2))                      # C and F are within $5
+        self.assertEqual(got["less"], [{"series": "KXA", "paid": 50.0, "est": 80.0, "gap": -30.0, "n_paid": 1, "n_est": 2},
+                                       {"series": "KXB", "paid": 0.0, "est": 12.5, "gap": -12.5, "n_paid": 1, "n_est": 2}])
+        self.assertEqual([(r["series"], r["gap"]) for r in got["more"]], [("KXD", 20.0), ("KXE", 7.0)])
+        self.assertEqual(C.paid_gaps({"KXC": s(9.0, 10.0)}), {"n": 1, "less": [], "more": [], "within": 1})
+        for bad in (None, {}, [], {"KXG": {"paid": None, "est": 1.0}}):
+            self.assertIsNone(C.paid_gaps(bad), bad)
+        card = C.paid_card({"recent": {"days": 28, "paid": 2.0, "est": 1.0, "ratio": 2.0, "series": series}})
+        self.assertEqual((card["gaps"]["days"], card["gaps"]["n"], card["gaps"]["less"][0]["series"]), (28, 6, "KXA"))
+        self.assertNotIn("gaps", C.paid_card({"recent": {"days": 28, "paid": 2.0, "est": 1.0, "ratio": 2.0}}))
+
     def test_the_tax_line_both_ways(self):
         tx = self.rv.tax_split(date(2026, 12, 27), 7)
         card = C.tax_card({28: dict(tx, days=28, tax=0.45), 7: tx, 3: {"days_read": 0}, 5: {"error": "x"}}, "2026-12-27")
@@ -217,6 +241,17 @@ class Scoreboard(unittest.TestCase):
                                            "account_usd": 100.0, "state": "ok"},
                                "name": {"value": 9.0, "warn": 155000.0, "trip": 175000.0, "key": "ABCD", "state": "ok"}})
         self.assertIsNone(C.limits_card(risk, self.NOW + C.LIMITS_MAX_AGE_S))       # a daemon that stopped: no stale line
+        # the account itself (limit 1): a drop is the baseline less the account, so a gain reads negative there
+        row = json.loads(self.line(self.NOW - 10))
+        row["limits"]["1_account_drop"] = {"warn": 2000.0, "trip": 3000.0, "value": -150.25, "state": "ok", "account_usd": 1000.0,
+                                           "cash_usd": 100.0, "positions_usd": 900.0, "baseline_usd": 849.75, "roll": "2026-12-28"}
+        self.put(os.path.join(risk, "shadow_2026-12-28.jsonl"), json.dumps(row) + "\n")
+        self.assertEqual(C.limits_card(risk, self.NOW, tail=20_000)["account"],
+                         {"usd": 1000.0, "cash": 100.0, "positions": 900.0, "chg": 150.25, "roll": "2026-12-28", "state": "ok"})
+        row["limits"]["1_account_drop"] = {"state": "blind", "why": "deposits / withdrawals unread", "value": None,
+                                           "value_usd": 1000.0}
+        self.put(os.path.join(risk, "shadow_2026-12-28.jsonl"), json.dumps(row) + "\n")
+        self.assertNotIn("account", C.limits_card(risk, self.NOW))                # no account figure it stands behind
         self.put(os.path.join(risk, "shadow_2026-12-29.jsonl"), '{"t": %r, "limits": {}}\n' % self.NOW)
         self.assertIsNone(C.limits_card(risk, self.NOW))
 
@@ -241,22 +276,27 @@ class Scoreboard(unittest.TestCase):
         self.put(os.path.join(self.top, "risk", "shadow_2026-12-28.jsonl"), self.line(self.NOW - 5) + "\n")
         self.put(self.rv.BALANCE_CSV, "date\n")
         got = self.board()
-        self.assertEqual(sorted(got), ["firm", "limits", "opens", "paid", "tax"])
+        self.assertEqual(sorted(got), ["fam", "firm", "limits", "opens", "paid", "tax"])
+        self.assertEqual(got["fam"], {"days": 7, "fams": [{"family": "A", "pnl": -3.0}], "edge": [], "to": "2026-12-27"})
         self.assertEqual(got["paid"]["wins"][0]["ratio"], 2.0)
         self.assertEqual((got["tax"]["to"], [w["days"] for w in got["tax"]["wins"]]), ("2026-12-27", [7, 28]))
         self.assertEqual(got["firm"], {"as_of": "2026-12-28", "multiple": 1.5, "asked": "2026-12-28"})
         self.assertEqual(got["limits"]["resting"]["value"], 11.9)
         self.assertIsNone(got["opens"])                                         # no serve.log in this folder
         self.board(), self.board()
-        self.assertEqual((self.rv.taxes, self.rv.briefs), (2, 1))               # 7 and 28 days once; the firm once
+        self.assertEqual((self.rv.taxes, self.rv.briefs, self.rv.fams), (2, 1, 1))   # 7 and 28 days once; the firm, the families once
         self.put(self.rv.incidents_path(), "{}")                                # an incident tagged
         self.board()
         self.assertEqual((self.rv.taxes, self.rv.briefs), (4, 1))
         self.put(self.rv.BALANCE_CSV, "date\n2026-12-28\n")                     # the morning's row
         self.board()
         self.assertEqual((self.rv.taxes, self.rv.briefs), (4, 2))
+        self.assertEqual(self.rv.fams, 1)                                       # neither file is the families'
+        self.put(os.path.join(self.root, "moat", C.FAMILY_DAILY), "day,family\n")   # the review's morning write
+        self.assertEqual(self.board()["fam"]["to"], "2026-12-27")
+        self.assertEqual(self.rv.fams, 2)
         C.scoreboard(self.dash, rv=self.rv, say=self.said.append, now=self.NOW + 86400)   # the next ET day
-        self.assertEqual((self.rv.taxes, self.rv.briefs), (6, 3))
+        self.assertEqual((self.rv.taxes, self.rv.briefs, self.rv.fams), (6, 3, 3))
         self.assertEqual(self.said, [])
 
     def test_the_first_cards_and_the_scoreboard_share_one_cache_file(self):
@@ -268,7 +308,7 @@ class Scoreboard(unittest.TestCase):
             C.cards(self.dash, rv=self.rv, say=self.said.append)
         self.assertEqual((self.rv.taxes, self.rv.briefs, self.rv.maps, self.rv.states), (2, 1, 1, 1))
         with open(os.path.join(self.dash, "cache", C.CACHE_NAME)) as f:
-            self.assertEqual(sorted(k for k in json.load(f) if k != "paths"), ["capital", "decisions", "firm", "tax"])
+            self.assertEqual(sorted(k for k in json.load(f) if k != "paths"), ["capital", "decisions", "fam", "firm", "tax"])
 
     def test_a_line_that_cannot_be_read_keeps_the_last_and_the_rest_go_out(self):
         self.put(self.rv.BALANCE_CSV, "date\n")
@@ -276,10 +316,18 @@ class Scoreboard(unittest.TestCase):
         self.put(self.rv.incidents_path(), "{}")
         self.put(self.rv.BALANCE_CSV, "date\nx\n")
         self.put(os.path.join(self.root, C.CALIB_NAME), "[1, 2")                 # half-written
+        self.put(os.path.join(self.root, "moat", C.FAMILY_DAILY), "day,family\n")
         with mock.patch.object(self.rv, "tax_split", side_effect=OSError("archive gone")), \
+                mock.patch.object(self.rv, "family_brief", side_effect=KeyError("day")), \
                 mock.patch.object(self.rv, "firm_brief", side_effect=ValueError("bad row")):
             got = self.board()
         self.assertEqual((got["tax"]["to"], got["firm"]["multiple"], got["paid"]), ("2026-12-27", 1.5, None))
+        self.assertEqual(got["fam"]["fams"], [{"family": "A", "pnl": -3.0}])     # the last good read
+        self.assertTrue(any("no family lines: KeyError: 'day'" in s for s in self.said), self.said)
+        self.rv.fam = {}                                                         # the file there, no row in it
+        self.put(os.path.join(self.root, "moat", C.FAMILY_DAILY), "day,family\n\n")
+        self.assertEqual(self.board()["fam"]["fams"], [{"family": "A", "pnl": -3.0}])
+        self.assertTrue(any("no row in the review's family file; keeping the last" in s for s in self.said), self.said)
         self.assertTrue(any("no tax line: OSError: archive gone" in s for s in self.said), self.said)
         self.assertTrue(any("no firm line: ValueError: bad row" in s for s in self.said), self.said)
         self.rv.brief = {}                                                       # no balance rows at all
@@ -289,7 +337,7 @@ class Scoreboard(unittest.TestCase):
 
     def test_the_switches(self):
         self.put(self.rv.BALANCE_CSV, "date\n")
-        none = {"paid": None, "tax": None, "firm": None, "limits": None, "opens": None}
+        none = {"paid": None, "tax": None, "firm": None, "limits": None, "opens": None, "fam": None}
         for env in ({"IMM_DASH_SCOREBOARD": "0"}, {"IMM_DASH_CARDS": "0"}):
             with mock.patch.dict(os.environ, env):
                 self.assertEqual(self.board(), none)

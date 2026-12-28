@@ -12573,6 +12573,60 @@ def sec_northstar(day: date, ev: dict) -> dict:
     return out
 
 
+def family_brief(day: date, days: int = EDGE_RECENT) -> dict:
+    """For the dashboard's scoreboard (Jack 2026-12-28: "1-5", to "where the
+    tax comes from" and "pool share by family"): moat/family_daily.csv over the
+    `days` ET days to `day`, by family -- trading (its new fills and its carry
+    apart, None where a row has no split), rewards, net and the tax, largest
+    trading loss first -- with the book's totals, and the edge watch's own
+    verdicts (edge_watch: the last EDGE_RECENT days against the EDGE_BASE
+    before). The window ends on the file's newest day when the review has not
+    written `day` yet ("to" says which). {} with no row at or before `day`.
+    Rewards are MODELLED, trading MEASURED at the day's marks; share is ours
+    of the reward pool, from the cycle log."""
+    rows = _read_rows(os.path.join(MOAT_DIR, "family_daily.csv"))
+    have = sorted({r["day"] for r in rows if r.get("day") and r["day"] <= day.isoformat()})
+    if not have:
+        return {}
+    end = date.fromisoformat(have[-1])
+    lo = (end - timedelta(days=days - 1)).isoformat()
+    S: Dict[str, dict] = {}
+    read = set()
+    for r in rows:
+        if not lo <= r.get("day", "") <= end.isoformat():
+            continue
+        read.add(r["day"])
+        a = S.setdefault(r["family"], {"rew": 0.0, "pnl": 0.0, "pnl_new": 0.0, "pnl_carry": 0.0, "days": 0, "split": True})
+        a["days"] += 1
+        a["rew"] += _f(r.get("rew"))
+        a["pnl"] += _f(r.get("pnl"))
+        if r.get("pnl_new") in (None, "") or r.get("pnl_carry") in (None, ""):
+            a["split"] = False
+        else:
+            a["pnl_new"] += _f(r["pnl_new"])
+            a["pnl_carry"] += _f(r["pnl_carry"])
+    fams = []
+    for f, a in S.items():
+        fams.append({"family": f, "days": a["days"], "rew": round(a["rew"], 2), "pnl": round(a["pnl"], 2),
+                     "pnl_new": round(a["pnl_new"], 2) if a["split"] else None,
+                     "pnl_carry": round(a["pnl_carry"], 2) if a["split"] else None,
+                     "net": round(a["rew"] + a["pnl"], 2),
+                     "tax": round(-a["pnl"] / a["rew"], 4) if a["rew"] > 0 else None})
+    fams.sort(key=lambda x: (x["pnl"], x["family"]))
+    rew, pnl = sum(a["rew"] for a in S.values()), sum(a["pnl"] for a in S.values())
+    edge = []
+    for e in edge_watch(rows, end):
+        a, b = e["recent"], e["base"]
+        edge.append({"family": e["family"], "verdict": e["verdict"], "lead": e["lead"],
+                     "share_ratio": e["share_ratio"], "rew_per_1k_ratio": e["rew_per_1k_ratio"],
+                     "share": a.get("share"), "share_base": b.get("share"),
+                     "rew_per_1k": a.get("rew_per_1k"), "rew_per_1k_base": b.get("rew_per_1k"), "rew": a.get("rew")})
+    return {"to": end.isoformat(), "from": lo, "days": days, "days_read": len(read),
+            "book": {"rew": round(rew, 2), "pnl": round(pnl, 2), "net": round(rew + pnl, 2),
+                     "tax": round(-pnl / rew, 4) if rew > 0 else None},
+            "fams": fams, "edge": edge, "edge_days": [EDGE_RECENT, EDGE_BASE]}
+
+
 def firm_brief(day: date, risk_days: int = 30) -> dict:
     """The dashboard scoreboard's two firm lines (imm_dash_cards; Jack
     2026-12-28: "Build all", to "progress to 2x" and "risk line"), on

@@ -60,7 +60,10 @@ class TheTemplateSaysWhatTheCheckReads(unittest.TestCase):
                      # 2026-12-28, "Build all": the scoreboard, the hour comparison, the strip's ET day, the floor's name
                      "function scoreCells()", "function sameHour()", "function stripPnl()", "function floorW(",
                      "function restartGaps()", 'id="lineupNote"', 'id="opens"', "unquoted_alert_90d", "x1_90d",
-                     "r.x1_90d == null", "(90 days not read)"):      # no 90-day figure: named at today's, never dropped
+                     "r.x1_90d == null", "(90 days not read)",
+                     # 2026-12-28, "1-5": the tables behind the scoreboard, launches on the 90-day bar, the strip's account
+                     "function scoreMore()", "function drawScoreMore()", "function liveAcct(", "r.g_est_90d == null",
+                     'id="sb_', "LIVE.acct"):      # no 90-day figure: named at today's, never dropped
             self.assertIn(word, t, word)
         self.assertNotIn('"Biggest move: "', t)          # information, not an alert (Jack 2026-12-28)
         self.assertEqual(t.count("$1-per-market"), 3)    # floorW's own text, and two static lines it renames (.floorw)

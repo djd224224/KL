@@ -1163,6 +1163,48 @@ class MoatTests(Base):
         self.assertEqual(mo2["rows_added"], 2)
         self.assertEqual(len(rv._read_rows(os.path.join(rv.MOAT_DIR, "family_daily.csv"))), 56)
 
+    def test_the_dashboards_family_lines_are_the_files_own_numbers(self):
+        """Jack 2026-12-28: "1-5", to "where the tax comes from" and "pool share by family"."""
+        self.assertEqual(rv.family_brief(DAY), {})                              # no file yet
+        for i in range(28):                                                      # as in the edge-watch test above
+            d = DAY - timedelta(days=27 - i)
+            fade = 5.0 if i >= 21 else 10.0
+            self.archive(d, {"KXGOOD-1-T1": _row(rew=10, pnl=-2, rest=1000),
+                             "KXFADE-1-T1": _row(rew=fade, pnl=-1, rest=1000)})
+        mo = rv.sec_moat(DAY)
+        b = rv.family_brief(DAY)
+        self.assertEqual((b["to"], b["from"], b["days"], b["days_read"]),
+                         (DAY.isoformat(), (DAY - timedelta(days=6)).isoformat(), 7, 7))
+        self.assertEqual([(f["family"], f["rew"], f["pnl"], f["net"], f["tax"], f["days"]) for f in b["fams"]],
+                         [("Fam KXGO", 70.0, -14.0, 56.0, 0.2, 7), ("Fam KXFA", 35.0, -7.0, 28.0, 0.2, 7)])   # largest loss first
+        self.assertEqual(b["book"], {"rew": 105.0, "pnl": -21.0, "net": 84.0, "tax": 0.2})
+        # every family the edge watch could read, steady ones too (the review's own section lists only the movers)
+        self.assertEqual([(e["family"], e["verdict"], e["rew_per_1k_ratio"]) for e in b["edge"]],
+                         [("Fam KXFA", "eroding", 0.5), ("Fam KXGO", "steady", 1.0)])
+        self.assertEqual([(e["family"], e["verdict"]) for e in mo["edge"]], [("Fam KXFA", "eroding")])
+        self.assertEqual((b["edge"][0]["family"], b["edge"][0]["verdict"], b["edge"][0]["rew_per_1k"],
+                          b["edge"][0]["rew_per_1k_base"]), ("Fam KXFA", "eroding", 5.0, 10.0))
+        self.assertEqual(b["edge_days"], [rv.EDGE_RECENT, rv.EDGE_BASE])
+        # the review has not written today's row yet: the window ends on the file's newest day
+        late = rv.family_brief(DAY + timedelta(days=2))
+        self.assertEqual((late["to"], late["fams"]), (b["to"], b["fams"]))
+        self.assertEqual(rv.family_brief(DAY - timedelta(days=40)), {})        # before the file's first day
+        self.assertEqual(rv.family_brief(DAY, days=2)["book"]["rew"], 30.0)
+
+    def test_the_family_lines_split_trading_only_where_every_row_has_the_split(self):
+        rows = [{"day": "2026-11-23", "family": "A", "rew": 10, "pnl": -6, "pnl_new": -4, "pnl_carry": -2},
+                {"day": "2026-11-24", "family": "A", "rew": 10, "pnl": -3, "pnl_new": -1, "pnl_carry": -2},
+                {"day": "2026-11-23", "family": "B", "rew": 0, "pnl": 5},                 # an older row: no split
+                {"day": "2026-11-24", "family": "B", "rew": 0, "pnl": -1, "pnl_new": -1, "pnl_carry": 0},
+                {"day": "2026-11-10", "family": "A", "rew": 99, "pnl": -99}]                # before the window
+        rv._write_rows(os.path.join(rv.MOAT_DIR, "family_daily.csv"), rows, rv.FAMILY_DAILY_COLS)
+        b = rv.family_brief(DAY)
+        a, bb = b["fams"]
+        self.assertEqual((a["family"], a["pnl"], a["pnl_new"], a["pnl_carry"], a["tax"]), ("A", -9.0, -5.0, -4.0, 0.45))
+        self.assertEqual((bb["family"], bb["pnl"], bb["pnl_new"], bb["pnl_carry"], bb["tax"], bb["net"]),
+                         ("B", 4.0, None, None, None, 4.0))
+        self.assertEqual((b["days_read"], b["book"], b["edge"]), (2, {"rew": 20.0, "pnl": -5.0, "net": 15.0, "tax": 0.25}, []))
+
     def test_family_trading_splits_into_new_fills_and_carry(self):
         # R-261208-08 (Jack 2026-12-09): the Politics floor watch could not tell a quoting loss
         # from 59 dead markets re-marking. family_daily.csv now carries pnl_new + pnl_carry = pnl

@@ -3069,6 +3069,54 @@ class TestTheFloorTheSameHourAndThe90DayBar(unittest.TestCase):
         self.assertEqual(dash.UNQUOTED_ALERT_90D, 5.0)             # the review's bar for an enrolment
 
 
+class TestNewLaunchesArePricedOver90Days(unittest.TestCase):
+    """Jack 2026-12-28: "1-5", to "the new-launches alert still fires on
+    today's $/day, the flaw just fixed in the worth-adding alert"."""
+
+    def groups(self):
+        g = lambda ser, flag, est, pool, end: {"ser": ser, "flag": flag, "g_est": est, "pool": pool, "end": end}
+        return {"24": [g("KXNEW", "promising", 12.0, 200.0, 1000.0)],
+                "72": [g("KXNEW", "promising", 14.0, 300.0, 2000.0), g("KXBOOST", "promising", 9.0, 90.0, 500.0),
+                       g("KXPOOL", "unestimated pool", None, 50.0, 500.0), g("KXQUIET", "", 3.0, 10.0, 500.0)],
+                "168": []}
+
+    def test_each_promising_launch_carries_its_90_day_figure(self):
+        import imm_unquoted as iu
+        seen = []
+
+        def price(rows, status_dir, now):
+            seen.append(([dict(r) for r in rows], status_dir, now))
+            for r in rows:
+                r["x1_90d"] = {"KXNEW": 6.5, "KXBOOST": None}[r["series"]]     # the second: its read failed
+        gs = self.groups()
+        with mock.patch.object(iu, "price_90d", side_effect=price), mock.patch.object(dash, "log") as said:
+            self.assertEqual(dash.price_launches_90d(gs, 777.0), 1)
+        rows, where, now = seen[0]
+        self.assertEqual((where, now), (dash.STATUS_DIR, 777.0))
+        self.assertEqual(sorted((r["series"], r["x1"], r["pool"], r["end"]) for r in rows),
+                         [("KXBOOST", 9.0, 90.0, 500.0), ("KXNEW", 14.0, 300.0, 2000.0)])     # one read a series: its widest window
+        self.assertEqual([g["g_est_90d"] for g in gs["24"] + gs["72"][:2]], [6.5, 6.5, None])
+        self.assertTrue(all("g_est_90d" not in g for g in gs["72"][2:]))        # not in the alert: not priced
+        said.assert_not_called()
+
+    def test_nothing_to_price_the_switch_and_a_failed_read(self):
+        import imm_unquoted as iu
+        with mock.patch.object(iu, "price_90d") as p90, mock.patch.object(dash, "log") as said:
+            self.assertEqual(dash.price_launches_90d({"72": [{"ser": "KXQUIET", "flag": ""}]}, 1.0), 0)
+            self.assertEqual(dash.price_launches_90d({}, 1.0), 0)
+            self.assertEqual(dash.price_launches_90d(None, 1.0), 0)
+            with mock.patch.object(dash, "UNQUOTED_90D", False):
+                gs = self.groups()
+                self.assertEqual(dash.price_launches_90d(gs, 1.0), 0)
+                self.assertNotIn("g_est_90d", gs["72"][0])                      # the alert then names it at today's figure
+            p90.assert_not_called()
+            p90.side_effect = OSError("program list locked")
+            gs = self.groups()
+            self.assertEqual(dash.price_launches_90d(gs, 1.0), 0)
+            self.assertNotIn("g_est_90d", gs["72"][0])
+        self.assertIn("new launches not priced over 90 days (OSError: program list locked)", said.call_args[0][0])
+
+
 
 if __name__ == "__main__":
     unittest.main()

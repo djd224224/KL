@@ -62,6 +62,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import formatdate
 
+import imm_dash_cards
 import imm_dashboard_light as light
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +79,7 @@ SEEN_RE = re.compile(r"(build|got|first|fam|ready|all|now|fail|off|left|fold)=(\
 OPEN = "/imm_dashboard/open"
 OPEN_RE = re.compile(r"s=([a-z]{2,12})")
 LIVE = "/imm_dashboard/live.json"
+LIVE_RISK_TAIL = 100_000             # bytes of the risk daemon's log read for the strip (a line is 4-20 KB)
 LIVE_TTL = 5.0                      # seconds one read of the bot's status file answers for
 STATUS_FILE = "status_incentive_mm.json"        # in the bot's status folder, the one above DASH_DIR
 QUOTED_RE = re.compile(r"(\d+)/(\d+) mkts quoted .*?est \$([0-9.,]+)/day")
@@ -137,7 +139,28 @@ def live_state(dash_dir: str, full_page: str, now: float = None) -> dict:
         "errors": st.get("errors_today") if isinstance(st.get("errors_today"), int) else None,
         "low_risk": bool((st.get("low_risk") or {}).get("on")) if isinstance(st.get("low_risk"), dict) else False,
         "halt_file": os.path.exists(os.path.join(status_dir, "HALT"))})
+    acct = live_account(status_dir, now)
+    if acct:
+        out["acct"] = acct
     return out
+
+
+def live_account(status_dir: str, now: float):
+    """The account between builds (Jack 2026-12-28: "1-5", to "the strip has no
+    account figure"): the risk daemon's newest reading, which it takes every
+    30 s -- cash + positions at Kalshi's last trade on the main account, its
+    change since the 5am CT roll (deposits and withdrawals netted), and the
+    resting orders as a multiple of it. None with no reading under 30 minutes
+    old; never an error to the page."""
+    try:
+        lim = imm_dash_cards.limits_card(os.path.join(os.path.dirname(status_dir), imm_dash_cards.RISK_DIR), now,
+                                         tail=LIVE_RISK_TAIL)
+    except Exception:  # noqa: BLE001 -- the strip without the account, never a failed strip
+        return None
+    a, r = (lim or {}).get("account"), (lim or {}).get("resting") or {}
+    if not a:
+        return None
+    return {"at": lim["ts"], "usd": a["usd"], "chg": a.get("chg"), "x": r.get("value"), "warn": r.get("warn")}
 
 
 class Live:

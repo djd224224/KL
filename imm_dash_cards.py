@@ -60,6 +60,9 @@ PRIORITY = {"P1": 0, "P2": 1, "P3": 2}
 CALIB_NAME = "reward_calibration.json"
 RISK_DIR = "risk"                       # run-logs/risk, beside the bot's status folder
 TAX_DAYS = (7, 28)
+PAID_GAP_ROWS = 4                       # series named each way under "paid against modeled"
+PAID_GAP_MIN_USD = 5.0                  # a series paid within this of its estimate is not named
+FAMILY_DAILY = "family_daily.csv"       # the daily review's family-by-day file, beside its incidents.json
 LIMITS_TAIL_BYTES = 400_000             # one line is ~20 KB
 LIMITS_MAX_AGE_S = 1800.0
 OPENS_DAYS = 7
@@ -139,7 +142,34 @@ def paid_card(calib: dict):
     if not wins:
         return None
     wins.sort(key=lambda r: r["days"])
-    return {"through": calib.get("ledger_through"), "at": calib.get("generated_at"), "wins": wins}
+    out = {"through": calib.get("ledger_through"), "at": calib.get("generated_at"), "wins": wins}
+    gaps = paid_gaps((calib.get("recent") or {}).get("series"))
+    if gaps:
+        out["gaps"] = dict(gaps, days=(calib.get("recent") or {}).get("days"))
+    return out
+
+
+def paid_gaps(series, rows: int = PAID_GAP_ROWS, least: float = PAID_GAP_MIN_USD):
+    """The series Kalshi paid furthest under and over the estimate, in $, from
+    the calibration's by-series totals of its longest window (Jack 2026-12-28:
+    "1-5", to "showing the worst few would tell you where the model is
+    wrong"). None with no series."""
+    if not isinstance(series, dict) or not series:
+        return None
+    got = []
+    for s, v in series.items():
+        if not isinstance(v, dict) or v.get("paid") is None or v.get("est") is None:
+            continue
+        got.append({"series": s, "paid": round(float(v["paid"]), 2), "est": round(float(v["est"]), 2),
+                    "gap": round(float(v["paid"]) - float(v["est"]), 2),
+                    "n_paid": v.get("n_paid"), "n_est": v.get("n_est")})
+    if not got:
+        return None
+    got.sort(key=lambda r: (r["gap"], r["series"]))
+    return {"n": len(got),
+            "less": [r for r in got[:rows] if r["gap"] <= -least],
+            "more": [r for r in got[::-1][:rows] if r["gap"] >= least],
+            "within": sum(1 for r in got if abs(r["gap"]) < least)}
 
 
 def tax_card(tx_by_days: dict, day: str):
@@ -156,17 +186,19 @@ def tax_card(tx_by_days: dict, day: str):
     return {"to": day, "wins": wins} if wins else None
 
 
-def limits_card(risk_dir: str, now: float = None):
+def limits_card(risk_dir: str, now: float = None, tail: int = LIMITS_TAIL_BYTES):
     """The risk daemon's newest line: the resting orders as a multiple of the
-    account (its limit 2) and the largest name's bids (limit 5), each with its
-    warning line. None when there is no line, or it is over LIMITS_MAX_AGE_S
-    old (the daemon reads every 30 s)."""
+    account (its limit 2), the largest name's bids (limit 5), each with its
+    warning line, and the account itself (limit 1: cash + positions at Kalshi's
+    last trade on the main account, and its change since the 5am CT roll with
+    deposits and withdrawals netted). None when there is no line, or it is over
+    LIMITS_MAX_AGE_S old (the daemon reads every 30 s)."""
     now = time.time() if now is None else now
     files = sorted(glob.glob(os.path.join(risk_dir, "shadow_*.jsonl")))
     if not files:
         return None
     with open(files[-1], "rb") as f:
-        f.seek(max(0, os.path.getsize(files[-1]) - LIMITS_TAIL_BYTES))
+        f.seek(max(0, os.path.getsize(files[-1]) - tail))
         lines = [ln for ln in f.read().decode("utf-8", "replace").splitlines() if ln.strip()]
     row = None
     for ln in reversed(lines):
@@ -186,6 +218,12 @@ def limits_card(risk_dir: str, now: float = None):
         out["resting"] = {k: l2.get(k) for k in ("value", "warn", "trip", "resting_usd", "account_usd", "state")}
     if isinstance(l5, dict) and l5.get("value") is not None:
         out["name"] = {k: l5.get(k) for k in ("value", "warn", "trip", "key", "state")}
+    l1 = row["limits"].get("1_account_drop")
+    if isinstance(l1, dict) and isinstance(l1.get("account_usd"), (int, float)):
+        drop = l1.get("value")                          # baseline less the account now: a gain is negative
+        out["account"] = {"usd": l1["account_usd"], "cash": l1.get("cash_usd"), "positions": l1.get("positions_usd"),
+                          "chg": round(-drop, 2) if isinstance(drop, (int, float)) else None,
+                          "roll": l1.get("roll"), "state": l1.get("state")}
     return out if len(out) > 1 else None
 
 
@@ -217,10 +255,10 @@ def opens_card(dash_dir: str, now: float = None, days: int = OPENS_DAYS):
 
 
 def scoreboard(dash_dir: str, rv=None, say=print, now: float = None) -> dict:
-    """The five scoreboard pieces (the module's head). `rv` is imm_review (a
+    """The scoreboard's pieces (the module's head; "fam" = imm_review.family_brief). `rv` is imm_review (a
     test passes its own); it is imported only when the tax or the firm's line
     has to be read again."""
-    out = {"paid": None, "tax": None, "firm": None, "limits": None, "opens": None}
+    out = {"paid": None, "tax": None, "firm": None, "limits": None, "opens": None, "fam": None}
     if not scoreboard_on():
         return out
     status_dir = os.path.dirname(os.path.abspath(dash_dir))
@@ -291,6 +329,24 @@ def scoreboard(dash_dir: str, rv=None, say=print, now: float = None) -> dict:
         out["firm"] = (cache.get("firm") or {}).get("card")
 
     try:
+        today = et_today(now)
+        day = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).date()
+        src = where("family_daily", lambda: os.path.join(os.path.dirname(review().incidents_path()), FAMILY_DAILY))
+        key = f"{day.isoformat()}:{stamp(src)}"
+        have = cache.get("fam") or {}
+        if have.get("key") != key:
+            card = review().family_brief(day)
+            if card:
+                cache["fam"] = have = {"key": key, "card": card}
+                dirty = True
+            else:
+                say("! family lines: no row in the review's family file; keeping the last")
+        out["fam"] = have.get("card")
+    except Exception as e:                              # noqa: BLE001
+        say(f"! no family lines: {type(e).__name__}: {e}")
+        out["fam"] = (cache.get("fam") or {}).get("card")
+
+    try:
         out["limits"] = limits_card(os.path.join(os.path.dirname(status_dir), RISK_DIR), now)
     except Exception as e:                              # noqa: BLE001
         say(f"! no limits line: {type(e).__name__}: {e}")
@@ -302,7 +358,7 @@ def scoreboard(dash_dir: str, rv=None, say=print, now: float = None) -> dict:
 
     if dirty:
         fresh = _load(path)                             # cards() may have written since this call read it
-        for k in ("tax", "firm"):
+        for k in ("tax", "firm", "fam"):
             if k in cache:
                 fresh[k] = cache[k]
         if rv is None:

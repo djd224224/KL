@@ -354,6 +354,38 @@ def log(msg: str) -> None:
           flush=True)
 
 
+def price_launches_90d(groups_by_window: dict, now: float) -> int:
+    """Each promising new launch's "g_est_90d": its estimate over the next 90
+    days' listed pool, as imm_unquoted.price_90d prices an unquoted series
+    (MODELLED). Jack 2026-12-28: "1-5", to "the new-launches alert still fires
+    on today's $/day": a launch is often a listing boost, and the alert's bar
+    (UNQUOTED_ALERT_90D) is the review's for an enrolment. A launch the read
+    fails on keeps g_est_90d None and stays in the alert at today's figure.
+    Returns how many were priced. IMM_DASH_UNQUOTED_90D=0 skips it."""
+    prom = {}
+    for groups in (groups_by_window or {}).values():
+        for g in groups:
+            if g.get("flag") == "promising":
+                prom.setdefault(g["ser"], []).append(g)
+    if not prom or not UNQUOTED_90D:
+        return 0
+    shims = [{"series": ser, "pool": max(g.get("pool") or 0.0 for g in gs), "end": max(g.get("end") or 0.0 for g in gs),
+              "x1": max(g.get("g_est") or 0.0 for g in gs)} for ser, gs in prom.items()]
+    try:
+        import imm_unquoted as iu
+        iu.price_90d(shims, STATUS_DIR, now)
+    except Exception as e:  # noqa: BLE001 -- the alert keeps today's figure
+        log(f"new launches not priced over 90 days ({type(e).__name__}: {e})")
+        return 0
+    n = 0
+    for s in shims:
+        v = s.get("x1_90d")
+        n += v is not None
+        for g in prom[s["series"]]:
+            g["g_est_90d"] = v
+    return n
+
+
 def payout_floor_now(now: float) -> dict:
     """{"usd": the least a period that starts now must reach to be paid, "from":
     when the $0.01 rule takes effect (epoch) or None, "text"} from the bot's own
@@ -5189,6 +5221,7 @@ class Builder:
         out["new_groups"] = {str(h): new_event_groups(new_rows, self.now - h * 3600, self.now,
                                                       calls)
                              for h in (24, 72, 168)}
+        price_launches_90d(out["new_groups"], self.now)
         out["params"] = {"promising_est": PROMISING_EST, "promising_left": PROMISING_LEFT,
                          "unquoted_alert_90d": UNQUOTED_ALERT_90D}
         if gap:

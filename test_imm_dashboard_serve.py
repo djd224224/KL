@@ -363,6 +363,31 @@ class LiveStrip(unittest.TestCase):
         self.assertEqual(got, {"now": 5, "build": "", "at": 1798470030, "mode": "LIVE", "quoted": None, "of": None, "est": None,
                                "pnl": None, "halted": 1798480000.0, "errors": None, "low_risk": True, "halt_file": True})
 
+    def test_the_account_is_the_risk_daemons_newest_reading(self):
+        """Jack 2026-12-28: "1-5", to "the strip has no account figure between builds"."""
+        self.write_status()
+        now = 1798470060.0
+        self.assertNotIn("acct", S.live_state(self.d, self.page, now=now))           # no risk daemon log: the strip as before
+        risk = os.path.join(self.root, "risk")
+        os.makedirs(risk)
+        line = {"t": now - 20, "limits": {
+            "1_account_drop": {"value": 40.5, "state": "ok", "account_usd": 1000.0, "cash_usd": 100.0, "positions_usd": 900.0,
+                               "roll": "2026-12-28"},
+            "2_resting_ratio": {"warn": 28.0, "trip": 34.0, "value": 11.5, "resting_usd": 11500.0, "account_usd": 1000.0,
+                                "state": "ok"}}}
+        with open(os.path.join(risk, "shadow_2026-12-28.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+        got = S.live_state(self.d, self.page, now=now)
+        self.assertEqual(got["acct"], {"at": round(now - 20), "usd": 1000.0, "chg": -40.5, "x": 11.5, "warn": 28.0})
+        self.assertEqual(got["pnl"], -70.11)                                         # the rest of the strip is untouched
+        self.assertNotIn("acct", S.live_state(self.d, self.page, now=now + 3600))    # a daemon that stopped: no stale figure
+        with mock.patch.object(S.imm_dash_cards, "limits_card", side_effect=OSError("locked")):
+            self.assertNotIn("acct", S.live_state(self.d, self.page, now=now))       # never a failed strip
+        del line["limits"]["1_account_drop"]
+        with open(os.path.join(risk, "shadow_2026-12-28.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+        self.assertNotIn("acct", S.live_state(self.d, self.page, now=now))
+
     def test_no_status_file_or_half_of_one_still_names_the_build(self):
         self.light()
         self.assertEqual(S.live_state(self.d, self.page, now=7), {"now": 7, "build": self.BUILD})
