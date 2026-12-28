@@ -5,7 +5,9 @@ Fixed dates and made-up amounts; nothing here reads a file or the clock."""
 import unittest
 from datetime import date, timedelta
 
-import imm_rewards_paid as rp
+import imm_test_sandbox  # never the live run-logs: every test module installs it
+imm_test_sandbox.install()  # before any KL import
+import imm_rewards_paid as rp  # noqa: E402
 
 
 def recent(days=28, to="2026-12-28", paid=110.0, est=100.0, **kw):

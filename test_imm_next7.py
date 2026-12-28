@@ -4,7 +4,9 @@ and the words. Pure functions: nothing here reads a file or calls Kalshi."""
 
 import unittest
 
-import imm_next7 as nx
+import imm_test_sandbox  # never the live run-logs: every test module installs it
+imm_test_sandbox.install()  # before any KL import
+import imm_next7 as nx  # noqa: E402
 
 FIRST = "2026-12-28"
 NOW = nx.day_start(FIRST) + 7 * 3600
