@@ -1941,9 +1941,11 @@ function attentionItems() {
   if (prom.length) out.push({ s: "info", t: prom.length + " promising new launch" + (prom.length > 1 ? "es" : "") + " not quoted (72h): " + prom.slice(0, 3).map((r) => r.ser + " " + fmtUSD(r.g_est) + "/day").join(", "), go: "opps" });
   // the review's bar for an enrolment: x1 over the next 90 days' listed pool (it fired at $1/day until 2026-12-28)
   const bar90 = num((opp.params || {}).unquoted_alert_90d);
-  const uqp = ((opp.unquoted || {}).rows || []).filter((r) => r.promising && (!bar90 || num(r.x1_90d) >= bar90));
-  const uqv = (r) => num(bar90 ? r.x1_90d : r.x1);
-  if (uqp.length) out.push({ s: "info", t: uqp.length + " unquoted series worth adding" + (bar90 ? " at " + fmtUSD(bar90, { dp: 0 }) + "+/day over 90 days" : "") + ": " + uqp.slice().sort((x, y) => uqv(y) - uqv(x)).slice(0, 3).map((r) => r.series + " " + fmtUSD(uqv(r)) + "/day").join(", "), go: "opps" });
+  // a series whose 90-day figure was not read (an older scan, or the read failed) stays in, at today's figure, and says so
+  const no90 = (r) => !bar90 || r.x1_90d == null;
+  const uqp = ((opp.unquoted || {}).rows || []).filter((r) => r.promising && (no90(r) || num(r.x1_90d) >= bar90));
+  const uqv = (r) => num(no90(r) ? r.x1 : r.x1_90d);
+  if (uqp.length) out.push({ s: "info", t: uqp.length + " unquoted series worth adding" + (bar90 ? " at " + fmtUSD(bar90, { dp: 0 }) + "+/day over 90 days" : "") + ": " + uqp.slice().sort((x, y) => uqv(y) - uqv(x)).slice(0, 3).map((r) => r.series + " " + fmtUSD(uqv(r)) + "/day" + (bar90 && no90(r) ? " today (90 days not read)" : "")).join(", "), go: "opps" });
   const big = g72.filter((r) => r.flag === "unestimated pool" && !r.routine);
   if (big.length) out.push({ s: "info", t: big.length + " new series with " + fmtUSD(big.reduce((a, r) => a + r.left, 0)) + " in unquoted pools (72h, not estimated yet)", go: "opps" });
   if (opp.errors) for (const k in opp.errors) out.push({ s: "warn", t: "Kalshi read for " + k + " failed; showing the last good copy", go: "opps" });
