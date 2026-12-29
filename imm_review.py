@@ -11090,14 +11090,47 @@ def _bomb_rerun_work() -> str:
 # asserts that variable is absent, and a real red would have looked the same.
 RERUN_ENV_DROP = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
+# HOW LONG EACH TEST MODULE TAKES (R-261228-04; standing approval S1). On 12/28 the pack said
+# test_imm_dashboard "rc timeout": the budget had 65 s left for it, and by hand it passed its 150
+# tests in 115 s. So every green re-run leaves its wall time here, {module: {"secs", "at", "sha"}},
+# and a re-run under a budget reads them: a module that needs more than the time left waits for
+# another day, and one the budget cut off reads BUDGET CUT. One stopped at RERUN_HANG_X its last
+# good time or later stays a timeout: the budget is not what stopped it.
+TEST_TIMES_FILE = "test_times.json"
+BUDGET_CUT = "BUDGET CUT"
+RERUN_HANG_X = 1.5
+
+
+def test_times() -> Dict[str, float]:
+    """{test module: the wall seconds of its last green re-run}."""
+    d = _load_json(os.path.join(MOAT_DIR, TEST_TIMES_FILE), None)
+    return {m: float(x["secs"]) for m, x in (d if isinstance(d, dict) else {}).items()
+            if isinstance(x, dict) and isinstance(x.get("secs"), (int, float))}
+
+
+def _save_test_times(out: dict) -> None:
+    """The green modules of one re-run into test_times.json; a failed write costs only the times."""
+    new = {m: {"secs": x["secs"], "at": out.get("at"), "sha": out.get("sha")}
+           for m, x in out["modules"].items() if x.get("rc") == 0 and x.get("secs") is not None}
+    if not new:
+        return
+    path = os.path.join(MOAT_DIR, TEST_TIMES_FILE)
+    old = _load_json(path, None)
+    try:
+        os.makedirs(MOAT_DIR, exist_ok=True)
+        _write_json(path, {**(old if isinstance(old, dict) else {}), **new})
+    except OSError:
+        pass
+
 
 def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MODULES,
                     budget_s: float = BOMB_RERUN_BUDGET_S, all_in: bool = False) -> dict:
     """The real re-run. Tests replace this: it clones the repo and starts test processes.
     With `all_in` the budget holds the whole re-run, the clone and the last module included:
-    a module gets only the time left."""
+    a module gets only the time left, and one known to need more is left for another day."""
     from clock_sweep import sweep
     t0 = time.time()
+    known = test_times()
     out: Dict[str, Any] = {"at": _now_iso(), "sha": None, "modules": {}, "not_run": {}, "error": None}
     mb = sweep.avail_mb()
     if mb < sweep.RAM_FLOOR_MB:
@@ -11120,11 +11153,19 @@ def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MOD
             elif not os.path.isfile(os.path.join(copy, m + ".py")):
                 out["not_run"][m] = "no such test module at main"
             else:
+                need = known.get(m)
                 if all_in:
                     cfg.timeout = min(BOMB_RERUN_TIMEOUT_S, budget_s - (time.time() - t0))
+                    if need is not None and need > cfg.timeout:
+                        out["not_run"][m] = (f"needs about {need:.0f} s, {cfg.timeout:.0f} s left of the re-run's "
+                                             f"{budget_s:.0f} s budget")
+                        continue
                 r = sweep.run_unittest(copy, [m], None, os.path.join(logs, m + ".log"), cfg)
-                out["modules"][m] = {"rc": r.get("rc"), "ran": r.get("ran"), "secs": r.get("secs"),
-                                     "failed": sorted(r.get("failed") or {})[:20]}
+                x = {"rc": r.get("rc"), "ran": r.get("ran"), "secs": r.get("secs"),
+                     "failed": sorted(r.get("failed") or {})[:20]}
+                if all_in and x["rc"] == "timeout" and (need is None or cfg.timeout < need * RERUN_HANG_X):
+                    x.update(rc=BUDGET_CUT, given_secs=round(cfg.timeout, 1), known_secs=need)
+                out["modules"][m] = x
     except Exception as x:              # noqa: BLE001 -- a failed re-run leaves every flag as the report has it
         out["error"] = f"{type(x).__name__}: {x}"[:300]
         for m in modules:
@@ -11137,6 +11178,7 @@ def _bomb_rerun_run(day: date, modules: List[str], cap: int = BOMB_RERUN_MAX_MOD
                 sweep.rmtree(copy)
             except OSError:
                 pass
+    _save_test_times(out)
     out["secs"] = round(time.time() - t0, 1)
     return out
 
@@ -11162,7 +11204,8 @@ def clock_sweep_rerun(day: date, rep: Optional[dict] = None, now: Optional[float
 # each file the day's commits changed: foo.py -> test_foo.py, and a changed test module itself.
 # As many as fit TOUCHED_BUDGET_S in all, the clone included (R-261223-11: a flat cap of 3 ran 3
 # of the 15 modules a 29-commit day touched), in order of risk: the modules the weekly sweep left
-# red, then those a bot commit of the day touched, then the rest, each group smallest first.
+# red, then those a bot commit of the day touched, then the rest, each group quickest first by its
+# last green re-run (test_times.json, R-261228-04), the ones never timed after them, smallest first.
 # IMM_REVIEW_TOUCHED_TESTS_SECS sets the budget; 0 = the old cap, the 3 smallest.
 # test_incentive_mm is left out (its run is far past the budget, and every bot landing runs it),
 # and so is a module the re-run above already ran. A module that fails is a section 0 flag
@@ -11177,7 +11220,8 @@ TOUCHED_SKIP = frozenset({"test_incentive_mm"})
 def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = (),
                          red: Optional[Iterable[str]] = None) -> List[str]:
     """The test modules on disk that pair with the files these commits changed, smallest first;
-    with `red` (the sweep's red modules) by risk: those, then a bot commit's, then the rest."""
+    with `red` (the sweep's red modules) by risk: those, then a bot commit's, then the rest,
+    each group quickest first (test_times), the never timed last."""
     mods, bot = set(), set()
     for c in commits or []:
         mine = set()
@@ -11189,16 +11233,17 @@ def touched_test_modules(commits: List[dict], done: Tuple[str, ...] = (),
         if red is not None and change_kind(c.get("names") or []):
             bot |= mine
     rank = {m: 0 if m in set(red or ()) else 1 if m in bot else 2 for m in mods}
+    secs = test_times() if red is not None else {}
     sized = []
     for m in mods:
         if m in TOUCHED_SKIP or m in done or not _TEST_MODULE.match(m):
             continue
         try:
-            sized.append((rank[m] if red is not None else 0,
+            sized.append((rank[m] if red is not None else 0, secs.get(m, float("inf")),
                           os.path.getsize(os.path.join(LIVE_REPO, m + ".py")), m))
         except OSError:
             continue                    # no such test module
-    return [m for _rank, _size, m in sorted(sized)]
+    return [m for _rank, _secs, _size, m in sorted(sized)]
 
 
 def _touched_budget() -> float:
@@ -11324,9 +11369,20 @@ def _touched_line(rr: Optional[dict]) -> str:
     if rr.get("off"):
         return head + "OFF (IMM_REVIEW_RERUN_TOUCHED=0)."
     mods, skipped = rr.get("modules") or {}, rr.get("not_run") or {}
-    parts = [f"{m} rc {x.get('rc')} ({x.get('ran')} tests, {_f(x.get('secs')):.0f} s)" for m, x in sorted(mods.items())]
+    cut = [m for m, x in mods.items() if x.get("rc") == BUDGET_CUT]
+
+    def one(m: str, x: dict) -> str:
+        if m not in cut:
+            return f"{m} rc {x.get('rc')} ({x.get('ran')} tests, {_f(x.get('secs')):.0f} s)"
+        need = x.get("known_secs")
+        return (f"{m} {BUDGET_CUT} after {_f(x.get('given_secs')):.0f} s, no result ("
+                + (f"its last green run took {need:.0f} s" if need is not None else "never timed") + ")")
+
+    parts = [one(m, x) for m, x in sorted(mods.items())]
     parts += [f"{m} NOT RUN ({why})" for m, why in sorted(skipped.items())]
-    return (head + (f"at {str(rr.get('at') or '?')[:16]} UTC on {rr.get('sha') or '?'}: " if mods else "")
+    tally = (f"ran {len(mods) - len(cut)} of {len(mods) + len(skipped)} touched modules, {len(cut)} cut by the budget, "
+             f"{len(skipped)} never reached. " if mods or skipped else "")
+    return (head + tally + (f"At {str(rr.get('at') or '?')[:16]} UTC on {rr.get('sha') or '?'}: " if mods else "")
             + ("; ".join(parts) or "nothing ran")
             + (f"; the run failed ({rr['error']})" if rr.get("error") else "") + ".")
 

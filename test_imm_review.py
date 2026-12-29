@@ -7391,6 +7391,73 @@ class TestClockSweepFlags(Base):
         out = go(["test_a", "test_b"], cap=1, budget_s=300.0, all_in=True)
         self.assertEqual(out["not_run"], {"test_b": "past the cap of 1 modules a morning"})
 
+    def test_the_budget_cut_is_no_timeout_and_the_quick_ones_go_first(self):
+        # R-261228-04: test_imm_dashboard got the last 65 s of the budget and read "rc timeout";
+        # by hand it was green in 115 s
+        from clock_sweep import sweep
+        copy = os.path.join(self.root, "work", "c")
+        os.makedirs(copy)
+        for m in ("test_a", "test_b", "test_c", "test_d"):
+            open(os.path.join(copy, m + ".py"), "w").close()
+        times = os.path.join(rv.MOAT_DIR, rv.TEST_TIMES_FILE)
+        clock, need, seen = [1000.0], {}, []
+
+        def run(cp, targets, shift, log, cfg):
+            seen.append(targets[0])
+            t = min(need[targets[0]], cfg.timeout)
+            clock[0] += t
+            return {"rc": 0 if t == need[targets[0]] else "timeout", "ran": 1, "secs": t, "failed": {}}
+
+        def go(mods, all_in=True, **secs):
+            clock[0], seen[:] = 1000.0, []
+            need.clear()
+            need.update(secs)
+            with mock.patch.object(sweep, "avail_mb", return_value=4000.0), \
+                    mock.patch.object(sweep, "prepare_copy", return_value=(copy, "c" * 40, [])), \
+                    mock.patch.object(sweep, "sandbox_first", return_value=[]), \
+                    mock.patch.object(sweep, "run_unittest", side_effect=run), \
+                    mock.patch.object(sweep, "rmtree"), \
+                    mock.patch.object(rv.time, "time", side_effect=lambda: clock[0]):
+                return _REAL_BOMB_RERUN(DAY, mods, 200, 300.0, all_in)
+
+        # never timed: it gets what is left and is cut; only the green one's time is kept
+        out = go(["test_a", "test_b"], test_a=235.0, test_b=115.0)
+        self.assertEqual(out["modules"]["test_b"], {"rc": "BUDGET CUT", "ran": 1, "secs": 65.0, "failed": [],
+                                                    "given_secs": 65.0, "known_secs": None})
+        self.assertEqual(rv.test_times(), {"test_a": 235.0})
+        self.assertEqual(rv._load_json(times)["test_a"]["sha"], "c" * 10)
+        self.assertEqual(rv.touched_flags(out), [])
+        line = rv._touched_line(out)
+        self.assertIn("ran 1 of 2 touched modules, 1 cut by the budget, 0 never reached. At ", line)
+        self.assertIn("test_b BUDGET CUT after 65 s, no result (never timed)", line)
+        self.assertNotIn("timeout", line)
+        # known to need more than is left: not started, and the next one that fits runs
+        rv._write_json(times, {"test_b": {"secs": 115.0}, "test_c": {"secs": 30.0}, "test_odd": 3})
+        out = go(["test_a", "test_b", "test_c"], test_a=235.0, test_b=115.0, test_c=31.0)
+        self.assertEqual(seen, ["test_a", "test_c"])
+        self.assertEqual(out["not_run"], {"test_b": "needs about 115 s, 65 s left of the re-run's 300 s budget"})
+        self.assertEqual(rv.test_times(), {"test_a": 235.0, "test_b": 115.0, "test_c": 31.0})
+        self.assertIn("ran 2 of 3 touched modules, 0 cut by the budget, 1 never reached", rv._touched_line(out))
+        # a little over its last time and cut: the budget. Far over it: a timeout, as before
+        rv._write_json(times, {"test_b": {"secs": 60.0}, "test_c": {"secs": 20.0}})
+        out = go(["test_a", "test_b"], test_a=235.0, test_b=70.0)
+        self.assertEqual((out["modules"]["test_b"]["rc"], out["modules"]["test_b"]["known_secs"]), ("BUDGET CUT", 60.0))
+        self.assertIn("after 65 s, no result (its last green run took 60 s)", rv._touched_line(out))
+        out = go(["test_a", "test_c"], test_a=235.0, test_c=900.0)
+        self.assertEqual(out["modules"]["test_c"], {"rc": "timeout", "ran": 1, "secs": 65.0, "failed": []})
+        # the sweep's own re-run has no such budget: its 300 s stay a timeout
+        self.assertEqual(go(["test_d"], all_in=False, test_d=900.0)["modules"]["test_d"]["rc"], "timeout")
+        # the order: risk first, then the known times, then the never timed by size
+        for m, n in (("test_q", 10), ("test_r", 20), ("test_s", 30), ("test_t", 5)):
+            with open(os.path.join(self.root, m + ".py"), "w") as fh:
+                fh.write("#" * n)
+        rv._write_json(times, {"test_r": {"secs": 9.0}, "test_s": {"secs": 2.0}})
+        commits = [{"names": ["q.py", "r.py", "s.py", "t.py"]}]
+        with mock.patch.object(rv, "change_kind", return_value=""):
+            self.assertEqual(rv.touched_test_modules(commits, (), set()), ["test_s", "test_r", "test_t", "test_q"])
+            self.assertEqual(rv.touched_test_modules(commits, (), {"test_q"}), ["test_q", "test_s", "test_r", "test_t"])
+        self.assertEqual(rv.touched_test_modules(commits), ["test_t", "test_q", "test_r", "test_s"])   # the old cap
+
     def test_a_red_module_of_the_days_commits_is_a_flag_and_a_line(self):
         rr = self.rerun(test_x=(1, ["test_x.TestY.test_z"]), test_ok=(0, []), test_slow=("timeout", []))
         rr["not_run"] = {"test_big": "past the cap of 3 modules a morning"}
