@@ -3,6 +3,8 @@ deterministic half. Every test builds a synthetic run-logs tree in a temp dir
 (configure() points the module there); nothing reads or writes the live tree,
 calls Kalshi, PowerShell or git, or sends mail."""
 
+import contextlib
+import io
 import json
 import math
 import os
@@ -7039,6 +7041,70 @@ class NorthStarTests(Base):
         self.assertIn("No step forward for 3 days.", page)
         self.assertNotIn("set no step toward the north star", page)   # the analysis did not run: not its miss
         self.assertIn("NO STEP FORWARD FOR 3 DAYS.", text)
+
+
+class TestProgramEndBuilds(Base):
+    """R-261228-07: what the events flagged BUILDING INTO A PROGRAM END went on to do."""
+    D1, D2, D3 = date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)
+
+    def row(self, **kw):
+        return [kw.get(k, 0.0) for k in rv.DAY_FIELDS]
+
+    def pack(self, day, rows, into_end=None):
+        conc = {"rows": rows, "into_end": sum("end_flag" in r for r in rows) if into_end is None else into_end}
+        os.makedirs(os.path.join(self.review, day.isoformat()), exist_ok=True)
+        rv._write_json(os.path.join(self.review, day.isoformat(), "evidence.json"), {"concentration": conc})
+
+    def flagged(self, ev, **kw):
+        return {"event": ev, "family": "Fam", "flag": [rv.CONC_END_FLAG], "end_flag": True, "net": 100.0, "way": "bought",
+                "program": {"end_et": "12-09 00:00"}, **kw}
+
+    def go(self, *argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(rv.main(["measure-flag", "program-end", *argv]), 0)
+        return buf.getvalue()
+
+    def test_one_count_an_event_from_its_first_flag_split_into_the_build_and_the_rest(self):
+        self.pack(self.D1, [self.flagged("KXA-1"), {"event": "KXC-1", "flag": ["past 1,000 net"]}])
+        self.pack(self.D2, [self.flagged("KXA-1"), self.flagged("KXB-1")], into_end=3)
+        # KXA-1-X held 100 and ends the day at 400: three quarters of it was built that day
+        self.archive(self.D1, {"KXA-1-X": self.row(rew=5.0, pnl=-30.0, cr=-10.0, pos0=100, pos1=400),
+                               "KXB-1-X": self.row(rew=50.0, pnl=-500.0), "KXC-1-X": self.row(pnl=-900.0)})
+        self.archive(self.D2, {"KXA-1-X": self.row(rew=2.0, pnl=-48.0, cr=-40.0, pos0=400, pos1=450),
+                               "KXB-1-X": self.row(rew=1.0, pnl=7.0, pos0=0, pos1=-50)})
+        self.archive(self.D3, {"KXA-1-X": self.row(pnl=20.0, cs=20.0, pos0=450, pos1=0),
+                               "KXB-1-X": self.row(pnl=60.0, cr=60.0, pos0=-50, pos1=-50)})
+        res = rv.program_end_builds()
+        a, b = (next(r for r in res["rows"] if r["event"] == e) for e in ("KXA-1", "KXB-1"))
+        self.assertEqual(len(res["rows"]), 2)
+        self.assertEqual((a["flag_days"], a["fills_first"], a["carry_first"], a["fills_later"], a["carry_later"]),
+                         (["2026-12-07", "2026-12-08"], -20.0, -10.0, -8.0, -20.0))
+        self.assertEqual((a["build_carry"], a["build"], a["rew_first"], a["net"]), (-15.0, -35.0, 5.0, -51.0))
+        self.assertEqual((b["fills_first"], b["build"], b["net"]), (7.0, 67.0, 68.0))     # from 12/08, not the day before
+        self.assertEqual(res["cut"], {"2026-12-08": 1})
+        text = self.go()
+        for part in ("2 events flagged 2026-12-07 to 2026-12-09", "net +$17.00 = rewards +$8.00, trading +$9.00",
+                     "gives up at most $6.00 of rewards: -$38.00 for the class", "1 of 2 lost",
+                     "Without its largest event (KXB-1, +$67.00) the build is -$35.00 and the rule +$30.00",
+                     "1 flags the packs' tables cut off (12-08 1)"):
+            self.assertIn(part, text)
+        # the rows are kept, and an event whose pack is gone stays in the count
+        path = os.path.join(rv.MOAT_DIR, rv.PROGRAM_END_FILE)
+        with open(path, encoding="utf-8") as fh:
+            kept = [json.loads(x) for x in fh]
+        self.assertEqual([(r["event"], r["to"]) for r in kept], [("KXA-1", "2026-12-09"), ("KXB-1", "2026-12-09")])
+        shutil.rmtree(os.path.join(self.review, self.D1.isoformat()))
+        self.pack(self.D2, [self.flagged("KXB-1")])
+        self.assertEqual(rv.program_end_builds()["rows"], res["rows"])
+
+    def test_a_read_of_other_days_keeps_nothing_and_no_flags_is_said(self):
+        self.pack(self.D1, [self.flagged("KXA-1"), self.flagged("KXGONE-1")])
+        self.archive(self.D1, {"KXA-1-X": self.row(rew=5.0, pnl=-30.0, pos1=400)})
+        self.assertIn("1 flagged event(s) have no archive row", self.go("--to", "2026-12-07"))
+        self.assertFalse(os.path.exists(os.path.join(rv.MOAT_DIR, rv.PROGRAM_END_FILE)))
+        self.assertIn("No event flagged", self.go("--since", "2026-12-08"))
+        self.assertEqual(json.loads(self.go("--to", "2026-12-07", "--json"))["to"], "2026-12-07")
 
 
 class TestClockSweepFlags(Base):

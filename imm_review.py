@@ -9048,6 +9048,134 @@ def series_text(res: dict) -> str:
     return "\n".join(L)
 
 
+# WHAT THE EVENTS FLAGGED "BUILDING INTO A PROGRAM END" WENT ON TO DO (R-261228-07; standing
+# approval S1). Section 2b flagged about 60 events from 12/07 to 12/28 and nobody had the class's
+# rate, so no rule could be weighed against the rewards it gives up. `measure-flag program-end`
+# reads the packs' own flags and the day archive. An event counts once, from its first flagged day
+# F, to the last archived day:
+#   F's new fills       what a rule against adding on F could have avoided at once
+#   the build's carry   the later days' carry on the part of the position built on F: each
+#                       market's carry times (|end of F| - |start of F|) / |end of F|, the split a
+#                       MODEL (the archive does not keep which contracts were sold later)
+#   rewards on F        the most such a rule gives up (it would stop one side, not both)
+# A flag is read at the end of the day, so a rule could act on it only by seeing the build come:
+# this prices the best case. It writes nothing but moat/program_end_builds.jsonl, one row an
+# event, which also keeps the events of packs that are gone.
+PROGRAM_END_SINCE = "2026-12-07"          # the first pack with the flag
+PROGRAM_END_FILE = "program_end_builds.jsonl"
+
+
+def program_end_flags(since: str, to: str) -> Tuple[Dict[str, dict], Dict[str, int]]:
+    """({event: its flagged days, and the first day's row}, {pack day: flagged events its table
+    left out}) from the evidence packs of `since` to `to`."""
+    out: Dict[str, dict] = {}
+    cut: Dict[str, int] = {}
+    d = date.fromisoformat(since)
+    while d.isoformat() <= to:
+        iso, d = d.isoformat(), d + timedelta(days=1)
+        conc = (_load_json(os.path.join(REVIEW_DIR, iso, "evidence.json"), None) or {}).get("concentration") or {}
+        rows = [r for r in conc.get("rows") or [] if r.get("end_flag") or CONC_END_FLAG in (r.get("flag") or [])]
+        if (conc.get("into_end") or 0) > len(rows):
+            cut[iso] = conc["into_end"] - len(rows)
+        for r in rows:
+            e = out.setdefault(r["event"], {"event": r["event"], "family": r.get("family"), "way": r.get("way") or "",
+                                            "net_cts": r.get("net"), "end_et": (r.get("program") or {}).get("end_et"),
+                                            "flag_days": []})
+            e["flag_days"].append(iso)
+    return out, cut
+
+
+def program_end_builds(since: str = PROGRAM_END_SINCE, to: Optional[str] = None) -> dict:
+    """{"since", "to", "rows": one an event (the comment above), "cut"}."""
+    days = [x for x in archive_days() if since <= x and (to is None or x <= to)]
+    if not days:
+        return {"since": since, "to": to, "rows": [], "cut": {}}
+    evs, cut = program_end_flags(since, days[-1])
+    try:
+        with open(os.path.join(MOAT_DIR, PROGRAM_END_FILE), encoding="utf-8") as fh:
+            for r in (json.loads(x) for x in fh if x.strip()):
+                if r["event"] not in evs and since <= r["flag_days"][0] <= days[-1]:
+                    evs[r["event"]] = {k: r.get(k) for k in ("event", "family", "way", "net_cts", "end_et",
+                                                             "flag_days")}
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        pass
+    for e in evs.values():
+        e.update({k: 0.0 for k in ("rew_first", "fills_first", "carry_first", "rew_later", "fills_later",
+                                   "carry_later", "build_carry")}, archived=False)
+    built: Dict[str, float] = {}               # {market: the share of its position built on its event's F}
+    for iso in days:
+        for t, v in market_rows(load_archive(iso) or {}):
+            e = evs.get(event_of(t))
+            if e is None or iso < e["flag_days"][0]:
+                continue
+            carry = _f(v.get("cr")) + _f(v.get("cs"))
+            fills = _f(v.get("pnl")) - carry
+            if iso == e["flag_days"][0]:
+                e["archived"] = True
+                p0, p1 = _f(v.get("pos0")), _f(v.get("pos1"))
+                own = abs(p0) if p0 * p1 > 0 else 0.0
+                built[t] = max(0.0, 1.0 - own / abs(p1)) if p1 else 0.0
+                e["rew_first"] += _f(v.get("rew"))
+                e["fills_first"] += fills
+                e["carry_first"] += carry
+            else:
+                e["rew_later"] += _f(v.get("rew"))
+                e["fills_later"] += fills
+                e["carry_later"] += carry
+                e["build_carry"] += carry * built.get(t, 0.0)
+    rows = []
+    for e in evs.values():
+        e["build"] = e["fills_first"] + e["build_carry"]
+        e["trading"] = e["fills_first"] + e["carry_first"] + e["fills_later"] + e["carry_later"]
+        e["net"] = e["rew_first"] + e["rew_later"] + e["trading"]
+        rows.append({k: round(x, 2) if isinstance(x, float) else x for k, x in e.items()})
+    return {"since": since, "to": days[-1], "cut": cut, "rows": sorted(rows, key=lambda r: (r["build"], r["event"]))}
+
+
+def save_program_end_builds(res: dict) -> None:
+    os.makedirs(MOAT_DIR, exist_ok=True)
+    path = os.path.join(MOAT_DIR, PROGRAM_END_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        for r in sorted(res["rows"], key=lambda r: (r["flag_days"][0], r["event"])):
+            fh.write(json.dumps({**r, "to": res["to"]}) + "\n")
+    os.replace(path + ".tmp", path)
+
+
+def program_end_text(res: dict, show: int = 8) -> str:
+    rows = [r for r in res["rows"] if r["archived"]]
+    if not rows:
+        return f"No event flagged {CONC_END_FLAG} from {res['since']} on."
+    s = {k: sum(r[k] for r in rows) for k in ("rew_first", "fills_first", "carry_first", "rew_later", "fills_later",
+                                              "carry_later", "build_carry", "build", "trading", "net")}
+    lost = [r for r in rows if r["build"] < 0]
+    L = [f"{CONC_END_FLAG}: {len(rows)} events flagged {res['since']} to {res['to']}, each once, from its first flagged "
+         f"day to {res['to']}. Rewards MODELLED, trading MEASURED at the last trade.",
+         f"  All of it: net {usd(s['net'])} = rewards {usd(s['rew_first'] + s['rew_later'])}, trading {usd(s['trading'])}. "
+         f"An event's median net {usd(statistics.median(r['net'] for r in rows))}.",
+         f"  Trading: new fills on the first day {usd(s['fills_first'])}, later new fills {usd(s['fills_later'])}, carry "
+         f"{usd(s['carry_first'] + s['carry_later'])}.",
+         f"  The first day's build: {usd(s['build'])} = its new fills {usd(s['fills_first'])} + its later carry "
+         f"{usd(s['build_carry'])} (the split is modelled); median {usd(statistics.median(r['build'] for r in rows))}, "
+         f"{len(lost)} of {len(rows)} lost.",
+         f"  A rule against adding on that day gives up at most {usd(s['rew_first'], signed=False)} of rewards: "
+         f"{usd(-s['build'] - s['rew_first'])} for the class, in the best case."]
+    big = max(rows, key=lambda r: abs(r["build"]))
+    L.append(f"  Without its largest event ({big['event']}, {usd(big['build'])}) the build is "
+             f"{usd(s['build'] - big['build'])} and the rule {usd(-s['build'] + big['build'] - s['rew_first'] + big['rew_first'])}.")
+    if res["cut"]:
+        L.append(f"  Not in it: {sum(res['cut'].values())} flags the packs' tables cut off ("
+                 + ", ".join(f"{d[5:]} {n}" for d, n in sorted(res["cut"].items())) + ").")
+    gone = len(res["rows"]) - len(rows)
+    if gone:
+        L.append(f"  {gone} flagged event(s) have no archive row on that day and are left out.")
+    L.append(f"  {'event':<34} {'first':<6} {'ends':<12} {'build':>10} {'rewards':>9} {'net':>10}")
+    for r in rows[:show] + (["..."] if len(rows) > 2 * show else []) + rows[max(show, len(rows) - show):]:
+        L.append("  ..." if r == "..." else
+                 f"  {r['event'][:34]:<34} {r['flag_days'][0][5:]:<6} {str(r['end_et'] or '?'):<12} "
+                 f"{usd(r['build']):>10} {usd(r['rew_first'], signed=False):>9} {usd(r['net']):>10}")
+    return "\n".join(L)
+
+
 def measure(pattern: Optional[str], family: Optional[str], split: str,
             before: int = 7, after: int = 7, split_day_mode: str = "auto") -> dict:
     """Before/after on the day archive for a selector, split at `split`.
@@ -17667,6 +17795,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     m.add_argument("--split-day", choices=MEASURE_SPLIT_DAY, default="auto",
                    help="where the split day counts: auto (after for a scope new that day or an explicit "
                         "00:00, else held out of both windows), after, out; it is always shown on its own")
+    mf = sub.add_parser("measure-flag", help="what a flagged class went on to do. program-end: the events section 2b "
+                                             "flagged building into a program end, against the rewards a rule gives up")
+    mf.add_argument("flag", choices=("program-end",))
+    mf.add_argument("--since", default=PROGRAM_END_SINCE, help="the first pack day (YYYY-MM-DD)")
+    mf.add_argument("--to", help="the last archived day to count (YYYY-MM-DD); such a read is not kept")
+    mf.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
     if a.cmd == "collect":
@@ -17721,6 +17855,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not a.pattern and not a.family:
             ap.error("measure needs --pattern or --family")
         print(json.dumps(measure(a.pattern, a.family, a.split, a.before, a.after, a.split_day), indent=1))
+        return 0
+    if a.cmd == "measure-flag":
+        res = program_end_builds(a.since, a.to)
+        if a.to is None and a.since == PROGRAM_END_SINCE and res["rows"]:
+            save_program_end_builds(res)
+        print(json.dumps(res, indent=1) if a.json else program_end_text(res))
         return 0
     if a.cmd == "watch":
         if a.action == "list":
