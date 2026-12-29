@@ -30,7 +30,7 @@ def market(ev, k, place="Chicago (O'Hare)", month="December"):
 
 
 def setUpModule():
-    """No test reads the blend from the IEM or from the live cache."""
+    """No test reads the blend from NOAA, the IEM or the live cache."""
     p = mock.patch.object(smf, "nbm_rows", return_value=[])
     p.start()
     unittest.addModuleCleanup(p.stop)
@@ -353,14 +353,56 @@ class TestBlend(unittest.TestCase):
 
 
 class TestBlendRead(unittest.TestCase):
-    """nbm_rows: the read, its cache and a failed read (the module's stand-in off)."""
+    """nbm_rows: NOAA's run, the IEM's copy behind it, its cache and a failed
+    read (the module's stand-in off)."""
 
     def setUp(self):
         self.read = NBM_ROWS
+        noaa = mock.patch.object(smf.nbm_text, "station_rows", return_value=(None, {}, "none"))
+        self.noaa = noaa.start()
+        self.addCleanup(noaa.stop)
         for p in (mock.patch.object(rm, "CACHE_DIR", tempfile.mkdtemp(prefix="smf_nbm_")),
-                  mock.patch.dict(smf._NBM_HOLD, clear=True)):
+                  mock.patch.dict(smf._NBM_HOLD, clear=True),
+                  mock.patch.dict(smf._NOAA_ROWS, clear=True)):
             p.start()
             self.addCleanup(p.stop)
+
+    @staticmethod
+    def run_at(hours_ago):
+        t = (DEC - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%S.000")
+        return [{"runtime_utc": t, "ftime_utc": t, "s12": 1, "p12": 2}]
+
+    def test_noaas_run_first_every_station_in_one_read(self):
+        new = self.run_at(5)
+        self.noaa.return_value = (DEC, {"KORD": new, "KBOS": self.run_at(5)}, "cached")
+        with mock.patch.object(rm, "http_json") as get:
+            self.assertEqual(self.read("KORD", DEC), new)
+        get.assert_not_called()
+        asked = self.noaa.call_args.args[0]
+        self.assertLessEqual({s["icao"] for s in smf.SNOW_STATIONS.values()}, set(asked))
+
+    def test_a_failed_noaa_read_keeps_its_last_run_and_waits(self):
+        new = self.run_at(5)
+        self.noaa.return_value = (DEC, {"KORD": new}, "cached")
+        self.read("KORD", DEC)
+        self.noaa.side_effect = RuntimeError("503")
+        with mock.patch.object(rm, "http_json") as get, mock.patch.object(smf, "_log") as log:
+            for m in (10, 20, 30):
+                self.assertEqual(self.read("KORD", DEC + timedelta(minutes=m)), new)
+            self.assertEqual((self.noaa.call_count, log.call_count), (2, 1))       # held
+            self.read("KORD", DEC + timedelta(minutes=10, seconds=smf.NBM_RETRY_SECS))
+            self.assertEqual(self.noaa.call_count, 3)
+        get.assert_not_called()
+
+    def test_the_iems_copy_without_noaas_and_the_newer_of_the_two_when_late(self):
+        with mock.patch.object(rm, "http_json", return_value={"data": self.run_at(14)}) as get:
+            self.assertEqual(self.read("KORD", DEC), self.run_at(14))              # NOAA gives none
+            for age, want in ((20, 14), (13, 13), (5, 5)):
+                self.noaa.return_value = (DEC, {"KORD": self.run_at(age)}, "cached")
+                self.assertEqual(self.read("KORD", DEC), self.run_at(want), age)
+            get.assert_called_once()                                               # its cache
+            with mock.patch.object(smf.nbm_text, "ENABLE", False):
+                self.assertEqual(self.read("KORD", DEC), self.run_at(14))
 
     def test_one_read_then_the_cache_then_the_last_good_one(self):
         good = {"data": [{"runtime_utc": "a", "ftime_utc": "b", "s12": 1, "p12": 2, "tmp": 30}]}

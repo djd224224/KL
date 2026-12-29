@@ -62,6 +62,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import pytz
 
+import nbm_text
 import rain_monthly as rm
 import rain_monthly_fair as rmf
 
@@ -87,9 +88,10 @@ EVENTS_TTL_SECS = rmf.EVENTS_TTL_SECS
 # THE BLEND'S DAYS (Jack 2026-12-28: "Yes", to "Add the two-week weather models
 # to our monthly snow prices?"). NOAA's National Blend of Models, station
 # snowfall in 12-hour windows out to about 10 full local days (the "NBE" text,
-# read from the IEM), fills the days the NWS grid does not reach; drawn alone,
-# as the grid's days are (Jack 2026-12-15: "use forecast when its available (11
-# days), instead of any blending"). Scored with this code on winters 2020-21 to
+# from NOAA itself as the other weather fairs, nbm_text; the IEM's copy when that
+# fails), fills the days the NWS grid does not reach; drawn alone, as the grid's
+# days are (Jack 2026-12-15: "use forecast when its available (11 days), instead
+# of any blending"). Scored with this code on winters 2020-21 to
 # 2025-26 (25 stations, four dates a month; the NBM's own first days stand in for
 # the grid's, which nobody archives): Brier 3.6% better (0.8 to 6.5); a numpy copy
 # has 3.7% there and 10.4% on Nov-Dec 2026.
@@ -103,6 +105,7 @@ NBM_DAYS = int(_env_float("IMM_SNOW_NBM_DAYS", 11))
 NBM_TTL_SECS = _env_float("IMM_SNOW_NBM_TTL_SECS", 3 * 3600)
 NBM_RETRY_SECS = _env_float("IMM_SNOW_NBM_RETRY_SECS", 1800)
 NBM_MAX_AGE_H = _env_float("IMM_SNOW_NBM_MAX_AGE_H", 36.0)
+NBM_LATE_H = 12.0            # NOAA updates every 6 h, posted within 2: past this the IEM is read too
 
 # The dashboard's snowfall stations (2026-10-04), each checked live that day
 # on IEM currents ({state}_ASOS), IEM's CLI (K + code) and ACIS. "acis" only
@@ -492,13 +495,46 @@ def _read_nbm(icao: str) -> list:
     return [{k: r.get(k) for k in ("runtime_utc", "ftime_utc", "s12", "p12")} for r in rows]
 
 
-_NBM_HOLD: Dict[str, float] = {}             # icao -> no new read before (the IEM throttles)
+_NBM_HOLD: Dict[str, float] = {}             # icao, or "NOAA" -> no new read before (the IEM throttles)
+_NOAA_ROWS: Dict[str, list] = {}             # icao -> its rows at NOAA's last good read
+
+
+def _run_of(rows: list) -> str:
+    return max((str(r.get("runtime_utc") or "") for r in rows), default="")
+
+
+def _noaa_rows(icao: str, now: datetime) -> list:
+    """The station's rows of NOAA's newest update cycle (nbm_text, which keeps
+    a cycle once read: every station is asked for at once), or of the last good
+    read while a failed one waits NBM_RETRY_SECS; [] when NOAA gave none."""
+    if not nbm_text.ENABLE:
+        return []
+    ts = now.timestamp()
+    if ts >= _NBM_HOLD.get("NOAA", 0.0):
+        try:
+            _cyc, got, _how = nbm_text.station_rows(
+                {icao} | {s["icao"] for s in (*SNOW_STATIONS.values(), *AUTO_SPECS.values())}, now)
+            _NOAA_ROWS.update(got)
+        except Exception as e:                # noqa: BLE001 - the IEM's copy is next
+            _NBM_HOLD["NOAA"] = ts + NBM_RETRY_SECS
+            _log(f"! NBM read from NOAA failed ({type(e).__name__}: {str(e)[-60:]}); "
+                 f"its last run or the IEM's copy stands")
+    return _NOAA_ROWS.get(icao) or []
 
 
 def nbm_rows(icao: str, now: datetime) -> list:
-    """The station's latest NBE run, read every NBM_TTL_SECS. A failed read is
-    tried again after NBM_RETRY_SECS, the last good one standing meanwhile
-    (nbm_days drops a run too old)."""
+    """The station's latest NBE run: NOAA's, or the IEM's copy when NOAA gives
+    none, or one over NBM_LATE_H old and the IEM's is newer."""
+    rows = _noaa_rows(icao, now)
+    if _run_of(rows) >= (now - timedelta(hours=NBM_LATE_H)).strftime("%Y-%m-%dT%H:%M"):
+        return rows
+    return max(rows, _iem_rows(icao, now), key=_run_of)
+
+
+def _iem_rows(icao: str, now: datetime) -> list:
+    """The IEM's copy of the station's latest run, read every NBM_TTL_SECS. A
+    failed read is tried again after NBM_RETRY_SECS, the last good one standing
+    meanwhile (nbm_days drops a run too old)."""
     key, ts = f"snownbm_{icao}", now.timestamp()
     if ts >= _NBM_HOLD.get(icao, 0.0):
         try:
@@ -522,7 +558,7 @@ def nbm_days(spec: dict, now: datetime, rows: Optional[list] = None
     p12 the chance of precipitation in them. A window with a value missing (-99
     in the archive) leaves its day out."""
     rows = nbm_rows(spec["icao"], now) if rows is None else rows
-    run = max((str(r.get("runtime_utc") or "") for r in rows), default="")
+    run = _run_of(rows)
     try:
         t0 = datetime.fromisoformat(run[:19]).replace(tzinfo=timezone.utc)
     except ValueError:
