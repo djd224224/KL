@@ -1,6 +1,8 @@
 """Tests for polymarket_imm_eval.py's fair-test pass check. No network."""
 from __future__ import annotations
 
+import imm_test_sandbox  # never the live run-logs, however the tests run (test_imm_test_sandbox, red since a8959f4)
+imm_test_sandbox.install()
 import json
 import os
 import tempfile

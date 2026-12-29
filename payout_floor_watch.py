@@ -11,7 +11,7 @@ and the bars set over it, the floor boosts, the wave floor checks, the recon. Wh
 changes on the day it moves, and who decides what: the switch plan, PLAN below
 (the review's moat folder: private, so its $ figures stay off the public repo).
 
-FIVE CHECKS, once a day (task "KL payout-floor watch"):
+SIX CHECKS, once a day (task "KL payout-floor watch"):
   credits    the recon's ledger (reward_credits.csv, read from Kalshi's credit list
              every morning since 2026-12-26): a LIQUIDITY credit under $1.00 is proof
              the new minimum is live. Status "confirmed".
@@ -25,6 +25,12 @@ FIVE CHECKS, once a day (task "KL payout-floor watch"):
   notices    the exchange's public folder of filings and notices: a liquidity document
              posted after the 2026-12-15 amendment that brings the $0.01 minimum in, which
              takes effect "upon exchange notice", on or after 2026-12-31. "signal".
+  filings    the CFTC's list of KalshiEX rule filings (review R-261226-14): the rewards
+             program itself runs only to LIP_ENDS unless Kalshi files again. A Liquidity
+             Incentive Program filing newer than LIP_FILING, that filing withdrawn or
+             stayed, or none on file LIP_NOTICE_DAYS days before the end. Emailed, and never
+             a sign of the $0.01 minimum: the status does not move.
+IMM_PAYOUT_FLOOR_CHECKS (comma list) runs only the checks it names.
 The credits check is as fresh as the ledger's last pull (imm_reward_recon.py, 07:50 ET;
 this runs at 09:20); the status file says how fresh.
 
@@ -40,7 +46,8 @@ the bot and the reports (that file's docstring); nothing here starts it.
   python payout_floor_watch.py            run the checks; email what is new
   python payout_floor_watch.py --dry      run the checks; print the email; change nothing
   python payout_floor_watch.py --status   print the status file
-  python payout_floor_watch.py --retire   after the switch plan has run: status "retired"
+  python payout_floor_watch.py --retire   after the switch plan has run: status "retired",
+                                          and the daily run reads only the filings
 """
 from __future__ import annotations
 
@@ -54,7 +61,7 @@ import smtplib
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Callable, Dict, List, Optional, Tuple
@@ -75,6 +82,11 @@ SPEC_URL = "https://docs.kalshi.com/openapi.yaml"
 RSS_URL = "https://docs.kalshi.com/changelog/rss.xml"
 NOTICES_URL = "https://kalshi-public-docs.s3.amazonaws.com/?list-type=2&prefix=regulatory/notices/"
 NOTICES_SINCE = "2026-12-16"  # the 12/15 amendment is known; what is posted after it is not
+FILINGS_URL = "https://www.cftc.gov/IndustryOversight/IndustryFilings/TradingOrganizationRules?Organization=KEX"
+# The Liquidity Incentive Program's own filing as of 2026-12-29: rules12152670719.pdf,
+# received 12/15, runs the program to June 1, 2027. A newer one: read it, then set these.
+LIP_FILING, LIP_FILED, LIP_ENDS = "70269", "2026-12-15", "2027-06-01"
+LIP_NOTICE_DAYS = 7
 UA = "Mozilla/5.0 (compatible; KL-payout-floor-watch)"
 TIMEOUT = 30
 
@@ -84,7 +96,10 @@ BLIND_AFTER = 3               # failed runs of one check in a row before the "bl
 LEDGER_STALE_DAYS = 3         # a ledger older than this: the credits check is only that fresh
 SEND_TRIES = 3
 
-CHECKS = ("credits", "spec", "changelog", "programs", "notices")
+ALL_CHECKS = ("credits", "spec", "changelog", "programs", "notices", "filings")
+_named = [c.strip() for c in os.environ.get("IMM_PAYOUT_FLOOR_CHECKS", "").split(",") if c.strip()]
+CHECKS = tuple(c for c in ALL_CHECKS if not _named or c in _named)
+RETIRED_CHECKS = ("filings",)  # what a retired watch goes on reading
 NOTICE_RX = re.compile(r"liquidity|(?<![A-Za-z])LIP(?![A-Za-z])", re.I)
 
 # The spec's incentive objects as they stood on 2026-12-10 (docs.kalshi.com/openapi.yaml).
@@ -110,6 +125,9 @@ INCENTIVE_RX = re.compile(r"incentive|liquidity (?:reward|program)|rewards? prog
 MINIMUM_RX = re.compile(r"minimum|threshold|\bfloor\b|\bat least\b|\$\s*0?\.01\b|\$\s*1(?:\.00)?\b|payout",
                         re.I)
 _TAG_RX = re.compile(r"<[^>]+>")
+LIP_RX = re.compile(r"liquidity incentive program", re.I)
+NOT_LIP_RX = re.compile(r"component legs|combo|market[- ]making", re.I)
+PULLED_RX = re.compile(r"withdraw|stay|disapprov|object|reject", re.I)
 
 
 def log(msg: str) -> None:
@@ -276,6 +294,50 @@ def check_notices(rows: List[Tuple[str, str]]) -> List[dict]:
             if posted[:10] >= NOTICES_SINCE and NOTICE_RX.search(key.rsplit("/", 1)[-1])]
 
 
+def filing_rows(text: str) -> List[dict]:
+    """The CFTC list's KalshiEX rows: {id, title, received, status}, dates as YYYY-MM-DD."""
+    out = []
+    for tr in re.findall(r"<tr\b.*?</tr>", text or "", re.S | re.I):
+        c = [_plain(td) for td in re.findall(r"<td\b.*?</td>", tr, re.S | re.I)]
+        link = re.search(r"TradingOrganizationRules/(\d+)", tr)
+        if len(c) < 4 or c[0] != "KEX" or not link:
+            continue
+        try:
+            got = datetime.strptime(c[2], "%m/%d/%Y").strftime("%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"the filing list's dates changed: {c[2][:40]!r}") from None
+        out.append({"id": link.group(1), "title": c[1], "received": got, "status": c[3]})
+    return out
+
+
+def check_filings(rows: List[dict], today: Optional[date] = None) -> List[dict]:
+    """News about the program's own term: a newer filing, the standing one pulled, or none on
+    file as the term runs out. The combo-leg and market-maker programs are not it."""
+    if not rows:
+        raise ValueError("the CFTC list shows no KalshiEX filing")
+    today = today or datetime.now(timezone.utc).date()
+    lip = [r for r in rows if LIP_RX.search(r["title"]) and not NOT_LIP_RX.search(r["title"])]
+    page = FILINGS_URL.split("?")[0] + "/"
+    out = []
+    newer = [r for r in lip if r["received"] >= LIP_FILED and int(r["id"]) > int(LIP_FILING)]
+    for r in newer:
+        out.append(finding("filings", f"filings:{r['id']}", "filing",
+                           f"Kalshi filed \"{r['title'][:120]}\" with the CFTC on {r['received']}",
+                           "read it for the program's new end date, the payout minimum and who is left out, then set "
+                           f"LIP_FILING, LIP_FILED and LIP_ENDS in payout_floor_watch.py: {page}{r['id']}"))
+    for r in lip:
+        if r["id"] == LIP_FILING and PULLED_RX.search(r["status"]):
+            out.append(finding("filings", f"filings:{r['id']}:{r['status'].lower()}", "filing",
+                               f"the filing that runs the rewards program to {LIP_ENDS} is now \"{r['status']}\"",
+                               f"the terms before it ended on January 1, 2027: {page}{r['id']}"))
+    if not newer and today >= date.fromisoformat(LIP_ENDS) - timedelta(days=LIP_NOTICE_DAYS):
+        out.append(finding("filings", f"filings:none-on-file:{LIP_ENDS}", "filing",
+                           f"no filing extends it past {LIP_ENDS}",
+                           f"nothing newer than {LIP_FILED} on the CFTC's list: ask Kalshi whether it goes on; "
+                           + FILINGS_URL))
+    return out
+
+
 # ---------------------------------------------------------------- reads
 
 def http_get(url: str) -> str:
@@ -298,20 +360,26 @@ def read_programs() -> List[dict]:
 
 def run_checks(fetch: Callable[[str], str] = http_get,
                programs: Callable[[], List[dict]] = read_programs,
-               ledger: Optional[str] = None) -> Tuple[List[dict], Dict[str, str], dict]:
+               ledger: Optional[str] = None,
+               checks: Optional[Tuple[str, ...]] = None) -> Tuple[List[dict], Dict[str, str], dict]:
     """(findings, {check: error}, info). One failed check never costs the others."""
+    checks = CHECKS if checks is None else checks
     findings: List[dict] = []
     errors: Dict[str, str] = {}
     info: dict = {}
-    try:
-        f, info = check_credits(ledger)
-        findings += f
-    except Exception as e:      # noqa: BLE001
-        errors["credits"] = _brief(e)
+    if "credits" in checks:
+        try:
+            f, info = check_credits(ledger)
+            findings += f
+        except Exception as e:  # noqa: BLE001
+            errors["credits"] = _brief(e)
     for name, fn in (("spec", lambda: check_spec(fetch(SPEC_URL))),
                      ("changelog", lambda: check_changelog(fetch(RSS_URL))),
                      ("programs", lambda: check_programs(programs())),
-                     ("notices", lambda: check_notices(read_notices(fetch)))):
+                     ("notices", lambda: check_notices(read_notices(fetch))),
+                     ("filings", lambda: check_filings(filing_rows(fetch(FILINGS_URL))))):
+        if name not in checks:
+            continue
         try:
             findings += fn()
         except Exception as e:  # noqa: BLE001
@@ -376,7 +444,7 @@ def decide(state: dict, findings: List[dict], errors: Dict[str, str], info: dict
     if info.get("ledger_through"):
         st["ledger_through"] = info["ledger_through"]
     allf = sorted(known.values(), key=lambda f: (f.get("first_seen") or "", f["key"]))
-    level = "confirmed" if any(f["level"] == "confirmed" for f in allf) else ("signal" if allf else "watching")
+    level = next((lv for lv in ("confirmed", "signal") if any(f["level"] == lv for f in allf)), "watching")
     lead = [f for f in allf if f["level"] == level]
     through = st.get("ledger_through") or ""
     status = {
@@ -411,9 +479,13 @@ def render(new: List[dict], blind_now: List[str], status: dict, errors: Dict[str
         subject = (f"Kalshi payout floor CHANGED: liquidity credits under ${OLD_FLOOR:.2f} are being paid "
                    f"({conf[0]['title']})")
         tone, head = "bad", "Kalshi now pays liquidity credits under $1.00: the switch plan runs today"
+    elif new and all(f["level"] == "filing" for f in new):
+        subject = f"Kalshi rewards program: {new[0]['title']}" + (f" (+{len(new) - 1} more)" if new[1:] else "")
+        tone, head = "amber", "The CFTC list has news on how long Kalshi's rewards program runs"
     elif new:
-        checks = ", ".join(sorted({f["check"] for f in new}))
-        subject = f"Kalshi payout floor: {len(new)} new sign(s) of the ${NEW_FLOOR:.2f} minimum ({checks})"
+        signs = [f for f in new if f["level"] == "signal"]
+        checks = ", ".join(sorted({f["check"] for f in signs}))
+        subject = f"Kalshi payout floor: {len(signs)} new sign(s) of the ${NEW_FLOOR:.2f} minimum ({checks})"
         tone, head = "amber", "Kalshi has started to show the $0.01 payout minimum"
     else:
         subject = (f"Kalshi payout floor watch is blind: {', '.join(blind_now)} failed "
@@ -483,7 +555,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--status", action="store_true", help="print the status file and exit")
     ap.add_argument("--retire", action="store_true",
                     help="the switch plan has run: mark the status retired (the review stops asking); "
-                         "then delete the task")
+                         "the task stays, for the rewards program's CFTC filings")
     a = ap.parse_args(argv)
     if a.status:
         print(json.dumps(load_json(STATUS_PATH, {"status": "never run"}), indent=1))
@@ -492,19 +564,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         prev = load_json(STATUS_PATH, {}) or {}
         save_json(STATUS_PATH, dict(prev, status="retired", retired_from=prev.get("status"),
                                     updated=_now_iso(), plan=PLAN, task=TASK))
-        log(f"retired (was {prev.get('status')}); delete the task \"{TASK}\" next")
+        log(f"retired (was {prev.get('status')}); the task \"{TASK}\" goes on reading {', '.join(RETIRED_CHECKS)}")
         return 0
-    if (load_json(STATUS_PATH, {}) or {}).get("status") == "retired":
+    was = load_json(STATUS_PATH, {}) or {}
+    retired = was.get("status") == "retired"
+    checks = tuple(c for c in CHECKS if c in RETIRED_CHECKS) if retired else CHECKS
+    if not checks:
         log(f"retired: the switch plan has run; nothing to watch (delete the task \"{TASK}\")")
         return 0
-    findings, errors, info = run_checks()
-    for c in CHECKS:
+    findings, errors, info = run_checks(checks=checks)
+    for c in checks:
         log(f"{c}: " + (f"FAILED {errors[c]}" if c in errors
                         else f"{sum(1 for f in findings if f['check'] == c)} finding(s)"))
     if info:
         log(f"ledger through {info.get('ledger_through')}: {info.get('liquidity_credits')} liquidity "
             f"credits, {info.get('under_floor')} under ${OLD_FLOOR:.2f}")
     st, new, blind_now, status = decide(load_json(STATE_PATH, {}), findings, errors, info)
+    if retired:
+        status = dict(status, status="retired", retired_from=was.get("retired_from"))
     if new or blind_now:
         subject, text, html = render(new, blind_now, status, errors)
         if a.dry:

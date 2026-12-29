@@ -2987,6 +2987,190 @@ class EveFillsTests(Base):
         self.assertEqual(rv.collect(DAY, only=["eve_fills"])["eve_fills"]["fills"], 8)
 
 
+class LossCasesTests(Base):
+    """Section 3d (Jack 2026-12-29: "each large loss or consistent pattern of losses should be
+    picked up and investigated on daily review email, with a proposed suggestion if needed"):
+    the day's loss cases market by market, on trading alone, and the series where they repeat.
+    The names and numbers are made up; the shape is a bid walked up 0.1c at a time."""
+
+    WALK = "KXWALK-28AA-X1"
+
+    def setUp(self):
+        super().setUp()
+        d0, d1 = rv.et_bounds(DAY)
+        self.d0, self.d1, self.now = d0, d1, d1 + 7200
+        iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).isoformat()   # noqa: E731
+
+        def fill(fid, t, ts, side, px, n, pb, pa, avg=0.0):
+            return {"ts": ts, "ticker": t, "series": t.split("-")[0], "event_ticker": t.rsplit("-", 1)[0],
+                    "count": n, "yes_price_cents": px, "our_book_side": side, "is_taker": False, "fill_id": fid,
+                    "pos_before": pb, "pos_after": pa, "avg_before": avg, "order_age_secs": 180, "ext_bid": 4,
+                    "ext_ask": 6}
+
+        day = 86400
+        self.t_walk = d0 + 17 * 3600
+        fills = [fill("w1", self.WALK, self.t_walk, "bid", 4.2, 6000, 0, 6000),            # held: outside book 2.5c
+                 fill("w2", "KXWALK-28BB-X2", d0 - day + 9 * 3600, "bid", 5.0, 1000, 0, 1000),
+                 fill("w3", "KXWALK-28BB-X2", d0 - day + 15 * 3600, "ask", 3.5, 1000, 1000, 0, 5.0),   # a round trip
+                 fill("w4", "KXWALK-28CC-X3", d0 - 2 * day + 12 * 3600, "bid", 6.0, 1000, 0, 1000),   # held: 3c
+                 fill("l1", "KXLONE-E1-T1", d0 + 10 * 3600, "bid", 50, 100, 0, 100),          # settles NO
+                 fill("o1", "KXFINE-E1-T1", d0 + 11 * 3600, "bid", 50, 10, 0, 10)]            # 49c: no case
+        fills += [fill(f"d{k}", "KXDRIP-E1-T1", d0 - k * day + 8 * 3600, "bid", 50, 200, 200 * (4 - k), 200 * (5 - k))
+                  for k in (4, 3, 2, 1, 0)]                                                 # 40c: -$20 a day
+        by_u = defaultdict(list)
+        for f in sorted(fills, key=lambda f: f["ts"]):
+            by_u[datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat()].append(f)
+        for u, rows in by_u.items():
+            self.jsonl(f"fills_{u}.jsonl", rows)
+        # the newest position snapshot: the last trade is our own fill, the outside book is lower
+        snap_ts = iso(self.now - 600)
+        self.jsonl(f"marks_{datetime.fromtimestamp(self.now - 600, timezone.utc).date()}.jsonl", [
+            {"ts": snap_ts, "ticker": self.WALK, "pos": 6000, "last_cents": 4.2, "mark_cents": 2.5,
+             "halt_mark_cents": 2.5},
+            {"ts": snap_ts, "ticker": "KXWALK-28CC-X3", "pos": 1000, "last_cents": 6.0, "mark_cents": 3.0,
+             "halt_mark_cents": 3.0},
+            {"ts": snap_ts, "ticker": "KXFINE-E1-T1", "pos": 10, "last_cents": 49, "mark_cents": 49,
+             "halt_mark_cents": 49},
+            {"ts": snap_ts, "ticker": "KXDRIP-E1-T1", "pos": 1000, "last_cents": 50, "mark_cents": 40,
+             "halt_mark_cents": 40}])
+        self.jsonl(f"settlements_{datetime.fromtimestamp(d1, timezone.utc).date()}.jsonl",
+                   [{"ticker": "KXLONE-E1-T1", "result": "no"}])
+        # the walk in the orders sink: our bid stepping up behind an outside book that stood still
+        orders = []
+        for k, px in enumerate((3.2, 3.2, 3.5, 3.9, 4.2)):
+            ts = self.t_walk - (5 - k) * 1800 + 60
+            orders.append({"ts": iso(ts), "kind": "place", "ticker": self.WALK, "book_side": "bid",
+                           "price_cents": int(px), "yes_price_exact": px, "is_pad": False, "quote_is_pad": False,
+                           "ext_bid": 3, "ext_ask": 7})
+            orders.append({"ts": iso(ts), "kind": "place", "ticker": self.WALK, "book_side": "bid",
+                           "price_cents": 1, "yes_price_exact": 1.0, "is_pad": True, "quote_is_pad": True,
+                           "ext_bid": 3, "ext_ask": 7})                    # a pad: never the path
+        orders.append({"ts": iso(self.t_walk - 900), "kind": "cancel", "ticker": self.WALK, "book_side": "bid"})
+        by_u = defaultdict(list)
+        for o in orders:
+            by_u[o["ts"][:10]].append(o)
+        for u, rows in by_u.items():
+            self.jsonl(f"orders_{u}.jsonl", rows)
+        stamp = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")   # noqa: E731
+        self.write(f"incentive-mm-{DAY.isoformat()}.log",
+                   f"{stamp(self.t_walk - 3600)} [IMM] join wait {self.WALK} bid: joins 4c after 1,168s\n"
+                   f"{stamp(self.t_walk - 1800)} [IMM] cycle 12: 900 markets\n"
+                   f"{stamp(self.t_walk + 600)} [IMM] wave unwind {self.WALK}: ask 6000 @ 4.1c past cost 4.2c\n"
+                   f"{stamp(self.t_walk + 700)} [IMM] join wait KXOTHER-1-T1 bid: joins 9c after 60s\n")
+
+    def test_cases_patterns_traces_and_flags(self):
+        lc = rv.sec_loss_cases(DAY, now=self.now)
+        # the round-tripped market is flat with no record: its two fills have no value, its trip does
+        self.assertEqual((lc["fills"], lc["unvalued"]), (11, 2))
+        cases = {c["ticker"]: c for c in lc["cases"]}
+        self.assertEqual(sorted(cases), ["KXLONE-E1-T1", self.WALK])
+        w = cases[self.WALK]
+        # at the outside book (2.5c), not at the last trade (4.2c, our own fill: no loss at all)
+        self.assertEqual((w["kind"], w["usd"], w["value"], w["value_src"], w["last"], w["pattern"]),
+                         ("marked", -102.0, 2.5, "outside book", 4.2, "KXWALK"))
+        self.assertEqual((cases["KXLONE-E1-T1"]["usd"], cases["KXLONE-E1-T1"]["value_src"],
+                          cases["KXLONE-E1-T1"]["pattern"]), (-50.0, "settled", None))
+        pats = {p["series"]: p for p in lc["patterns"]}
+        self.assertEqual(sorted(pats), ["KXDRIP", "KXWALK"])
+        p = pats["KXWALK"]
+        self.assertEqual((p["kind"], p["markets"], p["days"], p["usd"], p["day_cases"], p["round_trips"]),
+                         ("cases", 3, 3, -147.0, 1, 1))
+        self.assertEqual([(c["ticker"], c["kind"], c["usd"]) for c in p["cases"]],
+                         [(self.WALK, "marked", -102.0), ("KXWALK-28CC-X3", "marked", -30.0),
+                          ("KXWALK-28BB-X2", "round trip", -15.0)])
+        d = pats["KXDRIP"]
+        self.assertEqual((d["kind"], d["days"], d["usd"]), ("drip", 5, -100.0))
+        self.assertEqual([c["ticker"] for c in lc["earlier"]], ["KXWALK-28CC-X3", "KXWALK-28BB-X2"])
+        # the trace: our bid stepping up while the outside book stood, pads out, a line only where it moved
+        tr = lc["traces"][self.WALK]
+        self.assertEqual([(x["bid"], x["ext_bid"], x["ext_ask"]) for x in tr["path"]],
+                         [(3.2, 3.0, 7.0), (3.5, 3.0, 7.0), (3.9, 3.0, 7.0), (4.2, 3.0, 7.0)])
+        self.assertEqual(len(tr["log"]), 2)
+        self.assertIn("join wait KXWALK-28AA-X1 bid: joins 4c", tr["log"][0])
+        self.assertIn("wave unwind", tr["log"][1])
+        self.assertIn("KXLONE-E1-T1", lc["traces"])
+        # section 0: each pattern under its series, the lone case under its market and day
+        flags = {f["fingerprint"]: f for f in rv.loss_case_flags(DAY, {"loss_cases": lc})}
+        self.assertEqual(sorted(flags), ["loss-pattern:kxdrip", "loss-pattern:kxwalk",
+                                         f"loss:kxlone-e1-t1:{DAY.isoformat()}"])
+        self.assertEqual({f["kind"] for f in flags.values()}, {"loss"})
+        self.assertIn("loss cases in 3 markets on 3 of the last 7 days, -$147.00 to date, 1 of them round trips",
+                      flags["loss-pattern:kxwalk"]["title"])
+        self.assertIn("fills marked under zero on 5 of the last 7 days, -$100.00 to date",
+                      flags["loss-pattern:kxdrip"]["title"])
+        self.assertIn("the day's fills are marked -$50.00 to date",
+                      flags[f"loss:kxlone-e1-t1:{DAY.isoformat()}"]["title"])
+        self.assertEqual(rv.loss_case_flags(DAY, {}), [])
+        self.assertEqual(rv.loss_case_flags(DAY, {"loss_cases": {"error": "x"}}), [])
+        L = []
+        rv._ev_loss_cases({"loss_cases": lc}, L.append)
+        text = "\n".join(L)
+        for s_ in ("## 3d. Loss cases to investigate", "Rewards are NOT netted here",
+                   "- **PATTERN KXWALK** (Fam KXWA): cases in 3 markets on 3 days, -$147.00 to date",
+                   "- **PATTERN KXDRIP** (Fam KXDR): marked under zero on 5 of 7 days, -$100.00 to date",
+                   "- **KXWALK-28AA-X1** (Fam KXWA, pattern KXWALK): marked -$102.00",
+                   "value now 2.5c (outside book; last trade 4.2c)",
+                   "our bid 4.2c x 6,000, order 3 min old, position 0 -> 6,000, outside book 4.0 / 6.0",
+                   "bid 3.9 ask None | 3.0 / 7.0", "`", "join wait KXWALK-28AA-X1 bid: joins 4c",
+                   "Earlier in the window (2 shown, largest first)"):
+            self.assertIn(s_, text)
+
+    def test_a_round_trip_is_read_at_our_own_prices_and_an_unwind_is_not_one(self):
+        lc = rv.sec_loss_cases(DAY - timedelta(days=1), now=self.now)
+        c = {c["ticker"]: c for c in lc["cases"]}["KXWALK-28BB-X2"]
+        self.assertEqual((c["kind"], c["usd"], c["rt_usd"], c["bought"], c["sold"]),
+                         ("round trip", -15.0, -15.0, 1000.0, 1000.0))
+        self.assertEqual([(g["dir"], g["contracts"], g["open_c"], g["close_c"], g["usd"]) for g in c["legs"]],
+                         [("long", 1000.0, 5.0, 3.5, -15.0)])
+        # a sale of a lot held from before the window closes old inventory: no round trip
+        rows = [{"ts": self.d0 + 60, "ticker": "KXOLD-1-T1", "count": 500, "yes_price_cents": 10,
+                 "our_book_side": "ask", "pos_before": 500, "pos_after": 0, "avg_before": 30, "fill_id": "x1"}]
+        self.assertEqual(rv.loss_round_trips(rows, self.d0 - 86400), {})
+        # ... and one opened more than LOSS_RT_HOURS before its close is not one either
+        rows = [{"ts": self.d0, "ticker": "KXSLOW-1-T1", "count": 500, "yes_price_cents": 30,
+                 "our_book_side": "bid", "pos_before": 0, "pos_after": 500, "fill_id": "s1"},
+                {"ts": self.d0 + 30 * 3600, "ticker": "KXSLOW-1-T1", "count": 500, "yes_price_cents": 10,
+                 "our_book_side": "ask", "pos_before": 500, "pos_after": 0, "fill_id": "s2"}]
+        self.assertEqual(rv.loss_round_trips(rows, self.d0 - 86400), {})
+        self.assertEqual(len(rv.loss_round_trips(rows, self.d0 - 86400, hours=36.0)["KXSLOW-1-T1"]), 1)
+
+    def test_the_bars_the_pack_and_the_switch(self):
+        with mock.patch.object(rv, "LOSS_PATTERN_USD", 200.0), mock.patch.object(rv, "LOSS_DRIP_USD", 150.0):
+            lc = rv.sec_loss_cases(DAY, now=self.now)
+            self.assertEqual(lc["patterns"], [])
+            self.assertEqual({c["pattern"] for c in lc["cases"]}, {None})
+            self.assertEqual(sorted(f["fingerprint"] for f in rv.loss_case_flags(DAY, {"loss_cases": lc})),
+                             [f"loss:kxlone-e1-t1:{DAY.isoformat()}", f"loss:kxwalk-28aa-x1:{DAY.isoformat()}"])
+        with mock.patch.object(rv, "LOSS_FLAGS_MAX", 1), mock.patch.object(rv, "LOSS_PATTERN_USD", 200.0), \
+                mock.patch.object(rv, "LOSS_DRIP_USD", 150.0):
+            lc = rv.sec_loss_cases(DAY, now=self.now)        # the largest lone case only
+            self.assertEqual([f["fingerprint"] for f in rv.loss_case_flags(DAY, {"loss_cases": lc})],
+                             [f"loss:kxwalk-28aa-x1:{DAY.isoformat()}"])
+        # a day with no fills in the window; a failed trace read leaves the cases standing
+        empty = rv.sec_loss_cases(DAY + timedelta(days=30), now=self.now + 30 * 86400)
+        self.assertEqual((empty["fills"], empty["cases"], empty["patterns"]), (0, [], []))
+        with mock.patch.object(rv, "loss_traces", side_effect=OSError("no sink")):
+            lc = rv.sec_loss_cases(DAY, now=self.now)
+        self.assertEqual((len(lc["cases"]), lc["traces"], lc["traces_error"]), (2, {}, "OSError: no sink"))
+        L = []
+        rv._ev_loss_cases({"loss_cases": lc}, L.append)
+        self.assertIn("the traces failed to read: OSError: no sink", "\n".join(L))
+        # the pack lists it after 3c; section 0 carries its flags; IMM_REVIEW_LOSS_CASES=0 turns it off
+        labels = [h for h, _fn in rv.EV_SECTIONS]
+        self.assertEqual(labels.index("3d. Loss cases to investigate"),
+                         labels.index("3c. Kept sides of the breakers") + 1)
+        with mock.patch("time.time", return_value=self.now):
+            ev = rv.collect(DAY, only=["loss_cases"])
+        self.assertEqual(len(ev["loss_cases"]["cases"]), 2)
+        fps = [f["fingerprint"] for f in rv.sec_flags(DAY, ev)["flags"]]
+        self.assertIn("loss-pattern:kxwalk", fps)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_LOSS_CASES": "0"}):
+            self.assertNotIn("loss_cases", rv.collect(DAY, only=["loss_cases"]))
+        L = []
+        rv._ev_loss_cases({}, L.append)
+        self.assertIn("IMM_REVIEW_LOSS_CASES=0", "\n".join(L))
+
+
 class SinceLiveTests(Base):
     """R-261126-07: the registry read a change only at day 7 (early warnings from
     day 2); a change's own first day went unread."""

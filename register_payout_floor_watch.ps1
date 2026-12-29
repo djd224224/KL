@@ -13,7 +13,9 @@
 # NOT started on registration. Preview by hand instead:
 #   python payout_floor_watch.py --dry
 # Retire it once the switch plan (daily_review\moat\payout_floor_switch.md) has run:
-#   python payout_floor_watch.py --retire; Unregister-ScheduledTask "KL payout-floor watch"
+#   python payout_floor_watch.py --retire
+# and keep the task: a retired watch goes on reading the CFTC list for the rewards program's
+# next filing (its term ends June 1, 2027).
 $Repo = "C:\Users\jackd\Documents\KL"
 $TaskName = "KL payout-floor watch"
 $Script = "payout_floor_watch.py"

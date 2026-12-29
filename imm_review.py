@@ -2932,6 +2932,453 @@ def sec_adverse(day: date) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 3d. Loss cases (Jack 2026-12-29)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-29: "each large loss or consistent pattern of losses should be
+# picked up and investigated on daily review email, with a proposed suggestion
+# if needed. exactly like what you did here". "Here": from 12/27 cheap
+# state-primary names made round trips (a block bought, our bid walked up 0.1c
+# at a time behind tiny bids, the block sold to it, our close sold lower), a
+# different state each time. Step 4 ranks the day's losers by NET (rewards +
+# trading) by event and by series: each state is its own event, and the series
+# nets well over zero on its rewards, so two reviews passed them and it took
+# Jack's own question to find them. This section finds them by rule, on TRADING
+# alone, market by market:
+#   - a market whose fills of the day are marked LOSS_CASE_USD or worse to date,
+#     a held market at the OUTSIDE book's middle and not at the last trade (in a
+#     thin market the last trade is our own fill: a bought block reads as no
+#     loss, which is the other reason the reviews passed these);
+#   - a market whose round trips closed in the day (a position opened and closed
+#     again inside LOSS_RT_HOURS, at our own fill prices) net LOSS_RT_USD or worse;
+#   - a series with such cases in LOSS_PATTERN_MIN+ markets, or on that many
+#     days, of the last LOSS_PATTERN_DAYS, one of them on the day (a pattern);
+#   - a series whose fills lost on LOSS_DRIP_DAYS+ of those days, the day among
+#     them, and LOSS_DRIP_USD in sum (a pattern with no one market standing out).
+# Each of the largest gets its trace: our own best order price beside the
+# outside book, half-hour by half-hour, over the day before its fills, and the
+# bot log's guard lines on the market -- what the 12/29 hand pass took an hour
+# to pull. Section 0 flags each case (a pattern takes its markets' cases with
+# it), so each gets a finding: the investigation and a proposed fix, or one line
+# on why it is the ordinary cost (skill step 4). MEASURED; read-only.
+# IMM_REVIEW_LOSS_CASES=0 turns it off.
+
+LOSS_CASE_USD = 25.0          # a market's fills of the day marked this far against us to date: a case
+LOSS_RT_USD = 10.0            # a market's round trips closed in the day netting this or worse: a case
+LOSS_RT_HOURS = 24.0          # a round trip opens and closes inside this
+LOSS_PATTERN_DAYS = 7         # the day and the 6 before it
+LOSS_PATTERN_MIN = 3          # cases in this many markets, or on this many days, of the window ...
+LOSS_PATTERN_USD = 50.0       # ... whose markets' fills over the window come to this or worse: a pattern
+LOSS_DRIP_DAYS = 5            # a series' fills marked under zero on this many days of the window ...
+LOSS_DRIP_USD = 75.0          # ... and this far under in sum: a pattern of its own
+LOSS_FLAGS_MAX = 6            # the day's largest lone cases flagged one by one; the rest are listed
+LOSS_TRACE_MAX = 8            # cases whose order path and log lines the section reads
+LOSS_TRACE_HOURS = 24.0       # how far before a case's first fill its trace starts
+LOSS_TRACE_STEP = 1800.0      # one line of the trace
+LOSS_LOG_LINES = 14           # the bot log's guard lines kept for one market
+LOSS_LOG_WORDS = (b"join wait", b"add clamp", b"own-level cap", b"off-usual", b"lone-ref", b"close clamp",
+                  b"bid ceiling", b"nominee floor", b"sweep", b"tape trigger", b"bait", b"pick-off", b"unwind")
+
+
+def loss_fill_rows(t0: float, t1: float) -> List[dict]:
+    """The bot's fill rows in [t0, t1), once each (Kalshi's fill id), in the
+    sink's own order: the position chain a round trip is read from."""
+    out, seen = [], set()
+    d = datetime.fromtimestamp(t0, timezone.utc).date()
+    end = datetime.fromtimestamp(t1 - 1, timezone.utc).date()
+    while d <= end:
+        for r in _iter_jsonl(os.path.join(STATUS_DIR, f"fills_{d.isoformat()}.jsonl")):
+            ts, t = _f(r.get("ts")), r.get("ticker")
+            if not t or not (t0 <= ts < t1):
+                continue
+            fid = r.get("fill_id") or f"{t}:{ts}:{r.get('count')}"
+            if fid in seen:
+                continue
+            seen.add(fid)
+            out.append(r)
+        d += timedelta(days=1)
+    return out
+
+
+def _loss_num(v) -> Optional[float]:
+    try:
+        return None if v is None or v == "" else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _loss_side(r: dict) -> str:
+    side = r.get("our_book_side")
+    if side not in ("bid", "ask"):
+        sa = (r.get("side"), r.get("action"))
+        side = "bid" if sa in (("yes", "buy"), ("no", "sell")) else "ask"
+    return side
+
+
+def loss_round_trips(rows: List[dict], t0: float, hours: float = LOSS_RT_HOURS) -> Dict[str, List[dict]]:
+    """{ticker: [leg]}: each closing fill matched, newest lot first, against the
+    lots that opened its position at or after t0 and no more than `hours` before
+    it, at our own fill prices (pvd_waves.roundtrip_legs, the wave watch's own
+    reading: a lot held from before the window is an unwind, not a round trip)."""
+    import pvd_waves
+    out = {}
+    for t, legs in pvd_waves.roundtrip_legs(rows, t0).items():
+        keep = [g for g in legs if g["closed"] - g["opened"] <= hours * 3600.0]
+        if keep:
+            out[t] = keep
+    return out
+
+
+def loss_traces(wanted: Dict[str, Tuple[float, float]]) -> Dict[str, dict]:
+    """{ticker: {"path": [...], "log": [...]}} for each ticker in `wanted`
+    ({ticker: (first fill ts, last fill ts)}). The path is our own best order
+    price (pads out) and the outside book the bot saw, one line a
+    LOSS_TRACE_STEP from LOSS_TRACE_HOURS before the first fill to an hour
+    after the last, from the orders sink's place rows (a byte search first: the
+    sink runs hundreds of MB a day). The log lines are the bot's own guard
+    lines naming the market over the same hours: LOSS_LOG_LINES of them, the
+    newest before the first fill and then the first after it."""
+    out: Dict[str, dict] = {t: {"path": [], "log": []} for t in wanted}
+    if not wanted:
+        return out
+    span = {t: (a - LOSS_TRACE_HOURS * 3600.0, b + 3600.0) for t, (a, b) in wanted.items()}
+    lo, hi = min(a for a, _ in span.values()), max(b for _, b in span.values())
+    want_b = {t.encode(): t for t in wanted}
+    cells: Dict[str, Dict[int, dict]] = {t: {} for t in wanted}
+    d, end = datetime.fromtimestamp(lo, timezone.utc).date(), datetime.fromtimestamp(hi, timezone.utc).date()
+    while d <= end:
+        try:
+            fh = imm_logfiles.open_bin(imm_logfiles.resolve(os.path.join(STATUS_DIR, f"orders_{d.isoformat()}.jsonl")))
+        except OSError:
+            d += timedelta(days=1)
+            continue
+        with fh:
+            for line in fh:
+                if b'"kind": "place"' not in line:
+                    continue
+                m = _SNAP_TICKER.search(line)
+                if not m or m.group(1) not in want_b:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("is_pad") or r.get("quote_is_pad"):
+                    continue
+                t, ts = want_b[m.group(1)], _ts_of(r.get("ts"))
+                if ts is None or not (span[t][0] <= ts < span[t][1]):
+                    continue
+                px = r.get("yes_price_exact")
+                px = _f(r.get("price_cents")) if px is None else _f(px)
+                c = cells[t].setdefault(int(ts // LOSS_TRACE_STEP), {"bid": None, "ask": None, "xb": None, "xa": None})
+                if r.get("book_side") == "bid":
+                    c["bid"] = px if c["bid"] is None else max(c["bid"], px)
+                elif r.get("book_side") == "ask":
+                    c["ask"] = px if c["ask"] is None else min(c["ask"], px)
+                if r.get("ext_bid") is not None:
+                    c["xb"] = _f(r.get("ext_bid"))
+                if r.get("ext_ask") is not None:
+                    c["xa"] = _f(r.get("ext_ask"))
+        d += timedelta(days=1)
+    for t, by in cells.items():
+        prev = None
+        for k in sorted(by):
+            c = by[k]
+            cur = (c["bid"], c["ask"], c["xb"], c["xa"])
+            if cur != prev:                     # a line only where something moved
+                out[t]["path"].append({"ts": k * LOSS_TRACE_STEP, "bid": c["bid"], "ask": c["ask"],
+                                       "ext_bid": c["xb"], "ext_ask": c["xa"]})
+            prev = cur
+    days = set()
+    x = lo
+    while x < hi + 86400:
+        days.add(datetime.fromtimestamp(x, ET).date())
+        x += 86400
+    seen_files = set()
+    for dd in sorted(days):
+        for p in _bot_log_files(dd):
+            if p in seen_files:
+                continue
+            seen_files.add(p)
+            try:
+                fh = imm_logfiles.open_bin(imm_logfiles.resolve(p))
+            except OSError:
+                continue
+            with fh:
+                for line in fh:
+                    if b"KX" not in line or not any(w in line for w in LOSS_LOG_WORDS):
+                        continue
+                    for tb, t in want_b.items():
+                        if tb in line:
+                            s = line.decode("utf-8", "replace").strip()
+                            ts = _ts_of(s[:20].replace(" ", "T")) if len(s) > 20 else None
+                            if ts is None or span[t][0] <= ts < span[t][1]:
+                                out[t]["log"].append((ts, _EMAIL.sub("<account>", s)[:260]))
+                            break
+    for t in out:           # what led to the first fill matters most: the newest lines before it, then the first after
+        before = [s for ts, s in out[t]["log"] if ts is None or ts <= wanted[t][0]]
+        after = [s for ts, s in out[t]["log"] if ts is not None and ts > wanted[t][0]]
+        nb = LOSS_LOG_LINES - min(len(after), LOSS_LOG_LINES // 3)
+        out[t]["log"] = before[-nb:] + after[:LOSS_LOG_LINES - len(before[-nb:])]
+    return out
+
+
+def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
+    """Section 3d (Jack 2026-12-29): the day's loss cases, market by market, on
+    trading alone, and the series where they repeat (the header comment above
+    has the rules). $ to date = the settlement; else, for a market still held,
+    the outside book's middle (the bot's halt mark: our own orders out); else
+    the market record. A round trip is at our own fill prices. MEASURED;
+    read-only."""
+    import imm_quoted_windows as qw
+    now = time.time() if now is None else float(now)
+    lo = day - timedelta(days=LOSS_PATTERN_DAYS - 1)
+    t0, t1 = et_bounds(lo)[0], et_bounds(day)[1]
+    d0 = et_bounds(day)[0]
+    rows = loss_fill_rows(t0 - LOSS_RT_HOURS * 3600.0, t1)       # a trip closed on the first day opened before it
+    out: dict = {"day": day.isoformat(), "days": LOSS_PATTERN_DAYS, "from": lo.isoformat(),
+                 "bars": {"case": LOSS_CASE_USD, "rt": LOSS_RT_USD, "rt_hours": LOSS_RT_HOURS,
+                          "pattern_min": LOSS_PATTERN_MIN, "pattern_usd": LOSS_PATTERN_USD,
+                          "drip_days": LOSS_DRIP_DAYS, "drip_usd": LOSS_DRIP_USD},
+                 "fills": sum(1 for r in rows if _f(r.get("ts")) >= t0), "cases": [], "earlier": [],
+                 "patterns": [], "traces": {}, "unvalued": 0}
+    if not out["fills"]:
+        return out
+    tickers = {r["ticker"] for r in rows}
+    snap, _at = qw.latest_snapshot(STATUS_DIR, now)
+    last = {t: v for t, v in ((t, _loss_num(r.get("last_cents"))) for t, r in snap.items()) if v is not None}
+    held = {t: v for t, v in ((t, _loss_num(r.get("mark_cents")) if _loss_num(r.get("last_cents")) is None
+                                 else _loss_num(r.get("last_cents"))) for t, r in snap.items()) if v is not None}
+    vals = qw.now_values(tickers, qw.load_settlements(STATUS_DIR, t0, max(t1, now)), held, _markets_meta())
+    # A market we still hold is valued at the OUTSIDE book (the bot's halt mark: other people's
+    # two-sided middle, our own orders out), not at the last trade. In a thin market the last
+    # trade is our own fill, so at the last trade a bought block shows no loss at all until
+    # someone else trades: KXDPRESPRIMARY-28KY-JPRI, 12/28, a block bought at 4.2c, last trade
+    # 4.2c and outside middle 2.5c the morning after.
+    for t in tickers:
+        ob = _loss_num((snap.get(t) or {}).get("halt_mark_cents"))
+        if ob is not None and (vals.get(t) or (None, ""))[1] != "settled":
+            vals[t] = (ob, "outside book")
+    et_day = lambda ts: datetime.fromtimestamp(ts, ET).date().isoformat()     # noqa: E731
+    md: Dict[Tuple[str, str], dict] = {}             # (ticker, ET day) -> that market-day
+    for r in rows:
+        ts = _f(r.get("ts"))
+        if ts < t0:
+            continue
+        t, side, px, n = r["ticker"], _loss_side(r), _f(r.get("yes_price_cents")), _f(r.get("count"))
+        m = md.setdefault((t, et_day(ts)), {"mark": 0.0, "valued": True, "bought": 0.0, "sold": 0.0, "fills": [],
+                                             "rt": 0.0, "legs": []})
+        v = vals.get(t)
+        if v is None:
+            m["valued"] = False
+            out["unvalued"] += 1
+        else:
+            m["mark"] += (1.0 if side == "bid" else -1.0) * (v[0] - px) * n / 100.0
+        m["bought" if side == "bid" else "sold"] += n
+        m["fills"].append({"ts": ts, "side": side, "px": px, "n": n, "taker": bool(r.get("is_taker")),
+                           "pad": bool(r.get("is_pad")), "age_s": _loss_num(r.get("order_age_secs")),
+                           "pos_before": _loss_num(r.get("pos_before")), "pos_after": _loss_num(r.get("pos_after")),
+                           "ext_bid": _loss_num(r.get("ext_bid")), "ext_ask": _loss_num(r.get("ext_ask"))})
+    for t, legs in loss_round_trips(rows, t0 - LOSS_RT_HOURS * 3600.0).items():
+        for g in legs:
+            if g["closed"] < t0:
+                continue
+            m = md.setdefault((t, et_day(g["closed"])), {"mark": 0.0, "valued": True, "bought": 0.0, "sold": 0.0,
+                                                         "fills": [], "rt": 0.0, "legs": []})
+            m["rt"] += g["usd"]
+            m["legs"].append(g)
+    cases_by_series: Dict[str, List[dict]] = defaultdict(list)
+    ser_day: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))     # series -> ET day -> $ to date
+    mk_usd: Dict[str, float] = defaultdict(float)                # a market's fills over the window, $ to date
+    for (t, iso), m in md.items():
+        s = series_of(t)
+        # a market with no value to date (flat again, no record) counts by its round trips alone
+        got = m["mark"] if t in vals else m["rt"]
+        ser_day[s][iso] += got
+        mk_usd[t] += got
+        kind = "round trip" if m["rt"] <= -LOSS_RT_USD else ("marked" if m["mark"] <= -LOSS_CASE_USD else None)
+        if not kind:
+            continue
+        v = vals.get(t)
+        fl = sorted(m["fills"], key=lambda f: f["ts"])
+        cases_by_series[s].append({
+            "ticker": t, "series": s, "event": event_of(t), "family": family_of(s)[0], "day": iso, "kind": kind,
+            "usd": round(m["rt"] if kind == "round trip" else m["mark"], 2), "mark_usd": round(m["mark"], 2),
+            "rt_usd": round(m["rt"], 2), "valued": m["valued"], "bought": round(m["bought"], 1),
+            "sold": round(m["sold"], 1), "n_fills": len(fl),
+            "value": None if v is None else round(v[0], 2), "value_src": None if v is None else v[1],
+            "last": last.get(t),
+            "first_ts": fl[0]["ts"] if fl else min(g["opened"] for g in m["legs"]),
+            "last_ts": fl[-1]["ts"] if fl else max(g["closed"] for g in m["legs"]),
+            "fills": sorted(fl, key=lambda f: -f["n"])[:10],
+            "legs": sorted(m["legs"], key=lambda g: g["usd"])[:5], "pattern": None})
+    today = day.isoformat()
+    for s, cs in sorted(cases_by_series.items()):
+        days_, mkts = {c["day"] for c in cs}, {c["ticker"] for c in cs}
+        usd_ = round(sum(mk_usd[t] for t in mkts), 2)
+        if (any(c["day"] == today for c in cs) and usd_ <= -LOSS_PATTERN_USD
+                and (len(mkts) >= LOSS_PATTERN_MIN or len(days_) >= LOSS_PATTERN_MIN)):
+            for c in cs:
+                c["pattern"] = s
+            out["patterns"].append({
+                "series": s, "family": family_of(s)[0], "kind": "cases", "markets": len(mkts), "days": len(days_),
+                "usd": usd_, "day_cases": sum(1 for c in cs if c["day"] == today),
+                "round_trips": sum(1 for c in cs if c["kind"] == "round trip"),
+                "by_day": [[d_, round(sum(c["usd"] for c in cs if c["day"] == d_), 2)] for d_ in sorted(days_)],
+                "cases": [{"ticker": c["ticker"], "day": c["day"], "kind": c["kind"], "usd": c["usd"]}
+                          for c in sorted(cs, key=lambda c: c["usd"])[:12]]})
+    have = {p["series"] for p in out["patterns"]}
+    for s, by in sorted(ser_day.items()):
+        neg = sorted(d_ for d_, x in by.items() if x < 0)
+        tot = round(sum(by.values()), 2)
+        if s in have or len(neg) < LOSS_DRIP_DAYS or today not in neg or tot > -LOSS_DRIP_USD:
+            continue
+        out["patterns"].append({"series": s, "family": family_of(s)[0], "kind": "drip", "markets":
+                                len({t for (t, _), _m in md.items() if series_of(t) == s}), "days": len(neg),
+                                "usd": tot, "day_cases": sum(1 for c in cases_by_series.get(s, []) if c["day"] == today),
+                                "round_trips": 0, "by_day": [[d_, round(x, 2)] for d_, x in sorted(by.items())],
+                                "cases": []})
+    out["patterns"].sort(key=lambda p: p["usd"])
+    every = [c for cs in cases_by_series.values() for c in cs]
+    out["cases"] = sorted((c for c in every if c["day"] == today), key=lambda c: c["usd"])
+    out["earlier"] = [{"ticker": c["ticker"], "series": c["series"], "day": c["day"], "kind": c["kind"],
+                       "usd": c["usd"], "pattern": c["pattern"]}
+                      for c in sorted((c for c in every if c["day"] != today), key=lambda c: c["usd"])[:40]]
+    # the traces: the day's largest lone cases, and each pattern's two largest of the day
+    want: Dict[str, Tuple[float, float]] = {}
+    per_pat: Counter = Counter()
+    for c in out["cases"]:
+        if len(want) >= LOSS_TRACE_MAX:
+            break
+        if c["pattern"]:
+            if per_pat[c["pattern"]] >= 2:
+                continue
+            per_pat[c["pattern"]] += 1
+        first = min([c["first_ts"]] + [g["opened"] for g in c["legs"]])
+        want[c["ticker"]] = (first, c["last_ts"])
+    try:
+        out["traces"] = loss_traces(want)
+    except Exception as e:      # noqa: BLE001 -- the cases stand without their traces
+        out["traces_error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def loss_case_flags(day: date, ev: dict) -> List[dict]:
+    """Section 0's rules on section 3d: every loss pattern, and the day's
+    LOSS_FLAGS_MAX largest cases outside one, each under its own fingerprint.
+    A pattern's fingerprint is its series alone, so the same pattern on a later
+    day is the same ledger item while that item is open."""
+    lc = ev.get("loss_cases") or {}
+    if not lc or lc.get("error"):
+        return []
+    out = []
+    for p in lc.get("patterns") or []:
+        if p.get("kind") == "drip":
+            title = (f"Loss pattern: {p['series']} ({p.get('family')}) fills marked under zero on {p['days']} of the "
+                     f"last {lc.get('days')} days, {usd(p['usd'])} to date")
+        else:
+            title = (f"Loss pattern: {p['series']} ({p.get('family')}) loss cases in {p['markets']} markets on "
+                     f"{p['days']} of the last {lc.get('days')} days, {usd(p['usd'])} to date"
+                     + (f", {p['round_trips']} of them round trips" if p.get("round_trips") else ""))
+        out.append(_flag(f"loss-pattern:{_slug(p['series'])}", "loss", "P1" if p["usd"] <= -200 else "P2", title,
+                         "Investigate it as step 4 says (the tape, our own order path, the guard that should have "
+                         "held, the cost, the alternatives replayed) and propose the fix, or say in one line why it "
+                         "is the ordinary cost of the market. Section 3d has the cases, the fills and the traces.",
+                         [f"{c['day']} {c['ticker']}: {c['kind']} {usd(c['usd'])}" for c in p.get("cases") or []]
+                         or [f"{d_}: {usd(x)}" for d_, x in p.get("by_day") or []]))
+    lone = [c for c in lc.get("cases") or [] if not c.get("pattern")]
+    for c in lone[:LOSS_FLAGS_MAX]:
+        what = (f"round trips netted {usd(c['usd'])}" if c["kind"] == "round trip"
+                else f"the day's fills are marked {usd(c['usd'])} to date")
+        out.append(_flag(f"loss:{_slug(c['ticker'])}:{c['day']}", "loss", "P1" if c["usd"] <= -200 else "P2",
+                         f"Loss case: {c['ticker']} ({c.get('family')}) {what}",
+                         "Investigate it as step 4 says and propose the fix, or say in one line why it is the "
+                         "ordinary cost of the market. Section 3d has its fills and its trace.",
+                         [f"bought {_fmt(c['bought'], 0)}, sold {_fmt(c['sold'], 0)} in {c['n_fills']} fills; "
+                          f"value now {c['value']}c ({c['value_src']})"]))
+    return out
+
+
+def _ev_loss_cases(ev: dict, a) -> None:
+    lc = ev.get("loss_cases")
+    a("\n## 3d. Loss cases to investigate (trading alone, market by market) [MEASURED]")
+    if not lc:
+        a("- not collected (IMM_REVIEW_LOSS_CASES=0 turns it off)")
+        return
+    if lc.get("error"):
+        a(f"- ERROR: {lc['error']}")
+        return
+    b = lc.get("bars") or {}
+    a(f"A case = a market whose fills of the day are marked {usd(-_f(b.get('case')))} or worse to date (a market "
+      f"still held at the outside book's middle, our own orders out, NOT at the last trade: in a thin market the "
+      f"last trade is our own fill, and the scorecard's P&L does not show the loss yet), or whose "
+      f"round trips closed in the day (opened and closed inside {_fmt(_f(b.get('rt_hours')), 0)} h, at our own fill "
+      f"prices) net {usd(-_f(b.get('rt')))} or worse. A pattern = a series with cases in "
+      f"{b.get('pattern_min')}+ markets or on {b.get('pattern_min')}+ days of the {lc.get('days')} ET days "
+      f"{lc.get('from')} to {lc.get('day')}, one on the day, whose markets' fills come to "
+      f"{usd(-_f(b.get('pattern_usd')))} or worse; or a series marked under zero on {b.get('drip_days')}+ of those "
+      f"days and {usd(-_f(b.get('drip_usd')))} in sum. Rewards are NOT netted here: a series that pays for its "
+      f"losses is still read. Every pattern, and the day's largest cases outside one, is a section 0 flag.")
+    if not lc.get("fills"):
+        a("- no fills in the window")
+        return
+    cases, pats = lc.get("cases") or [], lc.get("patterns") or []
+    if not cases and not pats:
+        a(f"- none: no market of the day at either bar, and no pattern ({lc.get('fills')} fills read)")
+    for p in pats:
+        if p.get("kind") == "drip":
+            a(f"- **PATTERN {p['series']}** ({p.get('family')}): marked under zero on {p['days']} of "
+              f"{lc.get('days')} days, {usd(p['usd'])} to date over {p['markets']} markets. By day: "
+              + ", ".join(f"{d_[5:]} {usd(x)}" for d_, x in p.get("by_day") or []))
+        else:
+            a(f"- **PATTERN {p['series']}** ({p.get('family')}): cases in {p['markets']} markets on {p['days']} "
+              f"days, {usd(p['usd'])} to date on those markets' fills, {p.get('round_trips')} round trips, "
+              f"{p.get('day_cases')} on the day. By day: "
+              + ", ".join(f"{d_[5:]} {usd(x)}" for d_, x in p.get("by_day") or []))
+            for c in p.get("cases") or []:
+                a(f"  - {c['day'][5:]} {c['ticker']}: {c['kind']} {usd(c['usd'])}")
+    tr = lc.get("traces") or {}
+    for c in cases:
+        a(f"- **{c['ticker']}** ({c.get('family')}{', pattern ' + c['pattern'] if c.get('pattern') else ''}): "
+          f"{c['kind']} {usd(c['usd'])} -- the day's fills {usd(c['mark_usd'])} to date"
+          + ("" if c.get("valued") else " (some unvalued)")
+          + f", round trips {usd(c['rt_usd'])}; bought {_fmt(c['bought'], 0)}, sold {_fmt(c['sold'], 0)} in "
+          f"{c['n_fills']} fills; value now {c['value']}c ({c['value_src']}"
+          + (f"; last trade {c['last']}c" if c.get("last") is not None and c.get("value_src") == "outside book"
+             else "") + ")")
+        for g in c.get("legs") or []:
+            a(f"  - round trip ({g['dir']}): {_fmt(g['contracts'], 0)} opened {et_str(g['opened'])} at "
+              f"{g['open_c']}c, closed {et_str(g['closed'])} at {g['close_c']}c: {usd(g['usd'])}")
+        for f in sorted(c.get("fills") or [], key=lambda f: f["ts"]):
+            age = "" if f.get("age_s") is None else f", order {_fmt(_f(f['age_s']) / 60.0, 0)} min old"
+            pos = ("" if f.get("pos_before") is None else
+                   f", position {_fmt(_f(f['pos_before']), 0)} -> {_fmt(_f(f.get('pos_after')), 0)}")
+            book = ("" if f.get("ext_bid") is None and f.get("ext_ask") is None else
+                    f", outside book {f.get('ext_bid')} / {f.get('ext_ask')}")
+            a(f"  - fill {et_str(f['ts'])} ET: our {f['side']} {f['px']}c x {_fmt(f['n'], 0)}"
+              + (" (taker)" if f.get("taker") else "") + (" (pad)" if f.get("pad") else "") + age + pos + book)
+        t = tr.get(c["ticker"])
+        if t and t.get("path"):
+            a(f"  - our best order price | the outside book, where either moved (orders sink, pads out), from "
+              f"{_fmt(LOSS_TRACE_HOURS, 0)} h before the first fill:")
+            a("    " + "; ".join(
+                f"{et_str(x['ts'], '%d %H:%M')} bid {x['bid']} ask {x['ask']} | {x['ext_bid']} / {x['ext_ask']}"
+                for x in t["path"][-60:]))
+        if t and t.get("log"):
+            a("  - the bot log's guard lines on it:")
+            for s in t["log"]:
+                a(f"    - `{s}`")
+    if lc.get("traces_error"):
+        a(f"- the traces failed to read: {lc['traces_error']} (a finding of kind review)")
+    er = lc.get("earlier") or []
+    if er:
+        a(f"- Earlier in the window ({len(er)} shown, largest first): "
+          + "; ".join(f"{c['day'][5:]} {c['ticker']} {c['kind']} {usd(c['usd'])}" for c in er[:20]))
+    if lc.get("unvalued"):
+        a(f"- {lc['unvalued']} fills had no value to date (no settlement, mark or market record): left out of the "
+          f"marks, counted in the round trips.")
+
+
+# ---------------------------------------------------------------------------
 # 3b. Fills before the decision (review R-261207-10, Jack 2026-12-08)
 # ---------------------------------------------------------------------------
 # Section 3 reads adverse selection by family over 30 days and section 2 by day;
@@ -10225,7 +10672,8 @@ def payout_floor_flags(day: date, pf: dict, tasks: dict) -> List[dict]:
              f"Read the finding (the changelog entry, the spec field, the program key) for the date and the "
              f"rule's wording: does it apply by period end, from which period? Then set the switch in {plan} "
              "and bring Jack its decisions before the date. ")
-            + "When the plan has run: `python payout_floor_watch.py --retire`, then delete the task.",
+            + "When the plan has run: `python payout_floor_watch.py --retire` (the task stays: it goes on "
+              "reading the rewards program's CFTC filings).",
             [f"{f.get('check')}: {f.get('title')} (first {f.get('first_seen')})" for f in pf.get("findings") or []]))
     why: List[str] = []
     ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
@@ -11527,6 +11975,7 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += code_flags(sy.get("git") or {})
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
     flags += registry_flags(day, ev)       # section 12: a size step judged inside a cluster, or below zero
+    flags += loss_case_flags(day, ev)      # section 3d: every loss pattern and the day's largest lone cases
     flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
     flags += risk_daemon_flags(day, ev.get("risk_daemon") or {}, sy.get("tasks") or {})     # 6e
     flags += payout_floor_flags(day, ev.get("payout_floor") or {}, sy.get("tasks") or {})   # 6f
@@ -14782,6 +15231,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # before the registry, whose keep metrics read its days; IMM_REVIEW_KEEP=0 turns it off
     if want("keep") and os.environ.get("IMM_REVIEW_KEEP", "1") != "0":
         ev["keep"] = _section("keep", sec_keep, day)
+    # 3d. the day's loss cases, market by market, and the series where they repeat (Jack 2026-12-29:
+    # "each large loss or consistent pattern of losses should be picked up and investigated");
+    # section 0 flags each; IMM_REVIEW_LOSS_CASES=0 turns it off
+    if want("loss_cases") and os.environ.get("IMM_REVIEW_LOSS_CASES", "1") != "0":
+        ev["loss_cases"] = _section("loss_cases", sec_loss_cases, day)
     if want("monitors"):
         ev["monitors"] = _section("monitors", sec_monitors, day)
     if want("exits"):         # the exit book (R-261125-07)
@@ -15970,6 +16424,7 @@ EV_SECTIONS = (
     ("3. Adverse selection", _ev_adverse),
     ("3b. Fills before the decision", _ev_eve_fills),
     ("3c. Kept sides of the breakers", _ev_keep),
+    ("3d. Loss cases to investigate", _ev_loss_cases),
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
     ("5b. Program capture speed", _ev_capture),
