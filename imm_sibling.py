@@ -157,6 +157,11 @@ OWN_FILES: Tuple[str, ...] = (
     # its Zillow new-month clock (each month's first program start, from its own
     # programs read; a later first start only holds a new month longer)
     "home_month_first.json",
+    # its own quote levels (THE OWN-LEVEL CAP, 2026-12-29): what ITS orders rested at
+    # on each state primary, as a multiple of the national price. A mirror's first
+    # start has no level for 3 h (no cap until then); natnom_level_seed.py builds
+    # one from its own orders sink
+    "natnom_level.json",
     # Kalshi's mutually_exclusive flag by event (THE HIT SIDE ONLY, 2026-12-12):
     # read from its own key, once per event it rests in or quotes
     "event_exclusive.json",
