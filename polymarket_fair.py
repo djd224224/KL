@@ -82,6 +82,8 @@ _BY_NAME = (
     (re.compile(r"^pvwc-uspp-nv-2028-\d\d-\d\d-dem-"), "KXDPRESPRIMARY-28NV"),
 )
 _PARTY_RE = re.compile(r"^ewc-usp-party-2028-11-07-(dem|rep)$")
+_STATE_RE = re.compile(r"^pvwc-usp-([a-z]{2})-2028-11-07-(dem|rep)$")
+_BY_SERIES = ("KXPRESSTATE",)      # one read for the whole series: 50 events of two markets
 _FOMC_RE = re.compile(r"^rdc-usfed-fomc-(\d{4})-(\d\d)-\d\d-(cut25|cut50|hike25|hike50|nochng)$")
 _FOMC_SUFFIX = {"cut25": "C25", "cut50": "C26", "hike25": "H25", "hike50": "H26", "nochng": "H0"}
 _CPI_RE = re.compile(r"^cpic-(uscpi|uscpicore)-([a-z]{3})-(mom|yoy)-(\d{4})-(\d\d)-\d\d-gt(.+)pct$")
@@ -120,13 +122,18 @@ def _ref_month(mon: str, year: str, month: str) -> Optional[str]:
 
 def twin_of(slug: str) -> Optional[Twin]:
     """The Kalshi market asking the same question, or None. Checked by hand on
-    2026-12-28: same source, same release or office, strictly 'above' on both sides."""
+    2026-12-28: same source, same release or office, strictly 'above' on both sides.
+    2028 states on 12-29: Polymarket pays the statewide vote, Kalshi the most electoral
+    votes in the state, Maine's and Nebraska's districts included."""
     for rx, event in _BY_NAME:
         if rx.match(slug):
             return Twin(event, "name", None)
     m = _PARTY_RE.match(slug)
     if m:
         return Twin("KXPRESPARTY-2028", "ticker", "D" if m[1] == "dem" else "R")
+    m = _STATE_RE.match(slug)
+    if m:
+        return Twin(f"KXPRESSTATE-{m[1].upper()}-28", "ticker", "D" if m[2] == "dem" else "R")
     m = _FOMC_RE.match(slug)
     if m:
         return Twin(f"KXFEDDECISION-{m[1][2:]}{_MONTHS[int(m[2]) - 1]}", "ticker", _FOMC_SUFFIX[m[3]])
@@ -159,6 +166,8 @@ def family(slug: str) -> str:
         return "ski"
     if re.match(r"^(rdc|cpic|gdpc|nfpc)-", slug):
         return "macro"
+    if _STATE_RE.match(slug):
+        return "states"
     return "elections" if twin_of(slug) else "other"
 
 
@@ -180,7 +189,8 @@ _REGION = {**dict.fromkeys(("killington", "loon", "mount-snow", "okemo", "stowe"
 
 def groups(slug: str, title: str = "") -> List[str]:
     """The bets this market shares with others, as 'kind:which' (Config.group_caps limits
-    the dollars in each): one storm, one resort, one person, one data release."""
+    the dollars in each): one storm, one resort, one person, one data release, one
+    national swing between the parties."""
     m = _SKI_RE.match(slug)
     if m:
         return [f"resort:{m[1]}", f"region:{_REGION.get(m[1], 'other')}"]
@@ -188,6 +198,8 @@ def groups(slug: str, title: str = "") -> List[str]:
     if fam == "macro":
         d = _DATE_RE.search(slug)
         return [f"release:{d[1] if d else slug}"]
+    if fam == "states" or _PARTY_RE.match(slug):
+        return ["party:2028"]            # both sides of it: Democratic up is Republican down
     if fam == "elections":
         return [f"person:{norm_name(title) or slug}"]
     return []
@@ -253,30 +265,33 @@ def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
 
 def twin_fairs(titles: Dict[str, str], now_ts: float,
                get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
-    """(slug -> Fair, slug -> why there is none), one read per Kalshi event. A slug whose
-    event could not be read is in neither, so its last fair lives on until it is too old."""
-    by_event: Dict[str, List[Tuple[str, Twin]]] = {}
+    """(slug -> Fair, slug -> why there is none), one read per Kalshi event, or per series
+    in _BY_SERIES. A slug whose read failed is in neither, so its last fair lives on until
+    it is too old."""
+    reads: Dict[Tuple[str, str], List[Tuple[str, Twin]]] = {}
     for slug in titles:
         tw = twin_of(slug)
         if tw:
-            by_event.setdefault(tw.event, []).append((slug, tw))
+            series = tw.event.split("-")[0]
+            key = ("series_ticker", series) if series in _BY_SERIES else ("event_ticker", tw.event)
+            reads.setdefault(key, []).append((slug, tw))
     fairs: Dict[str, Fair] = {}
     why: Dict[str, str] = {}
-    for event, members in sorted(by_event.items()):
+    for (by, name), members in sorted(reads.items()):
         try:
-            markets = get("/markets", {"event_ticker": event, "limit": 1000}).get("markets") or []
-        except Exception:                       # that event's fairs age out
+            markets = get("/markets", {by: name, "limit": 1000}).get("markets") or []
+        except Exception:                       # that read's fairs age out
             continue
         for slug, tw in members:
             m = find_twin(tw, titles[slug], markets)
             if m is None:
-                why[slug] = f"no match in {event}"
+                why[slug] = f"no match in {name}"
                 continue
             p, reason = kalshi_mid(m)
             if p is None:
                 why[slug] = reason
             else:
-                fairs[slug] = Fair(p, TWIN_BAND, "twin", event, now_ts)
+                fairs[slug] = Fair(p, TWIN_BAND, "twin", tw.event, now_ts)
     return fairs, why
 
 
@@ -419,7 +434,7 @@ class FairBook:
         self.titles = dict(titles)
 
     def refresh_twins(self) -> None:
-        """One pass over Kalshi's events."""
+        """One pass over Kalshi's books."""
         get = self._kalshi
         if get is None:
             from kalshi_reads import kalshi_get as get     # imported late: it builds the signed client

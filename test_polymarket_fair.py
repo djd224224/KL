@@ -29,6 +29,8 @@ class TestSlugs(unittest.TestCase):
             ("ewc-usp-2028-11-07-jdvan", "KXPRESPERSON-28", "name", None),
             ("ewc-pres-fra-2027-04-11-jorbar", "KXFRENCHPRES-27", "name", None),
             ("ewc-usp-party-2028-11-07-dem", "KXPRESPARTY-2028", "ticker", "D"),
+            ("pvwc-usp-tx-2028-11-07-dem", "KXPRESSTATE-TX-28", "ticker", "D"),
+            ("pvwc-usp-me-2028-11-07-rep", "KXPRESSTATE-ME-28", "ticker", "R"),
             ("pvwc-uspp-sc-2028-01-22-dem-jonoss", "KXDPRESPRIMARY-28SC", "name", None),
             ("pvwc-uspp-sc-2028-01-22-rep-jdvan", "KXRPRESPRIMARY-28SC", "name", None),
             ("pvwc-uspp-ia-2028-11-07-rep-jdvan", "KXRPRESPRIMARY-28IA", "name", None),
@@ -50,7 +52,7 @@ class TestSlugs(unittest.TestCase):
                 self.assertEqual(pf.covers(slug), "twin")
 
     def test_shapes_without_a_checked_twin_are_not_covered(self):
-        for slug in ("rvcus-fedfnds-ondt-2027", "pvwc-usp-tx-2028-11-07-dem", "gdpc-us-ann-2026-gt2pt0",
+        for slug in ("rvcus-fedfnds-ondt-2027", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-ann-2026-gt2pt0",
                      "tc-temp-nychigh-2026-12-29-gt40", "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
             self.assertIsNone(pf.covers(slug), slug)
         self.assertEqual(pf.covers(SKI), "ski")
@@ -59,6 +61,8 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual(pf.family(SKI), "ski")
         self.assertEqual(pf.family("rdc-usfed-fomc-2027-01-27-cut50"), "macro")
         self.assertEqual(pf.family("ewc-usp-party-2028-11-07-dem"), "elections")
+        self.assertEqual(pf.family("pvwc-usp-tx-2028-11-07-dem"), "states")
+        self.assertEqual(pf.family("pvwc-uspp-sc-2028-01-22-dem-jonoss"), "elections")
         self.assertEqual(pf.family("cbbc-duke-unc"), "other")
 
     def test_names(self):
@@ -75,6 +79,11 @@ class TestSlugs(unittest.TestCase):
         # one person is one bet, whichever office
         self.assertEqual(pf.groups("ewc-usp-2028-11-07-jdvan", "J.D. Vance"),
                          pf.groups("enwc-uspres-nom-rep-2028-jdvan", "JD Vance"))
+        # one national swing moves every state and the party market, both sides of each
+        for slug, title in (("pvwc-usp-tx-2028-11-07-dem", "Democratic Party"),
+                            ("pvwc-usp-pa-2028-11-07-rep", "Republican Party"),
+                            ("ewc-usp-party-2028-11-07-dem", "Democratic Party")):
+            self.assertEqual(pf.groups(slug, title), ["party:2028"])
 
 
 class TestClock(unittest.TestCase):
@@ -137,6 +146,26 @@ class TestTwins(unittest.TestCase):
         self.assertEqual(list(fairs), ["rdc-usfed-fomc-2027-01-27-nochng"])
         self.assertAlmostEqual(fairs["rdc-usfed-fomc-2027-01-27-nochng"].p, 0.91)
         self.assertEqual(sorted(why), ["rdc-usfed-fomc-2027-01-27-cut25", "rdc-usfed-fomc-2027-01-27-hike50"])
+
+
+    def test_the_states_are_one_read_of_the_series(self):
+        dem, rep, wide, none = (f"pvwc-usp-{x}-2028-11-07-{p}" for x, p in
+                                (("tx", "dem"), ("tx", "rep"), ("pa", "dem"), ("dc", "dem")))
+        calls = []
+
+        def get(path, params):
+            calls.append(params)
+            return {"markets": [kalshi("KXPRESSTATE-TX-28-D", 0.45, 0.46), kalshi("KXPRESSTATE-TX-28-R", 0.53, 0.54),
+                                kalshi("KXPRESSTATE-PA-28-D", 0.60, 0.70)]}
+        fairs, why = pf.twin_fairs(dict.fromkeys((dem, rep, wide, none), "Democratic Party"), 1000.0, get)
+        self.assertEqual(calls, [{"series_ticker": "KXPRESSTATE", "limit": 1000}])
+        self.assertEqual({s: (round(f.p, 4), f.event) for s, f in fairs.items()},
+                         {dem: (0.455, "KXPRESSTATE-TX-28"), rep: (0.535, "KXPRESSTATE-TX-28")})
+        self.assertEqual(why, {wide: "Kalshi: wide book", none: "no match in KXPRESSTATE"})
+
+        def down(path, params):
+            raise OSError("down")
+        self.assertEqual(pf.twin_fairs({dem: ""}, 1000.0, down), ({}, {}))
 
 
 class TestSki(unittest.TestCase):
