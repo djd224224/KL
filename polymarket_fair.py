@@ -41,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 SKI_BAND = 0.04          # a book's middle further than this from the fair: nobody quotes it
 TWIN_BAND = 0.03
+STATE_SLACK = 0.01       # a state winner's quote may sit this far past its fair (0 = never past it)
 SKI_S = 20 * 60.0        # the ski child starts this often ...
 SKI_KILL_S = 25 * 60.0   # ... and is stopped when it runs this long
 SKI_MAX_AGE_S = 50 * 60.0
@@ -60,6 +61,7 @@ class Fair:
     source: str          # "ski" | "twin"
     event: str           # the resort-date, or Kalshi's event
     ts: float            # when the source read it
+    slack: float = 0.0   # how far past p a side may sit: a bid above it, an ask below it
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +293,8 @@ def twin_fairs(titles: Dict[str, str], now_ts: float,
             if p is None:
                 why[slug] = reason
             else:
-                fairs[slug] = Fair(p, TWIN_BAND, "twin", tw.event, now_ts)
+                fairs[slug] = Fair(p, TWIN_BAND, "twin", tw.event, now_ts,
+                                   STATE_SLACK if family(slug) == "states" else 0.0)
     return fairs, why
 
 

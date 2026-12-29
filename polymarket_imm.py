@@ -669,7 +669,7 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
     cfg.fair_gate, only around a fair the book agrees with, each side on its
-    own side of it."""
+    own side of it or at most fair.slack past it."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
@@ -695,7 +695,8 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
         if best is None or abs(ext[0][0] - best) > cfg.max_join_ticks * tick:
             continue
         if cfg.fair_gate:
-            best = fair_side(side, best, tick, fair.p, cfg.fair_max_back)
+            edge = fair.p + (fair.slack if side == "bid" else -fair.slack)
+            best = fair_side(side, best, tick, edge, cfg.fair_max_back)
             if best is None:
                 continue
         side_q: List[Quote] = []

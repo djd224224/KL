@@ -560,6 +560,22 @@ class TestFairQuotes(unittest.TestCase):
         self.assertEqual(pm.fair_side("bid", 40 * C, C, 0.385, 2), 38 * C)
         self.assertEqual(pm.fair_side("bid", 40 * C, C, 0.40, 1), 40 * C)       # at the fair is fine
 
+    def test_slack_lets_a_side_past_the_fair_by_that_much(self):
+        def at(p, slack=0.01, tick=10):          # 40.0c / 41.5c, 0.1c ticks
+            c = cfg(fair_gate=True, levels=((0, 50.0),))
+            f = pf.Fair(p, 0.03, "twin", "E", time.time(), slack)
+            bids, asks = [(4000, 900.0), (3990, 900.0)], [(4150, 900.0), (4160, 900.0)]
+            q = pm.build_quotes(bids, asks, tick, 1.0, c.levels, 1500, 0.0, c, fair=f)
+            return {x.side: x.price for x in q}
+        self.assertEqual(at(0.395), {"bid": 4000, "ask": 4150})             # 0.5c past, both sides stay
+        self.assertEqual(at(0.395, slack=0.0), {"ask": 4150})
+        self.assertEqual(at(0.390), {"bid": 4000, "ask": 4150})             # 1c past is the limit
+        self.assertEqual(at(0.389), {"bid": 3990, "ask": 4150})             # one tick back from it
+        self.assertEqual(at(0.388), {"ask": 4150})
+        self.assertEqual(at(0.425), {"bid": 4000, "ask": 4150})             # the ask the same way
+        self.assertEqual(at(0.4275), {"bid": 4000})
+        self.assertEqual(at(0.375), {})                                     # the 3c band has no slack
+
     def test_octobers_bot_ignores_fairs(self):
         c = cfg(levels=((0, 50.0),))
         q = pm.build_quotes(self.BIDS, self.ASKS, C, 1.0, c.levels, 1500, 0.0, c, fair=fair(0.9))

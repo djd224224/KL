@@ -148,6 +148,13 @@ class TestTwins(unittest.TestCase):
         self.assertEqual(sorted(why), ["rdc-usfed-fomc-2027-01-27-cut25", "rdc-usfed-fomc-2027-01-27-hike50"])
 
 
+    def test_only_the_states_may_sit_past_their_fair(self):
+        party = "ewc-usp-party-2028-11-07-dem"
+        fairs, _ = pf.twin_fairs({party: ""}, 1000.0,
+                                 lambda path, params: {"markets": [kalshi("KXPRESPARTY-2028-D", 0.55, 0.56)]})
+        self.assertEqual(fairs[party].slack, 0.0)
+        self.assertEqual(pf.Fair(0.4, pf.SKI_BAND, "ski", "E", 0.0).slack, 0.0)
+
     def test_the_states_are_one_read_of_the_series(self):
         dem, rep, wide, none = (f"pvwc-usp-{x}-2028-11-07-{p}" for x, p in
                                 (("tx", "dem"), ("tx", "rep"), ("pa", "dem"), ("dc", "dem")))
@@ -159,8 +166,8 @@ class TestTwins(unittest.TestCase):
                                 kalshi("KXPRESSTATE-PA-28-D", 0.60, 0.70)]}
         fairs, why = pf.twin_fairs(dict.fromkeys((dem, rep, wide, none), "Democratic Party"), 1000.0, get)
         self.assertEqual(calls, [{"series_ticker": "KXPRESSTATE", "limit": 1000}])
-        self.assertEqual({s: (round(f.p, 4), f.event) for s, f in fairs.items()},
-                         {dem: (0.455, "KXPRESSTATE-TX-28"), rep: (0.535, "KXPRESSTATE-TX-28")})
+        self.assertEqual({s: (round(f.p, 4), f.event, f.slack) for s, f in fairs.items()},
+                         {dem: (0.455, "KXPRESSTATE-TX-28", 0.01), rep: (0.535, "KXPRESSTATE-TX-28", 0.01)})
         self.assertEqual(why, {wide: "Kalshi: wide book", none: "no match in KXPRESSTATE"})
 
         def down(path, params):
