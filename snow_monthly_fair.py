@@ -90,8 +90,9 @@ EVENTS_TTL_SECS = rmf.EVENTS_TTL_SECS
 # read from the IEM), fills the days the NWS grid does not reach; drawn alone,
 # as the grid's days are (Jack 2026-12-15: "use forecast when its available (11
 # days), instead of any blending"). Scored with this code on winters 2020-21 to
-# 2025-26 (2,958 station-months; the NBM's own first days stand in for the grid's,
-# which nobody archives): Brier 3.6% better (0.8 to 6.5), 10.4% on Nov-Dec 2026.
+# 2025-26 (25 stations, four dates a month; the NBM's own first days stand in for
+# the grid's, which nobody archives): Brier 3.6% better (0.8 to 6.5); a numpy copy
+# has 3.7% there and 10.4% on Nov-Dec 2026.
 # 2025-26 trades behind the 10c gate, our fills modelled: $4,225 better (5 to
 # 8,796), none of it before the 15th. 7, 9 or every day: no measurable difference.
 # The raw ECMWF / GFS runs in its place: 4 to 24% worse.
