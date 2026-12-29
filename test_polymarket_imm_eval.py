@@ -56,6 +56,19 @@ class TestVerdict(unittest.TestCase):
             self.assertEqual(verdict, "RUNNING")
             self.assertFalse([x for x in lines if x.startswith("MISS")])
 
+    def test_live_waits_for_the_pay_and_holds_it_against_the_model(self):
+        days = [day(1), day(2), day(3)]
+        verdict, lines = ev.fair_verdict(days, BAR, {})
+        self.assertEqual(verdict, "RUNNING")
+        self.assertIn("short  days Polymarket has paid 0 of 3", lines)
+        paid = {f"2027-01-{n:02d}": 6.0 for n in (1, 2, 3)}
+        self.assertEqual(ev.fair_verdict(days, BAR, paid)[0], "PASS")
+        verdict, lines = ev.fair_verdict(days, BAR, {**paid, "2027-01-03": 5.0})
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("MISS   paid $17.00 where the model said $36.00: 47%, bar 50%", lines)
+        # the loss is held against what was paid
+        self.assertEqual(ev.fair_verdict([day(n, pnl=-3.5) for n in (1, 2, 3)], BAR, paid)[0], "FAIL")
+
     def test_a_day_with_no_equity_reading(self):
         self.assertEqual(self.verdict([day(1), day(2), day(3, pnl=None)]), "PASS")
 

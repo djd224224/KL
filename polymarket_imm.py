@@ -40,7 +40,9 @@ Modes:
 
 Config is PMIMM_* env vars (Config.from_env). Logs go to
 run-logs/polymarket-imm/{paper,live}/ (the fair test's to .../fair-test/). A HALT
-file in that directory cancels everything and idles the bot until it's removed.
+file in that directory cancels everything and idles the bot until it's removed. The fair
+test also reads UNWIND_ONLY there (it only closes what it holds) and market_stop.json one
+level up (markets stopped by hand); its other controls are in polymarket_risk.py.
 """
 from __future__ import annotations
 
@@ -62,6 +64,8 @@ from zoneinfo import ZoneInfo
 
 import imm_single_instance
 import polymarket_fair as pf
+import polymarket_live as pl
+import polymarket_risk as pr
 import polymarket_us_client
 from polymarket_us_client import PolymarketUSClient, PolymarketUSError
 
@@ -69,7 +73,22 @@ PIPS = 10000             # prices are ints in 1/10,000 of a dollar (tick 0.01 = 
 ET = ZoneInfo("America/New_York")
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAKER_REBATE_THETA = 0.0125   # fees.md: maker rebate = 0.0125 * C * p * (1-p), paid per fill
+MARK_WIDE = 1000              # pips (10c): a book wider than this has no middle worth marking at
 PENDING_GRACE_S = 5.0         # a fresh order may not show in /orders/open yet
+# The fair test, live and paper
+UNREAD_MAX = 3                # passes a market's orders rest without a readable book
+RANK_FILL = 0.98              # a ranking fills this much of a limit: prices move before the next one
+SKIPPED_KEPT = 40             # markets a full limit kept out, written with each ranking
+# ... live only
+GAP_S = 600.0                 # the exchange's position may differ from our fills this long
+GAP_HALT_S = 4 * 3600.0
+REJECT_PAUSE_S = 120.0        # a refused order's side rests this long
+REJECTS_MAX = 10              # this many refused in a row ...
+REJECTS_PAUSE_S = 300.0       # ... and nothing is placed for this long
+LOOKUPS = 10                  # vanished orders looked up per pass
+ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
+ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives 15 minutes)
+STUCK_S = 600.0               # no new pass for this long: the process ends and the task starts it again
 
 Level = Tuple[int, float]     # (price in pips, contracts)
 
@@ -212,6 +231,7 @@ class Config:
     book_threads: int = 1          # book reads in flight while quoting
     row_s: float = 0.0             # one cycle row per market at most this often (0 = every cycle)
     keep_state: bool = False       # positions, accruals and the day's totals survive a restart
+    family_loss: float = 0.0       # $ a family may lose in an ET day before it is out until midnight
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -271,7 +291,7 @@ class Config:
         c.candidate_books, c.min_period_income = 600, 0.10    # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
-            if k in ("budget", "paper_cash", "daily_loss"):
+            if k in ("budget", "paper_cash", "daily_loss", "family_loss"):
                 setattr(c, k, float(v))
             elif k == "group_caps":
                 c.group_caps = {str(g): float(x) for g, x in v.items()}
@@ -445,6 +465,21 @@ def real_mark(bids: List[Level], offers: List[Level], min_join: float) -> Option
     if rb is not None and ra is not None:
         return (rb + ra) // 2
     return book_mark(bids, offers)
+
+
+def steady_mark(bids: List[Level], offers: List[Level], min_join: float, last: Optional[int]) -> Optional[int]:
+    """real_mark, for a book that may lose a side for a while. Without real size on both sides
+    MARK_WIDE or closer, the last mark stays, moved only as far as what is still bid or asked
+    says: a lone offer at 0.99 is no price, a lone offer at 0.05 is. None with no last one:
+    the position is carried at cost."""
+    rb, ra = join_price(bids, min_join), join_price(offers, min_join)
+    if rb is not None and ra is not None and ra - rb <= MARK_WIDE:
+        return (rb + ra) // 2
+    if last is None or (rb is None and ra is None):
+        return None
+    if ra is not None:
+        last = min(last, ra)
+    return last if rb is None else max(last, rb)
 
 
 def off_anchor(mark: Optional[int], last_px: Optional[int], anchor_max: float) -> bool:
@@ -665,11 +700,11 @@ def fair_side(side: str, px: int, tick: int, fair: float, max_back: int) -> Opti
 def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_qty: float,
                  levels: Tuple[Tuple[int, float], ...], target: float, pos: float,
                  cfg: Config, halted_sides: frozenset = frozenset(),
-                 fair: Optional[pf.Fair] = None) -> List[Quote]:
+                 fair: Optional[pf.Fair] = None, half_sides: frozenset = frozenset()) -> List[Quote]:
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
-    cfg.fair_gate, only around a fair the book agrees with, each side on its
-    own side of it or at most fair.slack past it."""
+    cfg.fair_gate, only around a fair the book agrees with, neither side past
+    what the fair allows it (Fair.edge). half_sides rest half size."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
@@ -688,6 +723,8 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
         # the long-shot side's worst case is the far boundary: half size (STRATEGY.md 4.4)
         if (side == "ask" and mid <= 0.20) or (side == "bid" and mid >= 0.80):
             mult *= 0.5
+        if side in half_sides:
+            mult *= 0.5
         end = walk_end(ext, target)
         best = join_price(ext, cfg.min_join)
         # live 10/4: only dust above 0.01 put a NATO bid at 0.01, 30 ticks under
@@ -695,8 +732,7 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
         if best is None or abs(ext[0][0] - best) > cfg.max_join_ticks * tick:
             continue
         if cfg.fair_gate:
-            edge = fair.p + (fair.slack if side == "bid" else -fair.slack)
-            best = fair_side(side, best, tick, edge, cfg.fair_max_back)
+            best = fair_side(side, best, tick, fair.edge(side), cfg.fair_max_back)
             if best is None:
                 continue
         side_q: List[Quote] = []
@@ -724,6 +760,30 @@ def reserve_dollars(quotes: List[Quote]) -> float:
     bid = sum(q.price * q.size for q in quotes if q.side == "bid") / PIPS
     ask = sum((PIPS - q.price) * q.size for q in quotes if q.side == "ask") / PIPS
     return max(bid, ask)
+
+
+def added_dollars(quotes: List[Quote], pos: float) -> float:
+    """What the quotes put at risk beyond closing `pos`: the riskier side."""
+    out = 0.0
+    for side, closing in (("bid", max(0.0, -pos)), ("ask", max(0.0, pos))):
+        cost = 0.0
+        for q in quotes:
+            if q.side == side:
+                new = max(0.0, q.size - closing)
+                closing = max(0.0, closing - q.size)
+                cost += new * (q.price if side == "bid" else PIPS - q.price) / PIPS
+        out = max(out, cost)
+    return out
+
+
+def closing_only(quotes: List[Quote], pos: float) -> List[Quote]:
+    """The part of the quotes that works `pos` off."""
+    side, left, out = ("ask" if pos > 0 else "bid"), abs(pos), []
+    for q in quotes:
+        if q.side == side and left > 1e-9:
+            out.append(Quote(side, q.price, min(q.size, left)))
+            left -= q.size
+    return out
 
 
 @dataclass
@@ -807,10 +867,11 @@ class Position:
     avg: float = 0.0       # average entry, pips
     realized: float = 0.0  # $ incl. maker rebates
 
-    def apply_fill(self, side: str, qty: float, px: int) -> None:
+    def apply_fill(self, side: str, qty: float, px: int, rebate: Optional[float] = None) -> None:
+        """`rebate` = what the exchange paid (+) or took (-) on it, when we know."""
         signed = qty if side == "bid" else -qty
         p = px / PIPS
-        self.realized += MAKER_REBATE_THETA * qty * p * (1 - p)
+        self.realized += MAKER_REBATE_THETA * qty * p * (1 - p) if rebate is None else rebate
         if self.pos == 0 or (self.pos > 0) == (signed > 0):
             new = self.pos + signed
             self.avg = (self.avg * abs(self.pos) + px * abs(signed)) / abs(new)
@@ -850,6 +911,22 @@ def position_risk(pos: float, mark: int) -> float:
     return pos * mark / PIPS if pos > 0 else -pos * (PIPS - mark) / PIPS
 
 
+def read_journal(path: str) -> Dict[str, Tuple[Optional[str], float]]:
+    """order id -> (market, when) for every order the bot placed."""
+    rows = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    rows[r["order_id"]] = (r.get("slug"), float(r.get("ts") or 0.0))
+                except (ValueError, KeyError, TypeError):
+                    pass                         # a line cut short by a crash
+    except FileNotFoundError:
+        pass
+    return rows
+
+
 def order_intent(side: str, net_pos: float, qty: float) -> str:
     """Bids buy YES (or sell NO we hold); asks buy NO (or sell YES we hold).
     price.value is always the YES price."""
@@ -886,6 +963,7 @@ class Selected:
     info: MarketInfo
     est_rate_s: float = 0.0
     reserve: float = 0.0
+    reduce_only: bool = False      # held, but over a limit: only the side that closes it
 
 
 class PolymarketIMM:
@@ -893,6 +971,9 @@ class PolymarketIMM:
                  fairs: Optional[pf.FairBook] = None):
         self.cfg = cfg
         self.live = live
+        # the live fair test keeps its own ledger from its own trades (polymarket_live.py);
+        # October's live bot takes its inventory and P&L from the account
+        self.booked = live and cfg.fair_gate
         self.client = client or PolymarketUSClient()
         self.dir = os.path.join(cfg.status_root, cfg.name, "live" if live else "paper")
         os.makedirs(self.dir, exist_ok=True)
@@ -928,10 +1009,14 @@ class PolymarketIMM:
         self.halted_until = 0.0
         self.tif = "gtd"
         self.errors = 0
+        self.pass_ts: Optional[float] = None    # when a pass last finished; status.json is written after a failed one too
+        self.closed = False                     # the exchange answered 503 to the last one
         self.cycles = 0
         self.last_cycle_ts = time.time()
         self.started = datetime.now(timezone.utc)
-        self.fairs = fairs or (pf.FairBook(os.path.join(self.dir, "fair"), log) if cfg.fair_gate else None)
+        self.fairs = fairs or (pf.FairBook(
+            os.path.join(self.dir, "fair"), log,
+            stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json"))) if cfg.fair_gate else None)
         self._ranked_ski = 0           # the ski pass the current picks were ranked on
         self._programs: List[dict] = []
         self._programs_ts = 0.0
@@ -943,11 +1028,49 @@ class PolymarketIMM:
         self.day_fills = 0
         self.day_halted = False        # the daily loss stop fired
         self.fam_accrued: Dict[str, float] = {}
-        self.fam_open: Dict[str, float] = {}       # paper: each family's P&L at the day's start
+        self.fam_open: Dict[str, float] = {}       # each family's P&L at the day's start
+        self.slug_accrued: Dict[str, float] = {}
+        self._pnl_ts = 0.0
         self.fair_seen: Dict[str, float] = {}      # source -> sum of markets with a fair, per sample
         self.fair_samples = 0
+        # the fair test's risk controls
+        self.risk = pr.RiskBook(self._title, log, sink=self._sink) if cfg.fair_gate else None
+        self._holds_n = 0
+        self.half: Dict[str, frozenset] = {}       # market -> sides at half size
+        self.tops: Dict[str, tuple] = {}           # market -> the others' book at the last read
+        self.new_fills: Dict[str, list] = {}       # market -> fills since its last read
+        self.unread: Dict[str, int] = {}           # market -> failed book reads in a row
+        self.use: Dict[str, float] = {}            # market -> $ held and resting ...
+        self.group_use: Counter = Counter()        # ... and per limit
+        # the live fair test's own books
+        self._ledger: Dict[str, Position] = {}
+        self.trades: Optional[pl.TradeTape] = None
+        self.recon: Optional[pl.Reconciler] = None
+        self.base_pos: Optional[Dict[str, float]] = None     # contracts on the account that are not ours
+        self.gap_since: Dict[str, float] = {}
+        self.my_ids: Dict[str, float] = {}         # our order ids -> when placed
+        self.lost: List[tuple] = []                # creates without an answer: (slug, side, price, qty, ts)
+        self.trouble: Counter = Counter()          # refused, vanished, ... today
+        self._refused = 0                          # orders refused in a row
+        self._place_off = 0.0
+        self._ids_ts = 0.0
+        self._paid_ts = 0.0
+        self._account_ts = 0.0
+        self.account: dict = {}
         if cfg.keep_state:
             self._load_state()
+        if self.booked:
+            self.my_ids = self._journal_recent()
+            self.trades = self.trades or pl.TradeTape(time.time(), parse_ts)
+
+    @property
+    def ledger(self) -> Dict[str, Position]:
+        """What this bot holds. `positions` is the account's net in a live run."""
+        return self._ledger if self.booked else self.positions
+
+    def _title(self, slug: str) -> str:
+        info = self.info_cache.get(slug)
+        return info.title if info else ""
 
     # ------------------------------------------------------------- logging
 
@@ -994,28 +1117,39 @@ class PolymarketIMM:
             pass
 
     def journal_ids(self) -> set:
-        ids = set()
+        return set(read_journal(self.journal_path))
+
+    def _journal_recent(self) -> Dict[str, float]:
+        """Our order ids of the last two days; the journal is cut back to them."""
+        rows = read_journal(self.journal_path)
+        keep = {i: r for i, r in rows.items() if time.time() - r[1] < ID_KEEP_S}
         try:
-            with open(self.journal_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        ids.add(json.loads(line)["order_id"])
-                    except (ValueError, KeyError):
-                        pass
-        except FileNotFoundError:
-            pass
-        return ids
+            if len(keep) < len(rows):
+                with open(self.journal_path + ".tmp", "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps({"order_id": i, "slug": s, "ts": t}) + "\n" for i, (s, t) in keep.items())
+                os.replace(self.journal_path + ".tmp", self.journal_path)
+        except OSError as e:                     # it is only longer than it has to be
+            log(f"order journal not cut back: {e!r}")
+        return {i: t for i, (_, t) in keep.items()}
 
     # ------------------------------------------------- state across restarts
 
     DAY_FIELDS = ("day", "accrued", "accrued_day", "up_s", "day_fills", "day_halted", "fam_accrued",
-                  "fam_open", "fair_seen", "fair_samples")
+                  "fam_open", "fair_seen", "fair_samples", "slug_accrued")
+
+    def _keep_state(self) -> None:
+        if self.cfg.keep_state and time.time() - self._state_ts >= 60:
+            self._save_state()
 
     def _save_state(self) -> None:
-        held = {s: p for s, p in list(self.positions.items()) if p.pos or p.realized}
+        held = {s: p for s, p in list(self.ledger.items()) if p.pos or p.realized}
         state = {k: getattr(self, k) for k in self.DAY_FIELDS}
         state.update(equity=self.equity, equity_anchor=self.equity_anchor)
-        if not self.live:                        # live inventory comes from the exchange
+        if self.risk:
+            state["risk"] = self.risk.dump()
+        if self.booked:
+            state.update(trades_from=self.trades.since, trades_seen=list(self.trades.seen), base_pos=self.base_pos)
+        if self.booked or not self.live:         # October's live inventory comes from the exchange
             state["positions"] = {s: [p.pos, p.avg, p.realized] for s, p in held.items()}
             state["marks"] = {s: self.marks[s] for s in held if s in self.marks}
         try:
@@ -1025,21 +1159,32 @@ class PolymarketIMM:
             log(f"state not saved: {e!r}")
 
     def _load_state(self) -> None:
-        state = pf.read_json(os.path.join(self.dir, "state.json"))
+        path = os.path.join(self.dir, "state.json")
+        state = pf.read_json(path)
+        if self.booked and not state and os.path.exists(path):
+            # starting blank would book none of what we hold and call it Jack's
+            raise RuntimeError(f"{path} does not read: not starting without our positions")
         for k in self.DAY_FIELDS:
             if k in state:
                 setattr(self, k, state[k])
         if self.day != self._et_day():           # midnight passed while down: that day still gets its row
             self.equity_anchor = state.get("equity_anchor")
-        if not self.live:
-            self.positions = {s: Position(*v) for s, v in (state.get("positions") or {}).items()}
+        elif self.day_halted:                    # a restart does not end the day's loss stop
+            self.halted_until = pr.day_end(time.time())
+        if self.booked or not self.live:
+            self.ledger.update({s: Position(*v) for s, v in (state.get("positions") or {}).items()})
             self.marks = {s: int(m) for s, m in (state.get("marks") or {}).items()}
+        if self.risk:
+            self.risk = pr.RiskBook(self._title, log, state.get("risk"), self._sink)
+        if self.booked and state.get("trades_from"):
+            self.trades = pl.TradeTape(float(state["trades_from"]), parse_ts, state.get("trades_seen"))
+            self.base_pos = state.get("base_pos")
         for slug, row in pf.read_json(os.path.join(self.dir, "markets.json")).items():
             self.info_cache[slug] = MarketInfo(*row)
 
     def family_pnl(self) -> Dict[str, float]:
         out: Dict[str, float] = {}
-        for slug, p in list(self.positions.items()):
+        for slug, p in list(self.ledger.items()):
             fam = pf.family(slug)
             out[fam] = out.get(fam, 0.0) + p.realized + p.mtm(self.marks.get(slug, int(p.avg)))
         return out
@@ -1104,18 +1249,20 @@ class PolymarketIMM:
         with ThreadPoolExecutor(max_workers=8) as ex:
             return {slug: r for slug, r in ex.map(one, slugs) if r is not None}
 
-    def evaluate(self, cand: Candidate, info: MarketInfo, md: dict) -> Tuple[List[Quote], float, ShareEst]:
-        """Quotes we'd rest, our expected $/s, and the share estimate."""
+    def evaluate(self, cand: Candidate, info: MarketInfo, md: dict,
+                 at: Optional[float] = None) -> Tuple[List[Quote], float, ShareEst]:
+        """Quotes we'd rest (at the time `at`), our expected $/s, and the share estimate."""
         bids, offers = parse_book(md)
         own_b = self._own(cand.slug, "bid")
         own_a = self._own(cand.slug, "ask")
         if self.live:
             bids, offers = subtract_own(bids, own_b), subtract_own(offers, own_a)
         main = max(cand.slices, key=lambda s: s.rate_s)
-        pos = self.positions.get(cand.slug, Position()).pos
+        pos = self.ledger.get(cand.slug, Position()).pos
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels,
-                              main.target, pos, self.cfg, self._halted_sides(cand.slug),
-                              self.fairs.get(cand.slug) if self.cfg.fair_gate else None)
+                              main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
+                              self.fairs.get(cand.slug) if self.cfg.fair_gate else None,
+                              self.half.get(cand.slug, frozenset()))
         qb = {q.price: q.size for q in quotes if q.side == "bid"}
         qa = {q.price: q.size for q in quotes if q.side == "ask"}
         rate = 0.0
@@ -1134,7 +1281,7 @@ class PolymarketIMM:
         if self.cfg.fair_gate:
             self.learn_markets(sorted({p["marketSlug"] for p in programs}))
             if not self.universe:
-                self.fairs.refresh_twins()       # the first ranking needs them now
+                self.fairs.refresh()             # the first ranking needs Kalshi's prices now
             universe = build_universe(programs, self.cfg, now, self.pool_key)
             ranked = [c for c in universe.values() if self.fairs.get(c.slug)]
         else:
@@ -1142,7 +1289,9 @@ class PolymarketIMM:
             ranked = list(universe.values())
         ranked.sort(key=lambda c: -c.rate_s)
         keep = set(self.selected)
-        held = {s for s, p in list(self.positions.items()) if abs(p.pos) > 1e-9}
+        held = {s for s, p in list(self.ledger.items()) if abs(p.pos) > 1e-9}
+        # a hold that ends well before the next ranking does not cost a market its place
+        at = time.time() + self.cfg.universe_s / 2 if self.risk else None
         pool = {c.slug: c for c in ranked[:self.cfg.candidate_books]}
         pool.update({s: universe[s] for s in keep | held if s in universe})
         books = self.fetch_books(list(pool))
@@ -1156,10 +1305,11 @@ class PolymarketIMM:
             if self._off_anchor(real_mark(b_, o_, self.cfg.min_join), book_mark(b_, o_), last_) or \
                     self.market_halt.get(slug, 0) > time.time():
                 continue
-            quotes, rate, est = self.evaluate(cand, info, md)
+            quotes, rate, est = self.evaluate(cand, info, md, at)
             if not quotes:
                 continue
-            reserve = reserve_dollars(quotes)
+            reserve = added_dollars(quotes, self.ledger.get(slug, Position()).pos) if self.risk \
+                else reserve_dollars(quotes)
             horizon = 86400.0 if cand.stop is None else (cand.stop - now).total_seconds()
             if rate * min(horizon, 86400.0) < self.cfg.min_period_income and slug not in held:
                 continue
@@ -1169,24 +1319,31 @@ class PolymarketIMM:
             scored.append((rate * 86400 / max(reserve, 1.0) * bonus, cand, info, rate, reserve))
         scored.sort(key=lambda r: -r[0])
         budget = self.budget_dollars()
+        fill = RANK_FILL if self.risk else 1.0
         chosen: Dict[str, Selected] = {}
         per_cluster: Counter = Counter()
         per_program: Counter = Counter()
         risk = {s: position_risk(p.pos, self.marks.get(s, int(p.avg) or PIPS // 2))
-                for s, p in list(self.positions.items())}
+                for s, p in list(self.ledger.items())}
         used = sum(risk.values())
         per_group: Counter = Counter()
         for s, r in risk.items():
             per_group.update(dict.fromkeys(self._groups(s), r))
+        skipped = []                      # what a limit kept out, best first: the dashboard's opportunities
         for roi, cand, info, rate, reserve in scored:
             if len(chosen) >= self.cfg.max_markets:
                 break
             cluster = cluster_key(cand.slug)
             program = max(cand.slices, key=lambda s: s.rate_s).program_id
             shared = self._groups(cand.slug)
-            if per_cluster[cluster] >= self.cfg.max_per_event or used + reserve > budget or \
-                    (self.cfg.max_per_program and per_program[program] >= self.cfg.max_per_program) or \
-                    any(per_group[g] + reserve > self.cfg.group_caps[g.split(":")[0]] for g in shared):
+            full = [g for g in shared if per_group[g] + reserve > fill * self.cfg.group_caps[g.split(":")[0]]]
+            if full or per_cluster[cluster] >= self.cfg.max_per_event or used + reserve > fill * budget or \
+                    (self.cfg.max_per_program and per_program[program] >= self.cfg.max_per_program):
+                if self.risk and cand.slug in held:      # no room to add, but it is still worked off
+                    chosen[cand.slug] = Selected(cand, info, rate, 0.0, reduce_only=True)
+                elif self.risk and len(skipped) < SKIPPED_KEPT:
+                    skipped.append({"slug": cand.slug, "est_day": round(rate * 86400, 2), "reserve": round(reserve, 2),
+                                    "why": full[0] if full else "budget" if used + reserve > fill * budget else "event"})
                 continue
             per_group.update(dict.fromkeys(shared, reserve))
             chosen[cand.slug] = Selected(cand, info, rate, reserve)
@@ -1198,16 +1355,14 @@ class PolymarketIMM:
             "budget": round(budget, 2), "secs": round(time.time() - t0, 1),
             "chosen": [{"slug": s.cand.slug, "programs": [x.program_id for x in s.cand.slices],
                         "est_day": round(s.est_rate_s * 86400, 2), "reserve": round(s.reserve, 2)}
-                       for s in chosen.values()]}
+                       for s in chosen.values()], **({"skipped": skipped} if self.risk else {})}
         return universe, chosen, summary
 
     def _groups(self, slug: str) -> List[str]:
-        """The capped bets this market is part of."""
-        if not self.cfg.group_caps:
+        """The capped bets this market is part of: its event, and the bets events share."""
+        if not self.cfg.group_caps or not self.risk:
             return []
-        info = self.info_cache.get(slug)
-        return [g for g in pf.groups(slug, info.title if info else "")
-                if g.split(":")[0] in self.cfg.group_caps]
+        return [g for g in self.risk.keys(slug)[1:] if g.split(":")[0] in self.cfg.group_caps]
 
     def _off_anchor(self, mark: Optional[int], raw: Optional[int], last_px: Optional[int]) -> bool:
         """The last trade is October's only outside opinion; a fair is a better one."""
@@ -1264,9 +1419,99 @@ class PolymarketIMM:
                      if b.get("currency", "USD") == "USD")
         except PolymarketUSError:
             bp = 0.0
+        if self.booked:                          # the cash we already use is ours to use again
+            return min(self.cfg.budget, bp + sum(self.measure()[0].values()))
         resting = sum(reserve_dollars([Quote(o.side, o.price, o.remaining)])
                       for o in list(self.orders.values()))
         return min(self.cfg.budget, bp + resting)
+
+    # ------------------------------------------------- the fair test's limits, every pass
+
+    def measure(self) -> Tuple[Dict[str, float], Counter]:
+        """$ held and resting by market, and the total per limit."""
+        resting: Dict[str, List[Quote]] = {}
+        for o in list(self.orders.values()):
+            resting.setdefault(o.slug, []).append(Quote(o.side, o.price, o.remaining))
+        use = {slug: self._held_risk(slug) + added_dollars(resting.get(slug, []), self._pos(slug))
+               for slug in set(resting) | set(self.ledger)}
+        total: Counter = Counter({"budget": sum(use.values())})
+        for slug, usd in use.items():
+            total.update(dict.fromkeys(self._groups(slug), usd))
+        return use, total
+
+    def _pos(self, slug: str) -> float:
+        p = self.ledger.get(slug)
+        return p.pos if p else 0.0
+
+    def _held_risk(self, slug: str) -> float:
+        p = self.ledger.get(slug)
+        return position_risk(p.pos, self.marks.get(slug, int(p.avg) or PIPS // 2)) if p and p.pos else 0.0
+
+    def trim(self, slug: str, sel: Selected, quotes: List[Quote], unwind: bool) -> List[Quote]:
+        """The quotes the limits leave room for: all of them, or only what closes a position."""
+        pos, held = self._pos(slug), self._held_risk(slug)
+        usd = held + added_dollars(quotes, pos)
+        groups = ["budget", *self._groups(slug)]
+        mine = self.use.get(slug, 0.0)
+        if unwind or sel.reduce_only or any(
+                self.group_use[g] - mine + usd > 1e-6 + (
+                    self.cfg.budget if g == "budget" else self.cfg.group_caps[g.split(":")[0]]) for g in groups):
+            quotes = [q for q in closing_only(quotes, pos) if q.size >= sel.info.min_qty]
+            usd = held
+        for g in groups:
+            self.group_use[g] += usd - mine
+        self.use[slug] = usd
+        return quotes
+
+    def watch_tape(self, slug: str, tape: Tape, ext_b: List[Level], ext_o: List[Level]) -> None:
+        """Kalshi's burst and bait rules, on what traded since the last read."""
+        prev, top = self.tapes.get(slug), self.tops.get(slug)
+        traded = 0.0
+        if prev is not None and None not in (prev.shares, tape.shares):
+            traded = tape.shares - prev.shares
+        fills = self.new_fills.pop(slug, [])
+        for side in {f[0] for f in fills} if top else ():
+            mine = [f for f in fills if f[0] == side]
+            left = 0.0 if any(f[3] for f in mine) else 1.0
+            if pr.baited(sum(f[2] for f in mine), left, ahead_of(side, mine[-1][1], *top), traded, self.cfg.min_join):
+                self.risk.on_bait(slug, side, tape.ts)
+        self.risk.on_tape(slug, traded, tape.ts)
+        self.tops[slug] = (ext_b, ext_o)
+
+    def watch_risk(self) -> None:
+        """Once a pass: the person we are too short on, the family that lost its day."""
+        now = time.time()
+        people: Dict[str, float] = {}
+        for slug, p in list(self.ledger.items()):
+            for g in self.risk.groups(slug) if p.pos else ():
+                if g.startswith("person:"):
+                    people[g] = people.get(g, 0.0) + math.copysign(self._held_risk(slug), -p.pos)
+        self.risk.on_people(people, self.cfg.group_caps.get("person"), now)
+        if self.cfg.family_loss:
+            for fam, pnl in self.family_pnl().items():
+                if pnl - self.fam_open.get(fam, 0.0) <= -self.cfg.family_loss:
+                    self.risk.on_family_loss(fam, now)
+        self.risk.tidy(now)
+
+    def cancel_held(self) -> None:
+        """Cancel at once what a new hold covers, not when each market's turn comes."""
+        n = sum(self.risk.counts.values())
+        if n == self._holds_n:
+            return
+        self._holds_n = n
+        hit = [o for o in list(self.orders.values()) if o.side in self._halted_sides(o.slug)]
+        if not hit:
+            return
+        if self.live:
+            try:
+                self.client.cancel_orders([(o.order_id, o.slug) for o in hit])
+            except PolymarketUSError as e:       # each market's own pass cancels them
+                log(f"batch cancel failed ({e.status})")
+                return
+        for o in hit:
+            self.orders.pop(o.order_id, None)
+            self._sink("orders", {"op": "cancel", "id": o.order_id, "slug": o.slug, "side": o.side,
+                                  "price": o.price / PIPS, "reason": "hold"})
 
     # --------------------------------------------------------------- state
 
@@ -1277,18 +1522,36 @@ class PolymarketIMM:
                 out[o.price] = out.get(o.price, 0.0) + o.remaining
         return out
 
-    def _halted_sides(self, slug: str) -> frozenset:
-        now = time.time()
+    def _halted_sides(self, slug: str, at: Optional[float] = None) -> frozenset:
+        now = at or time.time()
         if self.market_halt.get(slug, 0) > now:
             return frozenset(("bid", "ask"))
-        return frozenset(s for s in ("bid", "ask") if self.cooldown.get((slug, s), 0) > now)
+        out = {s for s in ("bid", "ask") if self.cooldown.get((slug, s), 0) > now}
+        return frozenset(out.union(self.risk.blocked(slug, now)) if self.risk else out)
 
-    def on_fill(self, slug: str, side: str, qty: float, px: int, source: str) -> None:
-        now = time.time()
+    def on_fill(self, slug: str, side: str, qty: float, px: int, source: str, swept: bool = False) -> None:
+        self.book_fill(slug, side, qty, px, source)
+        self.protect(slug, side, qty, px, swept)
+
+    def book_fill(self, slug: str, side: str, qty: float, px: int, source: str,
+                  rebate: Optional[float] = None, **more) -> None:
         self.day_fills += 1
         self._state_ts = 0.0           # save at the end of this cycle
-        if not self.live:
-            self.positions.setdefault(slug, Position()).apply_fill(side, qty, px)
+        if self.booked or not self.live:
+            self.ledger.setdefault(slug, Position()).apply_fill(side, qty, px, rebate)
+        if rebate is not None:
+            more["rebate"] = rebate
+        fair = self.fairs.get(slug) if self.fairs else None
+        if fair:
+            more["fair"] = round(fair.p, 4)
+        self._sink("fills", {"slug": slug, "side": side, "qty": qty, "price": px / PIPS,
+                             "source": source, **more})
+        log(f"FILL {slug} {side} {qty:g} @ {px / PIPS:.4f} ({source})")
+
+    def protect(self, slug: str, side: str, qty: float, px: int, swept: bool) -> None:
+        """What a fill stops: that side of this market for a while, and what the risk
+        controls add. `swept` = it took all that was left of our order."""
+        now = time.time()
         self.cooldown[(slug, side)] = now + self.cfg.fill_cooldown_s
         self.recent_fills.setdefault(slug, []).append((now, side, px))
         acc = accumulating_side(self.fill_hist.setdefault(slug, []), now, side, qty, px,
@@ -1299,9 +1562,9 @@ class PolymarketIMM:
                                        "net": sum(q for _, q, _ in self.fill_hist[slug])})
             log(f"DRIFT {slug}: {acc} side accumulated against the mark -> {acc}s off "
                 f"{self.cfg.accum_halt_s / 60:.0f} min")
-        self._sink("fills", {"slug": slug, "side": side, "qty": qty, "price": px / PIPS,
-                             "source": source})
-        log(f"FILL {slug} {side} {qty:g} @ {px / PIPS:.4f} ({source})")
+        if self.risk:
+            self.new_fills.setdefault(slug, []).append((side, px, qty, swept))
+            self.risk.on_fill(slug, side, qty, px, swept, now)
 
     def check_toxic(self, slug: str, mark: int) -> None:
         now = time.time()
@@ -1316,6 +1579,8 @@ class PolymarketIMM:
                                            "mark": mark / PIPS})
                 log(f"TOXIC {slug}: {side} fill @ {px / PIPS:.4f}, mark {mark / PIPS:.4f} "
                     f"-> halted {self.cfg.toxic_halt_s / 60:.0f} min")
+                if self.risk:
+                    self.risk.on_toxic(slug, now)
                 return
 
     def sync_account(self) -> None:
@@ -1363,8 +1628,192 @@ class PolymarketIMM:
             if oid not in open_ids and now - self.orders[oid].placed_ts > PENDING_GRACE_S:
                 del self.orders[oid]
 
+    def sync_booked(self) -> None:
+        """The live fair test's sync_account: our fills from our own trades. The net position
+        is read too, because a change in it can come first: it pulls the quotes at once, and
+        a difference that stays stops the market."""
+        now = time.time()
+        raw = self.client.positions()
+        resting = self.client.open_orders()
+        trades = self.trades.read(self.client)
+        self.positions.clear()
+        for slug, p in raw.items():
+            q = pl.number(p.get("netPositionDecimal") or p.get("netPosition"))
+            if q:
+                self.positions[slug] = Position(q)          # the account's net: decides the order intents
+        net = {s: p.pos for s, p in self.positions.items() if pf.covers(s)}
+        if self.base_pos is None:
+            self.base_pos = dict(net)                       # held before the first order of ours
+            self._save_state()                              # a kill before the next save would lose that line
+        if self.recon is None:
+            self.recon = pl.Reconciler({s: self.base_pos.get(s, 0.0) + self._pos(s)
+                                        for s in set(self.base_pos) | set(self.ledger)})
+        listed = set()
+        for o in resting:
+            if o.get("id") in self.orders or (self._mine(o) and self._adopt(o)):
+                listed.add(o["id"])
+                left = pl.number(o.get("leavesQuantity"))
+                if left is not None:
+                    self.orders[o["id"]].remaining = left
+        for t in trades:
+            fills = pl.fills_of(t, self._mine, side_of_order)
+            for f in fills:
+                px = to_pips(f.px)
+                fresh = self.recon.trade(f.slug, f.signed)
+                self.book_fill(f.slug, f.side, f.qty, px, "trade", f.rebate, order_id=f.order_id,
+                               trade_id=f.trade_id, traded_at=f.at, taker=f.taker)
+                gone = f.left == 0 or f.order_id not in listed
+                if gone:
+                    self.orders.pop(f.order_id, None)
+                if abs(fresh) > 1e-9:
+                    self.protect(f.slug, f.side, abs(fresh), px, gone)
+            self.trades.done(t, bool(fills), now)
+        for slug in set(net) | set(self.recon.net):
+            moved = self.recon.position(slug, net.get(slug, 0.0))
+            side = "bid" if moved > 0 else "ask"
+            mine = [o for o in self.orders.values() if (o.slug, o.side) == (slug, side)]
+            if abs(moved) > 1e-9 and (mine or slug in self.selected):
+                log(f"MOVED {slug}: {moved:+g} with no trade row yet")
+                px = mine[0].price if mine else self.marks.get(slug, PIPS // 2)
+                self.protect(slug, side, abs(moved), px, not any(o.order_id in listed for o in mine))
+        looked = 0
+        for oid, o in list(self.orders.items()):
+            if oid in listed or now - o.placed_ts <= PENDING_GRACE_S:
+                continue
+            if now - o.placed_ts > self.cfg.order_ttl_s + 60:     # its own expiry took it
+                del self.orders[oid]
+            elif looked < LOOKUPS:
+                looked += 1
+                self._vanished(o)
+        for slug in set(net) | set(self.ledger) | set(self.base_pos):
+            self._check_gap(slug, net.get(slug, 0.0), now)
+        if now - self._ids_ts > 3600:
+            self._ids_ts = now
+            self.my_ids = {i: t for i, t in self.my_ids.items() if now - t < ID_KEEP_S}
+        self.cancel_held()
+
+    def _keep_id(self, oid: str, slug: str) -> None:
+        self.my_ids[oid] = time.time()
+        self._journal({"order_id": oid, "slug": slug, "ts": self.my_ids[oid]})
+
+    def _mine(self, o: dict) -> bool:
+        """Ours by id, or the order a create without an answer turned out to have placed.
+        Anything else on the account is Jack's."""
+        if o.get("id") in self.my_ids:
+            return True
+        self.lost = [r for r in self.lost if time.time() - r[4] <= self.cfg.order_ttl_s + 60]    # expired by now
+        made = parse_ts(o.get("createTime") or o.get("insertTime"))
+        what = (o.get("marketSlug"), side_of_order(o), to_pips(pl.number(o.get("price"))), pl.number(o.get("quantity")))
+        for row in self.lost if made else ():
+            if row[:4] == what and made.timestamp() >= row[4] - 5.0:
+                self.lost.remove(row)
+                self._keep_id(o["id"], what[0])
+                log(f"found the order of a create without an answer: {what[0]} {what[1]}")
+                return True
+        return False
+
+    def _adopt(self, o: dict) -> bool:
+        """An order of ours the exchange still has and we did not: a cancel that did not take."""
+        side, px, made = side_of_order(o), to_pips(pl.number(o.get("price"))), parse_ts(o.get("createTime"))
+        if side is None or px is None:
+            return False
+        self.trouble["strays"] += 1
+        self.orders[o["id"]] = LiveOrder(o["id"], o.get("marketSlug") or "", side, px,
+                                         pl.number(o.get("leavesQuantity")) or 0.0,
+                                         made.timestamp() if made else time.time())
+        return True
+
+    def _vanished(self, o: LiveOrder) -> None:
+        """An order the open list does not have: filled, refused after a 200, or left out by
+        mistake. It counts as resting until the exchange says it is done, or its expiry passes:
+        placing another beside it would double the size outside every limit."""
+        try:
+            state = self.client.order(o.order_id).get("state") or "?"
+        except PolymarketUSError as e:
+            if e.status == 503:
+                raise
+            state = f"unread ({e.status})"
+        self.trouble["vanished"] += 1
+        if state.replace("ORDER_STATE_", "") not in ORDER_DONE:
+            return
+        self.orders.pop(o.order_id, None)
+        if state.endswith("FILLED"):             # its trade row is on the way: that side waits for it
+            key = (o.slug, o.side)
+            self.cooldown[key] = max(self.cooldown.get(key, 0.0), time.time() + REJECT_PAUSE_S)
+            return
+        self._sink("orders", {"op": "vanished", "id": o.order_id, "slug": o.slug, "side": o.side,
+                              "price": o.price / PIPS, "state": state})
+        if "REJECT" in state:
+            self._refuse(o.slug, o.side, state)
+
+    def _refuse(self, slug: str, side: str, why: str) -> None:
+        """An order the exchange did not take: that side rests, and many in a row stop all placing."""
+        now = time.time()
+        self.trouble["refused"] += 1
+        self.cooldown[(slug, side)] = max(self.cooldown.get((slug, side), 0.0), now + REJECT_PAUSE_S)
+        self._refused += 1
+        if self._refused >= REJECTS_MAX:
+            self._refused, self._place_off = 0, now + REJECTS_PAUSE_S
+            self.trouble["placing stopped"] += 1
+            log(f"{REJECTS_MAX} orders refused in a row ({why[:120]}): nothing placed for {REJECTS_PAUSE_S / 60:.0f} min")
+            self._sink("risk", {"event": "orders_refused", "why": why[:300]})
+
+    def _check_gap(self, slug: str, net: float, now: float) -> None:
+        """The account's net against our fills. One that stays is a resolved market, a trade
+        by hand, or a fill we never saw: only the first is not worth stopping for."""
+        gap = net - self.base_pos.get(slug, 0.0) - self._pos(slug)
+        if abs(gap) < 1e-6:
+            self.gap_since.pop(slug, None)
+            self.recon.settle(slug)
+            return
+        if now - self.gap_since.setdefault(slug, now) < GAP_S:
+            return
+        try:
+            yes = resolved_yes(self.client.market(slug))
+        except PolymarketUSError:
+            return                               # next pass asks again
+        if yes is not None:
+            self._settle(slug, yes)
+        else:
+            self.trouble["position gaps"] += 1
+            self.halt_market(slug, GAP_HALT_S, "position gap")
+            self._sink("risk", {"event": "position_gap", "slug": slug, "account": net, "ours": self._pos(slug), "gap": gap})
+            log(f"POSITION GAP {slug}: the account has {net:+g}, our fills say "
+                f"{net - gap:+g} -> market halted {GAP_HALT_S / 3600:.0f} h")
+        self.base_pos[slug] = net - self._pos(slug)
+        self.gap_since.pop(slug, None)
+        self.recon.settle(slug)
+
+    def read_slow(self) -> None:
+        """The live fair test's slow reads: the account's cash, and what was paid."""
+        now = time.time()
+        try:
+            if now - self._account_ts >= 300:
+                self._account_ts = now
+                rows = self.client.balances()
+                self.account = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **{
+                    k: round(sum(float(b.get(f) or 0) for b in rows), 2)
+                    for k, f in (("balance", "currentBalance"), ("buying_power", "buyingPower"),
+                                 ("margin", "marginRequirement"))}}
+            if now - self._paid_ts >= 3600:
+                self._paid_ts = now
+                start = datetime.fromtimestamp(self.trades.since, ET).date()
+                days: Dict[str, Dict[str, float]] = {}
+                for r in self.client.incentive_earnings(start.isoformat(), datetime.now(ET).date().isoformat()):
+                    slug = r.get("marketSlug") or ""
+                    if pf.covers(slug):
+                        day = days.setdefault(str(r.get("date"))[:10], {})
+                        fam = pf.family(slug)
+                        day[fam] = round(day.get(fam, 0.0) + float(r.get("reward") or 0), 4)
+                pf.write_json(os.path.join(self.dir, "earnings.json"),
+                              {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "days": days})
+        except (PolymarketUSError, OSError, TypeError, ValueError) as e:
+            log(f"slow read failed: {e!r}")
+
     def update_equity(self) -> None:
-        if self.live:
+        if self.booked:                          # P&L since the first live order
+            self.equity = sum(p.realized + p.mtm(self.marks.get(s, int(p.avg))) for s, p in self.ledger.items())
+        elif self.live:
             try:
                 bals = self.client.balances()
             except PolymarketUSError:
@@ -1394,21 +1843,37 @@ class PolymarketIMM:
         day = self._et_day()
         if day != self.day or self.equity_anchor is None:
             if day != self.day:
+                if self.risk:
+                    self.pnl_row()               # where the day ended, before it is cleared
                 self._sink("daily", self.day_row())
                 self.accrued_day, self.up_s, self.day_fills, self.day_halted = 0.0, 0.0, 0, False
                 self.fam_accrued, self.fam_open = {}, self.family_pnl()
+                self.slug_accrued = {}
                 self.fair_seen, self.fair_samples = {}, 0
+                self.trouble.clear()
+                self.halted_until = 0.0          # a new day only: a restart comes past here too
             self.day, self.equity_anchor = day, self.day_anchor(day, self.equity)
-            self.halted_until = 0.0
             self._flows_ts = 0.0
         # deposits/withdrawals since the anchor move equity without being P&L
         # (live 10/4: a deposit read as a gain and blinded the halt)
-        if self.live and self.anchor_ts is not None and time.time() - self._flows_ts > 60:
+        if self.live and not self.booked and self.anchor_ts is not None and time.time() - self._flows_ts > 60:
             try:
                 self.flows = net_flows(self.client.balance_changes(), self.anchor_ts)
                 self._flows_ts = time.time()
             except PolymarketUSError:
                 pass
+
+    def pnl_row(self) -> None:
+        """The dashboard's row: the day so far, and by market [modelled rewards today, trading
+        P&L since the first order]."""
+        self._pnl_ts = time.time()
+        rows = {s: [round(v, 4), 0.0] for s, v in self.slug_accrued.items()}
+        for s, p in list(self.ledger.items()):
+            rows.setdefault(s, [0.0, 0.0])[1] = round(p.realized + p.mtm(self.marks.get(s, int(p.avg))), 4)
+        pnl = self.day_pnl()
+        self._sink("pnl", {"day": self.day, "rewards": round(self.accrued_day, 4),
+                           "pnl": None if pnl is None else round(pnl, 4), "fills": self.day_fills,
+                           "markets": rows})
 
     def day_row(self) -> dict:
         """The ET day in one line; polymarket_imm_eval.py --fair-test scores these."""
@@ -1420,7 +1885,7 @@ class PolymarketIMM:
                "trading_pnl": None if pnl is None else round(pnl, 4), "fills": self.day_fills,
                "up_share": round(self.up_s / secs, 4), "halted": self.day_halted,
                "rewards_by_family": {f: round(v, 4) for f, v in sorted(self.fam_accrued.items())}}
-        if not self.live:
+        if self.booked or not self.live:
             row["pnl_by_family"] = {f: round(v - self.fam_open.get(f, 0.0), 4)
                                     for f, v in sorted(self.family_pnl().items())}
         if self.fair_samples:
@@ -1428,18 +1893,24 @@ class PolymarketIMM:
                                         for k, v in sorted(self.fair_seen.items())}
         return row
 
-    def mark_held(self) -> None:
-        """Paper: mark what we hold but no longer quote, and book it when it resolves.
-        October's paper runs did neither, so old positions kept their last mark."""
-        if self.live or time.time() - self._held_ts < 300:
+    def _mark(self, slug: str, bids: List[Level], offers: List[Level]) -> Optional[int]:
+        if not self.cfg.fair_gate:
+            return real_mark(bids, offers, self.cfg.min_join)
+        p = self.ledger.get(slug)
+        return steady_mark(bids, offers, self.cfg.min_join, self.marks.get(slug, int(p.avg) if p and p.pos else None))
+
+    def mark_held(self, every: bool = False) -> None:
+        """Our own ledger: mark what we hold but no longer quote (`every`: all of it), and book
+        it when it resolves. October's paper runs did neither, so old positions kept their last mark."""
+        if (self.live and not self.booked) or time.time() - self._held_ts < 300:
             return
         self._held_ts = time.time()
-        for slug, p in list(self.positions.items()):
-            if not p.pos or (slug in self.selected and not self.halted_until):
+        for slug, p in list(self.ledger.items()):
+            if not p.pos or (slug in self.selected and not self.halted_until and not every):
                 continue                         # the quote loop marks these
             try:
                 md = self.client.book(slug)
-                mark = real_mark(*parse_book(md), self.cfg.min_join)
+                mark = self._mark(slug, *parse_book(md))
                 if mark is not None and md.get("state") in (None, "MARKET_STATE_OPEN"):
                     self.marks[slug] = mark
                     continue
@@ -1449,11 +1920,17 @@ class PolymarketIMM:
                     raise
                 continue                         # next pass tries again
             if yes is not None:
-                qty = p.pos
-                p.settle(yes)
-                self._state_ts = 0.0
-                self._sink("settled", {"slug": slug, "pos": qty, "yes": yes, "realized": round(p.realized, 4)})
-                log(f"SETTLED {slug}: YES paid {yes:.2f} on {qty:+g}")
+                self._settle(slug, yes)
+
+    def _settle(self, slug: str, yes: float) -> None:
+        p = self.ledger.get(slug)
+        if not p or not p.pos:
+            return
+        qty = p.pos
+        p.settle(yes)
+        self._state_ts = 0.0
+        self._sink("settled", {"slug": slug, "pos": qty, "yes": yes, "realized": round(p.realized, 4)})
+        log(f"SETTLED {slug}: YES paid {yes:.2f} on {qty:+g}")
 
     def day_pnl(self) -> Optional[float]:
         if self.equity is None or self.equity_anchor is None:
@@ -1509,12 +1986,15 @@ class PolymarketIMM:
             self._sink("orders", {"op": "place", "id": oid, "slug": slug, "side": q.side,
                                   "price": q.price / PIPS, "qty": q.size})
             return
+        if now < self._place_off:
+            return
         body = self.order_body(slug, q)
         try:
             resp = self.client.create_order(body)
         except PolymarketUSError as e:
             low = e.body.lower()
-            if self.tif == "gtd" and e.status == 400 and ("goodtill" in low or "tif" in low
+            # the live fair test never falls back: the expiry is what clears a dead bot's orders
+            if not self.booked and self.tif == "gtd" and e.status == 400 and ("goodtill" in low or "tif" in low
                                                          or "time_in_force" in low):
                 log(f"GTD refused ({e.body[:160]}); falling back to good-till-cancel")
                 self.tif = "gtc"
@@ -1523,12 +2003,19 @@ class PolymarketIMM:
                                   "price": q.price / PIPS, "qty": q.size, "status": e.status,
                                   "body": e.body[:300]})
             log(f"reject {slug} {q.side} {q.size:g}@{q.price / PIPS:.4f}: {e.status} {e.body[:160]}")
+            if self.booked:
+                self._refuse(slug, q.side, f"{e.status} {e.body}")
+                if e.status == 0 or e.status >= 500:       # it may have been placed all the same
+                    self.lost.append((slug, q.side, q.price, float(q.size), now))
             return
         oid = resp.get("id")
         if not oid:
+            if self.booked:
+                self.lost.append((slug, q.side, q.price, float(q.size), now))
             return
+        self._refused = 0
         self.orders[oid] = LiveOrder(oid, slug, q.side, q.price, q.size, now)
-        self._journal({"order_id": oid, "slug": slug, "ts": now})
+        self._keep_id(oid, slug)
         self._sink("orders", {"op": "place", "id": oid, "slug": slug, "side": q.side,
                               "price": q.price / PIPS, "qty": q.size, "tif": body["tif"],
                               "intent": body["intent"], "executions": resp.get("executions")})
@@ -1568,10 +2055,27 @@ class PolymarketIMM:
             self._sink("orders", {"op": "cancel_all", "n": len(self.orders), "reason": reason})
             log(f"cancelled {len(self.orders)} orders ({reason})")
         self.orders.clear()
+        if self.booked:
+            self._verify_cancelled()
+
+    def _verify_cancelled(self) -> None:
+        """The batch cancel answers the same for an order it does not know, so look."""
+        left: List[tuple] = []
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1.0)
+            try:
+                left = [(o["id"], o.get("marketSlug")) for o in self.client.open_orders() if self._mine(o)]
+                if not left:
+                    return
+                self.client.cancel_orders(left)
+            except PolymarketUSError as e:
+                log(f"cancel check failed ({e.status})")
+        log(f"{len(left)} orders may still rest; they expire within {self.cfg.order_ttl_s / 60:.0f} min")
 
     def cancel_stale_from_journal(self) -> int:
         """Startup/--cancel-all: cancel any open order whose id we journaled."""
-        mine = self.journal_ids()
+        mine = self.my_ids if self.booked else self.journal_ids()
         stale = [(o["id"], o.get("marketSlug")) for o in self.client.open_orders()
                  if o.get("id") in mine]
         if stale:
@@ -1622,8 +2126,16 @@ class PolymarketIMM:
                 os.path.exists(os.path.join(self.dir, "HALT")):
             if self.orders:
                 self.cancel_everything("HALT file")
+            if self.booked:                      # still book the last fills and mark what is held
+                self.sync_booked()
+                self.mark_held(every=True)
+                self.update_equity()
+                self._keep_state()
             return
-        if self.live:
+        if self.booked:
+            self.sync_booked()
+            self.read_slow()
+        elif self.live:
             self.sync_account()
         if self.fairs:
             self.fairs.tick(self._own_all if self.live else dict)
@@ -1639,10 +2151,17 @@ class PolymarketIMM:
                 f"{self.equity_anchor:.2f}, deposits {self.flows:+.2f})")
             self._sink("risk", {"event": "daily_loss_halt", "equity": self.equity,
                                 "anchor": self.equity_anchor, "flows": self.flows, "pnl": pnl})
+            self._state_ts = 0.0                 # on disk now: a restart must find it
         if self.halted_until and now < self.halted_until:
             if self.orders:
                 self.cancel_everything("daily loss halt")
+            self._keep_state()
             return
+        unwind = os.path.exists(os.path.join(self.dir, "UNWIND_ONLY"))
+        if self.risk:
+            self.watch_risk()
+            self.cancel_held()
+            self.use, self.group_use = self.measure()
         est_total = 0.0
         for slug, sel in list(self.selected.items()):
             stop = sel.cand.stop
@@ -1651,7 +2170,11 @@ class PolymarketIMM:
                 del self.selected[slug]
         for slug, md in self.read_books(list(self.selected)):
             if md is None:
+                self.unread[slug] = self.unread.get(slug, 0) + 1
+                if self.risk and self.unread[slug] > UNREAD_MAX:
+                    self.cancel_market(slug, "book unreadable")
                 continue
+            self.unread.pop(slug, None)
             sel = self.selected[slug]
             if md.get("state") not in (None, "MARKET_STATE_OPEN"):
                 self.cancel_market(slug, f"state {md.get('state')}")
@@ -1664,20 +2187,23 @@ class PolymarketIMM:
             # raw (plain touch) feeds the swing breaker -- on a hollow book the real
             # mark leaps whenever dust near the touch comes and goes (live 10/4:
             # NATO real bids flipped between 0.30 and 0.01, a fake 14.5c swing)
-            mark = real_mark(ext_b, ext_o, self.cfg.min_join)
+            mark = self._mark(slug, ext_b, ext_o)
             raw = book_mark(ext_b, ext_o)
             if mark is not None:
                 self.marks[slug] = mark
+            tape = read_tape(md, ext_b, ext_o, time.time())
             if not self.live:
-                tape = read_tape(md, ext_b, ext_o, time.time())
                 for o in [o for o in self.orders.values() if o.slug == slug]:
                     qty = quantize(paper_fill(o, ext_b, ext_o, self.tapes.get(slug), tape), sel.info.min_qty)
                     if qty > 0:
                         o.remaining = round(o.remaining - qty, 6)
-                        if o.remaining < max(sel.info.min_qty, 1e-9):
+                        swept = o.remaining < max(sel.info.min_qty, 1e-9)
+                        if swept:
                             self.orders.pop(o.order_id, None)
-                        self.on_fill(slug, o.side, qty, o.price, "paper")
-                self.tapes[slug] = tape
+                        self.on_fill(slug, o.side, qty, o.price, "paper", swept)
+            if self.risk:
+                self.watch_tape(slug, tape, ext_b, ext_o)
+            self.tapes[slug] = tape
             if slug in self.marks:
                 self.check_toxic(slug, self.marks[slug])
             if raw is not None and self.market_halt.get(slug, 0) <= now:
@@ -1702,13 +2228,27 @@ class PolymarketIMM:
                 self.cancel_market(slug, "off anchor")
                 continue
             self.off_anchor.discard(slug)
+            if self.risk:
+                self.half[slug] = self.risk.halved(slug, self.mid_hist.get(slug, []), now)
+                self.cancel_held()
             quotes, rate, est = self.evaluate(sel.cand, sel.info, md)
+            if self.risk:
+                quotes = self.trim(slug, sel, quotes, unwind)
             live = [o for o in self.orders.values() if o.slug == slug]
             cancel, place = diff_orders(quotes, live, now, self.cfg.order_ttl_s, self.cfg.poll_s)
+            stuck = set()
             for o in cancel:
-                self.cancel(o, "requote")
+                try:
+                    self.cancel(o, "requote")
+                except PolymarketUSError as e:
+                    if not self.booked or e.status == 503:
+                        raise
+                    stuck.add(o.side)            # still there, or just filled: the next pass knows
+                    self.trouble["cancels refused"] += 1
+                    log(f"cancel failed {slug} {o.side}: {e.status} {e.body[:120]}")
             for q in place:
-                self.place(slug, q, ahead_of(q.side, q.price, ext_b, ext_o))
+                if q.side not in stuck:
+                    self.place(slug, q, ahead_of(q.side, q.price, ext_b, ext_o))
             resting = [o for o in self.orders.values() if o.slug == slug]
             if resting:
                 # accrue on what's actually resting, re-estimated against this book
@@ -1721,6 +2261,7 @@ class PolymarketIMM:
                 self.accrued_day += rate * dt
                 fam = pf.family(slug)
                 self.fam_accrued[fam] = self.fam_accrued.get(fam, 0.0) + rate * dt
+                self.slug_accrued[slug] = self.slug_accrued.get(slug, 0.0) + rate * dt
                 est_total += rate
             else:
                 rate = 0.0
@@ -1735,7 +2276,7 @@ class PolymarketIMM:
                 "share_bid": round(est.bid, 5), "share_ask": round(est.ask, 5),
                 "pays": [est.bid_pays, est.ask_pays], "resting": len(resting),
                 "est_day": round(rate * 86400, 3),
-                "pos": self.positions.get(slug, Position()).pos})
+                "pos": self._pos(slug)})
         for slug in {o.slug for o in self.orders.values()} - set(self.selected):
             self.cancel_market(slug, "not selected")
         self.up_s += dt                # a pass cut short (maintenance) never gets here
@@ -1749,7 +2290,7 @@ class PolymarketIMM:
                 self.fair_samples += 1
                 for k, v in self.fairs.summary()["with_fair"].items():
                     self.fair_seen[k] = self.fair_seen.get(k, 0) + v
-            self._save_state()
+            self._keep_state()
 
     def _own_all(self) -> Dict[str, Dict[str, Dict[int, float]]]:
         """Our resting size by market, side and price, for the ski pass."""
@@ -1763,6 +2304,7 @@ class PolymarketIMM:
             "cycles": self.cycles, "equity": self.equity, "equity_anchor": self.equity_anchor,
             "flows_since_anchor": self.flows, "day_pnl": self.day_pnl(),
             "halted_until": self.halted_until or None, "tif": self.tif,
+            "last_pass": self.pass_ts, "closed": self.closed,       # updated_at moves when a pass fails too
             "est_rewards_total": round(self.accrued, 4), "est_rewards_today": round(self.accrued_day, 4),
             "est_rate_day": round(sum(self.est_rates.get(s, 0) for s in self.selected) * 86400, 3),
             "markets": [{"slug": s, "programs": [x.program_id for x in sel.cand.slices],
@@ -1773,10 +2315,20 @@ class PolymarketIMM:
                         "price": o.price / PIPS, "qty": o.remaining} for o in self.orders.values()],
             "positions": {s: {"pos": p.pos, "avg": round(p.avg / PIPS, 4),
                               "realized": round(p.realized, 4)}
-                          for s, p in self.positions.items() if p.pos or p.realized},
+                          for s, p in self.ledger.items() if p.pos or p.realized},
         }
         if self.fairs:
             status.update(today=self.day_row(), fairs=self.fairs.summary())
+        if self.risk:
+            now = time.time()
+            if self.day and now - self._pnl_ts >= (self.cfg.row_s or 0):
+                self.pnl_row()
+            status.update(self._risk_status(now))
+            for m in status["markets"]:
+                m.update(self._market_status(m["slug"], now))
+            for s, row in status["positions"].items():
+                row["mark"] = self.marks[s] / PIPS if s in self.marks else None
+                row["title"] = self._label(s)
         try:
             tmp = os.path.join(self.dir, "status.json.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1784,6 +2336,40 @@ class PolymarketIMM:
             os.replace(tmp, os.path.join(self.dir, "status.json"))
         except OSError:
             pass
+
+    def _label(self, slug: str) -> str:
+        info = self.info_cache.get(slug)
+        return " | ".join(x for x in (info.question, info.title) if x) if info else ""
+
+    def _risk_status(self, now: float) -> dict:
+        """What the controls hold back, for the watch and the dashboard."""
+        return {"holds": [h for h in self.risk.holds if h["until"] > now],
+                "hold_counts": self.risk.counts, "unwind": self.risk.unwind,
+                "market_halts": {s: t for s, t in self.market_halt.items() if t > now},
+                "trouble": dict(self.trouble), "account": self.account,
+                "limits": {"budget": self.cfg.budget, "daily_loss": self.cfg.daily_loss,
+                           "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps},
+                "use": {g: round(v, 2) for g, v in self.group_use.items() if v > 0.005},
+                "unwind_only": os.path.exists(os.path.join(self.dir, "UNWIND_ONLY")),
+                "halt_file": any(os.path.exists(os.path.join(d, "HALT")) for d in (self.cfg.status_root, self.dir))}
+
+    def _market_status(self, slug: str, now: float) -> dict:
+        fair = self.fairs.get(slug)
+        bids, offers = self.tops.get(slug) or ([], [])
+        return {"family": pf.family(slug), "label": self._label(slug), "pos": self._pos(slug),
+                "fair": round(fair.p, 4) if fair else None, "source": fair.source if fair else "",
+                "bid": bids[0][0] / PIPS if bids else None, "ask": offers[0][0] / PIPS if offers else None,
+                "half": sorted(self.half.get(slug, ())), "reduce_only": self.selected[slug].reduce_only,
+                "blocked": self.risk.blocked(slug, now), "usd": round(self.use.get(slug, 0.0), 2)}
+
+    def _watchdog(self) -> None:
+        """A pass that hangs leaves the quotes unwatched: end the process, the task starts it
+        again and the orders expire on their own."""
+        while True:
+            time.sleep(30)
+            if time.time() - self.last_cycle_ts > STUCK_S:
+                log(f"no pass for {STUCK_S / 60:.0f} min: ending the process")
+                os._exit(3)
 
     def run(self, once: bool = False) -> None:
         log(f"start: {'LIVE' if self.live else 'paper'}, levels {self.cfg.levels}, "
@@ -1793,14 +2379,18 @@ class PolymarketIMM:
             n = self.cancel_stale_from_journal()
             if n:
                 log(f"cancelled {n} orders left by an earlier run")
+        if self.booked and not once:
+            threading.Thread(target=self._watchdog, name="pmimm-watchdog", daemon=True).start()
         try:
             while True:
                 t0 = time.time()
+                self.closed = False
                 try:
                     self.cycle()
-                    self.errors = 0
+                    self.errors, self.pass_ts = 0, time.time()
                 except PolymarketUSError as e:
                     if e.status == 503:
+                        self.closed = True
                         # Thursday 6-8am ET maintenance: the exchange cancels every order
                         log("503 (maintenance?) -- clearing local orders, retrying in 60s")
                         self.orders.clear()
@@ -1904,12 +2494,29 @@ def preflight(cfg: Config) -> int:
     """Everything --live does up to the order POST, then /v1/order/preview
     instead: proves the bodies (intents, GTD format, post-only, sizes) validate
     against the real exchange without inserting anything."""
+    if cfg.fair_gate:                    # same folder and same orders as the bot itself
+        root = os.path.join(cfg.status_root, cfg.name, "live")
+        os.makedirs(root, exist_ok=True)
+        lock, holder = imm_single_instance.acquire(root, "pmfair", str(os.getpid()), wait=0.0)
+        if lock is None:
+            print(f"the live bot is running ({holder}): stop it first")
+            return 2
+        try:
+            return _preflight(cfg)
+        finally:
+            lock.release()
+    return _preflight(cfg)
+
+
+def _preflight(cfg: Config) -> int:
     bot = PolymarketIMM(cfg, live=True)
+    if cfg.fair_gate:
+        bot.fairs.load_ski()
     bals = bot.client.balances()
     bp = sum(float(b.get("buyingPower") or 0) for b in bals)
     print(f"buying power ${bp:.2f}; budget ${min(cfg.budget, bp):.2f} "
           f"(PMIMM_BUDGET {cfg.budget:.0f}); periods {','.join(cfg.periods)}")
-    bot.sync_account()
+    bot.sync_booked() if bot.booked else bot.sync_account()
     stale = [o for o in bot.client.open_orders() if o.get("id") in bot.journal_ids()]
     print(f"positions {len(bot.positions)}; open orders from earlier runs {len(stale)}")
     universe, chosen, summary = bot.compute_selection(datetime.now(timezone.utc))

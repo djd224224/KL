@@ -597,7 +597,7 @@ class _Fairs:
     def set_markets(self, titles):
         self.titles = dict(titles)
 
-    def refresh_twins(self):
+    def refresh(self):
         self.passes += 1
 
     def tick(self, own=dict):

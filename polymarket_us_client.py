@@ -256,6 +256,10 @@ class PolymarketUSClient:
         params = {"slugs": list(slugs)} if slugs else None
         return self._get("/v1/orders/open", params=params).get("orders", [])
 
+    def order(self, order_id: str) -> dict:
+        """One order of ours in any state, open or done."""
+        return self._get(f"/v1/order/{order_id}").get("order") or {}
+
     def create_order(self, body: Dict[str, Any]) -> dict:
         """POST /v1/orders -> {id, executions}. A 200 is not acceptance: the
         order can still be rejected afterwards (confirm via open orders)."""

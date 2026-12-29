@@ -1,0 +1,682 @@
+"""Unit tests for polymarket_live.py and the live fair test in polymarket_imm.py
+-- run: python -m unittest test_polymarket_live"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+
+import polymarket_imm as pm
+import polymarket_live as pl
+import polymarket_risk as pr
+import test_polymarket_imm as base
+from polymarket_us_client import PolymarketUSError
+
+C = 100
+DEM, REP = base.DEM, base.REP
+FED = base.FED
+CUT, HOLD, HIKE = FED + "cut25", FED + "nochng", FED + "hike25"
+VAIL, VAIL2, VAIL3 = (f"skistc-vail-2098-01-15-{x}in" for x in (100, 120, 140))
+VANCE, VANCE_NOM = "ewc-usp-2028-11-07-jdvan", "enwc-uspres-nom-rep-2028-jdvan"
+STATES = [f"pvwc-usp-{x}-2028-11-07-dem" for x in ("pa", "tx", "ga", "az", "nv", "wi", "mi", "nc")]
+book = base.book
+
+
+def sided(bids, offers):
+    """A book with these cents only."""
+    return {"state": "MARKET_STATE_OPEN", "stats": {}, **{
+        k: [{"px": {"value": f"{c / 100:.2f}"}, "qty": "900"} for c in v] for k, v in (("bids", bids), ("offers", offers))}}
+
+
+def iso(ts=None):
+    return datetime.fromtimestamp(ts or time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class Exchange(base._Exchange):
+    """A live account: orders rest until cancelled or filled; the position list and the trade
+    list can be told to lag."""
+
+    def __init__(self, slugs):
+        super().__init__(slugs)
+        self.open, self.done, self.net, self.tape, self.bodies, self.cancelled = {}, {}, {}, [], [], []
+        self.answer = None                # what the next creates do: a status, "lost" or "vanish"
+        self.earned, self.deaf, self.n = [], 0, 0
+
+    def balances(self):
+        return [{"currency": "USD", "currentBalance": 1300.0, "buyingPower": 1150.0, "marginRequirement": 0}]
+
+    def positions(self):
+        return {s: {"netPositionDecimal": str(q)} for s, q in self.net.items() if q}
+
+    def open_orders(self, slugs=None):
+        return [dict(o) for o in self.open.values()]
+
+    def order(self, oid):
+        return self.done.get(oid) or self.open.get(oid) or {}
+
+    def trades(self, limit=100, cursor=None, market_slug=None):
+        at = int(cursor or 0)
+        more = at + limit < len(self.tape)
+        return {"activities": [{"type": "ACTIVITY_TYPE_TRADE", "trade": t} for t in self.tape[at:at + limit]],
+                "nextCursor": str(at + limit) if more else "", "eof": not more}
+
+    def incentive_earnings(self, start, end):
+        return self.earned
+
+    def row(self, slug, side, px, qty):
+        self.n += 1
+        return {"id": f"X{self.n}", "marketSlug": slug,
+                "side": "ORDER_SIDE_BUY" if side == "bid" else "ORDER_SIDE_SELL",
+                "price": {"value": f"{px:.4f}"}, "quantity": qty, "leavesQuantity": qty, "createTime": iso()}
+
+    def create_order(self, body):
+        self.bodies.append(body)
+        if isinstance(self.answer, int):
+            raise PolymarketUSError(self.answer, "no", "POST", "/v1/orders")
+        side = "bid" if body["intent"] in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") else "ask"
+        row = self.row(body["marketSlug"], side, float(body["price"]["value"]), body["quantity"])
+        if self.answer == "vanish":
+            self.done[row["id"]] = {**row, "state": "ORDER_STATE_REJECTED"}
+        else:
+            self.open[row["id"]] = row
+        if self.answer == "lost":
+            raise PolymarketUSError(0, "timed out", "POST", "/v1/orders")
+        return {"id": row["id"]}
+
+    def cancel_order(self, oid, slug):
+        self.cancel_orders([(oid, slug)])
+
+    def cancel_orders(self, pairs):
+        self.cancelled.append([oid for oid, _ in pairs])
+        if self.deaf:                     # it answers, and does nothing
+            self.deaf -= 1
+            return
+        for oid, _ in pairs:
+            self.open.pop(oid, None)
+
+    def resting(self, slug, side):
+        want = "ORDER_SIDE_BUY" if side == "bid" else "ORDER_SIDE_SELL"
+        return next(o for o in self.open.values() if o["marketSlug"] == slug and o["side"] == want)
+
+    def fill(self, slug, side, qty, position=True, trade=True, rebate=0.15):
+        """Our resting order there trades `qty` with a stranger."""
+        o = self.resting(slug, side)
+        o["leavesQuantity"] -= qty
+        if not o["leavesQuantity"]:
+            self.done[o["id"]] = {**self.open.pop(o["id"]), "state": "ORDER_STATE_FILLED"}
+        other = self.row(slug, "ask" if side == "bid" else "bid", float(o["price"]["value"]), qty)
+        self.n += 1
+        row = {"id": f"T{self.n}", "state": "TRADE_STATE_NEW", "marketSlug": slug, "createTime": iso(),
+               "passiveExecution": {"order": dict(o), "lastShares": str(qty), "lastPx": o["price"],
+                                    "commissionNotionalCollected": {"value": str(-rebate)}},
+               "aggressorExecution": {"order": other, "lastShares": str(qty), "lastPx": o["price"],
+                                      "commissionNotionalCollected": {"value": "0.6"}}}
+        if trade:
+            self.tape.insert(0, row)
+        if position:
+            self.net[slug] = self.net.get(slug, 0.0) + (qty if side == "bid" else -qty)
+        return row
+
+
+class LiveCase(unittest.TestCase):
+    def setUp(self):
+        for p in (mock.patch.object(pm, "log"), mock.patch.object(pm, "PENDING_GRACE_S", -1.0)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def bot(self, slugs, root=None, x=None, live=True, **kw):
+        kw = {"budget": 1000.0, "daily_loss": 50.0, **kw}
+        c = base.cfg(status_root=root or tempfile.mkdtemp(), name="fair-test", fair_gate=True, keep_state=True,
+                     levels=((0, 50.0),), max_per_event=12, max_markets=100, min_period_income=0.0,
+                     book_threads=4, row_s=300.0, **kw)
+        self.x = x or Exchange(slugs)
+        self.f = base._Fairs({s: 0.41 for s in slugs})
+        return pm.PolymarketIMM(c, live=live, client=self.x, fairs=self.f)
+
+    def rows(self, bot, name):
+        return base.TestFairRun.rows(self, bot, name)
+
+    def sides(self, bot, slug):
+        return {o.side for o in bot.orders.values() if o.slug == slug}
+
+    def ready(self, bot):
+        """The pauses after a fill are over."""
+        bot.risk.holds.clear()
+        bot.cooldown.clear()
+
+
+class TestFillsFromTrades(LiveCase):
+    def test_a_fill_is_booked_once_at_what_was_paid(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
+        self.x.fill(DEM, "bid", 20)
+        bot.cycle()
+        p = bot.ledger[DEM]
+        self.assertEqual((p.pos, p.avg), (20.0, 40.0 * C))
+        self.assertAlmostEqual(bot.equity, 0.15 + 20 * 0.01)            # marked at 41c
+        self.assertEqual(self.sides(bot, DEM), {"ask"})                  # that side rests a while
+        bot.cycle()
+        self.assertEqual((bot.day_fills, bot.ledger[DEM].pos), (1, 20.0))
+        row, = self.rows(bot, "fills")
+        self.assertEqual((float(row["qty"]), float(row["rebate"])), (20.0, 0.15))
+
+    def test_a_strangers_trade_is_not_ours(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        row = self.x.fill(DEM, "bid", 20, position=False, trade=False)
+        for ex in ("passiveExecution", "aggressorExecution"):
+            row[ex]["order"]["id"] = "somebody-" + ex
+        self.x.tape.insert(0, row)
+        bot.cycle()
+        self.assertEqual((sum(p.pos for p in bot.ledger.values()), bot.day_fills), (0, 0))
+
+    def test_the_position_moving_first_pulls_the_quotes_and_books_later(self):
+        bot = self.bot([CUT, HOLD])
+        bot.cycle()
+        row = self.x.fill(CUT, "bid", 50, trade=False)
+        bot.cycle()
+        self.assertEqual(bot.day_fills, 0)
+        self.assertNotIn("bid", self.sides(bot, CUT))
+        until = bot.cooldown[(CUT, "bid")]
+        counts = dict(bot.risk.counts)
+        self.x.tape.insert(0, row)
+        bot.cycle()
+        self.assertEqual((bot.day_fills, bot.ledger[CUT].pos), (1, 50.0))
+        self.assertEqual(bot.cooldown[(CUT, "bid")], until)              # the same fill, not another
+        self.assertEqual(dict(bot.risk.counts), counts)
+
+    def test_the_trade_row_first(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.fill(DEM, "ask", 50, position=False)
+        bot.cycle()
+        self.assertEqual((bot.day_fills, bot.ledger[DEM].pos), (1, -50.0))
+        self.x.net[DEM] = -50.0
+        bot.cycle()
+        self.assertEqual((bot.day_fills, bot.ledger[DEM].pos, bot.gap_since), (1, -50.0, {}))
+
+    def test_a_restart_books_what_filled_meanwhile_and_nothing_twice(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.fill(DEM, "bid", 20)
+        bot.cycle()
+        bot._save_state()
+        self.x.fill(DEM, "ask", 10)                    # while the bot is down
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+        again.cycle()
+        self.assertEqual((again.ledger[DEM].pos, again.gap_since), (10.0, {}))
+        self.assertAlmostEqual(again.equity, 0.15 * 2 + 10 * 0.02 + 10 * 0.01)
+        self.assertEqual(len(self.rows(again, "fills")), 2)
+
+    def test_a_kill_in_the_first_pass_loses_no_fill(self):
+        bot = self.bot([DEM])
+        with mock.patch.object(bot, "_keep_state"):
+            bot.cycle()                              # orders are out; it dies before the pass's own save
+        self.x.fill(DEM, "bid", 20)
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+        again.cycle()
+        self.assertEqual((again.ledger[DEM].pos, again.base_pos), (20.0, {}))
+
+    def test_no_start_on_positions_that_do_not_read(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        with open(os.path.join(bot.dir, "state.json"), "w") as f:
+            f.write("{")
+        with self.assertRaises(RuntimeError):
+            self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+
+    def test_what_the_account_held_before_is_not_ours(self):
+        bot = self.bot([DEM])
+        self.x.net = {DEM: 75.0, "october-market": -50.0}
+        bot.cycle()
+        self.assertEqual((sum(p.pos for p in bot.ledger.values()), bot.equity, bot.gap_since), (0, 0.0, {}))
+        self.x.fill(DEM, "ask", 50)
+        bot.cycle()
+        self.assertEqual((bot.ledger[DEM].pos, bot.gap_since), (-50.0, {}))
+
+    def test_a_trade_by_hand_stops_the_market_and_becomes_the_new_base(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.x.net[DEM] = 30.0
+        bot.cycle()
+        self.assertIn(DEM, bot.gap_since)
+        with mock.patch.object(pm, "GAP_S", 0.0):
+            bot.cycle()
+        self.assertEqual((self.sides(bot, DEM), bot.base_pos[DEM]), (set(), 30.0))
+        self.assertGreater(bot.market_halt[DEM], time.time() + 3 * 3600)
+        bot.cycle()
+        self.assertEqual(bot.gap_since, {})
+
+    def test_a_resolved_market_is_settled_not_a_gap(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.fill(DEM, "bid", 50)
+        bot.cycle()
+        self.x.net[DEM] = 0.0
+        self.x.markets[DEM] = {"status": "MARKET_STATUS_RESOLVED", "marketSides": [{"long": True, "price": "1"}]}
+        with mock.patch.object(pm, "GAP_S", 0.0):
+            bot.cycle()
+        self.assertEqual(bot.ledger[DEM].pos, 0.0)
+        self.assertAlmostEqual(bot.ledger[DEM].realized, 0.15 + 50 * 0.60)
+
+
+class TestOrders(LiveCase):
+    def test_orders_expire_and_a_refused_side_rests(self):
+        bot = self.bot([DEM])
+        self.x.answer = 400
+        bot.cycle()
+        self.assertEqual(len(self.x.bodies), 2)
+        self.x.answer = None
+        bot.cycle()
+        self.assertEqual(len(self.x.bodies), 2)                      # both sides rest two minutes
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual({b["tif"] for b in self.x.bodies}, {"TIME_IN_FORCE_GOOD_TILL_DATE"})
+        self.assertTrue(all(b["participateDontInitiate"] and b["goodTillTime"] for b in self.x.bodies))
+        self.assertEqual(len(bot.orders), 2)
+
+    def test_ten_refusals_in_a_row_stop_placing(self):
+        bot = self.bot(STATES)
+        self.x.answer = 422
+        bot.cycle()
+        self.assertEqual(len(self.x.bodies), 10)
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual(len(self.x.bodies), 10)
+
+    def test_an_order_whose_answer_was_lost_is_found_and_cancelled(self):
+        bot = self.bot([DEM])
+        self.x.answer = "lost"
+        bot.cycle()
+        self.assertEqual((bot.orders, len(self.x.open), len(bot.lost)), ({}, 2, 2))
+        self.x.answer = None
+        hand = self.x.row(DEM, "bid", 0.40, 75)                      # placed by hand: another size
+        self.x.open[hand["id"]] = hand
+        bot.cycle()
+        self.assertEqual((set(self.x.open), bot.lost, len(bot.my_ids)), ({hand["id"]}, [], 2))
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
+        self.assertNotIn(hand["id"], bot.my_ids)
+
+    def test_a_fill_of_a_lost_order_is_ours(self):
+        bot = self.bot([DEM])
+        self.x.answer = "lost"
+        bot.cycle()
+        self.x.answer = None
+        self.x.fill(DEM, "bid", 50)
+        bot.cycle()
+        self.assertEqual(bot.ledger[DEM].pos, 50.0)
+
+    def test_a_cancel_that_did_not_take_comes_back(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.deaf = 2
+        del self.f.p[DEM]
+        bot.cycle()
+        self.assertEqual(len(self.x.open), 2)
+        bot.cycle()
+        bot.cycle()
+        self.assertEqual((bot.orders, self.x.open), ({}, {}))
+
+    def test_an_order_the_list_leaves_out_is_not_placed_twice(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        with mock.patch.object(self.x, "open_orders", lambda slugs=None: []):
+            for _ in range(4):
+                bot.cycle()
+        self.assertEqual((len(self.x.open), len(bot.orders)), (2, 2))
+        with mock.patch.object(self.x, "open_orders", lambda slugs=None: []), \
+                mock.patch.object(self.x, "order", side_effect=PolymarketUSError(500, "no", "GET", "/v1/order")):
+            bot.cycle()
+            self.assertEqual(len(bot.orders), 2)
+            for o in bot.orders.values():
+                o.placed_ts -= bot.cfg.order_ttl_s + 120              # past its expiry it is gone for sure
+            self.x.open.clear()
+            bot.sync_booked()
+        self.assertEqual(bot.orders, {})
+
+    def test_a_filled_order_is_not_replaced_before_its_trade_shows(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.fill(DEM, "bid", 50, position=False, trade=False)
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), {"ask"})
+
+    def test_one_refused_cancel_does_not_stop_the_pass(self):
+        bot = self.bot([DEM, CUT])
+        bot.cycle()
+        stuck = {o.order_id for o in bot.orders.values() if (o.slug, o.side) == (DEM, "bid")}
+        for s in (DEM, CUT):
+            self.x.books[s] = book(38, 40)
+            self.f.p[s] = 0.39
+        real = self.x.cancel_order
+
+        def cancel(oid, slug):
+            if oid in stuck:
+                raise PolymarketUSError(400, "bad", "POST", "/v1/order")
+            return real(oid, slug)
+        with mock.patch.object(self.x, "cancel_order", cancel):
+            bot.cycle()
+        got = {(o.slug, o.side): o.price for o in bot.orders.values()}
+        self.assertEqual(len([o for o in bot.orders.values() if (o.slug, o.side) == (DEM, "bid")]), 1)
+        self.assertEqual((got[(DEM, "bid")], got[(CUT, "bid")]), (40 * C, 38 * C))
+        self.assertEqual(bot.trouble["cancels refused"], 1)
+        bot.cycle()
+        self.assertEqual({o.price for o in bot.orders.values() if o.side == "bid"}, {38 * C})
+
+    def test_an_old_lost_order_claims_nothing(self):
+        bot = self.bot([DEM])
+        bot.lost.append((DEM, "bid", 40 * C, 50.0, time.time() - 3600))
+        row = self.x.row(DEM, "bid", 0.40, 50)
+        self.x.open[row["id"]] = row
+        bot.sync_booked()
+        self.assertEqual((bot.orders, bot.lost), ({}, []))
+
+    def test_accepted_then_rejected(self):
+        bot = self.bot([DEM])
+        self.x.answer = "vanish"
+        bot.cycle()
+        bot.cycle()
+        self.assertEqual((bot.orders, bot.trouble["vanished"]), ({}, 2))
+        self.assertEqual(len(self.x.bodies), 2)
+
+    def test_halt_file_cancels_ours_until_gone_and_never_jacks(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        hand = self.x.row(DEM, "bid", 0.30, 10)
+        self.x.open[hand["id"]] = hand
+        self.x.fill(DEM, "bid", 20)
+        self.x.deaf = 1
+        open(os.path.join(bot.dir, "HALT"), "w").close()
+        with mock.patch.object(pm.time, "sleep"):
+            bot.cycle()
+            bot.cycle()
+        self.assertEqual(set(self.x.open), {hand["id"]})
+        self.assertEqual(bot.ledger[DEM].pos, 20.0)                   # still booked
+        self.assertNotIn(hand["id"], [i for ids in self.x.cancelled for i in ids])
+
+    def test_start_cancels_what_an_earlier_run_left(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        with open(bot.journal_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"order_id": "old", "slug": DEM, "ts": time.time() - 5 * 86400}) + "\nbroken\n")
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+        self.assertNotIn("old", again.my_ids)
+        again.cancel_stale_from_journal()
+        self.assertEqual(self.x.open, {})
+
+
+class TestLimits(LiveCase):
+    def usd(self, bot):
+        return bot.measure()[1]
+
+    def test_the_budget_holds_through_fills(self):
+        bot = self.bot(STATES, budget=120.0)
+        bot.cycle()
+        self.assertLessEqual(self.usd(bot)["budget"], 120.0)
+        for slug in list(bot.selected)[:2]:
+            self.x.fill(slug, "ask", 50)
+            bot.cycle()
+            self.ready(bot)
+            bot.cycle()
+            self.assertLessEqual(self.usd(bot)["budget"], 120.0)
+        self.assertEqual(sum(1 for p in bot.ledger.values() if p.pos), 2)
+
+    def test_a_group_past_its_limit_only_closes(self):
+        bot = self.bot(STATES[:3], group_caps={"party": 70.0})
+        bot.cycle()
+        a, b = bot.selected
+        self.x.fill(a, "ask", 50)
+        bot.cycle()
+        self.ready(bot)
+        bot.cycle()
+        self.assertNotIn("ask", self.sides(bot, a))
+        party = [v for k, v in self.usd(bot).items() if k.startswith("party")]
+        self.assertTrue(party and max(party) <= 70.0, self.usd(bot))
+
+    def test_an_event_has_a_limit_of_its_own(self):
+        bot = self.bot([CUT, HOLD, HIKE], group_caps={"event": 65.0})
+        bot.cycle()
+        self.assertEqual(len(bot.selected), 2)
+        out = self.rows(bot, "selection")[-1]["skipped"]          # what the limit kept out, and which one
+        self.assertEqual({r["slug"] for r in out}, {CUT, HOLD, HIKE} - set(bot.selected))
+        self.assertTrue(out[0]["why"].startswith("event:") and out[0]["est_day"] > 0 and out[0]["reserve"] > 0, out)
+
+    def test_the_dashboards_row(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.fill(DEM, "bid", 50)
+        bot.cycle()
+        bot.accrued_day = bot.slug_accrued[DEM] = 0.25
+        bot._pnl_ts = 0.0
+        bot.write_status()
+        bot.write_status()                                          # not due again yet
+        rows = self.rows(bot, "pnl")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["day"], rows[0]["rewards"], rows[0]["fills"]), (bot.day, 0.25, 1))
+        self.assertEqual(rows[0]["markets"][DEM][0], 0.25)
+        self.assertAlmostEqual(rows[0]["markets"][DEM][1], rows[0]["pnl"], 3)
+        self.assertEqual(self.rows(bot, "fills")[0]["fair"], 0.41)
+        # the day's last word is written before the new day clears it
+        bot.day = "2026-01-01"
+        bot.update_equity()
+        last = self.rows(bot, "pnl")[-1]
+        self.assertEqual((last["day"], last["rewards"]), ("2026-01-01", 0.25))
+        self.assertEqual(bot.slug_accrued, {})
+
+    def test_a_hold_is_written_once_as_it_starts(self):
+        bot = self.bot([CUT, HOLD])
+        bot.cycle()
+        self.x.fill(CUT, "bid", 50)
+        for _ in range(3):
+            bot.cycle()
+        rows = [r for r in self.rows(bot, "risk") if r["event"] == "hold"]
+        self.assertTrue(rows)
+        self.assertEqual(len(rows), len({(r["key"], r["side"], r["why"]) for r in rows}), rows)
+        self.assertTrue(all(r["until"] > time.time() for r in rows))
+
+    def test_unwind_only(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.x.fill(DEM, "bid", 30)
+        bot.cycle()
+        open(os.path.join(bot.dir, "UNWIND_ONLY"), "w").close()
+        self.ready(bot)
+        bot.cycle()
+        o, = bot.orders.values()
+        self.assertEqual((o.slug, o.side, o.remaining), (DEM, "ask", 30.0))
+
+    def test_deposits_are_not_pnl(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.balances = lambda: [{"currency": "USD", "currentBalance": 9000.0, "buyingPower": 9000.0}]
+        bot.cycle()
+        self.assertEqual(bot.equity, 0.0)
+
+    def test_the_loss_stop_survives_a_restart(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.ledger[DEM] = pm.Position(0.0, 0.0, -60.0)
+        bot.cycle()
+        self.assertEqual(self.x.open, {})
+        bot._save_state()
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+        self.assertAlmostEqual(again.halted_until, pr.day_end(time.time()), delta=2)
+        again.cycle()
+        self.assertEqual((self.x.open, round(again.equity, 6)), ({}, -60.0))
+
+    def test_the_loss_stop_outlives_a_kill_and_a_better_price(self):
+        bot = self.bot([DEM, CUT])
+        bot.cycle()
+        bot.ledger[CUT] = pm.Position(0.0, 0.0, -50.5)
+        bot.cycle()                                  # no clean exit: only what the pass itself saved
+        again = self.bot([DEM, CUT], root=bot.cfg.status_root, x=self.x)
+        again.ledger[CUT] = pm.Position(0.0, 0.0, -49.0)
+        for _ in range(2):
+            again.cycle()
+            self.assertEqual(self.x.open, {})
+        self.assertTrue(again.day_halted)
+        with mock.patch.object(again, "_et_day", lambda: "2098-01-02"):
+            again.halted_until = 1.0                 # its midnight has passed
+            again.cycle()
+        self.assertEqual((again.halted_until, self.sides(again, DEM)), (0.0, {"bid", "ask"}))
+
+    def test_a_side_of_the_book_gone_is_no_loss(self):
+        bot = self.bot([DEM, CUT], family_loss=25.0)
+        bot.cycle()
+        self.x.fill(DEM, "ask", 50)
+        bot.cycle()
+        was = bot.marks[DEM]
+        self.x.books[DEM] = sided([], [99])
+        bot.cycle()
+        self.assertEqual((bot.marks[DEM], bot.halted_until), (was, 0.0))
+        self.x.books[DEM] = sided([60], [99])       # but a real bid above it counts
+        bot.cycle()
+        self.assertEqual(bot.marks[DEM], 60 * C)
+
+    def test_a_family_out_for_the_day(self):
+        bot = self.bot([DEM, CUT], family_loss=20.0)
+        bot.cycle()
+        bot.ledger[CUT] = pm.Position(0.0, 0.0, -21.0)
+        bot.cycle()
+        self.assertEqual((self.sides(bot, CUT), self.sides(bot, DEM)), (set(), {"bid", "ask"}))
+
+    def test_a_book_that_cannot_be_read(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.x.fail = 500
+        for _ in range(4):
+            self.assertEqual(len(self.x.open), 2)
+            bot.cycle()
+        self.assertEqual(self.x.open, {})
+
+
+class TestRiskHooks(LiveCase):
+    def test_a_sweep_pulls_the_event_at_once(self):
+        bot = self.bot([VAIL, VAIL2])
+        bot.cycle()
+        self.x.fill(VAIL, "bid", 50)
+        n = len(self.x.cancelled)
+        bot.sync_booked()
+        self.assertEqual((self.sides(bot, VAIL), self.sides(bot, VAIL2)), ({"ask"}, {"ask"}))
+        self.assertEqual(len(self.x.cancelled), n + 1)                   # one call, before any book is read
+
+    def test_a_burst_of_trades(self):
+        bot = self.bot([VAIL, VAIL2])
+        bot.cycle()
+        self.x.books[VAIL] = book(40, 42, shares=5000)
+        bot.cycle()
+        self.assertEqual(sum(bot.risk.counts.values()), 1, bot.risk.counts)
+        self.assertEqual(self.sides(bot, VAIL), set())
+        # a short hold does not cost the markets their place in the next ranking
+        self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
+
+    def test_net_short_a_person_gets_no_asks(self):
+        with mock.patch.object(base._Exchange, "market", lambda s, slug: {
+                "orderPriceMinTickSize": "0.01", "minimumTradeQty": "1", "question": slug, "title": "JD Vance"}):
+            bot = self.bot([VANCE, VANCE_NOM], group_caps={"person": 100.0})
+            bot.cycle()
+            self.x.fill(VANCE, "ask", 50)
+            bot.cycle()
+            self.x.net[VANCE] = -90.0
+            bot.ledger[VANCE] = pm.Position(-90.0, 40.0 * C)
+            bot.recon = pl.Reconciler(dict(self.x.net))
+            self.ready(bot)
+            bot.cycle()
+        self.assertEqual((self.sides(bot, VANCE) - {"bid"}, self.sides(bot, VANCE_NOM) - {"bid"}), (set(), set()))
+        self.assertTrue(bot.risk.unwind)
+
+    def test_holds_survive_a_restart_in_paper_too(self):
+        bot = self.bot([VAIL, VAIL2], live=False)
+        bot.cycle()
+        bot.on_fill(VAIL, "ask", 50, 42 * C, "paper", True)
+        bot._save_state()
+        again = self.bot([VAIL, VAIL2], live=False, root=bot.cfg.status_root)
+        again.cycle()
+        self.assertEqual((self.sides(again, VAIL), self.sides(again, VAIL2)), ({"bid"}, {"bid"}))
+
+    def test_drifting_sides_rest_half(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.mid_hist[DEM] = [(time.time() - 400, 43 * C)]
+        bot.cycle()
+        self.assertIn(25.0, {o.remaining for o in bot.orders.values()})
+
+
+class TestStatus(LiveCase):
+    def test_status_and_earnings(self):
+        bot = self.bot([DEM], group_caps={"party": 200.0})
+        self.x.earned = [{"date": "2026-12-30", "marketSlug": DEM, "reward": "1.25", "status": "PAID"},
+                         {"date": "2026-12-30", "marketSlug": "october-market", "reward": "9"}]
+        bot.cycle()
+        self.x.fill(DEM, "bid", 20)
+        bot.cycle()
+        bot.write_status()
+        with open(os.path.join(bot.dir, "status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        self.assertEqual((st["mode"], st["limits"]["budget"]), ("live", 1000.0))
+        self.assertTrue(st["account"])
+        m, = st["markets"]
+        self.assertEqual((m["bid"], m["ask"], m["fair"], m["pos"], m["reduce_only"]), (0.4, 0.42, 0.41, 20.0, False))
+        self.assertGreater(st["use"]["budget"], 0)
+        with open(os.path.join(bot.dir, "earnings.json"), encoding="utf-8") as f:
+            days = json.load(f)["days"]
+        self.assertEqual(sum(days["2026-12-30"].values()), 1.25)
+
+
+class TestTradeTape(unittest.TestCase):
+    def trade(self, i, ts, state="TRADE_STATE_NEW"):
+        return {"id": i, "createTime": iso(ts), "state": state}
+
+    def client(self, rows, size=2):
+        self.pages = 0
+
+        def trades(limit=100, cursor=None, **kw):
+            at = int(cursor or 0)
+            self.pages += 1
+            return {"activities": [{"trade": t} for t in rows[at:at + size]],
+                    "nextCursor": str(at + size) if at + size < len(rows) else "", "eof": at + size >= len(rows)}
+        return mock.Mock(trades=trades)
+
+    def test_pages_until_something_known(self):
+        now = time.time()
+        rows = [self.trade(str(i), now - i) for i in range(9)]
+        tape = pl.TradeTape(now - 100, pm.parse_ts, ["4"])
+        self.assertEqual([t["id"] for t in tape.read(self.client(rows))], ["5", "3", "2", "1", "0"])   # 5: listed late
+        self.assertEqual(self.pages, 3)
+
+    def test_older_than_the_start_and_dead_rows(self):
+        now = time.time()
+        rows = [self.trade("a", now), self.trade("b", now - 1, "TRADE_STATE_BUSTED"), self.trade("c", now - 60)]
+        self.assertEqual([t["id"] for t in pl.TradeTape(now - 30, pm.parse_ts).read(self.client(rows, 10))], ["a"])
+
+    def test_an_unclaimed_row_is_kept_for_a_while(self):
+        now = time.time()
+        tape = pl.TradeTape(now - 3600, pm.parse_ts)
+        t = self.trade("a", now - 60)
+        tape.done(t, False, now)
+        self.assertEqual(len(tape.read(self.client([t]))), 1)
+        tape.done(t, False, now + 700)
+        self.assertEqual(tape.read(self.client([t])), [])
+
+
+class TestReconciler(unittest.TestCase):
+    def test_either_order_counts_once(self):
+        r = pl.Reconciler({"a": 10.0})
+        self.assertEqual((r.trade("a", 5.0), r.position("a", 15.0)), (5.0, 0.0))
+        self.assertEqual((r.position("a", 5.0), r.trade("a", -10.0)), (-10.0, 0.0))
+
+    def test_opposite_moves_are_not_the_same_fill(self):
+        r = pl.Reconciler({})
+        r.trade("a", 5.0)                                   # bought, not in the position yet
+        self.assertEqual(r.position("a", -3.0), -3.0)       # a sale, no row yet
+
+
+if __name__ == "__main__":
+    unittest.main()

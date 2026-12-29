@@ -86,6 +86,17 @@ class TestSlugs(unittest.TestCase):
             self.assertEqual(pf.groups(slug, title), ["party:2028"])
 
 
+    def test_events_and_directions(self):
+        self.assertEqual(pf.event_of(SKI), "skistc-vail-2027-01-15")
+        self.assertEqual(pf.event_of("pvwc-usp-tx-2028-11-07-rep"), "KXPRESSTATE-TX-28")
+        self.assertEqual(pf.event_of("cbbc-duke-unc"), "cbbc-duke-unc")
+        self.assertEqual([pf.exclusive(s) for s in (SKI, "cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct",
+                                                    "rdc-usfed-fomc-2027-01-27-cut50", "ewc-usp-2028-11-07-jdvan",
+                                                    "pvwc-usp-tx-2028-11-07-dem")], [False, False, True, True, True])
+        self.assertEqual([pf.direction(s) for s in (SKI, "pvwc-usp-tx-2028-11-07-rep",
+                                                    "ewc-usp-party-2028-11-07-dem")], [1, -1, 1])
+
+
 class TestClock(unittest.TestCase):
     def test_ski_leaves_before_its_date(self):
         self.assertIsNone(pf.standing_aside("skistc-vail-2026-12-31-60in", MON))
@@ -96,6 +107,12 @@ class TestClock(unittest.TestCase):
         self.assertIsNone(pf.standing_aside(slug, datetime(2027, 1, 13, 4, 59, tzinfo=timezone.utc)))
         self.assertIn("today", pf.standing_aside(slug, datetime(2027, 1, 13, 5, 1, tzinfo=timezone.utc)))
         self.assertIn("passed", pf.standing_aside(slug, datetime(2027, 1, 15, tzinfo=timezone.utc)))
+
+    def test_an_election_leaves_a_week_before(self):
+        slug = "ewc-pres-fra-2027-04-11-jorbar"
+        self.assertIsNone(pf.standing_aside(slug, datetime(2027, 4, 4, 15, tzinfo=timezone.utc)))
+        self.assertIn("this week", pf.standing_aside(slug, datetime(2027, 4, 5, 15, tzinfo=timezone.utc)))
+        self.assertIsNone(pf.standing_aside("enwc-uspres-nom-dem-2028-jonoss", MON))       # no date in it
 
     def test_kalshis_closure_stops_twins_only(self):
         thu = datetime(2026, 12, 31, 9, 0, tzinfo=timezone.utc)         # Thursday 04:00 ET
@@ -173,6 +190,50 @@ class TestTwins(unittest.TestCase):
         def down(path, params):
             raise OSError("down")
         self.assertEqual(pf.twin_fairs({dem: ""}, 1000.0, down), ({}, {}))
+
+
+def snow(series, k, bid, ask, size=100, day="01APR27", **kw):
+    return kalshi(f"{series}-{day}-{k}", bid, ask, size, event_ticker=f"{series}-{day}",
+                  strike_type="greater", floor_strike=k, **kw)
+
+
+class TestSnowLimits(unittest.TestCase):
+    MAR31 = "skistc-stratton-2027-03-31-"
+
+    def limits(self, markets, *slugs):
+        calls = []
+
+        def get(path, params):
+            calls.append(params["series_ticker"])
+            return {"markets": markets}
+        return pf.snow_limits(slugs, get), calls
+
+    def test_kalshis_ladder_holds_both_sides_back(self):
+        s = "KXSTRATTONSNOW"
+        rows = [snow(s, 80, 0.69, 0.86), snow(s, 100, 0.41, 0.49), snow(s, 120, 0.24, 0.34)]
+        got, calls = self.limits(rows, self.MAR31 + "100in", self.MAR31 + "110in", self.MAR31 + "60in",
+                                 "skistc-stratton-2027-01-31-100in", "skistc-vail-2027-03-31-100in")
+        self.assertEqual(calls, [s])                                  # Kalshi has no Vail
+        self.assertEqual(got, {self.MAR31 + "100in": (0.49, 0.41), self.MAR31 + "110in": (0.49, 0.24),
+                               self.MAR31 + "60in": (None, 0.69)})    # January's date has no match
+
+    def test_thin_empty_and_closed_quotes_are_no_limit(self):
+        s = "KXSTRATTONSNOW"
+        rows = [snow(s, 100, 0.41, 0.49, size=3), snow(s, 90, 0, 1.0), snow(s, 95, 0.5, 0.52, status="finalized")]
+        self.assertEqual(self.limits(rows, self.MAR31 + "100in")[0], {self.MAR31 + "100in": (None, None)})
+
+    def test_a_failed_read_says_nothing(self):
+        def down(path, params):
+            raise OSError("down")
+        self.assertEqual(pf.snow_limits([self.MAR31 + "100in"], down), {})
+
+    def test_the_edge_takes_the_tighter_of_the_two(self):
+        f = pf.Fair(0.50, 0.04, "ski", "E", 0.0, 0.0, "", 0.49, 0.41)
+        self.assertEqual((f.edge("bid"), f.edge("ask")), (0.49, 0.50))
+        f = pf.Fair(0.40, 0.04, "ski", "E", 0.0, 0.0, "", 0.49, 0.41)
+        self.assertEqual((f.edge("bid"), f.edge("ask")), (0.40, 0.41))
+        f = pf.Fair(0.40, 0.03, "twin", "E", 0.0, 0.01)
+        self.assertEqual((round(f.edge("bid"), 9), round(f.edge("ask"), 9)), (0.41, 0.39))
 
 
 class TestSki(unittest.TestCase):
@@ -284,6 +345,53 @@ class TestFairBook(unittest.TestCase):
         self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.50, 0.60)]
         self.book.refresh_twins()
         self.assertNotIn(dem, self.book._twin)
+
+    def test_a_jump_on_kalshi_pauses_the_event(self):
+        dem = "ewc-usp-party-2028-11-07-dem"
+        self.book.set_markets({dem: ""})
+        self.book.refresh_twins()
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.58, 0.60)]
+        self.book.refresh_twins()
+        self.assertAlmostEqual(self.book._twin[dem].p, 0.59)
+        now = self.book._twin[dem].ts
+        noon = lambda s: datetime.fromtimestamp(now + s, timezone.utc)
+        if not pf.kalshi_closed(noon(0)):
+            self.assertIn("jumped", self.book.why(dem, noon(1)))
+            self.book._twin[dem] = pf.Fair(0.59, 0.03, "twin", "KXPRESPARTY-2028", now + 301)
+            self.assertIsNotNone(self.book.get(dem, noon(301)))
+
+    def test_a_small_move_or_an_old_read_is_no_jump(self):
+        dem = "ewc-usp-party-2028-11-07-dem"
+        self.book.set_markets({dem: ""})
+        self.book.refresh_twins()
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.57, 0.58)]
+        self.book.refresh_twins()
+        self.book._mids[dem] = (0.30, self.book._mids[dem][1] - pf.TWIN_MAX_AGE_S - 1)
+        self.book.refresh_twins()
+        self.assertEqual(self.book._jump, {})
+
+    def test_a_stop_takes_the_fair_away(self):
+        class Stops:
+            def why(self, slug, ticker, now):
+                return "stopped by hand on Kalshi" if ticker == "KXPRESPARTY-2028-D" else ""
+        dem = "ewc-usp-party-2028-11-07-dem"
+        self.book.stops = Stops()
+        self.book.set_markets({dem: ""})
+        self.book.refresh_twins()
+        at = datetime.fromtimestamp(self.book._twin[dem].ts, timezone.utc)
+        if not pf.kalshi_closed(at):
+            self.assertIn("by hand", self.book.why(dem, at))
+
+    def test_ski_quotes_carry_kalshis_limit_while_it_is_fresh(self):
+        slug = "skistc-stratton-2097-03-31-100in"
+        self.markets[:] = [snow("KXSTRATTONSNOW", 100, 0.41, 0.49, day="01APR97")]
+        self.book.set_markets({slug: ""})
+        self.book._ski[slug] = pf.Fair(0.6, 0.04, "ski", "e", datetime.now(timezone.utc).timestamp())
+        self.assertIsNone(self.book.get(slug).max_bid)
+        self.book.refresh()                     # what the first ranking calls: the limits come with it
+        self.assertEqual((self.book.get(slug).max_bid, self.book.get(slug).min_ask), (0.49, 0.41))
+        self.book._limits[slug] = (self.book._limits[slug][0] - pf.LIMIT_MAX_AGE_S - 5, (0.49, 0.41))
+        self.assertIsNone(self.book.get(slug).max_bid)
 
     def test_ski_file(self):
         aspen = f"skistc-aspen-{self.day}-90in"

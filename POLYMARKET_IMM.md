@@ -1,24 +1,33 @@
 # Polymarket US incentive market maker (`polymarket_imm.py`)
 
 The Kalshi IMM's strategy (INCENTIVE_MM_STRATEGY.md) pointed at Polymarket US's
-Liquidity Incentive Program. Built 2026-10-04. **Paper by default; live is Jack's call.**
+Liquidity Incentive Program. Built 2026-10-04. **The fair test trades real money since
+2026-12-29** (Jack: "Start live"); every other way of running it is paper by default.
 
-Two runs so far:
+**To turn it off:** an empty file named `HALT` in `run-logs\polymarket-imm\`. Every order is
+cancelled at the next pass, normally within 20 seconds. What it already bought stays. If the
+bot or the PC dies, its orders expire within 15 minutes.
+
+The runs so far:
 - **October 2026 pilot (live, 10/04 to 10/18).** Joined whatever touch it found, with no
   opinion of its own. The credits came in well under the model, and the fills cost about as
   much as they paid. It ended without a clean stop: its last status still listed resting orders.
-- **The fair test (paper, from 2026-12-28).** Quotes only where something outside Polymarket
-  is watching the market: Kalshi's book, or the weather. See "The fair test" below.
+- **The fair test (paper 2026-12-28/29, live from 2026-12-29).** Quotes only where something
+  outside Polymarket is watching the market: Kalshi's book, or the weather. See "The fair
+  test" and "Live" below.
 
 | File | What |
 |---|---|
 | `polymarket_us_client.py` | Signed REST client (Ed25519). Reads go to the signed host: the public gateway is Cloudflare-throttled (429 after ~5 requests). |
 | `polymarket_imm.py` | The bot: universe, scoring, selection, quoting, paper fills, risk, logs. |
 | `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
-| `polymarket_imm_eval.py` | Scores a run by program. `--fair-test` prints the test's days against its pass bar. |
-| `test_polymarket_imm.py`, `test_polymarket_fair.py`, `test_polymarket_imm_eval.py` | `python -m unittest <name>`. Scoring examples from the docs, Max Spread, quoting, paper fills, P&L, signing; which market gets which fair and when it goes away; the pass check. |
+| `polymarket_risk.py` | Kalshi's risk controls for the fair test: what a fill, a sweep, the tape or a loss stops, and for how long. |
+| `polymarket_live.py` | What Polymarket says happened to our orders: our fills from its trade list, checked against its position list. |
+| `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop or passes a limit. |
+| `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
+| `test_polymarket_{imm,fair,risk,live,watch,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
-| `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test": the paper run, at logon plus a 15-minute watchdog. |
+| `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
 
 Credentials: `%USERPROFILE%\.polymarket_us\credentials.json` (`key_id`, `secret_key`),
 or the `POLYMARKET_US_KEY_ID` / `POLYMARKET_US_SECRET_KEY` env vars. **Never in this
@@ -35,18 +44,23 @@ python polymarket_imm.py --preflight   # validate the orders --live would send (
 python polymarket_imm.py --live        # REAL orders (--budget / --max-markets / --periods override env)
 python polymarket_imm.py --cancel-all  # cancel every open order the bot journaled
 python polymarket_imm.py --earnings 7  # rewards Polymarket actually credited
-python polymarket_imm.py --fair-test           # the fair test, paper (the task runs this)
-python polymarket_imm.py --fair-test --scan    # what it would quote now
-python polymarket_imm_eval.py --fair-test      # PASS / FAIL / RUNNING, day by day
+python polymarket_imm.py --fair-test --live       # the fair test, REAL orders (the task runs this)
+python polymarket_imm.py --fair-test --preflight  # check the orders it would send (nothing placed)
+python polymarket_imm.py --fair-test --scan       # what it would quote now
+python polymarket_imm_eval.py --fair-test --live  # PASS / FAIL / RUNNING, day by day
+python polymarket_watch.py --dry                  # what the alert would say now
 ```
 
-Logs: `run-logs\polymarket-imm\{paper,live}\`. Files there:
+Logs: `run-logs\polymarket-imm\{paper,live}\`, the fair test's in `...\fair-test\{paper,live}\`. Files there:
 - `status.json`: heartbeat, markets, orders, positions, estimated accrual.
 - `cycle_*.jsonl`: per market per cycle: touch, depth, our share, est $/day.
 - `selection_*`, `orders_*`, `fills_*`, `toxic_halts_*`, `daily_*`.
 - `order_journal.jsonl`: live order ids, used for crash cleanup.
+- `halts.json`: markets halted now.
+- Fair test only: `state.json` (what a restart picks up: our positions, the day, the stops now on), `risk_*.jsonl` (each stop as it starts), `pnl_*.jsonl` (every 5 minutes: the day's modelled rewards and trading P&L, by market), `earnings.json` (what Polymarket paid, by day and family), `watch.json`.
 
 Drop a `HALT` file in `run-logs\polymarket-imm\` to cancel everything and idle.
+Fair test only: an `UNWIND_ONLY` file in its run folder quotes only what closes a position.
 
 ## The program, as the bot models it
 
@@ -123,6 +137,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - **ski**: season snowfall by resort and date, priced by `resort_snow_fair.py` (gauge history, forecast, the last wet hour). A child process writes a pass every 20 minutes. **Its level is Polymarket's own middle** at the first dry read, followed over about a day; gauge reports and the forecast move it from there. It catches weather, not a book that was wrong from the start, and it has no fill record yet (Kalshi's resort markets never filled us). No fair while it snows or rains there and for an hour after, when the morning gauge report is late, or in the last 3 days before the date.
 - **twin**: Kalshi's middle where Kalshi lists the same question (2028 nominees and president, the 50 states' 2028 winners, three state primaries, France, the Fed, CPI, GDP, payrolls), read every minute, only while Kalshi's book is 3c wide or less with 10+ contracts on both sides. A name that does not match exactly is not quoted. The president markets differ in rules: Polymarket pays on winning the election, Kalshi on who is inaugurated.
 - **state winners** (added 2026-12-29): `pvwc-usp-<state>-2028-11-07-<dem|rep>` against `KXPRESSTATE-<STATE>-28-<D|R>`, one read of the whole series. Polymarket pays on the statewide vote, Kalshi on the most electoral votes in the state. They would part only on a tie, or if a state gave its electors to the national winner (the popular vote compact). Their tick is 0.1c, so a book sits past Kalshi's middle more often than not. Since later on 2026-12-29 a state quote may sit up to 1c past it (`STATE_SLACK`; 0 = never past it): more states and more second sides, for up to 1c a contract given away on a fill. In `status.json` and the daily rows they are the family `states`.
+- **Kalshi's price on ski** (added 2026-12-29). Where Kalshi asks the same resort for the same or an easier amount, its price is a limit on ours: a Polymarket bid never above what Kalshi's sellers ask for a snowfall at least as easy, an ask never below what its buyers bid for one at least as hard, with 10+ contracts there. It covers 6 of 17 resorts and the bot will not rank ski before it has read them.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 
 **What the fair does:**
@@ -130,34 +145,61 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - A bid never sits above the fair and an ask never below it, state winners excepted (1c, above). A side may step one tick back to respect that; further back, it is left out.
 - October's last-trade anchor is off: the fair is the better outside opinion.
 
-**What limits it:** 50 contracts a side, 100 net per market, 200 markets (a pass over their books has to fit in a poll), a dollar budget, a daily loss stop, and dollar caps per shared bet (a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release; the parties' national race, which is every state winner plus the party market). The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
+**What limits it:** 50 contracts a side, 100 net per market, 200 markets (a pass over their books has to fit in a poll), a dollar budget, a daily loss stop, a loss stop per family, and dollar caps per shared bet (an event; a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release; the parties' national race, which is every state winner plus the party market). A market's dollars are the worst case of what it holds plus the riskier side of what it rests. The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
+
+**Kalshi's risk controls** (Jack 2026-12-29: "It should have same risk controls as kalshi"; `polymarket_risk.py`, its docstring has the times):
+
+| Kalshi | Here |
+|---|---|
+| Order groups, event sweep breaker | 20 contracts or a whole order taken on one side of an event in a pass: that side of the event is out 10, then 30, then 60 minutes |
+| Correlated-group breaker | two events of one region, release or party swept the same way |
+| Candidate breaker, name unwind | a full lot on a person; net short past half the person cap = no more asks until flat |
+| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather and politics; half size against a move |
+| Tape burst, toxic fills, bait stop | 100+ contracts traded in an event in a pass; two markets picked off in an hour; an order bought out alone at a price only we held |
+| Loss halts | the day's, and one per family |
+| Hand stops, news pauses, election week | Kalshi's own files are read, so a stop there stops the same market here; `market_stop.json` in the run folder adds to them |
+| Limits audit | `polymarket_watch.py`, from Polymarket's own order list |
+
+Not carried over: exchange-side order groups (Polymarket has none), so a sweep is seen at the next pass and not inside it; the national flow stand-down (its tape has no side); mention live events (no such markets quoted); low-risk mode.
 
 **Kept across restarts:** positions, accruals, the day's totals (`state.json`) and market names (`markets.json`). One process at a time.
 
-**The pass bar**, fixed before the run in the same `test.json` (`pass`), read by `polymarket_imm_eval.py --fair-test`:
-- 7 full ET days (up and allowed to quote 85% of the day) and at least 50 paper fills;
-- modelled rewards a full day at or above the dollar bar;
-- trading loss, marked to market, at most half of modelled rewards, every day counted;
+**The pass bar**, fixed before the run in the same `test.json` (`pass`), read by `polymarket_imm_eval.py --fair-test --live`:
+- 7 full ET days (up and allowed to quote 85% of the day), at least 50 fills, and 7 days Polymarket has paid;
+- rewards a full day at or above the dollar bar: what was paid once it is listed, the model until then;
+- at least half of the model paid, over the days that are paid;
+- trading loss, marked to market, at most half of those rewards, every day counted;
 - the daily loss stop never hit.
 - If a rule changes mid-run, set `scored_from` to the first ET day under the new rule.
 
-A pass opens the question of real money; it does not start it. Real orders need Jack's go, the deposit, and `"live": true` in `test.json`; without that line `--fair-test --live` refuses. Paper cannot show rivals reacting to our size, or how much of the model Polymarket credits.
+A pass opens the question of more money; it does not add any. `--fair-test --live` refuses without `"live": true` in `test.json`.
+
+## Live
+
+- **Our fills are the trades that carry our order ids.** The account also holds October's leftovers and Jack trades it by hand, so its cash and net positions are not the bot's to score: P&L starts at 0 and counts only the bot's own fills. A position that moved without a trade row stops new orders on that side at once; a gap still open after 10 minutes halts the market 4 hours and emails.
+- **Orders** are post-only with a 15-minute expiry, renewed before it. The fair test never falls back to orders without an expiry. Ten refusals in a row stop placing for 5 minutes.
+- **An order whose answer was lost** is looked for in the exchange's list, and taken on or cancelled.
+- **An order the list leaves out** still counts as resting until Polymarket says it is filled, cancelled, refused or expired, or its 15 minutes are over.
+- **A mark needs real size on both sides, 10c or closer.** Otherwise the last mark stays, moved only as far as the side that is left says, so an emptied book cannot fake a loss.
+- **The loss stop and our positions are on disk** before anything else happens; the bot does not start on a `state.json` it cannot read.
+- **A pass that hangs 10 minutes** ends the process; the task starts it again.
+- **Paper and live keep separate folders and share one task**, so they never run together.
 
 **Left out on purpose:** the weather bot (`polymarket_wx.py`) stays untracked, because a key sits in its source.
 
-## Go-live checklist
+## Go-live checklist (any other run)
 
 1. **Deposit cash.** It shows as "available soon": tradable, not yet withdrawable.
 2. **Read a paper run.** Check `status.json` and `fills_*`: est accrual against paper P&L.
 3. **Preflight, then micro-probe.** `--preflight` must show 0 FAIL (10/4: 13/13 validated: bids BUY_LONG -> ORDER_SIDE_BUY, asks BUY_SHORT -> ORDER_SIDE_SELL at the YES price, GTD accepted). Then run `--live` with the defaults (~$200) through one *paid* period. Then compare `--earnings` against the bot's `est_rewards_*`. That ratio validates the pool-split assumption, so don't scale before you have it.
 4. **First live minutes:**
-   - Watch `orders_*` for rejects. The GTD format, intents and post-only crosses are unverified, because Retail has no sandbox.
+   - Watch `orders_*` for rejects.
    - Confirm a resting order shows on the app.
 5. **Thursdays 6–8am ET** is maintenance. The exchange cancels every order and returns 503. The bot clears its book, retries each minute and re-quotes when the exchange is back. It does not count as time up.
 
 ## Known gaps / unverified
 - **Pool split** across an event's markets: even split assumed, by `question` in the fair test (see above).
 - **Ask-side orders** use `BUY_SHORT` at the YES price (or `SELL_LONG` when long), and bid-side orders use `BUY_LONG` (or `SELL_SHORT`). Netting of YES vs NO inventory is assumed from the docs ("NO is synthetic").
-- **Live fill detection** uses net-position deltas (the trade activity record has no side field), and the fill price is assumed to be our resting price.
+- **Live fill detection outside the fair test** still uses net-position deltas at our resting price. The trade record does carry the side, order id and price, and the fair test reads them.
 - **Order books are polled over REST**, not streamed. The WebSocket market channel (100 markets/subscription) would cut latency.
 - **Regulatory risk:** the CFTC 8/12 advisory and a reported probe of incentive programs (memory: polymarket-incentives-and-cftc-probe).
