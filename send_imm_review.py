@@ -831,7 +831,7 @@ def flag_rows(ctx: dict) -> List[dict]:
 
 
 def render_flags(ctx: dict, fallback: bool = False) -> str:
-    rows = flag_rows(ctx)
+    rows = _not_losses(flag_rows(ctx))
     if not rows:
         return ""
     missed = [r for r in rows if not r["today"]]
@@ -859,7 +859,7 @@ def render_flags(ctx: dict, fallback: bool = False) -> str:
 
 
 def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
-    rows = flag_rows(ctx)
+    rows = _not_losses(flag_rows(ctx))
     if not rows:
         return []
     L = ["", f"FLAGGED BY RULE ({len(rows)})"]
@@ -868,6 +868,98 @@ def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
                                                         (f"{r['held']} open, not re-raised" if r["held"]
                                                          else "NOT RAISED by the review"))
         L.append(f"- [{r['sev']}] {r['title']} ({st})")
+    return L
+
+
+# ---------------------------------------------------------------------------
+# losses investigated (evidence section 3d; Jack 2026-12-29)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-29: "each large loss or consistent pattern of losses should be
+# picked up and investigated on daily review email, with a proposed suggestion
+# if needed. exactly like what you did here". The collector finds them by rule
+# (section 3d: a market's day marked against us at the outside book, a round
+# trip that lost, a series where they repeat) and flags each; this block shows
+# every one with what the review found and what it suggests, and marks the
+# ones it did not investigate. IMM_REVIEW_EMAIL_LOSSES=0 puts them back in the
+# flags block as plain lines.
+
+LOSSES_ON = os.environ.get("IMM_REVIEW_EMAIL_LOSSES", "1") != "0"
+
+
+def _is_loss(r: dict) -> bool:
+    return LOSSES_ON and r.get("kind") == "loss" and str(r.get("fp") or "").startswith("loss")
+
+
+def _not_losses(rows: List[dict]) -> List[dict]:
+    return [r for r in rows if not _is_loss(r)]
+
+
+def loss_rows(ctx: dict) -> List[dict]:
+    """Each loss flag with the finding filed under it today: what happened
+    (the finding's email "why") and the suggestion (its "fix" and "value")."""
+    today = {r.get("fp"): r for r in ctx.get("rows") or [] if r.get("fp")}
+    out = []
+    for r in flag_rows(ctx):
+        if not _is_loss(r):
+            continue
+        f = today.get(r["fp"]) or {}
+        out.append({**r, "why": f.get("why") or "", "fix": f.get("fix") or "", "value": f.get("value") or ""})
+    return out
+
+
+def _loss_state(r: dict, fallback: bool) -> Tuple[str, str]:
+    """(plain words, colour name) for a loss the review did not file today."""
+    if fallback:
+        return "the analysis did not run", "muted"
+    if r["held"]:
+        return f"{r['held']} open, not re-raised today", "amber"
+    return "NOT INVESTIGATED by the review", "red"
+
+
+def render_losses(ctx: dict, fallback: bool = False) -> str:
+    rows = loss_rows(ctx)
+    if not rows:
+        return ""
+    lines = []
+    for r in rows:
+        head = f'{_sev(r["sev"])} <b>{esc(r["title"])}</b>'
+        if r["today"]:
+            head += " " + (id_chip(r["id"]) if r["id"] else "")
+            body = (f'<div style="margin:2px 0 0 4px"><span style="color:{MUTED}">What happened:</span> '
+                    f'{inline(r["why"]) if r["why"] else "(the finding gives no summary)"}</div>'
+                    f'<div style="margin:2px 0 0 4px"><span style="color:{MUTED}">Suggestion:</span> '
+                    + (inline(r["fix"]) if r["fix"] else "no change proposed")
+                    + (f' <span style="color:{MUTED}">({esc(r["value"])})</span>' if r["value"] else "") + '</div>')
+        else:
+            words, col = _loss_state(r, fallback)
+            colour = {"muted": MUTED, "amber": AMBER, "red": RED}[col]
+            body = f'<div style="margin:2px 0 0 4px"><b style="color:{colour}">{esc(words)}</b></div>'
+        lines.append(f'<div style="padding:6px 0;border-top:1px solid {LINE}">{head}{body}</div>')
+    missed = [r for r in rows if not r["today"] and not r["held"]]
+    head = (f'<div style="font-size:13px;color:{MUTED};margin-bottom:4px">Found by rule on trading alone, market by '
+            f'market, rewards not netted: a market whose day is marked against us at the outside book, a round trip '
+            f'that lost, or a series where they repeat. Each one is investigated; the suggestion waits for your '
+            f'yes.</div>')
+    tail = ""
+    if missed and not fallback:
+        tail = (f'<div style="margin-top:6px;font-size:13px;color:{RED}">{len(missed)} of {len(rows)} not '
+                f'investigated today: each is a miss of the review itself.</div>')
+    return _h2("Losses investigated", len(rows)) + _card(head + "".join(lines) + tail,
+                                                         RED if (missed and not fallback) else AMBER)
+
+
+def loss_text(ctx: dict, fallback: bool = False) -> List[str]:
+    rows = loss_rows(ctx)
+    if not rows:
+        return []
+    L = ["", f"LOSSES INVESTIGATED ({len(rows)})"]
+    for r in rows:
+        if r["today"]:
+            L.append(f"- [{r['sev']}] {r['title']} ({r['id'] or 'raised'})")
+            L.append(f"  What happened: {r['why'] or '(the finding gives no summary)'}")
+            L.append(f"  Suggestion: {r['fix'] or 'no change proposed'}" + (f" ({r['value']})" if r["value"] else ""))
+        else:
+            L.append(f"- [{r['sev']}] {r['title']} ({_loss_state(r, fallback)[0]})")
     return L
 
 
@@ -2513,6 +2605,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(render_fold_note(ctx))              # THE BUDGET: what this page left to the attachments
         a(render_waitlist(ctx))               # deterministic: the ledger's and the cheap-side series
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
+        a(render_losses(ctx, fallback=True))  # deterministic: the loss cases, uninvestigated
         a(render_northstar(ctx, fallback=True))   # deterministic: the firm against its milestone (section 0b)
         a(render_cheap(ctx))          # deterministic: the cheap-side series for your OK (section 6d)
         a(render_next7(ctx))          # deterministic: what settles, ends and comes due (section 1d)
@@ -2528,6 +2621,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(render_waitlist(ctx))
         # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
         a(render_flags(ctx))
+        # 1b'. each large loss and each pattern of losses, with what the review found and suggests
+        # (Jack 2026-12-29)
+        a(render_losses(ctx))
         # 1c. the north star: the firm against its milestone, the gap and the day's steps (Jack 2026-12-06:
         # "the daily review should be the place that you holistically review the gap")
         a(render_northstar(ctx))
@@ -2714,6 +2810,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
         L += waitlist_text(ctx)
         L += flag_text(ctx, fallback=True)
+        L += loss_text(ctx, fallback=True)
         L += northstar_text(ctx, fallback=True)
         L += cheap_text(ctx)
         L += next7_text(ctx)
@@ -2723,6 +2820,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
             L.append(ctx["verdict"])
         L += waitlist_text(ctx)
         L += flag_text(ctx)
+        L += loss_text(ctx)
         L += northstar_text(ctx)
         L += ["", f"{cards_title(ctx).upper()} ({len(ctx['decisions'])})"]
         for i, r in enumerate(ctx["decisions"], 1):
