@@ -753,6 +753,40 @@ class TestPeriodModel(unittest.TestCase):
         self.assertIsNotNone(sim["fc_today"])                        # Oct 30's rest
         self.assertAlmostEqual(sum(sim["totals"]) / 4000, 3.0, delta=0.3)
 
+    def test_forecast_days_are_drawn_as_draw_day_draws_them(self):
+        """simulate_period takes each forecast day's chance and scale once;
+        its totals stay those of one rm._draw_day call a day a sample."""
+        import math
+        import random
+        key = self._station()
+        hist = {f"{y}-10-{d:02d}": 0.01 * d * (y - 2020) for y in (2023, 2024, 2025)
+                for d in range(1, 32)}
+        fc = {f"2026-10-{d:02d}": {"qpf_in": q, "pop": p, "complete": True}
+              for d, q, p in ((25, 0.4, 0.6), (26, 0.0, 0.0), (27, 0.001, 0.02),
+                              (28, 1.5, 1.0), (29, 0.2, 0.3))}
+        now = datetime(2026, 10, 25, 18, 0, tzinfo=timezone.utc)
+        with mock.patch.object(rm, "fetch_forecast_days", return_value=fc),                 mock.patch.object(rm, "FORECAST_WEIGHT", 0.7):
+            sim = rmf.simulate_period(key, self.D("2026-10-01"), self.D("2026-10-31"), now,
+                                      n_samples=3000, rng=random.Random(5), hist=hist,
+                                      kernel_sigma=0.0)
+            rng, want = random.Random(5), []
+            days = [self.D("2026-10-26") + timedelta(days=i) for i in range(6)]
+            segs = rmf.period_segments(hist, days)
+            for _ in range(3000):
+                regime = math.exp(rng.gauss(0.0, rm.REGIME_SIGMA))
+                total = rm._draw_day(fc["2026-10-25"], regime, rng)
+                seg = segs[rng.randrange(len(segs))]
+                past = seg[4] + seg[5]                       # Oct 30 and 31: no forecast
+                for i in range(4):
+                    if rng.random() < 0.7:
+                        total += rm._draw_day(fc[days[i].isoformat()], regime, rng)
+                    else:
+                        past += seg[i]
+                want.append(total + past)
+        self.assertEqual(sim["horizon_days"], 4)
+        for a, b in zip(sim["totals"], sorted(want)):
+            self.assertAlmostEqual(a, b, places=9)
+
     def test_period_fair_end_to_end(self):
         info = {"series": "KXRAINNAPAM", "code": "APC", "start": "2026-10-01",
                 "end": "2026-10-31", "last_wet_at": None,

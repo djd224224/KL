@@ -16,6 +16,7 @@ import rain_monthly as rm
 import rain_monthly_fair as rmf
 import snow_monthly_fair as smf
 
+NBM_ROWS = smf.nbm_rows                                        # setUpModule stands it down
 NOW = datetime(2026, 10, 4, 22, 0, tzinfo=timezone.utc)
 DEC = datetime(2026, 12, 10, 18, 0, tzinfo=timezone.utc)       # 12:00 CST
 RULES = ("If the total snowfall in {place} in {month} 2026 is strictly greater "
@@ -26,6 +27,13 @@ def market(ev, k, place="Chicago (O'Hare)", month="December"):
     return {"event_ticker": ev, "ticker": f"{ev}-{k}", "floor_strike": k,
             "strike_type": "greater",
             "rules_primary": RULES.format(place=place, month=month, k=k)}
+
+
+def setUpModule():
+    """No test reads the blend from the IEM or from the live cache."""
+    p = mock.patch.object(smf, "nbm_rows", return_value=[])
+    p.start()
+    unittest.addModuleCleanup(p.stop)
 
 
 class TestStations(unittest.TestCase):
@@ -169,7 +177,8 @@ class TestFair(unittest.TestCase):
             return {"h": 1}
 
         def sim(key, s, e, now, n_samples=None, rng=None, hist=None, element=None,
-                kernel_sigma=None):
+                kernel_sigma=None, extra_fc=None):
+            self.assertEqual(extra_fc, {})                       # December is out of reach
             seen["sim"] = (key, s.isoformat(), e.isoformat(), hist, element, kernel_sigma)
             return {"totals": [0.0, 1.0, 3.0, 5.0], "horizon_days": 0, "n_segments": 46}
         with mock.patch.object(rmf, "period_history", side_effect=hist), \
@@ -224,6 +233,161 @@ class TestFair(unittest.TestCase):
         self.assertEqual(sorted({round(t, 6) for t in sim["totals"]}), [4.0, 10.0])
 
 
+def blend(run, windows):
+    """NBE rows: a run and its 12-hour windows [(end, s12 tenths, p12 %)]."""
+    return [{"runtime_utc": run.strftime("%Y-%m-%dT%H:%M:%S.000"),
+             "ftime_utc": e.strftime("%Y-%m-%dT%H:%M:%S.000"), "s12": s_, "p12": p}
+            for e, s_, p in windows]
+
+
+class TestBlend(unittest.TestCase):
+    """NOAA's blend on the days the NWS grid does not reach (Jack 2026-12-28)."""
+    RUN = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    ORD = smf.SNOW_STATIONS["ORD"]
+    INFO = TestFair.INFO
+
+    def rows(self, n=20, **by_end):
+        """The run's n windows, 1.2" at 60% each unless `by_end` ("d13h12") says."""
+        out = []
+        for i in range(n):
+            e = self.RUN + timedelta(hours=24 + 12 * i)
+            out.append((e, *by_end.get(e.strftime("d%dh%H"), (12, 60))))
+        return blend(self.RUN, out)
+
+    def test_whole_local_days_in_inches(self):
+        d, run = smf.nbm_days(self.ORD, DEC, self.rows(d13h12=(0, 90), d14h00=(24, 30)))
+        self.assertEqual(run, "2026-12-10T12:00:00+00:00")
+        # the first window begins 00Z on the 11th, 18:00 CST on the 10th: the 11th
+        # is whole; the last ends 12Z on the 20th, 06:00 CST: the 20th is not
+        self.assertEqual(sorted(d), [f"2026-12-{k}" for k in range(11, 20)])
+        self.assertAlmostEqual(d["2026-12-11"]["qpf_in"], 2.4)
+        # the 13th CST, 06Z on the 13th to 06Z on the 14th: 6 hours of the window
+        # to 12Z (0"), all of the one to 00Z on the 14th (2.4"), 6 hours of the
+        # next (1.2")
+        self.assertAlmostEqual(d["2026-12-13"]["qpf_in"], 2.4 + 0.6)
+        self.assertEqual((d["2026-12-13"]["pop"], d["2026-12-13"]["complete"]), (0.9, True))
+
+    def test_missing_windows_leave_their_days_out(self):
+        for bad in ((-99, 40), (None, 40), ("", 40), (5, None), (5, -99)):
+            d, _ = smf.nbm_days(self.ORD, DEC, self.rows(d14h00=bad))
+            self.assertNotIn("2026-12-13", d, bad)
+            self.assertIn("2026-12-14", d, bad)
+            self.assertTrue(all(v["qpf_in"] >= 0 for v in d.values()))
+
+    def test_an_old_run_no_run_and_the_days_knob(self):
+        late = self.RUN + timedelta(hours=smf.NBM_MAX_AGE_H + 1)
+        self.assertEqual(smf.nbm_days(self.ORD, late, self.rows()),
+                         ({}, "2026-12-10T12:00:00+00:00"))
+        self.assertEqual(smf.nbm_days(self.ORD, DEC, []), ({}, None))
+        with mock.patch.object(smf, "NBM_DAYS", 3):
+            self.assertEqual(sorted(smf.nbm_days(self.ORD, DEC, self.rows())[0]),
+                             ["2026-12-11", "2026-12-12", "2026-12-13"])
+        # rows of an earlier run in the same answer are not this run's
+        old = [dict(r, runtime_utc="2026-12-10T00:00:00.000", s12=500) for r in self.rows()]
+        self.assertEqual(smf.nbm_days(self.ORD, DEC, old + self.rows()),
+                         smf.nbm_days(self.ORD, DEC, self.rows()))
+
+    def test_snow_with_next_to_no_chance_reads_the_grids_floor(self):
+        d, _ = smf.nbm_days(self.ORD, DEC, self.rows(d13h12=(1, 0), d14h00=(1, 5), d14h12=(0, 0)))
+        self.assertEqual(d["2026-12-13"]["pop"], 0.2)
+
+    def test_the_short_day_of_the_spring_clock_change_is_whole(self):
+        run = datetime(2027, 3, 12, 12, 0, tzinfo=timezone.utc)
+        rows = blend(run, [(run + timedelta(hours=24 + 12 * i), 1, 50) for i in range(8)])
+        d, _ = smf.nbm_days(self.ORD, run + timedelta(hours=6), rows)
+        self.assertEqual(d["2027-03-14"]["hours"], 23)
+
+    def _event(self, now, rows, **kw):
+        with mock.patch.object(rmf, "period_history", return_value={}), \
+                mock.patch.object(smf, "nbm_rows", return_value=rows) as rd, \
+                mock.patch.object(smf, "snow_to_date", return_value={
+                    "mtd": 0.0, "cli_date": None, "cli_issued": None, "stale": False,
+                    "why": None, "notes": []}), \
+                mock.patch.object(rmf, "simulate_period", return_value={
+                    "totals": [0.0], "horizon_days": 9, "n_segments": 46,
+                    "extra_days": 6}) as sim:
+            f = smf.event_fair("KXCHISNOWM-26DEC", self.INFO, now)
+        return f, rd, sim.call_args.kwargs["extra_fc"]
+
+    def test_the_fair_draws_them_and_says_so(self):
+        f, rd, extra = self._event(DEC, self.rows())
+        rd.assert_called_once_with("KORD", DEC)
+        self.assertEqual(sorted(extra), [f"2026-12-{k}" for k in range(11, 20)])
+        self.assertEqual((f["nbm_days"], f["nbm_run"]), (6, "2026-12-10T12:00:00+00:00"))
+
+    def test_off_and_out_of_reach_read_nothing(self):
+        with mock.patch.object(smf, "NBM_ON", False):
+            f, rd, extra = self._event(DEC, self.rows())
+        rd.assert_not_called()
+        self.assertEqual((extra, f["nbm_run"]), ({}, None))
+        f, rd, extra = self._event(datetime(2026, 11, 19, 18, 0, tzinfo=timezone.utc), self.rows())
+        rd.assert_not_called()                              # December 1 is 12 days off
+        _, rd, _ = self._event(datetime(2026, 11, 20, 18, 0, tzinfo=timezone.utc), self.rows())
+        rd.assert_called_once()                             # 11
+
+    def test_through_the_simulator_the_grid_wins_and_the_history_keeps_the_rest(self):
+        key = "SNOWORD"
+        rm.STATIONS[key] = dict(self.ORD, series="KXCHISNOWM")
+        hist = {f"{y}-12-{k:02d}": 1.0 for y in (2023, 2024, 2025) for k in range(1, 32)}
+        grid = {"2026-12-10": {"qpf_in": 0.0, "pop": 0.0, "complete": True},
+                "2026-12-11": {"qpf_in": 0.0, "pop": 0.0, "complete": True},
+                "2026-12-12": {"qpf_in": 9.0, "pop": 0.9, "complete": False}}
+
+        def sim(**kw):
+            with mock.patch.object(rm, "fetch_forecast_days", return_value=grid):
+                return rmf.simulate_period(key, datetime(2026, 12, 1).date(),
+                                           datetime(2026, 12, 31).date(), DEC, n_samples=200,
+                                           rng=random.Random(3), hist=hist,
+                                           element="snowfallAmount", kernel_sigma=0.0, **kw)
+        # the 11th by the grid, 20 days of 1" history
+        self.assertEqual({round(t, 6) for t in sim()["totals"]}, {20.0})
+        self.assertEqual(sim()["extra_days"], 0)
+        dry = {f"2026-12-{k}": {"qpf_in": 0.0, "pop": 0.0, "complete": True} for k in (12, 13)}
+        s = sim(extra_fc=dict(dry, **{
+            "2026-12-10": {"qpf_in": 50.0, "pop": 0.99, "complete": True},      # today
+            "2026-12-11": {"qpf_in": 50.0, "pop": 0.99, "complete": True},      # the grid's
+            "2026-12-14": {"qpf_in": 50.0, "pop": 0.99, "complete": False}}))   # a part day
+        self.assertEqual({round(t, 6) for t in s["totals"]}, {18.0})
+        self.assertEqual((s["horizon_days"], s["extra_days"]), (3, 2))
+        self.assertEqual(sim(extra_fc={})["totals"], sim()["totals"])
+
+
+class TestBlendRead(unittest.TestCase):
+    """nbm_rows: the read, its cache and a failed read (the module's stand-in off)."""
+
+    def setUp(self):
+        self.read = NBM_ROWS
+        for p in (mock.patch.object(rm, "CACHE_DIR", tempfile.mkdtemp(prefix="smf_nbm_")),
+                  mock.patch.dict(smf._NBM_HOLD, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_one_read_then_the_cache_then_the_last_good_one(self):
+        good = {"data": [{"runtime_utc": "a", "ftime_utc": "b", "s12": 1, "p12": 2, "tmp": 30}]}
+        want = [{"runtime_utc": "a", "ftime_utc": "b", "s12": 1, "p12": 2}]
+        with mock.patch.object(rm, "http_json", return_value=good) as get:
+            self.assertEqual(self.read("KORD", DEC), want)
+            self.assertEqual(self.read("KORD", DEC), want)
+        get.assert_called_once()
+        self.assertIn("station=KORD&model=NBE", get.call_args.args[0])
+        path = rm._cache_path("snownbm_KORD")
+        os.utime(path, (1, 1))                                    # the cache has aged out
+        for answer in ({"side_effect": RuntimeError("429")}, {"return_value": {"data": []}}):
+            smf._NBM_HOLD.clear()
+            with mock.patch.object(rm, "http_json", **answer) as get, \
+                    mock.patch.object(smf, "_log") as log:
+                self.assertEqual(self.read("KORD", DEC), want)
+                self.assertEqual(self.read("KORD", DEC + timedelta(minutes=10)), want)
+                self.assertEqual((get.call_count, log.call_count), (1, 1))     # held
+                self.read("KORD", DEC + timedelta(seconds=smf.NBM_RETRY_SECS))
+                self.assertEqual(get.call_count, 2)
+
+    def test_no_read_and_no_cache_is_no_rows(self):
+        with mock.patch.object(rm, "http_json", side_effect=RuntimeError("down")), \
+                mock.patch.object(smf, "_log"):
+            self.assertEqual(self.read("KBOS", DEC), [])
+
+
 class TestWriter(unittest.TestCase):
 
     def setUp(self):
@@ -240,6 +404,7 @@ class TestWriter(unittest.TestCase):
         return {"p": {t: 0.3 for t in info["strikes"]}, "boundary": [], "mtd": 0.0,
                 "cli_mtd": None, "cli_date": None, "cli_issued": None,
                 "stale_cli": False, "stale_why": None, "notes": [], "horizon_days": 0,
+                "nbm_days": 6, "nbm_run": "2026-12-10T12:00:00+00:00",
                 "n_segments": 46, "in_period": now.month == 12}
 
     def _read(self):
@@ -267,6 +432,8 @@ class TestWriter(unittest.TestCase):
         self.assertEqual((st["wet"], st["last_wet_at"]), (True, DEC.isoformat()))
         self.assertEqual(self.infos["KXCHISNOWM-26DEC"]["last_wet_at"], DEC.isoformat())
         self.assertEqual(self._read()["model"]["kernel_sigma"], smf.KERNEL_SIGMA)
+        self.assertEqual(self._read()["model"]["nbm_days_max"], smf.NBM_DAYS)
+        self.assertEqual((st["nbm_days"], st["nbm_run"]), (6, "2026-12-10T12:00:00+00:00"))
 
     def test_events_hourly_and_at_once_for_a_new_feed_series(self):
         calls = []

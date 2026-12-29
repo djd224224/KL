@@ -12385,3 +12385,17 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Off:** `IMM_SNAP_ELECTION_BLOCK=0` lifts the name block; the gate's hold stays.
 
 - **Tests:** test_incentive_mm `test_scores_allowed_with_safe_join_and_out_weeks_before_the_release`, `test_scores_rest_120_a_side_at_every_hour`, `TestSnapElectionBlock`; test_imm_info_risk `TestClassify.test_calling_an_election_is_held`, `test_what_the_election_call_class_leaves_open`; test_imm_family_watch `TestYourCallsWeekly.test_a_call_the_gate_now_holds_leaves_the_list`.
+
+## 2026-12-28 — Monthly snow fairs read NOAA's blended forecast, about 10 days out (Jack: "Yes", to "Add the two-week weather models to our monthly snow prices?", live "only if it beats today's version on both losses and accuracy")
+
+- **What:** the NWS grid carries snow only 3 to 7 days out, by office. The days past it now come from NOAA's National Blend of Models (station snowfall, the "NBE" text, read from the IEM), up to `NBM_DAYS` 11; about 10 whole local days in practice. The history takes the rest, as before. Drawn alone, as the grid's days are (Jack 12/15: forecast when available, no blending).
+- **Where:** `snow_monthly_fair.nbm_rows` / `nbm_days`, passed to `rain_monthly_fair.simulate_period(extra_fc=)`. The monthly rain and resort snow fairs pass nothing and are unchanged. `event_state` carries `nbm_days` and `nbm_run`.
+- **Missing data:** a window with no value (-99) drops its day; a run older than 36 h is not used; a failed read is tried again after 30 min, the last good one standing meanwhile. Without it the fair is the old one. One read a station every 3 h: the IEM returns 429 to bulk pulls, so take past runs from NOAA's `noaa-nbm-grib2-pds` bucket.
+- **MEASURED accuracy, this code:** winters 2020-21 to 2025-26, 2,958 station-months, Brier 3.6% better (95% range 0.8 to 6.5). Offices with 3-4 grid days gain 5.6%, those with 6-7 days 1.4% (range includes zero). Winter 2021-22 was 2.3% worse. Nov-Dec 2026 alone: 10.4% better, at 20 of 25 stations.
+- **Losses, 2025-26:** trades, books and outcomes MEASURED, our fills MODELLED (80 a trade, 500 net a market, 10c gate), 8 cities, 32 city-months: +$8,271 against +$4,047, a gain of $4,225 (range 5 to 8,796). Positive at all nine size, gate and price settings tried. None of it came before the 15th of the month.
+- **Limit of the test:** nobody archives the NWS grid's snow, so the NBM's own first days stood in for it, at each office's reach on 12/28.
+- **Compared:** 7 / 9 / every day gain $4,096 / $4,489 / $4,225, no measurable difference, so every day, by the 12/15 rule. The raw ECMWF and GFS two-week runs in its place: 4 to 24% less accurate in every form tried.
+- **January at landing (books of 9 pm ET 12/28):** the fair less the mid goes from +7.8c to +1.1c on 150 markets; 49 of the 51 that only bid quote both sides, 5 go out.
+- **CPU:** the refresh ran inside the bot at 15-23 s of CPU every 10 minutes, about 10 s more with the blend. `simulate_period` now takes each forecast day's chance and scale once instead of once a draw: identical totals at 25 of 25 events, 40% less.
+- **Off:** `IMM_SNOW_NBM=0`; fewer days: `IMM_SNOW_NBM_DAYS`.
+- **Tests:** test_snow_monthly_fair `TestBlend`, `TestBlendRead`, `TestWriter`; test_rain_monthly_fair `TestPeriodModel.test_forecast_days_are_drawn_as_draw_day_draws_them`.

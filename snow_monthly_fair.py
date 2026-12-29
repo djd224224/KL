@@ -31,6 +31,9 @@ The fair is the monthly rain gate's, P(month to date + rest > K), on snow:
     (KERNEL_SIGMA 0.25; zeros stay zero). Leave-one-out over 1980-2025
     Decembers at the ten stations, the listed strikes (2,688 predictions):
     Brier 0.1827 raw, 0.1823 at sigma 0.15, 0.1820 at 0.25; a coin is 0.25.
+    The days past the NWS grid's (it carries snow 3 to 7 days out, by
+    office) come from NOAA's National Blend of Models, about 10 days out
+    (nbm_days, 2026-12-28); the history takes only the days neither reaches.
   - SNOWING: while the month is open the event stands aside while it snows
     at the station (the latest observation, younger than OBS_MAX_AGE_MIN:
     SN/SG/PL/GS/UP in the present weather, or precipitation at 35F or
@@ -54,7 +57,7 @@ from replace_retry import replace_retry  # a reader holding the file (the bot, t
 import random
 import re
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 import pytz
@@ -81,6 +84,24 @@ BOUNDARY_IN = _env_float("IMM_SNOW_BOUNDARY_IN", 0.1)
 SNOW_TEMP_F = _env_float("IMM_SNOW_TEMP_F", 35.0)
 OBS_MAX_AGE_MIN = rmf.OBS_MAX_AGE_MIN
 EVENTS_TTL_SECS = rmf.EVENTS_TTL_SECS
+# THE BLEND'S DAYS (Jack 2026-12-28: "Yes", to "Add the two-week weather models
+# to our monthly snow prices?"). NOAA's National Blend of Models, station
+# snowfall in 12-hour windows out to about 10 full local days (the "NBE" text,
+# read from the IEM), fills the days the NWS grid does not reach; drawn alone,
+# as the grid's days are (Jack 2026-12-15: "use forecast when its available (11
+# days), instead of any blending"). Scored with this code on winters 2020-21 to
+# 2025-26 (2,958 station-months; the NBM's own first days stand in for the grid's,
+# which nobody archives): Brier 3.6% better (0.8 to 6.5), 10.4% on Nov-Dec 2026.
+# 2025-26 trades behind the 10c gate, our fills modelled: $4,225 better (5 to
+# 8,796), none of it before the 15th. 7, 9 or every day: no measurable difference.
+# The raw ECMWF / GFS runs in its place: 4 to 24% worse.
+# A run older than NBM_MAX_AGE_H, a day with a missing window or no read at all
+# leaves those days to the history, as before. IMM_SNOW_NBM=0 turns it off.
+NBM_ON = os.environ.get("IMM_SNOW_NBM", "1") == "1"
+NBM_DAYS = int(_env_float("IMM_SNOW_NBM_DAYS", 11))
+NBM_TTL_SECS = _env_float("IMM_SNOW_NBM_TTL_SECS", 3 * 3600)
+NBM_RETRY_SECS = _env_float("IMM_SNOW_NBM_RETRY_SECS", 1800)
+NBM_MAX_AGE_H = _env_float("IMM_SNOW_NBM_MAX_AGE_H", 36.0)
 
 # The dashboard's snowfall stations (2026-10-04), each checked live that day
 # on IEM currents ({state}_ASOS), IEM's CLI (K + code) and ACIS. "acis" only
@@ -462,6 +483,77 @@ def obs_state(spec: dict, now: datetime) -> dict:
     return {"wet": wet, "obs_time": t.isoformat(), "phour": phour, "wx": wx}
 
 
+def _read_nbm(icao: str) -> list:
+    rows = (rm.http_json(f"https://mesonet.agron.iastate.edu/api/1/mos.json"
+                         f"?station={icao}&model=NBE", tries=1) or {}).get("data") or []
+    if not rows:
+        raise RuntimeError("no rows")        # never over the last good read
+    return [{k: r.get(k) for k in ("runtime_utc", "ftime_utc", "s12", "p12")} for r in rows]
+
+
+_NBM_HOLD: Dict[str, float] = {}             # icao -> no new read before (the IEM throttles)
+
+
+def nbm_rows(icao: str, now: datetime) -> list:
+    """The station's latest NBE run, read every NBM_TTL_SECS. A failed read is
+    tried again after NBM_RETRY_SECS, the last good one standing meanwhile
+    (nbm_days drops a run too old)."""
+    key, ts = f"snownbm_{icao}", now.timestamp()
+    if ts >= _NBM_HOLD.get(icao, 0.0):
+        try:
+            return rm.cached_get_json(key, NBM_TTL_SECS, lambda: _read_nbm(icao))
+        except Exception as e:                # noqa: BLE001 - the fair goes on without it
+            _NBM_HOLD[icao] = ts + NBM_RETRY_SECS
+            _log(f"! NBM read failed for {icao} ({type(e).__name__}: {str(e)[-60:]}); "
+                 f"the last read stands")
+    try:
+        with open(rm._cache_path(key), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def nbm_days(spec: dict, now: datetime, rows: Optional[list] = None
+             ) -> Tuple[Dict[str, dict], Optional[str]]:
+    """({local ISO day: a rain_monthly.fetch_forecast_days row}, the run's time)
+    for the days after today, up to NBM_DAYS, that the station's latest run
+    covers whole: s12 is tenths of an inch over the 12 hours ending at ftime,
+    p12 the chance of precipitation in them. A window with a value missing (-99
+    in the archive) leaves its day out."""
+    rows = nbm_rows(spec["icao"], now) if rows is None else rows
+    run = max((str(r.get("runtime_utc") or "") for r in rows), default="")
+    try:
+        t0 = datetime.fromisoformat(run[:19]).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return {}, None
+    if (now - t0).total_seconds() > NBM_MAX_AGE_H * 3600:
+        return {}, t0.isoformat()
+    tz = pytz.timezone(spec["tz"])
+    agg: Dict[str, dict] = {}
+    for r in rows:
+        try:
+            snow, pop = float(r["s12"]) / 10.0, float(r["p12"]) / 100.0
+            end = datetime.fromisoformat(str(r["ftime_utc"])[:19]).replace(tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if r["runtime_utc"] != run or not 0.0 <= snow <= 60.0 or not 0.0 <= pop <= 1.0:
+            continue
+        for h in range(12):
+            d = agg.setdefault((end - timedelta(hours=h + 0.5)).astimezone(tz).date().isoformat(),
+                               {"qpf_in": 0.0, "pop": 0.0, "hours": 0})
+            d["qpf_in"] += snow / 12.0
+            d["pop"] = max(d["pop"], pop)
+            d["hours"] += 1
+    today = now.astimezone(tz).date()
+    lo, hi = today.isoformat(), (today + timedelta(days=NBM_DAYS)).isoformat()
+    out = {d: dict(v, complete=True) for d, v in agg.items()
+           if lo < d <= hi and v["hours"] >= 23}          # a DST day has 23 or 25
+    for v in out.values():
+        if v["qpf_in"] >= 0.01 and v["pop"] < 0.2:        # fetch_forecast_days' floor
+            v["pop"] = 0.2
+    return out, t0.isoformat()
+
+
 def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES,
                rng: Optional[random.Random] = None) -> Optional[dict]:
     """Per-market P(month total > K) for one event and its to-date state;
@@ -486,9 +578,13 @@ def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES
     else:
         td = snow_to_date(spec, year, month, now, info.get("last_wet_at"))
     hist = rmf.period_history(key, now, elem="snow")
+    nbm, nbm_run = {}, None
+    if NBM_ON and (start - today).days <= NBM_DAYS:       # else no day of it is in reach
+        nbm, nbm_run = nbm_days(spec, now)
     sim = rmf.simulate_period(key, start, end, now, n_samples=n_samples,
                               rng=rng or random.Random(), hist=hist,
-                              element="snowfallAmount", kernel_sigma=KERNEL_SIGMA)
+                              element="snowfallAmount", kernel_sigma=KERNEL_SIGMA,
+                              extra_fc=nbm)
     if spec.get("auto") and sim["n_segments"] < AUTO_MIN_SEGMENTS:
         raise ValueError(f"auto station {code}: {sim['n_segments']} complete past months "
                          f"of snowfall on record, under {AUTO_MIN_SEGMENTS}")
@@ -502,6 +598,7 @@ def event_fair(event: str, info: dict, now: datetime, n_samples: int = N_SAMPLES
             "cli_issued": td["cli_issued"], "stale_cli": td["stale"],
             "stale_why": td["why"], "pday": None, "notes": td["notes"],
             "horizon_days": sim["horizon_days"], "n_segments": sim["n_segments"],
+            "nbm_days": sim.get("extra_days"), "nbm_run": nbm_run,
             "in_period": today >= start}
 
 
@@ -582,7 +679,8 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             continue
         st.update({k: f.get(k) for k in ("mtd", "cli_mtd", "cli_date", "cli_issued",
                                          "stale_cli", "stale_why", "notes",
-                                         "horizon_days", "n_segments", "in_period")})
+                                         "horizon_days", "n_segments", "nbm_days",
+                                         "nbm_run", "in_period")})
         state[ev] = st
         for t, p in f["p"].items():
             markets[t] = {"event": ev, "p": p, "boundary": t in f["boundary"],
@@ -598,6 +696,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                    "model": {"samples": N_SAMPLES, "obs_max_age_min": OBS_MAX_AGE_MIN,
                              "boundary_in": BOUNDARY_IN, "kernel_sigma": KERNEL_SIGMA,
                              "forecast_weight": rm.FORECAST_WEIGHT,
+                             "nbm_days_max": NBM_DAYS if NBM_ON else 0,
                              "stale_cli_hours": rm.STALE_CLI_HOURS,
                              "snow_temp_f": SNOW_TEMP_F}},
                   fh, indent=1, sort_keys=True)

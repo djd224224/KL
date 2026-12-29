@@ -600,7 +600,8 @@ def simulate_period(key: str, start: date, end: date, now: datetime,
                     hist: Optional[Dict[str, Optional[float]]] = None,
                     element: str = "quantitativePrecipitation",
                     kernel_sigma: Optional[float] = None,
-                    hist_scale: float = 1.0) -> dict:
+                    hist_scale: float = 1.0,
+                    extra_fc: Optional[Dict[str, dict]] = None) -> dict:
     """Monte Carlo of the rest of the period (inches): today's remaining
     hours on the forecast while today is in it; every later day of the
     period from one whole historical window, each forecast-horizon day
@@ -610,7 +611,9 @@ def simulate_period(key: str, start: date, end: date, now: datetime,
     passes its snowfall history, element "snowfallAmount" and its own
     kernel; the resort snow gate a `hist_scale` too, which lifts a proxy
     station's history to the resort's level (the forecast, read at the
-    resort itself, is not scaled)."""
+    resort itself, is not scaled). `extra_fc` ({local ISO day: a
+    fetch_forecast_days row}, the snow gate's NBM days) fills the days after
+    today the NWS grid does not reach, drawn as the grid's days are."""
     rng = rng or random.Random()
     tz = pytz.timezone(rm.STATIONS[key]["tz"])
     today = now.astimezone(tz).date()
@@ -630,21 +633,36 @@ def simulate_period(key: str, start: date, end: date, now: datetime,
 
     fc_today = fc_for(today.isoformat()) if start <= today <= end else None
     day_fc = [fc_for(d.isoformat()) for d in days]
+    extra = 0
+    for i, d in enumerate(days):
+        f = (extra_fc or {}).get(d.isoformat())
+        if day_fc[i] is None and f and f.get("complete"):
+            day_fc[i] = f
+            extra += 1
     fc_idx = [i for i, f in enumerate(day_fc) if f is not None]
     in_fc = set(fc_idx)
     if hist_scale != 1.0:
         segs = [[v * hist_scale for v in s] for s in segs]
     base = [sum(v for i, v in enumerate(s) if i not in in_fc) for s in segs]
     sig = PERIOD_KERNEL_SIGMA if kernel_sigma is None else kernel_sigma
+    # rm._draw_day's chance and scale, taken once a day instead of once a draw:
+    # the same draws in the same order, 40% less CPU inside the bot
+    fc_draw = []
+    for i in fc_idx:
+        pop = min(max(day_fc[i]["pop"], 0.0), 0.99)
+        mean_wet = max(day_fc[i]["qpf_in"], 0.002) / max(pop, 0.05)
+        fc_draw.append((i, pop, mean_wet / rm.GAMMA_SHAPE))
+    rand, gamma, weight, shape = rng.random, rng.gammavariate, rm.FORECAST_WEIGHT, rm.GAMMA_SHAPE
     totals = []
     for _ in range(n_samples):
         regime = math.exp(rng.gauss(0.0, rm.REGIME_SIGMA))
         total = rm._draw_day(fc_today, regime, rng) if fc_today is not None else 0.0
         j = rng.randrange(len(segs))
         past = base[j]
-        for i in fc_idx:
-            if rng.random() < rm.FORECAST_WEIGHT:
-                total += rm._draw_day(day_fc[i], regime, rng)
+        for i, pop, scale in fc_draw:
+            if rand() < weight:
+                if rand() < pop:
+                    total += gamma(shape, scale) * regime
             else:
                 past += segs[j][i]
         if sig > 0 and past > 0:
@@ -652,7 +670,7 @@ def simulate_period(key: str, start: date, end: date, now: datetime,
         totals.append(total + past)
     totals.sort()
     return {"totals": totals, "n_segments": len(segs) if days else 0,
-            "horizon_days": len(fc_idx), "fc_today": fc_today}
+            "horizon_days": len(fc_idx), "fc_today": fc_today, "extra_days": extra}
 
 
 def period_fair(event: str, info: dict, now: datetime,
