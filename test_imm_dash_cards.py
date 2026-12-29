@@ -51,7 +51,9 @@ class Rv:
     def tax_split(self, day, days):
         self.taxes += 1
         return {"days": days, "days_read": days, "tax": 0.5, "tax_ex": 0.4, "rew_day": 100.0, "pnl_day": -50.0,
-                "incident_usd": -70.0, "incidents": {"n": 2}, "to": day.isoformat()}
+                "incident_usd": -70.0, "to": day.isoformat(), "incidents": {"n": 2, "rows": [
+                    {"id": "INC-1", "title": "A made-up burst", "status": "ruled", "usd": -60.0},
+                    {"id": "INC-3", "title": "A made-up re-mark", "status": "open", "usd": -10.0}]}}
 
     def firm_brief(self, day):
         self.briefs += 1
@@ -63,6 +65,33 @@ class Rv:
     def family_brief(self, day):
         self.fams += 1
         return dict(self.fam, to=day.isoformat()) if self.fam else {}
+
+    # what is inside a family, and whether each incident's rule held
+    sers = rules = 0
+    RULES_SINCE_MIN_CTS, RULES_SINCE_RECUR_USD, RULES_SINCE_RECUR_X = 1000.0, 250.0, 0.5
+    ser = {"days": 7, "long_days": 28, "days_read": 7, "long_days_read": 27, "missing": ["2026-12-01"], "fams": {"A": {
+        "by": "series", "n": 3, "other": {"n": 1, "pnl": -1.0, "rew": 0.5, "pnl_long": -2.0, "rew_long": 1.0},
+        "sum": {"pnl": -3.0, "rew": 4.5, "net": 1.5, "tax": 0.6667, "pnl_long": -9.0, "rew_long": 9.0, "net_long": 0.0,
+                "tax_long": 1.0},
+        "rows": [{"name": "KXA", "pnl": -4.0, "pnl_new": -1.0, "pnl_carry": -3.0, "rew": 3.0, "net": -1.0, "tax": 1.3333,
+                  "cts": 40, "pnl_long": -8.0, "rew_long": 6.0, "net_long": -2.0, "tax_long": 1.3333},
+                 {"name": "KXB", "pnl": 2.0, "pnl_new": 2.0, "pnl_carry": 0.0, "rew": 1.0, "net": 3.0, "tax": -2.0,
+                  "cts": 5, "pnl_long": 1.0, "rew_long": 2.0, "net_long": 3.0, "tax_long": -0.5}]}}}
+    rule_rows = [{"id": "INC-1", "title": "A made-up burst", "rule_live": "2026-12-10", "from": "2026-12-11",
+                  "verdict": "held", "test": None, "next_test": None,
+                  "then": {"new": -90.0, "cts": 2000, "rew": 5.0, "days": 2, "worst": -80.0, "worst_day": "2026-12-08", "c": -4.5},
+                  "since": {"new": -6.0, "cts": 3000, "rew": 40.0, "days": 17, "worst": -9.0, "worst_day": "2026-12-20", "c": -0.2}},
+                 {"id": "INC-2", "title": "T" * 300, "rule_live": "2026-12-20", "verdict": "untested", "test": "waiting",
+                  "next_test": "2027-01-05", "then": {"c": -9.0},
+                  "since": {"new": 0.0, "cts": 10, "rew": 0.0, "days": 7, "worst": 0.0, "worst_day": None, "c": 0.0}}]
+
+    def family_series(self, day):
+        self.sers += 1
+        return dict(self.ser, to=day.isoformat())
+
+    def rules_since(self, day):
+        self.rules += 1
+        return {"to": day.isoformat(), "n": len(self.rule_rows), "rows": self.rule_rows}
 
 
 class Cards(unittest.TestCase):
@@ -277,7 +306,27 @@ class Scoreboard(unittest.TestCase):
         self.put(self.rv.BALANCE_CSV, "date\n")
         got = self.board()
         self.assertEqual(sorted(got), ["fam", "firm", "limits", "opens", "paid", "tax"])
-        self.assertEqual(got["fam"], {"days": 7, "fams": [{"family": "A", "pnl": -3.0}], "edge": [], "to": "2026-12-27"})
+        self.assertEqual({k: v for k, v in got["fam"].items() if k != "series"},
+                         {"days": 7, "fams": [{"family": "A", "pnl": -3.0}], "edge": [], "to": "2026-12-27"})
+        # inside the family: what the page draws, and no more (it works out new fills, net and the tax)
+        se = got["fam"]["series"]
+        self.assertEqual((se["to"], se["days"], se["long_days"], se["long_days_read"]), ("2026-12-27", 7, 28, 27))
+        self.assertEqual(se["fams"]["A"]["rows"][0], {"name": "KXA", "pnl": -4.0, "pnl_carry": -3.0, "rew": 3.0, "cts": 40,
+                                                      "pnl_long": -8.0, "rew_long": 6.0})
+        self.assertEqual((se["fams"]["A"]["by"], se["fams"]["A"]["n"], se["fams"]["A"]["other"]["n"],
+                          se["fams"]["A"]["sum"]["tax_long"]), ("series", 3, 1, 1.0))
+        # whether each incident's rule held, beside what it cost in the tax's longest window
+        ru = got["tax"]["rules"]
+        self.assertEqual((ru["to"], ru["days"], ru["n_rules"], ru["n_cost"], ru["usd"]), ("2026-12-27", 28, 2, 2, -70.0))
+        self.assertEqual((ru["held"], ru["recurred"], ru["untested"], ru["open"]), (1, 0, 1, 1))
+        self.assertEqual(ru["bars"], {"cts": 1000.0, "usd": 250.0, "x": 0.5})
+        self.assertEqual(ru["rows"][0], {"id": "INC-1", "title": "A made-up burst", "verdict": "held", "rule_live": "2026-12-10",
+                                         "test": None, "next_test": None, "new": -6.0, "cts": 3000, "c": -0.2, "days": 17,
+                                         "worst": -9.0, "worst_day": "2026-12-20", "c_then": -4.5, "usd": -60.0})
+        self.assertEqual((len(ru["rows"][1]["title"]), ru["rows"][1]["next_test"], ru["rows"][1]["usd"]),
+                         (C.TITLE_CHARS, "2027-01-05", None))
+        self.assertEqual(ru["rows"][2], {"id": "INC-3", "title": "A made-up re-mark", "verdict": "open", "rule_live": None,
+                                         "usd": -10.0})                               # tagged, no rule yet
         self.assertEqual(got["paid"]["wins"][0]["ratio"], 2.0)
         self.assertEqual((got["tax"]["to"], [w["days"] for w in got["tax"]["wins"]]), ("2026-12-27", [7, 28]))
         self.assertEqual(got["firm"], {"as_of": "2026-12-28", "multiple": 1.5, "asked": "2026-12-28"})
@@ -297,7 +346,39 @@ class Scoreboard(unittest.TestCase):
         self.assertEqual(self.rv.fams, 2)
         C.scoreboard(self.dash, rv=self.rv, say=self.said.append, now=self.NOW + 86400)   # the next ET day
         self.assertEqual((self.rv.taxes, self.rv.briefs, self.rv.fams), (6, 3, 3))
+        self.assertEqual((self.rv.rules, self.rv.sers), (3, 3))                 # once with each tax and family read
         self.assertEqual(self.said, [])
+
+    def test_the_rules_and_the_series_fail_or_switch_off_alone(self):
+        self.put(self.rv.BALANCE_CSV, "date\n")
+        with mock.patch.object(self.rv, "rules_since", side_effect=OSError("archive gone")), \
+                mock.patch.object(self.rv, "family_series", side_effect=KeyError("m")):
+            got = self.board()
+        self.assertEqual(([w["days"] for w in got["tax"]["wins"]], got["fam"]["fams"]), ([7, 28], [{"family": "A", "pnl": -3.0}]))
+        self.assertNotIn("rules", got["tax"])
+        self.assertNotIn("series", got["fam"])
+        self.assertTrue(any("no rules-held lines: OSError: archive gone" in s for s in self.said), self.said)
+        self.assertTrue(any("no series under the family lines: KeyError: 'm'" in s for s in self.said), self.said)
+        with mock.patch.dict(os.environ, {"IMM_DASH_RULES": "0", "IMM_DASH_FAM_SERIES": "0"}):
+            got = self.board()                                                  # a switch is read at once, not tomorrow
+            self.assertEqual((self.rv.rules, self.rv.sers), (0, 0))
+            self.assertNotIn("rules", got["tax"])
+            self.assertNotIn("series", got["fam"])
+        got = self.board()
+        self.assertEqual((self.rv.rules, self.rv.sers, got["tax"]["rules"]["held"], sorted(got["fam"]["series"]["fams"])),
+                         (1, 1, 1, ["A"]))
+
+    def test_the_rules_card_and_the_series_card_alone(self):
+        self.assertIsNone(C.rules_card({}, {}))
+        self.assertIsNone(C.rules_card({"rows": []}, {"incidents": {"rows": []}}))
+        only = C.rules_card({}, {"days": 28, "incident_usd": -5.0, "incidents": {"n": 1, "rows": [
+            {"id": "INC-9", "title": "x", "status": "ruled", "rule_live": "2026-12-01", "usd": -5.0}]}})
+        self.assertEqual((only["n_rules"], only["rows"][0]["verdict"], only["bars"]),      # ruled, and the review read no rule
+                         (0, "not read", {"cts": None, "usd": None, "x": None}))
+        self.assertIsNone(C.series_card({}))
+        self.assertIsNone(C.series_card({"fams": {}}))
+        self.assertEqual(C.series_card({"fams": {"A": {"by": "event", "n": 0, "rows": []}, "B": "x"}})["fams"],
+                         {"A": {"by": "event", "n": 0, "other": None, "sum": None, "rows": []}})
 
     def test_the_first_cards_and_the_scoreboard_share_one_cache_file(self):
         self.put(os.path.join(self.root, "portfolio_daily", "pf_snapshot_2026-12-28.json"), "{}")

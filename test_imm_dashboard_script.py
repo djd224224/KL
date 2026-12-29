@@ -43,6 +43,67 @@ class Marks(unittest.TestCase):
             self.assertTrue(any(word in b for b in K.verdict(view, "light", marks)), (view, marks, word))
         self.assertEqual(K.verdict("phone", "none", ok), [])          # the no-data page has nothing to fold
 
+    def test_a_view_still_waiting_for_its_parts_gets_another_look(self):
+        """Jack 2026-12-28: "Yes", to "make the page check wait out a busy box"."""
+        slow = page(' data-ok="1"', "", ' class="wait"', "")
+        fine = page(' data-ok="1"')
+        seen = []
+
+        def dump(doms):
+            it = iter(doms)
+
+            def go(exe, url, w, h, profile, budget_ms):
+                seen.append((os.path.basename(profile), budget_ms))
+                return next(it)
+            return go
+
+        marks, bad, n = K.check_view("exe", "u", "desktop", "light", 1400, 900, "root", dump=dump([slow, fine]))
+        self.assertEqual((bad, n, marks["waiting"]), ([], 2, 0))
+        self.assertEqual(seen, [("profile-light-desktop-1", K.BUDGET_MS), ("profile-light-desktop-2", 2 * K.BUDGET_MS)])
+        del seen[:]
+        marks, bad, n = K.check_view("exe", "u", "desktop", "light", 1400, 900, "root", dump=dump([slow] * 3))
+        self.assertEqual((n, len(seen), K.TRIES), (3, 3, 3))                  # still waiting after every look: it fails
+        self.assertTrue(any("still waiting" in b for b in bad), bad)
+        # a script error, or a page that did not run to its end, fails on the first look
+        for dom in (page(' data-ok="1" data-err="boom"', "", ' class="wait"', ""), page("", "", ' class="wait"', ""),
+                    page(' data-err="boom"')):
+            del seen[:]
+            _m, bad, n = K.check_view("exe", "u", "desktop", "light", 1400, 900, "root", dump=dump([dom]))
+            self.assertEqual((n, len(seen), bool(bad)), (1, 1, True))
+        del seen[:]
+        self.assertEqual(K.check_view("exe", "u", "desktop", "light", 1400, 900, "root", dump=dump([fine]))[1:], ([], 1))
+
+    def test_the_cards_are_staged_from_copies_never_the_live_folder(self):
+        import imm_dash_cards as C
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top, True)
+        live = os.path.join(top, "live", "incentive-mm", "dashboard")
+        status, dash = os.path.join(top, "stage", "incentive-mm"), os.path.join(top, "stage", "incentive-mm", "dashboard")
+        os.makedirs(os.path.join(live, "cache"))
+        os.makedirs(os.path.join(top, "live", "risk"))
+        os.makedirs(dash)
+        K.seed_cards(os.path.join(live, "imm_dashboard.html"), status, dash)          # nothing to copy: no error
+        self.assertEqual(os.listdir(dash), [])
+        put = {os.path.join(live, "cache", C.CACHE_NAME): '{"paths": {"a": "b"}}',
+               os.path.join(top, "live", "incentive-mm", C.CALIB_NAME): '{"recent": {}}',
+               os.path.join(top, "live", "risk", "shadow_2026-12-27.jsonl"): "old\n",
+               os.path.join(top, "live", "risk", "shadow_2026-12-28.jsonl"): "x" * (C.LIMITS_TAIL_BYTES + 10) + "\nlast\n"}
+        for p, text in put.items():
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        K.seed_cards(os.path.join(live, "imm_dashboard.html"), status, dash)
+        with open(os.path.join(dash, "cache", C.CACHE_NAME)) as f:
+            self.assertEqual(f.read(), '{"paths": {"a": "b"}}')
+        self.assertTrue(os.path.exists(os.path.join(status, C.CALIB_NAME)))
+        risk = os.path.join(top, "stage", C.RISK_DIR)
+        self.assertEqual(os.listdir(risk), ["shadow_2026-12-28.jsonl"])                # the newest log, its tail only
+        with open(os.path.join(risk, "shadow_2026-12-28.jsonl"), "rb") as f:
+            tail = f.read()
+        self.assertEqual((len(tail), tail[-5:]), (C.LIMITS_TAIL_BYTES, b"last\n"))
+        for p, text in put.items():                                                    # the live side as it was
+            with open(p, encoding="utf-8", newline="") as f:
+                self.assertEqual(f.read(), text)
+
     def test_no_browser_or_no_page_checks_nothing(self):
         said = []
         self.assertEqual(K.run(os.path.join(HERE, "no-such-page.html"), out=said.append), 2)
@@ -63,7 +124,10 @@ class TheTemplateSaysWhatTheCheckReads(unittest.TestCase):
                      "r.x1_90d == null", "(90 days not read)",
                      # 2026-12-28, "1-5": the tables behind the scoreboard, launches on the 90-day bar, the strip's account
                      "function scoreMore()", "function drawScoreMore()", "function liveAcct(", "r.g_est_90d == null",
-                     'id="sb_', "LIVE.acct", "const ACCT_LATE_S = 660;", "logged every 5 minutes"):      # no 90-day figure: named at today's, never dropped
+                     'id="sb_', "LIVE.acct", "const ACCT_LATE_S = 660;", "logged every 5 minutes",      # no 90-day figure: named at today's, never dropped
+                     # 2026-12-28, "Yes" to four more: four weeks beside the last, inside a family, did each rule hold
+                     "function drawFamSeries()", 'id="sb_ser"', "r.weeks_over", "fam.book_long", "Did each incident's rule hold?",
+                     '$("sb_inc")', "Tap a family for what is inside it."):
             self.assertIn(word, t, word)
         self.assertNotIn('"Biggest move: "', t)          # information, not an alert (Jack 2026-12-28)
         self.assertEqual(t.count("$1-per-market"), 3)    # floorW's own text, and two static lines it renames (.floorw)

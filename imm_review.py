@@ -12823,7 +12823,16 @@ def _ev_goal(ns: dict, a) -> None:
             a(f"  - {x.get('day')} {x.get('call')}: {x.get('what')}{u}. {x.get('why')}")
 
 
-def family_brief(day: date, days: int = EDGE_RECENT) -> dict:
+FAM_LONG_DAYS = 28                  # the family lines' longer window: whole weeks to the file's newest day
+FAM_WEEK_OVER = 0.9                 # a week is "over" when its trading loss took this share of its rewards or more ...
+FAM_WEEK_MIN_USD = 25.0             # ... and came to this many dollars (a $4 loss on $0 of rewards is noise)
+FAM_SERIES_WORST = 10               # inside a family: its worst series by the short window's trading, ...
+FAM_SERIES_WORST_LONG = 5           # ... its worst by the long window's, ...
+FAM_SERIES_BEST = 3                 # ... and its best by the short window's; the rest are summed
+FAM_BY_EVENT_UNDER = 4              # a family of fewer series than this is cut by event (Rotten Tomatoes is one series)
+
+
+def family_brief(day: date, days: int = EDGE_RECENT, long_days: int = FAM_LONG_DAYS) -> dict:
     """For the dashboard's scoreboard (Jack 2026-12-28: "1-5", to "where the
     tax comes from" and "pool share by family"): moat/family_daily.csv over the
     `days` ET days to `day`, by family -- trading (its new fills and its carry
@@ -12833,20 +12842,47 @@ def family_brief(day: date, days: int = EDGE_RECENT) -> dict:
     before). The window ends on the file's newest day when the review has not
     written `day` yet ("to" says which). {} with no row at or before `day`.
     Rewards are MODELLED, trading MEASURED at the day's marks; share is ours
-    of the reward pool, from the cycle log."""
+    of the reward pool, from the cycle log.
+
+    Beside it the `long_days` to the same day (Jack 2026-12-28: "Yes", to "28
+    days beside 7 in the tax table, plus a count of weeks over 90%": one week
+    named two families as losing more than they earned, and over four weeks
+    both kept a real net): each family's
+    rew_long / pnl_long / net_long / tax_long, its whole weeks counted back
+    from that day ("weeks", oldest first), and how many of them lost
+    FAM_WEEK_OVER of their rewards or more and FAM_WEEK_MIN_USD or more
+    ("weeks_over", of "weeks_read" with a row). A family with rows only in the
+    longer window is listed with zeros in the shorter one."""
     rows = _read_rows(os.path.join(MOAT_DIR, "family_daily.csv"))
     have = sorted({r["day"] for r in rows if r.get("day") and r["day"] <= day.isoformat()})
     if not have:
         return {}
     end = date.fromisoformat(have[-1])
     lo = (end - timedelta(days=days - 1)).isoformat()
+    long_days = max(days, long_days)
+    lo_long = (end - timedelta(days=long_days - 1)).isoformat()
+    n_wk = long_days // 7
     S: Dict[str, dict] = {}
-    read = set()
+    read, read_long = set(), set()
     for r in rows:
-        if not lo <= r.get("day", "") <= end.isoformat():
+        d = r.get("day", "")
+        if not lo_long <= d <= end.isoformat():
             continue
-        read.add(r["day"])
-        a = S.setdefault(r["family"], {"rew": 0.0, "pnl": 0.0, "pnl_new": 0.0, "pnl_carry": 0.0, "days": 0, "split": True})
+        read_long.add(d)
+        a = S.setdefault(r["family"], {"rew": 0.0, "pnl": 0.0, "pnl_new": 0.0, "pnl_carry": 0.0, "days": 0, "split": True,
+                                       "rew_long": 0.0, "pnl_long": 0.0, "days_long": 0,
+                                       "wk": [[0.0, 0.0, 0] for _ in range(n_wk)]})
+        a["rew_long"] += _f(r.get("rew"))
+        a["pnl_long"] += _f(r.get("pnl"))
+        a["days_long"] += 1
+        k = (end - date.fromisoformat(d)).days // 7                     # 0 = the newest week
+        if k < n_wk:
+            a["wk"][k][0] += _f(r.get("rew"))
+            a["wk"][k][1] += _f(r.get("pnl"))
+            a["wk"][k][2] += 1
+        if d < lo:
+            continue
+        read.add(d)
         a["days"] += 1
         a["rew"] += _f(r.get("rew"))
         a["pnl"] += _f(r.get("pnl"))
@@ -12855,15 +12891,27 @@ def family_brief(day: date, days: int = EDGE_RECENT) -> dict:
         else:
             a["pnl_new"] += _f(r["pnl_new"])
             a["pnl_carry"] += _f(r["pnl_carry"])
+    def over(rw: float, pn: float) -> bool:
+        return pn <= -FAM_WEEK_MIN_USD and -pn >= FAM_WEEK_OVER * rw
+
     fams = []
     for f, a in S.items():
+        weeks = [{"to": (end - timedelta(days=7 * k)).isoformat(), "days": w[2], "rew": round(w[0], 2),
+                  "pnl": round(w[1], 2), "tax": round(-w[1] / w[0], 4) if w[0] > 0 else None, "over": over(w[0], w[1])}
+                 for k, w in reversed(list(enumerate(a["wk"])))]
         fams.append({"family": f, "days": a["days"], "rew": round(a["rew"], 2), "pnl": round(a["pnl"], 2),
-                     "pnl_new": round(a["pnl_new"], 2) if a["split"] else None,
-                     "pnl_carry": round(a["pnl_carry"], 2) if a["split"] else None,
+                     "pnl_new": round(a["pnl_new"], 2) if a["split"] and a["days"] else None,
+                     "pnl_carry": round(a["pnl_carry"], 2) if a["split"] and a["days"] else None,
                      "net": round(a["rew"] + a["pnl"], 2),
-                     "tax": round(-a["pnl"] / a["rew"], 4) if a["rew"] > 0 else None})
+                     "tax": round(-a["pnl"] / a["rew"], 4) if a["rew"] > 0 else None,
+                     "days_long": a["days_long"], "rew_long": round(a["rew_long"], 2),
+                     "pnl_long": round(a["pnl_long"], 2), "net_long": round(a["rew_long"] + a["pnl_long"], 2),
+                     "tax_long": round(-a["pnl_long"] / a["rew_long"], 4) if a["rew_long"] > 0 else None,
+                     "weeks": weeks, "weeks_over": sum(1 for w in weeks if w["over"]),
+                     "weeks_read": sum(1 for w in weeks if w["days"])})
     fams.sort(key=lambda x: (x["pnl"], x["family"]))
     rew, pnl = sum(a["rew"] for a in S.values()), sum(a["pnl"] for a in S.values())
+    rew_l, pnl_l = sum(a["rew_long"] for a in S.values()), sum(a["pnl_long"] for a in S.values())
     edge = []
     for e in edge_watch(rows, end):
         a, b = e["recent"], e["base"]
@@ -12874,7 +12922,80 @@ def family_brief(day: date, days: int = EDGE_RECENT) -> dict:
     return {"to": end.isoformat(), "from": lo, "days": days, "days_read": len(read),
             "book": {"rew": round(rew, 2), "pnl": round(pnl, 2), "net": round(rew + pnl, 2),
                      "tax": round(-pnl / rew, 4) if rew > 0 else None},
+            "long_days": long_days, "long_from": lo_long, "long_days_read": len(read_long), "weeks": n_wk,
+            "week_over": FAM_WEEK_OVER, "week_min_usd": FAM_WEEK_MIN_USD,
+            "book_long": {"rew": round(rew_l, 2), "pnl": round(pnl_l, 2), "net": round(rew_l + pnl_l, 2),
+                          "tax": round(-pnl_l / rew_l, 4) if rew_l > 0 else None},
             "fams": fams, "edge": edge, "edge_days": [EDGE_RECENT, EDGE_BASE]}
+
+
+def family_series(day: date, days: int = EDGE_RECENT, long_days: int = FAM_LONG_DAYS) -> dict:
+    """What is inside each family's line (Jack 2026-12-28: "Yes", to "tap a
+    family to see its series": the table said what a family lost and not
+    where). The day archives over the `long_days` ET days to `day`, summed by
+    family (the family file's own grouping) and series: trading with its new
+    fills and its carry (cr + cs) apart, rewards, net, the tax and contracts
+    over the last `days`, and trading, rewards, net and the tax over all of
+    them. A family of fewer than FAM_BY_EVENT_UNDER series is cut by event
+    ("by" says which). Kept per family: its FAM_SERIES_WORST worst by the
+    short window's trading, its FAM_SERIES_WORST_LONG worst by the long one's
+    and its FAM_SERIES_BEST best; the rest are summed in "other", and "sum" is
+    all of them, so the rows tie to the family's line. Days whose archive is
+    missing or not ok are left out and named. Rewards MODELLED, trading
+    MEASURED at the day's marks."""
+    long_days = max(days, long_days)
+    lo = (day - timedelta(days=days - 1)).isoformat()
+    keys = ("pnl", "carry", "rew", "cts", "pnl_long", "rew_long")
+    S: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {}
+    read, missing = [], []
+    for i in range(long_days):
+        iso = (day - timedelta(days=long_days - 1 - i)).isoformat()
+        blob = load_archive(iso)
+        if blob is None or not blob.get("ok", True):
+            missing.append(iso)
+            continue
+        read.append(iso)
+        for t, v in market_rows(blob):
+            fam = S.setdefault(_fam_key(t), {"series": {}, "event": {}})
+            for by, name in (("series", series_of(t)), ("event", event_of(t))):
+                a = fam[by].setdefault(name, dict.fromkeys(keys, 0.0))
+                a["pnl_long"] += _f(v.get("pnl"))
+                a["rew_long"] += _f(v.get("rew"))
+                if iso >= lo:
+                    a["pnl"] += _f(v.get("pnl"))
+                    a["carry"] += _f(v.get("cr")) + _f(v.get("cs"))
+                    a["rew"] += _f(v.get("rew"))
+                    a["cts"] += _f(v.get("cts"))
+
+    def tax(pn: float, rw: float) -> Optional[float]:
+        return round(-pn / rw, 4) if rw > 0 else None
+
+    def line(name: str, a: dict) -> dict:
+        return {"name": name, "pnl": round(a["pnl"], 2), "pnl_new": round(a["pnl"] - a["carry"], 2),
+                "pnl_carry": round(a["carry"], 2), "rew": round(a["rew"], 2), "net": round(a["rew"] + a["pnl"], 2),
+                "tax": tax(a["pnl"], a["rew"]), "cts": round(a["cts"]),
+                "pnl_long": round(a["pnl_long"], 2), "rew_long": round(a["rew_long"], 2),
+                "net_long": round(a["rew_long"] + a["pnl_long"], 2), "tax_long": tax(a["pnl_long"], a["rew_long"])}
+
+    fams = {}
+    for f, g in S.items():
+        by = "event" if len(g["series"]) < FAM_BY_EVENT_UNDER else "series"
+        rows = [line(n, a) for n, a in g[by].items()]
+        live = [r for r in rows if any(abs(r[k]) >= 0.005 for k in ("pnl", "rew", "pnl_long", "rew_long"))]
+        short = sorted(live, key=lambda r: (r["pnl"], r["name"]))
+        keep = {r["name"] for r in short[:FAM_SERIES_WORST]}
+        keep |= {r["name"] for r in sorted(live, key=lambda r: (r["pnl_long"], r["name"]))[:FAM_SERIES_WORST_LONG]}
+        keep |= {r["name"] for r in short[::-1][:FAM_SERIES_BEST] if r["pnl"] > 0}
+        rest = [r for r in live if r["name"] not in keep]
+        tot = {k: round(sum(a[k] for a in g[by].values()), 2) for k in ("pnl", "rew", "pnl_long", "rew_long")}
+        fams[f] = {"by": by, "n": len(live), "rows": [r for r in short if r["name"] in keep],
+                   "other": {"n": len(rest), **{k: round(sum(r[k] for r in rest), 2)
+                                                for k in ("pnl", "rew", "pnl_long", "rew_long")}},
+                   "sum": dict(tot, net=round(tot["rew"] + tot["pnl"], 2), tax=tax(tot["pnl"], tot["rew"]),
+                               net_long=round(tot["rew_long"] + tot["pnl_long"], 2),
+                               tax_long=tax(tot["pnl_long"], tot["rew_long"]))}
+    return {"to": day.isoformat(), "from": lo, "days": days, "long_days": long_days,
+            "days_read": sum(1 for d in read if d >= lo), "long_days_read": len(read), "missing": missing, "fams": fams}
 
 
 def firm_brief(day: date, risk_days: int = 30) -> dict:

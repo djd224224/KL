@@ -1205,6 +1205,76 @@ class MoatTests(Base):
                          ("B", 4.0, None, None, None, 4.0))
         self.assertEqual((b["days_read"], b["book"], b["edge"]), (2, {"rew": 20.0, "pnl": -5.0, "net": 15.0, "tax": 0.25}, []))
 
+    def test_the_family_lines_carry_four_weeks_beside_the_last_one(self):
+        """Jack 2026-12-28: "Yes", to "28 days beside 7 in the tax table, plus a count of weeks over 90%"."""
+        rows = [{"day": "2026-11-24", "family": "A", "rew": 100, "pnl": -95, "pnl_new": -90, "pnl_carry": -5},   # over: 95%
+                {"day": "2026-11-17", "family": "A", "rew": 100, "pnl": -50},              # half its rewards: not over
+                {"day": "2026-11-10", "family": "A", "rew": 10, "pnl": -30},               # over
+                {"day": "2026-11-03", "family": "A", "rew": 0, "pnl": -40},                # a loss on no rewards: over
+                {"day": "2026-10-27", "family": "A", "rew": 999, "pnl": -999},             # a day before the 28
+                {"day": "2026-11-24", "family": "B", "rew": 0, "pnl": -4, "pnl_new": -4, "pnl_carry": 0},   # under $25: noise
+                {"day": "2026-11-10", "family": "B", "rew": 50, "pnl": 10},
+                {"day": "2026-11-03", "family": "C", "rew": 20, "pnl": -19}]               # 95% of $20: under $25
+        rv._write_rows(os.path.join(rv.MOAT_DIR, "family_daily.csv"), rows, rv.FAMILY_DAILY_COLS)
+        b = rv.family_brief(DAY)
+        self.assertEqual((b["long_days"], b["long_from"], b["long_days_read"], b["weeks"], b["days_read"]),
+                         (28, "2026-10-28", 4, 4, 1))
+        self.assertEqual((b["week_over"], b["week_min_usd"]), (rv.FAM_WEEK_OVER, rv.FAM_WEEK_MIN_USD))
+        self.assertEqual(b["book"], {"rew": 100.0, "pnl": -99.0, "net": 1.0, "tax": 0.99})
+        self.assertEqual(b["book_long"], {"rew": 280.0, "pnl": -228.0, "net": 52.0, "tax": 0.8143})
+        a, bb, c = b["fams"]
+        self.assertEqual((a["family"], a["pnl"], a["tax"], a["rew_long"], a["pnl_long"], a["net_long"], a["tax_long"],
+                          a["days_long"], a["weeks_over"], a["weeks_read"]),
+                         ("A", -95.0, 0.95, 210.0, -215.0, -5.0, 1.0238, 4, 3, 4))
+        self.assertEqual([(w["to"], w["tax"], w["over"]) for w in a["weeks"]],                # oldest first
+                         [("2026-11-03", None, True), ("2026-11-10", 3.0, True), ("2026-11-17", 0.5, False),
+                          ("2026-11-24", 0.95, True)])
+        self.assertEqual((bb["family"], bb["tax_long"], bb["net_long"], bb["weeks_over"], bb["weeks_read"]),
+                         ("B", -0.12, 56.0, 0, 2))
+        # a family with rows only in the longer window: listed, with nothing in the shorter one
+        self.assertEqual((c["family"], c["days"], c["pnl"], c["pnl_new"], c["tax"], c["pnl_long"], c["weeks_over"],
+                          c["weeks_read"]), ("C", 0, 0.0, None, None, -19.0, 0, 1))
+        two = rv.family_brief(DAY, long_days=14)
+        self.assertEqual((two["weeks"], [f["family"] for f in two["fams"]]), (2, ["A", "B"]))
+        self.assertEqual((two["fams"][0]["weeks_over"], two["fams"][0]["tax_long"]), (1, 0.725))
+
+    def test_inside_a_family_its_series_tie_to_its_line(self):
+        """Jack 2026-12-28: "Yes", to "tap a family to see its series"."""
+        self.archive(DAY, {"KXGOOD-1-T1": _row(rew=10, pnl=-6, cr=-4, cs=1, cts=50),
+                           "KXGOLD-1-T1": _row(rew=5, pnl=2), "KXGONE-1-T1": _row(), "KXGOAL-1-T1": _row(rew=1, pnl=-1),
+                           "KXGOSH-1-T1": _row(),                                 # nothing in either window: not a line
+                           "KXFADE-A-T1": _row(rew=3, pnl=-2), "KXFADE-A-T2": _row(rew=1, pnl=-1),
+                           "KXFADE-B-T1": _row(rew=2, pnl=1)})
+        self.archive(DAY - timedelta(days=1), {"KXGOOD-1-T1": _row(rew=500, pnl=-500)}, ok=False)   # a day not ok: left out
+        self.archive(DAY - timedelta(days=10), {"KXGOOD-1-T1": _row(rew=20, pnl=-30), "KXGONE-1-T1": _row(pnl=-7)})
+        self.archive(DAY - timedelta(days=40), {"KXGOOD-1-T1": _row(rew=999, pnl=-999)})            # before the 28
+        s = rv.family_series(DAY)
+        self.assertEqual((s["to"], s["from"], s["days"], s["long_days"], s["days_read"], s["long_days_read"]),
+                         (DAY.isoformat(), (DAY - timedelta(days=6)).isoformat(), 7, 28, 1, 2))
+        self.assertEqual(len(s["missing"]), 26)
+        self.assertIn((DAY - timedelta(days=1)).isoformat(), s["missing"])
+        g = s["fams"]["Fam KXGO"]
+        self.assertEqual((g["by"], g["n"], [r["name"] for r in g["rows"]], g["other"]["n"]),
+                         ("series", 4, ["KXGOOD", "KXGOAL", "KXGONE", "KXGOLD"], 0))          # largest loss first
+        self.assertEqual(g["rows"][0], {"name": "KXGOOD", "pnl": -6.0, "pnl_new": -3.0, "pnl_carry": -3.0, "rew": 10.0,
+                                        "net": 4.0, "tax": 0.6, "cts": 50, "pnl_long": -36.0, "rew_long": 30.0,
+                                        "net_long": -6.0, "tax_long": 1.2})
+        self.assertEqual(g["sum"], {"pnl": -5.0, "rew": 16.0, "pnl_long": -42.0, "rew_long": 36.0, "net": 11.0,
+                                    "tax": 0.3125, "net_long": -6.0, "tax_long": 1.1667})
+        self.assertEqual(g["sum"]["pnl"], rv.family_rows_for(DAY.isoformat())["Fam KXGO"]["pnl"])   # the family's own line
+        # one series is no table: the family is cut by event
+        f = s["fams"]["Fam KXFA"]
+        self.assertEqual((f["by"], [(r["name"], r["pnl"], r["rew"]) for r in f["rows"]]),
+                         ("event", [("KXFADE-A", -3.0, 4.0), ("KXFADE-B", 1.0, 2.0)]))
+        # what is left out is summed, so the rows and "other" still come to the family
+        with mock.patch.object(rv, "FAM_SERIES_WORST", 1), mock.patch.object(rv, "FAM_SERIES_WORST_LONG", 1), \
+                mock.patch.object(rv, "FAM_SERIES_BEST", 1):
+            g = rv.family_series(DAY)["fams"]["Fam KXGO"]
+        self.assertEqual(([r["name"] for r in g["rows"]], g["other"]),
+                         (["KXGOOD", "KXGOLD"], {"n": 2, "pnl": -1.0, "rew": 1.0, "pnl_long": -8.0, "rew_long": 1.0}))
+        self.assertEqual(sum(r["pnl"] for r in g["rows"]) + g["other"]["pnl"], g["sum"]["pnl"])
+        self.assertEqual(rv.family_series(DAY - timedelta(days=60))["fams"], {})
+
     def test_family_trading_splits_into_new_fills_and_carry(self):
         # R-261208-08 (Jack 2026-12-09): the Politics floor watch could not tell a quoting loss
         # from 59 dead markets re-marking. family_daily.csv now carries pnl_new + pnl_carry = pnl

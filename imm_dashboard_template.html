@@ -483,6 +483,8 @@ footer { color: var(--muted); font-size: 12px; }
 .sbd summary .when { font-weight: 400; font-size: 12px; color: var(--ink-2); }
 .sbd .tw { margin-top: 8px; }
 .sbd .fine { margin-top: 6px; }
+.sbd .sbh { margin-top: 12px; font-size: 13px; }
+.sbd .sbh .more { margin-left: 8px; }
 .farm .card { padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .farm h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .farm h3 .when { font-weight: 400; font-size: 12px; color: var(--ink-2); }
@@ -4415,12 +4417,23 @@ const SBOPEN = new Set((() => {
   try { const v = sessionStorage.getItem("imm.sb"); return v == null ? (NARROW ? [] : ["tax"]) : JSON.parse(v); } catch (e) { return []; }
 })());
 const sbDay = (iso) => iso ? +iso.slice(5, 7) + "/" + +iso.slice(8, 10) : "";
+// ONE WEEK MISLEADS (Jack 2026-12-28: "Yes", to four more): the family table carries the four weeks beside the last
+// one and how many of them lost 90% of their rewards or more; a tap on a family opens the series inside it (its events
+// where the family is a few series), tied to its line; and a fourth line says whether each tagged incident's rule held.
+let SBFAM = (() => { try { return sessionStorage.getItem("imm.sbf") || null; } catch (e) { return null; } })();
+const sbTax = (v) => v == null ? '<span class="muted">—</span>' : v < 0 ? '<span class="muted">gain</span>' : v > 9.99 ? "999%+" : fmtPct(v, 0);
 function scoreMore() {
-  const c = D.cards || {}, fam = c.fam, gp = (c.paid || {}).gaps, out = [];
+  const c = D.cards || {}, fam = c.fam, gp = (c.paid || {}).gaps, ru = (c.tax || {}).rules, out = [];
   if (fam && fam.fams && fam.fams.length) {
     const worst = fam.fams.filter((r) => r.pnl < 0).slice(0, 3).map((r) => r.family + " " + fmtUSD(r.pnl, { sign: true, dp: 0 }));
-    out.push({ k: "tax", h: "Where the tax comes from", s: fam.days + " days to " + sbDay(fam.to) + (fam.days_read < fam.days ? " (" + fam.days_read + " read)" : "") + (worst.length ? " · " + worst.join(", ") : ""),
-      f: "Trading by family (measured at each day's marks), split into the day's new fills and the carry (positions held from before, re-marked or settled), beside the rewards it earned (modeled). Tax = trading loss over rewards. From the daily review's family file, written each morning." });
+    const most = fam.weeks ? fam.fams.filter((r) => r.weeks_over >= Math.max(2, fam.weeks - 1)).map((r) => r.family) : [];
+    const wk = fam.weeks ? "over " + fmtPct(fam.week_over, 0) + " in " + Math.max(2, fam.weeks - 1) + "+ of " + fam.weeks + " weeks" : "";
+    out.push({ k: "tax", h: "Where the tax comes from", s: fam.days + " days to " + sbDay(fam.to) + (fam.days_read < fam.days ? " (" + fam.days_read + " read)" : "") + (worst.length ? " · " + worst.join(", ") : "") +
+        (wk ? " · " + wk + ": " + (most.length ? most.join(", ") : "none") : ""),
+      x: '<div class="sbh" id="sb_ser_h" hidden></div><div class="tw" id="sb_ser" hidden></div>',
+      f: "Trading by family (measured at each day's marks), split into the day's new fills and the carry (positions held from before, re-marked or settled), beside the rewards it earned (modeled). Tax = trading loss over rewards. From the daily review's family file, written each morning." +
+        (fam.weeks ? " The " + fam.long_days + " days end on the same day; a week counts as over when it lost " + fmtUSD(fam.week_min_usd, { dp: 0 }) + " or more and " + fmtPct(fam.week_over, 0) + " or more of its rewards. One week alone misleads: read it beside the four." : "") +
+        (fam.series ? " Tap a family for what is inside it." : "") });
   }
   if (gp && gp.n) {
     const one = (r) => r.series + " " + fmtUSD(r.gap, { sign: true, dp: 0 });
@@ -4434,13 +4447,29 @@ function scoreMore() {
         (er.length ? er.length + " eroding: " + er.map((e) => e.family).join(", ") : "none eroding") + (up.length ? " · " + up.length + " strengthening" : ""),
       f: "Our share of the reward pool on the markets we quote (the cycle log's own estimate, modeled), and rewards per $1,000 resting. Eroding = the leading ratio down 25% or more, strengthening = up 33% or more: the daily review's edge watch. A family needs 4 recent and 10 earlier days with orders resting to be read." });
   }
-  return out.map((x) => '<details class="sbd" data-k="' + x.k + '"' + (SBOPEN.has(x.k) ? " open" : "") + "><summary><b>" + esc(x.h) + '</b> <span class="when">' + esc(x.s) + '</span></summary><div class="tw" id="sb_' + x.k + '"></div><div class="fine">' + esc(x.f) + "</div></details>").join("");
+  if (ru && ru.rows && ru.rows.length) {
+    const b = ru.bars || {};
+    out.push({ k: "inc", h: "Did each incident's rule hold?", s: ru.n_rules + (ru.n_rules === 1 ? " rule" : " rules") + " read to " + sbDay(ru.to) + ": " + ru.held + " held, " + ru.recurred + " recurred, " + ru.untested + " untested" +
+        (ru.open ? " · " + ru.open + " open, no rule yet" : "") + (ru.n_cost ? " · " + ru.n_cost + " cost " + fmtUSD(ru.usd, { sign: true, dp: 0 }) + " in " + ru.days + " days" : ""),
+      f: "Each loss the daily review tagged as an incident, and its markets' new fills from the day after its rule went live (measured; inventory from before the rule is left out). Recurred = a day since lost " +
+        (b.usd ? fmtUSD(b.usd, { dp: 0 }) + " or more and " + fmtPct(b.x, 0) + " of the incident's worst day" : "about what the incident did") + ". Untested = under " + (b.cts ? fmtNum(b.cts) : "the review's bar of") +
+        " contracts since, or no rewards. Held = neither: the loss has not come back, which is not proof the rule is why. The last column is what the incident's own days cost in the tax's " + (ru.days || "") + " days." });
+  }
+  return out.map((x) => '<details class="sbd" data-k="' + x.k + '"' + (SBOPEN.has(x.k) ? " open" : "") + "><summary><b>" + esc(x.h) + '</b> <span class="when">' + esc(x.s) + '</span></summary><div class="tw" id="sb_' + x.k + '"></div>' + (x.x || "") + '<div class="fine">' + esc(x.f) + "</div></details>").join("");
 }
 function drawScoreMore() {
   const c = D.cards || {}, fam = c.fam || {}, gp = (c.paid || {}).gaps;
   const usd = (k) => (r) => r[k] == null ? '<span class="muted">—</span>' : '<span class="' + cls(r[k]) + '">' + fmtUSD(r[k], { sign: true, dp: 0 }) + "</span>";
   if ($("sb_tax")) {
-    const b = fam.book || {};
+    const b = fam.book || {}, bl = fam.book_long || {}, ld = fam.long_days, ser = (fam.series || {}).fams || {};
+    const wkTip = (r) => (r.weeks || []).map((w) => "week to " + sbDay(w.to) + ": " + (w.tax == null ? (w.pnl < 0 ? "a loss on no rewards" : "nothing") : w.tax < 0 ? "a gain" : fmtPct(w.tax, 0))).join(" · ");
+    const long = !fam.weeks ? [] : [
+      { k: "tax_long", label: "Tax, " + ld + " days", num: true, fmt: (r) => sbTax(r.tax_long), title: "Trading loss over rewards, the " + ld + " days to the same day" },
+      { k: "net_long", label: "Net, " + ld + " days", num: true, fmt: usd("net_long"), title: "Rewards (modeled) plus trading (measured) over the " + ld + " days" },
+      { k: "weeks_over", label: "Weeks over " + fmtPct(fam.week_over, 0), num: true, title: "Of the " + fam.weeks + " weeks to the same day: those that lost " + fmtUSD(fam.week_min_usd, { dp: 0 }) + " or more and " + fmtPct(fam.week_over, 0) + " or more of the week's rewards",
+        fmt: (r) => !r.weeks_read ? '<span class="muted">—</span>' : '<span class="' + (r.weeks_over >= Math.max(2, fam.weeks - 1) ? "down" : r.weeks_over ? "" : "muted") + '" title="' + esc(wkTip(r)) + '">' + r.weeks_over + " of " + r.weeks_read + "</span>" },
+    ];
+    if (SBFAM && !ser[SBFAM]) SBFAM = null;
     table($("sb_tax"), [
       { k: "family", label: "Family" },
       { k: "pnl", label: "Trading", num: true, fmt: usd("pnl") },
@@ -4448,9 +4477,35 @@ function drawScoreMore() {
       { k: "pnl_carry", label: "Carry", num: true, fmt: usd("pnl_carry"), title: "Positions held from before the day, re-marked or settled" },
       { k: "rew", label: "Rewards", num: true, fmt: (r) => fmtUSD(r.rew, { dp: 0 }), title: "Modeled" },
       { k: "net", label: "Net", num: true, fmt: usd("net") },
-      { k: "tax", label: "Tax", num: true, fmt: (r) => r.tax == null ? '<span class="muted">—</span>' : r.tax < 0 ? '<span class="muted">gain</span>' : fmtPct(r.tax, 0), title: "Trading loss over rewards" },
-    ], fam.fams, { sortKey: "pnl", dir: 1, limit: 8,
-      totalRow: { family: "All families", pnl: fmtUSD(b.pnl, { sign: true, dp: 0 }), rew: fmtUSD(b.rew, { dp: 0 }), net: fmtUSD(b.net, { sign: true, dp: 0 }), tax: b.tax == null ? "" : fmtPct(b.tax, 0) } });
+      { k: "tax", label: "Tax", num: true, fmt: (r) => sbTax(r.tax), title: "Trading loss over rewards" },
+    ].concat(long), fam.fams, { sortKey: "pnl", dir: 1, limit: 8,
+      rowAttr: (r, i) => ser[r.family] ? ' class="click' + (SBFAM === r.family ? " sel" : "") + '" data-i="' + i + '"' : "",
+      onRow: (r) => {
+        if (!ser[r.family]) return;
+        SBFAM = SBFAM === r.family ? null : r.family; delete TSTATE.sb_ser;
+        try { if (SBFAM) sessionStorage.setItem("imm.sbf", SBFAM); else sessionStorage.removeItem("imm.sbf"); } catch (e) { /* private mode */ }
+        renderFarm();
+      },
+      totalRow: { family: "All families", pnl: fmtUSD(b.pnl, { sign: true, dp: 0 }), rew: fmtUSD(b.rew, { dp: 0 }), net: fmtUSD(b.net, { sign: true, dp: 0 }), tax: b.tax == null ? "" : fmtPct(b.tax, 0),
+        tax_long: bl.tax == null ? "" : fmtPct(bl.tax, 0), net_long: bl.net == null ? "" : fmtUSD(bl.net, { sign: true, dp: 0 }) } });
+    drawFamSeries();
+  }
+  if ($("sb_inc")) {
+    const ru = (c.tax || {}).rules || {}, ord = { recurred: 0, open: 1, held: 2, untested: 3 };
+    const cc = (v) => v == null ? '<span class="muted">—</span>' : '<span class="' + cls(v, 0.05) + '">' + (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1) + "¢</span>";
+    table($("sb_inc"), [
+      { k: "title", label: "Incident", fmt: (r) => esc(r.title || "") + ' <span class="fine mono">' + esc(r.id) + "</span>" },
+      { k: "verdict", label: "Read", sort: (r) => ord[r.verdict] == null ? 9 : ord[r.verdict],
+        fmt: (r) => '<span class="' + (r.verdict === "recurred" ? "down" : r.verdict === "held" ? "up" : "muted") + '">' + esc(r.verdict === "open" ? "open, no rule yet" : r.verdict || "") + "</span>" +
+          (r.verdict === "untested" && r.next_test ? ' <span class="fine">' + (r.test === "due" ? "test due " : "next test ") + sbDay(r.next_test) + "</span>" : "") },
+      { k: "rule_live", label: "Rule live", num: true, fmt: (r) => r.rule_live ? sbDay(r.rule_live) : '<span class="muted">—</span>' },
+      { k: "new", label: "New fills since", num: true, fmt: usd("new"), title: "The incident's markets' new fills from the day after its rule went live, measured" },
+      { k: "cts", label: "Contracts", num: true, fmt: (r) => r.cts == null ? '<span class="muted">—</span>' : fmtNum(r.cts) },
+      { k: "c", label: "¢ a contract", num: true, fmt: (r) => cc(r.c), title: "New fills since the rule, cents a contract" },
+      { k: "c_then", label: "In the incident", num: true, fmt: (r) => cc(r.c_then), title: "The same, on the incident's own days" },
+      { k: "worst", label: "Worst day since", num: true, fmt: (r) => r.worst_day ? usd("worst")(r) + ' <span class="fine">' + sbDay(r.worst_day) + "</span>" : '<span class="muted">—</span>' },
+      { k: "usd", label: "Trading, " + (ru.days || "") + " days", num: true, fmt: usd("usd"), title: "What the incident's own tagged market-days traded in the tax's window" },
+    ], ru.rows || [], { sortKey: "verdict", dir: 1, limit: 8 });
   }
   if ($("sb_paid")) {
     table($("sb_paid"), [
@@ -4478,6 +4533,34 @@ function drawScoreMore() {
     if (d.open) SBOPEN.add(d.dataset.k); else SBOPEN.delete(d.dataset.k);
     try { sessionStorage.setItem("imm.sb", JSON.stringify([...SBOPEN])); } catch (e) { /* private mode */ }
   }));
+}
+function drawFamSeries() {          // the family the reader tapped: its series (or events), tied to its line
+  const fam = (D.cards || {}).fam || {}, se = fam.series || {}, g = SBFAM ? (se.fams || {})[SBFAM] : null, host = $("sb_ser"), hd = $("sb_ser_h");
+  if (!host || !hd) return;
+  host.hidden = hd.hidden = !g;
+  if (!g) return;
+  const what = g.by === "event" ? "event" : "series", ld = se.long_days, o = g.other || {}, t = g.sum || {};
+  const usd = (k) => (r) => r[k] == null ? '<span class="muted">—</span>' : '<span class="' + cls(r[k]) + '">' + fmtUSD(r[k], { sign: true, dp: 0 }) + "</span>";
+  const rows = (g.rows || []).map((r) => Object.assign({ pnl_new: r.pnl - r.pnl_carry, net: r.rew + r.pnl, tax: r.rew > 0 ? -r.pnl / r.rew : null,
+    net_long: r.rew_long + r.pnl_long, tax_long: r.rew_long > 0 ? -r.pnl_long / r.rew_long : null }, r));
+  hd.innerHTML = "<b>" + esc(SBFAM) + '</b> <span class="when">by ' + what + " · " + rows.length + " of " + fmtNum(g.n) + " shown" +
+    (o.n ? "; the other " + fmtNum(o.n) + " came to trading " + fmtUSD(o.pnl, { sign: true, dp: 0 }) + " on " + fmtUSD(o.rew, { dp: 0 }) + " rewards (" + ld + " days: " + fmtUSD(o.pnl_long, { sign: true, dp: 0 }) + " on " + fmtUSD(o.rew_long, { dp: 0 }) + ")" : "") +
+    (se.long_days_read < ld ? " · " + se.long_days_read + " of " + ld + " days read" : "") + '</span><button type="button" class="more" id="sb_ser_x">Close</button>';
+  table(host, [
+    { k: "name", label: g.by === "event" ? "Event" : "Series", fmt: (r) => '<span class="mono">' + esc(r.name) + "</span>" },
+    { k: "pnl", label: "Trading", num: true, fmt: usd("pnl") },
+    { k: "pnl_new", label: "New fills", num: true, fmt: usd("pnl_new") },
+    { k: "pnl_carry", label: "Carry", num: true, fmt: usd("pnl_carry") },
+    { k: "rew", label: "Rewards", num: true, fmt: (r) => fmtUSD(r.rew, { dp: 0 }), title: "Modeled" },
+    { k: "net", label: "Net", num: true, fmt: usd("net") },
+    { k: "tax", label: "Tax", num: true, fmt: (r) => sbTax(r.tax) },
+    { k: "cts", label: "Contracts", num: true, fmt: (r) => fmtNum(r.cts), title: "Contracts filled in the " + se.days + " days" },
+    { k: "tax_long", label: "Tax, " + ld + " days", num: true, fmt: (r) => sbTax(r.tax_long) },
+    { k: "net_long", label: "Net, " + ld + " days", num: true, fmt: usd("net_long") },
+  ], rows, { sortKey: "pnl", dir: 1, limit: 8, empty: "Nothing traded or earned here in the " + ld + " days.",
+    totalRow: { name: "All " + fmtNum(g.n), pnl: fmtUSD(t.pnl, { sign: true, dp: 0 }), rew: fmtUSD(t.rew, { dp: 0 }), net: fmtUSD(t.net, { sign: true, dp: 0 }), tax: t.tax == null || t.tax < 0 ? "" : fmtPct(t.tax, 0),
+      tax_long: t.tax_long == null || t.tax_long < 0 ? "" : fmtPct(t.tax_long, 0), net_long: fmtUSD(t.net_long, { sign: true, dp: 0 }) } });
+  $("sb_ser_x").addEventListener("click", () => { SBFAM = null; try { sessionStorage.removeItem("imm.sbf"); } catch (e) { /* private mode */ } renderFarm(); });
 }
 
 /* ======================= the live strip ======================= */

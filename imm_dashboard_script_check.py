@@ -16,12 +16,28 @@ the first error it threw. A run passes when every view has data-ok, no
 data-err, and its parts all came in (no section left "Loading"). Exit 0 on a
 pass, 1 on a fail, 2 when there is no browser or no page to read.
 
+A busy box is not a broken page (Jack 2026-12-28: "Yes", to "make the page
+check wait out a busy box": one run in six that day failed with "3 section(s)
+still waiting for their parts" and passed on the next, and a check that fails
+falsely gets ignored). A view whose script ran clean to the end and whose only
+fault is parts still on their way is opened again in a fresh profile with
+twice the time, TRIES times in all; the line says which try passed. A script
+error, or a page that did not run to its end, fails on the first look.
+
+The light copy carries the review's cards AND the scoreboard with the tables
+behind it, worked out here on the live books (until 2026-12-28 only the first
+cards were staged, so the scoreboard's script was never drawn by this check).
+They are read from copies under the temp folder -- the cards' cache, the
+calibration, the tail of the risk daemon's newest log -- so a check from a
+worktree whose cards have a new shape never writes the live cache.
+
 Run it on a template, light-builder or server change before landing it.
 Read-only on the live folder: everything is written under a temp folder; the
 server listens on 127.0.0.1 only and stops with the run. test_imm_dashboard_
 script.py runs the no-data page the same way (no live data in a test).
 """
 import argparse
+import glob
 import os
 import re
 import shutil
@@ -37,7 +53,9 @@ BROWSERS = (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")
 VIEWS = (("desktop", 1400, 900), ("phone", 390, 844))
 BUDGET_MS = 20000                   # virtual time the page gets to fetch its parts and draw
+TRIES = 3                           # looks a view gets while its only fault is parts still on their way
 RUN_TIMEOUT = 180
+STAGED = []                         # what the last stage() put in the light copy's cards (run() prints it)
 HTML_RE = re.compile(r"<html\b([^>]*)>", re.I)
 BODY_RE = re.compile(r"<body\b([^>]*)>", re.I)
 
@@ -93,6 +111,49 @@ def verdict(view: str, kind: str, marks: dict) -> list:
     return bad
 
 
+def only_waiting(marks: dict, bad: list) -> bool:
+    """The script ran clean to the end and the one fault is parts not in yet: timing, not the page."""
+    return bool(marks["ok"] and not marks["err"] and marks["waiting"] and len(bad) == 1)
+
+
+def check_view(exe: str, url: str, view: str, kind: str, w: int, h: int, root: str, dump=dump_dom,
+               tries: int = TRIES) -> tuple:
+    """(the page's marks, the reasons it fails, the looks it took). A view
+    whose only fault is parts still on their way gets another look in a fresh
+    profile with twice the time, `tries` in all."""
+    budget = BUDGET_MS
+    for n in range(1, tries + 1):
+        marks = read_marks(dump(exe, url, w, h, os.path.join(root, f"profile-{kind}-{view}-{n}"), budget))
+        bad = verdict(view, kind, marks)
+        if not bad or n == tries or not only_waiting(marks, bad):
+            return marks, bad, n
+        budget *= 2
+    raise AssertionError("tries must be 1 or more")
+
+
+def seed_cards(page: str, status: str, dash: str) -> None:
+    """Copies, under the staged folders, of what the cards read beside the
+    live page: their cache (it remembers where the review's books are), the
+    calibration, and the tail of the risk daemon's newest log."""
+    import imm_dash_cards as C
+    live_dash = os.path.dirname(os.path.abspath(page))
+    live_status = os.path.dirname(live_dash)
+    for src, dst in ((os.path.join(live_dash, "cache", C.CACHE_NAME), os.path.join(dash, "cache", C.CACHE_NAME)),
+                     (os.path.join(live_status, C.CALIB_NAME), os.path.join(status, C.CALIB_NAME))):
+        if os.path.exists(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+    logs = sorted(glob.glob(os.path.join(os.path.dirname(live_status), C.RISK_DIR, "shadow_*.jsonl")))
+    if logs:
+        risk = os.path.join(os.path.dirname(status), C.RISK_DIR)
+        os.makedirs(risk, exist_ok=True)
+        with open(logs[-1], "rb") as f:
+            f.seek(max(0, os.path.getsize(logs[-1]) - C.LIMITS_TAIL_BYTES))
+            tail = f.read()
+        with open(os.path.join(risk, os.path.basename(logs[-1])), "wb") as f:
+            f.write(tail)
+
+
 def stage(page: str, root: str) -> str:
     """A status folder under `root` holding `page`'s data in this folder's
     template (the full page) and its light copy. Returns the dashboard folder."""
@@ -109,11 +170,17 @@ def stage(page: str, root: str) -> str:
         f.write(imm_dashboard.render(model))
     with open(full, encoding="utf-8") as f:
         model, shell = light.open_page(f.read())
-    try:                                                # the review's cards as the live copy carries them
+    try:                                                # the review's cards and scoreboard, as the live copy carries them
         import imm_dash_cards
-        model["cards"] = imm_dash_cards.cards(os.path.dirname(page), say=lambda _m: None)
+        seed_cards(page, status, dash)
+        quiet = lambda _m: None                         # noqa: E731
+        model["cards"] = dict(imm_dash_cards.cards(dash, say=quiet) or {}, **imm_dash_cards.scoreboard(dash, say=quiet))
     except Exception as e:                              # noqa: BLE001
         print(f"  (no review cards: {type(e).__name__}: {e})")
+    del STAGED[:]
+    c = model.get("cards") or {}
+    STAGED.extend(sorted(k for k, v in c.items() if v)
+                  + [f"{k}.{x}" for k, x in (("fam", "series"), ("tax", "rules")) if (c.get(k) or {}).get(x)])
     light.write_light(model, dash, shell)
     src = os.path.join(os.path.dirname(os.path.dirname(page)), "status_incentive_mm.json")
     if os.path.exists(src):
@@ -135,18 +202,19 @@ def run(page: str, keep: bool = False, out=print) -> int:
     fails = 0
     try:
         dash = stage(page, root)
+        staged = STAGED[:]
         serve._log_path = os.path.join(root, "serve.log")
         srv = serve.make_server(dash, 0)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         for kind, path in (("light", "/imm_dashboard.html"), ("full", "/imm_dashboard_full.html")):
             for view, w, h in VIEWS:
-                prof = os.path.join(root, f"profile-{kind}-{view}")
-                marks = read_marks(dump_dom(exe, base + path, w, h, prof))
-                bad = verdict(view, kind, marks)
+                marks, bad, n = check_view(exe, base + path, view, kind, w, h, root)
                 fails += bool(bad)
                 out(f"{'FAIL' if bad else 'ok  '} {kind:5s} {view:7s} sections {marks['sections']}, folded {marks['folded']}"
+                    + ("" if n == 1 else f" (look {n}: its parts were still on their way before)")
                     + ("" if not bad else ": " + "; ".join(bad)))
+        out(f"the light copy's cards: {', '.join(staged) or 'none'}")
     finally:
         if srv is not None:
             srv.shutdown()

@@ -34,6 +34,13 @@ five off:
   * tax: trading loss as a share of rewards over 7 and 28 days to yesterday,
     as measured and without the losses tagged as incidents
     (imm_review.tax_split). Re-read when the day or the registry changes.
+    With it, "rules": whether each ruled incident's loss came back since its
+    rule went live (imm_review.rules_since; IMM_DASH_RULES=0 leaves it out).
+  * fam: the review's family file over 7 days beside 28, with the weeks that
+    lost 90% of their rewards or more, and the edge watch
+    (imm_review.family_brief). With it, "series": what is inside each family,
+    from the day archives (imm_review.family_series; IMM_DASH_FAM_SERIES=0
+    leaves it out). Re-read when the day or the family file changes.
   * firm: the profit run-rate against the baseline and the working milestone,
     and the risk line: drawdown from the peak, worst day and days green in 30
     (imm_review.firm_brief). Re-read when the balance history or the plan
@@ -63,6 +70,9 @@ TAX_DAYS = (7, 28)
 PAID_GAP_ROWS = 4                       # series named each way under "paid against modeled"
 PAID_GAP_MIN_USD = 5.0                  # a series paid within this of its estimate is not named
 FAMILY_DAILY = "family_daily.csv"       # the daily review's family-by-day file, beside its incidents.json
+CARD_V = 2                              # in the tax and family cache keys: a new shape is read again at once
+SERIES_KEYS = ("name", "pnl", "pnl_carry", "rew", "cts", "pnl_long", "rew_long")   # the page works out the rest
+RULE_BARS = (("cts", "RULES_SINCE_MIN_CTS"), ("usd", "RULES_SINCE_RECUR_USD"), ("x", "RULES_SINCE_RECUR_X"))
 LIMITS_TAIL_BYTES = 400_000             # one line is ~20 KB
 LIMITS_MAX_AGE_S = 1800.0
 OPENS_DAYS = 7
@@ -186,6 +196,60 @@ def tax_card(tx_by_days: dict, day: str):
     return {"to": day, "wins": wins} if wins else None
 
 
+def rules_on() -> bool:
+    return os.environ.get("IMM_DASH_RULES", "1").strip() != "0"
+
+
+def fam_series_on() -> bool:
+    return os.environ.get("IMM_DASH_FAM_SERIES", "1").strip() != "0"
+
+
+def rules_card(rs: dict, tx: dict = None, rv=None):
+    """Did each incident's rule hold (Jack 2026-12-28: "Yes", to the review's
+    read of "whether each incident's rule has held since"; the tax cell already
+    read the tax with and without the incidents)? imm_review.rules_since's
+    verdict on every ruled incident -- its markets' new fills since the rule
+    went live -- beside what the incident cost in the tax's longest window
+    (tax_split's rows). An incident with a cost there and no rule read is
+    listed too: "open" (no rule yet) or "not read". None with neither."""
+    rows = [r for r in ((rs or {}).get("rows") or []) if isinstance(r, dict)]
+    inc = (tx or {}).get("incidents") or {}
+    cost = {str(r.get("id")): r for r in inc.get("rows") or [] if isinstance(r, dict)}
+    out = []
+    for r in rows:
+        a, t, c = r.get("since") or {}, r.get("then") or {}, cost.pop(str(r.get("id")), None) or {}
+        out.append({"id": r.get("id"), "title": str(r.get("title") or "")[:TITLE_CHARS], "verdict": r.get("verdict"),
+                    "rule_live": r.get("rule_live"), "test": r.get("test"), "next_test": r.get("next_test"),
+                    "new": a.get("new"), "cts": a.get("cts"), "c": a.get("c"), "days": a.get("days"),
+                    "worst": a.get("worst"), "worst_day": a.get("worst_day"), "c_then": t.get("c"), "usd": c.get("usd")})
+    for iid, c in cost.items():
+        out.append({"id": iid, "title": str(c.get("title") or "")[:TITLE_CHARS],
+                    "verdict": "open" if (c.get("status") or "open") == "open" else "not read",
+                    "rule_live": c.get("rule_live"), "usd": c.get("usd")})
+    if not out:
+        return None
+    card = {"to": (rs or {}).get("to"), "days": (tx or {}).get("days"), "n_rules": len(rows),
+            "n_cost": inc.get("n", 0), "usd": (tx or {}).get("incident_usd"),
+            "bars": {k: getattr(rv, name, None) for k, name in RULE_BARS}, "rows": out}
+    for v in ("held", "recurred", "untested", "open"):
+        card[v] = sum(1 for r in out if r["verdict"] == v)
+    return card
+
+
+def series_card(fs: dict):
+    """imm_review.family_series cut to what the page draws: per family its
+    rows (SERIES_KEYS; the page works out new fills, net and the tax), the sum
+    of the ones left out, and the family's own sums. None with no family."""
+    fams = (fs or {}).get("fams") if isinstance(fs, dict) else None
+    if not fams:
+        return None
+    return {"to": fs.get("to"), "days": fs.get("days"), "long_days": fs.get("long_days"),
+            "days_read": fs.get("days_read"), "long_days_read": fs.get("long_days_read"),
+            "fams": {f: {"by": g.get("by"), "n": g.get("n"), "other": g.get("other"), "sum": g.get("sum"),
+                         "rows": [{k: r.get(k) for k in SERIES_KEYS} for r in g.get("rows") or []]}
+                     for f, g in fams.items() if isinstance(g, dict)}}
+
+
 def limits_card(risk_dir: str, now: float = None, tail: int = LIMITS_TAIL_BYTES):
     """The risk daemon's newest line: the resting orders as a multiple of the
     account (its limit 2), the largest name's bids (limit 5), each with its
@@ -297,10 +361,17 @@ def scoreboard(dash_dir: str, rv=None, say=print, now: float = None) -> dict:
     try:
         today = et_today(now)
         day = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).date()
-        key = f"{day.isoformat()}:{stamp(where('incidents', lambda: review().incidents_path()))}"
+        key = (f"{day.isoformat()}:{stamp(where('incidents', lambda: review().incidents_path()))}"
+               f":{CARD_V}:{int(rules_on())}")
         have = cache.get("tax") or {}
         if have.get("key") != key:
-            card = tax_card({n: review().tax_split(day, n) for n in TAX_DAYS}, day.isoformat())
+            tx = {n: review().tax_split(day, n) for n in TAX_DAYS}
+            card = tax_card(tx, day.isoformat())
+            if card and rules_on():
+                try:                                    # its own try: the tax line goes out without it
+                    card["rules"] = rules_card(review().rules_since(day), tx.get(max(TAX_DAYS)), review())
+                except Exception as e:                  # noqa: BLE001
+                    say(f"! no rules-held lines: {type(e).__name__}: {e}")
             if card:
                 cache["tax"] = have = {"key": key, "card": card}
                 dirty = True
@@ -332,10 +403,16 @@ def scoreboard(dash_dir: str, rv=None, say=print, now: float = None) -> dict:
         today = et_today(now)
         day = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).date()
         src = where("family_daily", lambda: os.path.join(os.path.dirname(review().incidents_path()), FAMILY_DAILY))
-        key = f"{day.isoformat()}:{stamp(src)}"
+        key = f"{day.isoformat()}:{stamp(src)}:{CARD_V}:{int(fam_series_on())}"
         have = cache.get("fam") or {}
         if have.get("key") != key:
             card = review().family_brief(day)
+            if card and fam_series_on():
+                try:                                    # its own try: the family lines go out without it
+                    to = datetime.strptime(card["to"], "%Y-%m-%d").date()
+                    card["series"] = series_card(review().family_series(to))
+                except Exception as e:                  # noqa: BLE001
+                    say(f"! no series under the family lines: {type(e).__name__}: {e}")
             if card:
                 cache["fam"] = have = {"key": key, "card": card}
                 dirty = True
