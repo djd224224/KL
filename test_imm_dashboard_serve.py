@@ -415,5 +415,55 @@ class LiveStrip(unittest.TestCase):
         self.assertEqual(len(self.log_lines()), n)       # nothing but a section's name is ever written
 
 
+class Polymarket(unittest.TestCase):
+    """Jack 2026-12-29: "Build an IMM dashboard for Polymarket ... have it on Tailscale too"."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.d = os.path.join(self.root, "kalshi")
+        self.pm = os.path.join(self.root, "fair-test")
+        for d in (self.d, os.path.join(self.pm, "dashboard"), os.path.join(self.pm, "live")):
+            os.makedirs(d)
+        write_atomic(os.path.join(self.d, "imm_dashboard.html"), b"<p>kalshi</p>")
+        self.page = os.path.join(self.pm, "dashboard", "pm_dashboard.html")
+        with open(os.path.join(self.pm, "live", "status.json"), "w") as f:
+            json.dump({"mode": "live", "last_pass": 1000.0, "day_pnl": -1.5, "account": {"balance": 9876.5}}, f)
+        S._log_path = os.path.join(self.d, "serve.log")
+        self.srv = S.make_server(self.d, 0, pm_page=self.page)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        S._log_path = None
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    get = LiveStrip.get
+
+    def test_its_page_has_an_address_and_the_kalshi_page_keeps_its_own(self):
+        self.assertEqual(self.get(S.PM_ROUTE)[0].status, 503)         # not built yet
+        write_atomic(self.page, b"<p>polymarket</p>")
+        self.assertEqual(self.get(S.PM_ROUTE)[1], b"<p>polymarket</p>")
+        self.assertEqual(self.get(S.DEFAULT)[1], b"<p>kalshi</p>")
+
+    def test_its_strip(self):
+        r, body = self.get(S.PM_LIVE)
+        got = json.loads(body)
+        self.assertEqual((r.status, got["mode"], got["at"], got["pnl"], got["built"]), (200, "live", 1000.0, -1.5, None))
+        self.assertNotIn(b"9876", body)
+
+    def test_a_fault_in_it_is_its_own(self):
+        import pm_dashboard
+        with mock.patch.object(pm_dashboard, "live_strip", side_effect=KeyError("x")):
+            r, body = self.get(S.PM_LIVE)
+        self.assertEqual((r.status, body), (200, b"{}"))
+        self.assertEqual(json.loads(self.get(S.LIVE)[1])["build"], "")
+
+    def test_nothing_else_of_its_folder(self):
+        for path in ("/status.json", "/live/status.json", "/pm_dashboard/status.json", "/pm_dashboard/../live/status.json", "/test.json"):
+            self.assertEqual(self.get(path)[0].status, 404, path)
+
+
 if __name__ == "__main__":
     unittest.main()

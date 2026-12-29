@@ -185,6 +185,8 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 - **A pass that hangs 10 minutes** ends the process; the task starts it again.
 - **Paper and live keep separate folders and share one task**, so they never run together.
 
+**The page** (Jack 2026-12-29: "Build an IMM dashboard for Polymarket that's the same as the kalshi and have it on Tailscale too"): `pm_dashboard.py` writes it every 5 minutes (task "KL polymarket dashboard") from the bot's own files, with the Kalshi page's own styles, charts and tables. `imm_dashboard_serve.py` serves it to the tailnet at `/pm_dashboard.html`, beside the Kalshi one.
+
 **Left out on purpose:** the weather bot (`polymarket_wx.py`) stays untracked, because a key sits in its source.
 
 ## Go-live checklist (any other run)

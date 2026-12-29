@@ -47,6 +47,11 @@ Since 2026-12-28 (Jack: "Do all"):
   * /imm_dashboard/open?s=<section> logs "open <who> <section>": which
     sections get read, so a section is cut on evidence. No figure is in it.
 
+Since 2026-12-29 (Jack: "Build an IMM dashboard for Polymarket ... have it on
+Tailscale too"): /pm_dashboard.html is the Polymarket bot's page (pm_dashboard.py,
+task "KL polymarket dashboard") and /pm_dashboard/live.json its strip. A fault in
+either is that page's alone: the Kalshi page does not wait on it.
+
     pythonw imm_dashboard_serve.py [--port 8790] [--dir DASH_DIR] [--log PATH]
 """
 import argparse
@@ -72,6 +77,9 @@ PORT = 8790
 PAGES = {"/imm_dashboard.html": "imm_dashboard.html",          # the light copy when there is a fresh one
          "/imm_dashboard_full.html": "imm_dashboard.html"}
 DEFAULT = "/imm_dashboard.html"
+PM_ROUTE = "/pm_dashboard.html"
+PM_LIVE = "/pm_dashboard/live.json"
+PM_PAGE = os.path.join(HERE, "run-logs", "polymarket-imm", "fair-test", "dashboard", "pm_dashboard.html")
 PART_RE = re.compile(r"^/imm_dashboard/(\d{9,12})/([a-z0-9]{1,12})\.json$")
 APP_RE = re.compile(r"^/imm_dashboard/(app-[0-9a-f]{12}\.js)$")
 SEEN = "/imm_dashboard/seen"
@@ -174,9 +182,24 @@ class Live:
     def get(self) -> bytes:
         with self.lock:
             if time.time() - self.at >= LIVE_TTL:
-                self.body = json.dumps(live_state(self.dash_dir, self.full_page), separators=(",", ":")).encode("utf-8")
+                self.body = json.dumps(self.state(), separators=(",", ":")).encode("utf-8")
                 self.at = time.time()
             return self.body
+
+    def state(self) -> dict:
+        return live_state(self.dash_dir, self.full_page)
+
+
+class PmLive(Live):
+    """The Polymarket page's strip, from the bot's own status file."""
+
+    def state(self) -> dict:
+        try:
+            import pm_dashboard                  # here, so a fault in it never stops the Kalshi page
+            return pm_dashboard.live_strip(os.path.dirname(self.dash_dir))
+        except Exception as e:  # noqa: BLE001
+            log(f"! {PM_LIVE}: {e!r}")
+            return {}
 
 
 def read_shared(path: str) -> bytes:
@@ -271,7 +294,9 @@ class Front:
 
 
 def make_handler(pages: dict, dash_dir: str = DASH_DIR):
-    live = Live(dash_dir, pages[DEFAULT].path)
+    strips = {LIVE: Live(dash_dir, pages[DEFAULT].path)}
+    if PM_ROUTE in pages:
+        strips[PM_LIVE] = PmLive(os.path.dirname(pages[PM_ROUTE].path), pages[PM_ROUTE].path)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "imm-dash"
@@ -310,8 +335,8 @@ def make_handler(pages: dict, dash_dir: str = DASH_DIR):
             if path in ("", "/"):
                 self._plain(302, "see " + DEFAULT, body, {"Location": DEFAULT})
                 return
-            if path == LIVE:
-                data = live.get()
+            if path in strips:
+                data = strips[path].get()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
@@ -399,10 +424,11 @@ def make_handler(pages: dict, dash_dir: str = DASH_DIR):
     return Handler
 
 
-def make_server(dash_dir: str, port: int, host: str = "127.0.0.1"):
+def make_server(dash_dir: str, port: int, host: str = "127.0.0.1", pm_page: str = PM_PAGE):
     full = {name: Page(os.path.join(dash_dir, name)) for name in PAGES.values()}
     pages = {route: full[name] for route, name in PAGES.items()}
     pages[DEFAULT] = Front(dash_dir, pages[DEFAULT])
+    pages[PM_ROUTE] = Page(pm_page)
     srv = http.server.ThreadingHTTPServer((host, port), make_handler(pages, dash_dir))
     srv.daemon_threads = True
     srv.pages = pages
@@ -477,7 +503,7 @@ def main() -> int:
     except OSError as e:
         log(f"! cannot listen on 127.0.0.1:{a.port}: {e!r} (another copy running?)")
         return 1
-    log(f"serving {a.dir} {sorted(PAGES)} on http://127.0.0.1:{a.port}/ (pid {os.getpid()})")
+    log(f"serving {a.dir} {sorted(srv.pages)} on http://127.0.0.1:{a.port}/ (pid {os.getpid()})")
     start_warm(srv.pages, maker=Maker(a.dir, srv.pages[DEFAULT].path))
     try:
         srv.serve_forever()

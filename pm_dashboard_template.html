@@ -1,0 +1,626 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Polymarket Command Center</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<!-- pm_dashboard.py fills this page: the styles, helpers, charts and tables are the Kalshi page's own
+     (imm_dashboard_template.html), the sections below keep its order and names -->
+<style>/*__CSS__*/</style>
+
+<a class="acctbox acctm" id="acctBoxM" href="#cash" hidden></a>
+<header class="bar">
+  <div class="bar-in">
+    <div class="bar-main">
+    <div class="bar-row">
+      <div class="brand"><h1>Polymarket Command Center</h1><span id="live" class="pill"><span class="dot"></span><span id="liveTxt">Live</span></span></div>
+      <span id="asof" class="asof"></span>
+      <select id="winSel" class="winsel" aria-label="Time window"></select>
+      <span class="grow"></span>
+      <div class="seg" id="winSeg" role="group" aria-label="Time window"></div>
+    </div>
+    <div class="nav-row">
+    <nav class="nav" id="nav">
+      <a href="#drivers">Drivers</a>
+      <a href="#movers">Movers</a>
+      <a href="#quoting">Quoting</a>
+      <a href="#cash">Cash</a>
+      <a href="#evq">Events</a>
+      <a href="#dark">Dark markets</a>
+      <a href="#opps">Opportunities</a>
+      <a href="#risk">Risk &amp; halts<span class="badge" id="bRisk" hidden></span></a>
+      <a href="#fillday">Fill timing</a>
+      <a href="#fills">Fills</a>
+      <a href="#history">History</a>
+      <a href="#health">Health<span class="badge" id="bHealth" hidden></span></a>
+    </nav>
+    <input id="q" class="search" type="search" placeholder="Filter market, event, family" aria-label="Filter">
+    </div>
+    </div>
+    <a class="acctbox" id="acctBox" href="#cash" hidden></a>
+  </div>
+</header>
+
+<main class="wrap" id="app">
+  <div class="livebar" id="livebar" role="status" hidden></div>
+  <div class="summary">
+    <div class="card hero" id="hero"></div>
+    <div class="card chartcard">
+      <div class="cardhead"><h3 id="curveTitle">Cumulative, this window</h3><div class="legend" id="curveLegend"></div></div>
+      <div id="curve"></div>
+    </div>
+  </div>
+  <div class="grid2 byday" id="byday" hidden>
+    <div class="card chartcard">
+      <div class="cardhead"><h3>Per day</h3><div class="legend" id="bydLegend"></div></div>
+      <div id="bydMoney"></div>
+      <div class="bridge-note" id="bydNote"></div>
+    </div>
+    <div class="card chartcard">
+      <div class="cardhead"><h3>Paid by Polymarket against the model, per day</h3><div class="legend" id="paidLegend"></div></div>
+      <div id="paidCols"></div>
+      <div class="bridge-note" id="paidNote"></div>
+    </div>
+  </div>
+  <div class="tiles" id="tiles"></div>
+  <div class="attn" id="attn" aria-label="Needs attention"></div>
+
+  <section id="drivers">
+    <div class="shead"><h2>What drove the window</h2><span class="note">Modeled rewards and trading P&amp;L by family. Click a family for its markets, a header to sort.</span></div>
+    <div class="tw" id="drvTable"></div>
+    <div id="drvMktsBox" hidden><div class="sub-h"><span id="drvMktsHead"></span><span class="note">market by market, this window</span></div><div class="tw" id="drvMkts"></div></div>
+  </section>
+
+  <section id="movers">
+    <div class="shead"><h2>Movers</h2><span class="note" id="movNote"></span></div>
+    <div class="grid2">
+      <div><div class="sub-h">Largest trading P&amp;L moves<span class="note">marked to market</span></div><div class="tw" id="movPnl"></div></div>
+      <div><div class="sub-h">Top reward earners<span class="note">modeled, with the trading P&amp;L beside it</span></div><div class="tw" id="movRew"></div></div>
+    </div>
+  </section>
+
+  <section id="quoting">
+    <div class="shead"><h2>Quoting now</h2><span class="note" id="quoteNote"></span></div>
+    <div class="tw" id="quoteTable"></div>
+  </section>
+
+  <section id="cash">
+    <div class="shead"><h2>Cash</h2><span class="note">The whole Polymarket account, hand trades included, then what the bot may use and uses.</span></div>
+    <div class="statgrid" id="cashStats"></div>
+    <div><div class="sub-h">What the bot holds<span class="note">its own fills only; other positions in the account are not listed</span></div><div class="tw" id="heldTable"></div></div>
+  </section>
+
+  <section id="evq">
+    <div class="shead"><h2>Events</h2><span class="note">What is quoted now, by event: a resort-date, a race, a data release.</span></div>
+    <div class="tw" id="evqTable"></div>
+  </section>
+
+  <section id="dark">
+    <div class="shead"><h2>Dark markets</h2><span class="note">Paying markets of the covered families that rest nothing, and why.</span></div>
+    <div class="grid2">
+      <div><div class="sub-h">No fair price<span class="note">no fair, no quote</span></div><div class="tw" id="darkTable"></div></div>
+      <div><div class="sub-h">Chosen, but a side is stopped now</div><div class="tw" id="darkNow"></div></div>
+    </div>
+  </section>
+
+  <section id="opps">
+    <div class="shead"><h2>Opportunities</h2><span class="note" id="oppNote"></span></div>
+    <div class="grid2">
+      <div><div class="sub-h">Left out by a full limit<span class="note">best first; modeled $/day each would add</span></div><div class="tw" id="oppTable"></div></div>
+      <div><div class="sub-h">By limit<span class="note">what each full limit keeps out</span></div><div class="tw" id="oppWhy"></div></div>
+    </div>
+  </section>
+
+  <section id="risk">
+    <div class="shead"><h2>Risk &amp; halts</h2><span class="note">What is stood down, what is close to a limit, and where the dollars sit.</span></div>
+    <div class="grid2">
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div id="meters" class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:12px"></div>
+        <div><div class="sub-h">Stops on now<span class="note">the same controls as the Kalshi bot's</span></div><div class="tw" id="haltTable"></div></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div><div class="sub-h">Dollars at risk by shared bet<span class="note">held at its worst case plus the riskier resting side</span></div><div class="tw" id="capTable"></div></div>
+        <div><div class="sub-h">Stops that started<span class="note">today and yesterday, newest first</span></div><div class="tw" id="holdLog"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="fillday">
+    <div class="shead"><h2>Fills through the day</h2><span class="note">By ET hour, this window: when the book fills and what the fills were worth 30 minutes later.</span></div>
+    <div class="grid2">
+      <div class="card chartcard"><div class="cardhead"><h3>Contracts filled, by hour</h3></div><div id="fdCts"></div></div>
+      <div class="card chartcard"><div class="cardhead"><h3>30-minute mark-out in dollars, by hour</h3></div><div id="fdMo"></div></div>
+    </div>
+  </section>
+
+  <section id="fills">
+    <div class="shead"><h2>Fills &amp; adverse selection</h2><span class="note">Mark-out = the middle of the others' book at a horizon against the fill price, per contract on our side (negative = picked off). Edge = our fair against the fill price.</span></div>
+    <div><div class="sub-h">By family<span class="note">¢ per contract</span></div><div class="tw" id="fillFam"></div></div>
+    <div><div class="sub-h">Fills in the window<span class="note" id="fillNote">newest first</span></div><div class="tw" id="fillList"></div></div>
+  </section>
+
+  <section id="history">
+    <div class="shead"><h2>Daily history</h2><span class="note">ET days. Paid is what Polymarket's own list says; it comes a day or more late.</span></div>
+    <div class="tw" id="histTable"></div>
+  </section>
+
+  <section id="health">
+    <div class="shead"><h2>Bot health</h2><span class="note">Heartbeat, orders, data freshness and how the numbers are built.</span></div>
+    <div class="statgrid" id="healthStats"></div>
+    <div class="grid2">
+      <div><div class="sub-h">Data freshness</div><div class="tw" id="sinks"></div></div>
+      <div><div class="sub-h">How the numbers are built</div>
+        <p class="explain"><b>Modeled rewards</b> are the bot's own estimate: Polymarket's published reward rules on the book as the bot saw it, added up over the time it quoted. It is a model. In October Polymarket paid about a quarter of what the model said, so read <b>Paid</b> beside it.</p>
+        <p class="explain"><b>Trading P&amp;L</b> counts the bot's own fills only, marked at the middle of the others' book, with the exchange's maker rebate included. <b>Net</b> is the two added together, both modeled and measured parts.</p>
+        <p class="explain"><b>Dollars at risk</b>: what a held position loses if it settles against us, plus the riskier side of the resting quotes past what they close.</p>
+        <p class="explain"><b>Fair</b>: for elections, economy and state winners, the middle of Kalshi's book on the same bet; for ski, a snowfall model. Where Kalshi lists the same resort, its price also limits ours.</p>
+        <p class="explain"><b>To turn the bot off</b>: an empty file named HALT in run-logs\polymarket-imm\ cancels every order at the next pass.</p>
+      </div>
+    </div>
+    <footer id="foot"></footer>
+  </section>
+  <div class="foldctl" id="foldCtl" hidden><button type="button" class="more" id="foldBtn"></button></div>
+</main>
+
+<div class="tip" id="tip" hidden></div>
+
+<script>
+"use strict";
+const D = /*__DATA__*/null;
+/*__UTILITIES__*/
+/* ======================= state ======================= */
+const WKEYS = ["today", "yday", "7d", "all"];
+let W = WKEYS.indexOf(store("pm.win")) >= 0 ? store("pm.win") : "today";
+let Q = "", DRV = store("pm.drv") || "", AGG = null, LIVE = null, LIVEBUSY = false;
+const B = (D && D.bot) || {}, H = (D && D.health) || {}, LIM = B.limits || {}, USE = B.use || {};
+const NARROW = (() => { try { return matchMedia("(max-width: 640px)").matches; } catch (e) { return false; } })();
+const FOLD = NARROW && store("pm.fold") !== "0";
+const PHONE_ROWS = 5;
+const SECS = [...document.querySelectorAll("#app > section")].map((x) => x.id);
+const OPENSEC = new Set((() => { try { return JSON.parse(sessionStorage.getItem("pm.sec") || "[]"); } catch (e) { return []; } })());
+const nowS = () => Date.now() / 1000;
+const win = () => D.windows[W];
+const label = (s) => (D.names[s] || [s])[0];
+const famName = (f) => D.families[f] || f;
+const famOf = (s) => (D.names[s] || [s, "other"])[1];
+const evOf = (s) => (D.names[s] || [s, "", s])[2];
+const cents = (p) => p == null ? "—" : fmtC(p * 100);
+const halted = () => B.halted_until > nowS();
+function matchQ(...xs) { return !Q || xs.some((x) => String(x || "").toLowerCase().indexOf(Q) >= 0); }
+function mktCell(s, sub) { return '<div class="cell-main"><span>' + esc(label(s)) + '</span><span class="t2">' + (sub != null ? esc(sub) : '<span class="mono">' + esc(s) + "</span>") + "</span></div>"; }
+function tag(kind, text) { return '<span class="tag ' + kind + '">' + esc(text) + "</span>"; }
+function badge(id, n, kind) { const b = $(id); b.hidden = !n; b.textContent = n; b.className = "badge " + (kind || ""); }
+// a limit's or a stop's key in words: "region:utah", "event:skistc-alta-2027-01-31", a market's own slug
+const KINDS = { region: "Region", resort: "Resort", release: "Data release", party: "Parties", person: "Person", event: "Event", family: "Family", budget: "The whole budget" };
+function keyName(k) {
+  const i = String(k).indexOf(":");
+  if (i < 0) return KINDS[k] || label(k);
+  const kind = k.slice(0, i), v = k.slice(i + 1);
+  if (kind === "family") return "Family: " + famName(v);
+  const m = kind === "event" && (B.markets || []).find((x) => evOf(x.slug) === v);
+  return (KINDS[kind] || kind) + ": " + (m ? label(m.slug).split(" | ")[0] : v);
+}
+function etHour(ts) { return +new Date(ts * 1000).toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, hour: "2-digit" }) % 24; }
+
+/* ======================= the phone page ======================= */
+function folded(id) { return FOLD && SECS.indexOf(id) >= 0 && !OPENSEC.has(id); }
+function saveSec() { try { sessionStorage.setItem("pm.sec", JSON.stringify([...OPENSEC])); } catch (e) { /* private mode */ } }
+function unfold(id) {
+  if (!folded(id)) return;
+  OPENSEC.add(id); saveSec();
+  $(id).classList.remove("fold");
+  DRAW[id]();                        // again, at its real width
+}
+function refold(id) {
+  OPENSEC.delete(id); saveSec();
+  $(id).classList.add("fold");
+  if ($(id).getBoundingClientRect().top < 0) $(id).scrollIntoView();
+}
+const SECSUM = {
+  drivers: () => { const f = AGG.fams.slice().sort((a, b) => b.net - a.net); return f.length ? famName(f[0].f) + " " + fmtUSD(f[0].net, { sign: true }) : ""; },
+  quoting: () => fmtNum((B.markets || []).length) + " markets · " + fmtUSD(B.est_rate_day) + "/day modeled",
+  cash: () => B.account ? fmtUSD(B.account.buying_power, { dp: 0 }) + " free" : "",
+  opps: () => fmtNum((D.ranked.skipped || []).length) + " left out",
+  risk: () => stops().length + (stops().length === 1 ? " stop" : " stops") + " on",
+  fills: () => fmtNum(AGG.tot.fills) + " fills",
+  history: () => fmtNum(D.days.length) + " days",
+  health: () => "heartbeat " + ago(H.at),
+};
+function secSums() {
+  if (FOLD) SECS.forEach((id) => { const el = document.querySelector("#" + id + " > .shead .sum"); if (el) el.textContent = SECSUM[id] ? SECSUM[id]() : ""; });
+}
+if (D && FOLD) {
+  document.body.classList.add("phone");
+  SECS.forEach((id) => {
+    const el = $(id), hd = el.querySelector(".shead"), sum = document.createElement("span");
+    sum.className = "sum"; hd.querySelector("h2").after(sum);
+    if (!OPENSEC.has(id)) el.classList.add("fold");
+    hd.addEventListener("click", () => { if (folded(id)) unfold(id); else refold(id); });
+  });
+  $(SECS[0]).before($("q"));
+}
+
+/*__CHARTS__*/
+
+/* ======================= the window ======================= */
+function aggregate() {
+  const mk = win().markets, fams = {}, tot = { rew: 0, pnl: 0, net: 0, fills: 0, cts: 0, usd: 0, n: 0 }, rows = [];
+  for (const s in mk) {
+    const m = mk[s];
+    if (!matchQ(s, label(s), evOf(s), famName(famOf(s)))) continue;
+    const r = { s, f: famOf(s), rew: m.rew, pnl: m.pnl, net: m.rew + m.pnl, fills: m.fills, cts: m.cts, usd: m.usd, n: 1 };
+    rows.push(r);
+    const g = fams[r.f] || (fams[r.f] = { f: r.f, rew: 0, pnl: 0, net: 0, fills: 0, cts: 0, usd: 0, n: 0 });
+    for (const k of ["rew", "pnl", "net", "fills", "cts", "usd", "n"]) { g[k] += r[k]; tot[k] += r[k]; }
+  }
+  AGG = { rows, tot, fams: Object.values(fams) };
+}
+function paidIn(f) {                 // [paid, modeled on the same days] of the window; f = a family, or all
+  let p = 0, m = 0, n = 0;
+  for (const d of D.days) {
+    if (win().days.indexOf(d.d) < 0 || d.paid == null) continue;
+    n += 1;
+    p += f ? num((D.paid_by_family[d.d] || {})[f]) : d.paid;
+    m += f ? num((d.fam[f] || [0])[0]) : d.rew;
+  }
+  return n ? [p, m, n] : null;
+}
+const STALE = H.closed ? 3 * 3600 : 600;       // the alert job's own limits (polymarket_watch.stale)
+function setWin(k) { W = k; store("pm.win", k); renderAll(); }
+function winFills() { const w = win(); return D.fills.filter((f) => f.t >= w.start && f.t < w.end && matchQ(f.slug, label(f.slug), evOf(f.slug), famName(famOf(f.slug)))); }
+
+/* ======================= header and summary ======================= */
+function renderHeader() {
+  const age = nowS() - num(H.at), built = nowS() - D.generated, bad = age > STALE;
+  $("live").className = "pill" + (bad || halted() || B.halt_file ? " bad" : "");
+  $("liveTxt").textContent = bad ? "Stopped" : H.closed ? "Exchange closed" : B.halt_file ? "Turned off" : halted() ? "Loss stop" : B.mode === "live" ? "Live" : "Paper";
+  $("asof").textContent = (FOLD ? "" : "Data as of ") + tET(D.generated) + " (" + dur(built) + (built > 1200 ? ", not refreshed)" : " ago)");
+  if (document.activeElement !== $("winSel")) $("winSel").innerHTML = WKEYS.map((k) => '<option value="' + k + '"' + (k === W ? " selected" : "") + ">" + esc(D.windows[k].label) + "</option>").join("");
+  $("winSeg").innerHTML = WKEYS.map((k) => '<button type="button" data-w="' + k + '" aria-pressed="' + (k === W) + '" title="' + esc(D.windows[k].desc) + '">' + esc(D.windows[k].label) + "</button>").join("");
+  $("winSeg").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => setWin(b.dataset.w)));
+}
+function renderSummary() {
+  const t = AGG.tot, w = win(), last14 = D.days.slice(-14), paid = paidIn();
+  $("hero").innerHTML =
+    '<div><div class="lbl">Net impact · ' + esc(w.desc) + '</div><div class="big ' + cls(t.net) + '">' + fmtUSD(t.net, { sign: true }) + "</div>" +
+    '<div class="sub">Modeled rewards plus mark-to-market trading P&amp;L' + (Q ? ", filtered" : "") + "</div></div>" +
+    '<div class="split">' +
+    '<div><div class="k"><i class="key" style="background:var(--s-rew)"></i>Modeled rewards</div><div class="v">' + fmtUSD(t.rew) + '</div><div class="s">' +
+      (paid ? "paid " + fmtUSD(paid[0]) + " of " + fmtUSD(paid[1]) + " modeled, " + paid[2] + (paid[2] === 1 ? " day" : " days") : "nothing paid yet in this window") + "</div>" + spark(last14.map((d) => d.rew), css("--s-rew"), true) + "</div>" +
+    '<div><div class="k"><i class="key" style="background:var(--s-trade)"></i>Trading P&amp;L</div><div class="v ' + cls(t.pnl) + '">' + fmtUSD(t.pnl, { sign: true }) + '</div><div class="s">' + fmtNum(t.fills) + " fills · " + fmtNum(t.cts) + " contracts</div>" + spark(last14.map((d) => d.pnl), css("--s-trade"), true) + "</div></div>";
+  const sides = {};
+  for (const o of B.orders || []) (sides[o.slug] || (sides[o.slug] = {}))[o.side] = 1;
+  const two = Object.values(sides).filter((x) => x.bid && x.ask).length, one = Object.keys(sides).length - two;
+  const used = num(USE.budget), room = num(LIM.daily_loss) + Math.min(num(B.day_pnl), 0), held = Object.values(B.positions || {}).filter((p) => p.pos);
+  const tiles = [
+    { lbl: "Modeled pace", val: fmtUSD(B.est_rate_day) + ' <span class="vs">a day</span>', sub: fmtUSD(B.est_rewards_today) + " so far today", sub2: "at the quotes resting now; a model, not pay" },
+    { lbl: "Quoting now", val: fmtNum(two + one) + ' <span class="vs">of ' + fmtNum((B.markets || []).length) + " chosen</span>", sub: fmtNum(two) + " two-sided · " + fmtNum(one) + " one-sided · " + fmtNum(held.length) + " held", sub2: fmtNum((B.orders || []).length) + " orders resting" },
+    { lbl: "Dollars at risk", val: fmtUSD(used, { dp: 0 }) + ' <span class="vs">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>", sub: LIM.budget ? fmtPct(used / LIM.budget, 0) + " of the budget" : "no limits in this run's status", sub2: "held at its worst case plus the riskier resting side" },
+    { lbl: "Loss room today", val: LIM.daily_loss ? fmtUSD(room) : "—", valCls: LIM.daily_loss && room < LIM.daily_loss / 2 ? "down" : "", sub: "trading today " + money(B.day_pnl), sub2: LIM.daily_loss ? "quoting stops for the day at " + fmtUSD(-LIM.daily_loss, { dp: 0 }) : "" },
+  ];
+  $("tiles").innerHTML = tiles.map((x) => '<div class="card tile"><div class="lbl"><span>' + x.lbl + '</span></div><div class="val ' + (x.valCls || "") + '">' + x.val + '</div><div class="sub">' + x.sub + '</div><div class="sub2">' + x.sub2 + "</div></div>").join("");
+  const c = w.curve;
+  $("curveTitle").textContent = "Cumulative through the window · " + w.desc;
+  const series = [
+    { name: "Net", color: css("--s-net"), pts: c.map((p) => [p[0], p[1] + p[2]]), width: 2.5 },
+    { name: "Trading P&L", color: css("--s-trade"), pts: c.map((p) => [p[0], p[2]]) },
+    { name: "Modeled rewards", color: css("--s-rew"), pts: c.map((p) => [p[0], p[1]]) }];
+  const lp = c[c.length - 1] || [0, 0, 0];
+  $("curveLegend").innerHTML = series.map((s, i) => '<span><i class="keyline" style="background:' + s.color + '"></i>' + esc(s.name) + " <b>" + fmtUSD([lp[1] + lp[2], lp[2], lp[1]][i], { sign: i < 2 }) + "</b></span>").join("");
+  lineChart($("curve"), series, { height: 250, x0: w.start, x1: w.end, xticks: timeTicks, yfmt: (v) => fmtUSD(v, { dp: Math.max(...c.map((p) => Math.abs(p[1]) + Math.abs(p[2])), 0) < 8 ? 2 : 0 }), label: "Cumulative net, trading P&L and modeled rewards" });
+}
+function dayTip(d) {
+  return [{ name: "Net", value: fmtUSD(d.rew + num(d.pnl), { sign: true }) }, { name: "Modeled rewards", value: fmtUSD(d.rew), color: css("--s-rew") },
+    { name: "Trading P&L", value: fmtUSD(d.pnl, { sign: true }), color: css("--s-trade") }, { name: "Paid", value: d.paid == null ? "not yet" : fmtUSD(d.paid), color: css("--s-net") }, { name: "Fills", value: fmtNum(d.fills) }];
+}
+function renderByDay() {
+  const ds = D.days.filter((d) => win().days.indexOf(d.d) >= 0), on = W === "7d" || W === "all";
+  $("byday").hidden = !on;
+  if (!on) return;
+  const x = (d) => dET(Date.parse(d.d + "T17:00:00Z") / 1000), keys = (list) => list.map((s) => '<span><i class="key" style="background:' + s.color + '"></i>' + esc(s.name) + "</span>").join("");
+  const A = [{ name: "Modeled rewards", color: css("--s-rew") }, { name: "Trading P&L", color: css("--s-trade") }, { name: "Net", color: css("--s-net") }];
+  columns($("bydMoney"), ds.map((d) => ({ x: x(d), head: day(d.d) + (d.live ? " (so far)" : ""), vals: [d.rew, d.pnl, d.rew + num(d.pnl)], tip: dayTip(d) })), { series: A, height: 210, label: "Modeled rewards, trading P&L and net per day" });
+  $("bydLegend").innerHTML = keys(A);
+  $("bydNote").textContent = "The whole bot, whatever the filter says." + (ds.some((d) => d.live) ? " Today is so far." : "");
+  const P = [{ name: "Modeled", color: css("--s-rew") }, { name: "Paid", color: css("--s-net") }], got = paidIn();
+  columns($("paidCols"), ds.map((d) => ({ x: x(d), head: day(d.d), vals: [d.rew, d.paid], tip: dayTip(d) })), { series: P, height: 210, label: "Paid rewards against the model per day" });
+  $("paidLegend").innerHTML = keys(P);
+  $("paidNote").textContent = got ? "Paid " + fmtUSD(got[0]) + " where the model said " + fmtUSD(got[1]) + (got[1] > 0 ? ": " + fmtPct(got[0] / got[1], 0) : "") + ", over the days Polymarket has listed." : "Polymarket has not listed pay for these days yet.";
+}
+
+/* ======================= attention ======================= */
+function stops() {
+  const out = (B.holds || []).filter((h) => h.until > nowS()).map((h) => ({ key: h.key, side: h.side || "", until: h.until, why: h.why }));
+  for (const s in B.market_halts || {}) if (B.market_halts[s] > nowS()) out.push({ key: s, side: "both", until: B.market_halts[s], why: "market halt" });
+  for (const g in B.unwind || {}) out.push({ key: g, side: "ask", until: null, why: "net short past half the cap: no asks until flat" });
+  return out;
+}
+function attentionItems() {
+  const out = [], age = nowS() - num(H.at);
+  if (age > STALE) out.push({ s: "crit", t: "The bot's last pass was " + (H.at ? dur(age) + " ago" : "never: every pass since the start has failed"), go: "health" });
+  else if (H.closed) out.push({ s: "warn", t: "Polymarket is closed for maintenance: no orders until it is back", go: "health" });
+  if (B.halt_file) out.push({ s: "crit", t: "Turned off: a HALT file is in place", go: "risk" });
+  if (halted()) out.push({ s: "crit", t: "Daily loss stop on until " + dtET(B.halted_until), go: "risk" });
+  if (B.unwind_only) out.push({ s: "warn", t: "UNWIND_ONLY: quoting only what closes a position", go: "risk" });
+  if (LIM.daily_loss && !halted() && num(B.day_pnl) < -0.5 * LIM.daily_loss) out.push({ s: "warn", t: "Trading today " + fmtUSD(B.day_pnl, { sign: true }) + " is past half the daily loss stop", go: "risk" });
+  for (const g in USE) { const cap = capOf(g); if (cap && USE[g] > 1.02 * cap) out.push({ s: "crit", t: "Over a limit: " + keyName(g) + " " + fmtUSD(USE[g], { dp: 0 }) + " of " + fmtUSD(cap, { dp: 0 }), go: "risk" }); }
+  const st = stops();
+  if (st.length) out.push({ s: "warn", t: st.length + (st.length === 1 ? " stop" : " stops") + " on: " + st.slice(0, 2).map((h) => keyName(h.key)).join(", ") + (st.length > 2 ? ", …" : ""), go: "risk" });
+  if (num(H.orders.reject)) out.push({ s: "warn", t: fmtNum(H.orders.reject) + " orders refused today", go: "health" });
+  const tr = H.trouble || {};
+  for (const k in tr) out.push({ s: "warn", t: "Since the last start: " + k + " " + tr[k], go: "health" });
+  if (B.mode === "live" && nowS() - num(H.watch_at) > 1200) out.push({ s: "warn", t: "The alert job last looked " + (H.watch_at ? ago(H.watch_at) : "never"), go: "health" });
+  if (!out.length) out.push({ s: "good", t: "No halts, limits or failures need attention", go: "risk" });
+  return out;
+}
+function renderAttention() {
+  const items = attentionItems();
+  $("attn").innerHTML = items.map((x, i) => '<button type="button" class="chip ' + x.s + '" data-i="' + i + '">' + ICON[x.s] + "<span>" + esc(x.t) + "</span></button>").join("");
+  $("attn").querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => { const go = items[+b.dataset.i].go; unfold(go); $(go).scrollIntoView(); }));
+  for (const [id, go] of [["bRisk", "risk"], ["bHealth", "health"]]) {
+    const xs = items.filter((x) => x.go === go && x.s !== "good");
+    badge(id, xs.length, xs.some((x) => x.s === "crit") ? "crit" : "warn");
+  }
+}
+
+/* ======================= sections ======================= */
+const usdCol = (k, lab, o) => ({ k, label: lab, num: true, fmt: (r) => o && o.plain ? fmtUSD(r[k]) : money(r[k]) });
+function renderDrivers() {
+  const t = AGG.tot;
+  table($("drvTable"), [
+    { k: "f", label: "Family", sort: (r) => famName(r.f), fmt: (r) => "<b>" + esc(famName(r.f)) + "</b>" },
+    { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) },
+    usdCol("rew", "Modeled rewards", { plain: true }),
+    { k: "paid", label: "Paid / modeled", num: true, nosort: true, title: "over the window's days Polymarket has listed", fmt: (r) => { const p = paidIn(r.f); return p ? fmtUSD(p[0]) + ' <span class="muted">/ ' + fmtUSD(p[1]) + "</span>" : '<span class="muted">not yet</span>'; } },
+    usdCol("pnl", "Trading P&amp;L"), usdCol("net", "Net"),
+    { k: "fills", label: "Fills", num: true, fmt: (r) => fmtNum(r.fills) }, { k: "cts", label: "Contracts", num: true, fmt: (r) => fmtNum(r.cts) },
+  ], AGG.fams, { sortKey: "net", empty: "Nothing earned or traded in this window yet.", rowAttr: (r, i) => ' data-i="' + i + '" style="cursor:pointer"',
+    onRow: (r) => { DRV = DRV === r.f ? "" : r.f; store("pm.drv", DRV); delete TSTATE.drvMkts; renderDrivers(); },
+    totalRow: { f: "All", n: fmtNum(t.n), rew: fmtUSD(t.rew), pnl: money(t.pnl), net: money(t.net), fills: fmtNum(t.fills), cts: fmtNum(t.cts) } });
+  const rows = AGG.rows.filter((r) => r.f === DRV);
+  $("drvMktsBox").hidden = !rows.length;
+  if (rows.length) { $("drvMktsHead").textContent = famName(DRV); marketTable($("drvMkts"), rows, "net", 25); }
+}
+function marketTable(host, rows, sortKey, limit, presort) {
+  table(host, [
+    { k: "s", label: "Market", sort: (r) => label(r.s), fmt: (r) => mktCell(r.s) },
+    usdCol("rew", "Modeled rewards", { plain: true }), usdCol("pnl", "Trading P&amp;L"), usdCol("net", "Net"),
+    { k: "cts", label: "Contracts", num: true, fmt: (r) => fmtNum(r.cts) },
+  ], rows, { sortKey, presort, limit, empty: "Nothing in this window yet." });
+}
+function renderMovers() {
+  $("movNote").textContent = win().label + ", " + win().desc;
+  marketTable($("movPnl"), AGG.rows.filter((r) => Math.abs(r.pnl) >= 0.005), null, 10, (a, b) => Math.abs(b.pnl) - Math.abs(a.pnl));
+  marketTable($("movRew"), AGG.rows.filter((r) => r.rew > 0), "rew", 10);
+}
+function flags(m) {
+  const b = m.blocked || {}, out = [];
+  for (const side of ["bid", "ask"]) if (b[side]) out.push(tag("warn", "no " + side + ": " + b[side]));
+  if (m.reduce_only) out.push(tag("info", "closing only"));
+  if ((m.half || []).length) out.push(tag("info", "half size: " + m.half.join(", ")));
+  return out.join(" ");
+}
+function ours() {
+  const out = {};
+  for (const o of B.orders || []) { const r = out[o.slug] || (out[o.slug] = {}); if (!r[o.side] || (o.side === "bid" ? o.price > r[o.side][0] : o.price < r[o.side][0])) r[o.side] = [o.price, o.qty]; }
+  return out;
+}
+function quoteRows() {
+  const o = ours();
+  return (B.markets || []).filter((m) => matchQ(m.slug, m.label, evOf(m.slug), famName(famOf(m.slug)))).map((m) => Object.assign({ o: o[m.slug] || {}, f: famOf(m.slug) }, m));
+}
+function renderQuoting() {
+  const rows = quoteRows(), px = (x) => x ? cents(x[0]) + ' <span class="muted">×' + fmtNum(x[1]) + "</span>" : '<span class="muted">—</span>';
+  $("quoteNote").textContent = rows.length + " markets chosen, " + fmtUSD(rows.reduce((a, r) => a + num(r.est_day), 0)) + "/day modeled. The book is the others' best prices.";
+  table($("quoteTable"), [
+    { k: "slug", label: "Market", sort: (r) => label(r.slug), fmt: (r) => mktCell(r.slug) },
+    { k: "f", label: "Family", sort: (r) => famName(r.f), fmt: (r) => esc(famName(r.f)) },
+    { k: "fair", label: "Fair", num: true, title: "Kalshi's middle on the same bet, or the snowfall model", fmt: (r) => cents(r.fair) + (r.source ? ' <span class="muted small">' + (r.source === "ski" ? "model" : "Kalshi") + "</span>" : "") },
+    { k: "bid", label: "Book", num: true, fmt: (r) => cents(r.bid) + " / " + cents(r.ask) },
+    { k: "ob", label: "Our bid", num: true, sort: (r) => r.o.bid && r.o.bid[0], fmt: (r) => px(r.o.bid) },
+    { k: "oa", label: "Our ask", num: true, sort: (r) => r.o.ask && r.o.ask[0], fmt: (r) => px(r.o.ask) },
+    { k: "est_day", label: "$/day", num: true, title: "modeled rewards a day at the quotes resting now", fmt: (r) => fmtUSD(r.est_day) },
+    { k: "pos", label: "Held", num: true, fmt: (r) => r.pos ? fmtNum(r.pos) : '<span class="muted">0</span>' },
+    { k: "usd", label: "At risk", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) },
+    { k: "fl", label: "Notes", nosort: true, fmt: flags },
+  ], rows, { sortKey: "est_day", limit: 25, empty: Q ? "No market matches the filter." : "Nothing is chosen right now." });
+}
+function stat(k, v, s) { return '<div class="card stat"><div class="k">' + k + '</div><div class="v">' + v + '</div><div class="s">' + (s || "") + "</div></div>"; }
+function renderCash() {
+  const a = B.account, held = Object.entries(B.positions || {}).filter((x) => x[1].pos).map(([s, p]) => {
+    const mark = p.mark == null ? p.avg : p.mark;
+    return { s, pos: p.pos, avg: p.avg, mark: p.mark, un: p.pos * (mark - p.avg), worst: p.pos > 0 ? p.pos * mark : -p.pos * (1 - mark) };
+  }).filter((r) => matchQ(r.s, label(r.s), evOf(r.s)));
+  $("cashStats").innerHTML = (a ? stat("Account balance", fmtUSD(a.balance), "read " + tET(Date.parse(a.at) / 1000) + ", hand trades included") +
+      stat("Free to trade", fmtUSD(a.buying_power), "Polymarket's buying power") + stat("Tied up", fmtUSD(a.margin), "margin behind positions and orders") : stat("Account", "—", "paper: no account is read")) +
+    stat("The bot's budget", fmtUSD(LIM.budget, { dp: 0 }), LIM.budget ? fmtUSD(USE.budget, { dp: 0 }) + " used now" : "") +
+    stat("Bot P&amp;L since start", fmtUSD(D.windows.all.curve.length ? D.windows.all.curve.slice(-1)[0][2] : null, { sign: true }), "trading, marked to market");
+  table($("heldTable"), [
+    { k: "s", label: "Market", sort: (r) => label(r.s), fmt: (r) => mktCell(r.s) },
+    { k: "pos", label: "Contracts", num: true, title: "negative = sold", fmt: (r) => fmtNum(r.pos) },
+    { k: "avg", label: "Paid", num: true, fmt: (r) => cents(r.avg) }, { k: "mark", label: "Mark", num: true, fmt: (r) => cents(r.mark) },
+    { k: "un", label: "Unrealized", num: true, fmt: (r) => money(r.un) },
+    { k: "worst", label: "Can still lose", num: true, title: "from today's mark, if it settles against us", fmt: (r) => fmtUSD(r.worst) },
+  ], held, { sortKey: "worst", limit: 15, empty: "The bot holds nothing.", totalRow: held.length ? { s: "All", un: money(held.reduce((x, r) => x + r.un, 0)), worst: fmtUSD(held.reduce((x, r) => x + r.worst, 0)) } : null });
+}
+function renderEvq() {
+  const evs = {};
+  for (const m of quoteRows()) {
+    const e = evs[evOf(m.slug)] || (evs[evOf(m.slug)] = { ev: evOf(m.slug), s: m.slug, f: m.f, n: 0, est: 0, usd: 0, stop: null, held: 0 });
+    e.n += 1; e.est += num(m.est_day); e.usd += num(m.usd); e.held += Math.abs(num(m.pos));
+    if (m.stop && (!e.stop || m.stop < e.stop)) e.stop = m.stop;
+  }
+  table($("evqTable"), [
+    { k: "ev", label: "Event", sort: (r) => label(r.s), fmt: (r) => mktCell(r.s, r.ev).replace(esc(label(r.s)), esc(label(r.s).split(" | ")[0])) },
+    { k: "f", label: "Family", sort: (r) => famName(r.f), fmt: (r) => esc(famName(r.f)) },
+    { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) },
+    { k: "est", label: "$/day", num: true, fmt: (r) => fmtUSD(r.est) },
+    { k: "held", label: "Held", num: true, fmt: (r) => fmtNum(r.held) },
+    { k: "usd", label: "At risk", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) },
+    { k: "stop", label: "Quoting ends", fmt: (r) => r.stop ? esc(dtET(Date.parse(r.stop) / 1000)) : '<span class="muted">open</span>' },
+  ], Object.values(evs), { sortKey: "est", limit: 20, empty: "Nothing is chosen right now." });
+}
+function renderDark() {
+  const w = ((B.fairs || {}).without) || {}, rows = Object.keys(w).map((k) => ({ why: k.replace(/^twin: /, "Kalshi match: ").replace(/^ski: /, "Ski: ").replace("Kalshi match: Kalshi: ", "Kalshi: "), n: w[k] }));
+  table($("darkTable"), [{ k: "why", label: "Reason" }, { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) }], rows, { sortKey: "n", limit: 12, empty: "Every covered market has a fair." });
+  const now = quoteRows().filter((m) => Object.keys(m.blocked || {}).length || !(m.o.bid || m.o.ask));
+  table($("darkNow"), [{ k: "slug", label: "Market", sort: (r) => label(r.slug), fmt: (r) => mktCell(r.slug) }, { k: "why", label: "Why", nosort: true, fmt: (r) => flags(r) || '<span class="muted">rests nothing this pass</span>' },
+    { k: "est_day", label: "$/day", num: true, fmt: (r) => fmtUSD(r.est_day) }], now, { limit: 12, empty: "Every chosen market quotes both sides it may." });
+}
+function whyName(w) { return w === "budget" ? "The whole budget" : w === "event" ? "Markets an event may have" : keyName(w); }
+function renderOpps() {
+  const R = D.ranked, rows = (R.skipped || []).filter((r) => matchQ(r.slug, label(r.slug))), by = {};
+  for (const r of rows) { const g = by[r.why] || (by[r.why] = { why: r.why, n: 0, est: 0, usd: 0 }); g.n += 1; g.est += r.est_day; g.usd += r.reserve; }
+  $("oppNote").textContent = R.at ? "Last ranking " + tET(R.at) + ": " + fmtNum(R.universe) + " paying markets covered, " + fmtNum(R.scored) + " worth quoting, " + fmtNum(R.chosen) + " chosen, " + fmtNum(rows.length) + " listed here." : "No ranking yet today.";
+  table($("oppTable"), [
+    { k: "slug", label: "Market", sort: (r) => label(r.slug), fmt: (r) => mktCell(r.slug) }, { k: "est_day", label: "$/day", num: true, fmt: (r) => fmtUSD(r.est_day) },
+    { k: "reserve", label: "Needs", num: true, title: "dollars at risk it would take", fmt: (r) => fmtUSD(r.reserve, { dp: 0 }) }, { k: "why", label: "Full limit", fmt: (r) => esc(whyName(r.why)) },
+  ], rows, { sortKey: "est_day", limit: 15, empty: "No limit keeps a market out." });
+  table($("oppWhy"), [{ k: "why", label: "Limit", fmt: (r) => esc(whyName(r.why)) }, { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) },
+    { k: "est", label: "$/day", num: true, fmt: (r) => fmtUSD(r.est) }, { k: "usd", label: "Needs", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) }], Object.values(by), { sortKey: "est", limit: 15, empty: "No limit keeps a market out." });
+}
+function capOf(g) { return g === "budget" ? LIM.budget : (LIM.group_caps || {})[g.split(":")[0]]; }
+function meter(lab, val, limit, text) {
+  const frac = limit ? Math.min(Math.max(val / limit, 0), 1) : 0, color = frac >= 1 ? "var(--crit)" : frac >= 0.75 ? "var(--warn)" : "var(--good)";
+  return '<div class="meter"><div class="mlab"><span>' + lab + "</span><span>" + text + '</span></div><div class="mtrack" role="meter" aria-valuemin="0" aria-valuemax="' + num(limit) + '" aria-valuenow="' + Math.max(0, num(val)).toFixed(2) + '"><div class="mfill" style="left:' + ((1 - frac) * 100).toFixed(1) + "%;background:" + color + '"></div></div></div>';
+}
+function renderRisk() {
+  const today = (D.days.find((d) => d.d === D.today) || {}).fam || {};
+  $("meters").innerHTML = !LIM.budget ? '<div class="muted">This run\'s status has no limits in it.</div>' :
+    meter("Loss today", -num(B.day_pnl), LIM.daily_loss, money(B.day_pnl) + ' <span class="muted">of ' + fmtUSD(-LIM.daily_loss, { dp: 0 }) + "</span>") +
+    Object.keys(today).map((f) => meter("Loss today: " + esc(famName(f)), -num(today[f][1]), LIM.family_loss, money(today[f][1]) + ' <span class="muted">of ' + fmtUSD(-LIM.family_loss, { dp: 0 }) + "</span>")).join("") +
+    meter("Budget", num(USE.budget), LIM.budget, fmtUSD(USE.budget, { dp: 0 }) + ' <span class="muted">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>");
+  const side = (r) => r.side === "bid" ? "bids" : r.side === "ask" ? "asks" : r.side || "both";
+  table($("haltTable"), [{ k: "key", label: "What", sort: (r) => keyName(r.key), fmt: (r) => esc(keyName(r.key)) }, { k: "side", label: "Side", fmt: (r) => esc(side(r)) }, { k: "why", label: "Why" },
+    { k: "until", label: "Until", fmt: (r) => r.until ? esc(dtET(r.until)) : "flat" }], stops(), { sortKey: "until", limit: 15, empty: "Nothing is stopped." });
+  table($("capTable"), [{ k: "g", label: "Shared bet", fmt: (r) => esc(keyName(r.g)) }, { k: "usd", label: "At risk", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) }, { k: "cap", label: "Limit", num: true, fmt: (r) => fmtUSD(r.cap, { dp: 0 }) },
+    { k: "x", label: "Used", num: true, fmt: (r) => r.x == null ? "—" : fmtPct(r.x, 0) }], Object.keys(USE).filter((g) => g !== "budget").map((g) => ({ g, usd: USE[g], cap: capOf(g), x: capOf(g) ? USE[g] / capOf(g) : null })), { sortKey: "usd", limit: 12, empty: "Nothing at risk." });
+  table($("holdLog"), [{ k: "t", label: "When", fmt: (r) => esc(dtET(r.t)) }, { k: "key", label: "What", fmt: (r) => esc(r.key ? keyName(r.key) : String(r.event || "").replace(/_/g, " ")) }, { k: "side", label: "Side", fmt: (r) => esc(side(r)) },
+    { k: "why", label: "Why", fmt: (r) => esc(r.why || "") }, { k: "until", label: "Until", fmt: (r) => r.until ? esc(tET(r.until)) : "" }], D.holds_log, { limit: 10, empty: "No stop has started." });
+}
+function renderFillDay() {
+  const hrs = Array.from({ length: 24 }, () => ({ cts: 0, mo: 0, n: 0, m: 0 }));
+  for (const f of winFills()) { const h = hrs[etHour(f.t)]; h.cts += f.qty; h.n += 1; if (f.m30 != null) { h.mo += f.m30 * f.qty; h.m += f.qty; } }
+  const nm = (h) => ((h % 12) || 12) + (h < 12 ? " AM" : " PM");
+  const tipOf = (h) => [{ name: "Fills", value: fmtNum(h.n) }, { name: "Contracts", value: fmtNum(h.cts) }, { name: "30-min mark-out", value: h.m ? fmtUSD(h.mo, { sign: true }) + " · " + fmtC(h.mo / h.m * 100) + " each" : "pending" }];
+  lineLess($("fdCts"), hrs.map((h, i) => ({ x: nm(i), v: h.cts, tip: tipOf(h) })), "Contracts filled by hour");
+  columns($("fdMo"), hrs.map((h, i) => ({ x: nm(i), v: h.m ? h.mo : null, tip: tipOf(h) })), { height: 200, label: "30-minute mark-out by hour" });
+}
+function lineLess(host, rows, lab) {   // columns() with its axis in contracts: the chart writes dollars
+  columns(host, rows, { height: 200, label: lab, series: [{ color: css("--s-net") }] });
+  host.querySelectorAll('text[text-anchor="end"]').forEach((t) => { t.textContent = t.textContent.replace("$", ""); });
+}
+function renderFills() {
+  const fl = winFills(), by = {}, HZS = ["edge", "m5", "m30", "now"];
+  for (const f of fl) {
+    const g = by[famOf(f.slug)] || (by[famOf(f.slug)] = { f: famOf(f.slug), n: 0, cts: 0, reb: 0, edge: [0, 0], m5: [0, 0], m30: [0, 0], now: [0, 0] });
+    g.n += 1; g.cts += f.qty; g.reb += num(f.rebate);
+    for (const k of HZS) if (f[k] != null) { g[k][0] += f[k] * f.qty; g[k][1] += f.qty; }
+  }
+  const c = (v) => v == null ? '<span class="muted">—</span>' : '<span class="' + cls(v, 0.0005) + '">' + fmtC(v * 100) + "</span>";
+  const av = (k, lab, title) => ({ k, label: lab, num: true, title, sort: (r) => r[k][1] ? r[k][0] / r[k][1] : null, fmt: (r) => c(r[k][1] ? r[k][0] / r[k][1] : null) });
+  table($("fillFam"), [{ k: "f", label: "Family", sort: (r) => famName(r.f), fmt: (r) => esc(famName(r.f)) }, { k: "n", label: "Fills", num: true, fmt: (r) => fmtNum(r.n) }, { k: "cts", label: "Contracts", num: true, fmt: (r) => fmtNum(r.cts) },
+    av("edge", "Edge", "our fair against the fill price"), av("m5", "5m"), av("m30", "30m"), av("now", "Now", "against today's mark"), { k: "reb", label: "Rebates", num: true, fmt: (r) => fmtUSD(r.reb) }], Object.values(by), { sortKey: "cts", empty: "No fills in this window." });
+  $("fillNote").textContent = "newest first" + (D.nfills > D.fills.length ? "; the page keeps the last " + D.fills.length + " of " + fmtNum(D.nfills) : "");
+  const one = (k, lab) => ({ k, label: lab, num: true, fmt: (r) => c(r[k]) });
+  table($("fillList"), [{ k: "t", label: "When", fmt: (r) => esc(dtET(r.t)) }, { k: "slug", label: "Market", sort: (r) => label(r.slug), fmt: (r) => mktCell(r.slug) },
+    { k: "side", label: "Side", fmt: (r) => r.side === "bid" ? "bought" : "sold" }, { k: "qty", label: "Contracts", num: true, fmt: (r) => fmtNum(r.qty) }, { k: "px", label: "Price", num: true, fmt: (r) => cents(r.px) },
+    one("edge", "Edge"), one("m5", "5m"), one("m30", "30m"), one("now", "Now")], fl, { limit: 15, empty: "No fills in this window." });
+}
+function renderHistory() {
+  table($("histTable"), [
+    { k: "d", label: "Day", fmt: (r) => esc(day(r.d)) + (r.live ? ' <span class="muted">so far</span>' : "") + (r.halted ? " " + tag("crit", "loss stop") : "") },
+    usdCol("rew", "Modeled rewards", { plain: true }), { k: "paid", label: "Paid", num: true, fmt: (r) => r.paid == null ? '<span class="muted">not yet</span>' : fmtUSD(r.paid) },
+    { k: "x", label: "Paid / modeled", num: true, sort: (r) => r.paid == null || !r.rew ? null : r.paid / r.rew, fmt: (r) => r.paid == null || !r.rew ? "—" : fmtPct(r.paid / r.rew, 0) },
+    usdCol("pnl", "Trading P&amp;L"), { k: "net", label: "Net (modeled)", num: true, sort: (r) => r.rew + num(r.pnl), fmt: (r) => money(r.rew + num(r.pnl)) },
+    { k: "fills", label: "Fills", num: true, fmt: (r) => fmtNum(r.fills) }, { k: "up", label: "Time quoting", num: true, fmt: (r) => fmtPct(r.up, 0) },
+  ], D.days, { presort: (a, b) => a.d < b.d ? 1 : -1, limit: 31, empty: "No day yet." });
+}
+function renderHealth() {
+  const o = H.orders || {}, w = H.watch_on || [];
+  $("healthStats").innerHTML = stat("Last pass", esc(ago(H.at)), "started " + dtET(H.started) + " · " + fmtNum(H.cycles) + " passes") +
+    stat("Orders today", fmtNum(o.place) + " placed", fmtNum(num(o.cancel)) + " cancelled · " + fmtNum(num(o.reject)) + " refused") +
+    stat("Errors in today's log", fmtNum(H.errors), esc(H.last_error || "")) +
+    stat("Alert job", H.watch_at ? esc(ago(H.watch_at)) : "—", w.length ? esc("on: " + w.join(", ")) : "nothing to report");
+  const names = { "status.json": "Bot status", pnl: "Rewards and P&L rows", cycle: "Quote and book rows", selection: "Rankings", fills: "Fills", orders: "Orders", "earnings.json": "Polymarket's pay", "watch.json": "Alert job" };
+  table($("sinks"), [{ k: "n", label: "File" }, { k: "t", label: "Last written", num: true, fmt: (r) => r.t ? esc(ago(r.t)) : '<span class="muted">none today</span>' }], Object.keys(H.files || {}).map((k) => ({ n: names[k] || k, t: H.files[k] })), { limit: 20 });
+  $("foot").textContent = "Built " + dtET(D.generated) + " ET by pm_dashboard.py from the bot's own files. Rewards are modeled unless they say paid.";
+}
+function renderAcct() {
+  const a = B.account;
+  for (const id of ["acctBox", "acctBoxM"]) {
+    $(id).hidden = !a;
+    if (a) $(id).innerHTML = '<span class="k">Polymarket account</span> <b>' + fmtUSD(a.balance, { dp: 0 }) + '</b> <span class="muted">' + fmtUSD(a.buying_power, { dp: 0 }) + " free</span>";
+  }
+}
+
+/* ======================= the live strip ======================= */
+function renderLive() {
+  const b = $("livebar");
+  if (!LIVE || !LIVE.at) { b.hidden = true; return; }
+  const age = nowS() - LIVE.at, old = age > 180;
+  const halt = LIVE.halt_file ? "turned off (HALT file)" : LIVE.halted > nowS() ? "loss stop until " + tET(LIVE.halted) : LIVE.unwind_only ? "closing only" : "";
+  b.className = "livebar" + (old || halt ? " old" : "");
+  b.innerHTML = "<span><b>Bot now</b> · pass " + tET(LIVE.at) + (old ? ' <span class="bad">' + dur(age) + " ago</span>" : "") + "</span>" +
+    "<span>quoting <b>" + fmtNum(LIVE.quoted) + "</b> of " + fmtNum(LIVE.of) + "</span>" +
+    '<span title="modeled rewards a day at the quotes resting now">est <b>' + fmtUSD(LIVE.est) + "</b>/day</span>" +
+    "<span>modeled today <b>" + fmtUSD(LIVE.rew) + '</b></span><span>trading today <b class="' + cls(LIVE.pnl) + '">' + fmtUSD(LIVE.pnl, { sign: true }) + "</b></span>" +
+    (LIVE.budget ? "<span>at risk <b>" + fmtUSD(LIVE.used, { dp: 0 }) + "</b> of " + fmtUSD(LIVE.budget, { dp: 0 }) + "</span>" : "") +
+    "<span>" + (halt ? '<span class="bad">' + esc(halt) + "</span>" : LIVE.holds ? LIVE.holds + (LIVE.holds === 1 ? " stop on" : " stops on") : "no stop on") + "</span>";
+  b.hidden = false;
+}
+async function livePoll() {
+  if (!/^https?:$/.test(location.protocol) || document.hidden || LIVEBUSY) return;
+  LIVEBUSY = true;
+  try {
+    const r = await fetch("/pm_dashboard/live.json", { cache: "no-store" });
+    LIVE = r.ok ? await r.json() : null;
+  } catch (e) { LIVE = null; }
+  LIVEBUSY = false;
+  renderLive();
+  if (LIVE && LIVE.built > D.generated + 60) {        // a newer build is out: this page becomes it, once a minute at most
+    try {
+      if (Date.now() - num(+sessionStorage.getItem("pm.fresh")) < 60000) return;
+      sessionStorage.setItem("pm.fresh", String(Date.now()));
+    } catch (e) { return; }
+    location.reload();
+  }
+}
+
+/* ======================= wiring ======================= */
+const DRAW = { drivers: renderDrivers, movers: renderMovers, quoting: renderQuoting, cash: renderCash, evq: renderEvq, dark: renderDark, opps: renderOpps, risk: renderRisk,
+  fillday: renderFillDay, fills: renderFills, history: renderHistory, health: renderHealth };
+function renderAll() {
+  aggregate(); renderHeader(); renderAcct(); renderSummary(); renderByDay(); renderAttention();
+  for (const id in DRAW) DRAW[id]();
+  secSums();
+}
+if (!D) {
+  $("app").innerHTML = '<div class="empty">No data embedded. Build this page with python pm_dashboard.py.</div>';
+} else {
+  renderAll();
+  document.addEventListener("click", (e) => { const a = e.target.closest && e.target.closest('a[href^="#"]'); if (a) unfold(a.getAttribute("href").slice(1)); }, true);
+  unfold((location.hash || "").slice(1));
+  $("winSel").addEventListener("change", (e) => setWin(e.target.value));
+  if (NARROW) {
+    $("foldCtl").hidden = false;
+    $("foldBtn").textContent = FOLD ? "Open every section" : "Fold the sections";
+    $("foldBtn").addEventListener("click", () => { store("pm.fold", FOLD ? "0" : "1"); location.reload(); });
+  }
+  let qt = null, rt = null;
+  $("q").addEventListener("input", (e) => { clearTimeout(qt); qt = setTimeout(() => { Q = e.target.value.trim().toLowerCase(); renderAll(); }, 160); });
+  addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderSummary(); renderByDay(); renderFillDay(); }, 200); });
+  const links = [...document.querySelectorAll("#nav a")], secs = links.map((a) => document.querySelector(a.getAttribute("href")));
+  addEventListener("scroll", () => {
+    let cur = 0;
+    secs.forEach((s, i) => { if (s.getBoundingClientRect().top < 140) cur = i; });
+    links.forEach((a, i) => a.classList.toggle("on", i === cur && scrollY > 200));
+  }, { passive: true });
+  livePoll();
+  setInterval(() => { renderHeader(); renderLive(); livePoll(); }, 60000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) livePoll(); });
+  addEventListener("pageshow", (e) => { if (e.persisted) livePoll(); });
+  try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderAll); } catch (e) { /* old engines */ }
+  document.documentElement.dataset.ok = "1";
+}
+</script>
