@@ -1,0 +1,470 @@
+"""Unit tests for polymarket_imm.py + polymarket_us_client.py
+-- run: python -m unittest test_polymarket_imm"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
+import base64
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives import serialization
+
+import polymarket_imm as pm
+from polymarket_us_client import PolymarketUSClient
+
+C = 100   # one cent in pips
+
+
+def cfg(**kw):
+    c = pm.Config()
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+class TestSideScore(unittest.TestCase):
+    def test_docs_example_discount_by_ticks(self):
+        # liquidity.md: DF 0.30, 1,000 at best and at 1/2/3 ticks -> best earns 1000/1417
+        levels = [(50 * C, 1000.0), (49 * C, 1000.0), (48 * C, 1000.0), (47 * C, 1000.0)]
+        s = pm.side_score(levels, {50 * C: 1000.0}, 4000, 0.30, C)
+        self.assertTrue(s.qualifies)
+        self.assertAlmostEqual(s.total, 1417.0)
+        self.assertAlmostEqual(s.ours / s.total, 1000 / 1417)
+        self.assertEqual(s.sa_price, 47 * C)
+
+    def test_target_reached_at_best_zeroes_deeper_levels(self):
+        # liquidity.md: target 20,000 with 25,000 at the best -> second-best scores zero
+        levels = [(50 * C, 25000.0), (49 * C, 5000.0)]
+        s = pm.side_score(levels, {49 * C: 5000.0}, 20000, 0.30, C)
+        self.assertTrue(s.qualifies)
+        self.assertEqual(s.ours, 0.0)
+        self.assertEqual(s.sa_price, 50 * C)
+
+    def test_crossing_level_scores_whole(self):
+        levels = [(50 * C, 1000.0), (49 * C, 1000.0), (48 * C, 1000.0)]
+        s = pm.side_score(levels, {49 * C: 1000.0}, 1500, 0.5, C)
+        self.assertAlmostEqual(s.total, 1000 + 500)       # 48c is past the walk
+        self.assertAlmostEqual(s.ours, 500)
+        self.assertEqual(s.sa_price, 49 * C)
+
+    def test_thin_side_pays_nobody(self):
+        s = pm.side_score([(50 * C, 100.0)], {50 * C: 100.0}, 1000, 0.3, C)
+        self.assertFalse(s.qualifies)
+
+    def test_ticks_use_the_market_tick(self):
+        # 0.5c tick: 1c away is two ticks
+        levels = [(5000, 100.0), (4900, 100.0)]
+        s = pm.side_score(levels, {}, 200, 0.5, 50)
+        self.assertAlmostEqual(s.total, 100 + 100 * 0.25)
+
+    def test_offers_walk_upward(self):
+        levels = [(51 * C, 100.0), (52 * C, 100.0)]
+        s = pm.side_score(levels, {52 * C: 100.0}, 200, 0.5, C)
+        self.assertAlmostEqual(s.ours / s.total, 50 / 150)
+
+
+class TestMaxSpread(unittest.TestCase):
+    def sides(self, bid_px, ask_px):
+        b = pm.side_score([(bid_px, 1000.0)], {}, 1000, 0.3, C)
+        a = pm.side_score([(ask_px, 1000.0)], {}, 1000, 0.3, C)
+        return b, a
+
+    def test_docs_examples(self):
+        ms = 350   # 3.5c
+        self.assertEqual(pm.second_pays(*self.sides(49 * C, 51 * C), ms), (True, True))
+        self.assertEqual(pm.second_pays(*self.sides(49 * C, 57 * C), ms), (False, False))
+        self.assertEqual(pm.second_pays(*self.sides(47 * C, 54 * C), ms), (True, True))  # on the limit
+
+    def test_one_side_short_of_target_forfeits_both(self):
+        b = pm.side_score([(49 * C, 1000.0)], {}, 1000, 0.3, C)
+        a = pm.side_score([(51 * C, 10.0)], {}, 1000, 0.3, C)
+        self.assertEqual(pm.second_pays(b, a, 350), (False, False))
+        self.assertEqual(pm.second_pays(b, a, None), (True, False))
+
+
+class TestEstimateShare(unittest.TestCase):
+    def test_joining_the_touch_adds_to_the_level(self):
+        bids = [(40 * C, 150.0)]
+        offers = [(42 * C, 600.0)]
+        est = pm.estimate_share(bids, offers, {40 * C: 50.0}, {42 * C: 200.0}, 100, 0.3, C, None)
+        self.assertAlmostEqual(est.bid, 50 / 200)
+        self.assertAlmostEqual(est.ask, 200 / 800)
+        self.assertAlmostEqual(est.mean, (0.25 + 0.25) / 2)
+
+    def test_unqualified_side_is_worth_nothing(self):
+        est = pm.estimate_share([(40 * C, 10.0)], [(42 * C, 500.0)], {40 * C: 10.0}, {}, 100, 0.3, C, None)
+        self.assertFalse(est.bid_pays)
+        self.assertEqual(est.mean, 0.0)
+
+
+class TestUniverse(unittest.TestCase):
+    NOW = datetime(2026, 10, 4, 18, 0, tzinfo=timezone.utc)
+
+    def test_event_key(self):
+        self.assertEqual(pm.event_key("asc-nfl-ari-nyg-2026-10-04-neg-3pt5"), "asc-nfl-ari-nyg-2026-10-04")
+        self.assertEqual(pm.event_key("aec-itfme-adrarc-jaytzi-2026-10-05"), "aec-itfme-adrarc-jaytzi-2026-10-05")
+        self.assertEqual(pm.event_key("nphc-scotus-ailcan"), "nphc-scotus")
+        self.assertEqual(pm.event_key("paccc-balpow-2026-11-03-dhou-rsen"), "paccc-balpow-2026-11-03")
+
+    def test_cluster_key_joins_deadlines_and_lines(self):
+        self.assertEqual(pm.cluster_key("aimc-anthropic-claude-6-2027-03-31"),
+                         pm.cluster_key("aimc-anthropic-claude-6-2027-06-30"))
+        self.assertEqual(pm.cluster_key("asc-nfl-ari-nyg-2026-10-04-neg-3pt5"), "asc-nfl-ari-nyg")
+        self.assertEqual(pm.cluster_key("nphc-scotus-ailcan"), "nphc-scotus-ailcan")
+        self.assertEqual(pm.cluster_key("cpc-btc-100k-10-31-2026"), "cpc-btc-100k")
+        self.assertEqual(pm.cluster_key("cpc-btc-100k-12-31-2026"), "cpc-btc-100k")
+
+    def test_period_windows(self):
+        ev = self.NOW + timedelta(hours=2)
+        s, e, n = pm.period_window("day_of", {}, ev, self.NOW)
+        self.assertEqual((e - s, n), (timedelta(hours=6), 6 * 3600.0))
+        s, e, n = pm.period_window("early", {"start": "2026-10-01T00:00:00Z"}, ev, self.NOW)
+        self.assertEqual(e, ev - timedelta(hours=6))
+        s, e, n = pm.period_window("daily_event", {}, None, self.NOW)
+        self.assertEqual(n, 86400.0)
+        self.assertEqual(s.astimezone(pm.ET).hour, 0)
+        # 2026-11-01 is the fall-back day: 25 hours long in ET
+        fall = datetime(2026, 11, 1, 15, 0, tzinfo=timezone.utc)
+        self.assertEqual(pm.period_window("daily", {}, None, fall)[2], 25 * 3600.0)
+
+    def prog(self, slug, period="daily_event", pool=100.0, pid="p1", ev=None, **tp):
+        t = {"programId": pid, "programType": "liquidityProgram", "status": "active",
+             "period": period, "rewardPool": pool, "targetSize": 500, "discountFactor": 0.3,
+             "start": "2026-10-01T00:00:00Z"}
+        t.update(tp)
+        return {"marketSlug": slug, "instrumentState": "INSTRUMENT_STATE_OPEN",
+                "category": "FIN", "eventStartTime": ev, "timePeriods": [t]}
+
+    def test_pool_is_split_across_the_events_markets(self):
+        progs = [self.prog("x-2026-12-31-a"), self.prog("x-2026-12-31-b"), self.prog("y-2026-12-31")]
+        u = pm.build_universe(progs, cfg(), self.NOW)
+        self.assertAlmostEqual(u["x-2026-12-31-a"].rate_s * 86400, 50.0)
+        self.assertAlmostEqual(u["y-2026-12-31"].rate_s * 86400, 100.0)
+        self.assertEqual(u["x-2026-12-31-a"].slices[0].group_n, 2)
+
+    GAME_DAY = ("early", "day_of", "daily_event", "daily")
+
+    def test_defaults_are_daily_pools_only(self):
+        ev = (self.NOW + timedelta(hours=1)).isoformat()
+        progs = [self.prog("f-2026-12-31"), self.prog("h-2026-10-04", period="day_of", ev=ev)]
+        self.assertEqual(set(pm.build_universe(progs, cfg(), self.NOW)), {"f-2026-12-31"})
+
+    def test_sports_futures_out_of_daily_pools_by_default(self):
+        spr = self.prog("tec-mlb-nlds-sd-mil-2026-10-09-w-sd")
+        spr["category"] = "SPR"
+        progs = [spr, self.prog("ipcc-openai-2027-06-30")]
+        self.assertEqual(set(pm.build_universe(progs, cfg(), self.NOW)), {"ipcc-openai-2027-06-30"})
+        u = pm.build_universe(progs, cfg(daily_exclude_categories=()), self.NOW)
+        self.assertEqual(len(u), 2)
+
+    def test_live_excluded_and_window_filter(self):
+        ev = (self.NOW + timedelta(hours=1)).isoformat()
+        past = (self.NOW - timedelta(hours=1)).isoformat()
+        progs = [self.prog("g-2026-10-04", period="live", ev=past),
+                 self.prog("h-2026-10-04", period="day_of", ev=ev),
+                 self.prog("k-2026-10-09", period="day_of",
+                           ev=(self.NOW + timedelta(days=5)).isoformat())]
+        u = pm.build_universe(progs, cfg(periods=self.GAME_DAY), self.NOW)
+        self.assertEqual(set(u), {"h-2026-10-04"})
+        stop = u["h-2026-10-04"].stop
+        self.assertEqual(stop, self.NOW + timedelta(hours=1) - timedelta(minutes=15))
+
+    def test_standdown_drops_a_game_about_to_start(self):
+        ev = (self.NOW + timedelta(minutes=10)).isoformat()
+        u = pm.build_universe([self.prog("h-2026-10-04", period="day_of", ev=ev)],
+                              cfg(periods=self.GAME_DAY), self.NOW)
+        self.assertEqual(u, {})
+
+
+class TestQuotes(unittest.TestCase):
+    BIDS = [(40 * C, 300.0), (39 * C, 300.0)]
+    OFFERS = [(42 * C, 300.0), (43 * C, 300.0)]
+
+    def q(self, bids=None, offers=None, pos=0.0, levels=((0, 50.0),), target=100, **kw):
+        return pm.build_quotes(bids if bids is not None else self.BIDS,
+                               offers if offers is not None else self.OFFERS,
+                               C, 1.0, levels, target, pos, cfg(**kw))
+
+    def test_joins_both_touches(self):
+        self.assertEqual(self.q(), [pm.Quote("bid", 40 * C, 50.0), pm.Quote("ask", 42 * C, 50.0)])
+
+    def test_one_sided_or_crossed_book_stands_down(self):
+        self.assertEqual(self.q(offers=[]), [])
+        self.assertEqual(self.q(offers=[(40 * C, 10.0)]), [])
+
+    def test_mid_band(self):
+        self.assertEqual(self.q(bids=[(2 * C, 500.0)], offers=[(3 * C, 500.0)]), [])
+
+    def test_long_shot_side_is_halved(self):
+        out = self.q(bids=[(15 * C, 500.0)], offers=[(16 * C, 500.0)])
+        self.assertEqual(out, [pm.Quote("bid", 15 * C, 50.0), pm.Quote("ask", 16 * C, 25.0)])
+
+    def test_inventory_skew(self):
+        out = self.q(pos=60.0)    # past cap/2 on the long side: bids halve
+        self.assertEqual(out[0], pm.Quote("bid", 40 * C, 25.0))
+        out = self.q(pos=100.0)   # at cap: no bids
+        self.assertEqual([x.side for x in out], ["ask"])
+        out = self.q(pos=90.0)    # room 10 left on the bid
+        self.assertEqual(out[0], pm.Quote("bid", 40 * C, 10.0))
+
+    def test_rungs_outside_the_walk_are_dropped(self):
+        # target 200 is reached at the touch (300) -> a 1-tick rung can't score
+        out = self.q(levels=((0, 50.0), (1, 50.0)), target=200)
+        self.assertEqual({x.price for x in out}, {40 * C, 42 * C})
+        out = self.q(levels=((0, 50.0), (1, 50.0)), target=500)
+        self.assertEqual({x.price for x in out}, {40 * C, 39 * C, 42 * C, 43 * C})
+
+    def test_side_that_cannot_reach_target_is_dropped(self):
+        out = self.q(target=1000)
+        self.assertEqual(out, [])
+
+    def test_never_crosses(self):
+        out = self.q(levels=((0, 50.0),), bids=[(41 * C, 300.0)], offers=[(42 * C, 300.0)])
+        for x in out:
+            self.assertTrue(x.price <= 41 * C if x.side == "bid" else x.price >= 42 * C)
+
+    def test_halted_side(self):
+        out = pm.build_quotes(self.BIDS, self.OFFERS, C, 1.0, ((0, 50.0),), 100, 0.0, cfg(),
+                              frozenset(("bid",)))
+        self.assertEqual([x.side for x in out], ["ask"])
+
+    def test_dust_at_the_touch_is_not_joined(self):
+        # live 10/4: 3.01 / 0.21-contract orders flickering at the touch
+        bids = [(63 * C, 3.01), (62 * C, 40.0), (61 * C, 400.0)]
+        offers = [(64 * C, 0.21), (65 * C, 45.0), (66 * C, 400.0)]
+        out = self.q(bids=bids, offers=offers)
+        self.assertEqual(out, [pm.Quote("bid", 62 * C, 50.0), pm.Quote("ask", 65 * C, 50.0)])
+        self.assertEqual(self.q(bids=bids, offers=offers, min_join=0.1),
+                         [pm.Quote("bid", 63 * C, 50.0), pm.Quote("ask", 64 * C, 50.0)])
+
+    def test_side_with_only_dust_is_skipped(self):
+        out = self.q(bids=[(40 * C, 2.0), (39 * C, 3.0)], target=1)
+        self.assertEqual([x.side for x in out], ["ask"])
+
+    def test_reserve_is_the_riskier_side(self):
+        r = pm.reserve_dollars([pm.Quote("bid", 40 * C, 50.0), pm.Quote("ask", 42 * C, 50.0)])
+        self.assertAlmostEqual(r, max(0.40 * 50, 0.58 * 50))
+
+
+class TestGuards(unittest.TestCase):
+    def test_off_anchor(self):
+        # live 10/4: touch 0.86/0.88 while the market last traded at 0.30
+        self.assertTrue(pm.off_anchor(87 * C, 30 * C, 0.15))
+        self.assertFalse(pm.off_anchor(34 * C, 35 * C, 0.15))
+        self.assertFalse(pm.off_anchor(87 * C, None, 0.15))     # never traded: no anchor
+
+    def test_real_mark_ignores_dust(self):
+        # live 10/4 after the bait was pulled: 1-contract bid at 0.80 over real bids at 0.29
+        bids = [(80 * C, 1.01), (29 * C, 193.49)]
+        offers = [(81 * C, 25.01), (88 * C, 199.0)]
+        self.assertEqual(pm.real_mark(bids, offers, 10.0), 55 * C)
+        self.assertTrue(pm.off_anchor(pm.real_mark(bids, offers, 10.0), 86 * C, 0.15))
+        self.assertEqual(pm.real_mark([(80 * C, 1.0)], [(81 * C, 2.0)], 10.0), 8050)  # all dust: raw mid
+
+    def test_halts_survive_a_restart(self):
+        import tempfile
+        root = tempfile.mkdtemp()
+        bot = pm.PolymarketIMM(cfg(status_root=root), live=False, client=_FakeClient())
+        bot.halt_market("m", 3600, "toxic")
+        again = pm.PolymarketIMM(cfg(status_root=root), live=False, client=_FakeClient())
+        self.assertIn("m", again.market_halt)
+        self.assertEqual(again._halted_sides("m"), frozenset(("bid", "ask")))
+
+    def test_day_anchor_survives_a_restart(self):
+        import tempfile
+        root = tempfile.mkdtemp()
+        bot = pm.PolymarketIMM(cfg(status_root=root), live=True, client=_FakeClient())
+        self.assertEqual(bot.day_anchor("2026-10-04", 300.0), 300.0)
+        again = pm.PolymarketIMM(cfg(status_root=root), live=True, client=_FakeClient())
+        self.assertEqual(again.day_anchor("2026-10-04", 280.0), 300.0)   # keeps the opening
+        self.assertEqual(again.day_anchor("2026-10-05", 280.0), 280.0)    # new day re-anchors
+
+    def test_far_first_real_level_skips_the_side(self):
+        # live 10/4 NATO: only dust above a 5,291-lot bid at 0.01
+        bids = [(30 * C, 5.0), (29 * C, 8.0), (26 * C, 3.65), (1 * C, 5291.0)]
+        offers = [(31 * C, 300.0), (32 * C, 300.0)]
+        out = pm.build_quotes(bids, offers, C, 1.0, ((0, 50.0),), 100, 0.0, cfg())
+        self.assertEqual([x.side for x in out], ["ask"])
+
+    def test_short_risk_is_to_the_top(self):
+        self.assertAlmostEqual(pm.position_risk(-25, 15 * C), 21.25)
+        self.assertAlmostEqual(pm.position_risk(50, 31 * C), 15.5)
+
+    def test_accumulation_against_the_mark_stops_that_side(self):
+        # live 10/5 BTC-100k: bids 50 @ 0.16, 50 @ 0.14 while the mark slid to 0.14
+        hist = []
+        self.assertIsNone(pm.accumulating_side(hist, 0.0, "bid", 50, 16 * C, 15 * C, 75, 3600))
+        self.assertEqual(pm.accumulating_side(hist, 480.0, "bid", 50, 14 * C, 14 * C, 75, 3600), "bid")
+        # same run but the mark recovered above the first fill: no stop
+        hist = []
+        pm.accumulating_side(hist, 0.0, "bid", 50, 14 * C, 14 * C, 75, 3600)
+        self.assertIsNone(pm.accumulating_side(hist, 60.0, "bid", 50, 14 * C, 15 * C, 75, 3600))
+        # fills older than the window drop out
+        hist = []
+        pm.accumulating_side(hist, 0.0, "bid", 50, 16 * C, 14 * C, 75, 3600)
+        self.assertIsNone(pm.accumulating_side(hist, 4000.0, "bid", 50, 14 * C, 13 * C, 75, 3600))
+
+    def test_mid_range_trims_to_window(self):
+        hist = [(0.0, 93 * C), (200.0, 62 * C), (700.0, 75 * C), (705.0, 87 * C)]
+        self.assertEqual(pm.mid_range(hist, 705.0, 600.0), 25 * C)   # 0.62 .. 0.87
+        self.assertEqual(len(hist), 3)
+        self.assertEqual(pm.mid_range([(0.0, 34 * C), (10.0, 35 * C)], 10.0, 600.0), C)
+
+
+class TestSubtractOwn(unittest.TestCase):
+    def test_own_order_in_the_read(self):
+        self.assertEqual(pm.subtract_own([(73 * C, 92.0)], {73 * C: 50.0}), [(73 * C, 42.0)])
+
+    def test_alone_at_the_level(self):
+        self.assertEqual(pm.subtract_own([(73 * C, 50.0), (46 * C, 456.0)], {73 * C: 50.0}),
+                         [(46 * C, 456.0)])
+
+    def test_read_older_than_our_order(self):
+        # live 10/4: the read 3s after placing 50 still showed only the 42 others
+        self.assertEqual(pm.subtract_own([(73 * C, 42.0)], {73 * C: 50.0}), [(73 * C, 42.0)])
+
+
+class TestOrders(unittest.TestCase):
+    def test_diff_orders(self):
+        live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0),
+                pm.LiveOrder("b", "m", "ask", 43 * C, 50.0, 1000.0)]
+        want = [pm.Quote("bid", 40 * C, 50.0), pm.Quote("ask", 42 * C, 50.0)]
+        cancel, place = pm.diff_orders(want, live, 1100.0, 900.0, 10.0)
+        self.assertEqual([o.order_id for o in cancel], ["b"])
+        self.assertEqual(place, [pm.Quote("ask", 42 * C, 50.0)])
+
+    def test_diff_cancels_oversized_and_expiring(self):
+        live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0)]
+        cancel, place = pm.diff_orders([pm.Quote("bid", 40 * C, 25.0)], live, 1001.0, 900.0, 10.0)
+        self.assertEqual(len(cancel), 1)
+        cancel, place = pm.diff_orders([pm.Quote("bid", 40 * C, 50.0)], live, 1000.0 + 880, 900.0, 10.0)
+        self.assertEqual(len(cancel), 1)
+        self.assertEqual(len(place), 1)
+
+    def test_paper_fill_rules(self):
+        o = pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 0.0)
+        bids, offers = [(40 * C, 100.0)], [(42 * C, 100.0)]
+        self.assertFalse(pm.paper_filled(o, bids, offers, True, 40 * C))      # level still there
+        self.assertTrue(pm.paper_filled(o, bids, [(40 * C, 5.0)], False, None))  # offer at our bid
+        self.assertTrue(pm.paper_filled(o, [(39 * C, 10.0)], offers, True, 40 * C))  # level swept
+        self.assertFalse(pm.paper_filled(o, [(39 * C, 10.0)], offers, False, 40 * C))  # just cancels
+        a = pm.LiveOrder("b", "m", "ask", 42 * C, 50.0, 0.0)
+        self.assertTrue(pm.paper_filled(a, [(42 * C, 5.0)], offers, False, None))
+
+    def test_intents(self):
+        self.assertEqual(pm.order_intent("bid", 0, 50), "ORDER_INTENT_BUY_LONG")
+        self.assertEqual(pm.order_intent("bid", -50, 50), "ORDER_INTENT_SELL_SHORT")
+        self.assertEqual(pm.order_intent("ask", 0, 50), "ORDER_INTENT_BUY_SHORT")
+        self.assertEqual(pm.order_intent("ask", 80, 50), "ORDER_INTENT_SELL_LONG")
+        self.assertEqual(pm.side_of_order({"intent": "ORDER_INTENT_BUY_SHORT"}), "ask")
+
+
+class TestPosition(unittest.TestCase):
+    def test_round_trip_and_flip(self):
+        p = pm.Position()
+        p.apply_fill("bid", 50, 40 * C)
+        p.apply_fill("bid", 50, 42 * C)
+        self.assertEqual(p.pos, 100)
+        self.assertAlmostEqual(p.avg, 41 * C)
+        rebates = pm.MAKER_REBATE_THETA * 50 * (0.40 * 0.60 + 0.42 * 0.58)
+        self.assertAlmostEqual(p.realized, rebates)
+        p.apply_fill("ask", 150, 45 * C)    # sell 100 to flat (+$4), 50 more short at 45c
+        self.assertEqual(p.pos, -50)
+        self.assertEqual(p.avg, 45 * C)
+        self.assertAlmostEqual(p.realized, rebates + 4.0 + pm.MAKER_REBATE_THETA * 150 * 0.45 * 0.55)
+        self.assertAlmostEqual(p.mtm(44 * C), 0.5)
+
+
+class _FakeClient:
+    """A small account (made-up cash): long 50 at 0.38, short 25 at 0.15."""
+    def balances(self):
+        return [{"currentBalance": 325.0, "buyingPower": 300.0, "marginRequirement": 25}]
+
+    def positions(self):
+        return {"sd": {"netPositionDecimal": "50.0000", "avgPx": {"value": "0.3800"}},
+                "btc": {"netPositionDecimal": "-25.0000", "avgPx": {"value": "0.8500"}}}
+
+    def open_orders(self):
+        return []
+
+    def balance_changes(self, limit=50):
+        return []
+
+    def book(self, slug):
+        px = {"sd": ("0.3100", "0.3200"), "btc": ("0.1500", "0.1600")}[slug]
+        return {"bids": [{"px": {"value": px[0]}, "qty": "100"}],
+                "offers": [{"px": {"value": px[1]}, "qty": "100"}]}
+
+
+class TestLiveAccounting(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.bot = pm.PolymarketIMM(cfg(status_root=tempfile.mkdtemp()), live=True,
+                                    client=_FakeClient())
+
+    def test_short_avg_is_the_yes_price(self):
+        self.bot.sync_account()
+        self.assertEqual(self.bot.positions["btc"].pos, -25.0)
+        self.assertAlmostEqual(self.bot.positions["btc"].avg, 15 * C)
+        self.assertAlmostEqual(self.bot.positions["sd"].avg, 38 * C)
+
+    def test_equity_does_not_count_short_margin_twice(self):
+        self.bot.sync_account()
+        self.bot.update_equity()
+        # buying power + long 50 at mid 0.315 + short 25 valued as NO at 1 - 0.155
+        self.assertAlmostEqual(self.bot.equity, 300.0 + 50 * 0.315 + 25 * 0.845, places=4)
+
+
+def _flow(kind, amount, status, ts):
+    return {"type": f"ACTIVITY_TYPE_{kind}",
+            "accountBalanceChange": {"status": f"ACCOUNT_BALANCE_CHANGE_STATUS_{status}",
+                                     "amount": {"value": str(amount)}, "createTime": ts}}
+
+
+class TestDeposits(unittest.TestCase):
+    def test_net_flows(self):
+        since = datetime(2026, 10, 4, 22, 5, tzinfo=timezone.utc)
+        acts = [_flow("ACCOUNT_DEPOSIT", 700, "PENDING", "2026-10-04T23:42:44.450581083Z"),
+                _flow("ACCOUNT_DEPOSIT", 900, "PENDING", "2026-10-04T19:46:11.113539953Z"),
+                _flow("ACCOUNT_DEPOSIT", 1000, "REJECTED", "2026-10-04T23:45:00Z"),
+                _flow("ACCOUNT_WITHDRAWAL", 100, "COMPLETED", "2026-10-04T23:50:00Z")]
+        self.assertEqual(pm.net_flows(acts, since), 600.0)
+
+    def test_a_deposit_is_not_pnl(self):
+        # live 10/4: a deposit read as a gain
+        import json, os, tempfile
+
+        class Client(_FakeClient):
+            def balances(self):
+                return [{"currentBalance": 985.0, "marginRequirement": 0}]
+
+            def positions(self):
+                return {}
+
+            def balance_changes(self, limit=50):
+                return [_flow("ACCOUNT_DEPOSIT", 700, "PENDING", "2026-10-04T23:42:44.450581083Z")]
+
+        bot = pm.PolymarketIMM(cfg(status_root=tempfile.mkdtemp()), live=True, client=Client())
+        with open(os.path.join(bot.dir, "day_anchor.json"), "w") as f:
+            json.dump({"day": bot._et_day(), "anchor": 300.0, "ts": "2026-10-04T22:05:00+00:00"}, f)
+        bot.update_equity()
+        self.assertAlmostEqual(bot.day_pnl(), 985.0 - 300.0 - 700)
+
+
+class TestClientSigning(unittest.TestCase):
+    def test_signature_covers_ts_method_bare_path(self):
+        key = ed25519.Ed25519PrivateKey.generate()
+        seed = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                 serialization.NoEncryption())
+        pub = key.public_key()
+        secret = base64.b64encode(seed + pub.public_bytes(serialization.Encoding.Raw,
+                                                         serialization.PublicFormat.Raw)).decode()
+        c = PolymarketUSClient(key_id="kid", secret_key=secret)
+        h = c.sign_headers("GET", "/v1/orders/open", ts_ms=1700000000000)
+        self.assertEqual(h["X-PM-Access-Key"], "kid")
+        self.assertEqual(h["X-PM-Timestamp"], "1700000000000")
+        pub.verify(base64.b64decode(h["X-PM-Signature"]), b"1700000000000GET/v1/orders/open")
+
+
+if __name__ == "__main__":
+    unittest.main()
