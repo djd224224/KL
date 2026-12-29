@@ -535,6 +535,12 @@ def load_ctx(day: date) -> dict:
         except Exception as e:      # noqa: BLE001 -- never fail the email over it
             print(f"waiting list failed, the old lines stand in: {type(e).__name__}: {e}")
     listed = waitlist is not None
+    goal = None                     # the gap to the milestone in dollars, read again now the day's steps are filed
+    if rv.goal_on():
+        try:
+            goal = {**rv.goal_gap(day, ev.get("northstar") or {}, ledger), "today": rv.goal_today(findings, ids)}
+        except Exception as e:      # noqa: BLE001 -- never fail the email over it
+            print(f"the gap in dollars failed: {type(e).__name__}: {e}")
     decisions = [r for r in rows if r["decision"] and not r["compound"] and not r["idea"]
                  and not r["northstar"] and r["status"] not in rv.TERMINAL
                  and not (listed and answered(day, ledger.get(r["id"])))][:MAX_DECISIONS]
@@ -586,7 +592,7 @@ def load_ctx(day: date) -> dict:
     if listed:                      # each of them is a row of the list
         waiting, backlog, idea_backlog = [], [], []
     return {"day": day, "ev": ev, "findings": findings, "rows": rows, "decisions": decisions,
-            "northstar": northstar, "northstar_backlog": ns_backlog[:8], "ns_section": ns_section,
+            "northstar": northstar, "northstar_backlog": ns_backlog[:8], "ns_section": ns_section, "goal": goal,
             "compound": compound, "compound_backlog": backlog[:6], "change_rows": change_rows(day, ev),
             # every idea, today's and the ones still waiting: no cap since 2026-11-30 (Jack:
             # "yes the review email should allow unlimited ideas")
@@ -876,6 +882,7 @@ def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
 # (findings.json "northstar", ledger kind northstar), each one a text to approve.
 
 NS_HEAD = "the north star"
+GOAL_LOOKED_SHOWN = 4         # bigger opportunities looked at, in the north-star block
 NS_WORKSTREAMS_SHOWN = 8
 
 
@@ -1016,6 +1023,52 @@ def _ns_lines(ns: dict) -> dict:
     return out
 
 
+def goal_lines(ctx: dict, fallback: bool = False) -> List[Tuple[str, str]]:
+    """The gap to the milestone in dollars, what the open proposals would close, the day's profit
+    step and where the review looked for more (Jack 2026-12-28), as (style, sentence) for the page
+    and the plain text: head, plain, muted or warn. [] without a gap to close."""
+    g = ctx.get("goal") or {}
+    if not rv._f(g.get("gap")):
+        return []
+    msm, L = rv._f(g.get("multiple"), rv.NORTHSTAR_MILESTONE), []
+    L.append(("head", f"{money(g['gap'], False)} a day short of {msm:g}x"))
+    if g["n"]:
+        built = f" ({g['approved']} approved, not built yet)" if g.get("approved") else ""
+        L.append(("plain", f"The {g['n']} open proposal{'s' if g['n'] != 1 else ''} with a dollar figure{built} would add "
+                           f"{money(g['usd_day'], False)} a day if all were built and earned their forecasts: "
+                           f"{rv._f(g['share']) * 100:.0f}% of the gap."
+                  + (f" {money(g['left'], False)} a day has no proposal yet." if g["left"] >= 0.5 else "")))
+    else:
+        L.append(("plain", "No open proposal has a dollar figure that counts toward it."))
+    rec, e = g.get("record") or {}, g.get("ending") or {}
+    if rec and g["n"]:
+        L.append(("muted", f"The {rec['n']} past proposals measured so far earned {rec['ratio'] * 100:.0f}% of their "
+                           f"forecasts. At that rate, expect about {money(g['expected'], False)} a day."))
+    if e:
+        d = date.fromisoformat(e["last"])
+        L.append(("muted", f"Left out: {e['n']} worth {money(e['usd_day'], False)} a day, because that money ends by "
+                           f"{d.month}/{d.day}."))
+    if fallback:
+        return L
+    t = g.get("today") or {}
+    st = t.get("step")
+    if st:
+        L.append(("plain", f"Today's profit step: {_short(st['title'], 90)} (~{money(st['usd_day'], False)}/day, "
+                           f"{st['basis']})" + (f". Text do {st['id']}" if st["id"] else "") + "."))
+    elif t.get("why_none"):
+        L.append(("warn", f"No profit step today: {_short(t['why_none'], 300)}"))
+    else:
+        L.append(("warn", "The review offered no profit step today and did not say why."))
+    looked = t.get("looked") or []
+    for x in looked[:GOAL_LOOKED_SHOWN]:
+        u = f" (~{money(x['usd_day'], False)}/day)" if x.get("usd_day") else ""
+        call = {"offer": "offered today", "watch": "watching", "drop": "dropped"}.get(x["call"], x["call"] or "no call")
+        L.append(("muted", f"Looked at {x['what']}{u}, {call}: {_short(x['why'], 200)}"))
+    if not looked:
+        L.append(("warn", "The review did not say where it looked for a bigger opportunity."))
+    return L
+
+
 def render_northstar(ctx: dict, fallback: bool = False) -> str:
     ns = (ctx.get("ev") or {}).get("northstar")
     if not ns:
@@ -1038,6 +1091,13 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
     else:
         inner.append(f'<div style="color:{AMBER}">No firm profit run-rate: the portfolio digest\'s history did not '
                      f'read ({esc(_short(ns.get("csv"), 120))}).</div>')
+    goal = goal_lines(ctx, fallback)
+    if goal:
+        look = {"head": "font-size:16px;font-weight:700", "plain": "font-size:14px;margin-top:2px",
+                "muted": f"font-size:13px;color:{MUTED};margin-top:2px",
+                "warn": f"font-size:14px;color:{AMBER};margin-top:2px"}
+        inner.append(f'<div style="margin:8px 0;padding:6px 0;border-top:1px solid {LINE};border-bottom:1px solid {LINE}">'
+                     + "".join(f'<div style="{look[k]}">{esc(t)}</div>' for k, t in goal) + '</div>')
     for k in ("risk", "pace", "pool", "system"):
         if s.get(k):
             inner.append(f'<div style="font-size:13px;color:{MUTED};margin-top:4px">{esc(s[k])}</div>')
@@ -1109,6 +1169,7 @@ def northstar_text(ctx: dict, fallback: bool = False) -> List[str]:
         L.append(f"{s['mult']} of the baseline: {s['rate']}" + (f" ({s['progress']})" if s.get("progress") else "") + ".")
     else:
         L.append("No firm profit run-rate: the portfolio digest's history did not read.")
+    L += [t + "." if k == "head" else t for k, t in goal_lines(ctx, fallback)]
     for k in ("risk", "pace", "pool", "system"):
         if s.get(k):
             L.append(s[k])

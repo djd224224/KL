@@ -6757,6 +6757,157 @@ class NorthStarTests(Base):
         self.assertIn("The review wrote no gap review today.", page)
         self.assertIn("The review set no step toward the north star today.", text)
 
+    # ---- the gap in dollars (Jack 2026-12-28: "Daily review should continue to offer suggestions to
+    # push towards the 2x goal", "Need to look for bigger opportunities to reach the goal")
+
+    def item(self, iid, usd, status="proposed", basis="modelled", **kw):
+        rv.ledger_append(dict({"op": "create", "id": iid, "day": "2026-12-01", "first_seen": "2026-12-01",
+                               "status": status, "kind": "idea", "fingerprint": iid.lower() + "-fp", "title": f"item {iid}",
+                               "impact": {"usd_day": usd, "basis": basis, "confidence": "low"}}, **kw))
+
+    def gap_ns(self, rate=400.0, target=1000.0):
+        return {"window_days": 56, "milestone_multiple": 2.0, "milestone": {"usd_day": target},
+                "firm": {"rates": {"56d": {"usd_day": rate}}}}
+
+    def test_the_gap_counts_open_money_that_lasts_once(self):
+        self.item("R-261201-01", 33.25)
+        self.item("R-261201-02", 33.25)                               # the same money, filed twice
+        self.item("R-261201-03", 160.0, basis="measured", lasts="2027-01-01")
+        self.item("R-261201-04", 5.0)
+        self.item("R-261201-05", 5.0, status="approved")              # whole dollars repeat by chance: both count
+        self.item("R-261201-06", 0.0)
+        self.item("R-261201-07", 70.0, status="shipped")
+        self.item("R-261201-08", 80.0, status="rejected")
+        self.item("R-261201-09", 12.5, same_as="R-261201-04")
+        self.item("R-261201-10", 40.0, lasts="2026-12-10")            # gone by the morning the email is read
+        self.item("R-261201-11", 9.0, first_seen="2026-12-11")        # filed after the day
+        g = rv.goal_gap(self.END, self.gap_ns())
+        self.assertEqual((g["gap"], g["n"], g["usd_day"], g["left"]), (600.0, 3, 43.25, 556.75))
+        self.assertEqual(g["share"], round(43.25 / 600, 3))
+        self.assertEqual((g["approved"], g["measured"], g["no_dollars"]), (1, 0, 1))
+        self.assertEqual(g["ending"], {"n": 1, "usd_day": 160.0, "last": "2027-01-01"})
+        same = {r["id"]: r["same_as"] for r in g["rows"]}
+        self.assertEqual((same["R-261201-02"], same["R-261201-09"], same["R-261201-05"]),
+                         ("R-261201-01", "R-261201-04", None))
+        rv.ledger_append({"op": "decide", "id": "R-261201-01", "status": "rejected", "by": "jack"})
+        g = rv.goal_gap(self.END, self.gap_ns())                      # its twin now counts
+        self.assertEqual((g["n"], g["usd_day"]), (3, 43.25))
+        self.assertEqual(rv.goal_gap(self.END, self.gap_ns(rate=1500.0))["gap"], 0)
+        self.assertIsNone(rv.goal_gap(self.END, self.gap_ns(rate=1500.0))["share"])
+        for bad in ({}, None, {"firm": {}}, {"milestone": {}, "firm": {"rates": {"56d": {"usd_day": 5}}}}):
+            self.assertEqual(rv.goal_gap(self.END, bad), {})
+
+    def test_two_items_that_name_each_other_still_count_once(self):
+        self.item("R-261201-01", 10.5, same_as="R-261201-02")
+        self.item("R-261201-02", 20.5, same_as="r-261201-01-fp")      # a fingerprint resolves too
+        g = rv.goal_gap(self.END, self.gap_ns())
+        self.assertEqual((g["n"], g["usd_day"]), (1, 10.5))
+
+    def test_the_past_record_needs_enough_items_and_is_in_dollars(self):
+        for i in range(rv.GOAL_RECORD_MIN):
+            iid = f"R-261101-{i:02d}"
+            self.item(iid, 10.0)
+            rv.ledger_append({"op": "eval", "id": iid, "day": "2026-12-05", "verdict": "verified" if i % 2 else "failed",
+                              "delta_usd_day": 7.0 if i % 2 else -1.0})
+            if i == rv.GOAL_RECORD_MIN - 2:
+                self.assertEqual(rv.goal_record(rv.ledger_state()), {})
+        self.assertEqual(rv.goal_record(rv.ledger_state()),
+                         {"n": 8, "promised": 80.0, "earned": 24.0, "ratio": 0.3})
+        self.item("R-261201-01", 100.0)
+        self.assertEqual(rv.goal_gap(self.END, self.gap_ns())["expected"], 30.0)
+
+    def goal_day(self, goal=None, usd=40.0, **kw):
+        """A collected day with a gap, and findings with one north-star step worth `usd`."""
+        self.plan(baseline={"day": "2026-12-06", "usd_day": 80.0, "basis": "profit", "window_days": 28})
+        self.firm([100.0 * i for i in range(40)])
+        step = {"fingerprint": "northstar:more-pools", "title": "quote one more pool", "workstream": "edge",
+                "email": {"headline": "Quote one more pool", "fix": "enrol it", "value": "a pool"},
+                "impact": {"usd_day": usd, "basis": "modelled", "confidence": "low"}}
+        f = dict({"verdict": "ok", "findings": [], "northstar": [step] if usd is not None else []}, **kw)
+        if goal is not None:
+            f["goal"] = goal
+        return f
+
+    def test_the_email_says_the_gap_the_step_and_where_it_looked(self):
+        self.item("R-261201-01", 6.25)
+        f = self.goal_day({"step": "northstar:more-pools", "looked": [
+            {"what": "a third venue", "call": "drop", "usd_day": 3, "why": "its pool is $200 a day"}]})
+        res, (_, page, text, _) = self._build(f)
+        iid = res["ids"]["northstar-more-pools"]
+        for t in (page, text):
+            self.assertIn("$60 a day short of 2x", t)                 # 160 needed, 100 now
+            self.assertIn("The 2 open proposals with a dollar figure would add $46 a day", t)      # today's step is in it
+            self.assertIn("77% of the gap. $14 a day has no proposal yet.", t)
+            self.assertIn("profit step: Quote one more pool (~$40/day, modelled). Text do " + iid, t)
+            self.assertIn("Looked at a third venue (~$3/day), dropped: its pool is $200 a day", t)
+            self.assertNotIn("did not say", t)
+        self.assertEqual(res["goal"]["looked"], ["a third venue"])
+        self.assertEqual(rv.goal_checks(self.END, f), [])
+        # the next pack lists it, a second ingest writes it once, and the switch takes everything out
+        rv.ledger_ingest(self.END)
+        self.assertEqual(len(list(rv._iter_jsonl(rv.goal_looks_path()))), 1)
+        L = []
+        rv._ev_northstar({"northstar": rv.sec_northstar(self.END, {})}, L.append)
+        md = "\n".join(L)
+        self.assertIn("**The gap in dollars:** $60/day to 2x ($160 needed, $100 now [M])", md)
+        self.assertIn(f"| {iid} quote one more pool | 40.00 | modelled | proposed | yes |", md)
+        self.assertIn("2026-12-10 drop: a third venue, $3/day. its pool is $200 a day", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_GOAL_GAP": "0"}):
+            self.assertNotIn("goal", rv.sec_northstar(self.END, {}))
+            self.assertEqual(rv.goal_checks(self.END, {}), [])
+            self.assertNotIn("short of 2x", sr.build(self.END)[1])
+
+    def test_a_day_without_a_profit_step_says_so(self):
+        _, (_, page, text, _) = self._build(self.goal_day(usd=0))     # a step, but worth no dollars
+        for t in (page, text):
+            self.assertIn("The review offered no profit step today and did not say why.", t)
+            self.assertIn("The review did not say where it looked for a bigger opportunity.", t)
+            self.assertIn("No open proposal has a dollar figure that counts toward it.", t)
+        self.assertEqual([c["id"] for c in rv.goal_checks(self.END, self.goal_day(usd=0))], ["goal:step", "goal:looked"])
+        f = self.goal_day({"why_none": "the best near miss is $2 a day", "looked": [{"what": "x", "call": "maybe"}]}, usd=0)
+        self.assertEqual([c["id"] for c in rv.goal_checks(self.END, f)], ["goal:x"])
+        _, (_, page, text, _) = self._build(f)
+        self.assertIn("No profit step today: the best near miss is $2 a day", text)
+        self.assertFalse(os.path.exists(rv.goal_looks_path()))        # no call, not kept
+        f = self.goal_day({"step": "not-filed", "looked": [{"what": "x", "call": "watch", "why": "y"}]})
+        self.assertEqual([c["id"] for c in rv.goal_checks(self.END, f)], ["goal:step"])
+
+    def test_put_prints_the_goal_check(self):
+        self._build(self.goal_day())
+        lines = rv.plan_check_lines(self.END, "findings.json")
+        self.assertTrue(any(ln.startswith("GOAL CHECK [goal:looked]") for ln in lines), lines)
+
+    def test_a_profit_step_can_be_an_idea_or_a_decision_never_an_fyi(self):
+        idea = {"fingerprint": "idea:a", "title": "an idea", "impact": {"usd_day": 5}}
+        fyi = {"fingerprint": "loss:b", "kind": "loss", "title": "an FYI", "impact": {"usd_day": 9}}
+        obj = {"ideas": [idea], "findings": [fyi], "goal": {"step": "idea:a"}}
+        self.assertEqual(rv.goal_today(obj, {"idea-a": "R-1"})["step"]["id"], "R-1")
+        self.assertTrue(rv.goal_today(dict(obj, goal={"step": "loss:b"}))["bad"])
+        self.assertIsNone(rv.goal_today(dict(obj, goal={}))["step"])   # an idea counts only when it is named
+        fyi["decision_needed"] = True
+        self.assertEqual(rv.goal_today(dict(obj, goal={"step": "loss:b"}))["step"]["usd_day"], 9)
+        for junk in (None, [], {"goal": "x"}, {"goal": {"looked": "x", "step": 3}}, {"northstar": ["x"]}):
+            self.assertEqual(rv.goal_today(junk)["looked"], [])
+
+    def test_notes_mark_money_that_ends_or_repeats(self):
+        for i, usd in ((1, 10.5), (2, 20.5), (3, 30.5)):
+            self.item(f"R-261201-0{i}", usd)
+        rv.ledger_append({"op": "decide", "id": "R-261201-03", "status": "rejected", "by": "jack"})
+        res, _ = self._build(self.goal_day({"notes": [
+            {"id": "R-261201-01", "lasts": "2027-01-01"}, {"id": "R-261201-02", "same_as": "R-261201-01"},
+            {"id": "R-261201-03", "lasts": "2027-01-01"}, {"id": "R-9", "lasts": "2027-01-01"},
+            {"id": "R-261201-01", "lasts": "soon"}, {"id": "R-261201-01", "same_as": "R-261201-01"},
+            {"id": "R-261201-01"}, "x"]}))
+        self.assertEqual(res["goal"]["noted"], ["R-261201-01", "R-261201-02"])
+        self.assertEqual(len(res["goal"]["rejected"]), 6)
+        st = rv.ledger_state()
+        self.assertEqual((st["R-261201-01"]["lasts"], st["R-261201-02"]["same_as"]), ("2027-01-01", "R-261201-01"))
+        res, _ = self._build(self.goal_day({"notes": [{"id": "R-261201-01", "lasts": None}]}))
+        self.assertIsNone(rv.ledger_state()["R-261201-01"]["lasts"])
+        # a new finding carries them inside its own impact
+        c = rv._clean_finding({"title": "t", "impact": {"usd_day": 3, "lasts": "2027-01-05", "same_as": "R-1"}})
+        self.assertEqual((c["lasts"], c["same_as"]), ("2027-01-05", "R-1"))
+
     def test_milestones_move_once_and_count_as_progress(self):
         self.plan()
         self.firm([100.0 * i for i in range(40)])

@@ -131,6 +131,18 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - states its impact as $/day with the basis (most are MODELLED: say so), or as what it unblocks.
 
   A step that changes a bot follows the plan rules of any finding (section 4): files, tests, kill switch, revert, rollout. Every step waits on Jack's yes. Nothing runs without it.
+- **Close the gap in dollars, every day** (Jack 2026-12-28: "Daily review should continue to offer suggestions to push towards the 2x goal", then "Need to look for bigger opportunities to reach the goal"). Section 0b's "The gap in dollars" says how many \$/day the firm is short of the milestone, what every open proposal would add at its own forecast, and what past proposals earned of theirs. The email prints the same lines, read again after ingest. Answer it in findings.json `goal` (section 4):
+  - **One step a day has a dollar figure above zero, with its basis,** and `goal.step` names it: a `northstar` step, an idea, or a finding that asks for a yes. On a day with none, `goal.why_none` says why, with the best near miss and its number. A step that only unblocks something is still welcome, but it is not this one.
+  - **Look for something bigger than the open list.** If the open proposals cannot close the gap at their forecasts, more of the same will not. Take at least one lens a day, a different one from yesterday's, and work it to a number:
+    - reward pools we earn nothing from: sections 4, 5b and 15, and section 0b's pool-share line, by family;
+    - pools that grew or started this week, before others crowd them;
+    - size where a randomized test measured that it pays, never from the model alone;
+    - the largest single loss mechanism left in the tax;
+    - cash that rests nowhere, and positions no program pays (section 0b's capital table);
+    - other venues' reward programs and Kalshi's market-maker terms: this run has no web, so use what is on disk (`run-logs/polymarket-imm/`, the plan's venue milestones) and say when a look needs a session with Jack.
+  - **Write down where you looked** in `goal.looked`, each with a call (`offer`, `watch` or `drop`) and the numbers behind it. Section 0b lists what earlier runs looked at: a dropped one comes back only on new facts. The standing refusals in `history.md` hold here too.
+  - **Keep the sum honest** with `goal.notes`. An open proposal whose money ends on a known day gets `lasts` (a holiday's books, a program's last day): a gap in a run-rate is not closed by money that stops. One that repeats another's money gets `same_as`. Section 0b already counts a figure that repeats to the cent once.
+  - Never raise a forecast to fill the gap. Quote the past record beside the sum whenever you cite it.
 - **Check the steps the day before set, and every open one.** Section 0b lists them with their status. Say plainly which moved, which didn't, and why.
   - When section 0b says **"No step forward for N days"**, the north-star section opens with that sentence and the reason. Don't bury it.
   - A step waiting 3+ days for Jack's yes stays one line in the block's backlog. Don't re-propose it as new.
@@ -719,6 +731,19 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
 - Their cards sit in the north-star block at the top of the email, under the flags, and never take one of the 3.
 - Write `email.fix` as the step in one sentence. Write `email.value` as what it moves: "+\$40/day (modelled)", "unblocks a second venue", "caps a bad day".
 
+**`goal`** (step 2b) the day's answer to the gap in dollars:
+```json
+"goal": {
+  "step": "<the fingerprint of today's step, idea or finding with impact.usd_day above 0>",
+  "why_none": "only without a step: why, with the best near miss and its number",
+  "looked": [{"what": "<the opportunity>", "call": "drop", "usd_day": 12.0, "why": "<the numbers behind the call>"}],
+  "notes": [{"id": "R-YYMMDD-NN", "lasts": "YYYY-MM-DD"}, {"id": "R-YYMMDD-NN", "same_as": "R-YYMMDD-NN"}]
+}
+```
+- `put findings.json` prints a GOAL CHECK line for a day with neither a step nor a why, a step that names nothing with a dollar figure, an empty `looked`, or an entry without a call or a why. The email shows the same gaps in amber.
+- A new finding can carry `lasts` and `same_as` inside its own `impact`. `notes` puts them on items already open, and null takes one off.
+- Ingest keeps `looked` in moat/opportunities.jsonl, where the next runs read it.
+
 **`tests`** (step 5c) one call per running test in section 1c, by its key there (nights, cpi-pilot, cheap, ca-trial, ls-trial, and the live A/Bs tox-pause, tox-halve): `[{"key": "ca-trial", "call": "extend", "why": "the record and the programs past its end, in numbers", "suggestion": "what would make it earn more", "idea": "<the fingerprint of the idea with the plan, when the call changes anything>"}]`. Calls: keep, extend, widen, narrow, size-up, size-down, change, end.
 
 **`tests_next`** (step 5c) the new test offered today, `{"idea": "<an idea's fingerprint in ideas>"}`, or `{"why_none": "lever by lever, with the best near miss"}`.
@@ -866,7 +891,7 @@ Plain Markdown: headings, pipe tables, bullets (nesting allowed), **bold**, *ita
 Two or three sentences the `verdict` does not already say: what made the day what it was. No net, week or month figures again. The email prints this at the head of "What happened".
 
 ## The north star
-Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; the IMM's trading tax both ways, with the incidents in the window; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. Through 12/16, one bullet on the risk daemon's day from section 6e: its reads against expected, the emails it sent (and any that failed), the limit nearest its trip line, and each TRIP with your verdict (a real risk or a misread); say "nothing crossed a trip line" when so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
+Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; the IMM's trading tax both ways, with the incidents in the window; the workstream that binds most and why; the steps the day before set (moved or not, and why); the gap in dollars and what closes most of it; today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. Through 12/16, one bullet on the risk daemon's day from section 6e: its reads against expected, the emails it sent (and any that failed), the limit nearest its trip line, and each TRIP with your verdict (a real risk or a misread); say "nothing crossed a trip line" when so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
 
 ## Decisions for you
 1. **[[fp:<fingerprint>]] <headline>**
@@ -911,6 +936,8 @@ There is no "Still waiting on you" section: the list at the top of the email hol
 The email's numbers card comes from evidence.json, so don't paste the scorecard. Cite the numbers you argue from.
 
 **Say which profit** (Jack 12/28: "Lead with the account figure and label the others"). "Profit" alone means the account's: section 0b's, which is the portfolio digest's Total profit. The bot's lifetime counters (its own book, rewards modelled) are another measure: name them when you cite them, and never set one against the other as if they should match.
+
+`IMM_REVIEW_GOAL_GAP=0` takes the gap in dollars out of section 0b, the checks and the email.
 
 `IMM_REVIEW_ONCE=0` brings the old layout back: the opening at the top, "Decisions in detail" under the cards, the A/B results in both emails.
 

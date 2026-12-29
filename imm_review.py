@@ -5868,7 +5868,7 @@ def ledger_state() -> Dict[str, dict]:
             it["last_seen"] = d
             for k in ("severity", "title", "summary", "impact", "evidence", "ask", "plan", "metric", "email",
                       "recheck_on", "decide_by", "decide_why", "compound", "self_apply", "idea", "northstar",
-                      "workstream", "milestone"):
+                      "workstream", "milestone", "lasts", "same_as"):
                 if ev.get(k):
                     it[k] = ev[k]
             if ev.get("status"):
@@ -5933,6 +5933,8 @@ def _clean_finding(f: dict) -> dict:
             "impact": {"usd_day": _f(imp.get("usd_day")) if imp.get("usd_day") is not None else None,
                        "basis": imp.get("basis") or "n/a", "confidence": imp.get("confidence") or "low"},
             "decision_needed": bool(f.get("decision_needed")),
+            # the last day that money is there, and the item whose money this repeats (goal_gap)
+            "lasts": _iso_day(imp.get("lasts")), "same_as": str(imp.get("same_as") or "").strip()[:80] or None,
             "ask": str(f.get("ask") or "")[:300],
             "plan": f.get("plan") if isinstance(f.get("plan"), dict) else (
                 {"change": str(f["plan"])} if f.get("plan") else {}),
@@ -6081,7 +6083,7 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     raws += [_clean_idea(c) for c in data.get("ideas") or [] if isinstance(c, dict)]
     raws += [_clean_northstar(c) for c in data.get("northstar") or [] if isinstance(c, dict)]
     optional = ("recheck_on", "decide_by", "decide_why", "compound", "self_apply", "idea", "northstar",
-                "workstream", "milestone")
+                "workstream", "milestone", "lasts", "same_as")
     past = []
     for raw in raws:
         f = _clean_finding(raw)
@@ -6153,6 +6155,8 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     # the decide-by days of items that have been waiting (the email's "Waiting on you" list)
     dres = waiting_ingest(day, data.get("waiting") or [], items, first_time)
     dres["rejected"] = past + dres["rejected"]
+    # what the open proposals are worth toward 2x, and where the day looked for more (section 0b)
+    gres = goal_ingest(day, data.get("goal"), items, first_time)
     lessons = [str(x).strip() for x in data.get("lessons") or [] if str(x).strip()]
     lessons = [l for l in lessons[:5] if first_time("lessons", l)]
     if lessons:
@@ -6183,6 +6187,8 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                                for k in ("added", "updated", "rejected")},
                  "waiting": {"dated": list(dict.fromkeys(((prev.get("waiting") or {}).get("dated") or [])
                                                          + dres["dated"])), "rejected": dres["rejected"]},
+                 "goal": {k: (list(dict.fromkeys(((prev.get("goal") or {}).get(k) or []) + gres[k]))
+                              if k != "rejected" else gres[k]) for k in ("noted", "looked", "rejected")},
                  "done": {k: sorted(v) for k, v in done.items()}})
     if rules:
         os.makedirs(MOAT_DIR, exist_ok=True)
@@ -6195,7 +6201,7 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                 fh.write(f"- {iso} [{str(p.get('evidence') or '')[:40]}] "
                          f"{str(p.get('applies_to') or 'all')[:80]}: {str(p['rule']).strip()[:400]}\n")
     return {"created": created, "seen": seen, "evals": evals, "closes": closes, "ids": ids,
-            "watches": wres, "changes": cres, "northstar": nres, "incidents": ires, "waiting": dres}
+            "watches": wres, "changes": cres, "northstar": nres, "incidents": ires, "waiting": dres, "goal": gres}
 
 
 def ledger_due(day: date) -> List[dict]:
@@ -12570,7 +12576,251 @@ def sec_northstar(day: date, ev: dict) -> dict:
         out["plan"] = {"created": plan.get("created"), "updated": plan.get("updated"), "workstreams": wss,
                        "principles": [str(p)[:200] for p in plan.get("principles") or []][:8]}
     out["steps"] = _northstar_progress(day, plan)
+    # the gap in dollars and what the open proposals would close; IMM_REVIEW_GOAL_GAP=0 turns it off
+    if goal_on():
+        out["goal"] = _section("goal_gap", goal_gap, day, out)
+        out["looks"] = goal_looks(day)
     return out
+
+
+# THE GOAL IN DOLLARS (Jack 2026-12-28: "Daily review should continue to offer suggestions to push
+# towards the 2x goal", "Need to look for bigger opportunities to reach the goal", then "Do 1 and 3").
+# No line of the email said how many dollars a day the firm is short of the milestone, or what the
+# open proposals add up to; adding them by hand counted one family's size step twice (filed as an
+# idea and as a step) and a holiday fix whose money ends with the holidays. So section 0b and the
+# email say the gap, what the open proposals would close if each earned its forecast, and what past
+# ones earned of theirs. Findings.json "goal" answers for the day: one step with a dollar figure or
+# why there is none, and where the review looked for something bigger. Where it looked is kept in
+# moat/opportunities.jsonl, so a dropped idea is not offered twice.
+GOAL_RECORD_MIN = 8                       # past proposals measured before their record is quoted
+GOAL_LOOKS_SHOWN = 25                     # the last opportunities looked at, in the evidence
+GOAL_LOOK_CALLS = ("offer", "watch", "drop")
+
+
+def goal_on() -> bool:
+    return os.environ.get("IMM_REVIEW_GOAL_GAP", "1") != "0"
+
+
+def goal_looks_path() -> str:
+    return os.path.join(MOAT_DIR, "opportunities.jsonl")
+
+
+def goal_looks(day: date) -> List[dict]:
+    """The bigger opportunities looked at up to `day`, newest first, one row each (its last call)."""
+    last: Dict[str, dict] = {}
+    for x in _iter_jsonl(goal_looks_path()):
+        if x.get("what") and str(x.get("day") or "") <= day.isoformat():
+            last.pop(_slug(x["what"]), None)
+            last[_slug(x["what"])] = x
+    return list(last.values())[::-1][:GOAL_LOOKS_SHOWN]
+
+
+def goal_record(ledger: Dict[str, dict]) -> dict:
+    """What measured proposals earned of what they promised, in dollars: every item verified or
+    failed with a forecast above $0 and a measured $/day. {} under GOAL_RECORD_MIN of them."""
+    got = []
+    for it in ledger.values():
+        ev = (it.get("evals") or [{}])[-1]
+        promised = _f((it.get("impact") or {}).get("usd_day"))
+        if it.get("status") in ("verified", "failed") and promised > 0 and ev.get("delta_usd_day") is not None:
+            got.append((promised, _f(ev["delta_usd_day"])))
+    if len(got) < GOAL_RECORD_MIN:
+        return {}
+    promised, earned = sum(x[0] for x in got), sum(x[1] for x in got)
+    return {"n": len(got), "promised": round(promised, 2), "earned": round(earned, 2),
+            "ratio": round(earned / promised, 3)}
+
+
+def goal_gap(day: date, ns: dict, ledger: Optional[Dict[str, dict]] = None) -> dict:
+    """The dollars a day between the firm's run-rate and the working milestone, and what the open
+    proposals (waiting on Jack, or approved and not built) would close if each earned its forecast.
+    Only money that lasts counts toward the gap: an item with a `lasts` day is told apart, and gone
+    once the day has passed. The same money counts once: an item that names another in `same_as`, or
+    whose figure repeats an earlier item's to the cent (whole-dollar figures repeat by chance).
+    {} when the firm has no run-rate or no milestone in dollars."""
+    ns = ns or {}
+    win = int(_f(ns.get("window_days"), NORTHSTAR_WINDOW))
+    rate = (((ns.get("firm") or {}).get("rates") or {}).get(f"{win}d") or {}).get("usd_day")
+    target = (ns.get("milestone") or {}).get("usd_day")
+    if rate is None or not target:
+        return {}
+    gap = round(max(0.0, _f(target) - _f(rate)), 2)
+    ledger = ledger_state() if ledger is None else ledger
+    iso = day.isoformat()
+    open_ = {iid: it for iid, it in sorted(ledger.items())
+             if it.get("status") in ("proposed", "approved") and (it.get("first_seen") or "") <= iso}
+    by_fp = {it.get("fingerprint"): iid for iid, it in open_.items()}
+    rows, cents, none = [], {}, 0
+    for iid, it in open_.items():
+        imp = it.get("impact") if isinstance(it.get("impact"), dict) else {}
+        usd = _f(imp.get("usd_day"))
+        if usd <= 0:
+            none += 1
+            continue
+        lasts = _iso_day(it.get("lasts"))
+        if lasts and lasts <= iso:                      # the email is read the morning after
+            continue
+        same = str(it.get("same_as") or "")
+        same = same if same in open_ else by_fp.get(_slug(same)) if same else None
+        c = round(usd * 100)
+        if not same and c % 100:
+            same = cents.setdefault(c, iid)
+        rows.append({"id": iid, "title": it.get("title"), "status": it.get("status"), "kind": it.get("kind"),
+                     "usd_day": round(usd, 2), "basis": imp.get("basis") or "modelled", "lasts": lasts,
+                     "same_as": same if same != iid else None})
+    counted: set = set()
+    for r in sorted(rows, key=lambda r: bool(r["same_as"])):   # a twin counts when the item it repeats does not
+        if r["same_as"] not in counted:
+            r["same_as"] = None
+            counted.add(r["id"])
+    rows.sort(key=lambda r: (-r["usd_day"], r["id"]))
+    lasting = [r for r in rows if not r["same_as"] and not r["lasts"]]
+    ending = [r for r in rows if not r["same_as"] and r["lasts"]]
+    usd = round(sum(r["usd_day"] for r in lasting), 2)
+    rec = goal_record(ledger)
+    return {"multiple": ns.get("milestone_multiple"), "rate": round(_f(rate), 2), "target": round(_f(target), 2),
+            "gap": gap, "rows": rows, "n": len(lasting), "usd_day": usd,
+            "measured": round(sum(r["usd_day"] for r in lasting if r["basis"] == "measured"), 2),
+            "approved": sum(1 for r in lasting if r["status"] == "approved"),
+            "share": round(usd / gap, 3) if gap > 0 else None, "left": round(max(0.0, gap - usd), 2),
+            "ending": {"n": len(ending), "usd_day": round(sum(r["usd_day"] for r in ending), 2),
+                       "last": max(r["lasts"] for r in ending)} if ending else {},
+            "no_dollars": none, "record": rec,
+            "expected": round(max(0.0, usd * rec["ratio"]), 2) if rec else None}
+
+
+def goal_today(obj: dict, ids: Optional[dict] = None) -> dict:
+    """The day's own answer (findings.json "goal"): {"step", "why_none", "looked", "bad"}. The step is
+    the one `goal.step` names, or else the largest `northstar` entry with a dollar figure; it has to
+    be a northstar step, an idea or a finding of today that asks for a yes and is worth more than $0
+    a day. `bad` = the step named is none of those."""
+    obj = obj if isinstance(obj, dict) else {}
+    g = obj.get("goal") if isinstance(obj.get("goal"), dict) else {}
+    can: Dict[str, dict] = {}
+    for sec, clean in (("northstar", _clean_northstar), ("ideas", _clean_idea), ("findings", dict)):
+        for f in obj.get(sec) or []:
+            if not isinstance(f, dict):
+                continue
+            c = _clean_finding(clean(f))
+            if c["decision_needed"] and _f(c["impact"]["usd_day"]) > 0:
+                can.setdefault(c["fingerprint"], {
+                    "fp": c["fingerprint"], "id": (ids or {}).get(c["fingerprint"]) or "", "section": sec,
+                    "title": c["email"].get("headline") or c["title"], "usd_day": c["impact"]["usd_day"],
+                    "basis": c["impact"]["basis"]})
+    named = _slug(str(g.get("step") or ""))
+    step = can.get(named)
+    if step is None:
+        step = max((c for c in can.values() if c["section"] == "northstar"), key=lambda c: c["usd_day"], default=None)
+    looked = []
+    for x in g.get("looked") if isinstance(g.get("looked"), list) else []:
+        if isinstance(x, dict) and str(x.get("what") or "").strip():
+            looked.append({"what": str(x["what"]).strip()[:120], "call": str(x.get("call") or "").lower(),
+                           "why": str(x.get("why") or "").strip()[:300],
+                           "usd_day": _f(x["usd_day"]) if x.get("usd_day") is not None else None})
+    return {"step": step, "why_none": str(g.get("why_none") or "").strip()[:400], "looked": looked,
+            "bad": bool(named and named not in can)}
+
+
+def goal_checks(day: date, obj: dict) -> List[dict]:
+    """findings.json "goal" against the rule Jack approved on 2026-12-28: every day one step with a
+    dollar figure or why there is none, and where the review looked for something bigger. Nothing to
+    check with the section off, without a gap, or once the milestone is reached."""
+    ev = _load_json(os.path.join(REVIEW_DIR, day.isoformat(), "evidence.json"), {}) or {}
+    ns = ev.get("northstar") if isinstance(ev, dict) else None
+    if not goal_on() or not _f(((ns or {}).get("goal") or {}).get("gap")):
+        return []
+    t, out = goal_today(obj), []
+    if t["bad"]:
+        out.append({"id": "goal:step", "msg": "goal.step names nothing filed today that asks for a yes and has an "
+                    "impact.usd_day above 0: name the fingerprint of a northstar step, an idea or a finding that does"})
+    elif not t["step"] and not t["why_none"]:
+        out.append({"id": "goal:step", "msg": "no step today has a dollar figure: file one (impact.usd_day above 0 "
+                    "with its basis) and name it in goal.step, or say why there is none in goal.why_none"})
+    calls = "/".join(GOAL_LOOK_CALLS)
+    if not t["looked"]:
+        out.append({"id": "goal:looked", "msg": "goal.looked is empty: name at least one bigger opportunity looked at "
+                    f"today, {{\"what\", \"call\": {calls}, \"why\", \"usd_day\"}}"})
+    for x in t["looked"]:
+        if x["call"] not in GOAL_LOOK_CALLS or not x["why"]:
+            out.append({"id": f"goal:{_slug(x['what'])}", "msg": f"goal.looked \"{x['what']}\" needs a call ({calls}) "
+                        "and a why with its numbers"})
+    return out
+
+
+def goal_ingest(day: date, goal, items: Dict[str, dict], first_time) -> dict:
+    """findings.json "goal", kept: `notes` ([{"id", "lasts", "same_as"}]) put on open items the day
+    their money ends or the item whose money they repeat (null takes either off), and `looked` goes
+    to moat/opportunities.jsonl once."""
+    out: dict = {"noted": [], "looked": [], "rejected": []}
+    if not isinstance(goal, dict):
+        return out
+    for n in goal.get("notes") if isinstance(goal.get("notes"), list) else []:
+        n = n if isinstance(n, dict) else {"id": str(n)}
+        iid, twin = n.get("id"), n.get("same_as")
+        it = items.get(iid) or {}
+        bad = ("no such item" if not it else f"{it.get('status')}, so it is not open" if it.get("status") in TERMINAL
+               else "needs lasts or same_as" if not {"lasts", "same_as"} & set(n)
+               else f"lasts {n['lasts']} is not a day" if n.get("lasts") and not _iso_day(n["lasts"])
+               else f"same_as {twin} is no other item" if twin and (twin == iid or twin not in items) else "")
+        if bad:
+            out["rejected"].append(f"{iid}: {bad}")
+            continue
+        if first_time("goal", n):
+            ledger_append({"op": "update", "id": iid, "note": "goal", "fields": {
+                k: (_iso_day(n[k]) if k == "lasts" else n[k]) or None for k in ("lasts", "same_as") if k in n}})
+            out["noted"].append(iid)
+    new = [x for x in goal_today({"goal": goal})["looked"] if x["call"] in GOAL_LOOK_CALLS and first_time("looked", x)]
+    if new:
+        os.makedirs(MOAT_DIR, exist_ok=True)
+        with open(goal_looks_path(), "a", encoding="utf-8") as fh:
+            for x in new:
+                fh.write(json.dumps({"day": day.isoformat(), **x}) + "\n")
+        out["looked"] = [x["what"] for x in new]
+    return out
+
+
+def _ev_goal(ns: dict, a) -> None:
+    """Section 0b's gap in dollars, the open proposals against it, and what was looked at before."""
+    g = ns.get("goal")
+    if g is None:
+        return
+    if g.get("error"):
+        a(f"- **The gap in dollars:** FAILED: {g['error']}: a finding of kind review.")
+        return
+    if g.get("gap") is None:
+        a("- **The gap in dollars:** not read (no run-rate, or no baseline).")
+        return
+    msm = _f(g.get("multiple"), NORTHSTAR_MILESTONE)
+    a(f"- **The gap in dollars:** {_usd(g['gap'], False)}/day to {msm:g}x ({_usd(g['target'], False)} needed, "
+      f"{_usd(g['rate'], False)} now [M]). The {g['n']} open proposals whose money lasts add to "
+      f"**{_usd(g['usd_day'], False)}/day** at their own forecasts ({_usd(g['measured'], False)} of it measured, the "
+      "rest modelled)" + (f", {g['share'] * 100:.0f}% of the gap; {_usd(g['left'], False)}/day has no proposal"
+                          if g.get("share") is not None else "")
+      + f". {g['no_dollars']} more open ones state no gain in dollars.")
+    e, rec = g.get("ending") or {}, g.get("record") or {}
+    if e:
+        a(f"  - Left out: {e['n']} worth {_usd(e['usd_day'], False)}/day whose money ends by {e['last']}.")
+    if rec:
+        a(f"  - The {rec['n']} past proposals measured earned {rec['ratio'] * 100:.0f}% of their forecasts "
+          f"({_usd(rec['earned'], False)} of {_usd(rec['promised'], False)}/day): at that rate these would add "
+          f"{_usd(g['expected'], False)}/day.")
+    if g["rows"]:
+        a("")
+        a("| Open proposal | $/day | Basis | Status | Counted |")
+        a("|---|---:|---|---|---|")
+        for r in g["rows"]:
+            cnt = (f"no: the same money as {r['same_as']}" if r["same_as"]
+                   else f"apart: ends {r['lasts']}" if r["lasts"] else "yes")
+            a(f"| {r['id']} {_cell(r['title'], 80)} | {r['usd_day']:.2f} | {r['basis']} | {r['status']} | {cnt} |")
+        a("")
+    a("- **Today's answer** goes in findings.json `goal` (step 2b): one step with a dollar figure or why there is "
+      "none, where you looked for something bigger, and a note on any row above whose money ends or repeats another's.")
+    lk = ns.get("looks") or []
+    if lk:
+        a("- **Looked at before** (moat/opportunities.jsonl; offer a dropped one again only on new facts):")
+        for x in lk:
+            u = f", {_usd(x['usd_day'], False)}/day" if x.get("usd_day") else ""
+            a(f"  - {x.get('day')} {x.get('call')}: {x.get('what')}{u}. {x.get('why')}")
 
 
 def family_brief(day: date, days: int = EDGE_RECENT) -> dict:
@@ -14284,6 +14534,7 @@ def _ev_northstar(ev: dict, a) -> None:
               f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
         elif p or need:
             a(f"- **Pace [M]:** the {span} to {p.get('to')} ran {_usd(p.get('usd_day'))}/day{need}.")
+        _ev_goal(ns, a)
         a(f"- **Account profit to date, the digest's Total profit [M]:** {_usd(f.get('profit'))} (account {_usd(f.get('account_value'), False)} - "
           f"deposits {_usd(f.get('deposited'), False)} + withdrawals {_usd(f.get('withdrawn'), False)}); "
           f"{_usd(f.get('est'))} with the {_usd(f.get('unpaid'), False)} of rewards not yet paid [MOD].")
@@ -17074,6 +17325,7 @@ def plan_check_lines(day: date, name: str) -> List[str]:
         _write_json(os.path.join(d, "plan_checks.json"), {"checks": checks})
         lines = [f"PLAN CHECK {c['fingerprint']} [{c['id']}]: {c['msg']}" for c in checks]
         lines += [f"TESTS CHECK [{c['id']}]: {c['msg']}" for c in tests_checks(day, obj)]
+        lines += [f"GOAL CHECK [{c['id']}]: {c['msg']}" for c in goal_checks(day, obj)]
     elif name == "review.md":
         try:
             with open(os.path.join(d, "review.md"), encoding="utf-8") as fh:
