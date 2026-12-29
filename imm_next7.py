@@ -33,6 +33,15 @@ AT RISK is the most the positions can still lose, less what is as good as decide
                 determined, are left out: 2027's Senate seats held $10,950, all but
                 $1 of it at 98c or better.
 It is an upper bound, not a forecast: the strikes left cannot all lose at once.
+
+BY CORRELATED GROUP (R-261228-08). The review's block also splits a day's at-risk
+dollars by the bot's correlated-exposure groups (one month's rain, one candidate),
+each by the way it loses, with the group's cap beside it, and marks a group whose
+worse way is past its cap. They are not one measure: the cap limits the group's loss
+on a 20c move, at risk is every contract going to nothing. So the mark says look,
+not breach. Money in no group is said as that: day rain and day snow are kept out of
+their month's group on purpose (Jack 2026-12-01). The caller hands in the group map
+and the bot's own caps; the digest hands in none and its block is unchanged.
 """
 from __future__ import annotations
 
@@ -49,6 +58,9 @@ SURE_PX = 0.95           # our side at this price or better: as good as decided
 ROW_MIN_USD = 100.0      # a group under this at risk goes to its day's "+n more"
 ROWS_A_DAY = 4
 DATES_SHOWN = 12
+GROUPS_A_DAY = 3
+OVER_CAP = "AT RISK OVER ITS GROUP CAP"
+NO_GROUP = ""            # a day's money in no correlated group
 _INF = float("inf")
 _PLAIN = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
                         "\u00b7": "-"})
@@ -169,13 +181,15 @@ def ladder_floor(recs: Dict[str, dict], pos: Dict[str, float]) -> float:
 
 def settlements(positions: Dict[str, dict], recs: Dict[str, dict], now: float, first: str,
                 group: Callable[[str], str], title: Callable[[str, str], str],
-                floors: Optional[Dict[str, float]] = None, days: int = DAYS) -> dict:
+                floors: Optional[Dict[str, float]] = None, days: int = DAYS,
+                corr: Optional[Callable[[str], Iterable[Tuple[str, int]]]] = None) -> dict:
     """What settles in the window. `positions`: {ticker: {"pos": YES contracts,
     "paid": $, "px": the YES price in $, or None: worth what was paid}}. `recs`:
     {ticker: market_record}. `group(event)` names the row an event goes to and
     `title(event, market title)` names the event. `floors`: {event: $ Kalshi
     returned}, None to work it out from the strikes. Each day has its events'
-    groups, largest at risk first."""
+    groups, largest at risk first; with `corr(ticker)` (the market's correlated
+    groups, each with the sign of its YES) also "corr", its at risk by those."""
     lo, hi = window(first, days)
     out: dict = {"from": lo, "to": hi, "held": 0, "held_worth": 0.0,
                  "unread": {"markets": 0, "worth": 0.0}, "late": {"markets": 0, "worth": 0.0}}
@@ -204,13 +218,18 @@ def settlements(positions: Dict[str, dict], recs: Dict[str, dict], now: float, f
             out["late"]["markets"] += 1
             out["late"]["worth"] += worth
         open_ = worth if not rec.get("res") and (own is None or own < SURE_PX) else 0.0
-        x = e["days"].setdefault(day, {"n": 0, "worth": 0.0, "open": 0.0})
+        x = e["days"].setdefault(day, {"n": 0, "worth": 0.0, "open": 0.0, "corr": {}})
         x["n"] += 1
         x["worth"] += worth
         x["open"] += open_
+        for g, sign in (corr(t) or [(NO_GROUP, 1)]) if corr is not None and open_ else ():
+            c = x["corr"].setdefault(g, {"markets": 0, "up": 0.0, "down": 0.0})
+            c["markets"] += 1
+            c["down" if sign * pos > 0 else "up"] += open_      # long the factor loses when it falls
         if worth > e["best"][0]:
             e["best"] = (worth, rec.get("title") or "")
     rows: Dict[Tuple[str, str], dict] = {}
+    by_corr: Dict[str, Dict[str, dict]] = {}
     for ev, e in by_ev.items():
         # a floor belongs to the whole event: an event whose markets settle on
         # different days keeps none here (at risk then reads high, never low)
@@ -231,6 +250,13 @@ def settlements(positions: Dict[str, dict], recs: Dict[str, dict], now: float, f
             r["risk"] += risk
             if (risk, net) > r["_top"]:
                 r["_top"], r["top"] = (risk, net), title(ev, e["best"][1])
+            for g, c in x["corr"].items():
+                y = by_corr.setdefault(day, {}).setdefault(g, {"group": g, "markets": 0, "risk": 0.0, "up": 0.0,
+                                                               "down": 0.0})
+                y["markets"] += c["markets"]
+                y["risk"] += min(risk, c["up"] + c["down"])      # no more than its event can lose
+                y["up"] += min(risk, c["up"])
+                y["down"] += min(risk, c["down"])
     out["days"] = []
     for day in sorted({d for d, _g in rows}):
         rs = sorted((r for (d, _g), r in rows.items() if d == day), key=lambda r: (-r["risk"], -r["worth"], r["group"]))
@@ -241,6 +267,10 @@ def settlements(positions: Dict[str, dict], recs: Dict[str, dict], now: float, f
                             "events": sum(r["events"] for r in rs),
                             "worth": round(sum(r["worth"] for r in rs), 2),
                             "risk": round(sum(r["risk"] for r in rs), 2), "rows": rs})
+        if corr is not None:
+            out["days"][-1]["corr"] = sorted(
+                ({k: round(v, 2) if isinstance(v, float) else v for k, v in y.items()}
+                 for y in by_corr.get(day, {}).values()), key=lambda y: (y["group"] == NO_GROUP, -y["risk"], y["group"]))
     out["markets"] = sum(d["markets"] for d in out["days"])
     for k in ("worth", "risk"):
         out[k] = round(sum(d[k] for d in out["days"]), 2)
@@ -248,6 +278,46 @@ def settlements(positions: Dict[str, dict], recs: Dict[str, dict], now: float, f
     for k in ("unread", "late"):
         out[k]["worth"] = round(out[k]["worth"], 2)
     return out
+
+
+def add_caps(s: dict, status: dict) -> None:
+    """Each day's correlated groups get the bot's cap and the names of their two ways, out of
+    its corr_groups.json; a group the file does not list has its kind's cap."""
+    live, own, kinds = (status.get(k) or {} for k in ("groups", "group_caps", "kinds"))
+    for d in s.get("days") or []:
+        for y in d.get("corr") or []:
+            g = y["group"]
+            if g == NO_GROUP:
+                continue
+            x = live.get(g) or {}
+            cap = next((c for c in (_num(x.get("cap")), _num(own.get(g)),
+                                    _num((kinds.get(g.split(":", 1)[0]) or {}).get("cap"))) if c is not None), None)
+            y.update(cap=cap, up_is=x.get("up_is") or "", down_is=x.get("down_is") or "",
+                     over=cap is not None and max(y["up"], y["down"]) > cap)
+
+
+def corr_words(d: dict) -> str:
+    """'By correlated group: rain 2026-12 $1,900 if wetter, $40 if drier, cap $1,000, AT RISK
+    OVER ITS GROUP CAP; in no group $2,438'; '' when none of the day's money is in a group."""
+    rows = [y for y in d.get("corr") or [] if y["risk"] >= 0.5]
+    in_ = [y for y in rows if y["group"] != NO_GROUP]
+    if not in_:
+        return ""
+    in_.sort(key=lambda y: (not y.get("over"), -y["risk"]))
+    show = [y for i, y in enumerate(in_) if y.get("over") or (i < GROUPS_A_DAY and y["risk"] >= ROW_MIN_USD)]
+    out = []
+    for y in show:
+        ways = [f"{_usd(y[k])} if {y.get(k + '_is') or 'its factor ' + w}" for k, w in (("up", "rises"), ("down", "falls"))
+                if y[k] >= 0.5]
+        cap = y.get("cap")
+        out.append(f"{y['group'].replace(':', ' ')} {', '.join(ways)}, "
+                   + (f"cap {_usd(cap)}" if cap is not None else "cap not read")
+                   + (f", {OVER_CAP}" if y.get("over") else ""))
+    rest = [y for y in in_ if y not in show]
+    if rest:
+        out.append(f"{_n(len(rest), 'more group' if show else 'group')} {_usd(sum(y['risk'] for y in rest))}")
+    out += [f"in no group {_usd(y['risk'])}" for y in rows if y["group"] == NO_GROUP]
+    return "By correlated group: " + "; ".join(out)
 
 
 def split_rows(d: dict) -> Tuple[List[dict], Optional[dict]]:
@@ -304,6 +374,10 @@ def settle_note(s: dict) -> str:
                 f"{_usd(s['unread']['worth'])}: not in these totals.")
     if s.get("kept"):
         out += f" {_n(s['kept'], 'date')} from an earlier read (today's failed)."
+    if any(corr_words(d) for d in s["days"]):
+        out += (" A group's cap limits what it loses on a 20c move (a candidate's, on all of it); at risk is every "
+                "contract going to nothing, so past the cap means look, not a breach."
+                + (f" The caps were not read: {s['caps_error']}." if s.get("caps_error") else ""))
     return out
 
 
@@ -369,6 +443,8 @@ def text(n7: dict) -> List[str]:
             if rest:
                 L.append(f"    {_usd(rest['risk']):>8s} of {_usd(rest['worth'])}  "
                          f"{_n(rest['events'], 'more event')}")
+            if corr_words(d):
+                L.append("    " + corr_words(d))
         L.append("  " + settle_note(s))
     elif err:
         L.append(f"Settlements not read: {err}")
@@ -404,7 +480,11 @@ def html(n7: dict, brief: bool = False, muted: str = "#5f6368", line: str = "#e0
                      f'<td align="left"><b>{esc(day_label(d["day"]))}</b> <span {sub}>'
                      f'{_n(d["markets"], "market")}</span>{big}</td><td><b>{_usd(d["risk"])}</b></td>'
                      f'<td>{_usd(d["worth"])}</td></tr>')
+            by = corr_words(d) if not brief or any(y.get("over") for y in d.get("corr") or []) else ""
+            by = by and (f'<tr {sub}><td align="left" colspan="3" style="padding-left:14px">'
+                         + esc(by).replace(OVER_CAP, f"<b>{OVER_CAP}</b>") + '</td></tr>')
             if brief:
+                P.append(by)
                 continue
             for r in show:
                 P.append(f'<tr align="right" valign="top"><td align="left" style="padding-left:14px">'
@@ -413,6 +493,7 @@ def html(n7: dict, brief: bool = False, muted: str = "#5f6368", line: str = "#e0
                 P.append(f'<tr align="right" {sub}><td align="left" style="padding-left:14px">'
                          f'{_n(rest["events"], "more event")}</td><td>{_usd(rest["risk"])}</td>'
                          f'<td>{_usd(rest["worth"])}</td></tr>')
+            P.append(by)
         if s["days"]:
             P.append('</table>')
         P.append(f'<div style="font-size:12px;color:{muted};margin:4px 0 0">{esc(settle_note(s))}</div>')

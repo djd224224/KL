@@ -16089,9 +16089,15 @@ def sec_next7(day: date, ev: dict, now: Optional[float] = None, get=None) -> dic
                           "paid": abs(n) * (avg if n > 0 else 100.0 - avg) / 100.0}
         recs, info = _next7_records(pos, get=get)
         titles = _load_json(os.path.join(CACHE_DIR, "event_titles.json"), {}) or {}
+        # the split by correlated group (R-261228-08): the risk daemon's copy of the bot's map, which
+        # test_risk_daemon holds to the bot's own, and the caps the bot writes every 5 minutes
+        import risk_daemon
         s = imm_next7.settlements(pos, recs, now, lo, lambda e: imm_next7.group_name(family_of(series_of(e))),
-                                  lambda e, m: imm_next7.plain(titles.get(e) or m or e))
-        return {**s, "at": at, "kept": info["kept"], "reads": info["reads"], "read_error": info.get("error")}
+                                  lambda e, m: imm_next7.plain(titles.get(e) or m or e), corr=risk_daemon.corr_groups)
+        status = _load_json(os.path.join(STATUS_DIR, "corr_groups.json"), None)
+        imm_next7.add_caps(s, status if isinstance(status, dict) else {})
+        return {**s, "at": at, "kept": info["kept"], "reads": info["reads"], "read_error": info.get("error"),
+                **({} if isinstance(status, dict) else {"caps_error": "no corr_groups.json"})}
 
     out: dict = {"from": lo, "to": hi}
     for key, fn in (("settle", settle), ("programs", lambda: _next7_programs(day)),

@@ -102,6 +102,69 @@ class SettlementTests(unittest.TestCase):
         self.assertIn("No date read for 1 market worth $3: not in these totals.", note)
 
 
+class CorrGroupTests(unittest.TestCase):
+    """R-261228-08: a day's at risk by the bot's correlated groups, beside each group's cap."""
+    GROUPS = {"A-1": [("rain:2026-12", 1)], "A-2": [("rain:2026-12", 1)], "B-1": [("rain:2026-12", -1)],
+              "C-1": [("person:2028:ABES", 1), ("party:2028", 1)], "D-1": []}
+    STATUS = {"groups": {"rain:2026-12": {"cap": 1000.0, "up_is": "wetter", "down_is": "drier"}},
+              "group_caps": {}, "kinds": {"person": {"cap": 7500.0}, "party": {"cap": 5000.0}}}
+
+    def day(self, floors=None, status=STATUS):
+        pos = {"A-1": {"pos": -2000, "paid": 0, "px": 0.4}, "A-2": {"pos": -1000, "paid": 0, "px": 0.5},
+               "B-1": {"pos": -100, "paid": 0, "px": 0.5}, "C-1": {"pos": 500, "paid": 0, "px": 0.2},
+               "D-1": {"pos": 4000, "paid": 0, "px": 0.6}, "A-3": {"pos": 100, "paid": 0, "px": 0.99}}
+        recs = {t: rec(t[0], close="2026-12-28T20:00:00Z") for t in pos}
+        s = nx.settlements(pos, recs, NOW, FIRST, lambda e: e, lambda e, m: e, floors=floors or {},
+                           corr=lambda t: self.GROUPS.get(t, []))
+        nx.add_caps(s, status)
+        return s, s["days"][0]
+
+    def test_each_group_by_the_way_it_loses_and_the_rest_in_none(self):
+        s, d = self.day()
+        by = {y["group"]: y for y in d["corr"]}
+        rain = by["rain:2026-12"]
+        # short 3,000 YES: 1,200 + 500 lost if it rains; the short of the market that pays when dry, 50 if it does not
+        self.assertEqual((rain["up"], rain["down"], rain["risk"], rain["markets"]), (1700.0, 50.0, 1750.0, 3))
+        self.assertEqual((rain["cap"], rain["over"]), (1000.0, True))
+        self.assertEqual((by["person:2028:ABES"]["down"], by["person:2028:ABES"]["cap"], by["party:2028"]["cap"]),
+                         (100.0, 7500.0, 5000.0))            # not in the file: its kind's cap
+        self.assertEqual((by[nx.NO_GROUP]["risk"], by[nx.NO_GROUP]["markets"]), (2400.0, 1))    # the 99c one is decided
+        self.assertEqual(d["risk"], 1700.0 + 50.0 + 100.0 + 2400.0)                    # the day's total is as before
+        self.assertEqual(nx.corr_words(d), "By correlated group: rain 2026-12 $1,700 if wetter, $50 if drier, cap $1,000, "
+                         "AT RISK OVER ITS GROUP CAP; party 2028 $100 if its factor falls, cap $5,000; person 2028 ABES "
+                         "$100 if its factor falls, cap $7,500; in no group $2,400")
+        self.assertIn("means look, not a breach", nx.settle_note(s))
+
+    def test_a_group_never_has_more_at_risk_than_its_event(self):
+        _s, d = self.day(floors={"A": 1000.0})            # Kalshi returns 1,000 of event A whatever happens
+        rain = next(y for y in d["corr"] if y["group"] == "rain:2026-12")
+        self.assertEqual((rain["up"], rain["over"]), (799.0, False))         # 1,200 + 500 + 99 worth, less 1,000
+
+    def test_without_caps_or_without_the_map(self):
+        s, d = self.day(status={})
+        self.assertIn("rain 2026-12 $1,700 if its factor rises, $50 if its factor falls, cap not read;", nx.corr_words(d))
+        s["caps_error"] = "no corr_groups.json"
+        self.assertIn("The caps were not read: no corr_groups.json.", nx.settle_note(s))
+        plain = run({"A-1": {"pos": 100, "paid": 0, "px": 0.4}}, {"A-1": rec("A", close="2026-12-28T20:00:00Z")})
+        self.assertNotIn("corr", plain["days"][0])                                       # the digest's block
+        self.assertEqual(nx.corr_words(plain["days"][0]), "")
+        self.assertNotIn("20c move", nx.settle_note(plain))
+
+    def test_both_emails_words_and_the_fold(self):
+        s, _d = self.day()
+        block = {"from": FIRST, "to": nx.window(FIRST)[1], "settle": s}
+        self.assertIn("AT RISK OVER ITS GROUP CAP", "\n".join(nx.text(block)))
+        for brief in (False, True):                       # folded, a day over a cap still says so
+            self.assertIn("<b>AT RISK OVER ITS GROUP CAP</b>", nx.html(block, brief=brief))
+        for y in s["days"][0]["corr"]:
+            y["over"] = False
+        self.assertIn("By correlated group", nx.html(block))
+        self.assertNotIn("By correlated group", nx.html(block, brief=True))
+        s["days"][0]["corr"] = [y for y in s["days"][0]["corr"] if y["group"] == nx.NO_GROUP]
+        self.assertNotIn("By correlated group", nx.html(block))              # nothing of the day is in a group
+        self.assertNotIn("20c move", nx.settle_note(s))
+
+
 class WordsTests(unittest.TestCase):
     def day(self, risks):
         rows = [{"group": f"G{i}", "events": 2, "markets": 2, "worth": r + 1, "risk": r, "top": "Top <event>"}
