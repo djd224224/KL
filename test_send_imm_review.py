@@ -560,6 +560,72 @@ class UnofferedPassesTests(unittest.TestCase):
         self.assertIn("; and 5 more.", line)
 
 
+class LossesBlockTests(unittest.TestCase):
+    """The email's Losses investigated block (Jack 2026-12-29: "each large loss or consistent
+    pattern of losses should be picked up and investigated on daily review email, with a proposed
+    suggestion if needed"): every loss flag with what the review found and suggests, and NOT
+    INVESTIGATED in red where it filed nothing. Made-up names and numbers."""
+
+    PAT = "Loss pattern: KXWALK (Fam) loss cases in 3 markets on 3 of the last 7 days, -$147.00 to date"
+    ONE = "Loss case: KXLONE-E1-T1 (Fam) the day's fills are marked -$50.00 to date"
+
+    def ctx(self, rows=()):
+        flags = [{"fingerprint": "loss-pattern:kxwalk", "title": self.PAT, "severity": "P2", "kind": "loss"},
+                 {"fingerprint": "loss:kxlone-e1-t1:2026-11-24", "title": self.ONE, "severity": "P2",
+                  "kind": "loss"},
+                 {"fingerprint": "incident:switch-flipped", "title": "A switch file flipped OFF and back ON",
+                  "severity": "P1", "kind": "incident"}]
+        return {"ev": {"flags": {"flags": flags}}, "rows": list(rows)}
+
+    def test_each_loss_shows_what_happened_and_the_suggestion(self):
+        found = {"fp": rv._slug("loss-pattern:kxwalk"), "id": "R-261124-03",
+                 "why": "Our bid followed a book that tiny bids stepped up 0.1c at a time, then a block was sold "
+                        "to it.", "fix": "Hold a bid near its own usual level.", "value": "~$20/day (modelled)"}
+        with mock.patch.object(rv, "ledger_state", return_value={}):
+            c = self.ctx([found])
+            h = sr.render_losses(c)
+            for words in ("Losses investigated", self.PAT.replace("$", "$"), "R-261124-03", "What happened:",
+                          "stepped up 0.1c at a time", "Suggestion:", "Hold a bid near its own usual level.",
+                          "(~$20/day (modelled))", self.ONE.replace("'", "&#x27;"), "NOT INVESTIGATED by the review",
+                          "1 of 2 not investigated today"):
+                self.assertIn(words, h)
+            self.assertNotIn("switch file flipped", h)             # not a loss: the flags block's
+            t = "\n".join(sr.loss_text(c))
+            self.assertIn("LOSSES INVESTIGATED (2)", t)
+            self.assertIn("  What happened: Our bid followed a book", t)
+            self.assertIn("  Suggestion: Hold a bid near its own usual level. (~$20/day (modelled))", t)
+            self.assertIn(f"- [P2] {self.ONE} (NOT INVESTIGATED by the review)", t)
+            # the flags block leaves them to this one, and still counts them in the subject
+            f = sr.render_flags(c)
+            self.assertIn("switch file flipped", f)
+            self.assertNotIn("KXWALK", f)
+            self.assertNotIn("KXLONE", "\n".join(sr.flag_text(c)))
+            self.assertEqual(sr._missed_flags(c), " | 2 flags not raised")
+            # a finding with no fix says so; an open ledger item not re-raised is amber, not a miss
+            c2 = self.ctx([{**found, "fix": "", "value": ""}])
+            self.assertIn("no change proposed", sr.render_losses(c2))
+        held = {"R-261120-01": {"fingerprint": "loss:kxlone-e1-t1:2026-11-24", "status": "proposed"}}
+        with mock.patch.object(rv, "ledger_state", return_value=held):
+            h = sr.render_losses(self.ctx([found]))
+            self.assertIn("R-261120-01 open, not re-raised today", h)
+            self.assertNotIn("not investigated today", h)
+
+    def test_the_fallback_the_switch_and_nothing_to_show(self):
+        with mock.patch.object(rv, "ledger_state", return_value={}):
+            c = self.ctx()
+            h = sr.render_losses(c, fallback=True)
+            self.assertIn("the analysis did not run", h)
+            self.assertNotIn("NOT INVESTIGATED", h)
+            self.assertIn("(the analysis did not run)", "\n".join(sr.loss_text(c, fallback=True)))
+            with mock.patch.object(sr, "LOSSES_ON", False):          # back in the flags block as plain lines
+                self.assertEqual(sr.render_losses(c), "")
+                self.assertEqual(sr.loss_text(c), [])
+                self.assertIn("KXWALK", sr.render_flags(c))
+            none = {"ev": {"flags": {"flags": []}}, "rows": []}
+            self.assertEqual(sr.render_losses(none), "")
+            self.assertEqual(sr.loss_text(none), [])
+
+
 class RunningTestsBlockTests(unittest.TestCase):
     """The email's Running tests block (Jack 2026-12-14: "suggestions on improving the existing
     test? it should"): every test with the review's call, NO CALL in red where there is none,
