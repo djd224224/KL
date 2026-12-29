@@ -2937,6 +2937,70 @@ def near_election_refresh(metas, now_utc: datetime) -> frozenset:
     return new
 
 
+# SPORTS SEASON LADDERS x1.5 OVERNIGHT, 14 NIGHTS (Jack 2026-12-29: "Do 3", to "Quote
+# sports season ladders at 1.5x, midnight-7 AM ET, for 14 days", review R-261218-05). The
+# season-total and seeding ladders rest SPORTS_NIGHT_MULT x their size in SPORTS_NIGHT_ET
+# (ET hours, inclusive: 00:00-06:59) from 00:00 ET on SPORTS_NIGHT_FROM to 00:00 ET on
+# SPORTS_NIGHT_UNTIL.
+# On the family wire (applied_mention_mult), not IMM_SERIES_HOUR_MULT as the review
+# planned: an entry there REPLACES the night's x3 (1.5 would halve the size) and drops the
+# weekday-night deep-book cap, so a deep rung would shrink while a touch rung grew. Here
+# the hour window, that cap and Saturday's step stay, and rungs, per-market and per-event
+# caps and skew knees move together -- and so does the event room's ceiling (event_cap_at:
+# 5,000 -> 7,500 in these hours). The two NHL ladders are one event of 40 strikes each and
+# already rested up to 4,974 a side at 02:00-04:30 ET on 12/29: at 5,000 the larger rungs
+# would only have moved the same contracts between strikes. Out: KXNCAAFTOPSEED and
+# KXNCAAFPAC12 (over for the season, and their nights lost money) and the group's
+# one-person and one-vote series.
+# imm_sports_night_report.py scores it for the morning review and holds the stop rule (the
+# ladders' nights net under $0 three quoted nights running). End it early:
+# sports_night_off.txt in STATUS_DIR (OFF FILES, no restart), or IMM_SPORTS_NIGHT_MULT=1.
+SPORTS_NIGHT_MULT = _env_float("IMM_SPORTS_NIGHT_MULT", 1.5)
+SPORTS_NIGHT_SERIES: Tuple[str, ...] = tuple(sorted({
+    s.strip() for s in os.environ.get(
+        "IMM_SPORTS_NIGHT_SERIES",
+        "KXNHLSEASONPPTS,KXNHLSEASONGOALS,KXNCAAMBTEAMSQUAL,KXNCAAMBBOTHQUAL,"
+        "KXNCAAWBCONFSTREAK,KXNFLSZNRECORD,KXNCAAFTFUT,KXNCAAFPLAYOFF").split(",")
+    if s.strip()}))
+SPORTS_NIGHT_ET: Tuple[int, int] = (0, 6)                      # ET hours, inclusive
+SPORTS_NIGHT_FROM = _env_et_day("IMM_SPORTS_NIGHT_FROM", "2026-12-30")
+SPORTS_NIGHT_UNTIL = _env_et_day("IMM_SPORTS_NIGHT_UNTIL", "2027-01-13")
+SPORTS_NIGHT_OFF_FILE = "sports_night_off.txt"                 # in STATUS_DIR
+
+
+def sports_night_trial(series: str, now_ts: Optional[float] = None) -> bool:
+    """`series` is in the overnight size trial and it is on: inside its dates
+    (whatever the hour), no off file."""
+    if SPORTS_NIGHT_MULT in (0.0, 1.0) or series not in SPORTS_NIGHT_SERIES:
+        return False
+    start, end = _et_day_start_ts(SPORTS_NIGHT_FROM), _et_day_start_ts(SPORTS_NIGHT_UNTIL)
+    ts = time.time() if now_ts is None else now_ts
+    return (start is not None and end is not None and start <= ts < end
+            and not globals().get("off_file_present", lambda n, w: False)(
+                SPORTS_NIGHT_OFF_FILE, "the sports ladders' overnight size"))
+
+
+def sports_night_step(series: str, now_ts: Optional[float] = None) -> float:
+    """SPORTS_NIGHT_MULT for a trial series in SPORTS_NIGHT_ET, else 1.0."""
+    ts = time.time() if now_ts is None else now_ts
+    if not sports_night_trial(series, ts):
+        return 1.0
+    lo, hi = SPORTS_NIGHT_ET
+    hour = datetime.fromtimestamp(ts, timezone.utc).astimezone(ET).hour
+    return SPORTS_NIGHT_MULT if lo <= hour <= hi else 1.0
+
+
+def sports_night_most(series: str) -> float:
+    """The largest night step a position of `series` may have been built at: what a reader
+    judging one it holds goes by. From the trial's first night on, by day and past its end
+    too -- the positions its larger caps let build outlive the hours, the off file and the
+    last night, and nothing unwinds them."""
+    start = _et_day_start_ts(SPORTS_NIGHT_FROM)
+    if series not in SPORTS_NIGHT_SERIES or start is None or time.time() < start:
+        return 1.0
+    return max(1.0, SPORTS_NIGHT_MULT)
+
+
 def applied_mention_mult(series: str) -> float:
     """The mention multiplier ACTUALLY applied to this series' geometry:
     1.0 for series with a hand-tuned SeriesOverride ladder/cap (Love Island
@@ -2973,6 +3037,8 @@ def applied_mention_mult(series: str) -> float:
     # ...the family's size step (SIZE STEPS, P4 2026-12-04: x1, x1.5, x2.25 ... up
     # to its ceiling)
     m *= globals().get("size_step_mult", lambda s_: 1.0)(series)
+    # ...the sports season ladders' nights (SPORTS_NIGHT_MULT, 2026-12-30 to 01-13)
+    m *= sports_night_step(series)
     # ...and the base size split test's half (SIZE_TEST_MULT, 2026-10-26)
     return m * size_test_mult(series)
 
@@ -3061,7 +3127,9 @@ def size_mult_profile(series: str, start_utc: datetime,
     out (album_pre_release: every hour, 2026-12-02), each at that market's
     own hour multiplier (market_hour_mult: the quiet-hours and evening sizes
     on top, 2026-12-03). A series' own stand-down hours (SERIES_DARK_HOURS_ET,
-    2026-12-21) carry 0 the same way."""
+    2026-12-21) carry 0 the same way. The sports ladders' night step rides the
+    family multiple, which every reader takes at NOW, so each hour here carries
+    its own step over now's (SPORTS_NIGHT_MULT, 2026-12-29)."""
     if horizon_days <= 0:
         return [(market_hour_mult(ticker, series, start_utc), 1.0)]
     remaining = min(horizon_days, max(FLOOR_PROFILE_MAX_DAYS, 1.0 / 24)) * 24.0
@@ -3069,6 +3137,7 @@ def size_mult_profile(series: str, start_utc: datetime,
     # read at call time: defined further down
     win = globals().get("astest_window_series", lambda s: False)(series) \
         or series in SERIES_DARK_HOURS_ET
+    step_now = sports_night_step(series)
     t = start_utc
     while remaining > 1e-9:
         nxt = t.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
@@ -3079,6 +3148,9 @@ def size_mult_profile(series: str, start_utc: datetime,
         m = 0.0 if (win and series_in_blackout(series, mid)
                     and not (ticker and album_pre_release(ticker, mid))) \
             else market_hour_mult(ticker, series, mid)
+        step_then = sports_night_step(series, mid.timestamp())
+        if step_then != step_now:
+            m *= step_then / step_now
         weights[m] = weights.get(m, 0.0) + step
         t += timedelta(hours=step)
         remaining -= step
@@ -3097,7 +3169,11 @@ def series_max_position(series: str, now_utc: Optional[datetime] = None,
         else default_max_position(now_utc, peak)
     # commensurate with the mention ladder multiplier (Jack 2026-07-28);
     # 1.0 for hand-tuned override series via applied_mention_mult
-    return base * applied_mention_mult(series)
+    m = applied_mention_mult(series)
+    # ...and what a sports ladder built in its larger nights it may still hold
+    if peak:
+        m *= sports_night_most(series) / sports_night_step(series)
+    return base * m
 
 
 def market_max_position(ticker: str, now_utc: Optional[datetime] = None,
@@ -4150,6 +4226,10 @@ def event_size_room(event_ticker: str, now_utc: Optional[datetime] = None) -> fl
     # (yield, near-cliff, the floor boosts) stay out of it: the room is the
     # smaller.
     room = n * side * max(1.0, *lean) * awards_reveal_size_mult(f"{event_ticker}-X", now)
+    # the family multiple reads the live clock: at another instant, that instant's night
+    # step (SPORTS_NIGHT_MULT), not now's
+    if now_utc is not None:
+        room *= sports_night_step(series, now.timestamp()) / sports_night_step(series)
     if now_utc is None:
         if len(_event_room_memo) > 50000:
             _event_room_memo.clear()
@@ -4169,7 +4249,10 @@ def event_cap_at(event_ticker: str, now_utc: Optional[datetime] = None) -> float
     cap, own = _event_cap_static(event_ticker)
     if own or not EVENT_ROOM_SIZE:
         return cap
-    ceil_ = event_room_ceiling(series_of(event_ticker))
+    series = series_of(event_ticker)
+    # a sports ladder's ceiling moves with its night step (SPORTS_NIGHT_MULT, 2026-12-29)
+    ceil_ = event_room_ceiling(series) * sports_night_step(
+        series, None if now_utc is None else now_utc.timestamp())
     if ceil_ <= cap:
         return cap
     return max(cap, min(event_size_room(event_ticker, now_utc), ceil_))
@@ -4193,7 +4276,8 @@ def event_cap_most(event_ticker: str) -> float:
     cap, own = _event_cap_static(event_ticker)
     if own or not EVENT_ROOM_SIZE:
         return cap
-    return max(cap, event_room_ceiling(series_of(event_ticker)))
+    series = series_of(event_ticker)
+    return max(cap, event_room_ceiling(series) * sports_night_most(series))
 
 
 def event_cap_static(event_ticker: str) -> float:
@@ -22106,6 +22190,8 @@ _CONFIG_CODE_KNOBS = (
     "LONGSHOT_ASK_FROM", "LONGSHOT_FAMILIES",
     "SIZE_TEST_MULT", "SIZE_TEST_FROM", "SIZE_TEST_DAYS",   # base size split test (2026-10-26)
     "SIZE_TEST_SALT", "SIZE_TEST_EXCLUDE_PREFIXES", "SIZE_TEST_FAMILY",
+    "SPORTS_NIGHT_MULT", "SPORTS_NIGHT_SERIES", "SPORTS_NIGHT_ET",   # (2026-12-29)
+    "SPORTS_NIGHT_FROM", "SPORTS_NIGHT_UNTIL",
     "EVENT_TOP_N", "EVENT_TOP_N_STICKY", "EVENT_TOP_N_TWO_SIDED",
     "EVENT_TOP_N_LIFETIME", "MENTION_NO_CUTOFF_GATE", "MENTION_NO_CUTOFF_EXEMPT",
     "MENTION_ANNOUNCE_SERIES", "MENTION_ANNOUNCE_FILL_CT",
@@ -71189,6 +71275,13 @@ class IncentiveMarketMaker:
                 + ("; STOPPED (" + SIZE_TEST_STOP_FILE + ")" if size_test_stopped() else
                    ("; LIVE now" if _st0 <= time.time() < _st1 else
                     ("; ended" if time.time() >= _st1 else "; waiting to start"))))
+        if SPORTS_NIGHT_MULT not in (0.0, 1.0) and SPORTS_NIGHT_SERIES:
+            _on = any(sports_night_trial(s) for s in SPORTS_NIGHT_SERIES)
+            log(f"sports season ladders overnight (2026-12-29): x{SPORTS_NIGHT_MULT:g} on the "
+                f"family wire, {SPORTS_NIGHT_ET[0]:02d}-{SPORTS_NIGHT_ET[1]:02d} ET, "
+                f"{SPORTS_NIGHT_FROM} until {SPORTS_NIGHT_UNTIL}, on "
+                f"{', '.join(SPORTS_NIGHT_SERIES)}: {'ON' if _on else 'not running now'}; "
+                f"off file {SPORTS_NIGHT_OFF_FILE}")
         if PAD_STICKY:
             log(f"sticky pads (2026-10-22): a resting pad is not pulled or shrunk "
                 f"until the depth outside it reaches {PAD_STICKY_RELEASE_MULT:g}x "

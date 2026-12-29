@@ -102,6 +102,7 @@ INPUT_FILES: Tuple[str, ...] = (
     "fallback_cutoff_rule_off.txt",
     # ... the toxic-fill A/Bs' (2026-12-15, TOX_PAUSE / TOX_HALVE)
     "tox_pause_off.txt", "tox_halve_off.txt", "precip_pull_test_off.txt",
+    "sports_night_off.txt",          # the sports ladders' overnight size (2026-12-29)
     # the family ceilings (by hand) and the size steps (imm_size_steps.py)
     "size_ceilings.json", "size_steps.json",
     # the info-risk gate's verdicts (imm_info_risk.py) and Jack's keeps

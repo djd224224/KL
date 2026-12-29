@@ -124,6 +124,10 @@ imm.NIGHT_TOTAL_SIZE_MULT_CAP = 0.0
 # 00:00 and 08:00 ET sees their day size. TestShippingSizeAndBand arms it.
 _NIGHT_HOLD_CODE_DEFAULT = imm.SHIPPING_NIGHT_HOLD_SERIES
 imm.SHIPPING_NIGHT_HOLD_SERIES = ()
+# ...and the sports season ladders' overnight size (2026-12-29), so a suite run
+# between 00:00 and 07:00 ET sees their usual one. TestSportsNightSize arms it.
+_SPORTS_NIGHT_CODE_DEFAULT = imm.SPORTS_NIGHT_SERIES
+imm.SPORTS_NIGHT_SERIES = ()
 # ...and the NFL player-prop gate (2026-10-03), default ON and fail-closed:
 # no refresher thread runs under test, so every NFL ladder / escalator would
 # stand aside and the ladder fixtures (sub-penny join, full unwind, the
@@ -15907,6 +15911,173 @@ class TestWeekdayNightDeepBookCap(unittest.TestCase):
         self.assertAlmostEqual(self.deep("KXGOOD", tue), 5 / 3)
         imm.NIGHT_TOTAL_SIZE_MULT_CAP, imm.TOTAL_SIZE_MULT_CAP = 20 / 3, 0.0
         self.assertEqual(self.deep("KXGOOD", tue), 3.0)            # no total cap at all
+
+
+class TestSportsNightSize(unittest.TestCase):
+    """Jack 2026-12-29 ("Do 3", to "Quote sports season ladders at 1.5x, midnight-7 AM ET,
+    for 14 days", review R-261218-05): eight season-total and seeding ladders rest x1.5
+    their size 00:00-06:59 ET on the nights of 12/30 to 1/12, caps with it."""
+
+    S = "KXNHLSEASONPPTS"
+    EV = "KXNHLSEASONPPTS-27C90"
+
+    def setUp(self):
+        TestWeekdayNightDeepBookCap.setUp(self)        # the live window, evening and Saturday
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.off = os.path.join(tmp, imm.SPORTS_NIGHT_OFF_FILE)
+        imm._off_files.clear()
+        self.addCleanup(imm._off_files.clear)
+        counts = dict(imm.EVENT_PROGRAMMED_N)
+        self.addCleanup(lambda: (imm.EVENT_PROGRAMMED_N.clear(), imm.EVENT_PROGRAMMED_N.update(counts),
+                                 imm._event_room_memo.clear()))
+        for name, value in (("SPORTS_NIGHT_SERIES", _SPORTS_NIGHT_CODE_DEFAULT), ("STATUS_DIR", tmp),
+                            ("size_test_mult", lambda s, now_ts=None: 1.0),
+                            ("series_levels", lambda s: [(0, 20)])):
+            p = mock.patch.object(imm, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        TestWeekdayNightDeepBookCap.tearDown(self)
+
+    @staticmethod
+    def ts(mo, d, h, m=0):
+        return imm.ET.localize(datetime(2027 if mo == 1 else 2026, mo, d, h, m)).timestamp()
+
+    def at(self, *when):
+        """The clock at an ET moment, for the live readers; its UTC time."""
+        t = self.ts(*when)
+        p = mock.patch.object(imm.time, "time", return_value=t)
+        p.start()
+        self.addCleanup(p.stop)
+        imm._event_room_memo.clear()
+        imm._off_files.clear()
+        return datetime.fromtimestamp(t, timezone.utc)
+
+    def test_who_and_when(self):
+        self.assertEqual(set(_SPORTS_NIGHT_CODE_DEFAULT), {
+            "KXNHLSEASONPPTS", "KXNHLSEASONGOALS", "KXNCAAMBTEAMSQUAL", "KXNCAAMBBOTHQUAL",
+            "KXNCAAWBCONFSTREAK", "KXNFLSZNRECORD", "KXNCAAFTFUT", "KXNCAAFPLAYOFF"})
+        self.assertEqual((imm.SPORTS_NIGHT_MULT, imm.SPORTS_NIGHT_ET), (1.5, (0, 6)))
+        for k in ("SPORTS_NIGHT_MULT", "SPORTS_NIGHT_SERIES", "SPORTS_NIGHT_ET", "SPORTS_NIGHT_FROM",
+                  "SPORTS_NIGHT_UNTIL"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        step = imm.sports_night_step
+        for s in _SPORTS_NIGHT_CODE_DEFAULT:
+            for when, want in (((12, 29, 3), 1.0), ((12, 29, 23, 59), 1.0),      # before it
+                               ((12, 30, 0), 1.5), ((12, 30, 6, 59), 1.5), ((12, 30, 7), 1.0),
+                               ((12, 30, 23, 59), 1.0), ((12, 31, 3), 1.5),
+                               ((1, 2, 3), 1.5), ((1, 2, 12), 1.0),               # a Saturday
+                               ((1, 12, 6, 59), 1.5), ((1, 13, 0), 1.0), ((1, 14, 3), 1.0)):
+                self.assertEqual(step(s, self.ts(*when)), want, (s, when))
+        for s in ("KXNCAAFTOPSEED", "KXNCAAFPAC12", "KXNBAFRANCHISECOST", "KXNFLFFPTS", "KXNHLGAME"):
+            self.assertEqual(step(s, self.ts(12, 31, 3)), 1.0, s)
+
+    def test_rungs_and_caps_are_x1_5_at_every_depth_and_on_saturday(self):
+        for when in ((12, 31, 3), (1, 2, 3)):                                     # Thursday, Saturday
+            now = self.at(*when)
+            got = (imm.applied_mention_mult(self.S), imm.series_max_position(self.S, now),
+                   imm.hour_scaled_levels(self.S, now)[0][1],
+                   imm.scaled_levels_at(self.S, 3.0)[0][1])
+            deep = TestWeekdayNightDeepBookCap.deep(self, self.S, now)
+            with mock.patch.object(imm, "SPORTS_NIGHT_MULT", 1.0):
+                was = (imm.applied_mention_mult(self.S), imm.series_max_position(self.S, now),
+                       imm.hour_scaled_levels(self.S, now)[0][1],
+                       imm.scaled_levels_at(self.S, 3.0)[0][1])
+                # the depth step (and the weekday-night cap on it) is not touched
+                self.assertEqual(TestWeekdayNightDeepBookCap.deep(self, self.S, now), deep)
+            for g, w in zip(got, was):
+                self.assertGreater(w, 0)
+                self.assertAlmostEqual(g, 1.5 * w, msg=str(when))
+        # the hour window is still the night's own x3: no IMM_SERIES_HOUR_MULT entry of theirs
+        self.assertEqual(imm.hour_size_mult(self.S, self.at(12, 31, 3)), 3.0)
+
+    def test_by_day_and_off_the_list_nothing_moves(self):
+        for s, when in ((self.S, (12, 31, 12)), (self.S, (12, 29, 3)), (self.S, (1, 13, 3)),
+                        ("KXNCAAFTOPSEED", (12, 31, 3))):
+            now = self.at(*when)
+            got = (imm.applied_mention_mult(s), imm.series_max_position(s, now),
+                   imm.hour_scaled_levels(s, now))
+            with mock.patch.object(imm, "SPORTS_NIGHT_MULT", 1.0):
+                self.assertEqual(got, (imm.applied_mention_mult(s), imm.series_max_position(s, now),
+                                       imm.hour_scaled_levels(s, now)), (s, when))
+
+    def test_the_off_file_and_the_knob_end_it(self):
+        self.at(12, 31, 3)
+        self.assertEqual(imm.sports_night_step(self.S), 1.5)
+        for knob in (0.0, 1.0):
+            with mock.patch.object(imm, "SPORTS_NIGHT_MULT", knob):
+                self.assertEqual(imm.sports_night_step(self.S), 1.0)
+                self.assertEqual(imm.sports_night_most(self.S), 1.0)
+        with open(self.off, "w", encoding="utf-8") as fh:
+            fh.write("by hand")
+        self.assertEqual(imm.sports_night_step(self.S), 1.5)                      # looked up every 30 s
+        imm._off_files.clear()
+        self.assertEqual(imm.sports_night_step(self.S), 1.0)
+        self.assertEqual(imm.sports_night_most(self.S), 1.5)      # what it built, it may still hold
+
+    def test_the_floor_estimate_counts_each_hour_at_its_own_step(self):
+        """size_mult_profile x the family multiple of NOW = the ladder each hour will rest."""
+        def rests(when, days):
+            now = self.at(*when)
+            fam = imm.applied_mention_mult(self.S)
+            return sorted((round(m * fam, 6), round(w, 6))
+                          for m, w in imm.size_mult_profile(self.S, now, days))
+        want = {}
+        with mock.patch.object(imm, "SPORTS_NIGHT_MULT", 1.0):
+            fam = imm.applied_mention_mult(self.S)
+        for h in range(24):                                                       # Thursday 12/31, whole
+            now = datetime.fromtimestamp(self.ts(12, 31, h, 30), timezone.utc)
+            r = round(imm.hour_size_mult(self.S, now) * fam * (1.5 if h <= 6 else 1.0), 6)
+            want[r] = want.get(r, 0) + 1 / 24
+        self.assertEqual(rests((12, 31, 0), 1.0), sorted((k, round(v, 6)) for k, v in want.items()))
+        # by day, the coming night reads the same size as it does at night
+        night, day = rests((12, 31, 3), 0.1), rests((12, 31, 12), 0.75)
+        self.assertEqual(len(night), 1)
+        self.assertEqual(max(r for r, _w in day), night[0][0])
+
+    def test_what_a_night_built_is_still_its_own_by_day_and_after(self):
+        def peak(*when):
+            return imm.series_max_position(self.S, self.at(*when), peak=True)
+        with mock.patch.object(imm, "SPORTS_NIGHT_MULT", 1.0):
+            was = peak(12, 31, 12)
+        self.assertEqual(peak(12, 29, 12), was)
+        for when in ((12, 31, 3), (12, 31, 12), (1, 14, 12)):
+            self.assertAlmostEqual(peak(*when), 1.5 * was, msg=str(when))
+        self.at(12, 31, 12)
+        self.assertEqual(imm.sports_night_most("KXNCAAFTOPSEED"), 1.0)
+
+    def test_the_event_ceiling_moves_with_it(self):
+        """The two NHL ladders are one event of 40 strikes, already resting at the room's
+        ceiling at night: at 5,000 the larger rungs would only move contracts between strikes."""
+        for k, v in (("EVENT_ROOM_SIZE", True), ("EVENT_ROOM_CEILING", 5000.0),
+                     ("series_levels", lambda s: [(0, 100)]),
+                     ("_event_cap_static", lambda ev: (1000.0, False))):
+            p = mock.patch.object(imm, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        other = "KXNCAAFTOPSEED-27"
+        imm.EVENT_PROGRAMMED_N.update({self.EV: 41, other: 41})
+        night = datetime.fromtimestamp(self.ts(12, 31, 3), timezone.utc)
+        noon = self.at(12, 31, 12)
+        self.assertEqual(imm.event_cap_contracts(self.EV), min(5000.0, imm.event_size_room(self.EV)))
+        # read by day, last night's cap is last night's: the ceiling's and the room's step
+        self.assertEqual(imm.event_cap_at(self.EV, night), 7500.0)
+        self.assertEqual(imm.event_cap_peak(self.EV, noon), 7500.0)
+        self.assertEqual(imm.event_cap_most(self.EV), 7500.0)
+        room = imm.event_size_room(self.EV, night)
+        self.at(12, 31, 3)
+        self.assertEqual(imm.event_cap_contracts(self.EV), 7500.0)
+        self.assertAlmostEqual(imm.event_size_room(self.EV, night), room)
+        self.assertEqual((imm.event_cap_contracts(other), imm.event_cap_most(other)), (5000.0, 5000.0))
+        # a pilot's or a session's own cap stays its own
+        with mock.patch.object(imm, "_event_cap_static", lambda ev: (1000.0, True)):
+            self.assertEqual(imm.event_cap_contracts(self.EV), 1000.0)
+        self.at(12, 29, 3)
+        self.assertEqual((imm.event_cap_contracts(self.EV), imm.event_cap_most(self.EV)), (5000.0, 5000.0))
+        self.at(1, 13, 3)
+        self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
 
 
 class TestSaturdayGatedStepUp(unittest.TestCase):
