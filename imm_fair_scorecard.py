@@ -17,6 +17,12 @@ family:
                EVENTS, not markets. Also on the markets where the model and
                the mid disagreed by DISAGREE_C or more: there, trusting the
                model is a trade.
+               An event counts once every strike the model prices has settled.
+               A month's rain or snow strike settles the day it is crossed, so
+               it settles early only as YES: on 12/28 all 90 of December's
+               scored rain strikes were YES, and "loses to the market" was half
+               a month's wet strikes. The early ones wait, listed as held
+               (12/29; IMM_REVIEW_HOLD_OPEN_EVENTS=0 counts them at once).
   CONVERGENCE  Over the day, does the mid move toward the model? The mid's move
                against the model's gap at the start of the day: the slope
                through the origin, and the share of moves toward the model.
@@ -55,6 +61,7 @@ CONV_MIN_GAP_C = 3.0      # and starts with the model this far from the mid
 FILL_MARK_AGE_S = 5400    # a fill is scored only against a mark from the 90 min before it
 AGAINST_C = -3.0          # a contract filled this far against the model
 MARK_LOOKBACK_DAYS = 3    # a settled market's last mark is looked for this far before the close
+HOLD_OPEN_EVENTS = os.environ.get("IMM_REVIEW_HOLD_OPEN_EVENTS", "1") != "0"
 MODEL_DAILY_COLS = ["day", "family", "markets", "settled_30d", "events_30d", "brier_model", "brier_market",
                     "skill", "skill_lo", "skill_hi", "disagree_n", "disagree_skill", "verdict",
                     "conv_n", "conv_slope", "conv_toward", "fills", "fill_cts", "fill_edge_c", "against_share"]
@@ -178,17 +185,39 @@ def _event_bootstrap(diffs_by_event: Dict[str, List[float]], seed: int = 0) -> T
     return round(means[int(0.05 * BOOT)], 5), round(means[int(0.95 * BOOT) - 1], 5)
 
 
-def settle_table(day: date, window: int = WINDOW_DAYS) -> Dict[str, dict]:
-    """{family: stats} over the markets that closed in the window's ET days."""
+def open_events(marks: Iterable[str]) -> set:
+    """The events with a strike the models priced that day (`marks`: its tickers) and no result scored."""
+    if not HOLD_OPEN_EVENTS:
+        return set()
+    done = {r.get("ticker") for r in rv._iter_jsonl(scores_path())}
+    return {_event(t) for t in marks if t not in done}
+
+
+def settle_table(day: date, window: int = WINDOW_DAYS, still_open: Iterable[str] = ()) -> Dict[str, dict]:
+    """{family: stats} over the events whose last scored strike closed in the window's ET days. The
+    strikes of a `still_open` event are only counted, as "held"."""
     lo = day - timedelta(days=window - 1)
-    by_fam: Dict[str, List[dict]] = defaultdict(list)
+    still_open = set(still_open)
+    by_event: Dict[str, List[Tuple[date, dict]]] = defaultdict(list)
     for r in rv._iter_jsonl(scores_path()):
         c = rv._ts_of(r.get("close_ts"))
         if c is None:
             continue
         d = datetime.fromtimestamp(c, rv.ET).date()
-        if lo <= d <= day and isinstance(r.get("p"), (int, float)):
-            by_fam[model_family(r.get("ticker"), r.get("family"))].append(r)
+        if d <= day and isinstance(r.get("p"), (int, float)):
+            by_event[r.get("event") or r["ticker"]].append((d, r))
+    by_fam: Dict[str, List[dict]] = defaultdict(list)
+    held: Dict[str, int] = defaultdict(int)
+    for ev, xs in by_event.items():
+        if max(d for d, _r in xs) < lo:
+            continue
+        for _d, r in xs:
+            fam = model_family(r.get("ticker"), r.get("family"))
+            if ev in still_open:
+                held[fam] += 1
+                by_fam[fam]                       # a family with nothing but held strikes keeps its row
+            else:
+                by_fam[fam].append(r)
     out: Dict[str, dict] = {}
     for fam, rs in by_fam.items():
         paired = [r for r in rs if isinstance(r.get("mid"), (int, float))]
@@ -216,7 +245,7 @@ def settle_table(day: date, window: int = WINDOW_DAYS) -> Dict[str, dict]:
         else:
             verdict = "no measurable edge"
         model_only = [(float(r["p"]) - r["y"]) ** 2 for r in rs]
-        out[fam] = {"settled": len(rs), "paired": len(paired), "events": n_ev,
+        out[fam] = {"settled": len(rs), "held": held.get(fam, 0), "paired": len(paired), "events": n_ev,
                     "brier_model": round(statistics.mean(bm), 4) if bm else None,
                     "brier_market": round(statistics.mean(bk), 4) if bk else None,
                     "brier_model_all": round(statistics.mean(model_only), 4) if model_only else None,
@@ -324,8 +353,8 @@ def snapshot_health(now: Optional[float] = None) -> dict:
 
 def sec_models(day: date) -> dict:
     added = score_new_results(day)
-    settle = settle_table(day)
     marks = day_marks(day)
+    settle = settle_table(day, still_open=open_events(marks))
     conv = convergence(day, marks)
     fills = fills_edge(day, marks)
     health = snapshot_health()
@@ -334,7 +363,8 @@ def sec_models(day: date) -> dict:
     for fam in fams:
         s, c, f = settle.get(fam) or {}, conv.get(fam) or {}, fills.get(fam) or {}
         rows.append({"family": fam, "markets": (health.get("families") or {}).get(fam), **{
-            "settled": s.get("settled", 0), "events": s.get("events", 0), "brier_model": s.get("brier_model"),
+            "settled": s.get("settled", 0), "held": s.get("held", 0), "events": s.get("events", 0),
+            "brier_model": s.get("brier_model"),
             "brier_market": s.get("brier_market"), "skill": s.get("skill"), "skill_lo": s.get("skill_lo"),
             "skill_hi": s.get("skill_hi"), "disagree_n": s.get("disagree_n", 0),
             "disagree_skill": s.get("disagree_skill"), "median_lead_h": s.get("median_lead_h"),

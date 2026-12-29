@@ -16823,7 +16823,9 @@ def render_models(md: dict, a) -> None:
     a(f"SETTLEMENT (the {md.get('window_days')} days to the day; MEASURED): Brier score of the model's fair "
       "and of the market's mid at the same moment before the close (lower is better); skill = Brier(market) "
       "- Brier(model), positive when the model knew more; the 90% interval resamples EVENTS. 'Disagree' = "
-      "the markets where model and mid were 5c+ apart, where following the model is a trade. CONVERGENCE "
+      "the markets where model and mid were 5c+ apart, where following the model is a trade. An event counts "
+      "once all its strikes have settled; 'held' = strikes of an event still open, where only YES settles early. "
+      "CONVERGENCE "
       "(the day): the mid's move against the model's gap at the start (slope; share toward the model). "
       "FILLS (the day): our fills scored by the model then, in cents from our side; 'against' = contracts "
       f"at -3c or worse. Scored today: {md.get('scored_today')} settled markets.")
@@ -16837,7 +16839,8 @@ def render_models(md: dict, a) -> None:
     for r in rows:
         ci = ("" if r.get("skill_lo") is None else f" ({_fmt(r['skill_lo'], 4)} to {_fmt(r['skill_hi'], 4)})")
         a(f"| {r['family']} | {r.get('markets') if r.get('markets') is not None else ''} | "
-          f"{r['settled']} ({r['events']}) | {_fmt(r.get('brier_model'), 4)} / {_fmt(r.get('brier_market'), 4)} | "
+          f"{r['settled']} ({r['events']}){', ' + str(r['held']) + ' held' if r.get('held') else ''} | "
+          f"{_fmt(r.get('brier_model'), 4)} / {_fmt(r.get('brier_market'), 4)} | "
           f"{_fmt(r.get('skill'), 4)}{ci} | {r['disagree_n']}: {_fmt(r.get('disagree_skill'), 4)} | {r['verdict']} | "
           f"{r['conv_n']}: {_fmt(r.get('conv_slope'), 2)}, {_fmt(r.get('conv_toward'), 2)} | "
           f"{r['fills']} ({_fmt(r.get('fill_cts'), 0)}): {_fmt(r.get('fill_edge_c'), 2)}c, "

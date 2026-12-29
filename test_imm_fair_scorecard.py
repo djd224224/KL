@@ -464,6 +464,34 @@ class ScorecardTests(Base):
         self.assertEqual({t: m[0][3] for t, m in fs.day_marks(DAY).items()},
                          {"KXSNOWNYE-26DEC31-A": "snow_wknd", "KXRAINNYE-26DEC31-A": "rain_wknd"})
 
+    def test_an_event_counts_once_all_its_strikes_have_settled(self):
+        """R-261228-01: December's 90 scored rain strikes were all YES, the ones crossed early."""
+        def row(t, y, close, p, mid):
+            return {"ticker": t, "event": fs._event(t), "family": "rain_monthly", "y": y, "close_ts": iso(close),
+                    "p": p, "mid": mid}
+        early, end = et_ts(DAY - timedelta(days=35), 12), et_ts(DAY, 12)
+        self._scores([row("KXRAINAM-26NOV-1", 1, early, 0.9, 95.0), row("KXRAINAM-26NOV-5", 0, end, 0.1, 30.0),
+                      row("KXRAINAM-26DEC-1", 1, end, 0.5, 90.0), row("KXRAINBM-26OCT-1", 0, early, 0.9, 10.0)])
+        s = et_ts(DAY, 9)
+        u = datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d")
+        self.jsonl(f"fair_marks_{u}.jsonl", [self._mark(s, t, 0.5, 40, 60, "rain_monthly") for t in
+                                             ("KXRAINAM-26NOV-5", "KXRAINAM-26DEC-1", "KXRAINAM-26DEC-4")])
+        opened = fs.open_events(fs.day_marks(DAY))
+        self.assertEqual(opened, {"KXRAINAM-26DEC"})
+        t = fs.settle_table(DAY, still_open=opened)["rain_monthly"]
+        # November is whole, with its strike of 35 days ago; December waits; October closed too long ago
+        self.assertEqual((t["settled"], t["events"], t["held"]), (2, 1, 1))
+        self.assertGreater(t["skill"], 0)
+        r = next(x for x in fs.sec_models(DAY)["families"] if x["family"] == "rain_monthly")
+        self.assertEqual((r["settled"], r["held"]), (2, 1))
+        a = []
+        rv.render_models({"families": [dict(r, markets=3)]}, a.append)
+        self.assertIn("| 2 (1), 1 held |", "\n".join(a))
+        only = fs.settle_table(DAY, still_open={"KXRAINAM-26DEC", "KXRAINAM-26NOV"})["rain_monthly"]
+        self.assertEqual((only["settled"], only["held"], only["skill"], only["verdict"]), (0, 3, None, "accumulating"))
+        with mock.patch.object(fs, "HOLD_OPEN_EVENTS", False):
+            self.assertEqual(fs.open_events(fs.day_marks(DAY)), set())
+
     def test_convergence_and_fills_against_the_model(self):
         s = et_ts(DAY, 9)
         u = datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d")
