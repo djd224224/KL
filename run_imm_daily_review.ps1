@@ -345,6 +345,22 @@ if ($pp.ExitCode -eq 3 -and -not $pp.TimedOut) {
     Send-Alert "IMM review ${Day}: precip pull test exit=$($pp.ExitCode)" "imm_precip_pull_report.py exit=$($pp.ExitCode) timedout=$($pp.TimedOut)`n`n$ppOut`n`nLog: $LogPath"
 }
 
+# 1e. THE SPORTS LADDERS' NIGHTS (Jack 2026-12-29, R-261218-05): their stop rule. Once the eight
+# ladders at 1.5x ran net under $0 on 3 quoted nights running, this writes sports_night_off.txt
+# and the bot goes back to their usual overnight size, no restart (imm_sports_night_report.py).
+# Exit 3 = it ended the trial: Jack gets an email. Test runs and hand-named days dry-run it, as
+# above. Nothing to do before 12/30 or once the trial is over.
+$snArgs = "imm_sports_night_report.py --enforce --day $Day"
+if ($NoEmail -or $SkipClaude -or $DayGiven -or ($CodeDir -ne $Repo)) { $snArgs += " --dry" }
+$sn = Invoke-Proc $Python $snArgs 5
+$snOut = ($sn.Out + $sn.Err).Trim()
+Log "sports nights exit=$($sn.ExitCode) timedout=$($sn.TimedOut): $($snOut -replace '\s+', ' ')"
+if ($sn.ExitCode -eq 3 -and -not $sn.TimedOut) {
+    Send-Alert "IMM sports ladders' overnight size ended by its stop rule (review $Day)" "$snOut`n`nNothing for you to do: the bot reads the file by itself, no restart.`n`nLog: $LogPath"
+} elseif ($sn.ExitCode -ne 0 -or $sn.TimedOut) {
+    Send-Alert "IMM review ${Day}: sports nights exit=$($sn.ExitCode)" "imm_sports_night_report.py exit=$($sn.ExitCode) timedout=$($sn.TimedOut)`n`n$snOut`n`nLog: $LogPath"
+}
+
 # 2. the analysis
 $Findings = Join-Path $Dir "findings.json"
 $Review = Join-Path $Dir "review.md"
