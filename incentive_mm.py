@@ -22612,6 +22612,10 @@ _CONFIG_CODE_KNOBS = (
     "NATNOM_NAMES_TTL_SECS", "NATNOM_FLOOR_SLACK_FRAC",
     # ...and its bid ceiling on state-primary bids (2026-11-19)
     "NATNOM_BID_CEIL_MODE", "NATNOM_BID_CEIL_C", "NATNOM_BID_CEIL_FRAC",
+    # ...and the own-level cap on both sides (2026-12-29)
+    "NATNOM_LEVEL_MODE", "NATNOM_LEVEL_SLACK_C", "NATNOM_LEVEL_SLACK_FRAC",
+    "NATNOM_LEVEL_HOURS", "NATNOM_LEVEL_SAMPLE_S", "NATNOM_LEVEL_MIN_HOURS",
+    "NATNOM_LEVEL_MAX_AGE_H", "NATNOM_LEVEL_ASK",
     # the candidate unwind: a person we are far net short (2026-12-23)
     "PERSON_UNWIND_MODE", "PERSON_UNWIND_FRAC",
     # the presidential state fair (2026-12-22)
@@ -41514,6 +41518,222 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
     return round(bid + adj, 4), p[0], bid
 
 
+# THE OWN-LEVEL CAP (Jack 2026-12-29: "Yes", to "Want me to build the cap for the state
+# primaries, with an off switch?"; then "And Check that .5c and 15% are the right thresholds").
+#
+# What happened, 12/27-12/29. On seven cheap state-primary names a block was bought, then
+# 2- and 20-lot bids stepped the book up 0.1c at a time for hours, and our bid followed:
+# KXDPRESPRIMARY-28GA-AELS rested 3.9c all day, then 4.2 / 4.8 / 4.9 / 5.4c in four hours
+# with its national market's ask at 5.4c throughout. The block was sold to that bid, the
+# book fell back and our close asked under cost. Nothing in the way stopped a slow walk:
+#   - the join wait counts whole cents, and each cent stood past its wait;
+#   - the add clamp's line is the 6 h usual + 40%, and it walks to the book in 3 h;
+#   - the national ceiling (the national ask x1.6 / +3c) is far above a name whose state
+#     price usually sits UNDER its national one (0.72 of it on that market).
+# Counting 0.1c steps in the join wait was replayed too (12/26-12/28): the same wait
+# lowered 3 of 7 of the buys, by 0.1-0.2c.
+#
+# The rule. Each side of a state-primary market (NATNOM_EVENTS) keeps its own level: the
+# median, over its last 24 hours of quoting, of what we rested there as a MULTIPLE of the
+# name's national price (the national YES ask for a bid, its bid when it has no ask; the
+# national YES bid for an ask), times that national price now. So the level moves with the
+# candidate, and what it holds still is the state book's own drift.
+#   - A YES bid rests at most the level + the larger of 0.5c and 15% of it.
+#   - A YES ask rests at least the level - the same (the mirror; IMM_NATNOM_LEVEL_ASK=off
+#     leaves the asks alone). It holds an ask at its own usual level, not at cost: an ask
+#     following a book DOWN to its usual level is not stopped by it.
+#   - A rung past its bound is re-priced AT the bound (twin_check_quotes: merged with a rung
+#     already there, 0.1c grid under a cent, whole cents elsewhere), never dropped.
+#   - A short's buy-back up to the short keeps its price (natnom_short_bids), and a bid is
+#     not sampled while short: a close is not the side's usual quote.
+#   - The sample is what RESTS (one every 20 min, pads out), so a held price is the next
+#     sample: a book that stays up moves the level one slack each half window (12 h), not
+#     in 3 h. A real re-rating of a state against its national market is followed at that
+#     pace, earning less on the way: that is the rule's cost.
+#   - Under 3 h of samples there is no level and the side rests as built (a new market).
+#     A side quoted now and then keeps its last 24 QUOTED hours, none older than 7 days.
+#   - The histories are in natnom_level.json (STATUS_DIR; the live bot writes it every
+#     5 min and reads it at its start; natnom_level_seed.py built the first one from the
+#     order log, so the rule held from its first cycle).
+#
+# Replay (MODELLED; the shipped functions on our real 20-min quote paths, 1,217 markets):
+#   - the eight round-trip buys of 12/08-12/29: six rest lower (22,167 of 29,531
+#     contracts; GA-AELS 5.4c -> 4.4c, KY-JPRI 4.1c -> 3.3c); the two it leaves were not
+#     walks over their own level (OK-KHAR rested under its usual multiple);
+#   - 11/17-12/29, the bid fills today's national ceiling would still allow: 95 of 193
+#     rest lower; those 95 lost $1,258 at the state's mid 7 days later, and cost $1,124
+#     less had the same sellers filled at the cap;
+#   - bids are held 7.4% of bid time and asks 2.5%: at most $26/day of the family's
+#     modelled rewards over the window, $37/day at the rate since 12/17 (an upper bound:
+#     a held side is counted as earning nothing). Net of that, about -$4/day before 12/17
+#     and +$13 to +$24/day since.
+# The settings, swept on the same paths (29 combinations, closed loop):
+#   - the flat part: 0.3c, 0.5c and 0.75c are the same within noise; 1.0c lets two more
+#     of the eight buys through;
+#   - the percent: 0% and 10% hold 2-4x the bid time for the same fills; 20% moves the
+#     same fills and holds 5.3% of bid time; 30% lets one of the eight through;
+#   - the window: 48 h and longer hold more and protect no more; 12 h holds 4.2%, and a
+#     walk then gains a slack every 6 h.
+# So 0.5c and 15% / 24 h are in the right range, with 20% and 12 h a little cheaper on the
+# model. Defaults are the approved ones; a change is Jack's word.
+#
+# Knobs (restart): IMM_NATNOM_LEVEL = on / dry (log lines and the natnom_level sink, no
+# re-price) / off; IMM_NATNOM_LEVEL_ASK=off; IMM_NATNOM_LEVEL_SLACK_C (0.5),
+# IMM_NATNOM_LEVEL_SLACK_FRAC (0.15), IMM_NATNOM_LEVEL_HOURS (24), IMM_NATNOM_LEVEL_SAMPLE_S
+# (1200), IMM_NATNOM_LEVEL_MIN_HOURS (3), IMM_NATNOM_LEVEL_MAX_AGE_H (168). Log lines:
+# `own-level cap <ticker> bid: 5.5c -> 4.4c -- at most 4.48c: its usual x0.722 of ...`.
+NATNOM_LEVEL_MODE = os.environ.get("IMM_NATNOM_LEVEL", "on").strip().lower()
+if NATNOM_LEVEL_MODE not in ("on", "dry", "off"):
+    NATNOM_LEVEL_MODE = "on"
+NATNOM_LEVEL_SLACK_C = max(0.0, _env_float("IMM_NATNOM_LEVEL_SLACK_C", 0.5))
+NATNOM_LEVEL_SLACK_FRAC = max(0.0, _env_float("IMM_NATNOM_LEVEL_SLACK_FRAC", 0.15))
+NATNOM_LEVEL_HOURS = max(1.0, _env_float("IMM_NATNOM_LEVEL_HOURS", 24.0))
+NATNOM_LEVEL_SAMPLE_S = max(60.0, _env_float("IMM_NATNOM_LEVEL_SAMPLE_S", 1200.0))
+NATNOM_LEVEL_MIN_HOURS = max(0.0, _env_float("IMM_NATNOM_LEVEL_MIN_HOURS", 3.0))
+NATNOM_LEVEL_MAX_AGE_H = max(NATNOM_LEVEL_HOURS,
+                             _env_float("IMM_NATNOM_LEVEL_MAX_AGE_H", 168.0))
+NATNOM_LEVEL_ASK = os.environ.get("IMM_NATNOM_LEVEL_ASK", "on").strip().lower() != "off"
+NATNOM_LEVEL_FILE = "natnom_level.json"          # in STATUS_DIR
+NATNOM_LEVEL_SAVE_S = 300.0
+
+
+def natnom_level_path() -> str:
+    return os.path.join(STATUS_DIR, NATNOM_LEVEL_FILE)
+
+
+def natnom_level_keep_n(hours: Optional[float] = None, every: Optional[float] = None) -> int:
+    """How many samples make THE OWN-LEVEL CAP's window: `hours` of quoting at
+    one every `every` secs (72 at 24 h and 20 min)."""
+    hours = NATNOM_LEVEL_HOURS if hours is None else float(hours)
+    every = NATNOM_LEVEL_SAMPLE_S if every is None else float(every)
+    return max(1, int(math.ceil(hours * 3600.0 / max(1.0, every) - 1e-9)))
+
+
+def natnom_level_min_n(min_hours: Optional[float] = None, every: Optional[float] = None) -> int:
+    """The fewest samples that make a level: `min_hours` of quoting (9 at 3 h
+    and 20 min)."""
+    min_hours = NATNOM_LEVEL_MIN_HOURS if min_hours is None else float(min_hours)
+    every = NATNOM_LEVEL_SAMPLE_S if every is None else float(every)
+    return max(1, int(math.ceil(min_hours * 3600.0 / max(1.0, every) - 1e-9)))
+
+
+def natnom_level_sample(hist, now: float, ratio: Optional[float],
+                        every: Optional[float] = None, hours: Optional[float] = None,
+                        max_age_h: Optional[float] = None) -> list:
+    """One side's history for THE OWN-LEVEL CAP ([unix secs, our price as a
+    multiple of the national price], oldest first) with one more sample when
+    the last is `every` secs old or more. It keeps the newest
+    natnom_level_keep_n samples and none older than `max_age_h`: a side quoted
+    all day holds its last `hours`; one quoted now and then holds its last
+    `hours` of quoting, back to `max_age_h`. A `ratio` of None or <= 0 adds
+    nothing."""
+    every = NATNOM_LEVEL_SAMPLE_S if every is None else float(every)
+    max_age_h = NATNOM_LEVEL_MAX_AGE_H if max_age_h is None else float(max_age_h)
+    h = list(hist or [])
+    if ratio is not None and float(ratio) > 0 and (
+            not h or now - float(h[-1][0]) >= every - 1e-6):
+        h.append([round(now), round(float(ratio), 4)])
+    cut = now - max_age_h * 3600.0
+    h = [s for s in h if float(s[0]) >= cut]
+    return h[-natnom_level_keep_n(hours, every):]
+
+
+def natnom_level_ratio(hist, now: float, min_n: Optional[int] = None,
+                       max_age_h: Optional[float] = None) -> Optional[Tuple[float, int]]:
+    """THE OWN-LEVEL CAP's level for one side: (the median of its samples no
+    older than `max_age_h`, how many), or None with fewer than `min_n`."""
+    min_n = natnom_level_min_n() if min_n is None else int(min_n)
+    max_age_h = NATNOM_LEVEL_MAX_AGE_H if max_age_h is None else float(max_age_h)
+    cut = now - max_age_h * 3600.0
+    xs: List[float] = []
+    for s in hist or []:
+        try:
+            if float(s[0]) >= cut and float(s[1]) > 0:
+                xs.append(float(s[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if len(xs) < max(1, min_n):
+        return None
+    return float(statistics.median(xs)), len(xs)
+
+
+def natnom_level_bound(side: str, level: float, slack_c: Optional[float] = None,
+                       slack_frac: Optional[float] = None) -> float:
+    """THE OWN-LEVEL CAP's bound around `level` (YES cents: the side's usual
+    multiple x the national price now): a bid at most `level` + the slack, an
+    ask at least `level` - the slack. The slack is the larger of `slack_c`
+    cents and `slack_frac` of the level."""
+    slack_c = NATNOM_LEVEL_SLACK_C if slack_c is None else max(0.0, float(slack_c))
+    slack_frac = NATNOM_LEVEL_SLACK_FRAC if slack_frac is None else max(0.0, float(slack_frac))
+    slack = max(slack_c, slack_frac * float(level))
+    return round(float(level) + slack if side == "bid" else float(level) - slack, 4)
+
+
+def natnom_level_rule() -> str:
+    """THE OWN-LEVEL CAP's slack in words, for the log: "the larger of 0.5c
+    and 15%"."""
+    if NATNOM_LEVEL_SLACK_FRAC > 0 and NATNOM_LEVEL_SLACK_C > 0:
+        return (f"the larger of {NATNOM_LEVEL_SLACK_C:g}c and "
+                f"{NATNOM_LEVEL_SLACK_FRAC * 100.0:g}%")
+    if NATNOM_LEVEL_SLACK_FRAC > 0:
+        return f"{NATNOM_LEVEL_SLACK_FRAC * 100.0:g}%"
+    return f"{NATNOM_LEVEL_SLACK_C:g}c"
+
+
+def natnom_best_px(quotes: List["Quote"], side: str) -> Optional[float]:
+    """A market's best rung on `side`, pads apart: its exact YES price in
+    cents (the highest bid, the lowest ask), or None when none rests."""
+    ps = [float(q.price_exact if q.price_exact is not None else q.price_cents)
+          for q in quotes or [] if q.book_side == side and not q.is_pad]
+    if not ps:
+        return None
+    return max(ps) if side == "bid" else min(ps)
+
+
+def natnom_level_payload(hists: Dict[str, Dict[str, list]], now: float,
+                         max_age_h: Optional[float] = None) -> Dict[str, Dict[str, list]]:
+    """THE OWN-LEVEL CAP's histories to persist: per market and side, the
+    samples no older than `max_age_h`; a market with none left is dropped."""
+    max_age_h = NATNOM_LEVEL_MAX_AGE_H if max_age_h is None else float(max_age_h)
+    cut = now - max_age_h * 3600.0
+    out: Dict[str, Dict[str, list]] = {}
+    for t, sides in (hists or {}).items():
+        keep: Dict[str, list] = {}
+        for side in ("bid", "ask"):
+            try:
+                h = [[round(float(s[0])), round(float(s[1]), 4)]
+                     for s in (sides or {}).get(side) or [] if float(s[0]) >= cut]
+            except (TypeError, ValueError, IndexError, AttributeError):
+                continue
+            if h:
+                keep[side] = h
+        if keep:
+            out[str(t)] = keep
+    return out
+
+
+def natnom_level_load(raw) -> Dict[str, Dict[str, list]]:
+    """THE OWN-LEVEL CAP's histories from natnom_level_payload; a market or a
+    side that does not parse is left out."""
+    out: Dict[str, Dict[str, list]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for t, sides in raw.items():
+        if not isinstance(sides, dict):
+            continue
+        keep: Dict[str, list] = {}
+        for side in ("bid", "ask"):
+            try:
+                h = [[float(s[0]), float(s[1])] for s in sides.get(side) or []]
+            except (TypeError, ValueError, IndexError):
+                continue
+            if h:
+                keep[side] = sorted(h)
+        if keep:
+            out[str(t)] = keep
+    return out
+
+
 # THE PRESIDENTIAL STATE FAIR (Jack 2026-12-22: "Presidential wave should also
 # inherit the rules, size, and protection of the other election markets. And
 # should cross check again candidate likelihood to win the state primary, and
@@ -44420,6 +44640,14 @@ class IncentiveMarketMaker:
         self._natnom_bid_noted: Dict[str, tuple] = {}
         # ...and on a short market, the contracts past flat it re-prices, last logged
         self._natnom_short_noted: Dict[str, tuple] = {}
+        # THE OWN-LEVEL CAP: ticker -> {"bid" / "ask": [[unix secs, our price as a
+        # multiple of the national price], ...]} (NATNOM_LEVEL_FILE keeps it over a
+        # restart), and what it holds per (ticker, side), last logged
+        self._natnom_level_hist: Dict[str, Dict[str, list]] = {}
+        self._natnom_level_loaded = False
+        self._natnom_level_saved_at = 0.0
+        self._natnom_level_noted: Dict[Tuple[str, str], tuple] = {}
+        self._natnom_level_fail_logged = False
         # NAME BID CAP: (series, name) -> (kept, trimmed, off) last logged
         self._namecap_noted: Dict[Tuple[str, str], tuple] = {}
         # a flip-through entry's (bid, ask) rung as the quote loop sized it this
@@ -56666,6 +56894,159 @@ class IncentiveMarketMaker:
             "ceiling": round(ce[0], 2), "national": ce[1], "national_ref": ce[2],
             "ref": ce[3]})
 
+    # ---- the own-level cap (2026-12-29, NATNOM_LEVEL_MODE) -------------------
+
+    def _natnom_level_load(self) -> None:
+        """THE OWN-LEVEL CAP's histories from NATNOM_LEVEL_FILE, once (a
+        restart keeps them). Never raises."""
+        if self._natnom_level_loaded:
+            return
+        self._natnom_level_loaded = True
+        try:
+            with open(natnom_level_path(), encoding="utf-8") as f:
+                raw = json.load(f) or {}
+            for t, sides in natnom_level_load(raw.get("hist")).items():
+                self._natnom_level_hist.setdefault(t, {}).update(sides)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def _natnom_level_save(self, now_ts: float, force: bool = False) -> None:
+        """Write THE OWN-LEVEL CAP's histories at most every
+        NATNOM_LEVEL_SAVE_S. The live bot alone writes: a dry run on the same
+        box reads the file and leaves it. Never raises."""
+        if not self.live:
+            return
+        if not force and now_ts - self._natnom_level_saved_at < NATNOM_LEVEL_SAVE_S:
+            return
+        self._natnom_level_load()         # never write over a history not yet read
+        self._natnom_level_saved_at = now_ts
+        keep = natnom_level_payload(self._natnom_level_hist, now_ts)
+        self._natnom_level_hist = natnom_level_load(keep)
+        path = natnom_level_path()
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"updated": datetime.now(timezone.utc).isoformat(),
+                           "sample_s": NATNOM_LEVEL_SAMPLE_S, "hist": keep}, f,
+                          separators=(",", ":"))
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+
+    def _natnom_level(self, t: str, meta, mq: List["Quote"], now_ts: float,
+                      own_pos: float = 0.0) -> List["Quote"]:
+        """THE OWN-LEVEL CAP (NATNOM_LEVEL_MODE) on a state-primary market's
+        rungs, after THE NATIONAL NOMINEE FLOOR and BID CEILING. Each side has
+        a level: the median, over its last NATNOM_LEVEL_HOURS of quoting, of
+        what we rested there as a multiple of the name's national price (the
+        bid against the national YES ask, its bid when it has no ask; the ask
+        against the national YES bid), x that national price now.
+          * A YES bid rests at most its level + the slack (natnom_level_bound).
+            Short YES, the buy-back keeps its price up to the short and the
+            bids past flat are re-priced (natnom_short_bids), as the ceiling.
+          * A YES ask rests at least its level - the slack (NATNOM_LEVEL_ASK).
+          * A rung past its bound is re-priced at it (twin_check_quotes).
+          * A side with under NATNOM_LEVEL_MIN_HOURS of samples, or no
+            national price, has no level yet and rests as built.
+        What rests after it is the side's next sample (the bid's only when we
+        are not short: a buy-back is no level), so the book alone moves a
+        side at most one slack per half window. "dry" logs and samples, and
+        re-prices nothing. Never raises: a failure leaves the rungs as built
+        (logged once)."""
+        if NATNOM_LEVEL_MODE not in ("on", "dry") or not mq \
+                or meta.series not in NATNOM_EVENTS:
+            return mq
+        try:
+            self._natnom_level_load()
+            names = self._natnom_names.get(meta.series) or {}
+            px = self._natnom_px.get(meta.series) or {}
+            ref_b = natnom_bid_ceiling(t, names, self._natnom_ask.get(meta.series) or {},
+                                       px, buf=0.0, frac=0.0)
+            ref_a = natnom_ask_floor(t, names, px, adj=0.0) if NATNOM_LEVEL_ASK else None
+            hist = self._natnom_level_hist.get(t) or {}
+            short_n = int(math.floor(-float(own_pos or 0.0) + 1e-9)) \
+                if float(own_pos or 0.0) <= -1 else 0
+            out = mq
+            for side, ref in (("bid", ref_b), ("ask", ref_a)):
+                lv = natnom_level_ratio(hist.get(side), now_ts) if ref is not None else None
+                if lv is None:
+                    self._natnom_level_note(t, side, None)
+                    continue
+                level = lv[0] * float(ref[2])
+                bound = natnom_level_bound(side, level)
+                before = natnom_best_px(out, side)
+                if side == "bid" and short_n:
+                    new = natnom_short_bids(out, bound, short_n)[0]
+                elif side == "bid":
+                    new = twin_check_quotes(out, bound, None)[0]
+                else:
+                    new = twin_check_quotes(out, None, bound)[0]
+                if new == out:
+                    self._natnom_level_note(t, side, None)
+                    continue
+                self._natnom_level_note(t, side, {
+                    "from": before, "to": natnom_best_px(new, side), "bound": bound,
+                    "level": round(level, 4), "ratio": lv[0], "n": lv[1],
+                    "national": ref[1], "national_ref": float(ref[2]),
+                    "short": short_n if side == "bid" else 0})
+                if NATNOM_LEVEL_MODE == "on":
+                    out = new
+            # what rests is the next sample
+            sides = self._natnom_level_hist.setdefault(t, {})
+            for side, ref in (("bid", ref_b), ("ask", ref_a)):
+                if ref is None or (side == "bid" and short_n):
+                    continue
+                p = natnom_best_px(out, side)
+                if p is not None and float(ref[2]) > 0:
+                    sides[side] = natnom_level_sample(sides.get(side), now_ts,
+                                                      p / float(ref[2]))
+            if not sides:
+                self._natnom_level_hist.pop(t, None)
+            self._natnom_level_save(now_ts)
+            return out
+        except Exception as e:  # noqa: BLE001 -- a guard's failure never costs the cycle
+            if not self._natnom_level_fail_logged:
+                self._natnom_level_fail_logged = True
+                log(f"{self.tag} ! own-level cap failed on {t} ({e!r}); its rungs rest as "
+                    f"built (logged once)")
+            return mq
+
+    def _natnom_level_note(self, t: str, side: str, held: Optional[dict]) -> None:
+        """Log (and sink, natnom_level_<date>.jsonl) THE OWN-LEVEL CAP on a
+        market's side when the price it holds the side at changes, and "clear"
+        once it holds it no longer. A book stepping toward us against a held
+        side changes nothing here, so a walk is one line, not one a step."""
+        tag = "" if NATNOM_LEVEL_MODE == "on" else " (dry)"
+        key = () if held is None else (
+            None if held["to"] is None else round(float(held["to"]), 2),
+            round(float(held["bound"]), 2), bool(held.get("short")))
+        prev = self._natnom_level_noted.get((t, side))
+        if not key:
+            if prev:
+                self._natnom_level_noted.pop((t, side), None)
+                log(f"{self.tag} own-level cap{tag} {t} {side}: clear")
+            return
+        if prev == key:
+            return
+        self._natnom_level_noted[(t, side)] = key
+        a, b = held["from"], held["to"]
+        to = "out of 1-99c, not resting" if b is None else f"{b:g}c"
+        word = "at most" if side == "bid" else "at least"
+        log(f"{self.tag} own-level cap{tag} {t} {side}: {a:g}c -> {to} -- {word} "
+            f"{round(float(held['bound']), 2):g}c: its usual x{held['ratio']:g} of "
+            f"{held['national']} ({held['national_ref']:g}c) = "
+            f"{round(float(held['level']), 2):g}c over {held['n']} sample(s), "
+            f"{'+' if side == 'bid' else '-'} {natnom_level_rule()}"
+            + (f"; short {held['short']:,}: the buy-back keeps its price"
+               if held.get("short") else ""))
+        self._sink("natnom_level", {
+            "ts": round(time.time(), 3), "mode": NATNOM_LEVEL_MODE, "ticker": t,
+            "side": side, "from": a, "to": b, "bound": round(float(held["bound"]), 2),
+            "level": round(float(held["level"]), 2), "ratio": held["ratio"],
+            "n": held["n"], "national": held["national"],
+            "national_ref": held["national_ref"], "short": int(held.get("short") or 0),
+            "slack_c": NATNOM_LEVEL_SLACK_C, "slack_frac": NATNOM_LEVEL_SLACK_FRAC,
+            "hours": NATNOM_LEVEL_HOURS})
+
     def _comp_lead(self, meta, yes_ext: List[List[float]], no_ext: List[List[float]]
                    ) -> Tuple[Optional[Tuple[int, int, int]],
                               Optional[Tuple[int, int, int]]]:
@@ -64832,6 +65213,11 @@ class IncentiveMarketMaker:
             # most the lower of the national YES ask x1.4 and +3c
             # (NATNOM_BID_CEIL_FRAC / NATNOM_BID_CEIL_C, 2026-12-16)
             mq = self._natnom_floor(t, meta, mq, now_ts, own_pos)
+            # THE OWN-LEVEL CAP (NATNOM_LEVEL_MODE): on the same markets, a bid at
+            # most its own usual multiple of the national price plus the slack, an
+            # ask at least its own less the slack -- only the national market moves
+            # them further (2026-12-29)
+            mq = self._natnom_level(t, meta, mq, now_ts, own_pos)
             # THE CANDIDATE UNWIND: whatever path built an ask on that name (a pad, an
             # offset, an unwind), none rests
             if p_unw:
@@ -70512,6 +70898,18 @@ class IncentiveMarketMaker:
                + ("" if NATNOM_BID_CEIL_MODE == "on" else " (dry: logged, nothing re-priced)")
                if NATNOM_BID_CEIL_MODE in ("on", "dry") and NATNOM_EVENTS
                else " (IMM_NATNOM_BID_CEIL=off)"))
+        log(f"own-level cap (2026-12-29): {NATNOM_LEVEL_MODE}"
+            + (f" -- on " + ", ".join(sorted(NATNOM_EVENTS)) + f" a YES bid rests at most "
+               f"{natnom_level_rule()} over its own usual multiple of the national price (the "
+               f"median of what we rested over its last {NATNOM_LEVEL_HOURS:g} quoted hours, "
+               f"sampled every {NATNOM_LEVEL_SAMPLE_S / 60.0:g} min, none older than "
+               f"{NATNOM_LEVEL_MAX_AGE_H:g} h; none under {NATNOM_LEVEL_MIN_HOURS:g} h of samples)"
+               + (", a YES ask at least that far under its own" if NATNOM_LEVEL_ASK
+                  else "; asks left alone (IMM_NATNOM_LEVEL_ASK=off)")
+               + "; a short's buy-back keeps its price up to the short"
+               + ("" if NATNOM_LEVEL_MODE == "on" else " (dry: logged, nothing re-priced)")
+               if NATNOM_LEVEL_MODE in ("on", "dry") and NATNOM_EVENTS
+               else " (IMM_NATNOM_LEVEL=off)"))
         log(f"candidate unwind (2026-12-23): "
             + (f"{PERSON_UNWIND_MODE} -- a person net short with {PERSON_UNWIND_FRAC:.0%} of the group's "
                f"cap to lose if that person wins: until the short is gone no asks on that name, "

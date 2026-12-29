@@ -64,6 +64,7 @@ Every row carries `run_id` and `config_hash`.
 | `fair_hold_*.jsonl` | per pull | the orders pulled at once when a live-fair underlying stood aside whole (2026-11-15) |
 | `ws_cand_*.jsonl` | per candidate-breaker trip or held fill | one name's big fill pulling that name's side in every state (2026-11-15), and in the person's other series (`linked`, 2026-12-22) |
 | `natnom_floor_*.jsonl` | when a market's re-price changes | state-primary rungs moved to the national nominee price (2026-11-16) |
+| `natnom_level_*.jsonl` | when the price a side is held at changes | state-primary rungs held near their own usual multiple of the national price (2026-12-29) |
 | `psp_fair_*.jsonl` | when a market's re-price changes | presidential state winner rungs moved to their fair (2026-12-22) |
 | `ws_group_*.jsonl` | per cross-event group-breaker trip or held fill | the group breaker's trips across events (2026-10-19) |
 | `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16); `series` reads A+B when one person's bids in two series count together (2026-12-22) |
@@ -880,6 +881,32 @@ for this person, 0 = none; it moves `bid` and `ask`, never `lo`; IMM_PSP_ELECT),
 nominee / party -> [YES bid, YES ask]), `from` / `to` (the rungs before / after:
 side, price, contracts), `own_pos`. `IMM_PSP_FAIR=off` stops it; `dry` logs
 without re-pricing. Reader: `pvd_waves.py` darkcheck (`own_bid_limit`).
+
+### natnom_level (2026-12-29)
+
+Written by the bot's own-level cap (`_natnom_level_note`; Jack 2026-12-29:
+"Yes", to "Want me to build the cap for the state primaries, with an off
+switch?"). On a state-primary market (IMM_NATNOM_EVENTS) each side has a
+level: the median, over its last 24 hours of quoting, of what we rested there
+as a multiple of the name's national price, times that national price now. A
+YES bid rests at most the level plus the larger of 0.5c and 15%, a YES ask at
+least the level less the same; a rung past its bound is re-priced at it. One
+row when the price a side is held at changes (a book stepping further against
+a held side writes nothing):
+
+- `ts`, `mode` (`on` / `dry`), `ticker`, `side`, `from` / `to` (the side's
+  best rung before / after, YES cents; `to` null = not resting);
+- `bound` (the price it may not pass), `level` (the usual multiple x the
+  national price now), `ratio` (the usual multiple), `n` (samples behind it);
+- `national`, `national_ref` (the national market and the price read: its YES
+  ask for a bid, its bid when it has no ask; its YES bid for an ask);
+- `short` (contracts short YES: that many of the bid's keep their price, the
+  buy-back), `slack_c`, `slack_frac`, `hours` (the knobs in force).
+
+The histories themselves are in `natnom_level.json` (written every 5 minutes
+by the live bot, read at its start; `natnom_level_seed.py` wrote the first
+one from the order log). `IMM_NATNOM_LEVEL=off` stops the rule; `dry` logs
+without re-pricing; `IMM_NATNOM_LEVEL_ASK=off` leaves the asks alone.
 
 ### natnom_floor (2026-11-16)
 
