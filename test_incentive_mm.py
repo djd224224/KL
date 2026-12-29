@@ -52935,7 +52935,10 @@ class TestGroupBreaker(unittest.TestCase):
             for o in lst:
                 o["rem"] = 1000.0
         for name, v in (("SWEEP_GROUP_MIN_USD", 50.0),
-                        ("SWEEP_GROUP_USD_GROUPS", (self.E,))):
+                        ("SWEEP_GROUP_USD_GROUPS", (self.E,)),
+                        # the rule before 12/29: any ask size, closing fills count
+                        ("SWEEP_GROUP_ASK_MIN_CT", 0.0),
+                        ("SWEEP_GROUP_OPENING_ONLY", False)):
             p = mock.patch.object(imm, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -53006,6 +53009,156 @@ class TestGroupBreaker(unittest.TestCase):
         self.assertIn('_env_float("IMM_SWEEP_GROUP_MIN_USD", 50.0)', src)
         self.assertIn('"US general elections").split(",")', src)
         for name in ("SWEEP_GROUP_MIN_USD", "SWEEP_GROUP_USD_GROUPS"):
+            self.assertIn(name, imm._CONFIG_CODE_KNOBS)
+
+    # THE ELECTIONS ASK SIZE AND OPENING FILLS (Jack 2026-12-29: "Yes", to
+    # "ask fills count only at 500+ contracts, closing fills never count")
+    def _elections_1229(self, ask_min=500.0, opening=True):
+        self._elections()
+        for name, v in (("SWEEP_GROUP_ASK_MIN_CT", ask_min),
+                        ("SWEEP_GROUP_OPENING_ONLY", opening)):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_elections_asks_under_500_never_trip(self):
+        self._elections_1229()
+        self._fill(0, self.A, "ask", count=300.0)   # 300 x 55c = $165: over the $ floor
+        self._fill(60, self.B, "ask", count=499.0)
+        self.assertEqual(self._lines("trip"), [])
+        self.assertEqual([(r["ticker"], r["side"], r["count"], r["min_ask_ct"])
+                          for r in self._lines("below_ask_ct")],
+                         [(self.A, "ask", 300.0, 500.0), (self.B, "ask", 499.0, 500.0)])
+        self.assertEqual(self.bot._grp["below_ask_ct"], 2)
+        self.assertEqual(self._lines("below_usd"), [])
+        self._fill(120, self.A, "ask", count=500.0)  # 500 counts
+        self.assertEqual(self._lines("trip"), [])
+        self._fill(180, self.C, "ask", count=600.0)  # and trips with another event's
+        trip, = self._lines("trip")
+        self.assertEqual((trip["side"], trip["first"]["ticker"], trip["first"]["count"],
+                          trip["second"]["ticker"]), ("ask", self.A, 500.0, self.C))
+
+    def test_elections_bids_keep_the_group_minimum(self):
+        self._elections_1229()
+        self._fill(0, self.A, count=200.0)          # $80 each, well under 500 contracts
+        self._fill(60, self.B, count=200.0)
+        trip, = self._lines("trip")
+        self.assertEqual((trip["side"], trip["first"]["ticker"], trip["second"]["ticker"]),
+                         ("bid", self.A, self.B))
+        self.assertEqual(self._lines("below_ask_ct"), [])
+
+    def test_a_fill_that_closes_our_position_never_counts(self):
+        self._elections_1229()
+        self.bot.pnl.pos[self.A] = -500.0           # short: the bid's fill buys it back
+        self._fill(0, self.A, count=200.0)
+        self._fill(60, self.B, count=200.0)         # flat there: this one opens
+        self.assertEqual(self._lines("trip"), [])
+        closing, = self._lines("closing")
+        self.assertEqual((closing["ticker"], closing["side"], closing["count"],
+                          closing["pos_before"], closing["cost_usd"]),
+                         (self.A, "bid", 200.0, -500.0, 80.0))
+        self.assertEqual(self.bot._grp["closing"], 1)
+        self._fill(120, self.C, count=200.0)        # a second opening fill trips
+        trip, = self._lines("trip")
+        self.assertEqual((trip["first"]["ticker"], trip["second"]["ticker"]), (self.B, self.C))
+
+    def test_an_ask_that_sells_down_a_long_never_counts(self):
+        self._elections_1229()
+        self.bot.pnl.pos[self.A] = 900.0
+        self.bot.pnl.pos[self.B] = 600.0
+        self._fill(0, self.A, "ask", count=600.0)
+        self._fill(60, self.B, "ask", count=600.0)  # to flat: not larger than before
+        self.assertEqual(self._lines("trip"), [])
+        self.assertEqual([r["pos_before"] for r in self._lines("closing")], [900.0, 600.0])
+
+    def test_fills_the_cycle_has_not_booked_are_netted_in(self):
+        self._elections_1229()
+        self.bot.pnl.pos[self.A] = -300.0
+        self._fill(0, self.A, count=300.0)          # short 300 -> flat: closing
+        self._fill(5, self.A, count=300.0)          # flat -> long 300: opening, pnl.pos still -300
+        self.assertEqual([r["pos_before"] for r in self._lines("closing")], [-300.0])
+        self._fill(60, self.B, count=200.0)
+        trip, = self._lines("trip")
+        self.assertEqual((trip["first"]["ticker"], trip["second"]["ticker"]), (self.A, self.B))
+        # the cycle books both: they stop being pending, and pnl.pos carries them
+        oid = self.A[-6:] + "-bid"
+        self.assertEqual(len(self.bot._grp_pend[self.A]), 2)
+        for tid in ("tr1", "tr2"):
+            self.bot.pnl.on_fill(self.A, "yes", "buy", 300.0, 40.0)
+            self.bot._grp_note_booked({"trade_id": tid, "order_id": oid}, self.A, self.now + 70)
+        self.assertNotIn(self.A, self.bot._grp_pend)
+        self.assertEqual(self.bot._grp_pos_before(self.A, oid, "bid", 1.0, self.now + 80,
+                                                  self.now + 80, None), 300.0)
+
+    def test_a_fill_the_cycle_booked_before_the_feed_carried_it(self):
+        self._elections_1229()
+        oid = self.A[-6:] + "-bid"
+        self.bot.pnl.on_fill(self.A, "yes", "buy", 200.0, 40.0)     # the fills read was first
+        self.bot._grp_note_booked({"trade_id": "tr1", "order_id": oid}, self.A, self.now)
+        self._fill(1, self.A, count=200.0)          # tr1 on the feed: flat before it, it opens
+        self.assertEqual(self._lines("closing"), [])
+        self.assertEqual(self.bot._grp_pend.get(self.A, {}), {})
+        self._fill(60, self.B, count=200.0)
+        self.assertEqual(len(self._lines("trip")), 1)
+
+    def test_an_unbooked_fill_is_forgotten_after_ten_minutes(self):
+        self._elections_1229()
+        self._fill(0, self.A, count=200.0)
+        self.assertEqual(len(self.bot._grp_pend[self.A]), 1)
+        self.assertEqual(self.bot._grp_pos_before(self.A, "x", "bid", 1.0, self.now + 700,
+                                                  self.now + 700, None), 0.0)
+        self.assertEqual(self.bot._grp_pend[self.A], {})
+
+    def test_fill_opens_only_when_the_position_ends_larger(self):
+        for pos, side, n, want in ((0.0, "bid", 1.0, True), (0.0, "ask", 1.0, True),
+                                   (300.0, "bid", 1.0, True), (-300.0, "ask", 1.0, True),
+                                   (300.0, "ask", 300.0, False), (-300.0, "bid", 300.0, False),
+                                   (-300.0, "bid", 500.0, False),   # through zero to +200
+                                   (-300.0, "bid", 600.0, False),   # to +300: no larger
+                                   (-300.0, "bid", 700.0, True)):   # to +400
+            self.assertEqual(imm.fill_opens(pos, side, n), want, (pos, side, n))
+
+    def test_a_restart_gap_fill_counts_as_it_did(self):
+        self._elections_1229()
+        self.bot.pnl.pos[self.A] = -500.0
+        self.bot.pnl.pos[self.B] = -500.0
+        for dt, t in ((0, self.A), (60, self.B)):   # the position before is not known
+            self.bot._group_note_fill(t, t[-6:] + "-bid", "bid", 40.0, 200.0, self.now + dt,
+                                      self.now + dt, f"gap{dt}", replay=True)
+        self.assertEqual((len(self._lines("trip")), self._lines("closing")), (1, []))
+        self.assertEqual(self.bot._grp_pend, {})
+
+    def test_other_groups_keep_small_asks_and_closing_fills(self):
+        with mock.patch.object(imm, "SWEEP_GROUP_ASK_MIN_CT", 500.0), \
+                mock.patch.object(imm, "SWEEP_GROUP_OPENING_ONLY", True), \
+                mock.patch.object(imm, "SWEEP_GROUP_USD_GROUPS", (self.E,)):
+            self.bot.pnl.pos[self.A] = 40.0         # an NFL game: 5-lot asks off a long
+            self.bot.pnl.pos[self.B] = 40.0
+            self._fill(0, self.A, "ask")
+            self._fill(60, self.B, "ask")
+            self.assertEqual(len(self._lines("trip")), 1)
+            self.assertEqual((self._lines("below_ask_ct"), self._lines("closing")), ([], []))
+            self.assertEqual((imm.group_breaker_ask_min_ct(self.G),
+                              imm.group_breaker_ask_min_ct(self.E)), (0.0, 500.0))
+            self.assertEqual((imm.group_breaker_opening_only(self.G),
+                              imm.group_breaker_opening_only(self.E)), (False, True))
+            self.assertEqual(self.bot._grp_pend, {})
+
+    def test_the_two_switches_bring_the_rule_before_back(self):
+        self._elections_1229(ask_min=0.0, opening=False)
+        self.bot.pnl.pos[self.A] = 900.0            # closing asks of 300 trip again
+        self.bot.pnl.pos[self.B] = 900.0
+        self._fill(0, self.A, "ask", count=300.0)
+        self._fill(60, self.B, "ask", count=300.0)
+        self.assertEqual(len(self._lines("trip")), 1)
+        self.assertEqual((self._lines("below_ask_ct"), self._lines("closing")), ([], []))
+        self.assertEqual(self.bot._grp_pend, {})
+
+    def test_live_defaults_are_500_contract_asks_and_opening_fills(self):
+        src = open(imm.__file__, encoding="utf-8").read()
+        self.assertIn('_env_float("IMM_SWEEP_GROUP_ASK_MIN_CT", 500.0)', src)
+        self.assertIn('"IMM_SWEEP_GROUP_OPENING_ONLY", "1")', src)
+        for name in ("SWEEP_GROUP_ASK_MIN_CT", "SWEEP_GROUP_OPENING_ONLY"):
             self.assertIn(name, imm._CONFIG_CODE_KNOBS)
 
     def _three_events(self):

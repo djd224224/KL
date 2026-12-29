@@ -557,3 +557,13 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 
 - **The bug:** `dark_off_reason` called every market sized 0 on both sides `--side-cap`. At 20:03Z it listed 17 that way. All 17 had been switched off by the pace rule, and no live market was held by a true two-sided cap.
 - **The fix:** the reason comes from the entry's own record: `pace_off` with a `set`, then `pre_off` (a 0 multiple), then a pin at 0, and only then "a side cap or the twin block". `whydark` and `darkcheck` now share it. One constant text a cause, because the alert groups rows by text.
+
+## 12/29: the elections group breaker stops tripping on small asks and closing fills (Jack: "Yes")
+
+- **What happened:** 12 trips on 12/28-12/29 against 12 in the 13 days before, 10 of the 12 on asks. Each took about 800 orders on about 1,000 markets off one side for 20 min.
+- **The cause:** the 300-contract asks under 10c (live 12/27). The \$50 floor prices an ask at count x (100 - px), so 300 sold at 3c is \$291 and counts.
+- **The rule, in the US general elections group only:** an ask fill counts toward a trip only at 500+ contracts, and a fill that does not leave our own position larger than it found it never counts, either side. Bids, the \$50 floor, 2 events, 10 min and the 20 min hold are unchanged.
+- **Replay** (the trip rule on all 370 elections maker fills 12/14-12/29; it reproduces the 24 live trips): 10 trips, all bids, 1 of the last two days' 12. The 11/12 and 12/16 sweeps trip on the same fill. The same from 500 to 1,500 contracts; bids only = 11; closing fills alone = 16; a 3 min window = 15; 3 events misses the 12/16 sweep.
+- **What the 24 holds kept us out of:** at most \$101 of losses (the cycle log's volume on every pulled market during each hold, every contract counted as ours: an upper bound).
+- **Not covered by it any more:** small asks lifted across states under different names. One name across states is the candidate breaker's.
+- **Read it:** `below_ask_ct` and `closing` lines in ws_group, and the same counters under `group_breaker` in the status file. **Off:** `IMM_SWEEP_GROUP_ASK_MIN_CT=0`, `IMM_SWEEP_GROUP_OPENING_ONLY=0`.

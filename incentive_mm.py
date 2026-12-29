@@ -7565,6 +7565,59 @@ def group_breaker_min_usd(group: str) -> float:
     return SWEEP_GROUP_MIN_USD if group in SWEEP_GROUP_USD_GROUPS else 0.0
 
 
+# THE ELECTIONS ASK SIZE AND OPENING FILLS (Jack 2026-12-29: "Yes", to "Want
+# me to build the elections breaker change (ask fills count only at 500+
+# contracts, closing fills never count), with an off switch?"). In the groups
+# of SWEEP_GROUP_USD_GROUPS:
+#   - an ASK fill counts toward a trip only at SWEEP_GROUP_ASK_MIN_CT+
+#     contracts (a smaller one is a `below_ask_ct` line in ws_group);
+#   - a fill that does not leave our own position LARGER than it found it (it
+#     closes or trims one) never counts, either side (a `closing` line).
+# Why: the $ floor prices an ask at count x (100 - px), so a 300-contract ask
+# at 3c is $291 and clears $50 -- and since the 300-contract asks under 10c
+# went live (12/27) the breaker tripped 12 times in two days (10 on asks)
+# against 12 in the 13 days before, each trip taking ~800 orders on ~1,000
+# markets off one side for 20 min (~$29/day of MODELLED reward at that pace,
+# ~$4/day before). Replay of the trip rule on all 370 elections maker fills
+# 12/14-12/29 (it reproduces the 24 live trips): this rule leaves 10, all
+# bids, 1 of the last two days' 12; the 11/12 and 12/16 sweeps (large opening
+# bids seconds apart) trip on the same fill. The same from 500 to 1,500
+# contracts; bids only = 11; closing fills alone = 16. What the 24 holds kept
+# us out of, from the cycle log's volume on every pulled market during each
+# hold, every contract traded counted as ours (an UPPER bound, MEASURED): at
+# most $101 of losses. One name lifted across states is the candidate
+# breaker's. Only the elections group was replayed.
+#    IMM_SWEEP_GROUP_ASK_MIN_CT=500 (0 = an ask counts like a bid, the rule
+#                                    before 12/29)
+#    IMM_SWEEP_GROUP_OPENING_ONLY=1 (0 = closing fills count again)
+SWEEP_GROUP_ASK_MIN_CT = max(0.0, _env_float("IMM_SWEEP_GROUP_ASK_MIN_CT", 500.0))
+SWEEP_GROUP_OPENING_ONLY = os.environ.get(
+    "IMM_SWEEP_GROUP_OPENING_ONLY", "1").strip().lower() not in ("0", "off", "false", "no")
+# an unbooked WS fill is forgotten after this long (the cycle's fills read
+# books one within a cycle or two)
+SWEEP_GROUP_PEND_SECS = 600.0
+
+
+def group_breaker_ask_min_ct(group: str) -> float:
+    """The contracts an ASK fill needs to count toward a trip of `group`:
+    SWEEP_GROUP_ASK_MIN_CT in SWEEP_GROUP_USD_GROUPS, else 0 (the group's
+    own minimum alone)."""
+    return SWEEP_GROUP_ASK_MIN_CT if group in SWEEP_GROUP_USD_GROUPS else 0.0
+
+
+def group_breaker_opening_only(group: str) -> bool:
+    """Whether only fills that enlarge our own position count toward a trip
+    of `group` (SWEEP_GROUP_OPENING_ONLY, in SWEEP_GROUP_USD_GROUPS)."""
+    return SWEEP_GROUP_OPENING_ONLY and group in SWEEP_GROUP_USD_GROUPS
+
+
+def fill_opens(pos_before: float, side: str, n: float) -> bool:
+    """Whether a maker fill of `n` on our `side` (a bid buys YES, an ask
+    sells it) leaves the position larger than `pos_before` (signed YES)."""
+    after = float(pos_before) + (float(n) if side == "bid" else -float(n))
+    return abs(after) > abs(float(pos_before)) + 1e-9
+
+
 def group_breaker_params(group: str) -> Tuple[float, float, float, int]:
     """(window s, hold s, min contracts, min distinct units) of a group breaker
     group: THE CITY BREAKER's for the Zillow group (units = cities), the
@@ -22789,6 +22842,7 @@ _CONFIG_CODE_KNOBS = (
     "SWEEP_GROUP", "SWEEP_GROUP_WINDOW_SECS", "SWEEP_GROUP_HOLD_SECS",
     "SWEEP_GROUP_MIN_CT", "SWEEP_GROUP_MIN_EVENTS", "RISK_LIMITS", "RISK_EVENT_FLOOR", "RISK_EVENT_DAYS",
     "SWEEP_GROUP_MIN_USD", "SWEEP_GROUP_USD_GROUPS",   # the elections $ floor (2026-12-14)
+    "SWEEP_GROUP_ASK_MIN_CT", "SWEEP_GROUP_OPENING_ONLY",   # ask size + opening fills (2026-12-29)
     # the Zillow city breaker (2026-12-12)
     "HOME_CITY_BREAKER", "HOME_BREAKER_WINDOW_SECS", "HOME_BREAKER_HOLD_SECS",
     "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES",
@@ -45046,6 +45100,13 @@ class IncentiveMarketMaker:
         self._grp_last: Dict[Tuple[str, str], List[dict]] = {}
         self._grp_win: Dict[Tuple[str, str], dict] = {}
         self._grp_hold: Dict[Tuple[str, str], float] = {}
+        # THE OPENING-FILLS RULE (2026-12-29): our WS maker fills in a group the
+        # cycle's fills read has not booked yet (ticker -> {trade|order: (signed
+        # YES contracts, fill ts)}), and the ones it booked before the feed
+        # carried them (trade|order -> ts) -- the own book's position BEFORE a
+        # fill is pnl.pos with these netted in or out (_grp_pos_before)
+        self._grp_pend: Dict[str, Dict[str, Tuple[float, float]]] = {}
+        self._grp_booked: Dict[str, float] = {}
         # THE SIZE LADDER (2026-12-12): Zillow side -> (level, next step back)
         self._home_ladder: Dict[str, Tuple[int, float]] = {}
         self._home_ladder_noted: Dict[str, Tuple[float, float]] = {}
@@ -45080,7 +45141,8 @@ class IncentiveMarketMaker:
                          "skipped_budget": 0}
         self._grp = {"fills": 0, "trips": 0, "trips_live": 0, "held_fills": 0,
                      "held_ct": 0.0, "cancels": 0, "skipped_budget": 0,
-                     "skipped_writes": 0, "below_usd": 0}
+                     "skipped_writes": 0, "below_usd": 0, "below_ask_ct": 0,
+                     "closing": 0}
         # candidate breaker (2026-11-15, CAND_BREAKER): (series, name, side)
         # -> a trip's window end (dry or on); -> a LIVE hold's end
         self._cand_win: Dict[Tuple[str, str, str], float] = {}
@@ -45935,6 +45997,7 @@ class IncentiveMarketMaker:
             pos_before = self.pnl.pos.get(tkr, 0.0)
             avg_before = self.pnl.avg.get(tkr, 0.0)
             self.pnl.on_fill(tkr, side, action, count, px_cents)
+            self._grp_note_booked(f, tkr, now_ts)
             self.state.fills_today += count
             self.state.own_last_fill_px[tkr] = px_cents       # (MARK_EXTERNAL)
             if quake_asks_on() and quake_gated(series_of(tkr)) \
@@ -50338,9 +50401,56 @@ class IncentiveMarketMaker:
             f"{st['halve_cut_ct']:,} contracts cut this run"
             + (f" | {st['errors']} error(s)" if st["errors"] else ""))
 
+    def _grp_note_booked(self, f: dict, t: str, now_ts: float) -> None:
+        """The cycle's fills read just booked fill `f` of `t` into the own
+        book: it is no longer a pending WS fill (THE OPENING-FILLS RULE), and
+        if the feed has not carried it yet it is remembered as booked. Never
+        raises."""
+        try:
+            tid = str(f.get("trade_id") or "")
+            if not tid or not SWEEP_GROUP_OPENING_ONLY or SWEEP_GROUP == "off":
+                return
+            k = f"{tid}|{f.get('order_id') or ''}"
+            pend = self._grp_pend.get(t)
+            if pend is not None and pend.pop(k, None) is not None:
+                if not pend:
+                    del self._grp_pend[t]
+                return
+            g = breaker_group_of(t)
+            if g is None or not group_breaker_opening_only(g):
+                return
+            self._grp_booked[k] = now_ts
+            if len(self._grp_booked) > 5000:             # bounded memory
+                cut = now_ts - SWEEP_GROUP_PEND_SECS
+                self._grp_booked = {a: b for a, b in self._grp_booked.items() if b >= cut}
+        except Exception:
+            pass
+
+    def _grp_pos_before(self, t: str, oid: str, side: str, n: float, fts: float,
+                        now_ts: float, trade_id: Any) -> float:
+        """Our own YES position in `t` BEFORE this WS maker fill, and the fill
+        noted as pending: pnl.pos (the cycle's fills read books it, usually
+        after the feed) plus the WS fills of `t` not booked yet; a fill the
+        cycle booked before the feed carried it is taken back out."""
+        signed = float(n) if side == "bid" else -float(n)
+        pend = self._grp_pend.get(t) or {}
+        for k_old in [k for k, v in pend.items() if v[1] < now_ts - SWEEP_GROUP_PEND_SECS]:
+            del pend[k_old]
+        pos = float(self.pnl.pos.get(t, 0.0)) + sum(v[0] for v in pend.values())
+        tid = str(trade_id or "")
+        if not tid:
+            return pos
+        k = f"{tid}|{oid}"
+        if k in pend:                                    # the feed sent it twice
+            return pos - pend[k][0]
+        if self._grp_booked.pop(k, None) is not None:
+            return pos - signed
+        self._grp_pend.setdefault(t, pend)[k] = (signed, now_ts)
+        return pos
+
     def _group_note_fill(self, t: str, oid: str, side: str, px: float,
                          n: float, fts: float, now_ts: float,
-                         trade_id: Any) -> None:
+                         trade_id: Any, replay: bool = False) -> None:
         """The CROSS-EVENT BREAKER (SWEEP_GROUP) on one of our maker fills,
         from _sweep_note_fill. A fill on a side inside a trip's window is a
         `held_fill` line (dry: a fill `on` would not have taken); otherwise
@@ -50349,13 +50459,24 @@ class IncentiveMarketMaker:
         SWEEP_GROUP_WINDOW_SECS, the last one trips that side for
         SWEEP_GROUP_HOLD_SECS -- logged dry, held and pulled on. The Zillow
         group runs on THE CITY BREAKER's clock (group_breaker_params): any
-        size, 2 CITIES in 10 min, held 60 min."""
+        size, 2 CITIES in 10 min, held 60 min. In the elections group an ask
+        under SWEEP_GROUP_ASK_MIN_CT and a fill that does not enlarge our own
+        position never count (2026-12-29); `replay`: a restart gap's fill,
+        whose position before is not known -- it counts as it did."""
         g = breaker_group_of(t)
         if g is None or side not in ("bid", "ask"):
             return
         win_s, hold_s, min_ct, min_units = group_breaker_params(g)
         st = self._grp
         st["fills"] += 1
+        # the own position before this fill, read before anything returns so
+        # every WS fill of the group is netted into the next one's
+        pos_before: Optional[float] = None
+        if group_breaker_opening_only(g) and not replay:
+            try:
+                pos_before = self._grp_pos_before(t, oid, side, n, fts, now_ts, trade_id)
+            except Exception:
+                pos_before = None                        # unknown: it counts
         ev = self._event_of(t)
         unit = series_of(t) if g == HOME_BREAKER_GROUP else ev
         key = (g, side)
@@ -50372,6 +50493,17 @@ class IncentiveMarketMaker:
             return
         if n + 1e-9 < min_ct:
             return
+        # THE ELECTIONS ASK SIZE (2026-12-29): an ask under the group's ask
+        # minimum never counts toward a trip
+        ask_min = group_breaker_ask_min_ct(g)
+        if side == "ask" and ask_min > 0 and n + 1e-9 < ask_min:
+            st["below_ask_ct"] = st.get("below_ask_ct", 0) + 1
+            self._sink("ws_group", {
+                "ev": "below_ask_ct", "ts": round(now_ts, 3), "group": g,
+                "side": side, "event": ev, "ticker": t, "order_id": oid,
+                "px": px, "count": n, "min_ask_ct": ask_min, "fill_ts": fts,
+                "trade_id": trade_id})
+            return
         # THE ELECTIONS $ FLOOR (2026-12-14): a fill under the group's cash
         # floor never counts toward a trip
         cost = cand_fill_cost(side, px, n)
@@ -50383,6 +50515,17 @@ class IncentiveMarketMaker:
                 "side": side, "event": ev, "ticker": t, "order_id": oid,
                 "px": px, "count": n, "cost_usd": round(cost, 2),
                 "min_usd": min_usd, "fill_ts": fts, "trade_id": trade_id})
+            return
+        # THE OPENING-FILLS RULE (2026-12-29): a fill that closes or trims our
+        # own position never counts toward a trip
+        if pos_before is not None and not fill_opens(pos_before, side, n):
+            st["closing"] = st.get("closing", 0) + 1
+            self._sink("ws_group", {
+                "ev": "closing", "ts": round(now_ts, 3), "group": g,
+                "side": side, "event": ev, "ticker": t, "order_id": oid,
+                "px": px, "count": n, "cost_usd": round(cost, 2),
+                "pos_before": round(pos_before, 2), "fill_ts": fts,
+                "trade_id": trade_id})
             return
         # the side's qualifying fills inside the window, this one last; a trip
         # needs `min_units` different events (the Zillow group: cities) among them
@@ -51079,7 +51222,7 @@ class IncentiveMarketMaker:
                 # the cross-event breaker counts every maker fill, partial
                 # or not (2026-10-17)
                 self._group_note_fill(t, oid, side, px, n, fts, now_ts,
-                                      body.get("trade_id"))
+                                      body.get("trade_id"), replay=gap is not None)
             if WAVE_BREAKER != "off":
                 # the wave breaker (2026-11-07): no-halts series, 90c+ fills
                 self._wave_note_fill(t, oid, side, px, n, fts, now_ts,
@@ -66942,6 +67085,8 @@ class IncentiveMarketMaker:
                 hold_min=SWEEP_GROUP_HOLD_SECS / 60, min_ct=SWEEP_GROUP_MIN_CT,
                 min_events=SWEEP_GROUP_MIN_EVENTS,
                 min_usd=SWEEP_GROUP_MIN_USD, usd_groups=list(SWEEP_GROUP_USD_GROUPS),
+                ask_min_ct=SWEEP_GROUP_ASK_MIN_CT, opening_only=SWEEP_GROUP_OPENING_ONLY,
+                pending_fills=sum(len(v) for v in self._grp_pend.values()),
                 home_city=dict(on=HOME_CITY_BREAKER, group=HOME_BREAKER_GROUP,
                                window_min=HOME_BREAKER_WINDOW_SECS / 60,
                                hold_min=HOME_BREAKER_HOLD_SECS / 60,
@@ -70471,6 +70616,11 @@ class IncentiveMarketMaker:
                + ((f"; in {', '.join(SWEEP_GROUP_USD_GROUPS)} each such fill must "
                    f"also tie up ${SWEEP_GROUP_MIN_USD:g}+ of cash (2026-12-14)")
                   if SWEEP_GROUP_MIN_USD > 0 and SWEEP_GROUP_USD_GROUPS else "")
+               + ((f"; there an ask counts only at {SWEEP_GROUP_ASK_MIN_CT:g}+ contracts "
+                   f"(2026-12-29)")
+                  if SWEEP_GROUP_ASK_MIN_CT > 0 and SWEEP_GROUP_USD_GROUPS else "")
+               + ("; there a fill that closes or trims our position never counts (2026-12-29)"
+                  if SWEEP_GROUP_OPENING_ONLY and SWEEP_GROUP_USD_GROUPS else "")
                + (" -- LOGGED only (ws_group_<date>.jsonl), nothing pulled"
                   if SWEEP_GROUP == "dry" else "")
                + ((f"; THE CITY BREAKER (2026-12-12): fills on one side in "
