@@ -1,0 +1,557 @@
+"""Fair values for polymarket_imm.py's fair test (`--fair-test`, POLYMARKET_IMM.md).
+
+The October 2026 pilot quoted with no opinion of its own: it joined whatever touch it
+found and lost on the fills. Here a market is quoted only where something outside
+Polymarket is watching it:
+
+  ski   season-to-date snowfall by resort and date. resort_snow_fair.py's model: its LEVEL is
+        Polymarket's own middle at the first dry read, followed over about a day; what moves
+        it from there is gauge reports and the forecast. So it catches weather, not a book
+        that was wrong all along. Too slow for the quote loop: a child process writes it,
+        `polymarket_fair.py ski`.
+  twin  the same question listed on Kalshi: the middle of Kalshi's book, while that book is
+        tight and has size on both sides. Read every TWIN_S on a thread.
+
+No fair, no quote. A fair also goes away on a clock: `standing_aside` (a data release from
+midnight ET of its day, a ski date's last days, Kalshi's weekly closure), snow falling now,
+a late gauge, or a source that stopped refreshing (`max_age`).
+
+The bot asks one question, FairBook.get(slug); FairBook.why(slug) says what is missing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+from replace_retry import replace_retry
+
+ET = ZoneInfo("America/New_York")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+SKI_BAND = 0.04          # a book's middle further than this from the fair: nobody quotes it
+TWIN_BAND = 0.03
+SKI_S = 20 * 60.0        # the ski child starts this often ...
+SKI_KILL_S = 25 * 60.0   # ... and is stopped when it runs this long
+SKI_MAX_AGE_S = 50 * 60.0
+SKI_DRY_MIN = 60.0       # minutes without snow or rain before a resort comes back
+SKI_LAST_DAYS = 3        # days before its date a resort leaves: one storm then decides it
+SKI_RPS = 4              # the child's share of Polymarket's per-address request limit
+TWIN_S = 60.0
+TWIN_MAX_AGE_S = 5 * 60.0
+TWIN_MAX_SPREAD = 0.03   # Kalshi's book has to be this tight ...
+TWIN_MIN_SIZE = 10.0     # ... with this many contracts on each touch
+
+
+@dataclass(frozen=True)
+class Fair:
+    p: float             # P(YES), dollars
+    band: float          # how far the book's middle may sit from p
+    source: str          # "ski" | "twin"
+    event: str           # the resort-date, or Kalshi's event
+    ts: float            # when the source read it
+
+
+# ---------------------------------------------------------------------------
+# What a slug is (pure)
+# ---------------------------------------------------------------------------
+
+_SKI_RE = re.compile(r"^skistc-(.+)-(\d{4}-\d\d-\d\d)-(\d+)in$")
+_DATE_RE = re.compile(r"-(\d{4}-\d\d-\d\d)(?:-|$)")
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+# Polymarket's slug -> Kalshi's event, matched there by the person's name
+_BY_NAME = (
+    (re.compile(r"^enwc-uspres-nom-dem-2028-"), "KXPRESNOMD-28"),
+    (re.compile(r"^enwc-uspres-nom-rep-2028-"), "KXPRESNOMR-28"),
+    (re.compile(r"^ewc-usp-2028-11-07-"), "KXPRESPERSON-28"),
+    (re.compile(r"^ewc-pres-fra-2027-04-11-"), "KXFRENCHPRES-27"),
+    (re.compile(r"^pvwc-uspp-sc-2028-\d\d-\d\d-dem-"), "KXDPRESPRIMARY-28SC"),
+    (re.compile(r"^pvwc-uspp-sc-2028-\d\d-\d\d-rep-"), "KXRPRESPRIMARY-28SC"),
+    (re.compile(r"^pvwc-uspp-ia-2028-\d\d-\d\d-rep-"), "KXRPRESPRIMARY-28IA"),
+    (re.compile(r"^pvwc-uspp-nv-2028-\d\d-\d\d-dem-"), "KXDPRESPRIMARY-28NV"),
+)
+_PARTY_RE = re.compile(r"^ewc-usp-party-2028-11-07-(dem|rep)$")
+_FOMC_RE = re.compile(r"^rdc-usfed-fomc-(\d{4})-(\d\d)-\d\d-(cut25|cut50|hike25|hike50|nochng)$")
+_FOMC_SUFFIX = {"cut25": "C25", "cut50": "C26", "hike25": "H25", "hike50": "H26", "nochng": "H0"}
+_CPI_RE = re.compile(r"^cpic-(uscpi|uscpicore)-([a-z]{3})-(mom|yoy)-(\d{4})-(\d\d)-\d\d-gt(.+)pct$")
+_CPI_SERIES = {("uscpi", "mom"): "KXCPI", ("uscpi", "yoy"): "KXCPIYOY",
+               ("uscpicore", "mom"): "KXCPICORE", ("uscpicore", "yoy"): "KXCPICOREYOY"}
+_GDP_RE = re.compile(r"^gdpc-us-saa-q[1-4]-(\d{4})-(\d\d)-(\d\d)-gt(.+)$")
+_JOBS_RE = re.compile(r"^nfpc-usnfp-sa-([a-z]+)-(\d{4})-(\d\d)-\d\d-gt(neg)?(\d+)(k?)$")
+
+
+@dataclass(frozen=True)
+class Twin:
+    event: str           # Kalshi's event ticker
+    how: str             # "name" | "strike" | "ticker"
+    key: object          # None (use the title) | the strike | the market's ticker suffix
+
+
+def _num(text: str) -> Optional[float]:
+    """'0pt1' -> 0.1, 'neg0pt1' -> -0.1."""
+    neg = text.startswith("neg")
+    try:
+        v = float((text[3:] if neg else text).replace("pt", "."))
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+def _ref_month(mon: str, year: str, month: str) -> Optional[str]:
+    """The data month's 'YYMON', from its name and the release's year and month:
+    December's number comes out in January of the next year."""
+    m3 = mon[:3].upper()
+    if m3 not in _MONTHS:
+        return None
+    y = int(year) - (1 if _MONTHS.index(m3) + 1 > int(month) else 0)
+    return f"{y % 100:02d}{m3}"
+
+
+def twin_of(slug: str) -> Optional[Twin]:
+    """The Kalshi market asking the same question, or None. Checked by hand on
+    2026-12-28: same source, same release or office, strictly 'above' on both sides."""
+    for rx, event in _BY_NAME:
+        if rx.match(slug):
+            return Twin(event, "name", None)
+    m = _PARTY_RE.match(slug)
+    if m:
+        return Twin("KXPRESPARTY-2028", "ticker", "D" if m[1] == "dem" else "R")
+    m = _FOMC_RE.match(slug)
+    if m:
+        return Twin(f"KXFEDDECISION-{m[1][2:]}{_MONTHS[int(m[2]) - 1]}", "ticker", _FOMC_SUFFIX[m[3]])
+    m = _CPI_RE.match(slug)
+    if m:
+        ref, x = _ref_month(m[2], m[4], m[5]), _num(m[6])
+        return Twin(f"{_CPI_SERIES[m[1], m[3]]}-{ref}", "strike", x) if ref and x is not None else None
+    m = _GDP_RE.match(slug)
+    if m:
+        x = _num(m[4])
+        ev = f"KXGDP-{m[1][2:]}{_MONTHS[int(m[2]) - 1]}{m[3]}"
+        return Twin(ev, "strike", x) if x is not None else None
+    m = _JOBS_RE.match(slug)
+    if m:
+        ref = _ref_month(m[1], m[2], m[3])
+        x = float(m[5]) * (1000.0 if m[6] else 1.0) * (-1.0 if m[4] else 1.0)
+        return Twin(f"KXPAYROLLS-{ref}", "strike", x) if ref else None
+    return None
+
+
+def covers(slug: str) -> Optional[str]:
+    """Which source could price this market: 'ski', 'twin' or None."""
+    if _SKI_RE.match(slug):
+        return "ski"
+    return "twin" if twin_of(slug) else None
+
+
+def family(slug: str) -> str:
+    if _SKI_RE.match(slug):
+        return "ski"
+    if re.match(r"^(rdc|cpic|gdpc|nfpc)-", slug):
+        return "macro"
+    return "elections" if twin_of(slug) else "other"
+
+
+def norm_name(name: str) -> str:
+    """'Donald J. Trump Jr.' and 'Donald Trump Jr' are one name, 'Donald Trump' another."""
+    s = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[^a-z0-9 ]+", " ", re.sub(r"[.'`]", "", s))
+    return " ".join(t for i, t in enumerate(s.split()) if i == 0 or len(t) > 1)
+
+
+_REGION = {**dict.fromkeys(("killington", "loon", "mount-snow", "okemo", "stowe", "stratton",
+                            "sugarbush"), "east"),
+           **dict.fromkeys(("heavenly", "northstar", "palisades-tahoe"), "tahoe"),
+           # daily snowfall at their gauges, Dec-Mar 2010-26: 0.19-0.36 between Utah and
+           # Colorado, against 0.46-0.71 inside Colorado and 0.79 inside Utah
+           **dict.fromkeys(("deer-valley", "park-city", "snowbird"), "utah"),
+           **dict.fromkeys(("beaver-creek", "breckenridge", "steamboat", "vail"), "colorado")}
+
+
+def groups(slug: str, title: str = "") -> List[str]:
+    """The bets this market shares with others, as 'kind:which' (Config.group_caps limits
+    the dollars in each): one storm, one resort, one person, one data release."""
+    m = _SKI_RE.match(slug)
+    if m:
+        return [f"resort:{m[1]}", f"region:{_REGION.get(m[1], 'other')}"]
+    fam = family(slug)
+    if fam == "macro":
+        d = _DATE_RE.search(slug)
+        return [f"release:{d[1] if d else slug}"]
+    if fam == "elections":
+        return [f"person:{norm_name(title) or slug}"]
+    return []
+
+
+def kalshi_closed(now: datetime) -> bool:
+    """Kalshi's weekly maintenance, Thursdays 03:00-05:00 ET, with a margin: its books stand
+    still while the world does not."""
+    t = now.astimezone(ET)
+    return t.weekday() == 3 and (2, 55) <= (t.hour, t.minute) < (5, 10)
+
+
+def standing_aside(slug: str, now: datetime) -> Optional[str]:
+    """The clock's reasons not to quote."""
+    today = now.astimezone(ET).date()
+    m = _SKI_RE.match(slug)
+    if m:
+        left = (date.fromisoformat(m[2]) - today).days
+        return f"{max(left, 0)} days to its date" if left < SKI_LAST_DAYS else None
+    d = _DATE_RE.search(slug)
+    if d and today >= date.fromisoformat(d[1]):
+        return "its release or vote is today" if today.isoformat() == d[1] else "its date has passed"
+    return "Kalshi's weekly closure" if kalshi_closed(now) else None
+
+
+# ---------------------------------------------------------------------------
+# Twins: Kalshi's book for the same question
+# ---------------------------------------------------------------------------
+
+def _f(x) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def kalshi_mid(m: dict) -> Tuple[Optional[float], str]:
+    """(the middle of a Kalshi market's book, '') or (None, why it can't be used)."""
+    if m.get("status") != "active":
+        return None, f"Kalshi: {m.get('status')}"
+    bid, ask = _f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars"))
+    if not (0 < bid < ask < 1):
+        return None, "Kalshi: one-sided book"
+    if ask - bid > TWIN_MAX_SPREAD + 1e-9:
+        return None, "Kalshi: wide book"
+    if min(_f(m.get("yes_bid_size_fp")), _f(m.get("yes_ask_size_fp"))) < TWIN_MIN_SIZE:
+        return None, "Kalshi: thin book"
+    return (bid + ask) / 2, ""
+
+
+def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
+    """The one market in Kalshi's event that matches; two matches are no match."""
+    if twin.how == "ticker":
+        hits = [m for m in markets if m.get("ticker") == f"{twin.event}-{twin.key}"]
+    elif twin.how == "strike":
+        hits = [m for m in markets if m.get("strike_type") == "greater" and m.get("floor_strike") is not None
+                and abs(_f(m["floor_strike"]) - float(twin.key)) < 1e-6]
+    else:
+        want = norm_name(title)
+        hits = [m for m in markets if want and norm_name(m.get("yes_sub_title") or "") == want]
+    return hits[0] if len(hits) == 1 else None
+
+
+def twin_fairs(titles: Dict[str, str], now_ts: float,
+               get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
+    """(slug -> Fair, slug -> why there is none), one read per Kalshi event. A slug whose
+    event could not be read is in neither, so its last fair lives on until it is too old."""
+    by_event: Dict[str, List[Tuple[str, Twin]]] = {}
+    for slug in titles:
+        tw = twin_of(slug)
+        if tw:
+            by_event.setdefault(tw.event, []).append((slug, tw))
+    fairs: Dict[str, Fair] = {}
+    why: Dict[str, str] = {}
+    for event, members in sorted(by_event.items()):
+        try:
+            markets = get("/markets", {"event_ticker": event, "limit": 1000}).get("markets") or []
+        except Exception:                       # that event's fairs age out
+            continue
+        for slug, tw in members:
+            m = find_twin(tw, titles[slug], markets)
+            if m is None:
+                why[slug] = f"no match in {event}"
+                continue
+            p, reason = kalshi_mid(m)
+            if p is None:
+                why[slug] = reason
+            else:
+                fairs[slug] = Fair(p, TWIN_BAND, "twin", event, now_ts)
+    return fairs, why
+
+
+# ---------------------------------------------------------------------------
+# Ski: the child process
+# ---------------------------------------------------------------------------
+
+def ski_events(books: Dict[str, Tuple[Optional[float], Optional[float]]], now: datetime) -> Dict[str, dict]:
+    """resort_snow_fair.write_fair_file's `events` for Polymarket's strikes. A market pays
+    at 'at least X inches', read to a tenth, so the strike sits just under X."""
+    out: Dict[str, dict] = {}
+    for slug, (bid, ask) in books.items():
+        m = _SKI_RE.match(slug)
+        if not m or standing_aside(slug, now):
+            continue
+        end = date.fromisoformat(m[2])
+        season = end.year if end.month >= 10 else end.year - 1
+        ev = out.setdefault(f"skistc-{m[1]}-{m[2]}", {
+            "series": "PM", "code": "PM" + m[1].upper().replace("-", ""), "place": m[1].replace("-", " "),
+            "start": f"{season}-10-01", "end": m[2], "strikes": {}, "books": {}})
+        ev["strikes"][slug] = int(m[3]) - 0.05
+        if bid is not None and ask is not None:
+            ev["books"][slug] = [round(bid * 100), round(ask * 100)]
+    return out
+
+
+def ski_out(st: Optional[dict], now: datetime) -> Optional[str]:
+    """Why a resort-date the model priced is still not quoted, or None."""
+    if not st:
+        return "no reading"
+    if st.get("error"):
+        return str(st.get("why") or st["error"])
+    if st.get("wet") is None:
+        return "no weather report"
+    if st["wet"]:
+        return "snow or rain now"
+    if st.get("last_wet_at"):
+        try:
+            last = datetime.fromisoformat(str(st["last_wet_at"]).replace("Z", "+00:00"))
+            last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return "unreadable weather time"
+        if (now - last).total_seconds() < SKI_DRY_MIN * 60:
+            return "snow or rain in the last hour"
+    if st.get("stale_cli"):
+        return "gauge report is late"
+    return None
+
+
+def ski_slim(full: dict, now: datetime) -> dict:
+    """What the bot reads: a fair per quotable market, a reason per resort-date without one."""
+    state = full.get("event_state") or {}
+    out = {ev: why for ev, why in ((ev, ski_out(st, now)) for ev, st in state.items()) if why}
+    return {"generated_at": now.isoformat(),
+            "markets": {s: {"p": m["p"], "event": m["event"]} for s, m in (full.get("markets") or {}).items()
+                        if m.get("event") not in out},
+            "out": out}
+
+
+def write_json(path: str, obj) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+    replace_retry(tmp, path)
+
+
+def read_json(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ski_child(root: str, client=None, write_fair=None) -> Tuple[int, int]:
+    """One pass: read the books of ski_in.json's markets, run the model, write ski.json.
+    The bot's own resting size comes off the books, or the fair would lean on our quotes."""
+    now = datetime.now(timezone.utc)
+    job = read_json(os.path.join(root, "ski_in.json"))
+    if client is None:
+        from polymarket_us_client import PolymarketUSClient
+        client = PolymarketUSClient()
+    if write_fair is None:
+        from resort_snow_fair import write_fair_file as write_fair
+    from polymarket_us_client import PolymarketUSError
+    import polymarket_imm as pm
+    books: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+    for slug in job.get("slugs") or []:
+        if standing_aside(slug, now):
+            continue
+        try:
+            bids, offers = pm.parse_book(client.book(slug))
+        except PolymarketUSError as e:
+            if e.status == 503:                  # maintenance: keep the last file, it ages out
+                raise
+            books[slug] = (None, None)
+            continue
+        own = (job.get("own") or {}).get(slug) or {}
+        bids = pm.subtract_own(bids, {int(k): v for k, v in (own.get("bid") or {}).items()})
+        offers = pm.subtract_own(offers, {int(k): v for k, v in (own.get("ask") or {}).items()})
+        books[slug] = (bids[0][0] / pm.PIPS if bids else None, offers[0][0] / pm.PIPS if offers else None)
+    full_path = os.path.join(root, "ski_full.json")
+    result = write_fair(full_path, events=ski_events(books, now))
+    done = datetime.now(timezone.utc)
+    write_json(os.path.join(root, "ski.json"), ski_slim(read_json(full_path), done))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# What the bot holds
+# ---------------------------------------------------------------------------
+
+class FairBook:
+    """Every fair the bot may use. `set_markets` says which markets matter (slug -> title);
+    `tick` keeps both sources fresh without blocking; `get` / `why` answer for one market."""
+
+    def __init__(self, root: str, log: Callable[[str], None] = print,
+                 kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen):
+        self.root = root
+        self.log = log
+        os.makedirs(root, exist_ok=True)
+        self._kalshi = kalshi
+        self._spawn = spawn
+        self.titles: Dict[str, str] = {}
+        self._twin: Dict[str, Fair] = {}
+        self._twin_why: Dict[str, str] = {}
+        self._twin_at = 0.0
+        self._twin_thread: Optional[threading.Thread] = None
+        self._ski: Dict[str, Fair] = {}
+        self._ski_out: Dict[str, str] = {}
+        self._ski_mtime = 0.0
+        self.ski_passes = 0      # goes up with each new ski.json: the bot re-ranks on it
+        self._ski_proc = None
+        self._ski_started = 0.0
+
+    # ------------------------------------------------------------- refresh
+
+    def set_markets(self, titles: Dict[str, str]) -> None:
+        self.titles = dict(titles)
+
+    def refresh_twins(self) -> None:
+        """One pass over Kalshi's events."""
+        get = self._kalshi
+        if get is None:
+            from kalshi_reads import kalshi_get as get     # imported late: it builds the signed client
+        titles = {s: t for s, t in self.titles.items() if covers(s) == "twin"}
+        fairs, why = twin_fairs(titles, time.time(), get)
+        gone = set(why)
+        self._twin = {**{s: f for s, f in self._twin.items() if s not in gone}, **fairs}
+        self._twin_why = why
+        self._twin_at = time.time()
+
+    def _twin_pass(self) -> None:
+        try:
+            self.refresh_twins()
+        except Exception as e:                   # the fairs age out on their own
+            self.log(f"twin refresh failed: {e!r}")
+
+    def tick(self, own: Callable[[], Dict[str, dict]] = dict) -> None:
+        """Start whatever is due. `own` returns our resting orders by market for the ski child."""
+        now = time.time()
+        if now - self._twin_at >= TWIN_S and not (self._twin_thread and self._twin_thread.is_alive()):
+            self._twin_at = now                  # a pass that hangs or fails waits its turn too
+            if any(covers(s) == "twin" for s in self.titles) and \
+                    not kalshi_closed(datetime.now(timezone.utc)):
+                self._twin_thread = threading.Thread(target=self._twin_pass, name="pm-twins", daemon=True)
+                self._twin_thread.start()
+        self.load_ski()
+        if self._ski_proc is not None:
+            code = self._ski_proc.poll()
+            if code is None:
+                if now - self._ski_started > SKI_KILL_S:
+                    self.log(f"ski pass ran past {SKI_KILL_S / 60:.0f} min: stopped")
+                    self._ski_proc.kill()
+                return
+            if code:
+                self.log(f"ski pass failed (exit {code}); see ski.log")
+            self._ski_proc = None
+        slugs = sorted(s for s in self.titles if covers(s) == "ski")
+        if slugs and now - self._ski_started >= SKI_S:
+            self._ski_started = now
+            self._start_ski(slugs, own())
+
+    def _start_ski(self, slugs: List[str], own: Dict[str, dict]) -> None:
+        write_json(os.path.join(self.root, "ski_in.json"), {"slugs": slugs, "own": own})
+        env = dict(os.environ, POLYMARKET_US_MAX_RPS=str(SKI_RPS), PYTHONIOENCODING="utf-8",
+                   # its own weather cache and status folder, never the Kalshi bot's
+                   RMM_STATE_DIR=os.path.join(self.root, "ski-cache"), IMM_STATUS_DIR=self.root)
+        path = os.path.join(self.root, "ski.log")
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 2_000_000:
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as out:
+                self._ski_proc = self._spawn(
+                    [sys.executable, os.path.join(HERE, "polymarket_fair.py"), "ski", "--dir", self.root],
+                    stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=HERE, env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+        except OSError as e:
+            self.log(f"ski pass did not start: {e!r}")
+
+    def load_ski(self) -> None:
+        path = os.path.join(self.root, "ski.json")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return
+        if mtime == self._ski_mtime:
+            return
+        obj = read_json(path)
+        try:
+            ts = datetime.fromisoformat(obj["generated_at"]).timestamp()
+            fairs = {s: Fair(float(m["p"]), SKI_BAND, "ski", m["event"], ts) for s, m in obj["markets"].items()}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return                               # half a file: the next tick reads it again
+        self._ski, self._ski_out, self._ski_mtime = fairs, dict(obj.get("out") or {}), mtime
+        self.ski_passes += 1
+
+    def stop(self) -> None:
+        if self._ski_proc is not None and self._ski_proc.poll() is None:
+            self._ski_proc.kill()
+
+    # --------------------------------------------------------------- answer
+
+    def _look(self, slug: str, now: Optional[datetime] = None) -> Tuple[Optional[Fair], str]:
+        now = now or datetime.now(timezone.utc)
+        source = covers(slug)
+        if source is None:
+            return None, "no source"
+        aside = standing_aside(slug, now)
+        if aside:
+            return None, aside
+        fair = (self._ski if source == "ski" else self._twin).get(slug)
+        if fair is None:
+            if source == "twin":
+                return None, self._twin_why.get(slug, "Kalshi not read yet")
+            m = _SKI_RE.match(slug)
+            return None, self._ski_out.get(f"skistc-{m[1]}-{m[2]}", "no model value")
+        if now.timestamp() - fair.ts > (SKI_MAX_AGE_S if source == "ski" else TWIN_MAX_AGE_S):
+            return None, f"{source} source is stale"
+        return fair, ""
+
+    def get(self, slug: str, now: Optional[datetime] = None) -> Optional[Fair]:
+        return self._look(slug, now)[0]
+
+    def why(self, slug: str, now: Optional[datetime] = None) -> str:
+        return self._look(slug, now)[1]
+
+    def summary(self) -> dict:
+        """Counts for status.json: markets with a fair by source, and the reasons for the rest."""
+        have: Counter = Counter()
+        why: Counter = Counter()
+        now = datetime.now(timezone.utc)
+        for slug in self.titles:
+            fair, reason = self._look(slug, now)
+            if fair:
+                have[fair.source] += 1
+            else:
+                why[f"{covers(slug)}: {reason}"] += 1
+        return {"with_fair": dict(have), "without": dict(why.most_common(12))}
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("what", choices=("ski",))
+    ap.add_argument("--dir", required=True, help="the bot's fair folder (ski_in.json in, ski.json out)")
+    args = ap.parse_args(argv)
+    t0 = time.time()
+    ok, none = ski_child(args.dir)
+    print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} ski: {ok} resort-dates with a fair, "
+          f"{none} without, {time.time() - t0:.0f}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

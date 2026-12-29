@@ -27,7 +27,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import requests
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -223,8 +223,10 @@ class PolymarketUSClient:
         return data.get("activities") or []
 
     def incentives(self, statuses: Iterable[str] = ("active",),
-                   program_type: str = "liquidityProgram") -> List[dict]:
-        """All pages of /v1/incentives (500 per page is the server's max).
+                   program_type: str = "liquidityProgram",
+                   keep: Optional[Callable[[dict], Any]] = None) -> List[dict]:
+        """All pages of /v1/incentives (500 per page is the server's max), or
+        only the rows `keep` wants (all of them at once is 100+ MB).
         Query params MUST be snake_case -- camelCase ones are silently ignored.
         The endpoint allows 5 requests/s, so pages are spaced out."""
         out: List[dict] = []
@@ -237,7 +239,7 @@ class PolymarketUSClient:
             if token:
                 params["page_token"] = token
             data = self._get("/v1/incentives", params=params)
-            out.extend(data.get("programs") or [])
+            out.extend(p for p in data.get("programs") or [] if keep is None or keep(p))
             token = data.get("nextPageToken")
             if not token:
                 break

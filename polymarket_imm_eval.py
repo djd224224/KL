@@ -2,13 +2,18 @@
 
   python polymarket_imm_eval.py run-logs/polymarket-imm/pregame-wide/paper
   python polymarket_imm_eval.py run-logs/polymarket-imm/live --since 2026-10-04T23:15
+  python polymarket_imm_eval.py --fair-test          the fair test's days against its pass bar
 
 Rewards integrate each cycle row's est_day over the time to that market's next
 row, with gaps capped at 3x the run's median cycle so a restart isn't credited.
 Fills are marked at settlement when the market has resolved (the YES side's
 price is the payout), else at the current dust-free mid, plus the maker rebate.
-Paper fills are deliberately pessimistic (polymarket_imm.paper_filled).
+Paper fills follow our place in the queue (polymarket_imm.paper_fill); runs before
+2026-12-28 filled in full whenever a trade reached our price.
 Grouped by program: the main slice's programId from the selection log.
+
+--fair-test reads the bot's own daily rows and prints PASS, FAIL or RUNNING. The bar is
+fixed before the run, in fair-test/test.json ("pass"); its dollars are not in this repo.
 """
 from __future__ import annotations
 
@@ -18,10 +23,11 @@ import json
 import os
 import statistics
 from collections import defaultdict
-from datetime import datetime
-from typing import Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
 
 import polymarket_imm as pm
+from polymarket_fair import read_json
 from polymarket_us_client import PolymarketUSClient, PolymarketUSError
 
 
@@ -42,14 +48,12 @@ def rows(run_dir: str, name: str, since: Optional[datetime]) -> List[dict]:
     return out
 
 
-def yes_value(client: PolymarketUSClient, slug: str) -> (Optional[float], str):
+def yes_value(client: PolymarketUSClient, slug: str) -> Tuple[Optional[float], str]:
     """(YES value in dollars, 'settled'|'mid'|'none')."""
     try:
-        m = client.market(slug)
-        if m.get("status") == "MARKET_STATUS_RESOLVED":
-            for side in m.get("marketSides") or []:
-                if side.get("long"):
-                    return float(side.get("price")), "settled"
+        paid = pm.resolved_yes(client.market(slug))
+        if paid is not None:
+            return paid, "settled"
         bids, offers = pm.parse_book(client.book(slug))
         mark = pm.real_mark(bids, offers, 10.0)
         return (mark / pm.PIPS, "mid") if mark is not None else (None, "none")
@@ -57,11 +61,92 @@ def yes_value(client: PolymarketUSClient, slug: str) -> (Optional[float], str):
         return None, "none"
 
 
-def main() -> int:
+# ---------------------------------------------------------------------------
+# The fair test's pass check
+# ---------------------------------------------------------------------------
+
+BAR = {"days": 7,              # full ET days needed
+       "min_up": 0.85,         # a full day: up and allowed to quote for this much of it
+       "min_rewards": 0.0,     # $ a full day, modelled: test.json sets it
+       "max_loss_share": 0.5,  # trading loss over modelled rewards, every day counted
+       "min_fills": 50}        # fewer says nothing about trading loss
+
+
+def fair_verdict(days: List[dict], bar: dict) -> Tuple[str, List[str]]:
+    """PASS / FAIL / RUNNING and why, from the bot's `daily` rows. A day cut short is not
+    one of the full days, but its loss still counts: a crash can't hide a bad day."""
+    bar = {**BAR, **bar}
+    full = [d for d in days if (d.get("up_share") or 0) >= bar["min_up"]]
+    rewards = sum(d.get("est_rewards") or 0.0 for d in days)
+    pnl = sum(d.get("trading_pnl") or 0.0 for d in days)
+    fills = sum(d.get("fills") or 0 for d in days)
+    avg = sum(d.get("est_rewards") or 0.0 for d in full) / len(full) if full else 0.0
+    halted = [d["day"] for d in days if d.get("halted")]
+    need = [(len(full) >= bar["days"], f"full days {len(full)} of {bar['days']} ({len(days)} in all)"),
+            (fills >= bar["min_fills"], f"paper fills {fills} of {bar['min_fills']}")]
+    tests = [(avg >= bar["min_rewards"],
+              f"modelled rewards ${avg:.2f} a full day, bar ${bar['min_rewards']:.2f}"),
+             (-pnl <= bar["max_loss_share"] * rewards,
+              f"trading P&L {pnl:+.2f} against ${rewards:.2f} of modelled rewards, "
+              f"bar: lose at most {bar['max_loss_share']:.0%} of them"),
+             (not halted, "loss stop " + (f"hit on {', '.join(halted)}" if halted else "not hit"))]
+    lines = [("ok     " if ok else "short  ") + text for ok, text in need]
+    if not full:
+        tests[0] = (True, f"no full day yet to hold against the bar, ${bar['min_rewards']:.2f} a day")
+    lines += [("ok     " if ok else "MISS   ") + text for ok, text in tests]
+    if halted:
+        return "FAIL", lines
+    if not all(ok for ok, _ in need):
+        return "RUNNING", lines
+    return ("PASS" if all(ok for ok, _ in tests) else "FAIL"), lines
+
+
+def fair_test_report(cfg: pm.Config, live: bool = False, now: Optional[datetime] = None) -> str:
+    test = pm.test_json(cfg)
+    run_dir = os.path.join(cfg.status_root, cfg.name, "live" if live else "paper")
+    since = test.get("scored_from") or ""        # ET day: a rule changed mid-run restarts the count
+    days = {r["day"]: r for r in rows(run_dir, "daily", None) if r.get("day") and r["day"] >= since}
+    verdict, lines = fair_verdict([days[d] for d in sorted(days)], test.get("pass") or {})
+    out = [f"Polymarket US fair test, {'live' if live else 'paper'}: {verdict}"] + ["  " + x for x in lines]
+    if not test.get("pass"):
+        out.append("  no pass bar in test.json: its dollar bar reads as $0")
+    if days:
+        out.append(f"\n  {'day':10} {'up':>5} {'rewards':>8} {'trading':>8} {'fills':>5}  rewards by family")
+    for d, r in sorted(days.items()):
+        fams = ", ".join(f"{k} {v:.2f}" for k, v in (r.get("rewards_by_family") or {}).items())
+        out.append(f"  {d} {r.get('up_share') or 0:>5.0%} {r.get('est_rewards') or 0:>8.2f} "
+                   f"{r.get('trading_pnl') or 0:>+8.2f} {r.get('fills') or 0:>5}  {fams}"
+                   + ("  LOSS STOP" if r.get("halted") else ""))
+    st = read_json(os.path.join(run_dir, "status.json"))
+    seen = pm.parse_ts(st.get("updated_at"))
+    if seen is None:
+        out.append("  no status yet: the bot has not run")
+    else:
+        t = st.get("today") or {}
+        out.append(f"  today so far: up {t.get('up_share') or 0:.0%}, rewards {t.get('est_rewards') or 0:.2f}, "
+                   f"trading {t.get('trading_pnl') or 0:+.2f}, {t.get('fills') or 0} fills, "
+                   f"{len(st.get('markets') or [])} markets, fairs {(st.get('fairs') or {}).get('with_fair')}")
+        age = ((now or datetime.now(timezone.utc)) - seen).total_seconds() / 60
+        if age > 15:
+            out.append(f"  NOT RUNNING: the last status is {age:.0f} minutes old")
+    if not live:
+        out.append("  Rewards are modelled. Paper can't show rivals reacting to our size, and "
+                   "October's credits came in well under the model.")
+    return "\n".join(out)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir")
+    ap.add_argument("run_dir", nargs="?")
     ap.add_argument("--since", help="ISO UTC start (default: everything in the dir)")
-    args = ap.parse_args()
+    ap.add_argument("--fair-test", action="store_true", help="the fair test against its pass bar")
+    ap.add_argument("--live", action="store_true", help="with --fair-test: the live run's days")
+    args = ap.parse_args(argv)
+    if args.fair_test:
+        print(fair_test_report(pm.Config.fair_test(), args.live))
+        return 0
+    if not args.run_dir:
+        ap.error("run_dir or --fair-test")
     since = pm.parse_ts(args.since + ("" if args.since.endswith("Z") or "+" in args.since else "Z")) \
         if args.since else None
 
@@ -140,7 +225,7 @@ def main() -> int:
     print(f"{'TOTAL':44} {'':>4} {'':>6} {tot['rew']:>8.2f} {tot['fills']:>5} {'':>6} "
           f"{tot['pnl']:>8.2f} {tot['rew'] + tot['pnl']:>8.2f}")
     print("\nest rew = estimated rewards (unverified until Polymarket pays); fill P&L at "
-          "settlement where resolved, else current mid; paper fills are pessimistic.")
+          "settlement where resolved, else current mid.")
     return 0
 
 

@@ -3,14 +3,20 @@
 import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
 imm_test_sandbox.install()
 import base64
+import json
+import os
+import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives import serialization
 
+import polymarket_fair as pf
 import polymarket_imm as pm
-from polymarket_us_client import PolymarketUSClient
+from polymarket_us_client import PolymarketUSClient, PolymarketUSError
 
 C = 100   # one cent in pips
 
@@ -341,22 +347,80 @@ class TestOrders(unittest.TestCase):
         self.assertEqual(len(cancel), 1)
         self.assertEqual(len(place), 1)
 
-    def test_paper_fill_rules(self):
-        o = pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 0.0)
-        bids, offers = [(40 * C, 100.0)], [(42 * C, 100.0)]
-        self.assertFalse(pm.paper_filled(o, bids, offers, True, 40 * C))      # level still there
-        self.assertTrue(pm.paper_filled(o, bids, [(40 * C, 5.0)], False, None))  # offer at our bid
-        self.assertTrue(pm.paper_filled(o, [(39 * C, 10.0)], offers, True, 40 * C))  # level swept
-        self.assertFalse(pm.paper_filled(o, [(39 * C, 10.0)], offers, False, 40 * C))  # just cancels
-        a = pm.LiveOrder("b", "m", "ask", 42 * C, 50.0, 0.0)
-        self.assertTrue(pm.paper_filled(a, [(42 * C, 5.0)], offers, False, None))
-
     def test_intents(self):
         self.assertEqual(pm.order_intent("bid", 0, 50), "ORDER_INTENT_BUY_LONG")
         self.assertEqual(pm.order_intent("bid", -50, 50), "ORDER_INTENT_SELL_SHORT")
         self.assertEqual(pm.order_intent("ask", 0, 50), "ORDER_INTENT_BUY_SHORT")
         self.assertEqual(pm.order_intent("ask", 80, 50), "ORDER_INTENT_SELL_LONG")
         self.assertEqual(pm.side_of_order({"intent": "ORDER_INTENT_BUY_SHORT"}), "ask")
+
+
+def tape(ts, shares, dollars, last, bid=40, ask=42):
+    return pm.Tape(ts, shares, dollars, last * C, bid * C, ask * C)
+
+
+class TestPaperFills(unittest.TestCase):
+    """Paper fills keep our place in line (2026-12-28). October's rule filled the whole order
+    or none of it, and never when the level survived."""
+    BIDS, ASKS = [(40 * C, 100.0)], [(42 * C, 100.0)]
+
+    def order(self, side="bid", px=40, ahead=100.0):
+        return pm.LiveOrder("a", "m", side, px * C, 50.0, 0.0, ahead)
+
+    def fill(self, o, prev, cur, bids=None, asks=None):
+        return pm.paper_fill(o, bids or self.BIDS, asks or self.ASKS, prev, cur)
+
+    def test_the_size_ahead_trades_first(self):
+        o = self.order()
+        self.assertEqual(self.fill(o, tape(0, 0, 0, 40), tape(20, 70, 28.0, 40)), 0)    # 70 sold at 40
+        self.assertAlmostEqual(o.ahead, 30.0)
+        self.assertAlmostEqual(self.fill(o, tape(20, 70, 28.0, 40), tape(40, 120, 48.0, 40)), 20.0)
+        self.assertEqual(o.ahead, 0.0)
+
+    def test_cancels_ahead_move_us_up(self):
+        o = self.order()
+        self.fill(o, tape(0, 0, 0, 40), tape(20, 0, 0, 40), bids=[(40 * C, 15.0)])
+        self.assertEqual(o.ahead, 15.0)
+
+    def test_buys_do_not_fill_a_bid(self):
+        o = self.order(ahead=0.0)
+        self.assertEqual(self.fill(o, tape(0, 0, 0, 42), tape(20, 80, 80 * 0.42, 42)), 0)
+        a = self.order("ask", 42, ahead=0.0)
+        self.assertAlmostEqual(self.fill(a, tape(0, 0, 0, 42), tape(20, 30, 30 * 0.42, 42)), 30.0)
+
+    def test_a_mix_is_split_by_its_average_price(self):
+        o = self.order(ahead=0.0)                        # 40 sold at 40, 40 bought at 42: average 41
+        self.assertAlmostEqual(self.fill(o, tape(0, 0, 0, 42), tape(20, 80, 80 * 0.41, 42)), 40.0)
+
+    def test_a_trade_through_our_price_fills_all(self):
+        o = self.order()
+        self.assertEqual(self.fill(o, tape(0, 0, 0, 40), tape(20, 5, 5 * 0.39, 39)), 50.0)
+        a = self.order("ask", 42)
+        self.assertEqual(self.fill(a, tape(0, 0, 0, 42), tape(20, 5, 5 * 0.43, 43)), 50.0)
+
+    def test_the_other_side_at_our_price_fills_all(self):
+        self.assertEqual(self.fill(self.order(), None, tape(0, 0, 0, 40), asks=[(40 * C, 5.0)]), 50.0)
+        self.assertEqual(self.fill(self.order("ask", 42), None, tape(0, 0, 0, 40), bids=[(42 * C, 5.0)]), 50.0)
+
+    def test_cancels_alone_never_fill(self):
+        o = self.order(ahead=0.0)
+        self.assertEqual(self.fill(o, tape(0, 9, 3.6, 40), tape(20, 9, 3.6, 40), bids=[(39 * C, 10.0)]), 0)
+
+    def test_without_dollars_the_last_price_decides(self):
+        prev, cur = pm.Tape(0, 0, None, 40 * C, 40 * C, 42 * C), pm.Tape(20, 30, None, 40 * C, 40 * C, 42 * C)
+        self.assertEqual(self.fill(self.order(ahead=0.0), prev, cur), 30.0)
+        self.assertEqual(self.fill(self.order("ask", 42, 0.0), prev, cur), 0.0)
+
+    def test_an_old_read_says_nothing(self):
+        o = self.order(ahead=0.0)
+        self.assertEqual(self.fill(o, tape(0, 0, 0, 40), tape(5000, 900, 360.0, 40)), 0)
+
+    def test_read_tape(self):
+        md = {"stats": {"sharesTraded": "120", "notionalTraded": {"value": "48.5"},
+                        "lastTradePx": {"value": "0.40"}}}
+        self.assertEqual(pm.read_tape(md, self.BIDS, self.ASKS, 7.0),
+                         pm.Tape(7.0, 120.0, 48.5, 40 * C, 40 * C, 42 * C))
+        self.assertIsNone(pm.read_tape({}, [], [], 7.0).notional)
 
 
 class TestPosition(unittest.TestCase):
@@ -373,6 +437,21 @@ class TestPosition(unittest.TestCase):
         self.assertEqual(p.avg, 45 * C)
         self.assertAlmostEqual(p.realized, rebates + 4.0 + pm.MAKER_REBATE_THETA * 150 * 0.45 * 0.55)
         self.assertAlmostEqual(p.mtm(44 * C), 0.5)
+
+    def test_settlement(self):
+        p = pm.Position(50.0, 40.0 * C, 1.0)
+        p.settle(1.0)
+        self.assertEqual((p.pos, p.avg), (0.0, 0.0))
+        self.assertAlmostEqual(p.realized, 1.0 + 50 * 0.60)
+        p = pm.Position(-50.0, 40.0 * C, 0.0)
+        p.settle(1.0)
+        self.assertAlmostEqual(p.realized, -30.0)
+
+    def test_resolved_yes(self):
+        m = {"status": "MARKET_STATUS_RESOLVED", "marketSides": [{"long": False, "price": "1"},
+                                                                 {"long": True, "price": "0"}]}
+        self.assertEqual(pm.resolved_yes(m), 0.0)
+        self.assertIsNone(pm.resolved_yes({**m, "status": "MARKET_STATUS_ACTIVE"}))
 
 
 class _FakeClient:
@@ -449,6 +528,303 @@ class TestDeposits(unittest.TestCase):
             json.dump({"day": bot._et_day(), "anchor": 300.0, "ts": "2026-10-04T22:05:00+00:00"}, f)
         bot.update_equity()
         self.assertAlmostEqual(bot.day_pnl(), 985.0 - 300.0 - 700)
+
+
+def fair(p, band=0.03, event="E"):
+    return pf.Fair(p, band, "twin", event, time.time())
+
+
+class TestFairQuotes(unittest.TestCase):
+    BIDS = [(40 * C, 900.0), (39 * C, 900.0), (38 * C, 900.0)]
+    ASKS = [(43 * C, 900.0), (44 * C, 900.0), (45 * C, 900.0)]
+
+    def quotes(self, f, **kw):
+        c = cfg(fair_gate=True, levels=((0, 50.0),), **kw)
+        q = pm.build_quotes(self.BIDS, self.ASKS, C, 1.0, c.levels, 1500, 0.0, c, fair=f)
+        return {x.side: x.price // C for x in q}
+
+    def test_no_fair_no_quote(self):
+        self.assertEqual(self.quotes(None), {})
+
+    def test_a_fair_inside_the_book_joins_both_sides(self):
+        self.assertEqual(self.quotes(fair(0.415)), {"bid": 40, "ask": 43})
+
+    def test_a_book_far_from_the_fair_is_left_alone(self):
+        self.assertEqual(self.quotes(fair(0.45)), {})             # middle 41.5, band 3c
+        self.assertEqual(self.quotes(fair(0.45, band=0.04)), {"bid": 40})
+
+    def test_no_bid_above_the_fair_and_no_ask_below_it(self):
+        self.assertEqual(self.quotes(fair(0.395)), {"bid": 39, "ask": 43})      # one tick back
+        self.assertEqual(self.quotes(fair(0.385)), {"ask": 43})                 # two is too far
+        self.assertEqual(self.quotes(fair(0.435)), {"bid": 40, "ask": 44})
+        self.assertEqual(pm.fair_side("bid", 40 * C, C, 0.385, 2), 38 * C)
+        self.assertEqual(pm.fair_side("bid", 40 * C, C, 0.40, 1), 40 * C)       # at the fair is fine
+
+    def test_octobers_bot_ignores_fairs(self):
+        c = cfg(levels=((0, 50.0),))
+        q = pm.build_quotes(self.BIDS, self.ASKS, C, 1.0, c.levels, 1500, 0.0, c, fair=fair(0.9))
+        self.assertEqual(len(q), 2)
+
+
+DEM, REP = "ewc-usp-party-2028-11-07-dem", "ewc-usp-party-2028-11-07-rep"
+FED = "rdc-usfed-fomc-2098-01-27-"
+
+
+class _Fairs:
+    """A FairBook with the answers written in."""
+    def __init__(self, p):
+        self.p, self.ski_passes, self.titles, self.passes = dict(p), 0, {}, 0
+
+    def get(self, slug, now=None):
+        return fair(self.p[slug]) if slug in self.p else None
+
+    def set_markets(self, titles):
+        self.titles = dict(titles)
+
+    def refresh_twins(self):
+        self.passes += 1
+
+    def tick(self, own=dict):
+        self.own = own()
+
+    def summary(self):
+        return {"with_fair": {"twin": len(self.p)}, "without": {}}
+
+    def stop(self):
+        pass
+
+
+class _Exchange:
+    """A paper exchange: every market has the same 40/42 book unless told otherwise."""
+    def __init__(self, slugs, question=None):
+        self.rows = [{"marketSlug": s, "category": "POL", "timePeriods": [{
+            "programId": "p", "period": "daily_event", "programType": "liquidityProgram", "status": "active",
+            "rewardPool": 100.0, "targetSize": 1000, "discountFactor": 0.3}]} for s in slugs]
+        self.question = question or {}
+        self.books, self.markets, self.fail = {}, {}, None
+        self.reads = []
+
+    def incentives(self, keep=None):
+        return [r for r in self.rows if keep is None or keep(r)]
+
+    def market(self, slug):
+        return self.markets.get(slug) or {
+            "orderPriceMinTickSize": "0.01", "minimumTradeQty": "1",
+            "question": self.question.get(slug, slug), "title": "Someone " + slug[-3:]}
+
+    def book(self, slug):
+        self.reads.append(slug)
+        if self.fail:
+            raise PolymarketUSError(self.fail, "down", "GET", slug)
+        return self.books.get(slug) or book(40, 42)
+
+
+def book(bid, ask, shares=0, dollars=0.0, last=None, state="MARKET_STATE_OPEN"):
+    md = {"state": state, "bids": [{"px": {"value": f"{(bid - i) / 100:.2f}"}, "qty": "900"} for i in range(3)],
+          "offers": [{"px": {"value": f"{(ask + i) / 100:.2f}"}, "qty": "900"} for i in range(3)],
+          "stats": {"sharesTraded": str(shares), "notionalTraded": {"value": str(dollars)}}}
+    if last is not None:
+        md["stats"]["lastTradePx"] = {"value": f"{last / 100:.2f}"}
+    return md
+
+
+class TestFairRun(unittest.TestCase):
+    """The fair test's bot against a fake exchange, one cycle at a time."""
+
+    def setUp(self):
+        quiet = mock.patch.object(pm, "log")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def bot(self, slugs, p=None, root=None, question=None, **kw):
+        c = cfg(status_root=root or tempfile.mkdtemp(), name="fair-test", fair_gate=True, keep_state=True,
+                levels=((0, 50.0),), max_per_event=12, max_markets=100, budget=1000.0, daily_loss=50.0,
+                min_period_income=0.0, book_threads=4, row_s=300.0, **kw)
+        self.x = _Exchange(slugs, question)
+        self.f = _Fairs(p if p is not None else {s: 0.41 for s in slugs})
+        return pm.PolymarketIMM(c, live=False, client=self.x, fairs=self.f)
+
+    def rows(self, bot, name):
+        out = []
+        for f in sorted(os.listdir(bot.dir)):
+            if f.startswith(name + "_"):
+                with open(os.path.join(bot.dir, f), encoding="utf-8") as fh:
+                    out += [json.loads(x) for x in fh]
+        return out
+
+    def test_only_markets_with_a_fair_are_read_and_quoted(self):
+        other = "cbbc-duke-unc"
+        bot = self.bot([DEM, REP, other], {DEM: 0.41, other: 0.41})
+        bot.cycle()
+        self.assertEqual(list(bot.selected), [DEM])
+        self.assertEqual(set(self.x.reads), {DEM})
+        self.assertEqual(set(self.f.titles), {DEM, REP})           # both are worth a fair
+        self.assertEqual({(o.side, o.price) for o in bot.orders.values()}, {("bid", 40 * C), ("ask", 42 * C)})
+        self.assertEqual({o.ahead for o in bot.orders.values()}, {900.0})
+        self.assertTrue(bot.dir.endswith(os.path.join("fair-test", "paper")))
+        # the fair goes away: so do the orders
+        del self.f.p[DEM]
+        bot.cycle()
+        self.assertEqual(bot.orders, {})
+
+    def test_the_pool_is_split_over_the_markets_sharing_a_question(self):
+        slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
+        bot = self.bot(slugs, question={slugs[0]: "a", slugs[1]: "a", slugs[2]: "b"})
+        bot.cycle()
+        n = {s: bot.universe[s].slices[0].group_n for s in slugs}
+        self.assertEqual(n, {slugs[0]: 2, slugs[1]: 2, slugs[2]: 1})
+
+    def test_group_caps_count_what_is_held_too(self):
+        slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
+        # each market reserves $29 (50 asks at 42c)
+        bot = self.bot(slugs, group_caps={"release": 60.0})
+        self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
+        bot = self.bot(slugs, group_caps={"release": 60.0})
+        bot.positions[FED + "hike50"] = pm.Position(100.0, 35.0 * C)
+        self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 0)
+        bot = self.bot(slugs, group_caps={"person": 10.0})
+        self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 3)
+
+    def test_a_new_ski_pass_reranks(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.cycle()
+        self.assertIsNone(bot._refresher)
+        self.f.ski_passes = 1
+        bot.cycle()
+        self.assertIsNotNone(bot._refresher)
+        bot._refresher.join(10)
+        bot.cycle()
+        self.assertEqual(list(bot.selected), [DEM])
+
+    def test_partial_fill_then_restart(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        for o in bot.orders.values():
+            o.ahead = 0.0
+        self.x.books[DEM] = book(40, 42, shares=20, dollars=8.0, last=40)
+        bot.cycle()
+        self.assertEqual(bot.positions[DEM].pos, 20.0)
+        self.assertEqual([f["qty"] for f in self.rows(bot, "fills")], [20.0])
+        self.assertEqual(bot.day_fills, 1)
+        again = self.bot([DEM], root=bot.cfg.status_root)
+        self.assertEqual((again.positions[DEM].pos, again.day_fills, again.marks[DEM]), (20.0, 1, 41 * C))
+        self.assertEqual(again.info_cache[DEM].question, DEM)
+        again.cycle()
+        bot.update_equity()
+        self.assertAlmostEqual(again.day_pnl(), bot.day_pnl(), places=6)       # no new day anchor
+
+    def test_a_restart_after_midnight_still_writes_the_day(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.accrued_day, bot.day, bot.equity_anchor = 12.5, "2026-12-29", bot.equity + 4.0
+        bot.fam_accrued = {"elections": 12.5}
+        bot._save_state()
+        again = self.bot([DEM], root=bot.cfg.status_root)
+        again.cycle()
+        row, = self.rows(again, "daily")
+        self.assertEqual((row["day"], row["est_rewards"], row["trading_pnl"]), ("2026-12-29", 12.5, -4.0))
+        self.assertEqual(row["rewards_by_family"], {"elections": 12.5})
+        self.assertLess(again.accrued_day, 1.0)
+        self.assertEqual(again.day, again._et_day())
+
+    def test_what_we_hold_is_marked_and_settled(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.positions[REP] = pm.Position(50.0, 40.0 * C)
+        self.x.books[REP] = book(30, 32)
+        bot._held_ts = 0
+        bot.cycle()
+        self.assertEqual(bot.marks[REP], 31 * C)
+        self.x.books[REP] = book(30, 32, state="MARKET_STATE_CLOSED")
+        self.x.markets[REP] = {"status": "MARKET_STATUS_RESOLVED", "marketSides": [{"long": True, "price": "1"}]}
+        bot._held_ts = 0
+        bot.cycle()
+        self.assertEqual((bot.positions[REP].pos, bot.positions[REP].realized), (0.0, 30.0))
+        self.assertEqual(self.rows(bot, "settled")[0]["yes"], 1.0)
+
+    def test_the_loss_stop_marks_the_day(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.positions[DEM] = pm.Position(400.0, 60.0 * C)
+        bot.cycle()
+        self.assertTrue(bot.day_halted)
+        self.assertEqual(bot.orders, {})
+        self.assertTrue(bot.day_row()["halted"])
+        self.x.books[DEM] = book(20, 22)               # still marked while it sits out
+        bot._held_ts = 0
+        bot.cycle()
+        self.assertEqual(bot.marks[DEM], 21 * C)
+
+    def test_maintenance_is_not_uptime(self):
+        bot = self.bot([DEM])
+        bot.last_cycle_ts -= 10
+        bot.cycle()
+        up = bot.up_s
+        self.assertGreater(up, 9.0)
+        self.x.fail = 503
+        bot.last_cycle_ts -= 10
+        with self.assertRaises(PolymarketUSError):
+            bot.cycle()
+        self.assertEqual(bot.up_s, up)
+
+    def test_rows_are_averaged(self):
+        bot = self.bot([DEM])
+        self.assertIsNone(bot._cycle_row(DEM, 1.0, 20.0, 1000.0))
+        self.assertIsNone(bot._cycle_row(DEM, 1.0, 20.0, 1020.0))
+        self.assertAlmostEqual(bot._cycle_row(DEM, 4.0, 20.0, 1300.0), 2.0)
+        bot.cfg.row_s = 0.0
+        self.assertEqual(bot._cycle_row(DEM, 4.0, 20.0, 1301.0), 4.0)
+
+    def test_day_row_length(self):
+        bot = self.bot([DEM])
+        for day, hours in (("2026-12-29", 24), ("2027-03-14", 23), ("2027-11-07", 25)):
+            bot.day, bot.up_s = day, hours * 3600.0 / 2
+            self.assertEqual(bot.day_row()["up_share"], 0.5)
+
+
+class TestFairTestProfile(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        env = mock.patch.dict(os.environ, {"PMIMM_STATUS_DIR": self.root})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def write(self, **kw):
+        os.makedirs(os.path.join(self.root, "fair-test"), exist_ok=True)
+        pf.write_json(os.path.join(self.root, "fair-test", "test.json"), kw)
+
+    def test_dollars_come_from_the_private_file(self):
+        c = pm.Config.fair_test()
+        self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
+        self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, max_markets=9)
+        c = pm.Config.fair_test()
+        self.assertEqual((c.budget, c.daily_loss, c.group_caps), (700.0, 20.0, {"resort": 60.0}))
+        self.assertEqual(c.max_markets, 100)            # only the dollars
+
+    def test_live_needs_jacks_word_in_the_file(self):
+        self.write(budget=700)
+        with mock.patch.object(pm, "PolymarketIMM", side_effect=AssertionError("no bot")), \
+                mock.patch("builtins.print"):
+            self.assertEqual(pm.main(["--fair-test", "--live", "--once"]), 2)
+
+    def test_one_process_at_a_time(self):
+        paper = os.path.join(self.root, "fair-test", "paper")
+        lock, _ = pm.imm_single_instance.acquire(paper, "pmfair", "first", wait=0.0)
+        self.addCleanup(lock.release)
+        with mock.patch.object(pm, "PolymarketIMM", side_effect=AssertionError("no bot")), \
+                mock.patch("builtins.print"):
+            self.assertEqual(pm.main(["--fair-test", "--once"]), 0)
+
+
+class TestIncentivePages(unittest.TestCase):
+    def test_keep_filters_page_by_page(self):
+        c = PolymarketUSClient.__new__(PolymarketUSClient)
+        pages = [{"programs": [{"marketSlug": "a"}, {"marketSlug": "b"}], "nextPageToken": "x"},
+                 {"programs": [{"marketSlug": "a"}]}]
+        with mock.patch.object(PolymarketUSClient, "_get", side_effect=lambda *a, **k: pages.pop(0)),                 mock.patch("time.sleep"):
+            rows = c.incentives(keep=lambda p: p["marketSlug"] == "a")
+        self.assertEqual(rows, [{"marketSlug": "a"}] * 2)
 
 
 class TestClientSigning(unittest.TestCase):

@@ -3,12 +3,22 @@
 The Kalshi IMM's strategy (INCENTIVE_MM_STRATEGY.md) pointed at Polymarket US's
 Liquidity Incentive Program. Built 2026-10-04. **Paper by default; live is Jack's call.**
 
+Two runs so far:
+- **October 2026 pilot (live, 10/04 to 10/18).** Joined whatever touch it found, with no
+  opinion of its own. The credits came in well under the model, and the fills cost about as
+  much as they paid. It ended without a clean stop: its last status still listed resting orders.
+- **The fair test (paper, from 2026-12-28).** Quotes only where something outside Polymarket
+  is watching the market: Kalshi's book, or the weather. See "The fair test" below.
+
 | File | What |
 |---|---|
 | `polymarket_us_client.py` | Signed REST client (Ed25519). Reads go to the signed host: the public gateway is Cloudflare-throttled (429 after ~5 requests). |
 | `polymarket_imm.py` | The bot: universe, scoring, selection, quoting, paper fills, risk, logs. |
-| `test_polymarket_imm.py` | `python -m unittest test_polymarket_imm`. Covers the docs' worked scoring examples, Max Spread, quoting, diffing, paper fills, P&L, signing. |
-| `run_polymarket_imm.ps1` | Restart-forever launcher (`-Live` for real orders). Not registered as a task. |
+| `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
+| `polymarket_imm_eval.py` | Scores a run by program. `--fair-test` prints the test's days against its pass bar. |
+| `test_polymarket_imm.py`, `test_polymarket_fair.py`, `test_polymarket_imm_eval.py` | `python -m unittest <name>`. Scoring examples from the docs, Max Spread, quoting, paper fills, P&L, signing; which market gets which fair and when it goes away; the pass check. |
+| `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
+| `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test": the paper run, at logon plus a 15-minute watchdog. |
 
 Credentials: `%USERPROFILE%\.polymarket_us\credentials.json` (`key_id`, `secret_key`),
 or the `POLYMARKET_US_KEY_ID` / `POLYMARKET_US_SECRET_KEY` env vars. **Never in this
@@ -25,6 +35,9 @@ python polymarket_imm.py --preflight   # validate the orders --live would send (
 python polymarket_imm.py --live        # REAL orders (--budget / --max-markets / --periods override env)
 python polymarket_imm.py --cancel-all  # cancel every open order the bot journaled
 python polymarket_imm.py --earnings 7  # rewards Polymarket actually credited
+python polymarket_imm.py --fair-test           # the fair test, paper (the task runs this)
+python polymarket_imm.py --fair-test --scan    # what it would quote now
+python polymarket_imm_eval.py --fair-test      # PASS / FAIL / RUNNING, day by day
 ```
 
 Logs: `run-logs\polymarket-imm\{paper,live}\`. Files there:
@@ -46,13 +59,13 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - Each qualifying side normalizes to 1.0. One-sided quotes are allowed.
 - This is Kalshi's **pre-2026-07-30** rule: there's no target/5 reference price and no both-sides requirement.
 
-**Max Spread** (optional; no live program used it as of 9/15).
+**Max Spread** (optional; by 12/28 every daily program on politics, the Fed, CPI, GDP and payrolls had one, 4.5c; ski snowfall had none).
 - Both sides must reach the target, and each side's size-adjusted price (where its walk lands) must be within maxSpread of the two prices' midpoint.
 - Otherwise nobody is paid for that second.
 
 **Pools.** `rewardPool` is per time period and **shared across the program's markets for an event**.
-- The bot splits it evenly over the event's markets in the program. It groups an event by the slug through its date (`event_key`).
-- That's conservative if non-qualifying markets don't dilute the pool. **Not verified until a real payout.**
+- The bot splits it evenly over the event's markets in the program. By default it groups an event by the slug through its date (`event_key`); the fair test groups by the market's `question` text (`pool_key`), which is what October's payouts followed: markets sharing one question across deadlines shared one pool (3-37% of the split assumed), single-date questions paid 75-100% of it.
+- That ski resort-dates each have a pool of their own is **inferred from the same rule, not yet paid out**.
 
 **Periods.**
 
@@ -63,7 +76,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 | `live` | start → settlement (**off by default**) |
 | `daily_event` | midnight–midnight ET |
 
-**Payout.** Calculated within 5 business days after the period ends, then credited within 2 business days. Amounts under $1 are forfeited. `--earnings` reads the ledger.
+**Payout.** Calculated within 5 business days after the period ends, then credited within 2 business days. A day's total under $1 is forfeited; the minimum is not per market. `--earnings` reads the ledger.
 
 **Fees.** Takers pay 0.0695·C·p(1−p). Makers get a 0.0125·C·p(1−p) rebate on each fill.
 
@@ -100,7 +113,36 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 **The reward estimate.** Our share is computed from the live book with our quotes overlaid:
 `(bid share + ask share) / 2 × the market's pool slice`.
 
-**Paper fills.** These are pessimistic: an order counts as filled when the other side reaches its price, or when trades print through it and its level vanishes. Fills are a pure cost in this strategy, so it's better to overcount them.
+**Paper fills** (`paper_fill`). An order joins the back of the queue at its price. It fills in full when the other side reaches its price, and otherwise by the size that traded at its price beyond what stood ahead of it. After a gap in the readings (15 minutes) nothing is guessed from volume. October's paper runs filled an order whole on any print through it.
+
+## The fair test
+
+`--fair-test` is the same bot with one more rule: **no fair value, no quote.**
+
+**Where a fair comes from** (`polymarket_fair.py`):
+- **ski**: season snowfall by resort and date, priced by `resort_snow_fair.py` (gauge history, forecast, the last wet hour). A child process writes a pass every 20 minutes. **Its level is Polymarket's own middle** at the first dry read, followed over about a day; gauge reports and the forecast move it from there. It catches weather, not a book that was wrong from the start, and it has no fill record yet (Kalshi's resort markets never filled us). No fair while it snows or rains there and for an hour after, when the morning gauge report is late, or in the last 3 days before the date.
+- **twin**: Kalshi's middle where Kalshi lists the same question (2028 nominees and president, three state primaries, France, the Fed, CPI, GDP, payrolls), read every minute, only while Kalshi's book is 3c wide or less with 10+ contracts on both sides. A name that does not match exactly is not quoted. The president markets differ in rules: Polymarket pays on winning the election, Kalshi on who is inaugurated.
+- Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
+
+**What the fair does:**
+- The book's middle must sit within 4c (ski) or 3c (twin) of the fair, or nobody quotes it.
+- A bid never sits above the fair and an ask never below it. A side may step one tick back to respect that; further back, it is left out.
+- October's last-trade anchor is off: the fair is the better outside opinion.
+
+**What limits it:** 50 contracts a side, 100 net per market, a dollar budget, a daily loss stop, and dollar caps per shared bet (a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release). The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
+
+**Kept across restarts:** positions, accruals, the day's totals (`state.json`) and market names (`markets.json`). One process at a time.
+
+**The pass bar**, fixed before the run in the same `test.json` (`pass`), read by `polymarket_imm_eval.py --fair-test`:
+- 7 full ET days (up and allowed to quote 85% of the day) and at least 50 paper fills;
+- modelled rewards a full day at or above the dollar bar;
+- trading loss, marked to market, at most half of modelled rewards, every day counted;
+- the daily loss stop never hit.
+- If a rule changes mid-run, set `scored_from` to the first ET day under the new rule.
+
+A pass opens the question of real money; it does not start it. Real orders need Jack's go, the deposit, and `"live": true` in `test.json`; without that line `--fair-test --live` refuses. Paper cannot show rivals reacting to our size, or how much of the model Polymarket credits.
+
+**Left out on purpose:** the weather bot (`polymarket_wx.py`) stays untracked, because a key sits in its source.
 
 ## Go-live checklist
 
@@ -110,10 +152,10 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 4. **First live minutes:**
    - Watch `orders_*` for rejects. The GTD format, intents and post-only crosses are unverified, because Retail has no sandbox.
    - Confirm a resting order shows on the app.
-5. **Thursdays 6–8am ET** is maintenance. The exchange cancels every order and returns 503. The bot clears its book, retries each minute and re-quotes when the exchange is back.
+5. **Thursdays 6–8am ET** is maintenance. The exchange cancels every order and returns 503. The bot clears its book, retries each minute and re-quotes when the exchange is back. It does not count as time up.
 
 ## Known gaps / unverified
-- **Pool split** across an event's markets: even split assumed (see above).
+- **Pool split** across an event's markets: even split assumed, by `question` in the fair test (see above).
 - **Ask-side orders** use `BUY_SHORT` at the YES price (or `SELL_LONG` when long), and bid-side orders use `BUY_LONG` (or `SELL_SHORT`). Netting of YES vs NO inventory is assumed from the docs ("NO is synthetic").
 - **Live fill detection** uses net-position deltas (the trade activity record has no side field), and the fill price is assumed to be our resting price.
 - **Order books are polled over REST**, not streamed. The WebSocket market channel (100 markets/subscription) would cut latency.

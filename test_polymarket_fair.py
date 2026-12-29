@@ -1,0 +1,313 @@
+"""Unit tests for polymarket_fair.py (every read is a fake)
+-- run: python -m unittest test_polymarket_fair"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+import polymarket_fair as pf
+import polymarket_imm as pm
+from polymarket_us_client import PolymarketUSError
+
+MON = datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc)      # a Monday evening in New York
+SKI = "skistc-vail-2027-01-15-100in"
+
+
+def kalshi(ticker, bid, ask, size=500, status="active", **kw):
+    return {"ticker": ticker, "status": status, "yes_bid_dollars": str(bid), "yes_ask_dollars": str(ask),
+            "yes_bid_size_fp": str(size), "yes_ask_size_fp": str(size), **kw}
+
+
+class TestSlugs(unittest.TestCase):
+    def test_every_twin_shape(self):
+        for slug, event, how, key in [
+            ("enwc-uspres-nom-dem-2028-jonoss", "KXPRESNOMD-28", "name", None),
+            ("enwc-uspres-nom-rep-2028-jdvan", "KXPRESNOMR-28", "name", None),
+            ("ewc-usp-2028-11-07-jdvan", "KXPRESPERSON-28", "name", None),
+            ("ewc-pres-fra-2027-04-11-jorbar", "KXFRENCHPRES-27", "name", None),
+            ("ewc-usp-party-2028-11-07-dem", "KXPRESPARTY-2028", "ticker", "D"),
+            ("pvwc-uspp-sc-2028-01-22-dem-jonoss", "KXDPRESPRIMARY-28SC", "name", None),
+            ("pvwc-uspp-sc-2028-01-22-rep-jdvan", "KXRPRESPRIMARY-28SC", "name", None),
+            ("pvwc-uspp-ia-2028-11-07-rep-jdvan", "KXRPRESPRIMARY-28IA", "name", None),
+            ("pvwc-uspp-nv-2028-02-01-dem-jonoss", "KXDPRESPRIMARY-28NV", "name", None),
+            ("rdc-usfed-fomc-2027-01-27-cut50", "KXFEDDECISION-27JAN", "ticker", "C26"),
+            ("rdc-usfed-fomc-2027-03-17-nochng", "KXFEDDECISION-27MAR", "ticker", "H0"),
+            ("cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct", "KXCPI-26DEC", "strike", 0.2),
+            ("cpic-uscpi-dec-mom-2027-01-13-gtneg0pt1pct", "KXCPI-26DEC", "strike", -0.1),
+            ("cpic-uscpicore-dec-yoy-2027-01-13-gt2pt9pct", "KXCPICOREYOY-26DEC", "strike", 2.9),
+            ("cpic-uscpi-jan-yoy-2027-02-10-gt3pt0pct", "KXCPIYOY-27JAN", "strike", 3.0),
+            ("gdpc-us-saa-q4-2027-01-28-gt1pt0", "KXGDP-27JAN28", "strike", 1.0),
+            ("nfpc-usnfp-sa-december-2027-01-08-gt25k", "KXPAYROLLS-26DEC", "strike", 25000.0),
+            ("nfpc-usnfp-sa-december-2027-01-08-gt0", "KXPAYROLLS-26DEC", "strike", 0.0),
+        ]:
+            with self.subTest(slug):
+                tw = pf.twin_of(slug)
+                self.assertEqual((tw.event, tw.how), (event, how))
+                self.assertEqual(tw.key, key)
+                self.assertEqual(pf.covers(slug), "twin")
+
+    def test_shapes_without_a_checked_twin_are_not_covered(self):
+        for slug in ("rvcus-fedfnds-ondt-2027", "pvwc-usp-tx-2028-11-07-dem", "gdpc-us-ann-2026-gt2pt0",
+                     "tc-temp-nychigh-2026-12-29-gt40", "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
+            self.assertIsNone(pf.covers(slug), slug)
+        self.assertEqual(pf.covers(SKI), "ski")
+
+    def test_families(self):
+        self.assertEqual(pf.family(SKI), "ski")
+        self.assertEqual(pf.family("rdc-usfed-fomc-2027-01-27-cut50"), "macro")
+        self.assertEqual(pf.family("ewc-usp-party-2028-11-07-dem"), "elections")
+        self.assertEqual(pf.family("cbbc-duke-unc"), "other")
+
+    def test_names(self):
+        self.assertEqual(pf.norm_name("Donald J. Trump"), pf.norm_name("Donald Trump"))
+        self.assertNotEqual(pf.norm_name("Donald Trump Jr."), pf.norm_name("Donald Trump"))
+        self.assertNotEqual(pf.norm_name("J.D. Vance"), pf.norm_name("J.B. Vance"))
+        self.assertEqual(pf.norm_name("Éric Zemmour"), "eric zemmour")
+
+    def test_groups(self):
+        self.assertEqual(pf.groups(SKI), ["resort:vail", "region:colorado"])
+        self.assertEqual(pf.groups("skistc-snowbird-2027-01-31-200in")[1], "region:utah")
+        self.assertEqual(pf.groups("skistc-mount-snow-2027-01-15-60in"), ["resort:mount-snow", "region:east"])
+        self.assertEqual(pf.groups("rdc-usfed-fomc-2027-01-27-cut50"), ["release:2027-01-27"])
+        # one person is one bet, whichever office
+        self.assertEqual(pf.groups("ewc-usp-2028-11-07-jdvan", "J.D. Vance"),
+                         pf.groups("enwc-uspres-nom-rep-2028-jdvan", "JD Vance"))
+
+
+class TestClock(unittest.TestCase):
+    def test_ski_leaves_before_its_date(self):
+        self.assertIsNone(pf.standing_aside("skistc-vail-2026-12-31-60in", MON))
+        self.assertIn("2 days", pf.standing_aside("skistc-vail-2026-12-31-60in", MON + timedelta(days=1)))
+
+    def test_a_release_day_is_out_from_midnight(self):
+        slug = "cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct"
+        self.assertIsNone(pf.standing_aside(slug, datetime(2027, 1, 13, 4, 59, tzinfo=timezone.utc)))
+        self.assertIn("today", pf.standing_aside(slug, datetime(2027, 1, 13, 5, 1, tzinfo=timezone.utc)))
+        self.assertIn("passed", pf.standing_aside(slug, datetime(2027, 1, 15, tzinfo=timezone.utc)))
+
+    def test_kalshis_closure_stops_twins_only(self):
+        thu = datetime(2026, 12, 31, 9, 0, tzinfo=timezone.utc)         # Thursday 04:00 ET
+        self.assertIn("closure", pf.standing_aside("ewc-usp-party-2028-11-07-dem", thu))
+        self.assertIsNone(pf.standing_aside(SKI, thu))
+        self.assertIsNone(pf.standing_aside("ewc-usp-party-2028-11-07-dem", thu + timedelta(hours=2)))
+
+
+class TestTwins(unittest.TestCase):
+    def test_the_book_has_to_be_tight_and_two_sided(self):
+        self.assertAlmostEqual(pf.kalshi_mid(kalshi("A", 0.40, 0.42))[0], 0.41)
+        for m, why in [(kalshi("A", 0.40, 0.45), "wide"), (kalshi("A", 0, 0.03), "one-sided"),
+                       (kalshi("A", 0.40, 0.41, size=3), "thin"),
+                       (kalshi("A", 0.40, 0.41, status="finalized"), "finalized")]:
+            p, reason = pf.kalshi_mid(m)
+            self.assertIsNone(p)
+            self.assertIn(why, reason)
+
+    def test_two_matches_are_no_match(self):
+        tw = pf.Twin("KXPRESNOMR-28", "name", None)
+        trump = kalshi("KXPRESNOMR-28-DJT", 0.05, 0.06, yes_sub_title="Donald J. Trump")
+        jr = kalshi("KXPRESNOMR-28-DJTJR", 0.03, 0.04, yes_sub_title="Donald Trump Jr.")
+        self.assertIs(pf.find_twin(tw, "Donald Trump", [trump, jr]), trump)
+        self.assertIs(pf.find_twin(tw, "Donald Trump Jr", [trump, jr]), jr)
+        self.assertIsNone(pf.find_twin(tw, "Donald Trump", [trump, dict(trump)]))
+        self.assertIsNone(pf.find_twin(tw, "", [trump, kalshi("X", 0.1, 0.2, yes_sub_title="")]))
+
+    def test_strike_has_to_be_strictly_above(self):
+        tw = pf.twin_of("cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct")
+        up = kalshi("KXCPI-26DEC-T0.2", 0.4, 0.41, strike_type="greater", floor_strike=0.2)
+        ge = kalshi("KXCPI-26DEC-B0.2", 0.4, 0.41, strike_type="greater_or_equal", floor_strike=0.2)
+        self.assertIs(pf.find_twin(tw, "", [ge, up]), up)
+        self.assertIsNone(pf.find_twin(tw, "", [ge]))
+
+    def test_one_read_per_event_and_a_failed_read_says_nothing(self):
+        calls = []
+
+        def get(path, params):
+            calls.append(params["event_ticker"])
+            if params["event_ticker"] == "KXPRESPARTY-2028":
+                raise OSError("down")
+            return {"markets": [kalshi("KXFEDDECISION-27JAN-H0", 0.90, 0.92),
+                                kalshi("KXFEDDECISION-27JAN-C25", 0.05, 0.12)]}
+        fairs, why = pf.twin_fairs({
+            "rdc-usfed-fomc-2027-01-27-nochng": "", "rdc-usfed-fomc-2027-01-27-cut25": "",
+            "rdc-usfed-fomc-2027-01-27-hike50": "", "ewc-usp-party-2028-11-07-dem": ""}, 1000.0, get)
+        self.assertEqual(sorted(calls), ["KXFEDDECISION-27JAN", "KXPRESPARTY-2028"])
+        self.assertEqual(list(fairs), ["rdc-usfed-fomc-2027-01-27-nochng"])
+        self.assertAlmostEqual(fairs["rdc-usfed-fomc-2027-01-27-nochng"].p, 0.91)
+        self.assertEqual(sorted(why), ["rdc-usfed-fomc-2027-01-27-cut25", "rdc-usfed-fomc-2027-01-27-hike50"])
+
+
+class TestSki(unittest.TestCase):
+    def test_events_take_the_strike_just_under_the_number(self):
+        ev = pf.ski_events({SKI: (0.40, 0.43), "skistc-vail-2027-01-15-120in": (None, 0.05),
+                            "skistc-vail-2026-12-29-80in": (0.5, 0.6)}, MON)
+        self.assertEqual(list(ev), ["skistc-vail-2027-01-15"])        # tomorrow's date is out
+        row = ev["skistc-vail-2027-01-15"]
+        self.assertEqual((row["start"], row["end"]), ("2026-10-01", "2027-01-15"))
+        self.assertAlmostEqual(row["strikes"][SKI], 99.95)
+        self.assertEqual(row["books"], {SKI: [40, 43]})               # no anchor without both sides
+
+    def test_wet_late_and_failed_resorts_stay_out(self):
+        ago = lambda m: (MON - timedelta(minutes=m)).isoformat()
+        for st, why in [(None, "no reading"), ({"error": "x", "why": "no gauge"}, "no gauge"),
+                        ({"wet": None}, "no weather"), ({"wet": True}, "now"),
+                        ({"wet": False, "last_wet_at": ago(30)}, "last hour"),
+                        ({"wet": False, "last_wet_at": "soon"}, "unreadable"),
+                        ({"wet": False, "last_wet_at": ago(90), "stale_cli": True}, "late")]:
+            self.assertIn(why, pf.ski_out(st, MON) or "")
+        self.assertIsNone(pf.ski_out({"wet": False, "last_wet_at": ago(90)}, MON))
+        self.assertIsNone(pf.ski_out({"wet": False}, MON))
+
+    def test_child_reads_books_without_our_size_and_writes_both_files(self):
+        root = tempfile.mkdtemp()
+        day = (datetime.now(pf.ET) + timedelta(days=20)).date().isoformat()
+        a, b = f"skistc-vail-{day}-100in", f"skistc-aspen-{day}-90in"
+        pf.write_json(os.path.join(root, "ski_in.json"),
+                      {"slugs": [a, b], "own": {a: {"bid": {"4100": 50.0}, "ask": {}}}})
+        seen = {}
+
+        class Client:
+            def book(self, slug):
+                return {"bids": [{"px": {"value": "0.41"}, "qty": "50"}, {"px": {"value": "0.40"}, "qty": "90"}],
+                        "offers": [{"px": {"value": "0.43"}, "qty": "70"}]}
+
+        def write_fair(path, events):
+            seen.update(events)
+            pf.write_json(path, {"markets": {a: {"p": 0.4, "event": f"skistc-vail-{day}"},
+                                             b: {"p": 0.6, "event": f"skistc-aspen-{day}"}},
+                                 "event_state": {f"skistc-vail-{day}": {"wet": False},
+                                                 f"skistc-aspen-{day}": {"wet": True}}})
+            return 1, 1
+        self.assertEqual(pf.ski_child(root, Client(), write_fair), (1, 1))
+        self.assertEqual(seen[f"skistc-vail-{day}"]["books"], {a: [40, 43]})     # 41 was all ours
+        slim = pf.read_json(os.path.join(root, "ski.json"))
+        self.assertEqual(slim["markets"], {a: {"p": 0.4, "event": f"skistc-vail-{day}"}})
+        self.assertEqual(slim["out"], {f"skistc-aspen-{day}": "snow or rain now"})
+
+    def test_child_keeps_the_last_file_through_maintenance(self):
+        root = tempfile.mkdtemp()
+        day = (datetime.now(pf.ET) + timedelta(days=20)).date().isoformat()
+        pf.write_json(os.path.join(root, "ski_in.json"), {"slugs": [f"skistc-vail-{day}-100in"], "own": {}})
+
+        class Client:
+            def book(self, slug):
+                raise PolymarketUSError(503, "maintenance", "GET", "/book")
+        with self.assertRaises(PolymarketUSError):
+            pf.ski_child(root, Client(), lambda *a, **k: self.fail("no model run"))
+        self.assertFalse(os.path.exists(os.path.join(root, "ski.json")))
+
+
+class _Proc:
+    def __init__(self):
+        self.code, self.killed = None, False
+
+    def poll(self):
+        return self.code
+
+    def kill(self):
+        self.killed, self.code = True, -9
+
+
+class TestFairBook(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.procs, self.args, self.logs = [], [], []
+
+        def spawn(args, **kw):
+            self.args.append((args, kw))
+            self.procs.append(_Proc())
+            return self.procs[-1]
+        self.markets = [kalshi("KXPRESPARTY-2028-D", 0.55, 0.56)]
+        self.book = pf.FairBook(self.root, self.logs.append,
+                                kalshi=lambda path, params: {"markets": self.markets}, spawn=spawn)
+        self.day = (datetime.now(pf.ET) + timedelta(days=20)).date().isoformat()
+        self.ski = f"skistc-vail-{self.day}-100in"
+        self.noon = datetime(2026, 12, 28, 17, 0, tzinfo=timezone.utc)
+
+    def write_ski(self, age_s=0.0, p=0.42):
+        ts = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        pf.write_json(os.path.join(self.root, "ski.json"), {
+            "generated_at": ts.isoformat(), "markets": {self.ski: {"p": p, "event": f"skistc-vail-{self.day}"}},
+            "out": {f"skistc-aspen-{self.day}": "snow or rain now"}})
+
+    def test_twins(self):
+        dem = "ewc-usp-party-2028-11-07-dem"
+        rep = "ewc-usp-party-2028-11-07-rep"
+        self.book.set_markets({dem: "", rep: ""})
+        self.assertIn("not read yet", self.book.why(dem, self.noon))
+        self.book.refresh_twins()
+        ts = self.book._twin[dem].ts
+        at = datetime.fromtimestamp(ts, timezone.utc)
+        if not pf.kalshi_closed(at):
+            self.assertAlmostEqual(self.book.get(dem, at).p, 0.555)
+            self.assertIsNone(self.book.get(dem, at + timedelta(seconds=pf.TWIN_MAX_AGE_S + 1)))
+            self.assertIn("no match", self.book.why(rep, at))
+        # Kalshi's book opens up: the old fair goes at once, not when it ages out
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.50, 0.60)]
+        self.book.refresh_twins()
+        self.assertNotIn(dem, self.book._twin)
+
+    def test_ski_file(self):
+        aspen = f"skistc-aspen-{self.day}-90in"
+        self.book.set_markets({self.ski: "", aspen: ""})
+        self.book.load_ski()
+        self.assertEqual((self.book.ski_passes, self.book.why(self.ski)), (0, "no model value"))
+        self.write_ski()
+        self.book.load_ski()
+        self.book.load_ski()
+        self.assertEqual(self.book.ski_passes, 1)
+        self.assertAlmostEqual(self.book.get(self.ski).p, 0.42)
+        self.assertEqual(self.book.why(aspen), "snow or rain now")
+        self.assertEqual(self.book.summary(), {"with_fair": {"ski": 1}, "without": {"ski: snow or rain now": 1}})
+
+    def test_a_stopped_source_goes_quiet(self):
+        self.write_ski(age_s=pf.SKI_MAX_AGE_S + 5)
+        self.book.load_ski()
+        self.assertIsNone(self.book.get(self.ski))
+        self.assertIn("stale", self.book.why(self.ski))
+
+    def test_half_a_file_is_read_again(self):
+        path = os.path.join(self.root, "ski.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{\"generated_at\": ")
+        self.book.load_ski()
+        self.assertEqual(self.book.ski_passes, 0)
+        self.write_ski()
+        self.book.load_ski()
+        self.assertEqual(self.book.ski_passes, 1)
+
+    def test_the_child_is_started_replaced_and_stopped(self):
+        self.book.set_markets({self.ski: ""})
+        self.book.tick(lambda: {self.ski: {"bid": {4100: 50.0}, "ask": {}}})
+        self.assertEqual(len(self.procs), 1)
+        args, kw = self.args[0]
+        self.assertEqual(args[1:], [os.path.join(pf.HERE, "polymarket_fair.py"), "ski", "--dir", self.root])
+        self.assertEqual(kw["env"]["RMM_STATE_DIR"], os.path.join(self.root, "ski-cache"))
+        with open(os.path.join(self.root, "ski_in.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["own"][self.ski]["bid"], {"4100": 50.0})
+        self.book.tick()
+        self.assertEqual(len(self.procs), 1)                    # still running
+        self.book._ski_started -= pf.SKI_KILL_S + 1
+        self.book.tick()
+        self.assertTrue(self.procs[0].killed)
+        self.book.tick()
+        self.assertEqual(len(self.procs), 2)                    # overdue, so the next starts at once
+        self.assertTrue(any("exit -9" in x for x in self.logs))
+        self.book.stop()
+        self.assertTrue(self.procs[1].killed)
+
+    def test_no_ski_markets_no_child(self):
+        self.book.set_markets({"rdc-usfed-fomc-2099-01-27-nochng": ""})
+        self.book.tick()
+        self.assertEqual(self.procs, [])
+
+
+class TestChildReadsTheBotsParser(unittest.TestCase):
+    def test_pips(self):
+        self.assertEqual(pm.PIPS, 10_000)       # ski_child divides by it
+
+
+if __name__ == "__main__":
+    unittest.main()
