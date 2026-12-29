@@ -10215,7 +10215,8 @@ def payout_floor_flags(day: date, pf: dict, tasks: dict) -> List[dict]:
              f"Read the finding (the changelog entry, the spec field, the program key) for the date and the "
              f"rule's wording: does it apply by period end, from which period? Then set the switch in {plan} "
              "and bring Jack its decisions before the date. ")
-            + "When the plan has run: `python payout_floor_watch.py --retire`, then delete the task.",
+            + "When the plan has run: `python payout_floor_watch.py --retire` (the task stays: it goes on "
+              "reading the rewards program's CFTC filings).",
             [f"{f.get('check')}: {f.get('title')} (first {f.get('first_seen')})" for f in pf.get("findings") or []]))
     why: List[str] = []
     ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \

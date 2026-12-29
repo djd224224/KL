@@ -7,9 +7,11 @@ import csv
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 import yaml
@@ -63,6 +65,24 @@ def folder(*rows, token=""):
     more = f"<NextContinuationToken>{token}</NextContinuationToken>" if token else ""
     return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             f"<Name>kalshi-public-docs</Name>{more}{body}</ListBucketResult>")
+
+
+def filing(fid, title, received, status="Certified", org="KEX"):
+    return (f'<tr class="odd"><td>{org}</td><td class="word-break">{title}</td><td>{received}</td><td>{status}</td>'
+            f'<td>12/28/2026</td><td class="word-break">\xa0</td><td><a href="/IndustryOversight/IndustryFilings/'
+            f'TradingOrganizationRules/{fid}">2</a></td></tr>')
+
+
+def filing_page(*rows):
+    return "<table><thead><tr><th>Organization</th><th>Filing Description</th></tr></thead>" + "".join(rows) + "</table>"
+
+
+# the list as read on 2026-12-29
+RENEWAL = filing(70269, "Liquidity Incentive Program Amendment", "12/15/2026", "10 Day Review")
+OTHERS = (filing(69726, "Amendment to Sports Prop Combo Component Legs Liquidity Incentive Program", "12/09/2026"),
+          filing(65254, "Amendment to Liquidity Incentive Program", "10/14/2026"),
+          filing(65373, "Amendment to Designated Liquidity Provider Market Making Program", "10/18/2026"))
+TODAY = date(2026, 12, 29)
 
 
 class Credits(unittest.TestCase):
@@ -197,6 +217,57 @@ class Notices(unittest.TestCase):
             pfw.check_notices(pfw.read_notices(lambda url: folder()))
 
 
+class Filings(unittest.TestCase):
+    """The rewards program runs to June 1, 2027 on filing 70269 (review R-261226-14)."""
+
+    def got(self, *rows, today=TODAY):
+        return pfw.check_filings(pfw.filing_rows(filing_page(*rows)), today)
+
+    def test_today_quiet(self):
+        self.assertEqual(self.got(RENEWAL, *OTHERS), [])
+        self.assertEqual(pfw.filing_rows(filing_page(RENEWAL))[0],
+                         {"id": "70269", "title": "Liquidity Incentive Program Amendment", "received": "2026-12-15",
+                          "status": "10 Day Review"})
+
+    def test_a_newer_program_filing(self):
+        new = filing(74000, "Liquidity Incentive Program Update", "05/12/2027", "10 Day Review")
+        got = self.got(new, RENEWAL, *OTHERS, today=date(2027, 5, 28))
+        self.assertEqual([(f["key"], f["level"]) for f in got], [("filings:74000", "filing")])   # and no "none on file"
+        self.assertIn("TradingOrganizationRules/74000", got[0]["detail"])
+        # the combo legs' and the market makers' programs, and another exchange's, are not it
+        self.assertEqual(self.got(filing(74001, "Amendment to Sports Prop Combo Component Legs Liquidity Incentive Program",
+                                         "05/12/2027"),
+                                  filing(74002, "Designated Liquidity Provider Market Making Program", "05/12/2027"),
+                                  filing(74003, "Liquidity Incentive Program", "05/12/2027", org="QCEX"), RENEWAL), [])
+
+    def test_the_renewal_pulled(self):
+        got = self.got(filing(70269, "Liquidity Incentive Program Amendment", "12/15/2026", "Withdrawn"), *OTHERS)
+        self.assertEqual([f["key"] for f in got], ["filings:70269:withdrawn"])
+        self.assertEqual(self.got(filing(70269, "Liquidity Incentive Program Amendment", "12/15/2026"), *OTHERS), [])
+
+    def test_none_on_file_in_the_last_week(self):
+        self.assertEqual(self.got(RENEWAL, today=date(2027, 5, 24)), [])
+        self.assertEqual([f["key"] for f in self.got(RENEWAL, today=date(2027, 5, 25))],
+                         ["filings:none-on-file:2027-06-01"])
+
+    def test_an_unreadable_list_raises(self):
+        for page in ("<html>down</html>", filing_page(filing(1, "x", "12/15/2026", org="QCEX")),
+                     filing_page(filing(1, "x", "Dec 15"))):
+            with self.assertRaises(ValueError):
+                pfw.check_filings(pfw.filing_rows(page), TODAY)
+
+    def test_it_never_moves_the_floor_status(self):
+        f = self.got(RENEWAL, today=date(2027, 5, 25))
+        st, new, _, status = pfw.decide({}, f, {}, {}, T0)
+        self.assertEqual((status["status"], len(status["findings"])), ("watching", 1))
+        subject, text, _ = pfw.render(new, [], status, {})
+        self.assertEqual(subject, "Kalshi rewards program: no filing extends it past 2027-06-01")
+        self.assertNotIn("$0.01 payout minimum", text.splitlines()[0])
+        self.assertEqual(pfw.decide(st, f + [SIG], {}, {}, T0)[3]["status"], "signal")
+        _, new, _, status = pfw.decide({}, f + [SIG], {}, {}, T0)
+        self.assertIn("1 new sign(s) of the $0.01 minimum (changelog)", pfw.render(new, [], status, {})[0])
+
+
 class Reads(unittest.TestCase):
     def test_bare_text_yaml_is_utf8(self):
         r = mock.Mock(headers={"content-type": "text/yaml"}, content="a — b".encode("utf-8"),
@@ -213,6 +284,8 @@ class Reads(unittest.TestCase):
                 raise OSError("429")
             if url == pfw.NOTICES_URL:
                 return folder(AMENDMENT)
+            if url == pfw.FILINGS_URL:
+                return filing_page(RENEWAL)
             return rss(FLOOR_ENTRY)
         tmp = tempfile.mkdtemp(prefix="pfw-")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -223,6 +296,17 @@ class Reads(unittest.TestCase):
         self.assertEqual(set(errors), {"spec"})
         self.assertEqual([f["key"] for f in findings], ["changelog:dec20"])
         self.assertEqual(info["ledger_through"], "2026-12-06")
+
+    def test_only_the_named_checks_run(self):
+        def fetch(url):
+            self.assertEqual(url, pfw.FILINGS_URL)
+            return filing_page(RENEWAL)
+        with mock.patch.object(pfw, "check_credits", side_effect=AssertionError("not named")):
+            self.assertEqual(pfw.run_checks(fetch=fetch, programs=self.fail, checks=("filings",)), ([], {}, {}))
+        env = dict(os.environ, IMM_PAYOUT_FLOOR_CHECKS="credits,spec,changelog,programs,notices")
+        out = subprocess.run([sys.executable, "-c", "import payout_floor_watch as p; print(*p.CHECKS)"],
+                             capture_output=True, text=True, env=env, cwd=pfw.KL)
+        self.assertEqual(out.stdout.split(), ["credits", "spec", "changelog", "programs", "notices"])
 
 
 T0 = datetime(2026, 12, 11, 14, 20, tzinfo=timezone.utc)
@@ -339,9 +423,17 @@ class Main(unittest.TestCase):
             self.assertEqual(pfw.main(["--retire"]), 0)
         st = self.read(self.status)
         self.assertEqual((st["status"], st["retired_from"]), ("retired", "signal"))
-        with mock.patch.object(pfw, "run_checks", side_effect=AssertionError("a retired watch reads nothing")):
-            self.assertEqual(pfw.main([]), 0)              # the daily run, if the task is still there
-        self.assertEqual(self.read(self.status)["status"], "retired")
+        filed = pfw.finding("filings", "filings:74000", "filing", "Kalshi filed a new one")
+        with mock.patch.object(pfw, "run_checks", return_value=([filed], {}, {})) as rc, \
+                mock.patch.object(pfw, "send", return_value=True) as snd:
+            self.assertEqual(pfw.main([]), 0)              # the daily run goes on reading the filings, only them
+        self.assertEqual((rc.call_args.kwargs["checks"], snd.call_count), (("filings",), 1))
+        self.assertIn("Kalshi filed a new one", snd.call_args.args[0])
+        st = self.read(self.status)
+        self.assertEqual((st["status"], st["retired_from"]), ("retired", "signal"))
+        with mock.patch.object(pfw, "CHECKS", ("credits",)), \
+                mock.patch.object(pfw, "run_checks", side_effect=AssertionError("nothing left to read")):
+            self.assertEqual(pfw.main([]), 0)
 
     def test_quiet_day(self):
         self.assertEqual(self.run_main([]).call_count, 0)
