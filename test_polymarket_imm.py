@@ -560,6 +560,22 @@ class TestFairQuotes(unittest.TestCase):
         self.assertEqual(pm.fair_side("bid", 40 * C, C, 0.385, 2), 38 * C)
         self.assertEqual(pm.fair_side("bid", 40 * C, C, 0.40, 1), 40 * C)       # at the fair is fine
 
+    def test_slack_lets_a_side_past_the_fair_by_that_much(self):
+        def at(p, slack=0.01, tick=10):          # 40.0c / 41.5c, 0.1c ticks
+            c = cfg(fair_gate=True, levels=((0, 50.0),))
+            f = pf.Fair(p, 0.03, "twin", "E", time.time(), slack)
+            bids, asks = [(4000, 900.0), (3990, 900.0)], [(4150, 900.0), (4160, 900.0)]
+            q = pm.build_quotes(bids, asks, tick, 1.0, c.levels, 1500, 0.0, c, fair=f)
+            return {x.side: x.price for x in q}
+        self.assertEqual(at(0.395), {"bid": 4000, "ask": 4150})             # 0.5c past, both sides stay
+        self.assertEqual(at(0.395, slack=0.0), {"ask": 4150})
+        self.assertEqual(at(0.390), {"bid": 4000, "ask": 4150})             # 1c past is the limit
+        self.assertEqual(at(0.389), {"bid": 3990, "ask": 4150})             # one tick back from it
+        self.assertEqual(at(0.388), {"ask": 4150})
+        self.assertEqual(at(0.425), {"bid": 4000, "ask": 4150})             # the ask the same way
+        self.assertEqual(at(0.4275), {"bid": 4000})
+        self.assertEqual(at(0.375), {})                                     # the 3c band has no slack
+
     def test_octobers_bot_ignores_fairs(self):
         c = cfg(levels=((0, 50.0),))
         q = pm.build_quotes(self.BIDS, self.ASKS, C, 1.0, c.levels, 1500, 0.0, c, fair=fair(0.9))
@@ -684,6 +700,10 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 0)
         bot = self.bot(slugs, group_caps={"person": 10.0})
         self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 3)
+        # states share one, whichever state or party
+        states = [f"pvwc-usp-{x}-2028-11-07-{p}" for x in ("pa", "tx") for p in ("dem", "rep")]
+        bot = self.bot(states, group_caps={"party": 60.0, "person": 10.0})
+        self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
 
     def test_a_new_ski_pass_reranks(self):
         bot = self.bot([DEM])
@@ -717,13 +737,13 @@ class TestFairRun(unittest.TestCase):
     def test_a_restart_after_midnight_still_writes_the_day(self):
         bot = self.bot([DEM])
         bot.cycle()
-        bot.accrued_day, bot.day, bot.equity_anchor = 12.5, "2026-12-29", bot.equity + 4.0
+        bot.accrued_day, bot.day, bot.equity_anchor = 12.5, "2026-12-01", bot.equity + 4.0
         bot.fam_accrued = {"elections": 12.5}
         bot._save_state()
         again = self.bot([DEM], root=bot.cfg.status_root)
         again.cycle()
         row, = self.rows(again, "daily")
-        self.assertEqual((row["day"], row["est_rewards"], row["trading_pnl"]), ("2026-12-29", 12.5, -4.0))
+        self.assertEqual((row["day"], row["est_rewards"], row["trading_pnl"]), ("2026-12-01", 12.5, -4.0))
         self.assertEqual(row["rewards_by_family"], {"elections": 12.5})
         self.assertLess(again.accrued_day, 1.0)
         self.assertEqual(again.day, again._et_day())
@@ -800,7 +820,8 @@ class TestFairTestProfile(unittest.TestCase):
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps), (700.0, 20.0, {"resort": 60.0}))
-        self.assertEqual(c.max_markets, 100)            # only the dollars
+        self.assertEqual(c.max_markets, 200)            # only the dollars
+        self.assertLessEqual(c.max_markets / pm.FAIR_TEST_RPS, c.poll_s)     # a pass fits in a poll
 
     def test_live_needs_jacks_word_in_the_file(self):
         self.write(budget=700)

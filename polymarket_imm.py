@@ -267,7 +267,7 @@ class Config:
         c = cls.from_env()
         c.name, c.fair_gate, c.keep_state = "fair-test", True, True
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
-        c.max_markets, c.max_per_event = 100, 12     # group_caps do the per-bet limiting
+        c.max_markets, c.max_per_event = 200, 12     # group_caps do the per-bet limiting
         c.candidate_books, c.min_period_income = 600, 0.10    # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
@@ -669,7 +669,7 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
     cfg.fair_gate, only around a fair the book agrees with, each side on its
-    own side of it."""
+    own side of it or at most fair.slack past it."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
@@ -695,7 +695,8 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
         if best is None or abs(ext[0][0] - best) > cfg.max_join_ticks * tick:
             continue
         if cfg.fair_gate:
-            best = fair_side(side, best, tick, fair.p, cfg.fair_max_back)
+            edge = fair.p + (fair.slack if side == "bid" else -fair.slack)
+            best = fair_side(side, best, tick, edge, cfg.fair_max_back)
             if best is None:
                 continue
         side_q: List[Quote] = []
@@ -1952,7 +1953,9 @@ def earnings(days: int) -> None:
     print(f"total {total:.2f} over {len(rows)} rows ({start} .. {end})")
 
 
-FAIR_TEST_RPS = 10       # with the ski pass's 4, under the exchange's limit per address
+# with the ski pass's 4, under the exchange's limit per address; a pass over
+# max_markets books has to fit in poll_s (200 in 20 s)
+FAIR_TEST_RPS = 10
 
 
 def run_fair_test(cfg: Config, live: bool, once: bool) -> int:

@@ -121,15 +121,16 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 
 **Where a fair comes from** (`polymarket_fair.py`):
 - **ski**: season snowfall by resort and date, priced by `resort_snow_fair.py` (gauge history, forecast, the last wet hour). A child process writes a pass every 20 minutes. **Its level is Polymarket's own middle** at the first dry read, followed over about a day; gauge reports and the forecast move it from there. It catches weather, not a book that was wrong from the start, and it has no fill record yet (Kalshi's resort markets never filled us). No fair while it snows or rains there and for an hour after, when the morning gauge report is late, or in the last 3 days before the date.
-- **twin**: Kalshi's middle where Kalshi lists the same question (2028 nominees and president, three state primaries, France, the Fed, CPI, GDP, payrolls), read every minute, only while Kalshi's book is 3c wide or less with 10+ contracts on both sides. A name that does not match exactly is not quoted. The president markets differ in rules: Polymarket pays on winning the election, Kalshi on who is inaugurated.
+- **twin**: Kalshi's middle where Kalshi lists the same question (2028 nominees and president, the 50 states' 2028 winners, three state primaries, France, the Fed, CPI, GDP, payrolls), read every minute, only while Kalshi's book is 3c wide or less with 10+ contracts on both sides. A name that does not match exactly is not quoted. The president markets differ in rules: Polymarket pays on winning the election, Kalshi on who is inaugurated.
+- **state winners** (added 2026-12-29): `pvwc-usp-<state>-2028-11-07-<dem|rep>` against `KXPRESSTATE-<STATE>-28-<D|R>`, one read of the whole series. Polymarket pays on the statewide vote, Kalshi on the most electoral votes in the state. They would part only on a tie, or if a state gave its electors to the national winner (the popular vote compact). Their tick is 0.1c, so a book sits past Kalshi's middle more often than not. Since later on 2026-12-29 a state quote may sit up to 1c past it (`STATE_SLACK`; 0 = never past it): more states and more second sides, for up to 1c a contract given away on a fill. In `status.json` and the daily rows they are the family `states`.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 
 **What the fair does:**
 - The book's middle must sit within 4c (ski) or 3c (twin) of the fair, or nobody quotes it.
-- A bid never sits above the fair and an ask never below it. A side may step one tick back to respect that; further back, it is left out.
+- A bid never sits above the fair and an ask never below it, state winners excepted (1c, above). A side may step one tick back to respect that; further back, it is left out.
 - October's last-trade anchor is off: the fair is the better outside opinion.
 
-**What limits it:** 50 contracts a side, 100 net per market, a dollar budget, a daily loss stop, and dollar caps per shared bet (a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release). The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
+**What limits it:** 50 contracts a side, 100 net per market, 200 markets (a pass over their books has to fit in a poll), a dollar budget, a daily loss stop, and dollar caps per shared bet (a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release; the parties' national race, which is every state winner plus the party market). The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
 
 **Kept across restarts:** positions, accruals, the day's totals (`state.json`) and market names (`markets.json`). One process at a time.
 
