@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 import polymarket_fair as pf
 import polymarket_imm as pm
@@ -14,6 +15,16 @@ from polymarket_us_client import PolymarketUSError
 
 MON = datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc)      # a Monday evening in New York
 SKI = "skistc-vail-2027-01-15-100in"
+
+
+ANN, BO, CY = (f"oscw-2027-03-14-{x}" for x in "abc")
+
+
+def pair(ticker="KXOSCARACTO-27-A", **kw):
+    """What polymarket_match writes about one market."""
+    return {"event": ticker.rsplit("-", 1)[0], "ticker": ticker, "me": True, "dir": 1, "bets": ["person:ann lee"],
+            "question": "Oscar Winner: Best Actor", "date": "2027-03-14", "label": "Ann Lee", "since": 1.0,
+            "dark": [["2027-01-19", "2027-01-21", "its nominations"], ["2027-03-12", "", "its show"]], **kw}
 
 
 def kalshi(ticker, bid, ask, size=500, status="active", **kw):
@@ -185,7 +196,7 @@ class TestTwins(unittest.TestCase):
         self.assertEqual(calls, [{"series_ticker": "KXPRESSTATE", "limit": 1000}])
         self.assertEqual({s: (round(f.p, 4), f.event, f.slack) for s, f in fairs.items()},
                          {dem: (0.455, "KXPRESSTATE-TX-28", 0.01), rep: (0.535, "KXPRESSTATE-TX-28", 0.01)})
-        self.assertEqual(why, {wide: "Kalshi: wide book", none: "no match in KXPRESSTATE"})
+        self.assertEqual(why, {wide: "Kalshi: wide book", none: "no match in KXPRESSTATE-DC-28"})
 
         def down(path, params):
             raise OSError("down")
@@ -195,6 +206,54 @@ class TestTwins(unittest.TestCase):
 def snow(series, k, bid, ask, size=100, day="01APR27", **kw):
     return kalshi(f"{series}-{day}-{k}", bid, ask, size, event_ticker=f"{series}-{day}",
                   strike_type="greater", floor_strike=k, **kw)
+
+
+class TestPairs(unittest.TestCase):
+    """The markets polymarket_match found."""
+    def setUp(self):
+        self.addCleanup(pf.use_pairs, {}, {})
+
+    def test_a_pair_answers_everything_the_bot_asks(self):
+        self.assertIsNone(pf.covers(ANN))
+        pf.use_pairs({ANN: pair(), BO: pair("KXU3-26DEC-T3.8", me=False, dir=-1, bets=["release:2027-01-08"])}, {CY: "Oscar Winner: Best Actor"})
+        tw = pf.twin_of(ANN)
+        self.assertEqual((tw.event, tw.how, tw.key), ("KXOSCARACTO-27", "ticker", "A"))
+        self.assertEqual((pf.covers(ANN), pf.family(ANN), pf.event_of(ANN)), ("twin", "auto", "KXOSCARACTO-27"))
+        self.assertEqual([(pf.exclusive(s), pf.direction(s), pf.groups(s, "x")) for s in (ANN, BO)],
+                         [(True, 1, ["person:ann lee"]), (False, -1, ["release:2027-01-08"])])
+        self.assertEqual((pf.covers(CY), pf.siblings()), (None, {CY: "Oscar Winner: Best Actor"}))
+        self.assertEqual(pf.twin_of(BO).key, "T3.8")
+
+    def test_a_rule_written_by_hand_wins(self):
+        dem = "pvwc-usp-tx-2028-11-07-dem"
+        pf.use_pairs({dem: pair("KXOTHER-28-D"), SKI: pair("KXVAILSNOW-27-1")}, {})
+        self.assertEqual((pf.twin_of(dem).event, pf.family(dem), pf.covers(SKI)), ("KXPRESSTATE-TX-28", "states", "ski"))
+
+    def test_when_it_stands_aside(self):
+        pf.use_pairs({ANN: pair(), BO: pair(off="information risk: hold")}, {})
+        noon = lambda *d: datetime(*d, 17, tzinfo=timezone.utc)                      # noqa: E731
+        self.assertIsNone(pf.standing_aside(ANN, noon(2027, 1, 18)))
+        self.assertIn("nominations", pf.standing_aside(ANN, noon(2027, 1, 20)))
+        self.assertIsNone(pf.standing_aside(ANN, noon(2027, 1, 22)))
+        self.assertIn("show", pf.standing_aside(ANN, noon(2027, 3, 12)))
+        self.assertIn("closure", pf.standing_aside(ANN, datetime(2026, 12, 31, 9, tzinfo=timezone.utc)))
+        self.assertEqual(pf.standing_aside(BO, noon(2027, 1, 18)), "information risk: hold")
+
+    def test_pairs_are_read_a_hundred_at_a_time(self):
+        n = pf.TICKERS_A_READ + 1
+        slugs = [f"oscw-2027-03-14-p{i:03d}" for i in range(n)]
+        pf.use_pairs({s: pair(f"KXOSCARACTO-27-P{i}") for i, s in enumerate(slugs)}, {})
+        calls = []
+
+        def get(path, params):
+            calls.append(params)
+            if len(calls) == 2:
+                raise OSError("down")
+            return {"markets": [kalshi(t, 0.40, 0.41) for t in params["tickers"].split(",") if t != "KXOSCARACTO-27-P0"]}
+        fairs, why = pf.twin_fairs(dict.fromkeys(slugs, "x"), 1000.0, get)
+        self.assertEqual([len(c["tickers"].split(",")) for c in calls], [pf.TICKERS_A_READ, 1])
+        self.assertEqual((len(fairs), fairs[slugs[1]].ticker, fairs[slugs[1]].event), (n - 2, "KXOSCARACTO-27-P1", "KXOSCARACTO-27"))
+        self.assertEqual(why, {slugs[0]: "no match in KXOSCARACTO-27"})             # the last one's read failed: it says nothing
 
 
 class TestSnowLimits(unittest.TestCase):
@@ -307,7 +366,7 @@ class _Proc:
         self.killed, self.code = True, -9
 
 
-class TestFairBook(unittest.TestCase):
+class _Book(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.procs, self.args, self.logs = [], [], []
@@ -317,8 +376,10 @@ class TestFairBook(unittest.TestCase):
             self.procs.append(_Proc())
             return self.procs[-1]
         self.markets = [kalshi("KXPRESPARTY-2028-D", 0.55, 0.56)]
+        self.addCleanup(pf.use_pairs, {}, {})
+        self.off_file = os.path.join(self.root, "new_events_off.txt")
         self.book = pf.FairBook(self.root, self.logs.append,
-                                kalshi=lambda path, params: {"markets": self.markets}, spawn=spawn)
+                                kalshi=lambda path, params: {"markets": self.markets}, spawn=spawn, off_file=self.off_file)
         self.day = (datetime.now(pf.ET) + timedelta(days=20)).date().isoformat()
         self.ski = f"skistc-vail-{self.day}-100in"
         self.noon = datetime(2026, 12, 28, 17, 0, tzinfo=timezone.utc)
@@ -329,6 +390,8 @@ class TestFairBook(unittest.TestCase):
             "generated_at": ts.isoformat(), "markets": {self.ski: {"p": p, "event": f"skistc-vail-{self.day}"}},
             "out": {f"skistc-aspen-{self.day}": "snow or rain now"}})
 
+
+class TestFairBook(_Book):
     def test_twins(self):
         dem = "ewc-usp-party-2028-11-07-dem"
         rep = "ewc-usp-party-2028-11-07-rep"
@@ -397,14 +460,16 @@ class TestFairBook(unittest.TestCase):
         aspen = f"skistc-aspen-{self.day}-90in"
         self.book.set_markets({self.ski: "", aspen: ""})
         self.book.load_ski()
-        self.assertEqual((self.book.ski_passes, self.book.why(self.ski)), (0, "no model value"))
+        self.assertEqual((self.book.changes, self.book.why(self.ski)), (0, "no model value"))
         self.write_ski()
         self.book.load_ski()
         self.book.load_ski()
-        self.assertEqual(self.book.ski_passes, 1)
+        self.assertEqual(self.book.changes, 1)
         self.assertAlmostEqual(self.book.get(self.ski).p, 0.42)
         self.assertEqual(self.book.why(aspen), "snow or rain now")
-        self.assertEqual(self.book.summary(), {"with_fair": {"ski": 1}, "without": {"ski: snow or rain now": 1}})
+        self.assertEqual(self.book.summary(), {
+            "with_fair": {"ski": 1}, "without": {"ski: snow or rain now": 1},
+            "new_events": {"events": 0, "markets": 0, "off": False, "looked_at": None}})
 
     def test_a_stopped_source_goes_quiet(self):
         self.write_ski(age_s=pf.SKI_MAX_AGE_S + 5)
@@ -417,10 +482,10 @@ class TestFairBook(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write("{\"generated_at\": ")
         self.book.load_ski()
-        self.assertEqual(self.book.ski_passes, 0)
+        self.assertEqual(self.book.changes, 0)
         self.write_ski()
         self.book.load_ski()
-        self.assertEqual(self.book.ski_passes, 1)
+        self.assertEqual(self.book.changes, 1)
 
     def test_the_child_is_started_replaced_and_stopped(self):
         self.book.set_markets({self.ski: ""})
@@ -446,6 +511,145 @@ class TestFairBook(unittest.TestCase):
         self.book.set_markets({"rdc-usfed-fomc-2099-01-27-nochng": ""})
         self.book.tick()
         self.assertEqual(self.procs, [])
+
+
+class TestNewEvents(_Book):
+    """The bot's side of polymarket_match: its child process, its file and its switch."""
+    def setUp(self):
+        super().setUp()
+        self.n = 0
+        p = mock.patch.object(pf, "kalshi_closed", lambda now: False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write(self, pairs, others=None, looked=(ANN, BO, CY), at=None):
+        path = os.path.join(self.root, "pairs.json")
+        pf.write_json(path, {"generated_at": (at or datetime.now(timezone.utc)).isoformat(), "looked": list(looked),
+                             "pairs": pairs, "others": others or {}})
+        self.n += 1
+        os.utime(path, (1e9 + self.n, 1e9 + self.n))              # two writes within one clock tick
+
+    def matches(self):
+        return [a for a, _ in self.args if a[2] == "match"]
+
+    def test_the_child_looks_at_what_no_rule_covers(self):
+        self.book.tick()
+        self.assertEqual(self.procs, [])                            # nothing to look at
+        self.book.offer([CY, ANN, SKI, "pvwc-usp-tx-2028-11-07-dem"])
+        self.book.tick()
+        (args, kw), = self.args
+        self.assertEqual(args[1:], [os.path.join(pf.HERE, "polymarket_fair.py"), "match", "--dir", self.root])
+        self.assertEqual((kw["env"]["IMM_STATUS_DIR"], kw["env"]["POLYMARKET_US_MAX_RPS"]), (self.root, str(pf.MATCH_RPS)))
+        self.assertEqual(pf.read_json(os.path.join(self.root, "match_in.json")), {"slugs": [ANN, CY]})
+        self.book.tick()
+        self.assertEqual(len(self.procs), 1)                        # still running
+        self.write({ANN: pair()}, looked=(ANN, CY))
+        self.procs[0].code = 0
+        self.book.tick()
+        self.assertEqual(len(self.procs), 1)                        # done, nothing new to look at
+        self.book.offer([ANN, BO, CY])
+        self.book.tick()
+        self.assertEqual(len(self.procs), 1)                        # a new market, but it just ran
+        self.book._match_started -= pf.MATCH_NEW_S
+        self.book.tick()
+        self.assertEqual(len(self.procs), 2)
+        self.book.stop()
+        self.assertTrue(self.procs[1].killed)
+
+    def test_it_looks_again_every_two_hours(self):
+        self.write({}, at=datetime.now(timezone.utc) - timedelta(seconds=pf.MATCH_S - 60))
+        self.book.offer([ANN])
+        self.book.tick()
+        self.assertEqual(self.procs, [])
+        self.write({}, at=datetime.now(timezone.utc) - timedelta(seconds=pf.MATCH_S + 60))
+        self.book.tick()
+        self.assertEqual(len(self.matches()), 1)
+
+    def test_a_failed_or_hanging_pass_goes_again_half_an_hour_on(self):
+        self.book.offer([ANN])
+        self.book.tick()
+        self.procs[0].code = 1
+        self.book.tick()
+        self.assertTrue(any("match pass failed (exit 1)" in x for x in self.logs), self.logs)
+        self.assertEqual(len(self.procs), 1)
+        self.book._match_started -= pf.MATCH_NEW_S
+        self.book.tick()
+        self.assertEqual(len(self.procs), 2)
+        self.book._match_started -= pf.MATCH_KILL_S + 1
+        self.book.tick()
+        self.assertTrue(self.procs[1].killed)
+        self.assertTrue(any("ran past 30 min" in x for x in self.logs), self.logs)
+
+    def test_never_beside_the_ski_pass_nor_in_kalshis_closure(self):
+        self.book.offer([ANN])
+        self.book._ski_proc = _Proc()
+        self.book.tick()
+        self.assertEqual(self.matches(), [])
+        self.book._ski_proc.code = 0
+        with mock.patch.object(pf, "kalshi_closed", lambda now: True):
+            self.book.tick()
+            self.assertEqual(self.matches(), [])
+        self.book.tick()
+        self.assertEqual(len(self.matches()), 1)
+
+    def test_a_new_event_is_in_at_the_next_tick(self):
+        self.write({ANN: pair(), BO: pair("KXOSCARACTO-27-B")}, {CY: "Oscar Winner: Best Actor"})
+        self.book.tick()
+        self.assertEqual((self.book.changes, pf.covers(ANN), list(pf.siblings())), (1, "twin", [CY]))
+        self.assertIn("NEW EVENT Oscar Winner: Best Actor: 2 markets on KXOSCARACTO-27", self.logs)
+        self.write({ANN: pair(), BO: pair("KXOSCARACTO-27-B")}, {CY: "Oscar Winner: Best Actor"})
+        self.book.tick()
+        self.assertEqual(self.book.changes, 1)                      # the same answer again
+        off = {"off": "the two sites do not price it alike", "off_at": 2.0}
+        self.write({ANN: pair(**off), BO: pair("KXOSCARACTO-27-B", **off)})
+        self.book.tick()
+        self.assertEqual(self.book.changes, 2)
+        self.assertIn("EVENT OUT Oscar Winner: Best Actor: 2 markets on KXOSCARACTO-27: the two sites do not price it alike", self.logs)
+        self.assertEqual(self.book.why(ANN), off["off"])
+        self.assertEqual(self.book.summary()["new_events"]["events"], 0)
+
+    def test_what_was_found_is_there_after_a_restart(self):
+        self.write({ANN: pair()})
+        again = pf.FairBook(self.root, self.logs.append, kalshi=lambda *a: {"markets": []})
+        self.assertEqual((pf.covers(ANN), again.new_off), ("twin", False))
+        with open(os.path.join(self.root, "pairs.json"), "w", encoding="utf-8") as f:
+            f.write("{")
+        again.tick()
+        self.assertEqual(pf.covers(ANN), "twin")                    # half a file changes nothing
+
+    def test_the_switch(self):
+        self.write({ANN: pair()})
+        self.markets[:] = [kalshi("KXOSCARACTO-27-A", 0.40, 0.41)]
+        with mock.patch.object(pf, "standing_aside", lambda slug, now: None):
+            self.book.tick()
+            self.book.set_markets({ANN: "Ann Lee"})
+            self.book.refresh()
+            self.assertAlmostEqual(self.book.get(ANN).p, 0.405)
+            open(self.off_file, "w").close()
+            self.book.offer([ANN, "new-2027"])
+            self.book._matched_at = self.book._match_started = 0.0
+            self.book.tick()
+            self.assertEqual((self.book.get(ANN), self.book.why(ANN), self.matches()), (None, "new events are switched off", []))
+            self.assertEqual((self.book.changes, self.book.summary()["new_events"]["off"]), (2, True))
+            self.assertIn("new events are switched off", self.logs)
+            os.remove(self.off_file)
+            self.book.tick()
+            self.assertAlmostEqual(self.book.get(ANN).p, 0.405)
+            self.assertEqual((self.book.changes, len(self.matches())), (3, 1))
+
+    def test_a_pair_that_stands_aside_is_not_read(self):
+        reads = []
+        self.book._kalshi = lambda path, params: reads.append(params) or {"markets": []}
+        self.write({ANN: pair(dark=[["2020-01-01", "", "its show"]])})
+        self.book.load_pairs()
+        self.book.set_markets({ANN: ""})
+        self.book.refresh_twins()
+        self.assertEqual(reads, [])
+
+    def test_the_two_children_the_command_line_knows(self):
+        with mock.patch.object(pf.mm, "child", return_value="2 fit") as child, mock.patch("builtins.print"):
+            self.assertEqual(pf.main(["match", "--dir", self.root]), 0)
+        child.assert_called_once_with(self.root)
 
 
 class TestChildReadsTheBotsParser(unittest.TestCase):

@@ -15,7 +15,7 @@ are scaled to our 50 contracts a side (Kalshi's are for up to thousands):
 - a full lot taken on a person pulls the same side in all of that person's markets, 10 min
   per $50 it cost, 10 to 60 min;
 - the side that filled stays out of that market for 61 min in the families where Kalshi
-  tests the pause (weather, politics);
+  tests the pause (weather, politics), and in events the bot added by itself;
 - 100+ contracts traded in an event inside a pass pull both sides for 60 s;
 - two markets of an event marked as picked off in an hour pull the event for 30 min;
 - a person we are net short past half the person limit gets no more asks until we are flat;
@@ -48,7 +48,7 @@ BET_GROUPS = ("region:", "release:", "party:")
 PERSON_USD = 50.0             # 10 minutes for every one of these ...
 PERSON_HOLD_S = (600.0, 3600.0)    # ... at least, at most
 PAUSE_S = 3660.0
-PAUSE_FAMILIES = ("ski", "elections", "states")
+PAUSE_FAMILIES = ("ski", "elections", "states", "auto")
 TAPE_QTY = 100.0
 TAPE_HOLD_S = 60.0
 TOXIC_WINDOW_S = 3600.0

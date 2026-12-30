@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 import imm_dashboard_script_check as K
+import polymarket_fair as pf
 import pm_dashboard as D
 
 DEM = "ewc-usp-party-2028-11-07-dem"
@@ -77,6 +78,7 @@ class Page(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(pf.use_pairs, {}, {})
 
 
 class Build(Page):
@@ -99,6 +101,16 @@ class Build(Page):
         self.assertEqual(D.live_strip(self.root, NOW)["at"], NOW - 20)
         self.assertEqual(D.last_pass({"last_pass": None, "updated_at": iso(NOW)}), None)
         self.assertEqual(D.last_pass({"updated_at": iso(NOW)}), NOW)                     # a status from before the field
+
+    def test_events_the_bot_added_have_their_own_type(self):
+        run, slug = sample(self.root), "oscw-2099-03-14-a"
+        put(run, "fills_2099-01-02.jsonl", {"ts": iso(NOW - 600), "slug": slug, "side": "bid", "qty": 5, "price": 0.4, "fair": 0.4, "rebate": 0.0})
+        self.assertEqual(D.build(run, NOW)["names"][slug][1], "other")
+        os.makedirs(os.path.join(run, "fair"))
+        with open(os.path.join(run, "fair", "pairs.json"), "w", encoding="utf-8") as f:
+            json.dump({"pairs": {slug: {"event": "KXOSCARACTO-99", "ticker": "KXOSCARACTO-99-A", "me": True, "dir": 1, "bets": [], "dark": []}}}, f)
+        self.assertEqual(D.build(run, NOW)["names"][slug][1], "auto")
+        self.assertIn("auto", D.FAMILIES)
 
     def test_the_strip_carries_no_account_figure(self):
         sample(self.root)

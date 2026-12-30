@@ -47,7 +47,8 @@ MARKOUT_DAYS = 30           # older fills keep their mark-out to now only
 FILLS_SHOWN = 400
 CURVE_POINTS = 300
 MARK_LATE_S = 600.0         # a mark this much past its horizon is not that horizon's
-FAMILIES = {"ski": "Ski snowfall", "elections": "Elections", "states": "State winners", "macro": "Economy", "other": "Other"}
+FAMILIES = {"ski": "Ski snowfall", "elections": "Elections", "states": "State winners", "macro": "Economy",
+            "auto": "New events", "other": "Other"}
 
 
 # ------------------------------------------------------------------ reading
@@ -297,6 +298,7 @@ def epoch_file(path: str) -> Optional[float]:
 
 def build(run: str, now: Optional[float] = None) -> dict:
     now = time.time() if now is None else now
+    pf.load_pairs(os.path.join(run, "fair"))         # the events the bot added by itself, for family and event
     st = pf.read_json(os.path.join(run, "status.json"))
     today = datetime.fromtimestamp(now, ET).strftime("%Y-%m-%d")
     paid = {d: v for d, v in (pf.read_json(os.path.join(run, "earnings.json")).get("days") or {}).items()}

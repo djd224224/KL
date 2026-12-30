@@ -67,6 +67,7 @@ import imm_single_instance
 import polymarket_fair as pf
 import polymarket_feed
 import polymarket_live as pl
+import polymarket_match as mm
 import polymarket_risk as pr
 import polymarket_us_client
 from polymarket_us_client import PolymarketUSClient, PolymarketUSError
@@ -300,7 +301,7 @@ class Config:
         c.name, c.fair_gate, c.keep_state = "fair-test", True, True
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
         c.max_markets = c.max_per_event = 300        # the dollars do the limiting
-        c.candidate_books, c.min_period_income = 600, 0.10    # the $1 floor is on a day's TOTAL
+        c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
             if k in ("budget", "paper_cash", "daily_loss", "family_loss", "rest_share"):
@@ -1035,8 +1036,9 @@ class PolymarketIMM:
         self.started = datetime.now(timezone.utc)
         self.fairs = fairs or (pf.FairBook(
             os.path.join(self.dir, "fair"), log,
-            stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json"))) if cfg.fair_gate else None)
-        self._ranked_ski = 0           # the ski pass the current picks were ranked on
+            stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json")),
+            off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt")) if cfg.fair_gate else None)
+        self._ranked_on = 0            # the fairs' `changes` the current picks were ranked on
         self._programs: List[dict] = []
         self._programs_ts = 0.0
         self._row: Dict[str, List[float]] = {}     # market -> [row start, $ accrued, seconds]
@@ -1217,19 +1219,24 @@ class PolymarketIMM:
     # ------------------------------------------------------------ universe
 
     def read_programs(self) -> List[dict]:
-        """The reward programs. The fair test keeps only the markets it could price: the
-        full list is 50,000 rows (100+ MB), so it is filtered page by page and re-read
-        every universe_s, not at every ranking."""
+        """The reward programs. The fair test keeps only the markets it could price and those
+        the matcher may find a price for: the full list is 50,000 rows (100+ MB), so it is
+        filtered page by page and re-read every universe_s, not at every ranking. It returns
+        the ones with a price source, and the markets that split a pool with them."""
         if not self.cfg.fair_gate:
             return self.client.incentives()
         if not self._programs or time.time() - self._programs_ts >= self.cfg.universe_s:
-            self._programs = self.client.incentives(keep=lambda p: pf.covers(p.get("marketSlug") or ""))
+            self._programs = self.client.incentives(
+                keep=lambda p: pf.covers(p.get("marketSlug") or "") or mm.wanted(p))
             self._programs_ts = time.time()
-        return self._programs
+            self.fairs.offer(p["marketSlug"] for p in self._programs if mm.wanted(p))
+        beside = pf.siblings()
+        return [p for p in self._programs if p["marketSlug"] in beside or pf.covers(p["marketSlug"])]
 
-    def learn_markets(self, slugs: List[str]) -> None:
+    def learn_markets(self, slugs: List[str]) -> bool:
         """Read the question and title of every market not seen before, before any pool is
-        split: a question known for half its markets would split its pool wrongly."""
+        split: a question known for half its markets would split its pool wrongly. True when
+        the fairs have not priced some of these yet."""
         new = [s for s in slugs if s not in self.info_cache]
         if new:
             def one(slug: str) -> None:
@@ -1241,11 +1248,14 @@ class PolymarketIMM:
                 list(ex.map(one, new))
             pf.write_json(os.path.join(self.dir, "markets.json"),
                            {s: [i.tick, i.min_qty, i.question, i.title] for s, i in list(self.info_cache.items())})
-        self.fairs.set_markets({s: self.info_cache[s].title for s in slugs if s in self.info_cache})
+        titles = {s: self.info_cache[s].title for s in slugs if s in self.info_cache}
+        fresh = not titles.keys() <= self.fairs.titles.keys()
+        self.fairs.set_markets(titles)
+        return fresh
 
     def pool_key(self, slug: str) -> str:
         info = self.info_cache.get(slug)
-        return (info.question if info else "") or event_key(slug)
+        return (info.question if info else "") or pf.siblings().get(slug) or event_key(slug)
 
     def market_info(self, slug: str) -> Optional[MarketInfo]:
         info = self.info_cache.get(slug)
@@ -1330,10 +1340,9 @@ class PolymarketIMM:
         t0 = time.time()
         programs = self.read_programs()
         if self.cfg.fair_gate:
-            self.learn_markets(sorted({p["marketSlug"] for p in programs}))
-            if not self.universe:
-                self.fairs.refresh()             # the first ranking needs Kalshi's prices now
-            universe = build_universe(programs, self.cfg, now, self.pool_key)
+            if self.learn_markets(sorted({p["marketSlug"] for p in programs if pf.covers(p["marketSlug"])})) or not self.universe:
+                self.fairs.refresh()             # a ranking needs the new markets' Kalshi prices now
+            universe = {s: c for s, c in build_universe(programs, self.cfg, now, self.pool_key).items() if pf.covers(s)}
             ranked = [c for c in universe.values() if self.fairs.get(c.slug)]
         else:
             universe = build_universe(programs, self.cfg, now)
@@ -1442,12 +1451,12 @@ class PolymarketIMM:
             pending, self._pending = self._pending, None
             self.apply_selection(*pending)
         now = time.time()
-        # a new ski pass re-ranks at once: it changes which markets have a fair
-        ski = self.fairs.ski_passes if self.fairs else 0
-        if (now - self.universe_ts < self.cfg.universe_s and ski == self._ranked_ski) or \
+        # a new ski pass or new events re-rank at once: they change which markets have a fair
+        changes = self.fairs.changes if self.fairs else 0
+        if (now - self.universe_ts < self.cfg.universe_s and changes == self._ranked_on) or \
                 (self._refresher is not None and self._refresher.is_alive()):
             return
-        self._ranked_ski = ski
+        self._ranked_on = changes
         if not self.universe:
             self.apply_selection(*self.compute_selection(now_dt))
             self.universe_ts = now

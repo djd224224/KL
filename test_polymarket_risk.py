@@ -67,6 +67,16 @@ class TestSweeps(_Base):
         self.assertEqual(self.r.hits["KXCPI-26DEC"][0], 1)
         self.assertEqual(self.out(CPI, T + 601), set())
 
+    def test_an_event_the_bot_added_pauses_after_any_fill(self):
+        self.addCleanup(pf.use_pairs, {}, {})
+        ann, bo = "oscw-2027-03-14-a", "oscw-2027-03-14-b"
+        pf.use_pairs({s: {"event": "KXOSCARACTO-27", "ticker": "KXOSCARACTO-27-" + s[-1], "me": True, "dir": 1,
+                          "bets": ["person:" + s[-1]], "dark": []} for s in (ann, bo)}, {})
+        self.r.on_fill(ann, "bid", 2, 40 * C, False, T)
+        self.assertEqual((self.out(ann, T + 3500), self.out(ann, T + 3700), self.out(bo)), ({"bid"}, set(), set()))
+        self.r.on_fill(ann, "bid", 48, 40 * C, True, T + 4000)
+        self.assertEqual(self.out(bo, T + 4001), {"bid", "ask"})      # one winner: every other name is stale
+
     def test_small_partials_add_up_to_a_sweep(self):
         self.r.on_fill(CPI, "bid", 9, 40 * C, False, T)
         self.assertEqual(self.out(CPI), set())

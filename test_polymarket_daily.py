@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import polymarket_daily as E
+import polymarket_fair as pf
 from test_pm_dashboard import DEM, MIDNIGHT, NOW, SKI, iso, put, sample
 
 YDAY = "2099-01-01"
@@ -26,6 +27,7 @@ class Mail(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(pf.use_pairs, {}, {})
         self.sent, self.ok = [], True
         self.programs = [program("ski_1", SKI), program("politics_1", DEM, end=NOW + 86400)]
         for name, new in (("reward_programs", lambda: self.programs), ("REVIEWS", os.path.join(self.root, "reviews")), ("log", lambda m: None),
@@ -140,6 +142,31 @@ class Numbers(Mail):
         text = self.body(now=NOW + 3600)
         for want in ("The bot is not running: its last look at the market was Fri Jan 2, 12:59 PM", "Ski snowfall hit its own loss limit", "still has open: stale"):
             self.assertIn(want, text)
+
+    def test_events_added_and_dropped_that_day(self):
+        run = self.live()
+        self.assertNotIn("New events", self.body())
+        row = lambda ev, q, since, **kw: {"event": ev, "ticker": ev + "-A", "me": True, "dir": 1, "bets": [], "dark": [],   # noqa: E731
+                                          "question": q, "since": since, **kw}
+        noon, today = MIDNIGHT - 12 * 3600, MIDNIGHT + 3600
+        put_pairs = {"a1": row("KXA-99", "Best Actor", noon), "a2": row("KXA-99", "Best Actor", noon), "b": row("KXB-99", "Best Song", today),
+                     "c": row("KXC-99", "Best Film", 1.0, off="the two sites do not price it alike", off_at=noon)}
+        os.makedirs(os.path.join(run, "fair"))
+        with open(os.path.join(run, "fair", "pairs.json"), "w", encoding="utf-8") as f:
+            json.dump({"generated_at": iso(NOW - 3600), "pairs": put_pairs}, f)
+        text = self.body()
+        self.assertIn("added 1 event by itself and dropped 1. It has 2 in all", text)
+        self.assertIn("Best Actor | 2 | KXA-99", text)
+        self.assertIn("Dropped: Best Film, 1 market: the two sites do not price it alike.", text)
+        self.assertNotIn("Best Song", text)                           # today's
+        self.assertNotIn("search for new events", text)
+        with open(os.path.join(run, "fair", "pairs.json"), "w", encoding="utf-8") as f:
+            json.dump({"generated_at": iso(NOW - 20 * 3600), "pairs": {}}, f)
+        self.assertIn("search for new events last finished 20 hours ago", self.body())
+
+    def test_the_switch_is_named_while_it_is_off(self):
+        self.live(fairs={"without": {}, "new_events": {"off": True}})
+        self.assertIn("New events are switched off", self.body())
 
     def test_the_thursday_maintenance_is_not_a_dead_bot(self):
         self.live(closed=True, last_pass=NOW - 4000)

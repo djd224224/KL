@@ -21,13 +21,14 @@ The runs so far:
 | `polymarket_us_client.py` | Signed REST client (Ed25519). Reads go to the signed host: the public gateway is Cloudflare-throttled (429 after ~5 requests). |
 | `polymarket_imm.py` | The bot: universe, scoring, selection, quoting, paper fills, risk, logs. |
 | `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
+| `polymarket_match.py` | Finds new events by itself: which Polymarket reward markets ask a question Kalshi lists too. |
 | `polymarket_risk.py` | Kalshi's risk controls for the fair test: what a fill, a sweep, the tape or a loss stops, and for how long. |
 | `polymarket_live.py` | What Polymarket says happened to our orders: our fills from its trade list, checked against its position list. |
 | `polymarket_feed.py` | Polymarket's own streams, live only: every book we quote, and our fills. |
 | `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop, passes a limit, or a stream is down 30 minutes. |
 | `polymarket_daily.py` | One email a day at 7:15am ET on how the live bot did yesterday. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
-| `test_polymarket_{imm,fair,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
+| `test_polymarket_{imm,fair,match,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
 | `register_polymarket_daily.ps1` | Task "KL polymarket daily email": 7:15am ET, then every 15 minutes for 3 hours until it has gone out. |
@@ -143,6 +144,19 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - **Kalshi's price on ski** (added 2026-12-29). Where Kalshi asks the same resort for the same or an easier amount, its price is a limit on ours: a Polymarket bid never above what Kalshi's sellers ask for a snowfall at least as easy, an ask never below what its buyers bid for one at least as hard, with 10+ contracts there. It covers 6 of 17 resorts and the bot will not rank ski before it has read them.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 
+**New events, by themselves** (Jack 2026-12-30: "Add new events automatically that fit our quoting"; `polymarket_match.py`). The twins above are rules written by hand for one kind of event each. For every other reward market a child process (`polymarket_fair.py match`) looks every 2 hours, or 30 minutes after a new market shows up, whether Kalshi lists the same question. What fits is quoted at the next ranking, with the same size, 3c band, dollar caps and stops as the rest. All of this has to hold:
+- **The same question:** the two titles say the same words once spelling and filler are out ("Oscar Winner: Best Actor" and "Oscar for Best Actor?"). One telling word over (nominee, first round, average, global, exact) and it is another question. Exactly one event on each side fits.
+- **The same date:** a year and month both name agree, and at least one is named by both. A data release may come up to 62 days after the month it is about.
+- **The same outcome:** by name, by rate move, or by strike with the same sign ("above" is not "at least"). A name that fits two is left out.
+- **The same price:** at least two markets of the event with tight books on both sites, 2c or less between the middles (median), and 90% of them inside Kalshi's quotes give or take 3c. An event that is in goes out past 4c or under 75%.
+- **Our rules:** the category is one we quote (elections, politics, entertainment, economics, world, health, science, AI, social, transport); the series is not one the Kalshi bot stopped or never quotes (`OUT`: gas, Netflix charts, earnings dates, single stocks and the like; company numbers `kpic-` / `apdc-` are not even looked at); and its information-risk verdict is "open", from Jack's keeps, then the Kalshi bot's file, then a reading of our own.
+- **Dark days:** an award is out from 2 days before its show and from 2 days before to the end of its nominations day (no known nominations day, no quote); an election from 6 days before the vote; anything else from the day before. Then it stays out.
+
+A market never moves to another Kalshi market once taken. One that stops fitting loses its fair, and so its quotes; what it holds stays, as everywhere else. A read that fails changes nothing. Markets of a matched event without a match of their own are counted when its pool is split, never quoted.
+- Files in the run's `fair\` folder: `match_in.json` (what to look at), `pairs.json` (the answer, with the reason for each event left out under `rows`), `match_verdicts.json`, `match.log`. The bot's log says `NEW EVENT` and `EVENT OUT`; the page and the daily email have them as "New events".
+- **To turn it off:** an empty file `new_events_off.txt` in `run-logs\polymarket-imm\fair-test\`. Their quotes go at the next pass and no new ones are looked for; the hand-written twins and the ski markets go on. Delete it to turn it back on.
+- To keep one event out: the start its slugs share, in `market_stop.json` in the same folder (`{"tickers": {"oscw-2027-03-14-actor": {"until": "2027-03-15T00:00:00Z", "why": "..."}}}`; without an `until` it does nothing).
+
 **What the fair does:**
 - The book's middle must sit within 4c (ski) or 3c (twin) of the fair, or nobody quotes it.
 - A bid never sits above the fair and an ask never below it, state winners excepted (1c, above). A side may step one tick back to respect that; further back, it is left out.
@@ -157,7 +171,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 | Order groups, event sweep breaker | 20 contracts or a whole order taken on one side of an event in a pass: that side of the event is out 10, then 30, then 60 minutes |
 | Correlated-group breaker | two events of one region, release or party swept the same way |
 | Candidate breaker, name unwind | a full lot on a person; net short past half the person cap = no more asks until flat |
-| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather and politics; half size against a move |
+| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather, politics and new events; half size against a move |
 | Tape burst, toxic fills, bait stop | 100+ contracts traded in an event in a pass; two markets picked off in an hour; an order bought out alone at a price only we held |
 | Loss halts | the day's, and one per family |
 | Hand stops, news pauses, election week | Kalshi's own files are read, so a stop there stops the same market here; `market_stop.json` in the run folder adds to them |

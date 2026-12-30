@@ -44,6 +44,7 @@ ROWS = 10                # fills, positions: the rest is on the page
 FULL_DAY = 0.85          # of the day up and allowed to quote, as in the test's bar
 PAGE_GAP_S = 0.8         # between pages of the reward list: its limit is 5 a second and the bot reads it too
 STALE_S = 900.0
+MATCH_LATE_S = 12 * 3600.0   # new events are looked for every 2 hours
 ENDS_S = 3 * 86400.0
 GOAL_DAYS = 5            # a review older than this no longer says where the firm stands
 WORTH = 1.0              # $ a day below which an idea is not worth a line
@@ -136,6 +137,7 @@ def goal(reviews: str, day: str) -> dict:
 def gather(root: str, day: str, now: float, programs: Optional[List[dict]], known: Optional[List[str]]) -> dict:
     """Everything the email says, from the live run's folder."""
     run, test = os.path.join(root, "live"), pf.read_json(os.path.join(root, "test.json"))
+    matched = pf.load_pairs(os.path.join(run, "fair"))
     st = pf.read_json(os.path.join(run, "status.json"))
     paid = pf.read_json(os.path.join(run, "earnings.json")).get("days") or {}
     pnl = pd.read_pnl(run)
@@ -158,11 +160,31 @@ def gather(root: str, day: str, now: float, programs: Optional[List[dict]], know
     return {"day": day, "now": now, "st": st, "days": days, "row": next((d for d in days if d["d"] == day), None),
             "markets": pd.window_markets(pnl, [day], fills, start, end), "fills": fills, "names": names, "paid": paid,
             "stops": [r for r in pd.rows_of(os.path.join(run, f"risk_{day}.jsonl"))],
+            "events": new_events(matched, start, end), "matched_at": pd.epoch(matched.get("generated_at")),
             "watch": pf.read_json(os.path.join(run, "watch.json")).get("told") or [],
             "skipped": (pd.tail_row(sel[-1][1]) if sel else {}).get("skipped") or [],
             "bar": pe.fair_verdict(scored, test.get("pass") or {}, {d: sum(v.values()) for d, v in paid.items()}),
             "scored_from": test.get("scored_from"), "pools": pools, "known": known,
             "ending": ends_soon(programs or [], pace, now), "goal": goal(REVIEWS, day), "page": test.get("page")}
+
+
+def new_events(matched: dict, start: float, end: float) -> dict:
+    """The events the bot added by itself (polymarket_match): {"on": how many now, "added" and
+    "dropped" between start and end: [(question, markets, Kalshi's event or why)]}."""
+    by: Dict[str, List[dict]] = {}
+    for p in (matched.get("pairs") or {}).values():
+        by.setdefault(p["event"], []).append(p)
+    added, dropped, on = [], [], 0
+    for event, ps in by.items():
+        live = [p for p in ps if not p.get("off")]
+        on += bool(live)
+        fresh = [p for p in live if start <= p["since"] < end]
+        gone = [p for p in ps if p.get("off") and start <= p["off_at"] < end]
+        if fresh:
+            added.append((fresh[0]["question"], len(fresh), event))
+        if gone and not live:
+            dropped.append((gone[0]["question"], len(gone), gone[0]["off"]))
+    return {"on": on, "added": sorted(added, key=lambda r: (-r[1], r[0])), "dropped": sorted(dropped)}
 
 
 # ------------------------------------------------------------------ the email
@@ -196,6 +218,11 @@ def trouble(f: dict) -> List[str]:
         out.append(f"It could quote only {row['up']:.0%} of the day.")
     for name, n in sorted((st.get("trouble") or {}).items()):
         out.append(f"Since its last start: {name}, {n} times.")
+    switched = ((st.get("fairs") or {}).get("new_events") or {}).get("off")
+    if switched:
+        out.append("New events are switched off (new_events_off.txt).")
+    elif f["matched_at"] and now - f["matched_at"] > MATCH_LATE_S:
+        out.append(f"The search for new events last finished {(now - f['matched_at']) / 3600:.0f} hours ago.")
     if f["watch"]:
         out.append("The 5-minute check still has open: " + ", ".join(f["watch"]) + ".")
     return out
@@ -291,6 +318,16 @@ def blocks(f: dict) -> List[Block]:
              money(p["pos"] * (m - p["avg"]), True), dollars(risk)] for risk, s, p, m in sorted(held, key=lambda h: -h[0])[:ROWS]])))
         if len(held) > ROWS:
             out.append(("p", f"The {ROWS} biggest of {len(held)}."))
+    ev = f["events"]
+    if ev["added"] or ev["dropped"]:
+        out += [("h", "New events"), ("p", f"The bot added {many(len(ev['added']), 'event')} by itself and dropped {len(ev['dropped'])}. "
+                                           f"It has {ev['on']} in all, each priced from the same question on Kalshi.")]
+        if ev["added"]:
+            out.append(("table", (["Added", "Markets", "Priced from"], [[q, f"{n}", e] for q, n, e in ev["added"][:ROWS]])))
+        if len(ev["added"]) > ROWS:
+            out.append(("p", f"The {ROWS} with the most markets of {len(ev['added'])}."))
+        if ev["dropped"]:
+            out.append(("li", [f"Dropped: {q}, {many(n, 'market')}: {why}." for q, n, why in ev["dropped"][:ROWS]]))
     todo = ideas(f)
     out.append(("h", "Toward 2x"))
     out.append(("li", todo) if todo else ("p", "Nothing new: no limit keeps a paying market out, and no reward program is new or about to end."))
@@ -355,7 +392,7 @@ def as_html(title: str, big: Optional[float], items: List[Block]) -> str:
         elif kind == "li":
             out.append('<ul style="margin:0 0 10px;padding-left:20px;line-height:1.5">' + "".join(f"<li>{esc(t)}</li>" for t in x) + "</ul>")
         else:
-            left = [i for i, h in enumerate(x[0]) if h in ("Market", "Held", "Type", "Program", "Day", "Time (ET)", "For example")]
+            left = [i for i, h in enumerate(x[0]) if h in ("Market", "Held", "Type", "Program", "Day", "Time (ET)", "For example", "Added")]
             rows = ["<tr>" + "".join(cell(t, n == 0, i in left) for i, t in enumerate(r)) + "</tr>" for n, r in enumerate([x[0], *x[1]])]
             out.append('<table style="border-collapse:collapse;width:100%;margin:0 0 10px">' + "".join(rows) + "</table>")
     return "\n".join(out + ["</div>"])

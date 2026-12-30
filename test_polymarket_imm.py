@@ -595,7 +595,10 @@ FED = "rdc-usfed-fomc-2098-01-27-"
 class _Fairs:
     """A FairBook with the answers written in."""
     def __init__(self, p):
-        self.p, self.ski_passes, self.titles, self.passes = dict(p), 0, {}, 0
+        self.p, self.changes, self.titles, self.passes, self.offered = dict(p), 0, {}, 0, []
+
+    def offer(self, slugs):
+        self.offered = sorted(slugs)
 
     def get(self, slug, now=None):
         return fair(self.p[slug]) if slug in self.p else None
@@ -681,6 +684,7 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual(list(bot.selected), [DEM])
         self.assertEqual(set(self.x.reads), {DEM})
         self.assertEqual(set(self.f.titles), {DEM, REP})           # both are worth a fair
+        self.assertIn(other, self.f.offered)                       # the matcher may find it one
         self.assertEqual({(o.side, o.price) for o in bot.orders.values()}, {("bid", 40 * C), ("ask", 42 * C)})
         self.assertEqual({o.ahead for o in bot.orders.values()}, {900.0})
         self.assertTrue(bot.dir.endswith(os.path.join("fair-test", "paper")))
@@ -695,6 +699,27 @@ class TestFairRun(unittest.TestCase):
         bot.cycle()
         n = {s: bot.universe[s].slices[0].group_n for s in slugs}
         self.assertEqual(n, {slugs[0]: 2, slugs[1]: 2, slugs[2]: 1})
+
+    def test_a_new_event_is_quoted_and_its_pool_split_over_all_its_markets(self):
+        ann, bo, cy = (f"oscw-2099-03-14-{x}" for x in "abc")
+        q = "Oscar Winner: Best Actor"
+        bot = self.bot([DEM, ann, bo, cy], question={ann: q, bo: q, cy: q})
+        bot.cycle()
+        self.assertEqual((list(bot.selected), self.f.passes), ([DEM], 1))
+        self.assertEqual(self.f.offered, [DEM, ann, bo, cy])        # FairBook.offer drops what a rule covers
+        self.addCleanup(pf.use_pairs, {}, {})
+        found = lambda x: {"event": "KXOSCARACTO-99", "ticker": "KXOSCARACTO-99-" + x, "me": True, "dir": 1,     # noqa: E731
+                           "bets": ["person:" + x], "question": q, "dark": []}
+        pf.use_pairs({ann: found("A"), bo: found("B")}, {cy: q})
+        self.f.changes = 1
+        bot.cycle()
+        bot._refresher.join(10)
+        bot.cycle()
+        self.assertEqual(set(bot.selected), {DEM, ann, bo})
+        self.assertEqual({s: c.slices[0].group_n for s, c in bot.universe.items()}, {DEM: 1, ann: 3, bo: 3})
+        self.assertNotIn(cy, self.x.reads)                          # counted, never read
+        self.assertEqual(self.f.passes, 2)                          # their Kalshi prices came with the ranking
+        self.assertEqual({o.slug for o in bot.orders.values()}, {DEM, ann, bo})
 
     def test_group_caps_count_what_is_held_too(self):
         slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
@@ -716,7 +741,7 @@ class TestFairRun(unittest.TestCase):
         bot.cycle()
         bot.cycle()
         self.assertIsNone(bot._refresher)
-        self.f.ski_passes = 1
+        self.f.changes = 1
         bot.cycle()
         self.assertIsNotNone(bot._refresher)
         bot._refresher.join(10)
