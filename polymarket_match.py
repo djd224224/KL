@@ -632,13 +632,15 @@ def award_days(folder: str) -> Callable[[str], List[date]]:
 
 
 def read_markets(client, slugs: List[str]) -> Dict[str, dict]:
-    """slug -> question, title and quotes, SLUGS_A_READ at a time."""
+    """slug -> question, title, quotes, sizes and when it was listed, SLUGS_A_READ at a time."""
     out: Dict[str, dict] = {}
     for i in range(0, len(slugs), SLUGS_A_READ):
         for m in client.markets(slug=slugs[i:i + SLUGS_A_READ], limit=200):
             out[m.get("slug")] = {"question": m.get("question") or "", "title": m.get("title") or "",
                                   "bid": _f((m.get("bestBidQuote") or {}).get("value")) or None,
-                                  "ask": _f((m.get("bestAskQuote") or {}).get("value")) or None}
+                                  "ask": _f((m.get("bestAskQuote") or {}).get("value")) or None,
+                                  "tick": m.get("orderPriceMinTickSize"), "min_qty": m.get("minimumTradeQty"),
+                                  "since": m.get("startDate")}
     return {s: out[s] for s in slugs if s in out}
 
 

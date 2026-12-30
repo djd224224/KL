@@ -77,6 +77,9 @@ MATCH_S = 2 * 3600.0     # new events are looked for this often ...
 MATCH_NEW_S = 30 * 60.0  # ... and at the earliest this long after the last start, when a market is new
 MATCH_KILL_S = 30 * 60.0
 MATCH_RPS = 2
+BOARD_KILL_S = 20 * 60.0
+BOARD_RPS = 2            # polymarket_board.py: what the bot does not quote, for the page
+BOARD_OFF = "board_off.txt"    # while this file is in the fair folder, that is not read
 TICKERS_A_READ = 100     # Kalshi markets in one read, for the pairs
 
 
@@ -247,10 +250,12 @@ def election(slug: str) -> bool:
 
 
 def size_kind(slug: str) -> str:
-    """Which of Config.sizes a market rests: a vote, snow, or U.S. data (jobs, CPI, GDP and the
-    Fed; not the other central banks). '' = the size of everything else."""
+    """Which of Config.sizes a market rests: a vote, an award, snow, or U.S. data (jobs, CPI, GDP
+    and the Fed; not the other central banks). '' = the size of everything else."""
     if election(slug):
         return "election"
+    if slug.startswith("tac-"):                  # Oscars, Globes, Critics Choice, Grammys: winners, nominees
+        return "awards"
     return "ski" if family(slug) == "ski" else "us_data" if _US_DATA_RE.match(slug) else ""
 
 
@@ -577,10 +582,10 @@ def ski_slim(full: dict, now: datetime) -> dict:
             "out": out}
 
 
-def write_json(path: str, obj) -> None:
+def write_json(path: str, obj, small: bool = False) -> None:
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=1, sort_keys=True)
+        json.dump(obj, f, sort_keys=True, **({"separators": (",", ":")} if small else {"indent": 1}))
     replace_retry(tmp, path)
 
 
@@ -674,6 +679,9 @@ class FairBook:
         self._pairs_mtime = 0.0
         self._match_proc = None
         self._match_started = 0.0
+        self._board_in: Optional[dict] = None       # the last reading of the reward list, for the board
+        self._board_proc = None
+        self._board_started = 0.0
         self.new_off = bool(off_file) and os.path.exists(off_file)
         self.load_pairs()
 
@@ -685,6 +693,10 @@ class FairBook:
     def offer(self, slugs) -> None:
         """Reward markets without a hand-written rule: what the next match pass looks at."""
         self._offered = sorted(s for s in slugs if not (_SKI_RE.match(s) or _by_hand(s)))
+
+    def board(self, rows: List[dict], sports: int) -> None:
+        """The reward list as just read, its rows outside sport: what the next board pass looks at."""
+        self._board_in = {"at": time.time(), "rows": rows, "sports": sports}
 
     def _get(self) -> Callable[[str, dict], dict]:
         if self._kalshi is None:
@@ -807,6 +819,7 @@ class FairBook:
             self.log(f"new events are switched {'off' if off else 'on'}")
         self.load_pairs()
         self._tick_match(now)
+        self._tick_board(now, quoted)
         self.load_ski()
         if self._ski_proc is not None:
             code = self._ski_proc.poll()
@@ -858,13 +871,36 @@ class FairBook:
             if code:
                 self.log(f"match pass failed (exit {code}); see match.log")
             self._match_proc = None
-        if self.new_off or not self._offered or self._ski_proc is not None or now - self._match_started < MATCH_NEW_S \
-                or kalshi_closed(datetime.now(timezone.utc)):
+        if self.new_off or not self._offered or self._ski_proc is not None or self._board_proc is not None \
+                or now - self._match_started < MATCH_NEW_S or kalshi_closed(datetime.now(timezone.utc)):
             return
         if now - self._matched_at >= MATCH_S or not self._looked.issuperset(self._offered):
             self._match_started = now
             write_json(os.path.join(self.root, "match_in.json"), {"slugs": self._offered})
             self._match_proc = self._child("match", MATCH_RPS)
+
+    def _tick_board(self, now: float, quoted) -> None:
+        """The page's pass over what we do not quote, once per reading of the reward list."""
+        if self._board_proc is not None:
+            code = self._board_proc.poll()
+            if code is None:
+                if now - self._board_started > BOARD_KILL_S:
+                    self.log(f"board pass ran past {BOARD_KILL_S / 60:.0f} min: stopped")
+                    self._board_proc.kill()
+                return
+            if code:
+                self.log(f"board pass failed (exit {code}); see board.log")
+            self._board_proc = None
+        if self._board_in is None or self._ski_proc is not None or self._match_proc is not None \
+                or os.path.exists(os.path.join(self.root, BOARD_OFF)):
+            return
+        job, self._board_in, self._board_started = self._board_in, None, now
+        why = {s: w for s in self.titles if covers(s) and (w := self.why(s))}
+        try:
+            write_json(os.path.join(self.root, "board_in.json"), {**job, "quoted": sorted(quoted), "why": why}, small=True)
+            self._board_proc = self._child("board", BOARD_RPS)
+        except OSError as e:                     # it is for the page only: the quotes go on
+            self.log(f"board pass not started: {e}")
 
     def load_pairs(self) -> None:
         """The matcher's last answer, when it is new."""
@@ -930,7 +966,7 @@ class FairBook:
     def stop(self) -> None:
         if self.stream:
             self.stream.stop()
-        for proc in (self._ski_proc, self._match_proc):
+        for proc in (self._ski_proc, self._match_proc, self._board_proc):
             if proc is not None and proc.poll() is None:
                 proc.kill()
 
@@ -991,13 +1027,16 @@ class FairBook:
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("what", choices=("ski", "match"))
+    ap.add_argument("what", choices=("ski", "match", "board"))
     ap.add_argument("--dir", required=True, help="the bot's fair folder (ski_in.json in, ski.json out; "
-                                                 "match_in.json in, pairs.json out)")
+                                                 "match_in.json in, pairs.json out; board_in.json in, board.json out)")
     args = ap.parse_args(argv)
     t0 = time.time()
     if args.what == "match":
         said = mm.child(args.dir)
+    elif args.what == "board":
+        import polymarket_board as pb
+        said = pb.child(args.dir)
     else:
         said = "{} resort-dates with a fair, {} without".format(*ski_child(args.dir))
     print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {args.what}: {said}, "

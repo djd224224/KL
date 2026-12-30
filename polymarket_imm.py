@@ -53,6 +53,7 @@ cancelled instead after a HALT file or a loss stop, or while cancel_on_restart.t
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import math
 import os
@@ -70,6 +71,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import imm_single_instance
+import polymarket_board as pb
 import polymarket_fair as pf
 import polymarket_feed
 import polymarket_live as pl
@@ -108,6 +110,7 @@ RENEW_FROM = 0.6              # an order is renewed between this share of its ti
 ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
 ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives 15 minutes)
 STUCK_S = 600.0               # no new pass for this long: the process ends and the task starts it again
+NIGHT_OFF = "night_off.txt"   # this file in the test's folder: the day's sizes at every hour
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
 BOOKS_S = 5.0                 # a resumed run waits this long at most for the stream's first books
@@ -256,6 +259,9 @@ class Config:
     name: str = ""                 # a run of its own: status_root/<name>/{paper,live}
     fair_gate: bool = False        # quote only what polymarket_fair.py can price
     sizes: Dict[str, float] = field(default_factory=dict)   # contracts a side by pf.size_kind; not there = `levels`
+    night_hours: Tuple[int, int] = (0, 0)   # ET, from and to: when a market may rest and hold more than that ...
+    night_times: Tuple[int, int] = (1, 1)   # ... up to this many times it; on a Saturday the second
+    night_budget: float = 0.0      # `budget` in those hours, when it is larger
     fair_max_back: int = 1         # ticks behind the touch a side may go to stay on its side of the fair
     group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet (pf.groups), by kind or for one: "region:colorado"
     rest_share: float = 1.0        # what a resting dollar counts against group_caps; a held one counts in full
@@ -313,20 +319,23 @@ class Config:
     @classmethod
     def fair_test(cls) -> "Config":
         """The fair test's profile: small size, wide breadth, fair values only. Its dollars
-        (budget, paper_cash, daily_loss, family_loss, group_caps, rest_share) and its pass bar
-        are in test.json, next to its logs: this repo is public. Without the file, October's
-        budget applies."""
+        (budget, night_budget, paper_cash, daily_loss, family_loss, group_caps, rest_share) and
+        its pass bar are in test.json, next to its logs: this repo is public. Without the file,
+        October's budget applies."""
         c = cls.from_env()
         c.name, c.fair_gate, c.keep_state = "fair-test", True, True
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
-        # Jack 2026-12-30: elections, then "Yes" to ski and U.S. data; pos_cap stays, so one full
-        # fill ends that side
-        c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0}
+        # Jack 2026-12-30: elections, then "Yes" to ski and U.S. data, then "Raise awards to 100
+        # too"; pos_cap stays, so one full fill ends that side
+        c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0}
+        # Jack 2026-12-30: "Apply the kalshi overnight size up too": the launcher's
+        # IMM_HOUR_SIZE_MULT_NEXT and incentive_mm.SAT_QUIET_HOUR_MULT
+        c.night_hours, c.night_times = (0, 9), (3, 4)
         c.max_markets = c.max_per_event = 300        # the dollars do the limiting
         c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
-            if k in ("budget", "paper_cash", "daily_loss", "family_loss", "rest_share"):
+            if k in ("budget", "night_budget", "paper_cash", "daily_loss", "family_loss", "rest_share"):
                 setattr(c, k, float(v))
             elif k == "group_caps":
                 c.group_caps = {str(g): float(x) for g, x in v.items()}
@@ -335,6 +344,17 @@ class Config:
     def levels_for(self, slug: str) -> Tuple[Tuple[int, float], ...]:
         size = self.sizes.get(pf.size_kind(slug)) if self.sizes else None
         return ((0, size),) if size else self.levels
+
+    def night(self, now: Optional[datetime] = None) -> int:
+        """How many times its size a market may rest at this hour."""
+        et = (now or datetime.now(timezone.utc)).astimezone(ET)
+        if not self.night_hours[0] <= et.hour < self.night_hours[1] or \
+                os.path.exists(os.path.join(self.status_root, self.name, NIGHT_OFF)):
+            return 1
+        return self.night_times[et.weekday() == 5]
+
+    def budget_at(self, night: int) -> float:
+        return max(self.budget, self.night_budget) if night > 1 else self.budget
 
 
 def cap_of(caps: Dict[str, float], group: str) -> Optional[float]:
@@ -750,11 +770,13 @@ def fair_side(side: str, px: int, tick: int, fair: float, max_back: int) -> Opti
 def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_qty: float,
                  levels: Tuple[Tuple[int, float], ...], target: float, pos: float,
                  cfg: Config, halted_sides: frozenset = frozenset(),
-                 fair: Optional[pf.Fair] = None, half_sides: frozenset = frozenset()) -> List[Quote]:
+                 fair: Optional[pf.Fair] = None, half_sides: frozenset = frozenset(),
+                 times: int = 1) -> List[Quote]:
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
     cfg.fair_gate, only around a fair the book agrees with, neither side past
-    what the fair allows it (Fair.edge). half_sides rest half size."""
+    what the fair allows it (Fair.edge). half_sides rest half size. `times` is the overnight
+    step, on the sizes and on the position cap."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
@@ -769,7 +791,8 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     for side, ext, opp in (("bid", ext_bids, ba), ("ask", ext_offers, bb)):
         if side in halted_sides:
             continue
-        room, mult = side_room(side, pos, cfg.pos_cap)
+        room, mult = side_room(side, pos, cfg.pos_cap * times)
+        mult *= times
         # the long-shot side's worst case is the far boundary: half size (STRATEGY.md 4.4)
         if (side == "ask" and mid <= 0.20) or (side == "bid" and mid >= 0.80):
             mult *= 0.5
@@ -1015,6 +1038,7 @@ class Selected:
     est_rate_s: float = 0.0
     reserve: float = 0.0
     reduce_only: bool = False      # held, but over a limit: only the side that closes it
+    times: int = 1                 # its size overnight, in day sizes: what the limits had room for
 
 
 class PolymarketIMM:
@@ -1069,7 +1093,7 @@ class PolymarketIMM:
             os.path.join(self.dir, "fair"), log,
             stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json")),
             off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt")) if cfg.fair_gate else None)
-        self._ranked_on = 0            # the fairs' `changes` the current picks were ranked on
+        self._ranked_on = (0, 1)       # the fairs' `changes` and the overnight step of the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0
         self._row: Dict[str, List[float]] = {}     # market -> [row start, $ accrued, seconds]
@@ -1092,6 +1116,7 @@ class PolymarketIMM:
         self.tops: Dict[str, tuple] = {}           # market -> the others' book at the last read
         self.new_fills: Dict[str, list] = {}       # market -> fills since its last read
         self.unread: Dict[str, int] = {}           # market -> failed book reads in a row
+        self.night = 1                             # the overnight step of this pass
         self.use: Dict[str, Tuple[float, float]] = {}     # market -> $ held, $ resting ...
         self.group_use: Counter = Counter()        # ... and per limit
         # the live fair test's own books
@@ -1305,9 +1330,17 @@ class PolymarketIMM:
         if not self.cfg.fair_gate:
             return self.client.incentives()
         if not self._programs or time.time() - self._programs_ts >= self.cfg.universe_s:
-            self._programs = self.client.incentives(
-                keep=lambda p: pf.covers(p.get("marketSlug") or "") or mm.wanted(p))
+            board, sports = [], 0
+
+            def keep(p: dict) -> bool:
+                nonlocal sports
+                if pb.listed(p):
+                    board.append(p)
+                sports += (p.get("category") or "").upper() == "SPR" and p.get("instrumentState") not in pb.GONE
+                return bool(pf.covers(p.get("marketSlug") or "")) or mm.wanted(p)
+            self._programs = self.client.incentives(keep=keep)
             self._programs_ts = time.time()
+            self.fairs.board(board, sports)
             self.fairs.offer(p["marketSlug"] for p in self._programs if mm.wanted(p))
         beside = pf.siblings()
         return [p for p in self._programs if p["marketSlug"] in beside or pf.covers(p["marketSlug"])]
@@ -1393,16 +1426,17 @@ class PolymarketIMM:
         with ThreadPoolExecutor(max_workers=8) as ex:
             return {slug: r for slug, r in ex.map(one, slugs) if r is not None}
 
-    def evaluate(self, cand: Candidate, info: MarketInfo, md: dict,
-                 at: Optional[float] = None) -> Tuple[List[Quote], float, ShareEst]:
-        """Quotes we'd rest (at the time `at`), our expected $/s, and the share estimate."""
+    def evaluate(self, cand: Candidate, info: MarketInfo, md: dict, at: Optional[float] = None,
+                 times: int = 1) -> Tuple[List[Quote], float, ShareEst]:
+        """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
+        the share estimate."""
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels_for(cand.slug),
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
                               self.fairs.get(cand.slug) if self.cfg.fair_gate else None,
-                              self.half.get(cand.slug, frozenset()))
+                              self.half.get(cand.slug, frozenset()), times)
         qb = {q.price: q.size for q in quotes if q.side == "bid"}
         qa = {q.price: q.size for q in quotes if q.side == "ask"}
         rate = 0.0
@@ -1458,7 +1492,8 @@ class PolymarketIMM:
             bonus = 100.0 if slug in held else 1.15 if slug in keep else 1.0
             scored.append((rate * 86400 / max(reserve, 1.0) * bonus, cand, info, rate, reserve))
         scored.sort(key=lambda r: -r[0])
-        budget = self.budget_dollars()
+        night = self.cfg.night(now)
+        budget = self.budget_dollars(night)
         fill = RANK_FILL if self.risk else 1.0
         chosen: Dict[str, Selected] = {}
         per_cluster: Counter = Counter()
@@ -1491,13 +1526,46 @@ class PolymarketIMM:
             per_cluster[cluster] += 1
             per_program[program] += 1
             used += reserve
+        if night > 1:
+            self._size_up(chosen, books, night, at, fill * budget - used, per_group, fill)
         summary = {
             "universe": len(universe), "books": len(books), "scored": len(scored),
             "budget": round(budget, 2), "secs": round(time.time() - t0, 1),
             "chosen": [{"slug": s.cand.slug, "programs": [x.program_id for x in s.cand.slices],
-                        "est_day": round(s.est_rate_s * 86400, 2), "reserve": round(s.reserve, 2)}
+                        "est_day": round(s.est_rate_s * 86400, 2), "reserve": round(s.reserve, 2),
+                        **({"times": s.times} if s.times > 1 else {})}
                        for s in chosen.values()], **({"skipped": skipped} if self.risk else {})}
         return universe, chosen, summary
+
+    def _size_up(self, chosen: Dict[str, Selected], books: dict, night: int, at: Optional[float],
+                 room: float, per_group: Counter, fill: float) -> None:
+        """Overnight: a second, third ... day's size where the limits have room for it, the best
+        next dollar first. Every pick already has its first: no market pays for another's third.
+        A bigger order has to fit the shared bets' limits when it fills whole."""
+        def step(sel: Selected) -> Optional[tuple]:
+            times, slug = sel.times + 1, sel.cand.slug
+            if times > night or sel.reduce_only:
+                return None
+            quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times)
+            reserve, more = added_dollars(quotes, self._pos(slug)), rate - sel.est_rate_s
+            return (-more / max(reserve - sel.reserve, 1.0), slug, times, rate, reserve) if more > 0 else None
+
+        steps = [s for s in map(step, chosen.values()) if s]
+        heapq.heapify(steps)
+        while steps:
+            _, slug, times, rate, reserve = heapq.heappop(steps)
+            sel, shared = chosen[slug], self._groups(slug)
+            more = reserve - sel.reserve
+            counted = self._counted(0.0, more)
+            whole = reserve - self._counted(0.0, sel.reserve)
+            if more > room or any(per_group[g] + whole > fill * cap_of(self.cfg.group_caps, g) for g in shared):
+                continue
+            room -= more
+            per_group.update(dict.fromkeys(shared, counted))
+            sel.times, sel.est_rate_s, sel.reserve = times, rate, reserve
+            after = step(sel)
+            if after:
+                heapq.heappush(steps, after)
 
     def _groups(self, slug: str) -> List[str]:
         """The capped bets this market is part of: its event, and the bets events share."""
@@ -1534,8 +1602,9 @@ class PolymarketIMM:
             self._resumed = False
             return
         now = time.time()
-        # a new ski pass or new events re-rank at once: they change which markets have a fair
-        changes = self.fairs.changes if self.fairs else 0
+        # a new ski pass or new events re-rank at once: they change which markets have a fair;
+        # so do the hours in which more may rest, when they start and end
+        changes = (self.fairs.changes if self.fairs else 0, self.cfg.night(now_dt))
         if (now - self.universe_ts < self.cfg.universe_s and changes == self._ranked_on) or \
                 (self._refresher is not None and self._refresher.is_alive()):
             return
@@ -1555,9 +1624,9 @@ class PolymarketIMM:
         self._refresher = threading.Thread(target=work, name="pmimm-refresh", daemon=True)
         self._refresher.start()
 
-    def budget_dollars(self) -> float:
+    def budget_dollars(self, night: int = 1) -> float:
         if not self.live or self.booked:         # resting orders use no cash up: trim() watches what is left
-            return self.cfg.budget
+            return self.cfg.budget_at(night)
         try:
             bp = sum(float(b.get("buyingPower") or 0) for b in self.client.balances()
                      if b.get("currency", "USD") == "USD")
@@ -1594,24 +1663,30 @@ class PolymarketIMM:
         p = self.ledger.get(slug)
         return position_risk(p.pos, self.marks.get(slug, int(p.avg) or PIPS // 2)) if p and p.pos else 0.0
 
+    def _more(self, slug: str, now: Tuple[float, float], whole: bool = False) -> Dict[str, float]:
+        """What each limit would count on top of now, were ($ held, $ resting) this market's."""
+        was = self.use.get(slug, (0.0, 0.0))
+        counted = (sum(now) if whole else self._counted(*now)) - self._counted(*was)
+        return {"budget": sum(now) - sum(was), **dict.fromkeys(self._groups(slug), counted)}
+
+    def _fits(self, slug: str, quotes: List[Quote], whole: bool = False) -> bool:
+        """Whether the limits have room for the quotes (`whole`: also once they fill whole).
+        The free cash has to cover each market's on their own: the exchange refuses what it
+        does not, and after a fill cancels it."""
+        rest, cash = added_dollars(quotes, self._pos(slug)), self.account.get("buying_power")
+        caps = {**self.cfg.group_caps, "budget": self.cfg.budget_at(self.night)}
+        return (cash is None or rest <= cash) and all(
+            self.group_use[g] + usd <= cap_of(caps, g) + 1e-6
+            for g, usd in self._more(slug, (self._held_risk(slug), rest), whole).items())
+
     def trim(self, slug: str, sel: Selected, quotes: List[Quote], unwind: bool) -> List[Quote]:
-        """The quotes the limits leave room for: all of them, or only what closes a position.
-        The free cash has to cover each market's quotes on their own: the exchange refuses
-        what it does not, and after a fill cancels it."""
+        """The quotes the limits leave room for: all of them, or only what closes a position."""
         pos, held = self._pos(slug), self._held_risk(slug)
-        was, now = self.use.get(slug, (0.0, 0.0)), (held, added_dollars(quotes, pos))
-        groups, cash = self._groups(slug), self.account.get("buying_power")
-
-        def more(g: str) -> float:
-            return sum(now) - sum(was) if g == "budget" else self._counted(*now) - self._counted(*was)
-
-        if unwind or sel.reduce_only or (cash is not None and now[1] > cash) or \
-                self.group_use["budget"] + more("budget") > self.cfg.budget + 1e-6 or \
-                any(self.group_use[g] + more(g) > cap_of(self.cfg.group_caps, g) + 1e-6 for g in groups):
+        now = (held, added_dollars(quotes, pos))
+        if unwind or sel.reduce_only or not self._fits(slug, quotes):
             quotes = [q for q in closing_only(quotes, pos) if q.size >= sel.info.min_qty]
             now = (held, 0.0)
-        for g in ("budget", *groups):
-            self.group_use[g] += more(g)
+        self.group_use.update(self._more(slug, now))
         self.use[slug] = now
         return quotes
 
@@ -2345,6 +2420,7 @@ class PolymarketIMM:
             self._keep_state()
             return
         unwind = os.path.exists(os.path.join(self.dir, "UNWIND_ONLY"))
+        self.night = self.cfg.night(now_dt)
         if self.risk:
             self.watch_risk()
             self.cancel_held()
@@ -2417,7 +2493,10 @@ class PolymarketIMM:
             if self.risk:
                 self.half[slug] = self.risk.halved(slug, self.mid_hist.get(slug, []), now)
                 self.cancel_held()
-            quotes, rate, est = self.evaluate(sel.cand, sel.info, md)
+            times = min(sel.times, self.night)
+            quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times)
+            if times > 1 and not self._fits(slug, quotes, whole=True):       # the day's size may still fit
+                quotes, rate, est = self.evaluate(sel.cand, sel.info, md)
             if self.risk:
                 quotes = self.trim(slug, sel, quotes, unwind)
             live = [o for o in self.orders.values() if o.slug == slug]
@@ -2537,7 +2616,8 @@ class PolymarketIMM:
                 "market_halts": {s: t for s, t in self.market_halt.items() if t > now},
                 "trouble": dict(self.trouble), "account": self.account,
                 "stream": self._stream_status(), "early": dict(self.early), "kept": self.kept,
-                "limits": {"budget": self.cfg.budget, "daily_loss": self.cfg.daily_loss,
+                "night": self.night,
+                "limits": {"budget": self.cfg.budget_at(self.night), "daily_loss": self.cfg.daily_loss,
                            "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps,
                            "rest_share": self.cfg.rest_share},
                 "use": {g: round(v, 2) for g, v in self.group_use.items() if v > 0.005},
@@ -2555,6 +2635,7 @@ class PolymarketIMM:
                 "fair": round(fair.p, 4) if fair else None, "source": fair.source if fair else "",
                 "bid": bids[0][0] / PIPS if bids else None, "ask": offers[0][0] / PIPS if offers else None,
                 "half": sorted(self.half.get(slug, ())), "reduce_only": self.selected[slug].reduce_only,
+                "times": min(self.selected[slug].times, self.night),
                 "blocked": self.risk.blocked(slug, now), "usd": round(sum(self.use.get(slug, ())), 2)}
 
     def _watchdog(self) -> None:

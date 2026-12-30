@@ -17,6 +17,8 @@ Where each number comes from:
 - mark-outs: a fill against the middle of the others' book 5 and 30 minutes later, from the
   `cycle` rows (one per market every 5 minutes).
 - the book, fairs, limits, stops: status.json, written after every pass.
+- unquoted, new and upcoming markets: fair/board.json, from polymarket_board.py's pass over the
+  reward list every half hour.
 
 The look, the charts and the tables ARE the Kalshi page's: they are cut out of
 imm_dashboard_template.html at each build, so a fix there shows here too. If a marker they are
@@ -34,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+import polymarket_board as pb
 import polymarket_fair as pf
 from replace_retry import replace_retry
 
@@ -281,7 +284,7 @@ def health(run: str, st: dict, now: float, today: str) -> dict:
         pass
     watch = pf.read_json(os.path.join(run, "watch.json"))
     fresh = {n: epoch_file(os.path.join(run, n if "." in n else f"{n}_{today}.jsonl"))
-             for n in ("status.json", "pnl", "cycle", "selection", "fills", "orders", "earnings.json", "watch.json")}
+             for n in ("status.json", "pnl", "cycle", "selection", "fills", "orders", "earnings.json", "watch.json", "fair/board.json")}
     return {"at": last_pass(st), "closed": bool(st.get("closed")), "started": epoch(st.get("started")), "cycles": st.get("cycles"),
             "orders": dict(orders), "errors": errors, "last_error": last, "trouble": st.get("trouble") or {},
             "watch_at": watch.get("at"), "watch_on": watch.get("told") or [], "files": fresh}
@@ -328,13 +331,14 @@ def build(run: str, now: Optional[float] = None) -> dict:
         row = info.get(s) or []
         names[s] = [labels.get(s) or " | ".join(x for x in row[2:4] if x) or s, pf.family(s), pf.event_of(s)]
     keep = ("mode", "day_pnl", "halted_until", "est_rate_day", "est_rewards_today", "est_rewards_total", "equity", "unwind",
-            "holds", "hold_counts", "market_halts", "account", "limits", "use", "unwind_only", "halt_file", "fairs",
+            "night", "holds", "hold_counts", "market_halts", "account", "limits", "use", "unwind_only", "halt_file", "fairs",
             "markets", "orders", "positions")
     return {"generated": round(now), "today": today, "first": first, "names": names, "families": FAMILIES,
             "windows": wins, "days": days, "paid_by_family": paid, "fills": fills[::-1][:FILLS_SHOWN], "nfills": len(fills),
             "bot": {k: st.get(k) for k in keep}, "holds_log": hold_rows(run, today),
             "ranked": {**{k: picked.get(k) for k in ("universe", "books", "scored", "budget", "skipped")},
                        "at": epoch(picked.get("ts")), "chosen": len(picked.get("chosen") or [])},
+            "board": pb.page(os.path.join(run, "fair"), st, picked, now),
             "health": health(run, st, now, today)}
 
 

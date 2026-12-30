@@ -603,6 +603,9 @@ class _Fairs:
     def offer(self, slugs):
         self.offered = sorted(slugs)
 
+    def board(self, rows, sports):
+        self.listed = sorted(r["marketSlug"] for r in rows), sports
+
     def get(self, slug, now=None):
         return fair(self.p[slug]) if slug in self.p else None
 
@@ -703,6 +706,15 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual(self.f.quoted, [DEM])                     # what is quoted is read before it is quoted again
         self.assertEqual(bot.orders, {})
 
+    def test_the_board_gets_every_market_outside_sport(self):
+        kpi, game, over = "kpic-nvda-q4rev-2099-03-01-gt1", "cbbc-duke-unc", "cpc-btc-1h"
+        bot = self.bot([DEM, kpi, game, over], {DEM: 0.41})
+        for r in self.x.rows:
+            r["category"] = {kpi: "FIN", game: "SPR", over: ""}.get(r["marketSlug"], "POL")
+        bot.cycle()
+        self.assertEqual(self.f.listed, ([DEM, kpi], 1))
+        self.assertEqual((list(bot.selected), set(self.x.reads)), ([DEM], {DEM}))     # listing one does not read or quote it
+
     def test_the_pool_is_split_over_the_markets_sharing_a_question(self):
         slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
         bot = self.bot(slugs, question={slugs[0]: "a", slugs[1]: "a", slugs[2]: "b"})
@@ -752,6 +764,67 @@ class TestFairRun(unittest.TestCase):
         bot = self.bot([DEM])
         bot.cycle()
         self.assertEqual(set(sizes(bot).values()), {50.0})
+
+    def night_bot(self, slugs, **kw):
+        kw = {"rest_share": 0.1, "pos_cap": 100.0, "night_hours": (0, 24), "night_times": (3, 3), **kw}
+        return self.bot(slugs, **kw)
+
+    def test_overnight_a_market_rests_and_holds_more(self):
+        sizes = lambda b: tuple(sum(o.remaining for o in b.orders.values() if o.side == s) for s in ("bid", "ask"))  # noqa: E731
+        for held, want, by_day in ((0.0, (150.0, 150.0), (50.0, 50.0)), (120.0, (150.0, 150.0), (0, 50.0)),
+                                   (160.0, (75.0, 150.0), (0, 50.0)), (300.0, (0, 150.0), (0, 50.0))):
+            bot = self.night_bot([DEM])
+            bot.positions[DEM] = pm.Position(held, 40.0 * C)
+            bot.cycle()
+            self.assertEqual((sizes(bot), bot.selected[DEM].times), (want, 3), held)
+            self.assertEqual((bot._risk_status(0)["night"], bot._market_status(DEM, 0)["times"]), (3, 3))
+            bot.cfg.night_hours = (0, 0)                 # 9:00: back to the day's size, before the new ranking
+            bot.cycle()
+            self.assertEqual((sizes(bot), bot._market_status(DEM, 0)["times"]), (by_day, 1), held)
+
+    def test_overnight_the_best_next_dollar_goes_first(self):
+        fed = FED + "cut25"
+        times = lambda b: {s: x.times for s, x in b.compute_selection(datetime.now(timezone.utc))[1].items()}   # noqa: E731
+        # each day's size reserves $29 (50 asks at 42c); DEM's book is thinner, so the next 50 earn more there
+        for budget, want in ((1000.0, (3, 3)), (100.0, (2, 1)), (125.0, (3, 1)), (60.0, (1, 1))):
+            bot = self.night_bot([DEM, fed])
+            bot.cfg.budget = budget
+            self.x.books[DEM] = book(40, 42)
+            for side in ("bids", "offers"):
+                self.x.books[DEM][side][0]["qty"] = "300"
+            self.assertEqual(times(bot), dict(zip((DEM, fed), want)), budget)
+        bot = self.night_bot([DEM, fed], night_budget=1000.0)
+        bot.cfg.budget = 60.0
+        self.assertEqual(times(bot), {DEM: 3, fed: 3})
+        self.assertEqual((bot.cfg.budget_at(3), bot.cfg.budget_at(1)), (1000.0, 60.0))
+        # a full fill of the bigger order has to fit the shared limit: 2 x $29 of $65, not 3 x
+        bot = self.night_bot([DEM, fed], group_caps={"release": 65.0})
+        self.assertEqual(times(bot), {DEM: 3, fed: 2})
+
+    def test_overnight_a_limit_that_fills_up_leaves_the_day_s_size(self):
+        cut, hike = FED + "cut25", FED + "hike50"
+        bot = self.night_bot([cut], group_caps={"release": 100.0})
+        bot.cycle()
+        self.assertEqual({o.remaining for o in bot.orders.values()}, {150.0})
+        bot.positions[hike] = pm.Position(100.0, 50.0 * C)            # $50 of the $100, held in the same release
+        bot.cycle()
+        self.assertEqual({o.remaining for o in bot.orders.values()}, {50.0})
+        self.assertEqual(len(bot.orders), 2)
+
+    def test_the_night_starts_and_ends_with_a_ranking(self):
+        bot = self.night_bot([DEM], night_hours=(0, 0))
+        bot.cycle()
+        bot.cycle()
+        self.assertIsNone(bot._refresher)
+        for hours, times in (((0, 24), 3), ((0, 0), 1)):
+            bot.cfg.night_hours = hours
+            bot.cycle()
+            bot._refresher.join(10)
+            bot.cycle()
+            self.assertEqual(bot.selected[DEM].times, times)
+            bot._refresher = None
+            bot.cycle()
+            self.assertIsNone(bot._refresher)
 
     def test_group_caps_count_what_is_held_too(self):
         slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
@@ -889,12 +962,27 @@ class TestFairTestProfile(unittest.TestCase):
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
         self.assertEqual((c.rest_share, c.levels, c.pos_cap), (1.0, ((0, 50.0),), 100.0))
-        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0})
+        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0})
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))
         self.assertEqual(c.max_markets, 300)            # only the dollars
         self.assertLessEqual(c.max_markets / pm.FAIR_TEST_RPS, c.poll_s)     # a pass fits in a poll
+
+    def test_the_kalshi_bots_overnight_step(self):
+        self.write(budget=700)
+        c = pm.Config.fair_test()
+        at = lambda d, h, m=0: c.night(datetime(2027, 1, d, h, m, tzinfo=pm.ET))          # noqa: E731
+        self.assertEqual([at(7, h) for h in range(24)], [3] * 9 + [1] * 15)                # a Thursday
+        self.assertEqual((at(9, 0), at(9, 8, 59), at(9, 9), at(10, 0), at(8, 23, 59)), (4, 4, 1, 3, 1))
+        self.assertEqual(c.night(datetime(2027, 1, 7, 13, 59, tzinfo=timezone.utc)), 3)    # 8:59 in New York
+        self.assertEqual((c.budget_at(3), c.budget_at(1)), (700.0, 700.0))
+        self.write(budget=700, night_budget=900)
+        n = pm.Config.fair_test()
+        self.assertEqual((n.budget_at(3), n.budget_at(1)), (900.0, 700.0))
+        open(os.path.join(self.root, "fair-test", pm.NIGHT_OFF), "w").close()
+        self.assertEqual((at(7, 0), at(9, 0)), (1, 1))
+        self.assertEqual(pm.Config().night(datetime(2027, 1, 7, 3, tzinfo=pm.ET)), 1)      # October's bot: never
 
     def test_live_needs_jacks_word_in_the_file(self):
         self.write(budget=700)
