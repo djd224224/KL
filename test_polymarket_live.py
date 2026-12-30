@@ -616,6 +616,17 @@ class TestLimits(LiveCase):
         party = [v for k, v in self.usd(bot).items() if k.startswith("party")]
         self.assertTrue(party and max(party) <= 70.0, self.usd(bot))
 
+    def test_a_limit_of_its_own_holds_when_placing_too(self):
+        for caps, kept in (({"party": 70.0}, False), ({"party": 70.0, "party:2028": 500.0}, True)):
+            bot = self.bot(STATES[:3], group_caps=caps)
+            bot.cycle()
+            a = next(iter(bot.selected))
+            self.x.fill(a, "ask", 50)
+            bot.cycle()
+            self.ready(bot)
+            bot.cycle()
+            self.assertIs(all(len(self.sides(bot, s)) == 2 for s in STATES[:3] if s != a), kept, caps)
+
     def test_resting_dollars_count_a_share_against_a_shared_bet(self):
         kw = dict(group_caps={"party": 48.0}, rest_share=0.1)
         self.assertEqual(len(self.bot(STATES, **{**kw, "rest_share": 1.0}).compute_selection(

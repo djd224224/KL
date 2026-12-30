@@ -242,6 +242,16 @@ class TestPairs(unittest.TestCase):
                            ("nfpc-usnfp-sa-december-2027-01-08-gt0", False), ("cbbc-duke-unc", False)):
             self.assertIs(pf.election(slug), want, slug)       # CY: a pair saved before pairs had a category
 
+    def test_which_size_a_market_rests(self):
+        jobs, boj = "urc-usunemp-sa-december-2027-01-08-gt3pt8pct", "rdc-boj-2027-01-22-hike25"
+        pf.use_pairs({ANN: pair(cat="Entertainment"), BO: pair("GOVPARTYMS-27-D", cat="Elections"),
+                      jobs: pair("KXU3-26DEC-T3.8", cat="Economics"), boj: pair("KXCBDECISIONJAPAN-27JAN21-H25", cat="Economics")}, {})
+        for slug, want in ((BO, "election"), ("pvwc-usp-tx-2028-11-07-dem", "election"), (SKI, "ski"), (jobs, "us_data"),
+                           ("rdc-usfed-fomc-2027-01-27-cut50", "us_data"), ("nfpc-usnfp-sa-december-2027-01-08-gt0", "us_data"),
+                           ("cpic-uscpi-dec-yoy-2027-01-13-gt2pt5pct", "us_data"), ("gdpc-us-saa-q4-2027-01-28-gt1pt0", "us_data"),
+                           (boj, ""), (ANN, ""), ("cbbc-duke-unc", "")):
+            self.assertEqual(pf.size_kind(slug), want, slug)
+
     def test_a_rule_written_by_hand_wins(self):
         dem = "pvwc-usp-tx-2028-11-07-dem"
         pf.use_pairs({dem: pair("KXOTHER-28-D"), SKI: pair("KXVAILSNOW-27-1")}, {})

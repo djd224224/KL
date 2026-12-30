@@ -127,6 +127,7 @@ _CPI_RE = re.compile(r"^cpic-(uscpi|uscpicore)-([a-z]{3})-(mom|yoy)-(\d{4})-(\d\
 _CPI_SERIES = {("uscpi", "mom"): "KXCPI", ("uscpi", "yoy"): "KXCPIYOY",
                ("uscpicore", "mom"): "KXCPICORE", ("uscpicore", "yoy"): "KXCPICOREYOY"}
 _GDP_RE = re.compile(r"^gdpc-us-saa-q[1-4]-(\d{4})-(\d\d)-(\d\d)-gt(.+)$")
+_US_DATA_RE = re.compile(r"^(rdc-usfed|cpic-us|gdpc-us|nfpc-us|urc-us)")      # with those found by polymarket_match.py
 _JOBS_RE = re.compile(r"^nfpc-usnfp-sa-([a-z]+)-(\d{4})-(\d\d)-\d\d-gt(neg)?(\d+)(k?)$")
 
 
@@ -243,6 +244,14 @@ def election(slug: str) -> bool:
     """A vote: a rule of ours above, or a pair whose Kalshi event is in its Elections category."""
     kind = family(slug)
     return kind in ("states", "elections") or (kind == "auto" and _PAIRS[slug].get("cat") == "Elections")
+
+
+def size_kind(slug: str) -> str:
+    """Which of Config.sizes a market rests: a vote, snow, or U.S. data (jobs, CPI, GDP and the
+    Fed; not the other central banks). '' = the size of everything else."""
+    if election(slug):
+        return "election"
+    return "ski" if family(slug) == "ski" else "us_data" if _US_DATA_RE.match(slug) else ""
 
 
 def event_of(slug: str) -> str:

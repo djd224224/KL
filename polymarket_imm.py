@@ -255,9 +255,9 @@ class Config:
     # The fair test (2026-12-28). The defaults are the October bot's behavior.
     name: str = ""                 # a run of its own: status_root/<name>/{paper,live}
     fair_gate: bool = False        # quote only what polymarket_fair.py can price
-    election_size: float = 0.0     # contracts a side on elections (pf.election); 0 = `levels`, as everywhere
+    sizes: Dict[str, float] = field(default_factory=dict)   # contracts a side by pf.size_kind; not there = `levels`
     fair_max_back: int = 1         # ticks behind the touch a side may go to stay on its side of the fair
-    group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet, by kind (pf.groups)
+    group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet (pf.groups), by kind or for one: "region:colorado"
     rest_share: float = 1.0        # what a resting dollar counts against group_caps; a held one counts in full
     book_threads: int = 1          # book reads in flight while quoting
     row_s: float = 0.0             # one cycle row per market at most this often (0 = every cycle)
@@ -319,7 +319,9 @@ class Config:
         c = cls.from_env()
         c.name, c.fair_gate, c.keep_state = "fair-test", True, True
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
-        c.election_size = 100.0      # Jack 2026-12-30; pos_cap stays, so one full fill ends that side
+        # Jack 2026-12-30: elections, then "Yes" to ski and U.S. data; pos_cap stays, so one full
+        # fill ends that side
+        c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0}
         c.max_markets = c.max_per_event = 300        # the dollars do the limiting
         c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
@@ -331,7 +333,13 @@ class Config:
         return c
 
     def levels_for(self, slug: str) -> Tuple[Tuple[int, float], ...]:
-        return ((0, self.election_size),) if self.election_size and pf.election(slug) else self.levels
+        size = self.sizes.get(pf.size_kind(slug)) if self.sizes else None
+        return ((0, size),) if size else self.levels
+
+
+def cap_of(caps: Dict[str, float], group: str) -> Optional[float]:
+    """A shared bet's limit: its own if it has one, else its kind's."""
+    return caps.get(group, caps.get(group.split(":")[0]))
 
 
 def test_json(cfg: Config) -> dict:
@@ -1469,7 +1477,7 @@ class PolymarketIMM:
             program = max(cand.slices, key=lambda s: s.rate_s).program_id
             shared = self._groups(cand.slug)
             counted = self._counted(0.0, reserve)
-            full = [g for g in shared if per_group[g] + counted > fill * self.cfg.group_caps[g.split(":")[0]]]
+            full = [g for g in shared if per_group[g] + counted > fill * cap_of(self.cfg.group_caps, g)]
             if full or per_cluster[cluster] >= self.cfg.max_per_event or used + reserve > fill * budget or \
                     (self.cfg.max_per_program and per_program[program] >= self.cfg.max_per_program):
                 if self.risk and cand.slug in held:      # no room to add, but it is still worked off
@@ -1495,7 +1503,7 @@ class PolymarketIMM:
         """The capped bets this market is part of: its event, and the bets events share."""
         if not self.cfg.group_caps or not self.risk:
             return []
-        return [g for g in self.risk.keys(slug)[1:] if g.split(":")[0] in self.cfg.group_caps]
+        return [g for g in self.risk.keys(slug)[1:] if cap_of(self.cfg.group_caps, g) is not None]
 
     def _off_anchor(self, mark: Optional[int], raw: Optional[int], last_px: Optional[int]) -> bool:
         """The last trade is October's only outside opinion; a fair is a better one."""
@@ -1599,7 +1607,7 @@ class PolymarketIMM:
 
         if unwind or sel.reduce_only or (cash is not None and now[1] > cash) or \
                 self.group_use["budget"] + more("budget") > self.cfg.budget + 1e-6 or \
-                any(self.group_use[g] + more(g) > self.cfg.group_caps[g.split(":")[0]] + 1e-6 for g in groups):
+                any(self.group_use[g] + more(g) > cap_of(self.cfg.group_caps, g) + 1e-6 for g in groups):
             quotes = [q for q in closing_only(quotes, pos) if q.size >= sel.info.min_qty]
             now = (held, 0.0)
         for g in ("budget", *groups):
@@ -2570,7 +2578,7 @@ class PolymarketIMM:
 
     def run(self, once: bool = False) -> None:
         log(f"start: {'LIVE' if self.live else 'paper'}, levels {self.cfg.levels}, "
-            f"elections {self.cfg.election_size or 'the same'}, "
+            f"by kind {self.cfg.sizes or 'the same'}, "
             f"max {self.cfg.max_markets} mkts, budget ${self.cfg.budget:.0f}, "
             f"periods {','.join(self.cfg.periods)}")
         ask = os.path.join(self.dir, RESTART)
