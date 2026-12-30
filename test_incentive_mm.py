@@ -1571,6 +1571,182 @@ class TestEstimateRewardShare(unittest.TestCase):
         self.assertEqual((frac, sides), (0.0, 0))
 
 
+class TestRewardEstimateExact(unittest.TestCase):
+    """REWARD ESTIMATE ON EXACT PRICES (Jack 2026-12-30: "Fix the bot's reward
+    estimate to use exact prices"): a market priced finer than a cent is
+    scored on its exact price levels, the discount by tick of its own grid; a
+    whole-cent market exactly as before."""
+
+    TAPER = ((0, 1000, 10), (1000, 9000, 100), (9000, 10000, 10))
+    T = "KXGOOD-99DEC31-A"
+
+    def test_defaults(self):
+        self.assertTrue(imm.REWARD_EST_EXACT)
+        self.assertEqual(imm.REWARD_EST_SUBCENT_TICK, 1.0)
+
+    def test_ticks_between_follow_the_markets_grid(self):
+        tb = imm.reward_ticks_between
+        self.assertAlmostEqual(tb(4.9, 6.4, self.TAPER, 0.001, 1.0), 15.0)
+        self.assertAlmostEqual(tb(9.5, 12, self.TAPER, 0.001, 1.0), 7.0)    # 5 tenths, then 2 cents
+        self.assertAlmostEqual(tb(88, 90.3, self.TAPER, 0.001, 1.0), 5.0)   # 2 cents, then 3 tenths
+        self.assertAlmostEqual(tb(48, 50, self.TAPER, 0.001, 1.0), 2.0)
+        self.assertEqual(tb(6.4, 6.4, self.TAPER, 0.001, 1.0), 0.0)
+        self.assertEqual(tb(6.4, 4.9, self.TAPER, 0.001, 1.0), 0.0)         # not under: no discount
+        # no grid on the market: its price step, or the penny grid
+        self.assertAlmostEqual(tb(1.0, 1.5, (), 0.001, 1.0), 5.0)
+        self.assertAlmostEqual(tb(48, 50, (), 0.01, 1.0), 2.0)
+        self.assertAlmostEqual(tb(48, 50, None), 2.0)
+        # the knob weighs a tick finer than a cent, never a whole-cent tick
+        self.assertAlmostEqual(tb(9.5, 12, self.TAPER, 0.001, 0.5), 4.5)
+        self.assertAlmostEqual(tb(4.9, 6.4, self.TAPER, 0.001, 0.1), 1.5)   # = the cents between
+        self.assertAlmostEqual(tb(48, 50, self.TAPER, 0.001, 0.2), 2.0)
+        with mock.patch.object(imm, "REWARD_EST_SUBCENT_TICK", 0.5):
+            self.assertAlmostEqual(tb(4.9, 6.4, self.TAPER, 0.001), 7.5)
+        # a range that does not parse to a step is left out, not divided by
+        self.assertAlmostEqual(tb(48, 50, ((0, 10000, 0),), 0.01, 1.0), 2.0)
+
+    def test_a_whole_cent_book_scores_exactly_as_before(self):
+        import random
+        rng = random.Random(1230)
+        sizes = (40.0, 150.0, 200.01, 333.5, 600.0, 1000.0, 2500.0)
+        n_pos = 0
+        for i in range(400):
+            def side():
+                pxs = rng.sample(range(11, 90), rng.randint(1, 6))
+                return [[p, rng.choice(sizes)] for p in sorted(pxs)]
+            yes, no = side(), side()
+            in_book = bool(i % 2)
+            own = []
+            for lv, bs in ((yes, "bid"), (no, "ask")):
+                for p, q in lv:
+                    if rng.random() < 0.5:
+                        n = min(q, rng.choice(sizes)) if in_book else rng.choice(sizes)
+                        own.append((bs, p if bs == "bid" else 100 - p, n))
+            if not in_book and rng.random() < 0.5:      # an overlaid rung on a new level
+                own.append(("bid", rng.randint(11, 89), 300.0))
+            df = rng.choice((0.5, 0.7, 0.25))
+            old = imm.estimate_reward_share(yes, no, own, 1000, df, in_book)
+            n_pos += old[0] > 0
+            for ranges, step in (((), 0.01), (((0, 10000, 100),), 0.01), (self.TAPER, 0.001)):
+                for k in (1.0, 0.5):
+                    new = imm.estimate_reward_share_exact(
+                        [[float(p), q] for p, q in yes], [[float(p), q] for p, q in no],
+                        [(s, float(p), n) for s, p, n in own], 1000, df, in_book,
+                        ranges, step, k)
+                    self.assertEqual(new, old, (i, ranges, k))
+        self.assertGreater(n_pos, 100)       # the comparison is not of zeros
+
+    def test_an_order_under_the_reference_inside_its_cent_is_discounted_by_tick(self):
+        ex = lambda y, n, own, k=1.0, ib=True: imm.estimate_reward_share_exact(
+            y, n, own, 1000, 0.5, ib, self.TAPER, 0.001, k)
+        no = [[90.0, 2000.0]]
+        # 0.1c under a 6.4c reference: half weight, where the cent-merged book
+        # reads it AT the reference
+        frac, sides = ex([[6.3, 600.0], [6.4, 400.0]], no, [("bid", 6.3, 600.0)])
+        self.assertEqual(sides, 2)
+        self.assertAlmostEqual(frac, (300.0 / 700.0) / 2)
+        old, _ = imm.estimate_reward_share([[6, 1000.0]], [[90, 2000.0]], [("bid", 6, 600.0)],
+                                           1000, 0.5, True)
+        self.assertAlmostEqual(old, 0.6 / 2)
+        # 1.5c under it: 15 ticks of the 0.1c grid
+        yes = [[4.9, 600.0], [6.0, 300.0], [6.4, 200.0]]
+        w4, w15 = 0.5 ** 4, 0.5 ** 15
+        frac, _ = ex(yes, no, [("bid", 4.9, 600.0)])
+        self.assertAlmostEqual(frac, (600 * w15 / (200 + 300 * w4 + 600 * w15)) / 2)
+        # ...and by the knob: 0.1 on a 0.1c grid is the discount per whole cent
+        frac, _ = ex(yes, no, [("bid", 4.9, 600.0)], k=0.1)
+        wa, wb = 0.5 ** 0.4, 0.5 ** 1.5
+        self.assertAlmostEqual(frac, (600 * wb / (200 + 300 * wa + 600 * wb)) / 2)
+        # past the walk inside the reference's cent: nothing, where the
+        # cent-merged book shares the level
+        frac, sides = ex([[6.0, 500.0], [6.4, 1000.0]], no, [("bid", 6.0, 500.0)])
+        self.assertEqual((frac, sides), (0.0, 2))
+        old, _ = imm.estimate_reward_share([[6, 1500.0]], [[90, 2000.0]], [("bid", 6, 500.0)],
+                                           1000, 0.5, True)
+        self.assertAlmostEqual(old, (500.0 / 1500.0) / 2)
+        # at or over the reference: full weight
+        frac, _ = ex([[6.4, 400.0], [6.5, 100.0], [6.0, 900.0]], no, [("bid", 6.5, 100.0)])
+        self.assertAlmostEqual(frac, (100.0 / (500.0 + 900.0 * 0.5 ** 4)) / 2)
+
+    def test_an_ask_scores_at_its_no_price_and_crosses_the_grids_join(self):
+        ex = lambda y, n, own, ib=True: imm.estimate_reward_share_exact(
+            y, n, own, 1000, 0.5, ib, self.TAPER, 0.001, 1.0)
+        yes = [[5.0, 3000.0]]
+        # our 9.9c ask is the NO book's 90.1c level; the 90.0c level is one tick under
+        frac, sides = ex(yes, [[90.0, 1000.0], [90.1, 500.0]], [("ask", 9.9, 500.0)])
+        self.assertEqual(sides, 2)
+        self.assertAlmostEqual(frac, (500.0 / (500.0 + 1000.0 * 0.5)) / 2)
+        # a level at 89c NO (an 11c ask): one 0.1c tick to 10c, then one whole cent
+        frac, _ = ex(yes, [[89.0, 1000.0], [90.1, 500.0]], [("ask", 9.9, 500.0)])
+        self.assertAlmostEqual(frac, (500.0 / (500.0 + 1000.0 * 0.25)) / 2)
+        # dry: the rungs are overlaid on the book, each at its exact level
+        frac, _ = ex(yes, [[90.0, 1000.0]], [("ask", 9.9, 500.0), ("bid", 5.0, 1000.0)], ib=False)
+        self.assertAlmostEqual(frac, (1000.0 / 4000.0 + 500.0 / 1000.0) / 2)
+        # one side short of the target: the snapshot pays nobody
+        self.assertEqual(ex([[5.0, 900.0]], [[90.1, 5000.0]], [("ask", 9.9, 500.0)]), (0.0, 1))
+        self.assertEqual(ex([], [], []), (0.0, 0))
+
+    def test_what_rests_is_scored_exact_only_where_the_market_is_finer_than_a_cent(self):
+        ob = {"orderbook_fp": {"yes_dollars": [["0.0630", "600"], ["0.0640", "400"]],
+                               "no_dollars": [["0.9000", "2000"]]}}
+        yl, nl = imm.orderbook_levels(ob)
+        cent, exact = [("bid", 6, 600.0)], [("bid", 6.3, 600.0)]
+        rs = lambda step=0.001, own_x=exact, book=ob: imm.resting_reward_share(
+            book, yl, nl, cent, own_x, 1000.0, 0.5, True, self.TAPER, step)
+        self.assertEqual(rs()[2], True)
+        self.assertAlmostEqual(rs()[0], (300.0 / 700.0) / 2)
+        old = imm.estimate_reward_share(yl, nl, cent, 1000.0, 0.5, True)
+        self.assertEqual(rs(step=0.01), old + (False,))         # a whole-cent market
+        self.assertEqual(rs(own_x=None), old + (False,))        # no exact prices of ours
+        self.assertEqual(rs(book=None), old + (False,))         # no book read to score
+        self.assertEqual(rs(book={"orderbook": {"yes": [[6, 1000]], "no": [[90, 2000]]}}),
+                         old + (False,))                        # a read with no exact levels
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):
+            self.assertEqual(rs(), old + (False,))              # the off switch
+
+    def test_the_zero_share_strike_judges_exact_prices_the_same(self):
+        # a real bid and ask resting at sub-cent prices and earning nothing strike;
+        # an exact price at or inside the pad prices never does
+        self.assertTrue(imm.zero_share_strike_counts(0.0, [("bid", 6.3, 600.0), ("ask", 9.9, 500.0)]))
+        self.assertFalse(imm.zero_share_strike_counts(0.0, [("bid", 0.5, 600.0), ("ask", 9.9, 500.0)]))
+        self.assertFalse(imm.zero_share_strike_counts(0.0, [("bid", 6.3, 600.0), ("ask", 99.5, 500.0)]))
+        self.assertFalse(imm.zero_share_strike_counts(0.1, [("bid", 6.3, 600.0), ("ask", 9.9, 500.0)]))
+
+    def _incumbent(self, own_exact):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.client.books[self.T] = {"orderbook_fp": {
+            "yes_dollars": [["0.0490", "600"], ["0.0600", "300"], ["0.0640", "200"]],
+            "no_dollars": [["0.9000", "2000"], ["0.9010", "500"]]}}
+        meta = MarketMeta(ticker=self.T, event_ticker="KXGOOD-99DEC31", series="KXGOOD",
+                          dollars_per_day=100.0, program_end=None, target_size=1000.0,
+                          discount_factor=0.5, cutoff=None, close_time=None,
+                          price_step=0.001, price_ranges=self.TAPER)
+        if own_exact is not None:
+            bot._cand_own_exact = {self.T: own_exact}
+        bot.live = True
+        try:
+            with mock.patch.object(imm, "log", lambda *a: None):
+                self.assertTrue(bot._estimate_candidate_yield(
+                    meta, [("bid", 4, 600.0), ("ask", 10, 500.0)]))
+        finally:
+            bot.live = False
+        return meta.est_frac
+
+    def test_an_incumbent_is_scored_on_its_ledgers_exact_prices(self):
+        w4, w15 = 0.5 ** 4, 0.5 ** 15
+        exact = (600 * w15 / (200 + 300 * w4 + 600 * w15) + 500.0 / 1500.0) / 2
+        cent = (150.0 / 650.0 + 500.0 / 2500.0) / 2
+        self.assertAlmostEqual(
+            self._incumbent([("bid", 4.9, 600.0), ("ask", 9.9, 500.0)]), exact)
+        # a caller with no exact list, or one that is not these orders: as before
+        self.assertAlmostEqual(self._incumbent(None), cent)
+        self.assertAlmostEqual(self._incumbent([("bid", 4.9, 600.0)]), cent)
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):
+            self.assertAlmostEqual(
+                self._incumbent([("bid", 4.9, 600.0), ("ask", 9.9, 500.0)]), cent)
+
+
 # ----------------------------------------------------------------------------
 # Ladder construction
 # ----------------------------------------------------------------------------
@@ -60820,7 +60996,25 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                                   if o["ticker"] == self.T))
         rest = sorted((o["book_side"], o["yes_price"], o.get("yes_price_exact"), o["remaining_count"])
                       for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+        self._jpri_bot = bot
         return rest, ids
+
+    def test_the_cycles_estimate_scores_the_exact_book(self):
+        """REWARD ESTIMATE ON EXACT PRICES (Jack 2026-12-30: "Fix the bot's
+        reward estimate to use exact prices"): 28AR-JPRI's 1,629 bid at the
+        0.2c reference is 1,629 of the 1,829.01 the walk counts (the 100.01 at
+        1c and the 100 at 0.2c beside it); the cent-merged book put the 1,000
+        at 0.1c on its level too (1,629 / 2,829.01). The size rested is the
+        same either way."""
+        rest, _ = self._jpri_cycle()
+        self.assertEqual(rest, [("bid", 0, 0.2, 1629.0)])
+        self.assertAlmostEqual(self._jpri_bot._last_panel[self.T]["est_frac"],
+                               (1629.0 / 1829.01) / 2, places=9)
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):
+            rest, _ = self._jpri_cycle()
+        self.assertEqual(rest, [("bid", 0, 0.2, 1629.0)])
+        self.assertAlmostEqual(self._jpri_bot._last_panel[self.T]["est_frac"],
+                               (1629.0 / 2829.01) / 2, places=9)
 
     def test_dry_cycle_rests_the_subcent_reference(self):
         """28AR-JPRI's book, listed 1-99c with a 3,000 bid and the ask off: the

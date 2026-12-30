@@ -904,6 +904,7 @@ The playbook, the shapes, the bot's sports families and the worked example (the 
 - **"What's coming?" / "any waves tomorrow?":** `wave_detect.py --upcoming --preflight` (no `--update-state`), then each window: when (ET), what would be greenlit, held for him (a NEW shape: say so) or relit, preflight now. Kalshi usually lists a start about a day ahead.
 - **"Check that all N pace above $X / hold X% share":**
   - Answer on the 15-min mean (the dash since 5265a34, `pace`, or the cycle log's `est_frac` averaged), never one cycle -- he pasted a one-cycle "25/93 under \$1" on 11/18 and asked "is this accurate".
+  - On a market priced finer than a cent, `est_frac` is scored on EXACT price levels since 12/30 (`IMM_REWARD_EST_EXACT`, reference.md): a bid a few tenths under the reference earns a fraction of what the cent-merged read gave it, and an order past 1,000 contracts inside its own cent earns nothing. A pace that fell on 12/30 with no change in the book is the estimate, not the market; the scan and the pace tool's own share math are still cent-merged.
   - Give the count that meets it, then every miss by class with an example and what would fix it.
   - If he names a time ("check again at 21:45"), schedule it and report at that time.
   - Right after a size or tier change, say the sizes are still landing and when the read is fair (~25 min).
