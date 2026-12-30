@@ -16048,9 +16048,34 @@ class TestSportsNightSize(unittest.TestCase):
         self.at(12, 31, 12)
         self.assertEqual(imm.sports_night_most("KXNCAAFTOPSEED"), 1.0)
 
+    def live_now_follows_the_clock(self):
+        """incentive_mm's datetime.now() at the instant `at` set (time.time), for the rest of
+        the test. event_size_room reads the hour's size off datetime.now(), which `at` does
+        not move: at the box's own hour the room is the daytime ladder from 10:00 to 17:59 ET
+        and the night's cap came out under its ceiling (red on any run in those hours,
+        2026-12-29). The stand-in is datetime itself for every other use, isinstance included."""
+        real = datetime
+
+        class _Meta(type(real)):
+            def __instancecheck__(cls, obj):
+                return isinstance(obj, real)
+
+            def __subclasscheck__(cls, sub):
+                return issubclass(sub, real)
+
+        class _Now(real, metaclass=_Meta):
+            @classmethod
+            def now(cls, tz=None):
+                return real.fromtimestamp(imm.time.time(), tz)
+
+        p = mock.patch.object(imm, "datetime", _Now)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_the_event_ceiling_moves_with_it(self):
         """The two NHL ladders are one event of 40 strikes, already resting at the room's
         ceiling at night: at 5,000 the larger rungs would only move contracts between strikes."""
+        self.live_now_follows_the_clock()
         for k, v in (("EVENT_ROOM_SIZE", True), ("EVENT_ROOM_CEILING", 5000.0),
                      ("series_levels", lambda s: [(0, 100)]),
                      ("_event_cap_static", lambda ev: (1000.0, False))):
