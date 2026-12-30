@@ -40427,9 +40427,20 @@ def estimate_reward_share(yes_levels: List[List[float]], no_levels: List[List[fl
 #     to the cent-merged estimate.
 #   * Wired where the bot scores what RESTS: the quote loop's estimate (the
 #     cycle log's est_frac, the accrual, zero-share benching) and the universe
-#     refresh's estimate of an incumbent. The projections of a ladder that
-#     does not rest yet (the default-ladder overlay, the floor projection's
-#     hypothetical ladders, the size steps) still score cent-merged books.
+#     refresh's estimate of an incumbent.
+#   * And, since Jack's "Yes" the same day (to "Want me to move the scan and
+#     pace tools and the floor projections to exact prices too?"), where it
+#     scores a ladder that does NOT rest yet (projected_reward_share): the
+#     default-ladder overlay of a market we do not hold, the payout-floor
+#     projection's ladders at each hour's size, the Vercel and art size steps.
+#     Our own orders are netted out of the exact book and each whole-cent rung
+#     is priced where we rest now when its cent already holds an order of ours
+#     (the caps and the cheap-side book hold a side under the join), else on
+#     the best outside level inside its cent, where the quote loop first puts
+#     it (subpenny_snap). Before, the floor's realized ratio set an exact
+#     share over a cent-merged one. The wave scan, the wave pace's book
+#     re-check, the cheap scan and the wave page call the same functions, and
+#     read this switch from the launcher (imm_launcher_env.apply_launcher_keys).
 # IMM_REWARD_EST_EXACT=off = the cent-merged estimate everywhere, as before.
 # IMM_REWARD_EST_SUBCENT_TICK: what one tick finer than a cent counts for in
 # the discount (1 = one tick, the published rule; 0.1 on a 0.1c grid = the
@@ -40590,6 +40601,118 @@ def resting_reward_share(ob, yes_levels: List[List[float]], no_levels: List[List
             return frac, sides, True
     frac, sides = estimate_reward_share(yes_levels, no_levels, own_cent, target, df,
                                         own_in_book)
+    return frac, sides, False
+
+
+def external_exact_levels(yes_exact: List[List[float]], no_exact: List[List[float]],
+                          own_exact) -> Tuple[List[List[float]], List[List[float]]]:
+    """external_levels on EXACT price levels (orderbook_exact_levels): the
+    book without our own resting orders, given as (book side, YES cents exact,
+    remaining). A bid nets out of the YES level at its price, an ask out of
+    the NO level at 100 less it; sizes clamp at zero and an emptied level
+    drops. Levels sharing a price merge."""
+    own_yes: Dict[float, float] = {}
+    own_no: Dict[float, float] = {}
+    for book_side, yes_px, remaining in own_exact or ():
+        if book_side == "bid":
+            k = round(float(yes_px), 2)
+            own_yes[k] = own_yes.get(k, 0.0) + float(remaining)
+        else:
+            k = round(100.0 - float(yes_px), 2)
+            own_no[k] = own_no.get(k, 0.0) + float(remaining)
+
+    def strip(levels: List[List[float]], own: Dict[float, float]) -> List[List[float]]:
+        by_px: Dict[float, float] = {}
+        for px, q in levels:
+            k = round(float(px), 2)
+            by_px[k] = by_px.get(k, 0.0) + float(q)
+        return [[px, q - own.get(px, 0.0)] for px, q in sorted(by_px.items())
+                if q - own.get(px, 0.0) > 1e-9]
+    return strip(yes_exact, own_yes), strip(no_exact, own_no)
+
+
+def projected_reward_share(ob, ext_yes: List[List[float]], ext_no: List[List[float]],
+                           overlay: List[Tuple[str, float, float]], own_exact,
+                           target: float, df: float, ranges=(),
+                           price_step: float = 0.01,
+                           rung_exact: Optional[List[Optional[float]]] = None
+                           ) -> Tuple[float, int, bool]:
+    """The reward share of a ladder that does NOT rest yet (Jack 2026-12-30:
+    "Yes", to moving the scan and pace tools and the floor projections to
+    exact prices): (fraction of the pool, qualifying sides, scored on exact
+    prices). `overlay` is the ladder as estimate_reward_share(own_in_book=
+    False) takes it, (book side, YES cents, contracts), over the book WITHOUT
+    our own orders (`ext_yes` / `ext_no`, cent-merged).
+
+    On a market priced finer than a cent whose book read `ob` carries exact
+    levels (REWARD_EST_EXACT on), it is scored where the quote loop would
+    rest it: our own orders netted out of the exact levels (`own_exact`:
+    (book side, YES cents exact, remaining); () = we rest none), then each
+    rung at a whole cent priced, in this order:
+      1. WHERE WE REST NOW: a rung whose cent already holds an order of ours
+         on its side takes that order's exact price (the best of them). The
+         loop's caps and the cheap-side book hold a side under the join, and
+         what rests is the one record of where they put it: on 36 days of
+         logged books the join alone read 12-15% over Kalshi's pay on the
+         capped Democratic primaries of 12/18 and 12/25.
+      2. else THE JOIN: the best outside level inside its cent
+         (subpenny_snap, with SUBPENNY_JOIN on), where the loop first puts it.
+    Then estimate_reward_share_exact. So a market we do not hold yet is the
+    ladder with nothing in its way: a cap that would hold it lower is not
+    modelled. A rung given at a price inside a cent stays there. `rung_exact`: the
+    exact YES price of each of the first len(rung_exact) rungs where one is
+    already set (Quote.price_exact; None = a whole cent, joined as above);
+    the overlay entries past them are depth pads, which keep their price.
+    With no `rung_exact` every entry is a rung.
+
+    `own_exact` None = we rest orders whose exact prices are not known: the
+    cent-merged estimate_reward_share, as on a whole-cent market."""
+    if (REWARD_EST_EXACT and own_exact is not None and isinstance(ob, dict)
+            and float(price_step or 0.01) < 0.01 - 1e-12):
+        try:
+            ey, en = orderbook_exact_levels(ob)
+        except Exception:
+            ey, en = [], []
+        if ey or en:
+            ey, en = external_exact_levels(ey, en, own_exact)
+            n_rungs = len(overlay) if rung_exact is None else min(len(rung_exact), len(overlay))
+            # where we rest now, by (side, cent): the best exact price of ours in it
+            ours: Dict[Tuple[str, int], float] = {}
+            for o_side, o_px, o_rem in own_exact or ():
+                try:
+                    o_px = round(float(o_px), 2)
+                    if float(o_rem) <= 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                if o_side == "bid":
+                    k = ("bid", int(math.floor(o_px + 1e-9)))
+                    ours[k] = max(ours.get(k, o_px), o_px)
+                else:
+                    k = ("ask", int(math.ceil(o_px - 1e-9)))
+                    ours[k] = min(ours.get(k, o_px), o_px)
+            rungs: List[Quote] = []
+            for i, (side, px, n) in enumerate(overlay[:n_rungs]):
+                x = rung_exact[i] if rung_exact is not None else None
+                if x is None and abs(float(px) - round(float(px))) > 1e-9:
+                    x = round(float(px), 2)          # given inside a cent: it stays
+                if x is None:
+                    x = ours.get((side, int(round(float(px)))))     # 1. where we rest now
+                rungs.append(Quote("", side, int(round(float(px))) if x is None
+                                   else (int(math.floor(x + 1e-9)) if side == "bid"
+                                         else int(math.ceil(x - 1e-9))),
+                                   n, price_exact=x))
+            if SUBPENNY_JOIN:
+                rungs = subpenny_snap(rungs, ey, en)
+            own_x = [(q.book_side,
+                      float(q.price_exact if q.price_exact is not None else q.price_cents),
+                      float(q.count)) for q in rungs]
+            own_x += [(side, float(px), float(n)) for side, px, n in overlay[n_rungs:]]
+            frac, sides = estimate_reward_share_exact(
+                ey, en, own_x, target, df, False, ranges, price_step)
+            return frac, sides, True
+    frac, sides = estimate_reward_share(ext_yes, ext_no, overlay, target, df,
+                                        own_in_book=False)
     return frac, sides, False
 
 
@@ -60043,6 +60166,29 @@ class IncentiveMarketMaker:
                             overlay.append(("ask", PAD_ASK_CENTS, float(n)))
             return overlay
 
+        # the ledger's orders at their exact prices, set beside `own_live` by
+        # the universe refresh (REWARD ESTIMATE ON EXACT PRICES); a caller
+        # that hands in its own list has none -> cent-merged. With nothing of
+        # ours resting there is nothing to net out of the exact book: ().
+        _own_x: Optional[List[Tuple[str, float, float]]] = ()
+        if self.live and own_live:
+            _own_x = (getattr(self, "_cand_own_exact", None) or {}).get(meta.ticker)
+            if _own_x is not None and len(_own_x) != len(own_live):
+                _own_x = None
+
+        def _proj_share(quotes: List[Quote], ylv: List[List[float]],
+                        nlv: List[List[float]], eb: Optional[int],
+                        ea: Optional[int]) -> Tuple[float, int]:
+            """(share, qualifying sides) of a ladder that does not rest yet,
+            with its pads, on the book without our orders `ylv` / `nlv`: on
+            exact prices where the market is priced finer than a cent
+            (projected_reward_share), cent-merged elsewhere, as before."""
+            f, sd, _x = projected_reward_share(
+                ob, ylv, nlv, _overlay_with_pads(quotes, ylv, nlv, eb, ea), _own_x,
+                meta.target_size, meta.discount_factor, meta.price_ranges,
+                meta.price_step, rung_exact=[q.price_exact for q in quotes])
+            return f, sd
+
         _probe = _probe_ladder(_hm, _lv, meta.ref_mult_bid, meta.ref_mult_ask,
                                ext_b, ext_a, rb, ra, leads=_leads)
         # Sides that will actually REST. This must replicate the quote
@@ -60093,12 +60239,7 @@ class IncentiveMarketMaker:
                 + int(ext_a is not None and _pmin_s <= ext_a <= _pmax_s))
         if self.live and own_live:
             # on EXACT prices where the market is priced finer than a cent
-            # (REWARD ESTIMATE ON EXACT PRICES): the same ledger orders at
-            # their exact prices, set beside `own_live` by the universe
-            # refresh; a caller that hands in its own list has none
-            _own_x = (getattr(self, "_cand_own_exact", None) or {}).get(meta.ticker)
-            if _own_x is not None and len(_own_x) != len(own_live):
-                _own_x = None
+            # (REWARD ESTIMATE ON EXACT PRICES): `_own_x`, above
             frac, sides, _x = resting_reward_share(
                 ob, yes_levels, no_levels, own_live, _own_x,
                 meta.target_size, meta.discount_factor, True,
@@ -60119,9 +60260,7 @@ class IncentiveMarketMaker:
                 meta.est_frac = meta.est_dollars_per_day = meta.yield_per_contract = 0.0
                 return True
             overlay = _overlay_with_pads(quotes, yes_levels, no_levels, ext_b, ext_a)
-            frac, sides = estimate_reward_share(
-                yes_levels, no_levels, overlay,
-                meta.target_size, meta.discount_factor, own_in_book=False)
+            frac, sides = _proj_share(quotes, yes_levels, no_levels, ext_b, ext_a)
             n_contracts = sum(q.count for q in quotes)
             meta.est_side_contracts = float(max(
                 sum(q.count for q in quotes if q.book_side == "bid"),
@@ -60190,10 +60329,7 @@ class IncentiveMarketMaker:
                         xb, xa, xrb, xra, sides=(bm, am), leads=_leads)
                     if not q_m:
                         return 0.0
-                    return estimate_reward_share(
-                        ext_yes, ext_no,
-                        _overlay_with_pads(q_m, ext_yes, ext_no, xb, xa),
-                        meta.target_size, meta.discount_factor, own_in_book=False)[0]
+                    return _proj_share(q_m, ext_yes, ext_no, xb, xa)[0]
 
                 total = 0.0
                 f_live: Optional[float] = None
@@ -60252,9 +60388,7 @@ class IncentiveMarketMaker:
                         _vxb, _vxa, _vrb, _vra, leads=_leads, vb=b)
                     if not q_b:
                         return 0.0
-                    return estimate_reward_share(
-                        _vy, _vn, _overlay_with_pads(q_b, _vy, _vn, _vxb, _vxa),
-                        meta.target_size, meta.discount_factor, own_in_book=False)[0]
+                    return _proj_share(q_b, _vy, _vn, _vxb, _vxa)[0]
 
                 _vsh = {b: _step_share(b) for b in sorted(set(vercel_boost_steps()) | {_vbm})}
                 _vs0 = _vsh[_vbm]
@@ -60294,9 +60428,7 @@ class IncentiveMarketMaker:
                         _axb, _axa, _arb, _ara, leads=_leads, ab=b)
                     if not q_b:
                         return 0.0
-                    return estimate_reward_share(
-                        _ay, _an, _overlay_with_pads(q_b, _ay, _an, _axb, _axa),
-                        meta.target_size, meta.discount_factor, own_in_book=False)[0]
+                    return _proj_share(q_b, _ay, _an, _axb, _axa)[0]
 
                 _ash = {b: _art_share(b) for b in sorted(set(ART_BOOST_STEPS) | {_abm})}
                 _as0 = _ash[_abm]

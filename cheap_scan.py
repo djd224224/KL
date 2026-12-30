@@ -91,6 +91,8 @@ from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import imm_launcher_env                          # noqa: E402
+imm_launcher_env.apply_launcher_keys()           # the bot's reward-estimate switch: one off switch for both
 import incentive_mm as imm                      # noqa: E402  (reads only, but --write)
 import kalshi_reads                              # noqa: E402
 import payout_floor                              # noqa: E402  (Kalshi's $0.01 minimum: day_rate)
@@ -426,18 +428,23 @@ def pick_rung(cands, max_usd, frac=None):
                   key=lambda c: (c["risk"], -c["usd_day"]))[0]
 
 
-def best_rung(t, pr, ob, own, own_exact, max_usd, hrs, cap_usd=None, step=None, frac=None):
+def best_rung(t, pr, ob, own, own_exact, max_usd, hrs, cap_usd=None, step=None, frac=None, ranges=None):
     """(the rung within `max_usd`, what the bot earns there now in $/day); with
     `cap_usd`, also every rung up to it (the $1 floor's top-ups). `step` is the
     market's price step in dollars (imm.market_price_step), None to read it
-    off the book; `frac` is pick_rung's."""
+    off the book; `frac` is pick_rung's; `ranges` the market's price grid
+    (imm.market_price_ranges), for what the bot earns there now."""
     cands = rung_cands(t, pr, ob, own, own_exact, max(max_usd, cap_usd or 0.0), hrs, step=step)
     pick = pick_rung(cands, max_usd, frac)
     if pick is None:
         return (None, None, cands) if cap_usd is not None else (None, None)
     # what the bot earns there now, on its own resting orders (live book)
     y0, n0 = imm.orderbook_levels(ob)
-    cur_frac, _ = imm.estimate_reward_share(y0, n0, own, pr["target"], pr["df"], own_in_book=True)
+    # (on exact prices where the market is priced finer than a cent, as the bot's own estimate
+    # since 12/30; `step` None = the book's own levels say whether it is)
+    _st = step if step is not None else (0.001 if sub_penny(*imm.orderbook_exact_levels(ob)) else 0.01)
+    cur_frac, _s, _x = imm.resting_reward_share(ob, y0, n0, own, own_exact, pr["target"], pr["df"], True,
+                                                ranges or (), _st)
     return (pick, cur_frac * pr["pd"], cands) if cap_usd is not None else (pick, cur_frac * pr["pd"])
 
 
@@ -753,7 +760,8 @@ def scan(a) -> int:
         cap = a.floor_max_usd if floor_on and same and rate is None else None
         big = market_usd(t, pr, st, now)    # (the best rung up to it, not the 75% one)
         res = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), big or a.max_usd, hrs, cap_usd=cap,
-                        step=imm.market_price_step(m), frac=1.0 if big else None)
+                        step=imm.market_price_step(m), frac=1.0 if big else None,
+                        ranges=imm.market_price_ranges(m))
         pick, cur, cands = res if cap is not None else (res[0], res[1], [])
         if t in listed_now:
             cur = 0.0                   # what the bot earns there now is this list's rung
@@ -931,7 +939,7 @@ def discover(a) -> int:
         pr = outside[t]
         hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
         pick, cur = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), a.max_usd, hrs,
-                              step=imm.market_price_step(m))
+                              step=imm.market_price_step(m), ranges=imm.market_price_ranges(m))
         if pick is None or under_bar(pick, a.bar, day_rate(pr, now)):
             continue
         g = by.setdefault(series_of(t), {"markets": [], "yours": 0, "bot_more": 0})

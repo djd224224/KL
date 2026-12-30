@@ -186,6 +186,31 @@ def apply_launcher_env(keep_existing: bool = False, launcher_path: Optional[str]
     return apply(env, keep_existing=keep_existing)
 
 
+# The bot's switches a TOOL must share with it (Jack 2026-12-30: "Yes", to moving
+# the scan and pace tools to exact prices): the tools import incentive_mm in their
+# own process, where a switch set in the launcher would read its default. One off
+# switch for the bot and its tools: the launcher's value, unless the tool's own
+# environment already sets the name.
+REWARD_EST_KEYS = ("IMM_REWARD_EST_EXACT", "IMM_REWARD_EST_SUBCENT_TICK")
+
+
+def apply_launcher_keys(names=REWARD_EST_KEYS, launcher_path: Optional[str] = None,
+                        overrides_path: Optional[str] = None) -> Dict[str, Optional[str]]:
+    """Put only `names` of launcher_env() into os.environ, a name this process
+    already has keeping its value; call it BEFORE importing incentive_mm.
+    Returns what it applied. Never raises (a tool runs on the defaults when the
+    launcher cannot be read), and puts nothing in a test process."""
+    try:
+        env = launcher_env(launcher_path, overrides_path)
+        want = {n.upper() for n in names}
+        env = {k: v for k, v in env.items() if k in want and v is not None}
+        if in_test_sandbox():
+            return {}
+        return apply(env, keep_existing=True)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def set_values(env: Dict[str, Optional[str]], prefix: str = "") -> Dict[str, str]:
     """The names the env sets (unset ones left out), optionally by prefix:
     what a reader that looks values up wants."""

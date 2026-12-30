@@ -645,6 +645,25 @@ class TestSubPenny(unittest.TestCase):
         # the same book on a whole-cent market: nothing
         self.assertEqual(cs.rung_cands("X-1", self.PR, ob, [], [], 100.0, 48.0, step=0.01), [])
 
+    def test_what_the_bot_earns_there_now_is_read_on_exact_prices(self):
+        # (Jack 2026-12-30: "Yes") our 5,000 at 0.1c behind 3,000 at 0.2c: the first
+        # 1,000 contracts are all at 0.2c, so ours earn nothing; merged into one cent
+        # they read 5,000 of 9,000
+        ob = self._book([(0.1, 6000), (0.2, 3000)], [(99.7, 5000)])
+        own, own_x = [("bid", 0, 5000.0)], [("bid", 0.1, 5000.0)]
+        taper = ((0, 1000, 10), (1000, 9000, 100), (9000, 10000, 10))
+        pick, cur = cs.best_rung("KXFRENCHPRES-27-MPAN", self.PR, ob, own, own_x, 100.0, 48.0,
+                                 step=0.001, ranges=taper)
+        self.assertIsNotNone(pick)
+        self.assertEqual(cur, 0.0)
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):        # the bot's switch off: as before
+            _p, cur_off = cs.best_rung("KXFRENCHPRES-27-MPAN", self.PR, ob, own, own_x, 100.0, 48.0,
+                                       step=0.001, ranges=taper)
+        self.assertAlmostEqual(cur_off, 5000.0 / 9000.0 / 2 * 14.29, places=6)
+        # the step read off the book when the caller has none
+        _p, cur_book = cs.best_rung("KXFRENCHPRES-27-MPAN", self.PR, ob, own, own_x, 100.0, 48.0)
+        self.assertEqual(cur_book, 0.0)
+
     def test_a_joined_whole_cent_rung_lists_its_own_px_and_size(self):
         # Jack 2026-11-15 ("Yes, fix it"): on a sub-penny book the bot rests a
         # 1c rung at the walk's 1.1c reference, fewer contracts at the same

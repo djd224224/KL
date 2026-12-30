@@ -175,6 +175,43 @@ class TestNeverInATestProcess(_Tmp):
             self.assertFalse(le.in_test_sandbox())
 
 
+class TestToolKeys(_Tmp):
+    """Jack 2026-12-30: "Yes", to moving the scan and pace tools to exact prices. A tool takes the
+    bot's reward-estimate switch from the launcher, so one off switch covers both."""
+
+    OFF = LAUNCHER.replace("set IMM_SCAN_TOP_N=0&& ", "set IMM_SCAN_TOP_N=0&& set IMM_REWARD_EST_EXACT=off&& ")
+
+    def test_only_the_named_keys_and_never_over_the_tools_own(self):
+        lp = self.write("run_incentive_mm.ps1", self.OFF)
+        ov = self.write("env_overrides.txt", OVERRIDES)
+        with mock.patch.dict(os.environ, {}), mock.patch.object(le, "in_test_sandbox", return_value=False):
+            for k in ("IMM_REWARD_EST_EXACT", "IMM_SCAN_TOP_N", "IMM_X_SIZE_MULT"):
+                os.environ.pop(k, None)
+            self.assertEqual(le.apply_launcher_keys(launcher_path=lp, overrides_path=ov),
+                             {"IMM_REWARD_EST_EXACT": "off"})
+            self.assertEqual(os.environ.get("IMM_REWARD_EST_EXACT"), "off")
+            self.assertNotIn("IMM_SCAN_TOP_N", os.environ)            # not a named key
+            self.assertNotIn("IMM_X_SIZE_MULT", os.environ)
+            os.environ["IMM_REWARD_EST_EXACT"] = "on"                 # the tool's own value wins
+            self.assertEqual(le.apply_launcher_keys(launcher_path=lp, overrides_path=ov), {})
+            self.assertEqual(os.environ["IMM_REWARD_EST_EXACT"], "on")
+            os.environ.pop("IMM_REWARD_EST_EXACT", None)
+            # a launcher that does not set it, or cannot be read: the tool's defaults
+            plain = self.write("plain.ps1", LAUNCHER)
+            self.assertEqual(le.apply_launcher_keys(launcher_path=plain, overrides_path=ov), {})
+            self.assertEqual(le.apply_launcher_keys(launcher_path=os.path.join(self.tmp, "missing.ps1"),
+                                                    overrides_path=ov), {})
+            self.assertNotIn("IMM_REWARD_EST_EXACT", os.environ)
+
+    def test_a_test_process_takes_nothing_from_the_launcher(self):
+        lp = self.write("run_incentive_mm.ps1", self.OFF)
+        self.assertTrue(le.in_test_sandbox())
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("IMM_REWARD_EST_EXACT", None)
+            self.assertEqual(le.apply_launcher_keys(launcher_path=lp), {})
+            self.assertNotIn("IMM_REWARD_EST_EXACT", os.environ)
+
+
 class TestBotRecord(_Tmp):
     def row(self, ts, run_id, mode="LIVE", **env):
         cfg = {"code:POLL_SECS": 10, "KALSHI_PRIVATE_KEY_PATH": "<redacted>",

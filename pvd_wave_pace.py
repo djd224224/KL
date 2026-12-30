@@ -503,7 +503,15 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod, now_ts: "float | None" = 
         nb, na = (float(int(x * cap / add)) for x in (nb, na))
     own = ([("bid", pb, nb)] if nb > 0 else []) + ([("ask", pa, na)] if na > 0 else [])
     frac = 0.0
-    if own:
+    share_fn = getattr(imm_mod, "projected_reward_share", None)
+    if own and share_fn is not None and prog.get("step") is not None:
+        # (ON EXACT PRICES, Jack 2026-12-30: "Yes") a market priced finer than a cent, its grid read
+        # by book_check (price_grids): each rung on the best outside level inside its cent, where the
+        # bot first puts it. The levels here are the whole book, as before: an off market is judged
+        # as resting nothing of ours, so nothing is netted out.
+        frac, _q, _x = share_fn(ob, [[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()], own, (),
+                                tgt, df, prog.get("ranges") or (), float(prog["step"]))
+    elif own:
         frac, _q = imm_mod.estimate_reward_share([[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()],
                                                  own, tgt, df, own_in_book=False)
     proj = float(m.get("banked") or 0.0) + pool * frac * float(m.get("hrs") or 0.0) / 24.0
@@ -524,6 +532,24 @@ def _read_book(t: str):
         return kalshi_reads.read(f"/markets/{t}/orderbook", None, timeout=20)
     except Exception:  # noqa: BLE001  (a failed read judges nothing)
         return None
+
+
+def price_grids(tickers, imm_mod) -> dict:
+    """{ticker: (price_ranges, price step in dollars)} from Kalshi's market objects, as the bot reads
+    them (its market_price_ranges / market_price_step), for the BOOK RE-CHECK's share on exact prices.
+    A read that fails leaves its markets out: they are judged on the cent-merged book, as before."""
+    import kalshi_reads
+    out, tickers = {}, sorted(set(tickers))
+    for i in range(0, len(tickers), 50):
+        chunk = tickers[i:i + 50]
+        try:
+            r = kalshi_reads.read("/markets", {"tickers": ",".join(chunk), "limit": len(chunk)}, timeout=30) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        for mk in r.get("markets") or []:
+            if mk.get("ticker"):
+                out[mk["ticker"]] = (imm_mod.market_price_ranges(mk), imm_mod.market_price_step(mk))
+    return out
 
 
 def _live_programs(tickers, now_ts: float) -> dict:
@@ -584,19 +610,26 @@ def book_check(res: dict, now: datetime, imm_mod=None, progs=None, books=None) -
         try:
             import contextlib
             import io
+            import imm_launcher_env
+            imm_launcher_env.apply_launcher_keys()              # the bot's reward-estimate switch, as it runs
             with contextlib.redirect_stdout(io.StringIO()):     # its start-up log lines: not the pass's
                 import incentive_mm as imm_mod                  # noqa: E402  (reads only: its scoring)
         except Exception as ex:  # noqa: BLE001  (no scoring: nothing judged, nothing changed)
             out["skipped"] = f"the bot's scoring failed to load ({type(ex).__name__}: {ex})"
             return out
     cands = sorted(cands, key=lambda m: m["ticker"])[:BOOK_READS_MAX]
+    grids = {}
     if progs is None:
         progs = _live_programs([m["ticker"] for m in cands], nts)
+        if getattr(imm_mod, "REWARD_EST_EXACT", False):
+            grids = price_grids([m["ticker"] for m in cands if m["ticker"] in progs], imm_mod)
     for m in cands:
         pr = progs.get(m["ticker"])
         if not pr:
             out["no_program"] += 1
             continue
+        if m["ticker"] in grids:
+            pr = dict(pr, ranges=grids[m["ticker"]][0], step=grids[m["ticker"]][1])
         ob = books.get(m["ticker"]) if books is not None else _read_book(m["ticker"])
         if not ob:
             out["failed"] += 1
