@@ -25,10 +25,12 @@ The runs so far:
 | `polymarket_live.py` | What Polymarket says happened to our orders: our fills from its trade list, checked against its position list. |
 | `polymarket_feed.py` | Polymarket's own streams, live only: every book we quote, and our fills. |
 | `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop, passes a limit, or a stream is down 30 minutes. |
+| `polymarket_daily.py` | One email a day at 7:15am ET on how the live bot did yesterday. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
-| `test_polymarket_{imm,fair,risk,live,feed,watch,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
+| `test_polymarket_{imm,fair,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
+| `register_polymarket_daily.ps1` | Task "KL polymarket daily email": 7:15am ET, then every 15 minutes for 3 hours until it has gone out. |
 
 Credentials: `%USERPROFILE%\.polymarket_us\credentials.json` (`key_id`, `secret_key`),
 or the `POLYMARKET_US_KEY_ID` / `POLYMARKET_US_SECRET_KEY` env vars. **Never in this
@@ -192,6 +194,8 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 - **Paper and live keep separate folders and share one task**, so they never run together.
 
 **The page** (Jack 2026-12-29: "Build an IMM dashboard for Polymarket that's the same as the kalshi and have it on Tailscale too"): `pm_dashboard.py` writes it every 5 minutes (task "KL polymarket dashboard") from the bot's own files, with the Kalshi page's own styles, charts and tables. `imm_dashboard_serve.py` serves it to the tailnet at `/pm_dashboard.html`, beside the Kalshi one.
+
+**The daily email** (Jack 2026-12-29: "Build Daily email on Polymarket performance, similar to the kalshi daily review (but can be much more simple)"): `polymarket_daily.py`, no model run. Net of the day and since the start, what Polymarket has paid against the model, Polymarket's share of the gap to the 2x goal (from the Kalshi review's private file), P&L by type of market, the day's fills, what is quoted and held now, trouble only when there is some, the pass bar, 14 days by day. "Toward 2x" lists by rule what would add dollars: limits that keep paying markets out, reward programs that are new or end within 3 days, and on Mondays the biggest daily pools the bot has no price for. `--day D --dry` writes the page under `email/` in the test's folder and sends nothing; `--test` sends it marked. `email/sent.json` holds the last day sent and the programs seen. An optional `page` in `test.json` is the link at the bottom.
 
 **Left out on purpose:** the weather bot (`polymarket_wx.py`) stays untracked, because a key sits in its source.
 

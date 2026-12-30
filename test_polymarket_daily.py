@@ -1,0 +1,197 @@
+"""polymarket_daily: the morning email on the live Polymarket bot (Jack 2026-12-29)."""
+import imm_test_sandbox  # never the live run-logs
+imm_test_sandbox.install()
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import polymarket_daily as E
+from test_pm_dashboard import DEM, MIDNIGHT, NOW, SKI, iso, put, sample
+
+YDAY = "2099-01-01"
+MORNING = MIDNIGHT + 7.25 * 3600
+
+
+def program(pid, slug, pool=100.0, end=None):
+    return {"marketSlug": slug, "category": "x", "timePeriods": [{
+        "programId": pid, "programType": "liquidityProgram", "period": "daily_event", "rewardPool": pool, "status": "active",
+        "start": iso(NOW - 9e5), "end": iso(end) if end else None, "targetSize": 100, "discountFactor": 0.5}]}
+
+
+class Mail(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.sent, self.ok = [], True
+        self.programs = [program("ski_1", SKI), program("politics_1", DEM, end=NOW + 86400)]
+        for name, new in (("reward_programs", lambda: self.programs), ("REVIEWS", os.path.join(self.root, "reviews")), ("log", lambda m: None),
+                          ("send", lambda title, text, path: self.sent.append((title, text, path)) or self.ok)):
+            p = mock.patch.object(E, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def live(self, **status):
+        run = sample(self.root, **status)
+        self.settings(live=True, scored_from=YDAY)
+        return run
+
+    def settings(self, **kw):
+        with open(os.path.join(self.root, "test.json"), "w", encoding="utf-8") as f:
+            json.dump(kw, f)
+
+    def run_it(self, *argv, now=NOW):
+        return E.main(list(argv), root=self.root, now=now)
+
+    def body(self, *argv, now=NOW):
+        self.assertEqual(self.run_it("--test", *argv, now=now), 0)
+        return self.sent[-1][1]
+
+
+class Sending(Mail):
+    def test_a_day_goes_out_once_and_a_failed_send_goes_again(self):
+        self.live()
+        self.ok = False
+        self.assertEqual(self.run_it(now=MORNING), 1)
+        self.ok = True
+        self.assertEqual([self.run_it(now=MORNING + n * 900) for n in (1, 2, 3)], [0, 0, 0])
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[1][0].startswith("Polymarket daily, Thu Jan 1: +$4.25 net"), self.sent[1][0])
+        self.run_it(now=MORNING + 86400)
+        self.assertIn("Fri Jan 2", self.sent[2][0])
+
+    def test_a_dry_run_sends_nothing_and_a_test_one_is_marked(self):
+        self.live()
+        with mock.patch("builtins.print"):
+            self.assertEqual(self.run_it("--dry"), 0)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(os.path.exists(os.path.join(self.root, "email", YDAY + ".html")))
+        self.run_it("--test")
+        self.assertTrue(self.sent[0][0].startswith("[TEST] Polymarket daily"))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "email", "sent.json")))
+
+    def test_nothing_goes_out_for_a_test_that_is_off(self):
+        self.live()
+        self.settings(live=False)
+        self.assertEqual(self.run_it(now=MORNING + 5 * 86400), 0)
+        self.assertEqual(self.sent, [])
+        self.run_it(now=MORNING)                                      # its last day still does
+        self.assertEqual(len(self.sent), 1)
+
+    def test_numbers_that_cannot_be_built_are_an_email_too(self):
+        self.live()
+        with mock.patch.object(E, "gather", side_effect=KeyError("odd row")):
+            self.assertEqual(self.run_it(now=MORNING), 0)
+        self.assertIn("could not be built", self.sent[0][0])
+        self.assertIn("odd row", self.sent[0][1])
+
+    def test_the_mail_helper_gets_the_title_the_text_and_the_page(self):
+        with mock.patch.object(E, "send", E_SEND), mock.patch.object(subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self.assertTrue(E.send("t", "body", "p.html"))
+            self.assertEqual(run.call_args[0][0][2:], ["t", "body", "p.html"])
+            run.return_value = mock.Mock(returncode=1, stderr="no", stdout="")
+            self.assertFalse(E.send("t", "body", "p.html"))
+
+
+class Numbers(Mail):
+    def test_paid_replaces_modeled_once_it_is_listed(self):
+        run = self.live()
+        self.assertIn("Rewards $2.25 (paid), trading +$2.00 on 2 fills", self.body())
+        self.assertIn("Polymarket has paid $2.25 for 1 day where the model said $9.50: 24%.", self.sent[-1][1])
+        os.remove(os.path.join(run, "earnings.json"))
+        text = self.body()
+        self.assertIn("Rewards $9.50 (modeled, not paid yet), trading +$2.00", text)
+        self.assertIn("has not listed any payment", text)
+        self.assertIn("+$11.50 net", self.sent[-1][0])
+
+    def test_the_day_is_yesterday_and_today_is_only_what_stands_now(self):
+        self.live()
+        text = self.body()
+        ski, dem = [r for r in text.splitlines() if r.startswith(("Ski snowfall |", "Elections |"))]
+        self.assertEqual(ski, "Ski snowfall | 1 | $8.50 | +$1.50 | 1")
+        self.assertTrue(dem.startswith("Elections | 1 | $1.00 | +$0.50"), dem)
+        self.assertIn("bought 50 | 40c | 42c | +$1.00", text)
+        self.assertNotIn("sold 20", text)                             # today's fill
+        self.assertIn("2 markets quoted with 3 orders", text)
+        self.assertIn("Today so far: trading -$3.00", text)
+        self.assertNotIn("Fri Jan 2 |", text)                         # nor today's row by day
+
+    def test_the_goal_is_the_reviews_own_and_absent_without_one(self):
+        self.live()
+        self.assertNotIn("2x goal", self.body())
+        folder = os.path.join(E.REVIEWS, "2098-12-31")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "evidence.json"), "w", encoding="utf-8") as f:
+            json.dump({"northstar": {"goal": {"rate": 60.0, "target": 100.0, "gap": 40.0}}}, f)
+        text = self.body()
+        self.assertIn("the Kalshi review of Wed Dec 31 has the firm at $60 a day against $100, $40 short", text)
+        self.assertIn("nets $4.25 a day over its last full day, 11% of that gap", text)
+
+    def test_a_good_day_has_no_trouble_section_and_a_bad_one_says_what(self):
+        run = self.live()
+        self.assertNotIn("LOOK AT THIS", self.body())
+        put(run, f"risk_{YDAY}.jsonl", {"ts": iso(MIDNIGHT - 60), "event": "halt", "key": "family:ski", "side": None, "until": MIDNIGHT, "why": "loss"})
+        with open(os.path.join(run, "watch.json"), "w", encoding="utf-8") as f:
+            json.dump({"told": ["stale"]}, f)
+        text = self.body(now=NOW + 3600)
+        for want in ("The bot is not running: its last look at the market was Fri Jan 2, 12:59 PM", "Ski snowfall hit its own loss limit", "still has open: stale"):
+            self.assertIn(want, text)
+
+    def test_the_thursday_maintenance_is_not_a_dead_bot(self):
+        self.live(closed=True, last_pass=NOW - 4000)
+        self.assertNotIn("not running", self.body())
+        self.assertIn("not running", self.body(now=NOW + 3600))
+
+    def test_a_day_without_numbers_says_so(self):
+        self.live()
+        text = self.body("--day", "2098-12-30")
+        self.assertIn("The bot left no numbers for Tue Dec 30.", text)
+        self.assertIn("no numbers", self.sent[-1][0])
+
+    def test_the_page_escapes_names_and_links_only_the_private_address(self):
+        self.live()
+        self.settings(live=True, page="https://box.example/pm.html")
+        self.body()
+        with open(self.sent[-1][2], encoding="utf-8") as f:
+            page = f.read()
+        self.assertNotIn("<b>", page)
+        self.assertIn('<a href="https://box.example/pm.html">', page)
+
+
+class Ideas(Mail):
+    def test_limits_that_keep_markets_out_and_programs_about_to_end(self):
+        self.live()
+        text = self.body()
+        self.assertIn("The whole cap keeps 1 market out: up to $1.20 a day modeled.", text)
+        self.assertIn("Programs that end Sat Jan 3, 1:00 PM ET, unless renewed, pay for 1 market we quote: $3.00 a day modeled.", text)
+
+    def test_a_program_is_new_once_and_the_first_run_only_learns_them(self):
+        self.live()
+        self.run_it(now=MORNING)
+        self.assertNotIn("New reward program", self.sent[-1][1])
+        self.programs += [program("moon_landing_20990102", "moon-landing-2099"), program("kpi", "kpic-tsla-deliveries-2099")]
+        self.run_it(now=MORNING + 86400)
+        text = self.sent[-1][1]
+        self.assertIn("New reward program: moon landing, $100 a day over 1 market (e.g. moon-landing-2099). The bot has no price for it yet.", text)
+        self.assertEqual(text.count("New reward program"), 1)         # company numbers: Jack has not approved them
+        self.run_it(now=MORNING + 2 * 86400)
+        self.assertNotIn("New reward program", self.sent[-1][1])
+
+    def test_a_list_that_cannot_be_read_is_said_and_forgets_nothing(self):
+        self.live()
+        self.run_it(now=MORNING)
+        self.programs = None
+        self.run_it(now=MORNING + 86400)
+        self.assertIn("could not be read", self.sent[-1][1])
+        with open(os.path.join(self.root, "email", "sent.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["programs"], ["politics_1", "ski_1"])
+
+
+E_SEND = E.send
+
+if __name__ == "__main__":
+    unittest.main()
