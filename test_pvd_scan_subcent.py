@@ -50,11 +50,13 @@ class SubcentReference(unittest.TestCase):
         self.d = tempfile.mkdtemp(prefix="pvdscan_subcent_")
         self.addCleanup(shutil.rmtree, self.d, True)
 
-    def score(self, pd=50.0, yes=YES, no=NO, orders=(), mode="on", last=None, **env):
+    def score(self, pd=50.0, yes=YES, no=NO, orders=(), mode="on", last=None, ranges=None, **env):
         now = datetime.now(timezone.utc)
         cands = {T: {"start": now - timedelta(hours=1), "end": now + timedelta(hours=24), "pd": pd,
                      "target": 1000.0, "df": 0.5, "extend": False}}
         mks = [{"ticker": T, "event_ticker": T.rsplit("-", 1)[0], "status": "active", "last_price_dollars": last}]
+        if ranges:
+            mks[0]["price_ranges"] = ranges
         knobs = dict(VOTE_CHECK=False, LIVE_SIZE=200, DEAD_SIZE=200, BAR=1.10, SIM_HOURS=0, REPORT=None,
                      BUDGET=1e9, SERIES_TIERS={}, TIER_SKIP=set(), CARRY=False, USD_MAX={},
                      MULT_FILE=None, CAP_FILE=None, CAP_STEP=True, SIDE_MULTS={}, COST_MULTS={}, HELD={},
@@ -102,6 +104,29 @@ class SubcentReference(unittest.TestCase):
         taken, s = self.score(yes=[(0.2, 100.0), (2.0, 1300.0)])        # 2c is the reference
         self.assertEqual(taken[0]["qb"], 2)
         self.assertEqual(s["subcent_ref_sides"], 0)
+
+    def test_a_market_priced_finer_than_a_cent_is_scored_on_its_exact_book(self):
+        """(Jack 2026-12-30: "Yes", to moving the scan and pace tools to exact prices) the whole-cent
+        rungs are scored where the bot rests them, on the best level inside their cent: the bid at
+        6c on 6.4c (400 there, the 600 at 6.3c one tick under), the ask at 10c on 9.9c (NO 90.1)"""
+        yes, no = [(6.3, 600.0), (6.4, 400.0)], [(90.0, 2000.0), (90.1, 500.0)]
+        taper = [{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                 {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                 {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]
+        taken, _ = self.score(yes=yes, no=no, ranges=taper, SIDE_CAPS=[])
+        x = taken[0]
+        self.assertEqual((x["qb"], x["qa"], x["book"]), (6, 10, "6x10"))
+        b, a = float(x["bs"]), float(x["as_"])
+        exact = (b / (400 + b + 0.5 * 600) + a / (500 + a + 0.5 * 2000)) / 2
+        cent = (b / (1000 + b) + a / (2500 + a)) / 2
+        self.assertAlmostEqual(x["rate"], exact * 50.0, places=6)
+        self.assertGreater(exact, cent)
+        # a market on the penny grid, and the bot's switch off: the cent-merged book, as before
+        taken, _ = self.score(yes=yes, no=no, SIDE_CAPS=[])
+        self.assertAlmostEqual(taken[0]["rate"], cent * 50.0, places=6)
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):
+            taken, _ = self.score(yes=yes, no=no, ranges=taper, SIDE_CAPS=[])
+        self.assertAlmostEqual(taken[0]["rate"], cent * 50.0, places=6)
 
     def test_the_ask_mirror(self):
         """NO 1,000 at 0.1c and 100 at 0.2c under a 100-lot NO 1c: the YES ask at 99.8c; the bid's

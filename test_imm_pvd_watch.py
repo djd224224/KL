@@ -379,6 +379,36 @@ class PollCase(unittest.TestCase):
         return {r["ticker"]: r for r in d["rows"]}
 
 
+class TestShareOnExactPrices(PollCase):
+    """Jack 2026-12-30: "Yes", to moving the scan and pace tools to exact prices. Where the bot has
+    no fresh estimate of its own for a market, the page scores what rests itself: now on the exact
+    book where the market is priced finer than a cent, as the bot does."""
+    OB = {"orderbook_fp": {"yes_dollars": [["0.0630", "600"], ["0.0640", "400"]],
+                           "no_dollars": [["0.9000", "2000"]]}}
+    TAPER = [{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+             {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+             {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]
+
+    def share(self, ranges):
+        order = {"ticker": self.A, "client_order_id": w.imm.CLIENT_ORDER_PREFIX + "-1", "side": "yes",
+                 "action": "buy", "yes_price_dollars": "0.0630", "remaining_count_fp": "600.00"}
+        with mock.patch.multiple(
+                w, read_orders=lambda client: [order], read_book=lambda t: (t, self.OB),
+                read_markets=lambda ts: {t: dict(mkt(last=self.last[t]), **({"price_ranges": ranges} if ranges else {}))
+                                         for t in ts}):
+            r = self.rows(self.poll({}, self.GO + timedelta(hours=1)))[self.A]
+        self.assertEqual((r["est_src"], r["our_bid"], r["rest_ct"]), ("dash", 6, 600))
+        return r["share"]
+
+    def test_our_bid_a_tick_under_the_reference_reads_half_weight(self):
+        # 600 of ours at 6.3c under a 400-lot at 6.4c: 300 of 700 on the YES side
+        self.assertAlmostEqual(self.share(self.TAPER), round((300.0 / 700.0) / 2, 4))
+        # a market on the penny grid: 600 of the cent's 1,000, as before
+        self.assertAlmostEqual(self.share(None), round((600.0 / 1000.0) / 2, 4))
+        with mock.patch.object(w.imm, "REWARD_EST_EXACT", False):       # the bot's switch off
+            self.assertAlmostEqual(self.share(self.TAPER), round((600.0 / 1000.0) / 2, 4))
+
+
 class TestToday(PollCase):
     """Jack 2026-12-29: "Where did I get hit today? I don't see it showing up on either"."""
 

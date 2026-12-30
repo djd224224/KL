@@ -1424,6 +1424,59 @@ class BookRecheck(unittest.TestCase):
                                                 [("bid", 40, 1500.0)], 1000.0, 0.5, own_in_book=False)
         self.assertEqual((one["bid"], one["ask"][0], one["share"]), ([40, 1500.0], None, round(f1, 5)))
 
+    def test_a_market_priced_finer_than_a_cent_is_judged_on_its_exact_book(self):
+        # (Jack 2026-12-30: "Yes", to moving the scan and pace tools to exact prices) with the
+        # market's grid read, each rung is scored on the best level inside its cent, where the bot
+        # rests it: the bid at 40c on 40.4c (400 there, the 600 at 40.3c one tick under)
+        ob = {"orderbook_fp": {"yes_dollars": [["0.4030", "600"], ["0.4040", "400"], ["0.3900", "5000"]],
+                               "no_dollars": [["0.5500", "300"], ["0.5400", "5000"]]}}
+        deci = ((0, 10000, 10),)
+        old = self._bk(self._off(sizes=(500, 500)), ob=ob)
+        f0, _q = self.imm.estimate_reward_share([[40, 1000.0], [39, 5000.0]], [[55, 300.0], [54, 5000.0]],
+                                                [("bid", 40, 500.0), ("ask", 45, 500.0)], 1000.0, 0.5,
+                                                own_in_book=False)
+        self.assertAlmostEqual(old["share"], round(f0, 5))             # no grid read: as before
+        new = self._bk(self._off(sizes=(500, 500)), ob=ob, prog=dict(self.PROG, ranges=deci, step=0.001))
+        want = (500.0 / (900.0 + 0.5 * 600.0) + 500.0 / (800.0 + 0.5 ** 10 * 5000.0)) / 2
+        self.assertAlmostEqual(new["share"], round(want, 5))
+        self.assertEqual((new["bid"], new["ask"]), (old["bid"], old["ask"]))     # the same rungs
+        whole = self._bk(self._off(sizes=(500, 500)), ob=ob, prog=dict(self.PROG, ranges=(), step=0.01))
+        self.assertAlmostEqual(whole["share"], old["share"])           # a penny-grid market: as before
+        saved = self.imm.REWARD_EST_EXACT
+        self.imm.REWARD_EST_EXACT = False                              # the bot's switch off: as before
+        try:
+            off = self._bk(self._off(sizes=(500, 500)), ob=ob, prog=dict(self.PROG, ranges=deci, step=0.001))
+        finally:
+            self.imm.REWARD_EST_EXACT = saved
+        self.assertAlmostEqual(off["share"], old["share"])
+
+    def test_the_book_re_check_reads_each_markets_price_grid(self):
+        kr = sys.modules["kalshi_reads"]
+        saved, asked = kr.read, []
+
+        def read(path, params=None, timeout=None):
+            asked.append((path, dict(params or {})))
+            return {"markets": [{"ticker": self.T, "price_ranges": [
+                {"start": "0.0000", "end": "1.0000", "step": "0.0010"}]}, {"ticker": None}]}
+        kr.read = read
+        try:
+            self.assertEqual(pp.price_grids([self.T, self.T], self.imm), {self.T: (((0, 10000, 10),), 0.001)})
+            self.assertEqual(asked, [("/markets", {"tickers": self.T, "limit": 1})])
+            kr.read = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+            self.assertEqual(pp.price_grids([self.T], self.imm), {})   # a failed read: cent-merged, as before
+            # ...and the pass hands the grid to the judge
+            kr.read = read
+            self.books[self.T] = {"orderbook_fp": {
+                "yes_dollars": [["0.4030", "600"], ["0.4040", "400"], ["0.3900", "5000"]],
+                "no_dollars": [["0.5500", "300"], ["0.5400", "5000"]]}}
+            res = {"markets": [self._off(sizes=(500, 500))], "keep_off": []}
+            out = pp.book_check(res, datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual(out["read"], 1)
+            want = (500.0 / (900.0 + 0.5 * 600.0) + 500.0 / (800.0 + 0.5 ** 10 * 5000.0)) / 2
+            self.assertAlmostEqual(res["markets"][0]["book"]["share"], round(want, 5))
+        finally:
+            kr.read = saved
+
     def test_back_at_its_multiple_on_the_second_read_at_the_aim(self):
         t2 = "KXFOO-16DEC-T2"
         with open(self.mult, "w", encoding="utf-8") as fh:

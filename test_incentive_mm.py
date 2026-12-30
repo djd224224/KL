@@ -1746,6 +1746,178 @@ class TestRewardEstimateExact(unittest.TestCase):
             self.assertAlmostEqual(
                 self._incumbent([("bid", 4.9, 600.0), ("ask", 9.9, 500.0)]), cent)
 
+    # ---- a ladder that does not rest yet (Jack 2026-12-30: "Yes", to moving the
+    # scan and pace tools and the floor projections to exact prices) ----
+
+    OB = {"orderbook_fp": {"yes_dollars": [["0.0630", "600"], ["0.0640", "400"]],
+                           "no_dollars": [["0.9000", "2000"], ["0.9010", "500"]]}}
+
+    def _proj(self, overlay, own_x=(), ob=None, step=0.001, **kw):
+        ob = self.OB if ob is None else ob
+        yl, nl = imm.orderbook_levels(ob) if isinstance(ob, dict) else ([[6, 1000.0]], [[90, 2500.0]])
+        return imm.projected_reward_share(ob, yl, nl, overlay, own_x, 1000.0, 0.5,
+                                          self.TAPER, step, **kw)
+
+    def test_our_orders_net_out_of_the_exact_book(self):
+        ye, ne = imm.external_exact_levels(
+            [[6.3, 600.0], [6.4, 400.0], [6.4, 100.0]], [[90.0, 2000.0], [90.1, 500.0]],
+            [("bid", 6.3, 600.0), ("bid", 6.4, 100.0), ("ask", 9.9, 200.0)])
+        self.assertEqual(ye, [[6.4, 400.0]])
+        self.assertEqual(ne, [[90.0, 2000.0], [90.1, 300.0]])
+        self.assertEqual(imm.external_exact_levels([[6.3, 600.0]], [], ()), ([[6.3, 600.0]], []))
+        self.assertEqual(imm.external_exact_levels([[6.3, 600.0]], [], None), ([[6.3, 600.0]], []))
+
+    def test_a_whole_cent_rung_is_projected_on_the_best_level_inside_its_cent(self):
+        # the bid at 6c joins 6.4c, the best outside level in its cent: 900 there
+        # at full weight, the 600 at 6.3c one tick under. Cent-merged: 500 of 1,500.
+        self.assertEqual(self._proj([("bid", 6, 500.0)])[1:], (2, True))
+        self.assertAlmostEqual(self._proj([("bid", 6, 500.0)])[0], (500.0 / 1200.0) / 2)
+        # the ask at 10c joins 9.9c (NO 90.1): 800 there at full weight, the 2,000
+        # at NO 90.0 one tick under. Cent-merged: 300 of 2,800.
+        self.assertAlmostEqual(self._proj([("ask", 10, 300.0)])[0], (300.0 / 1800.0) / 2)
+        # a rung given inside a cent stays where it is given
+        self.assertAlmostEqual(self._proj([("bid", 6.3, 500.0)])[0], (250.0 / 950.0) / 2)
+        # ...and so does one whose exact price is already set (Quote.price_exact)
+        self.assertAlmostEqual(self._proj([("bid", 6, 500.0)], rung_exact=[6.3])[0],
+                               (250.0 / 950.0) / 2)
+        # with the sub-penny join off the rung rests at 6.0c, past the walk's end
+        with mock.patch.object(imm, "SUBPENNY_JOIN", False):
+            self.assertEqual(self._proj([("bid", 6, 500.0)]), (0.0, 2, True))
+
+    def test_a_projection_nets_our_resting_orders_out_first(self):
+        # 600 of the 6.3c level is ours: without it 400 rest at 6.4c, and the 700
+        # we would rest stays where ours rests now, one tick under them at half
+        # weight -- 350 of 750
+        f, sides, exact = self._proj([("bid", 6, 700.0)], own_x=[("bid", 6.3, 600.0)])
+        self.assertEqual((sides, exact), (2, True))
+        self.assertAlmostEqual(f, (350.0 / 750.0) / 2)
+        # ...and an order of ours on the OTHER side leaves the bid to the join: 700 of 1,100
+        f2, _s, _x = self._proj([("bid", 6, 700.0)], own_x=[("ask", 9.9, 500.0)])
+        self.assertAlmostEqual(f2, (700.0 / 1100.0) / 2)
+        # what rests, and the same ladder projected on the book without it: one number
+        ob = {"orderbook_fp": {"yes_dollars": [["0.0630", "600"], ["0.0640", "900"]],
+                               "no_dollars": [["0.9000", "2000"], ["0.9010", "800"]]}}
+        yl, nl = imm.orderbook_levels(ob)
+        cent, exact_own = [("bid", 6, 500.0), ("ask", 10, 300.0)], [("bid", 6.4, 500.0), ("ask", 9.9, 300.0)]
+        rests = imm.resting_reward_share(ob, yl, nl, cent, exact_own, 1000.0, 0.5, True,
+                                         self.TAPER, 0.001)
+        xy, xn = imm.external_levels(yl, nl, cent)
+        proj = imm.projected_reward_share(ob, xy, xn, cent, exact_own, 1000.0, 0.5,
+                                          self.TAPER, 0.001)
+        self.assertEqual(rests[2], True)
+        self.assertAlmostEqual(proj[0], rests[0])
+        self.assertEqual(proj[1:], rests[1:])
+
+    def test_a_rung_in_a_cent_where_we_rest_takes_our_own_price(self):
+        """The bot's caps and its cheap-side book hold a side under the join (a 2-contract level a
+        tick up, 12/24-25 on a mayoral market): a rung whose cent holds an order of ours rests
+        where that order does; one in a cent where we rest nothing still joins."""
+        ob = {"orderbook_fp": {"yes_dollars": [["0.0200", "8000"], ["0.0210", "2"], ["0.0320", "500"]],
+                               "no_dollars": [["0.9400", "3000"]]}}
+        own = [("bid", 2.0, 1000.0)]                       # ours, inside the 8,000 at 2.0c
+        ey, en = imm.external_exact_levels(*imm.orderbook_exact_levels(ob), own)
+        self.assertEqual(ey, [[2.0, 7000.0], [2.1, 2.0], [3.2, 500.0]])
+        cy, cn = imm.external_levels(*imm.orderbook_levels(ob), [("bid", 2, 1000.0)])
+        TAPER = ((0, 1000, 10), (1000, 9000, 100), (9000, 10000, 10))
+        held, _s, x = imm.projected_reward_share(ob, cy, cn, [("bid", 2, 1000.0)], own, 1000, 0.5,
+                                                 TAPER, 0.001)
+        self.assertTrue(x)
+        # ...exactly what rests earns (the bid 11 ticks under the 3.2c reference)
+        rest, _s2 = imm.estimate_reward_share_exact(*imm.orderbook_exact_levels(ob), own, 1000, 0.5,
+                                                    True, TAPER, 0.001)
+        self.assertAlmostEqual(held, rest, places=12)
+        # the same rung with nothing of ours resting: the join, at 2.1c beside the 2 contracts
+        ob0 = {"orderbook_fp": {"yes_dollars": [["0.0200", "7000"], ["0.0210", "2"], ["0.0320", "500"]],
+                                "no_dollars": [["0.9400", "3000"]]}}
+        join, _s3, _x3 = imm.projected_reward_share(ob0, cy, cn, [("bid", 2, 1000.0)], (), 1000, 0.5,
+                                                    TAPER, 0.001)
+        at21, _s4 = imm.estimate_reward_share_exact(ey, en, [("bid", 2.1, 1000.0)], 1000, 0.5, False,
+                                                    TAPER, 0.001)
+        self.assertAlmostEqual(join, at21, places=12)
+        self.assertGreater(join, held)
+        # a rung in ANOTHER cent than our order joins as before; a bigger rung in our cent stays ours
+        up, _s5, _x5 = imm.projected_reward_share(ob, cy, cn, [("bid", 3, 1000.0)], own, 1000, 0.5,
+                                                  TAPER, 0.001)
+        at32, _s6 = imm.estimate_reward_share_exact(ey, en, [("bid", 3.2, 1000.0)], 1000, 0.5, False,
+                                                    TAPER, 0.001)
+        self.assertAlmostEqual(up, at32, places=12)
+        big, _s7, _x7 = imm.projected_reward_share(ob, cy, cn, [("bid", 2, 4000.0)], own, 1000, 0.5,
+                                                   TAPER, 0.001)
+        at20, _s8 = imm.estimate_reward_share_exact(ey, en, [("bid", 2.0, 4000.0)], 1000, 0.5, False,
+                                                    TAPER, 0.001)
+        self.assertAlmostEqual(big, at20, places=12)
+
+    def test_a_projections_pads_keep_their_price(self):
+        ob = {"orderbook_fp": {"yes_dollars": [["0.0150", "50"], ["0.0640", "100"]],
+                               "no_dollars": [["0.9000", "2000"]]}}
+        seen = []
+        real = imm.estimate_reward_share_exact
+
+        def spy(ye, ne, own, *a, **k):
+            seen.append(list(own))
+            return real(ye, ne, own, *a, **k)
+        overlay = [("bid", 6, 200.0), ("bid", 1, 700.0)]
+        with mock.patch.object(imm, "estimate_reward_share_exact", spy):
+            self._proj(overlay, ob=ob, rung_exact=[None])    # one rung, then a pad
+            self._proj(overlay, ob=ob)                       # no list: every entry a rung
+        self.assertEqual(seen[0], [("bid", 6.4, 200.0), ("bid", 1.0, 700.0)])
+        self.assertEqual(seen[1], [("bid", 6.4, 200.0), ("bid", 1.5, 700.0)])
+
+    def test_a_projection_is_cent_merged_everywhere_else(self):
+        overlay = [("bid", 6, 500.0), ("ask", 10, 300.0)]
+        yl, nl = imm.orderbook_levels(self.OB)
+        old = imm.estimate_reward_share(yl, nl, overlay, 1000.0, 0.5, own_in_book=False)
+        self.assertNotAlmostEqual(self._proj(overlay)[0], old[0])
+        self.assertEqual(self._proj(overlay, step=0.01), old + (False,))      # a whole-cent market
+        self.assertEqual(self._proj(overlay, own_x=None), old + (False,))     # our exact prices unknown
+        self.assertEqual(self._proj(overlay, ob={"orderbook": {"yes": [[6, 1000]], "no": [[90, 2500]]}}),
+                         old + (False,))                                      # a read with no exact levels
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):
+            self.assertEqual(self._proj(overlay), old + (False,))             # the off switch
+
+    def _candidate(self):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.client.books[self.T] = {"orderbook_fp": {
+            "yes_dollars": [["0.0490", "600"], ["0.0600", "300"], ["0.0640", "2000"]],
+            "no_dollars": [["0.9000", "2000"], ["0.9010", "2500"]]}}
+        meta = MarketMeta(ticker=self.T, event_ticker="KXGOOD-99DEC31", series="KXGOOD",
+                          dollars_per_day=100.0, program_end=None, target_size=1000.0,
+                          discount_factor=0.5, cutoff=None, close_time=None,
+                          price_step=0.001, price_ranges=self.TAPER)
+        calls = []
+        real = imm.projected_reward_share
+
+        def spy(ob, ylv, nlv, overlay, own_x, *a, **k):
+            out = real(ob, ylv, nlv, overlay, own_x, *a, **k)
+            calls.append((ob, list(overlay), own_x, k.get("rung_exact"), out))
+            return out
+        with mock.patch.object(imm, "log", lambda *a: None), \
+                mock.patch.object(imm, "projected_reward_share", spy):
+            self.assertTrue(bot._estimate_candidate_yield(meta, []))
+        return bot, meta, calls
+
+    def test_a_market_we_do_not_hold_is_projected_on_exact_prices(self):
+        bot, meta, calls = self._candidate()
+        self.assertTrue(calls)                       # the default ladder was scored through it
+        ob, overlay, own_x, rung_exact, out = calls[0]
+        self.assertIs(ob, bot.client.books[self.T])
+        self.assertEqual(own_x, ())                  # nothing of ours rests: nothing to net out
+        self.assertEqual(out[2], True)
+        self.assertGreater(out[0], 0.0)
+        self.assertIsNotNone(rung_exact)
+        self.assertLessEqual(len(rung_exact), len(overlay))
+        self.assertAlmostEqual(meta.est_frac, out[0])
+        # the old cent-merged projection of the same ladder reads lower here: at the
+        # top of its cent the ladder is ahead of the size the cent merges it with
+        yl, nl = imm.orderbook_levels(ob)
+        old = imm.estimate_reward_share(yl, nl, overlay, 1000.0, 0.5, own_in_book=False)[0]
+        self.assertGreater(meta.est_frac, old)
+        with mock.patch.object(imm, "REWARD_EST_EXACT", False):
+            _bot, meta_off, calls_off = self._candidate()
+        self.assertEqual(calls_off[0][4][2], False)
+        self.assertAlmostEqual(meta_off.est_frac, old)
+
 
 # ----------------------------------------------------------------------------
 # Ladder construction

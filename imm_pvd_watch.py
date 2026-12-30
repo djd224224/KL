@@ -149,6 +149,8 @@ LATEST_TARGET = float(os.environ.get("PVD_WATCH_LATEST_TARGET") or 1.20)
 os.environ.setdefault("IMM_STATUS_DIR", os.path.join(tempfile.gettempdir(), "imm_pvd_watch_status"))
 os.makedirs(os.environ["IMM_STATUS_DIR"], exist_ok=True)
 sys.path.insert(0, HERE)
+import imm_launcher_env  # noqa: E402
+imm_launcher_env.apply_launcher_keys()      # the bot's reward-estimate switch: one off switch for both
 import incentive_mm as imm  # noqa: E402
 import kalshi_reads  # noqa: E402
 import pvd_pres_page as pres  # noqa: E402
@@ -708,6 +710,7 @@ def poll(client, hist: dict) -> dict:
     mk = read_markets(tickers)
     prefix = imm.CLIENT_ORDER_PREFIX + "-"
     own: dict = {t: [] for t in tickers}
+    own_x: dict = {t: [] for t in tickers}      # ...the same orders at their exact prices
     for o in read_orders(client):
         t = o.get("ticker")
         if t in own and str(o.get("client_order_id", "")).startswith(prefix):
@@ -721,6 +724,8 @@ def poll(client, hist: dict) -> dict:
             if bp is None:
                 continue
             own[t].append((bp[0], bp[1], imm.order_remaining(o)))
+            ox = imm.order_yes_exact_cents(o)
+            own_x[t].append((bp[0], float(ox if ox is not None else bp[1]), imm.order_remaining(o)))
     quoted = [t for t in tickers if own[t]]
     # CASH (Jack 2026-11-07: "in dash, show how much cash is held up"): what this
     # page's resting orders would tie up if every one filled (a bid its price, an
@@ -763,7 +768,11 @@ def poll(client, hist: dict) -> dict:
             ob = books.get(t)
             if ob:
                 y, n = imm.orderbook_levels(ob)
-                frac, sides = imm.estimate_reward_share(y, n, own[t], 1000.0, 0.5, own_in_book=True)
+                # on exact prices where the market is priced finer than a cent, as the bot's own
+                # estimate since 12/30 (Jack: "Fix the bot's reward estimate to use exact prices")
+                frac, sides, _x = imm.resting_reward_share(
+                    ob, y, n, own[t], own_x[t], 1000.0, 0.5, True,
+                    imm.market_price_ranges(m), imm.market_price_step(m))
                 est_src = "dash"
         rate = frac * _f(e.get("pool_day"))
         est_rate += rate

@@ -549,6 +549,8 @@ def touch_costs(ob: dict, yb: int, nb: int) -> tuple:
         return max(xs) if xs else float(cent)
     return best(fp.get("yes_dollars"), yb), best(fp.get("no_dollars"), nb)
 
+import imm_launcher_env                          # noqa: E402
+imm_launcher_env.apply_launcher_keys()           # the bot's reward-estimate switch: one off switch for both
 import incentive_mm as imm                      # noqa: E402  (reads only: membership, voting days, scoring)
 import kalshi_reads                              # noqa: E402
 import send_imm_new_programs as snp             # noqa: E402
@@ -1411,8 +1413,12 @@ def score_and_pick(client, cands, L, now, summary):
             oo = ([("bid", qb, bs)] if ok_b and bs > 0 else []) + ([("ask", qa, as_)] if ok_a and as_ > 0 else [])
             if not oo:
                 return 0.0                  # both sides capped off
-            f, _ = imm.estimate_reward_share([[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()],
-                                             oo, pr["target"], pr["df"], own_in_book=False)
+            # (ON EXACT PRICES, Jack 2026-12-30: "Yes") where the market is priced finer than a cent:
+            # our own orders netted out of the exact book and each whole-cent rung on the best outside
+            # level inside its cent, where the bot rests it; a whole-cent market scores as before
+            f, _s, _x = imm.projected_reward_share(
+                ob, [[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()], oo, own_x.get(t, []),
+                pr["target"], pr["df"], imm.market_price_ranges(m), imm.market_price_step(m))
             return f * pr["pd"]
         # FULL SIZE from the start (Jack 2026-11-05: "want to bank rewards early and
         # overnight when there are less fills. so go at 120 on dead and 80 on live,
