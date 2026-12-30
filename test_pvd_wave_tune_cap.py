@@ -179,6 +179,49 @@ class CapTests(unittest.TestCase):
         L[t]["usd_cap"][key] = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
         json.dump({"markets": L}, open(self.lst, "w"))
 
+    def _cent_minimum(self, **kw):
+        """Kalshi's $0.01 minimum on since before the fixture's period (payout_floor's switch)."""
+        import payout_floor
+        for name, val in (("load", lambda *a, **k: False),
+                          ("_sw", payout_floor.Switch(datetime(2026, 12, 1, tzinfo=timezone.utc), **kw))):
+            p = mock.patch.object(payout_floor, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_under_the_one_cent_minimum_a_hard_market_takes_no_step(self):
+        # Jack 2026-12-30: "Yes", to "stop the steps and top-ups that exist to cross $1 and keep
+        # sizes where they are"
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 800}, open(f, "w"))
+        self.proj[R1] = 0.60
+        self._cent_minimum()
+        L, _ = self.run_tune(extra=self._step_args(f))
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))   # its listing cut, as ever
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, out = self.run_tune(extra=self._step_args(f))
+        self.assertNotIn("lvl", L[R1]["usd_cap"])                              # 31 min on, pacing $0.60: no step
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))
+        self.assertIn("2 in a period under Kalshi's $0.01 minimum: no size step to reach $1 there", out)
+
+    def test_under_the_one_cent_minimum_no_own_size_step_and_no_limit_step(self):
+        self.proj[R1] = 0.80
+        self._cent_minimum()
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("usd_cap", L[R1])                                     # not even its clock
+        self.assertNotIn("bid_size", L[R1])
+        self._lists_more_than_it_may_rest()
+        L, _ = self.run_tune(extra=self._limit())
+        self._age(L)
+        L, out = self.run_tune(extra=self._limit())
+        self.assertNotIn("usd_max", L[R1])                                     # its $ limit stays at the base
+        self.assertIn("limit over $500 on 0 (0 stepped)", out)
+        # ...and with the wave rules kept (payout_floor.py set --no-wave-rules) it steps as today
+        self._cent_minimum(wave=None)
+        self.proj[R1] = 0.80
+        self.rest[R1] = {"bid": [1000, 400.0], "ask": [1000, 580.0]}
+        L, _ = self.run_tune(extra=self._own())
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+
     def _step_args(self, f, *more):
         return ("--cap-usd", "500", "--cap-usd-file", f, "--cap-usd-file-hard", "--cap-usd-step", "500", *more)
 

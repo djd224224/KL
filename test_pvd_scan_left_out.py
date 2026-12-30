@@ -22,6 +22,7 @@ _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
 import incentive_mm as imm  # noqa: E402
 imm_test_sandbox.install(imm)   # idempotent: checks the real module's STATUS_DIR is the sandbox's
 import pvd_scan as ps  # noqa: E402
+import payout_floor  # noqa: E402
 sys.modules.update(_stubs)
 
 T, T2 = "KXFOOPRIMARY-28XX-ABC", "KXFOOPRIMARY-28YY-DEF"
@@ -96,6 +97,37 @@ class LeftOut(unittest.TestCase):
             self.assertIsNone(b["clears"]["x"])                    # no size clears a $0.50/day pool
             self.assertLess(b["clears"]["proj"], 0.5)
             self.assertEqual([x["t"] for x in s["_left_out"]], [T, T2])   # closest to the bar first
+
+    def test_under_the_one_cent_minimum_the_bar_is_a_day_rate_and_nothing_is_sized_up(self):
+        # Jack 2026-12-30: "Yes", to "stop the steps and top-ups that exist to cross $1 and keep
+        # sizes where they are. Move the listing bars and pauses to a per-day rate"
+        pd = 1.10 / share(13500, 1350) * 1.0001          # today: clears $1.10 only past its $ ceiling
+        self.assertEqual(self.score({T: pd})[0], [])
+        now = datetime.now(timezone.utc)
+        pr = {"start": now - timedelta(hours=1)}
+        self.assertEqual(ps.bar_for(pr, 24.0, now), (1.10, True))
+        p = mock.patch.object(payout_floor, "_sw", payout_floor.Switch(now - timedelta(hours=2)))
+        p.start()
+        self.addCleanup(p.stop)
+        bar, up = ps.bar_for(pr, 12.0, now)
+        self.assertAlmostEqual(bar, 0.05)                                 # $0.10 a day over 12 h
+        self.assertFalse(up)
+        self.assertTrue(ps.pool_clears(T, dict(pr, pd=0.11), 24.0))
+        self.assertFalse(ps.pool_clears(T, dict(pr, pd=0.09), 24.0))
+        taken, s = self.score({T: pd})
+        self.assertEqual([x["t"] for x in taken], [T])                    # listed at the wave's own size
+        self.assertEqual((taken[0]["mult"], taken[0].get("sized")), (1.0, None))
+        self.assertGreater(taken[0]["rate"], 0.10)
+        # the size the wave rests it at is its cheap-side tier, 2,000 x 200: $0.11 a day there
+        # lists it, $0.09 leaves it out -- judged at that size, never at x3 of the bank max
+        taken, s = self.score({T: 0.11 / share(2000, 200)})
+        self.assertEqual((taken[0]["tiered"], taken[0]["mult"], taken[0]["sized"]), ((2000, 200), 1.0, None))
+        taken, s = self.score({T: 0.09 / share(2000, 200)})
+        self.assertEqual(taken, [])
+        x = s["_left_out"][0]
+        self.assertEqual((x["why"], x["tried"]["bid"], x["tried"]["ask"]), ("under bar", 2000, 200))
+        with mock.patch.object(payout_floor, "_sw", payout_floor.Switch(now - timedelta(hours=2), wave=None)):
+            self.assertEqual(self.score({T: pd})[0], [])                  # --no-wave-rules: today's bar
 
     def test_a_market_the_side_caps_hold_at_zero_is_off_on_purpose(self):
         pd = 1.10 / share(13500, 1350) * 1.0001

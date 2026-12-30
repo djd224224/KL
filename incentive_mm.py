@@ -54958,8 +54958,12 @@ class IncentiveMarketMaker:
                 _vproj = {m: accrued + max(fl * qdays, proj_peak) for m, fl in _vfl.items()}
                 _vline = max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS, floor_bar)
                 # (SIZE AIM: sized to project SIZE_AIM_DOLLARS, not just the bar)
-                _vnew = vercel_boost_pick(_vcur, _vproj, floor_bar, _vline,
-                                          aim=SIZE_AIM_DOLLARS)
+                # (THE $0.01 MINIMUM, 2026-12-30: no step is taken to reach a dollar there.
+                # Without this the pick read a $0.01 bar under the $1.10 line and sent every
+                # market short of the line to its largest step.)
+                _vnew = (1.0 if new_floor else
+                         vercel_boost_pick(_vcur, _vproj, floor_bar, _vline,
+                                           aim=SIZE_AIM_DOLLARS))
                 _vaim = max(SIZE_AIM_DOLLARS, _vline, floor_bar)
                 if _vnew != _vcur:
                     if _vnew > 1.0:
@@ -54967,7 +54971,11 @@ class IncentiveMarketMaker:
                     else:
                         self.state.vercel_floor_boost.pop(meta.ticker, None)
                     _vat = (lambda m: "its own size" if m <= 1.0 else f"x{m:g}")
-                    if _vnew > _vcur:
+                    if new_floor:
+                        log(f"{self.tag} vercel floor boost: {meta.ticker}'s program period pays "
+                            f"from ${payout_floor.NEW_FLOOR:.2f} now; down from x{_vcur:g} to "
+                            f"its own size")
+                    elif _vnew > _vcur:
                         log(f"{self.tag} vercel floor boost: {meta.ticker} projects "
                             f"${_vproj[_vcur]:.2f} at {_vat(_vcur)}, under the "
                             f"${max(_vline, floor_bar):.2f} line; x{_vnew:g} (a lead of "
@@ -54994,8 +55002,10 @@ class IncentiveMarketMaker:
                 _aproj = {m: accrued + max(fl * qdays, proj_peak) for m, fl in _afl.items()}
                 _aline = max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS, floor_bar)
                 # (SIZE AIM: sized to project SIZE_AIM_DOLLARS, not just the bar)
-                _anew = vercel_boost_pick(_acur, _aproj, floor_bar, _aline,
-                                          aim=SIZE_AIM_DOLLARS)
+                # (THE $0.01 MINIMUM, 2026-12-30: no step to reach a dollar, as the Vercel one)
+                _anew = (1.0 if new_floor else
+                         vercel_boost_pick(_acur, _aproj, floor_bar, _aline,
+                                           aim=SIZE_AIM_DOLLARS))
                 _aaim = max(SIZE_AIM_DOLLARS, _aline, floor_bar)
                 if _anew != _acur:
                     if _anew > 1.0:
@@ -55003,7 +55013,11 @@ class IncentiveMarketMaker:
                     else:
                         self.state.art_floor_boost.pop(meta.ticker, None)
                     _aat = (lambda m: "its own size" if m <= 1.0 else f"x{m:g}")
-                    if _anew > _acur:
+                    if new_floor:
+                        log(f"{self.tag} art floor boost: {meta.ticker}'s program period pays "
+                            f"from ${payout_floor.NEW_FLOOR:.2f} now; down from x{_acur:g} to "
+                            f"its own size")
+                    elif _anew > _acur:
                         log(f"{self.tag} art floor boost: {meta.ticker} projects "
                             f"${_aproj[_acur]:.2f} at {_aat(_acur)}, under the "
                             f"${max(_aline, floor_bar):.2f} line; x{_anew:g} (at most "

@@ -61,6 +61,48 @@ class Dormant(Base):
         self.assertEqual(pf.error, "")
 
 
+class WaveAndCheapRates(Base):
+    """Jack 2026-12-30: "Yes", to the wave and cheap-book rules on a per-day rate, built into
+    the switch and dormant until Kalshi's date."""
+
+    def test_dormant_every_tool_keeps_its_own_rules(self):
+        self.assertIsNone(pf.wave_rate(AFTER, AFTER))
+        self.assertIsNone(pf.cheap_rate(AFTER, AFTER))
+
+    def test_a_period_under_the_new_minimum_reads_the_rates(self):
+        self.on()
+        self.assertEqual((pf.wave_rate(AFTER, AFTER), pf.cheap_rate(AFTER, AFTER)), (0.10, 0.20))
+        for start, at in ((BEFORE, AFTER), (BEFORE, BEFORE), (None, AFTER)):   # an earlier period
+            self.assertIsNone(pf.wave_rate(start, at), (start, at))
+            self.assertIsNone(pf.cheap_rate(start, at), (start, at))
+        self.on(running_periods=True)
+        self.assertEqual(pf.wave_rate(BEFORE, AFTER), 0.10)
+        self.assertIsNone(pf.wave_rate(BEFORE, BEFORE))    # never before the date
+
+    def test_each_can_be_set_or_taken_back_alone(self):
+        self.on(wave_rate_per_day=None)
+        self.assertIsNone(pf.wave_rate(AFTER, AFTER))
+        self.assertEqual(pf.cheap_rate(AFTER, AFTER), 0.20)
+        self.assertEqual(pf.floor_of(AFTER, 1.0, AFTER), 0.01)     # the minimum itself stays
+        self.on(cheap_rate_per_day=None, wave_rate_per_day=0.15)
+        self.assertEqual((pf.wave_rate(AFTER, AFTER), pf.cheap_rate(AFTER, AFTER)), (0.15, None))
+        for bad in ({"wave_rate_per_day": "0.1"}, {"cheap_rate_per_day": -0.2}, {"wave_rate_per_day": True}):
+            self.write(dict({"effective_at": AT.isoformat()}, **bad))
+            self.assertFalse(pf.load(self.dir), bad)
+            self.assertTrue(pf.error, bad)
+
+    def test_the_command_writes_them(self):
+        with mock.patch("builtins.print"):
+            self.assertEqual(pf.main(["set", "--at", "2027-01-05T05:00Z", "--no-wave-rules", "--cheap-rate", "0.25"]), 0)
+        sw = pf.current()
+        self.assertEqual((sw.wave, sw.cheap), (None, 0.25))
+        self.assertIn("the wave tools keep their $ rules", pf.describe())
+        self.assertIn("$0.25 a day", pf.describe())
+        with mock.patch("builtins.print"):
+            self.assertEqual(pf.main(["set", "--at", "2027-01-05T05:00Z"]), 0)
+        self.assertEqual((pf.current().wave, pf.current().cheap), (0.10, 0.20))
+
+
 class Load(Base):
     def test_set_reload_and_remove(self):
         self.on(note="notice of 1/02")

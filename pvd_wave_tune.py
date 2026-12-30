@@ -316,6 +316,7 @@ import re
 # A reader (the bot, a wave dashboard) holding the target makes os.replace fail on Windows;
 # 40 wave passes lost their list write that way by 11/25 (Jack 2026-11-25: "Yes, add the retry").
 from replace_retry import replace_retry  # noqa: E402
+import payout_floor  # noqa: E402  (Kalshi's $0.01 minimum: period_line)
 import sys
 import time
 import urllib.parse
@@ -331,6 +332,28 @@ PUBLIC = "https://api.elections.kalshi.com/trade-api/v2"
 
 def ts(s):
     return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+
+
+def period_line(e: dict, now):
+    """ONCE KALSHI'S $0.01 MINIMUM COVERS A MARKET'S PERIOD (payout_floor.py's switch, dormant
+    until its date is set; Jack 2026-12-30: "Yes", to "stop the steps and top-ups that exist to
+    cross $1 and keep sizes where they are. Move the listing bars and pauses to a per-day
+    rate"): the $ its period must pace to stay on -- payout_floor.wave_rate's $ a day ($0.10)
+    x the period's days -- in place of --pace-off's $ a period, on a wave that runs the pace
+    off. And while it is set NO SIZE STEP is taken to reach $1 there: not a hard market's
+    (--cap-usd-step), the own-size step, the close-to-$1 step to a series' higher $, nor a $
+    limit's. A level a market already holds is kept as the tune keeps any level (only a period
+    already running at the date can hold one, with `set --running`). The bank step, the paced
+    cut and its release are as they were. None: today's $ a period rules (no date set, an
+    earlier period, an entry without a period start, or `payout_floor.py set --no-wave-rules`)."""
+    try:
+        t0, t1 = ts(e["period_start"]), ts(e["stop"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    rate = payout_floor.wave_rate(t0, now)
+    if rate is None:
+        return None
+    return rate * max(0.0, (t1 - t0).total_seconds()) / 86400.0
 
 
 def read_dash(url):
@@ -654,6 +677,7 @@ def main() -> int:
     ap.add_argument("--wait", type=int, default=120)
     ap.add_argument("--write", action="store_true")
     a = ap.parse_args()
+    payout_floor.load()                     # Kalshi's $0.01 minimum, once its date is set
     series = {s.strip() for s in a.series.split(",") if s.strip()}
     tiers = sorted((float(c), float(m)) for c, m in (x.split(":") for x in a.cheap_tiers.split(",") if x.strip()))
     if not tiers and a.cheap_mult:
@@ -977,6 +1001,7 @@ def main() -> int:
         usd_cut, ucap_snap = 0.0, {}
         n_poff = n_poff_new = n_poff_pend = n_poff_lift = 0
         n_poff_cap = 0                     # not judged: the $ cap holds them
+        n_cent = 0                         # in a period under Kalshi's $0.01 minimum (period_line)
         poff_snap: dict = {}
         # the bank sizes, set here too: a run with no unpinned live entry never reaches
         # the per-entry lines below, and the summary used to crash on M (pass 4, every
@@ -1066,6 +1091,11 @@ def main() -> int:
             except (KeyError, ValueError):
                 continue
             n_seen += 1
+            # (THE $0.01 MINIMUM, period_line) its own step line and pace-off line
+            line_ = period_line(e, now)
+            n_cent += line_ is not None
+            step_under_ = a.cap_usd_step_under if line_ is None else 0.0
+            pace_off_ = a.pace_off if line_ is None or a.pace_off <= 0 else line_
             # $ CAP (--cap-usd), first: a market the cap cut gets the sizes it had before the cut
             # back, so every step below works on its own sizes; the cut is made again at the end.
             # Sizes changed since the cut (by hand, a resize) stand as they are.
@@ -1555,7 +1585,7 @@ def main() -> int:
                         was_ = min(nt_, float((um_prev or {}).get("usd") or 0))
                     except (TypeError, ValueError):
                         was_ = 0.0
-                    if proj_ is not None and a.cap_usd_near <= proj_ < a.cap_usd_step_under:
+                    if proj_ is not None and a.cap_usd_near <= proj_ < step_under_:
                         near_top[t] = nt_
                     elif was_ > ltop(t) + 0.5:
                         near_top[t] = was_
@@ -1588,7 +1618,7 @@ def main() -> int:
                          and (x_.get("ustate") not in ("unwinding", "unwinding, nothing resting")
                               or (person_unwound(t, p_unw) and x_.get("ustate") == "unwinding")))
                 if own_prev_ and (not own_on_ or (uc_prev.get("lvl") is None and proj_ is not None
-                                                  and proj_ >= a.cap_usd_step_under)):
+                                                  and proj_ >= step_under_)):
                     # the step off (or the series skipped), or paced to $1 before a first step: the clock
                     # is dropped and the market judged as any other (its sizes came back first); a clock
                     # that took over a paced cut (TAKEOVER) gives that cut's record back, level and all
@@ -1644,7 +1674,7 @@ def main() -> int:
                     n_ucap_hard += hard_t
                     # (OWN-SIZE STEP) a new clock: no record this period, not a new cut, pacing in the band
                     own_new_ = (own_on_ and not held_ and not rel_ and not new_ok and not po_off_ and earn_
-                                and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under)
+                                and proj_ is not None and a.cap_usd_step_own <= proj_ < step_under_)
                     # (FLIP -> STEP, Jack 2026-12-04 "Yes, all three") a paced cut's level: its own, held
                     # for the period and through a release (a re-cut starts at it); under the max a cut
                     # pacing under --cap-usd-release steps up (below) instead of being released
@@ -1672,7 +1702,7 @@ def main() -> int:
                     # afresh, under $1 with what it rests listed under the most: the own-size step's too
                     take_ = False
                     if (own_on_ and pstep_on_ and (held_ or rel_) and t in touch and earn_ and not po_off_
-                            and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under):
+                            and proj_ is not None and a.cap_usd_step_own <= proj_ < step_under_):
                         yb0_, ya0_ = touch[t][0], touch[t][1]
                         try:
                             cb0_ = float(yb0_) if yb0_ > 0 else float(e.get("bid_max") or 0)
@@ -1771,7 +1801,7 @@ def main() -> int:
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
                             new_lvl_ = step_to(t, tgt_, proj_, x_)
-                            if (lage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None and proj_ < a.cap_usd_step_under
+                            if (lage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None and proj_ < step_under_
                                     and (x_ or {}).get("est_src") == "bot" and rest_usd is not None
                                     and rnow_ >= 0.5 * tgt_ and new_lvl_ > tgt_ + 0.5):
                                 nk_ = (t.split("-")[0], t.split("-")[-1])
@@ -1851,7 +1881,7 @@ def main() -> int:
                                 # (ONE SIDE) a level set over both sides to fill one (by hand, 12/19): the most
                                 olv_ = rec_["lvl"] = float(smax(t))
                             if (alone_ and olv_ is not None and not ((uc_prev or {}).get("one") or {}).get("side")
-                                    and not (proj_ is not None and proj_ < a.cap_usd_step_under)):
+                                    and not (proj_ is not None and proj_ < step_under_)):
                                 # (ONE SIDE) newly counted alone while pacing $1+: it needs no more, so its
                                 # level is what that side lists now, not the whole two-sided level on it
                                 k_ = alone_ + "_size"
@@ -1881,7 +1911,7 @@ def main() -> int:
                             if olv_ is None and ltop(t) > a.limit_base and usd_ > limit_of(t, um_prev) + 0.5:
                                 new_lvl_ = tgt_     # it lists more than it may rest: its limit steps (LIMIT STEPS)
                             if (own_prev_ and earn_ and not po_off_ and oage_ >= 60.0 * a.cap_usd_step_min
-                                    and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under
+                                    and proj_ is not None and a.cap_usd_step_own <= proj_ < step_under_
                                     and rest_usd is not None and usd_ > 0 and rnow_ >= 0.5 * tgt_
                                     and new_lvl_ > tgt_ + 0.5):
                                 nk_ = (t.split("-")[0], t.split("-")[-1])
@@ -1981,7 +2011,7 @@ def main() -> int:
                     lv_ = 0.0
                 if lv_ > lim_ + 0.5:
                     um_ = {"usd": lv_, "at": stamp, "period": pk_, "why": f"{stamp}: its level {a.note}".strip()}
-                elif (proj_ is not None and proj_ < a.cap_usd_step_under and x_.get("est_src") == "bot"
+                elif (proj_ is not None and proj_ < step_under_ and x_.get("est_src") == "bot"
                       and x_.get("active") and float(x_.get("rest_ct") or 0) > 0
                       and abs(float(x_.get("pos") or 0)) < 1 and rest_usd is not None and lim_ < ltop(t) - 0.5):
                     sd_ = rest_usd.get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
@@ -2001,7 +2031,7 @@ def main() -> int:
                         elif um_ is None:
                             um_ = {"usd": lim_, "at": at_, "period": pk_, "why": f"{stamp}: step clock {a.note}".strip()}
                 elif (um_ is not None and lim_ <= a.limit_base + 0.5 and proj_ is not None
-                      and proj_ >= a.cap_usd_step_under):
+                      and proj_ >= step_under_):
                     um_ = None                      # back at $1 before a first step: its clock starts over
                 if um_ is not None:
                     e["usd_max"] = um_
@@ -2066,7 +2096,7 @@ def main() -> int:
                                 lage_ = (now - ts(uc_["lvl_at"])).total_seconds()
                                 capheld_ = bool(uc_.get("steps")) and lage_ < 1800
                                 if (not capheld_ and proj_ is not None and a.cap_usd_step > 0
-                                        and 0 < a.cap_usd_step_own <= proj_):
+                                        and 0 < a.cap_usd_step_own <= proj_ and line_ is None):
                                     capheld_ = (float(uc_.get("lvl") or 0) < smax(t) - 0.5
                                                 and lage_ < 120.0 * a.cap_usd_step_min)
                             except (TypeError, ValueError, KeyError):
@@ -2076,10 +2106,10 @@ def main() -> int:
                                 lv_ = float(uc_.get("lvl") or uc_.get("cap") or 0)
                             except (TypeError, ValueError):
                                 lv_ = 0.0
-                            capheld_ = a.cap_usd_step > 0 and lv_ < smax(t) - 0.5
+                            capheld_ = a.cap_usd_step > 0 and lv_ < smax(t) - 0.5 and line_ is None
                         else:
                             capheld_ = uc_.get("set") is not None
-                    under_ = (proj_ is not None and proj_ < a.pace_off and age_h_ >= a.pace_off_after_h
+                    under_ = (proj_ is not None and proj_ < pace_off_ and age_h_ >= a.pace_off_after_h
                               and x_.get("est_src") == "bot" and bool(x_.get("active"))
                               and float(x_.get("rest_ct") or 0) > 0
                               and x_.get("ustate") not in ("unwinding", "unwinding, nothing resting"))
@@ -2103,7 +2133,11 @@ def main() -> int:
                                     "pre": {k: e.get(k) for k in ("bid_size", "ask_size")},
                                     "set": {"bid_size": 0, "ask_size": 0}, "proj": round(proj_, 2),
                                     "why": (f"{stamp}: pacing ${proj_:.2f} this period ({age_h_:.0f} h in), under "
-                                            f"${a.pace_off:.2f} on {reads_} reads since {first_}: off for the rest of "
+                                            f"${pace_off_:.2f} on {reads_} reads since {first_}"
+                                            + ("" if line_ is None else
+                                               f" (${payout_floor.wave_rate(ts(pk_), now):.2f} a day: "
+                                               f"Kalshi pays from $0.01 now)")
+                                            + ": off for the rest of "
                                             f"the period, its size back at its next relight {a.note}").strip()}
                             e.update(rec_["set"])
                             e["pace_off"] = rec_
@@ -2111,7 +2145,7 @@ def main() -> int:
                             n_poff_new += 1
                             poff_new_rows.append({"at": stamp, "wave": a.note, "ticker": t, "proj": rec_["proj"],
                                                   "reads": reads_, "first": first_, "period": pk_,
-                                                  "hours_in": round(age_h_, 1), "under": a.pace_off,
+                                                  "hours_in": round(age_h_, 1), "under": round(pace_off_, 4),
                                                   "pre": rec_["pre"]})
                         else:
                             e["pace_off"] = {"period": pk_, "first": first_, "last": last_, "reads": reads_}
@@ -2231,6 +2265,9 @@ def main() -> int:
                     + (f", {n_poff_cap} under the line not judged while the $ cap holds them" if a.cap_usd > 0 else ""))
         elif n_poff_lift or poff_why:
             msg += (poff_why or "; pace off: off") + f": {n_poff_lift} offs undone"
+        if n_cent:
+            msg += (f"; {n_cent} in a period under Kalshi's $0.01 minimum: no size step to reach $1 there"
+                    + (", pace off on $ a day x the period's days" if a.pace_off > 0 else ""))
         msg += bank_msg
         if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_cheap_note or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair or n_ucap_chg or n_poff_chg):
             cur["tune_last"] = msg          # one key, overwritten (this runs every 15 min)

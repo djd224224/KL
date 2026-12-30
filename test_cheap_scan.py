@@ -17,6 +17,7 @@ import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs th
 imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import cheap_scan as cs
 import incentive_mm as imm
+import payout_floor
 imm_test_sandbox.install(imm)
 
 
@@ -359,10 +360,10 @@ class TestMarketUsd(_TempPaths):
     to $200 a market, starting with their next reward programs?" """
     T, OTHER = "KXFOO-28-A", "KXBAR-28-A"
 
-    def _scan(self, start, st, write=True):
+    def _scan(self, start, st, write=True, end=None):
         """One --write run on two 1c books whose programs began at `start`; {ticker: listed entry}."""
         now = datetime.now(timezone.utc)
-        pr = {"pd": 20.0, "start": start, "end": now + timedelta(days=5), "target": 20000.0, "df": 0.5}
+        pr = {"pd": 20.0, "start": start, "end": end or now + timedelta(days=5), "target": 20000.0, "df": 0.5}
         far = (now + timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
         mk = [{"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
                "expected_expiration_time": far, "close_time": far} for t in (self.T, self.OTHER)]
@@ -390,6 +391,49 @@ class TestMarketUsd(_TempPaths):
         self.assertEqual(new[self.T]["risk_usd"], 200.0)
         self.assertEqual(new[self.OTHER]["size"], old[self.OTHER]["size"])
         self.assertEqual(self._scan(now - timedelta(days=1), st)[self.T]["risk_usd"], 200.0)
+
+    def _new_minimum(self, **kw):
+        """Kalshi's $0.01 minimum on, from a year ago (payout_floor's switch)."""
+        p = mock.patch.object(payout_floor, "_sw", payout_floor.Switch(
+            datetime.now(timezone.utc) - timedelta(days=365), **kw))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_under_the_one_cent_minimum_a_rung_lists_and_stays_on_a_day_rate(self):
+        # Jack 2026-12-30: "Yes", to the cheap-book rules on a per-day rate once Kalshi's
+        # $0.01 minimum covers a period
+        now = datetime.now(timezone.utc)
+        st = {"approved": {"KXFOO": {"at": cs.zs(now - timedelta(days=2))},
+                           "KXBAR": {"at": cs.zs(now - timedelta(days=2))}}, "rejected": {}, "seen": {}}
+        start = now - timedelta(days=1)
+        end = (now + timedelta(days=5)).replace(microsecond=0)     # one period: a listed rung is "same"
+        today = self._scan(start, st, end=end)                      # today's rule: $1.10 over the period
+        day = today[self.T]["est_usd_day"]
+        self.assertGreater(day, 0.25)
+        self.assertEqual(cs.day_rate({"start": start}, now), None)
+        self.assertTrue(cs.under_bar({"usd_day": 0.5, "proj": 1.0}, 1.10, None))
+        self.assertFalse(cs.under_bar({"usd_day": 0.5, "proj": 1.0}, 1.10, 0.20))
+        self.assertTrue(cs.under_bar({"usd_day": 0.19, "proj": 5.0}, 1.10, 0.20))
+        with mock.patch.object(cs, "apply_floor") as topup:
+            self._new_minimum()
+            self.assertEqual(cs.day_rate({"start": start}, now), 0.20)
+            new = self._scan(start, st, end=end)                    # listed, earning over the rate: it stays
+            self.assertEqual(new[self.T]["size"], today[self.T]["size"])
+            topup.assert_not_called()                      # ...and nothing is topped up toward $1
+        self._new_minimum(cheap=day * 1.05)                # a listed rung just under the rate stays
+        self.assertIn(self.T, self._scan(start, st, end=end))
+        self._new_minimum(cheap=day * 1.2)                 # ...and leaves under EXIT_FRAC of it
+        self.assertEqual(self._scan(start, st, end=end), {})
+        with open(os.path.join(self.dir, "scan.log"), encoding="utf-8") as fh:
+            self.assertIn("Kalshi pays from $0.01 now", fh.read())
+        self._new_minimum(cheap=day * 0.9)                 # back over the rate: listed again
+        self.assertIn(self.T, self._scan(start, st, end=end))
+        self._new_minimum(cheap=day * 1.05)                # a NEW rung needs the rate itself
+        os.remove(self.list_path)
+        cs.save_series_state(st)
+        self.assertEqual(self._scan(start, st, end=end), {})
+        self._new_minimum(cheap=None)                      # --no-cheap-rules: today's rules
+        self.assertIsNone(cs.day_rate({"start": start}, now))
 
     def test_which_program_it_covers(self):
         now = datetime(2026, 12, 30, tzinfo=timezone.utc)

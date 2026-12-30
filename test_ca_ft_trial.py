@@ -18,6 +18,7 @@ imm_test_sandbox.install()  # before any KL import
 import ca_ft_trial as F  # noqa: E402
 import cheap_scan as cs  # noqa: E402
 import incentive_mm as imm  # noqa: E402
+import payout_floor  # noqa: E402
 imm_test_sandbox.install(imm)
 
 T = "KXMCDFT-06JAN27-T93P5"
@@ -140,6 +141,34 @@ class TestDecide(unittest.TestCase):
         self.assertEqual(at(0.0, floor=0.0)[0], 1000)          # off
         # held: as listed (the trial's $300 stop counts the listed markets only)
         self.assertEqual(at(0.0, held=-300.0), (e["size"], "held: kept as listed to its stop"))
+
+    def test_under_the_one_cent_minimum_the_rule_is_a_day_rate(self):
+        # Jack 2026-12-30: "Yes", to the trial's "cannot reach $1 by its stop" rule reading the
+        # switch: Kalshi pays every cent there, so a listed rung is never topped up toward a
+        # dollar and leaves only when it earns under the cheap books' rate
+        e, _ = self.d()
+        listed = {T: dict(e)}
+        rungs = [{"side": "no", "px": 2, "size": n, "share": 0.02, "usd_day": day, "proj": day * 61 / 24,
+                  "risk": n * 0.02} for n, day in ((1000, 0.19), (2500, 0.30))]
+
+        def at(banked, listed=listed, floor_rule=True):
+            with mock.patch.object(cs, "rung_cands", lambda *a, **k: [dict(c) for c in rungs]), \
+                    mock.patch.object(cs, "pick_rung", lambda cands, max_usd: cands[0]):
+                got, why = F.decide(T, listed, self.PR, LONG, [], [], set(), 0.0, F.book_mid(LONG, []),
+                                    self.NOW, args(), 0.01, banked=banked, floor_rule=floor_rule)
+            return got and got["size"], why
+        self.assertEqual(at(0.30)[0], 2500)                    # today: sized up to reach $1
+        self.assertEqual(at(0.30, listed={}), (None, "under bar ($0.48 by its end)"))
+        sw = mock.patch.object(payout_floor, "_sw", payout_floor.Switch(self.PR["start"] - timedelta(days=1)))
+        sw.start()
+        self.addCleanup(sw.stop)
+        self.assertEqual(at(0.10)[0], 1000)                    # $0.19 a day: no top-up, it stays
+        self.assertEqual(at(0.10, listed={}), (None, "under bar ($0.19 a day, under $0.20)"))
+        rungs[0]["usd_day"] = 0.17
+        self.assertEqual(at(0.10), (None, "earns $0.17 a day, under $0.18 (Kalshi pays from $0.01 now)"))
+        self.assertEqual(at(0.10, floor_rule=False)[0], 1000)  # the longshot trial has no such rule
+        rungs[0]["usd_day"] = 0.21
+        self.assertEqual(at(None, listed={})[0], 1000)         # a new rung over the rate lists
 
 
 class _FakeClient:

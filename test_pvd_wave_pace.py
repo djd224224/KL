@@ -48,6 +48,7 @@ sys.modules["incentive_mm"] = _imm
 
 import pvd_waves as pw  # noqa: E402
 import pvd_wave_pace as pp  # noqa: E402
+import payout_floor  # noqa: E402
 
 INC = os.path.join(TMP, "inc")
 os.makedirs(INC, exist_ok=True)
@@ -711,6 +712,57 @@ class Plan(unittest.TestCase):
             p = pp.plan_resize(res, prev, self.A, NOW)
             self.assertEqual(p["off"], [])
             self.assertEqual(p["off_next"], ["KXA-6"])
+
+
+class OneCentMinimum(unittest.TestCase):
+    """Jack 2026-12-30: "Yes", to "stop the steps and top-ups that exist to cross $1 and keep sizes
+    where they are. Move the listing bars and pauses to a per-day rate", once Kalshi's $0.01
+    minimum covers a market's period (payout_floor.py's switch)."""
+    A = argparse.Namespace(aim=1.20, max_mult=5.0, keep_within=0.05, no_off=False)
+    START = (NOW - timedelta(hours=9)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    PREV = {"at": (NOW - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"), "off_candidates": ["KXA-3"]}
+
+    def _on(self, **kw):
+        p = mock.patch.object(payout_floor, "_sw", payout_floor.Switch(NOW - timedelta(days=1), **kw))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _res(self):
+        def m(t, rate, **kw):
+            return dict(_m(t, rate * 15 / 24, **kw), rate=rate, period_start=self.START, banked=0.0, hrs=15.0,
+                        share=0.01, pool=10.0, uptime=1.0)
+        off = dict(m("KXA-5", 0.0, status="off"), pre_off=True, pre_off_x=1.0,
+                   book={"proj": 0.19, "pool": 10.0, "share": 0.03})        # its book earns $0.30 a day
+        return {"markets": [m("KXA-1", 0.50, x_aim=3.0, proj_max=1.9), m("KXA-2", 0.12, proj_max=0.4),
+                            m("KXA-3", 0.05, proj_max=0.2), m("KXA-4", 0.05, proj_max=0.2), off]}
+
+    def test_today_the_floor_pass_sizes_up_and_turns_off_what_cannot_reach_a_dollar(self):
+        p = pp.plan_resize(self._res(), self.PREV, self.A, NOW)
+        self.assertEqual(p["up"], {"KXA-1": 3.0})             # sized up to the aim
+        self.assertEqual((p["off"], p["off_next"]), (["KXA-3"], ["KXA-2", "KXA-4"]))   # under $1 at x5
+        self.assertEqual(p["book_candidates"], [])            # its book projects $0.19, under the aim
+
+    def test_under_the_one_cent_minimum_no_multiple_moves_and_off_is_a_day_rate(self):
+        self._on()
+        self.assertEqual(pp.day_rate({"period_start": self.START}, NOW), 0.10)
+        self.assertIsNone(pp.day_rate({"period_start": None}, NOW))
+        p = pp.plan_resize(self._res(), self.PREV, self.A, NOW)
+        self.assertEqual((p["up"], p["rescue"], p["down"], p["reach"]), ({}, {}, {}, {}))
+        self.assertEqual(p["keep"], 2)                        # $0.50 and $0.12 a day: on, as sized
+        self.assertEqual(p["off"], ["KXA-3"])                 # $0.05 a day on two reads
+        self.assertEqual(p["off_next"], ["KXA-4"])            # its first read
+        self.assertEqual(p["book_candidates"], ["KXA-5"])     # an off market whose book earns the rate
+        no_off = argparse.Namespace(**dict(vars(self.A), no_off=True))
+        self.assertEqual(pp.plan_resize(self._res(), self.PREV, no_off, NOW)["off"], [])
+
+    def test_an_earlier_period_and_the_rules_kept_are_as_today(self):
+        self._on(wave=None)                                   # payout_floor.py set --no-wave-rules
+        self.assertEqual(pp.plan_resize(self._res(), self.PREV, self.A, NOW)["up"]["KXA-1"], 3.0)
+        p = mock.patch.object(payout_floor, "_sw", payout_floor.Switch(NOW - timedelta(hours=1)))
+        p.start()                                             # the date fell inside this period
+        self.addCleanup(p.stop)
+        self.assertIsNone(pp.day_rate({"period_start": self.START}, NOW))
+        self.assertEqual(pp.plan_resize(self._res(), self.PREV, self.A, NOW)["up"]["KXA-1"], 3.0)
 
 
 J18 = {"pool": 17.57, "uptime": 1.0}

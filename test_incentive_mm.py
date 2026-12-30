@@ -21296,7 +21296,7 @@ class TestRtEventCap(unittest.TestCase):
     # the_event_room runs a film event under RT_EVENT_CAP patched to 750)
 
 
-class TestVercelFloorBoost(unittest.TestCase):
+class TestVercelFloorBoost(_PayoutSwitch, unittest.TestCase):
     """Jack 2026-11-01: "payout floor is $1 across life, not per day. add rule
     for ability to 2.5x multiplier up to 500 on each side on Vercel, if
     necessary to get above $1 floor. once trending above floor, can decrease
@@ -21454,6 +21454,26 @@ class TestVercelFloorBoost(unittest.TestCase):
         self.assertEqual(bot.state.vercel_floor_boost, {self.T: 2.0})
         self.assertIn((17, 400), rungs.get("bid", []), rungs)
         self.assertIn((77, 400), rungs.get("ask", []), rungs)
+
+    def test_no_step_is_taken_to_reach_a_dollar_under_the_one_cent_minimum(self):
+        # 2026-12-30: the switch stopped the RT, index, array and rain steps but not this one,
+        # whose pick then read a $0.01 bar under the old line and took its largest step
+        P = self._plain()
+        line = dict(NEAR_CLIFF_SECURE_DOLLARS=2.2 * P, SIZE_AIM_DOLLARS=2.2 * P)
+        bot = self._bot()
+        self._run(bot, 2.2 * P, **line)
+        self.assertEqual(bot.state.vercel_floor_boost, {self.T: 2.5})
+        self._switch(new_bar_per_day=0)                    # its period is under the minimum now
+        _rungs, lines = self._run(bot, 2.2 * P, **line)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.vercel_floor_boost, {})
+        self.assertTrue(any("vercel floor boost" in x and "pays from $0.01 now" in x
+                            and "down from x2.5" in x for x in lines), lines)
+        with self._half(True):                             # ...and a market new to the bot takes none
+            bot = self._bot()
+            self._run(bot, 2.2 * P, **line)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.vercel_floor_boost, {})
 
     def test_the_step_comes_down_once_a_lower_one_projects_the_line(self):
         P = self._plain()
@@ -38343,7 +38363,7 @@ class TestArtBoostersKept(unittest.TestCase):
         self.assertEqual(ov, imm.SeriesOverride(price_min_cents=2, price_max_cents=98))
 
 
-class TestArtFloorBoost(unittest.TestCase):
+class TestArtFloorBoost(_PayoutSwitch, unittest.TestCase):
     """Jack 2026-11-11: "up to 400 a side if necessary, and if <=5c at risk
     then can go up to 10k" (ART FLOOR BOOST), on the 2-98c band ("expand to
     2-98c for art lot sales"). Fixture: a far-dated Sotheby's lot behind the
@@ -38471,6 +38491,25 @@ class TestArtFloorBoost(unittest.TestCase):
                             and "at its own size, under the" in x
                             and f"x{step:g} (at most 400 a side, 10,000 at <= 5c)" in x
                             for x in lines), lines)
+
+    def test_no_step_is_taken_to_reach_a_dollar_under_the_one_cent_minimum(self):
+        # (2026-12-30, as the Vercel step's)
+        P, _r = self._plain(self.CHEAP)
+        line = dict(NEAR_CLIFF_SECURE_DOLLARS=30 * P, SIZE_AIM_DOLLARS=30 * P)
+        bot = self._bot(self.CHEAP)
+        self._run(bot, 30 * P, **line)
+        self.assertGreater(bot.state.art_floor_boost.get(self.T, 1.0), 1.0)
+        self._switch(new_bar_per_day=0)
+        rungs, lines = self._run(bot, 30 * P, **line)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.art_floor_boost, {})
+        self.assertEqual(rungs.get("bid"), [(4, 20)], rungs)
+        self.assertTrue(any("art floor boost" in x and "pays from $0.01 now" in x for x in lines), lines)
+        with self._half(True):
+            bot = self._bot(self.CHEAP)
+            self._run(bot, 30 * P, **line)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.art_floor_boost, {})
 
     def test_a_20c_bid_stops_at_400_while_its_cheap_ask_goes_on(self):
         P, _r = self._plain(self.MIXED)

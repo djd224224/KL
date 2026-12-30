@@ -91,6 +91,7 @@ import imm_launcher_env                          # noqa: E402
 imm_launcher_env.apply_launcher_env()            # the bot's config, before incentive_mm loads
 import cheap_scan as cs                          # noqa: E402  (reads, rung scoring)
 import incentive_mm as imm                       # noqa: E402
+import payout_floor                              # noqa: E402  (Kalshi's $0.01 minimum)
 import imm_quote_gaps as qg                      # noqa: E402  (the batch book read)
 
 OUT_DIR = os.path.join(HERE, "run-logs", "ca-ft-trial")
@@ -252,12 +253,15 @@ def out_of_band(mid) -> bool:
 
 
 def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, market=None,
-           banked=None):
+           banked=None, floor_rule=False):
     """(entry or None, why): what the list holds for `t` after this run. With
     `a.decided` (THE LONGSHOT TRIAL), a market THE DECIDED GUARD calls decided
     (decided_why on its `market` record) is off the list, held or not. `banked`:
     the $ earned there so far this period, for THE $1 MINIMUM (None: unknown, no
-    test)."""
+    test). Once Kalshi's $0.01 minimum covers the period (cheap_scan.day_rate; Jack
+    2026-12-30: "Yes"), a new rung needs that $ a day in place of --bar, and with
+    `floor_rule` (the trial runs THE $1 MINIMUM) a listed rung under cs.EXIT_FRAC of
+    it leaves the list: nothing is topped up to reach a dollar there."""
     hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
     old = listed.get(t)
     if getattr(a, "decided", False):
@@ -288,9 +292,16 @@ def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step, 
     p = cs.pick_rung(cands, a.max_usd)
     if p is None:
         return None, "no 1-2c rung earns"
-    if old is None and p["proj"] < a.bar:
+    rate = cs.day_rate(pr, now)
+    if old is None and rate is not None and p["usd_day"] < rate:
+        return None, f"under bar (${p['usd_day']:.2f} a day, under ${rate:.2f})"
+    if old is None and rate is None and p["proj"] < a.bar:
         return None, f"under bar (${p['proj']:.2f} by its end)"
-    if old is not None and banked is not None and banked + p["proj"] < FLOOR_USD:   # THE $1 MINIMUM
+    if old is not None and rate is not None:
+        if floor_rule and p["usd_day"] < rate * cs.EXIT_FRAC:
+            return None, (f"earns ${p['usd_day']:.2f} a day, under ${rate * cs.EXIT_FRAC:.2f} "
+                          f"(Kalshi pays from $0.01 now)")
+    elif old is not None and banked is not None and banked + p["proj"] < FLOOR_USD:   # THE $1 MINIMUM
         best = banked + max(c["proj"] for c in cands)
         p, _ = cs.floor_rung(cands, banked, hrs, FLOOR_USD, FLOOR_USD)
         if p is None:
@@ -350,6 +361,7 @@ def read_books(client, tickers, single) -> dict:
 
 def run(a) -> int:
     now = datetime.now(timezone.utc)
+    payout_floor.load(imm.STATUS_DIR)       # Kalshi's $0.01 minimum, once its date is set
     until = cs.ts(a.until)
     prof = PROFILES[getattr(a, "trial", "ca")]
     path = prof["path"]()
@@ -416,7 +428,8 @@ def run(a) -> int:
             mid = book_mid(ob, own.get(t, []))
             e, w = decide(t, listed, progs[t], ob, own.get(t, []), own_exact.get(t, []), foreign,
                           (held.get(t) or (0.0, None))[0], mid, now, a, imm.market_price_step(mk[t]),
-                          market=mk[t], banked=cs.banked_for(banked, t, progs[t]["start"]))
+                          market=mk[t], banked=cs.banked_for(banked, t, progs[t]["start"]),
+                          floor_rule=prof is PROFILES["ca"] and FLOOR_USD > 0)
             why[t] = w
             if e is not None:
                 L[t] = e

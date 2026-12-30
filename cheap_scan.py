@@ -93,6 +93,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import incentive_mm as imm                      # noqa: E402  (reads only, but --write)
 import kalshi_reads                              # noqa: E402
+import payout_floor                              # noqa: E402  (Kalshi's $0.01 minimum: day_rate)
 import send_imm_new_programs as snp             # noqa: E402
 
 SIZES = (1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000, 20000)
@@ -120,6 +121,16 @@ SUB_PX = tuple(k / 10.0 for k in range(1, 10))
 # rides). The rung steps back down as the banked $ grows. IMM_CHEAP_FLOOR=off
 # turns the rule off. The bot admits $200 at 1c (incentive_mm CHEAP_MAX_SIZE).
 FLOOR_MODE = os.environ.get("IMM_CHEAP_FLOOR", "on").strip().lower()       # on | off
+# ONCE KALSHI'S $0.01 MINIMUM COVERS A PERIOD (payout_floor.py's switch, dormant until its date
+# is set; Jack 2026-12-30: "Yes", to the cheap-book rules on a per-day rate): a period pays
+# whatever it earns, so nothing there is sized up to reach a dollar. A rung lists, and stays
+# listed, on day_rate's $ a day of modelled reward ($0.20: the entry bar Jack set on 12/10, where
+# fills stop costing more than the reward), not --bar over the period, and THE $1 FLOOR's top-up
+# and its "even $200 cannot reach $1" exit do not run. A listed rung leaves under EXIT_FRAC of
+# the rate ($0.18 a day: the same $1.00 against $1.10 margin as today's floor against its bar,
+# so a rung at the rate does not list and leave hour by hour). `payout_floor.py set
+# --no-cheap-rules` keeps today's rules.
+EXIT_FRAC = 1.00 / 1.10
 OUT_DIR = os.path.join(HERE, "run-logs", "cheap-scan")
 LOCK = os.path.join(OUT_DIR, "scan.lock")
 SERIES_FILE = os.path.join(OUT_DIR, "series.json")
@@ -536,6 +547,18 @@ def banked_for(banked, t, period_start):
     return usd
 
 
+def day_rate(pr, now=None):
+    """$ a day a rung must earn in `pr`'s program period once Kalshi's $0.01 minimum covers it;
+    None while the $ a period rules stand (--bar, THE $1 FLOOR)."""
+    return payout_floor.cheap_rate(pr["start"], now)
+
+
+def under_bar(pick, bar, rate) -> bool:
+    """A rung short of what it must earn: `rate` $ a day where the $0.01 minimum covers its
+    period (day_rate), else `bar` $ by the period's end."""
+    return pick["usd_day"] < rate if rate is not None else pick["proj"] < bar
+
+
 def floor_rung(cands, banked, hrs, aim, floor):
     """THE $1 FLOOR for a market listed this program period whose rung projects
     under `aim` for the whole period (banked so far + the rung's $/day over
@@ -621,6 +644,7 @@ def main(argv=None) -> int:
                          "(none: --max-usd)")
     a = ap.parse_args(argv)
     os.makedirs(OUT_DIR, exist_ok=True)
+    payout_floor.load(imm.STATUS_DIR)       # Kalshi's $0.01 minimum, once its date is set
     if a.approve or a.reject:
         lock, fn = LOCK, decide
     elif a.discover:
@@ -725,7 +749,8 @@ def scan(a) -> int:
         same = (listed_now.get(t) or {}).get("stop") == zs(pr["end"])
         # our own cheap rung, netted out of the book like the rest of our orders
         # (and, for a market listed this period, every rung up to the $1 floor's cap)
-        cap = a.floor_max_usd if floor_on and same else None
+        rate = day_rate(pr, now)            # (set: no top-up toward a dollar in this period)
+        cap = a.floor_max_usd if floor_on and same and rate is None else None
         big = market_usd(t, pr, st, now)    # (the best rung up to it, not the 75% one)
         res = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), big or a.max_usd, hrs, cap_usd=cap,
                         step=imm.market_price_step(m), frac=1.0 if big else None)
@@ -744,9 +769,16 @@ def scan(a) -> int:
             # (the bot's manual standoff: it rests nothing beside orders it did not place)
             why["your orders there"] += 1
             r["verdict"] = "your orders there"
-        elif pick["proj"] < a.bar and not same:
+        elif under_bar(pick, a.bar, rate) and not same:
             why["under bar"] += 1
             r["verdict"] = "under bar"
+        elif rate is not None and same and floor_on and pick["usd_day"] < rate * EXIT_FRAC:
+            # (the $0.01 minimum's own exit, in place of "even $200 cannot reach $1")
+            why["floor drop"] += 1
+            r["verdict"] = "floor drop"
+            r["floor"] = {"action": "drop", "rate": rate, "usd_day": round(pick["usd_day"], 2)}
+            log(f"floor: {t} earns ${pick['usd_day']:.2f} a day, under ${rate * EXIT_FRAC:.2f} a day "
+                f"(Kalshi pays from $0.01 now): OFF the list")
         elif (cur or 0.0) >= pick["usd_day"] and not a.include_quoted:
             why["bot earns more"] += 1
             r["verdict"] = "bot earns more"
@@ -900,7 +932,7 @@ def discover(a) -> int:
         hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
         pick, cur = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), a.max_usd, hrs,
                               step=imm.market_price_step(m))
-        if pick is None or pick["proj"] < a.bar:
+        if pick is None or under_bar(pick, a.bar, day_rate(pr, now)):
             continue
         g = by.setdefault(series_of(t), {"markets": [], "yours": 0, "bot_more": 0})
         if t in foreign:

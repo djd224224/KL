@@ -4,6 +4,7 @@ of its period goes off for the rest of that period, and its size comes back at i
 import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
 imm_test_sandbox.install()
 import importlib.util, io, json, os, sys, tempfile, unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 
@@ -103,6 +104,50 @@ class PaceOffTests(unittest.TestCase):
         self.assertEqual(L[R1]["size"], 300)                                    # size kept: 0 is the sides
         # R2 paces $0.90: never judged
         self.assertNotIn("pace_off", L[R2])
+        self.assertEqual(L[R2]["bid_size"], 4500)
+
+    def test_under_the_one_cent_minimum_the_line_is_ten_cents_a_day(self):
+        # Jack 2026-12-30: "Yes", to "Move the listing bars and pauses to a per-day rate"
+        import payout_floor
+        for name, val in (("load", lambda *a, **k: False),
+                          ("_sw", payout_floor.Switch(NOW - timedelta(days=3)))):
+            p = mock.patch.object(payout_floor, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        week = iso(NOW - timedelta(hours=30) + timedelta(days=7))
+        self.edit(R1, stop=week)                    # a 7-day period: $0.70; R1 paces $0.31
+        self.edit(R2, stop=week)
+        self.proj[R2] = 0.72                        # under today's $0.75, over $0.70
+        self.run_tune()
+        L, out = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertIn("under $0.70 on 2 reads", L[R1]["pace_off"]["why"])
+        self.assertIn("($0.10 a day: Kalshi pays from $0.01 now)", L[R1]["pace_off"]["why"])
+        self.assertNotIn("pace_off", L[R2])
+        self.assertIn("pace off on $ a day x the period's days", out)
+
+    def test_under_the_one_cent_minimum_a_short_period_keeps_what_todays_line_turned_off(self):
+        import payout_floor
+        for name, val in (("load", lambda *a, **k: False),
+                          ("_sw", payout_floor.Switch(NOW - timedelta(days=3)))):
+            p = mock.patch.object(payout_floor, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        for t in (R1, R2):
+            self.edit(t, stop=iso(NOW + timedelta(hours=18)))     # a 2-day period: $0.20
+        self.run_tune()
+        L, _ = self.run_tune()
+        self.assertEqual(L[R1]["bid_size"], 4500)                 # $0.31 over 2 days: it stays on
+        self.assertNotIn("pace_off", L[R1])
+        self.proj[R1] = 0.15
+        self.run_tune()
+        L, _ = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        # a wave with no pace-off has none under the new minimum either
+        self.edit(R2, stop=iso(NOW + timedelta(hours=18)))
+        self.proj[R2] = 0.01
+        self.run_tune(extra=())
+        L, _ = self.run_tune(extra=())
         self.assertEqual(L[R2]["bid_size"], 4500)
 
     def test_a_quick_second_run_is_not_a_second_read(self):

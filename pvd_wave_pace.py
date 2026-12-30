@@ -122,6 +122,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import payout_floor  # noqa: E402  (Kalshi's $0.01 minimum: day_rate)
 import pvd_waves as pw
 
 LANDED_FRAC = 0.9          # resting >= this x the bot's wanted size = its size has landed
@@ -1046,6 +1047,21 @@ def cmd_pace(a) -> int:
     return 0
 
 
+def day_rate(m: dict, now: datetime):
+    """ONCE KALSHI'S $0.01 MINIMUM COVERS A MARKET'S PERIOD (payout_floor.py's switch, dormant
+    until its date is set; Jack 2026-12-30: "Yes", to "stop the steps and top-ups that exist to
+    cross $1 and keep sizes where they are. Move the listing bars and pauses to a per-day
+    rate"): the $ a day it must earn to stay on ($0.10). There the floor pass changes no
+    multiple -- no size-up to the aim or the cap, no rescue, no tier reach, no trim -- and
+    turns a market off (two reads, as ever) only when it earns under that rate at the size it
+    rests; an off market comes back when its live book earns the rate (BOOK RE-CHECK). None:
+    today's rules (no date set, an earlier period, `payout_floor.py set --no-wave-rules`)."""
+    t0 = _ts(m.get("period_start"))
+    if t0 is None:
+        return None
+    return payout_floor.wave_rate(datetime.fromtimestamp(t0, timezone.utc), now)
+
+
 def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
     """{"up": {t: x}, "off": [t], "off_next": [t], "down": {t: x}, "down_next": [t], "keep": n,
     "reach": {t: why}, "reach_restore": {t: x}, ...} from measure()'s result and the previous
@@ -1077,13 +1093,16 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
            "book_candidates": [], "book_restore": {}, "book_spent": []}
     rescue = min(FLOOR_MAX_MULT, float(getattr(a, "rescue_mult", 0) or 0))
     for m in res["markets"]:
-        if m["status"] == "off" and m.get("pre_off") and reach(m):
+        wr = day_rate(m, now)               # (THE $0.01 MINIMUM: set = its period pays every cent)
+        if wr is None and m["status"] == "off" and m.get("pre_off") and reach(m):
             # off for being under $1 at the cap -- with a side now inside the reach: back at
             # 1x with it, sized from there like any other market
             out["reach_restore"][m["ticker"]] = 1.0
             continue
         bk = m.get("book") if m["status"] == "off" and m.get("pre_off") else None
-        if isinstance(bk, dict) and bk.get("proj") is not None and bk["proj"] >= a.aim:
+        if isinstance(bk, dict) and bk.get("proj") is not None and (
+                bk["proj"] >= a.aim if wr is None
+                else float(bk.get("pool") or 0.0) * float(bk.get("share") or 0.0) >= wr):
             # BOOK RE-CHECK (the constants): its live book clears the aim -- back at its pre-off
             # multiple on the second such read, BOOK_RESTORE_MAX times a period at most
             t = m["ticker"]
@@ -1095,6 +1114,17 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
                     out["book_restore"][t] = float(m.get("pre_off_x") or 1.0)
         if m["status"] != "judged":
             out["skipped"][m["status"]] += 1
+            continue
+        if wr is not None:
+            # (THE $0.01 MINIMUM) its multiple stays where it is; off only under the day rate
+            if m["rate"] >= wr:
+                out["keep"] += 1
+            elif a.no_off:
+                out["skipped"][f"under ${wr:.2f} a day (--no-off)"] += 1
+            else:
+                out["candidates"].append(m["ticker"])
+                (out["off"] if m["ticker"] in prev_off else out["off_next"]).append(m["ticker"])
+            out["skipped"]["in a period under Kalshi's $0.01 minimum: no size-up"] += 1
             continue
         if m["proj"] >= a.aim:
             xt, m0 = m.get("x_trim"), m["m0"] or 1.0
@@ -1282,6 +1312,7 @@ def apply_book(name: str, res: dict, plan: dict, cur: dict) -> int:
 
 def cmd_resize(a) -> int:
     now = datetime.now(timezone.utc)
+    payout_floor.load()                     # Kalshi's $0.01 minimum, once its date is set
     res = measure(a.name, a, now=now)
     print_pace(res)
     low = res.get("since_restart_min") is not None and res["since_restart_min"] < READ_LOW_MIN

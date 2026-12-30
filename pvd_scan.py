@@ -551,6 +551,7 @@ def touch_costs(ob: dict, yb: int, nb: int) -> tuple:
 
 import incentive_mm as imm                      # noqa: E402  (reads only: membership, voting days, scoring)
 import kalshi_reads                              # noqa: E402
+import payout_floor                              # noqa: E402  (Kalshi's $0.01 minimum: bar_for)
 import send_imm_new_programs as snp             # noqa: E402
 
 # THE BOT'S MARKET $ CAP, IN THE SCAN (Jack 2026-12-18: "Yes", to "build the scan fix, so it judges
@@ -749,6 +750,7 @@ def main() -> int:
 def scan(write: bool) -> int:
     t0 = time.time()
     now = datetime.now(timezone.utc)
+    payout_floor.load(imm.STATUS_DIR)       # Kalshi's $0.01 minimum, once its date is set
     summary = {"at": zs(now), "write": write, "bar": BAR, "budget": BUDGET,
                "mode": {"series": list(SERIES_PREFIXES) if SERIES_PREFIXES else "election",
                         "vote_check": VOTE_CHECK, "stop_cap": zs(STOP_CAP) if STOP_CAP else None}}
@@ -1068,12 +1070,27 @@ def held_positions(client) -> dict:
     return out
 
 
+def bar_for(pr: dict, hrs: float, now=None) -> tuple:
+    """(the $ a market must project over `hrs` to be listed, may it be sized up to get there).
+    ONCE KALSHI'S $0.01 MINIMUM COVERS ITS PERIOD (payout_floor.py's switch, dormant until its
+    date is set; Jack 2026-12-30: "Yes", to the wave rules on a per-day rate): a period pays
+    whatever it earns, so the bar is payout_floor.wave_rate's $ a day of modelled reward ($0.10:
+    under it a wave market's fills cost more than its reward, measured 12/10 and again 12/30)
+    over the hours left, and nothing is sized up to reach it -- no SIZE-UP TO THE BAR, no size
+    past it to a series' $ maximum. The market is judged at the size its wave rests it at.
+    `payout_floor.py set --no-wave-rules` keeps BAR."""
+    rate = payout_floor.wave_rate(pr.get("start"), now)
+    if rate is None:
+        return BAR, True
+    return rate * hrs / 24.0, False
+
+
 def pool_clears(t: str, pr: dict, hrs: float) -> bool:
     """A candidate's program can reach the bar with its whole pool -- or the account holds the market
     (HELD MARKETS RELIST: listed for its unwind whatever it earns)."""
     if hrs < 1:
         return False
-    return pr["pd"] * hrs / 24 >= BAR or (HELD_RELIST and t in HELD)
+    return pr["pd"] * hrs / 24 >= bar_for(pr, hrs)[0] or (HELD_RELIST and t in HELD)
 
 
 def entry_coll(e: dict, t: str = "") -> float:
@@ -1108,13 +1125,15 @@ def own_live_collateral(L: dict, now, past) -> float:
                and ts(e["stop"]) > now and t not in past)
 
 
-def clears_at(rate, size_at, usd_at, hrs: float, x0: float = 1.0, top: float = None) -> dict:
+def clears_at(rate, size_at, usd_at, hrs: float, x0: float = 1.0, top: float = None,
+              bar: float = None) -> dict:
     """(LEFT OUT) the smallest quarter-step multiple of the bank max whose size projects the bar in
     `hrs`: `top` x first (one read settles a market no size clears), then doubling from x0 and
     bisection (~25 share reads). {"x", "bid", "ask", "usd", "proj"}; with "x" None when even `top` x
     doesn't (its size and projection then). Call it with the market's own rate / size_at / usd_at
     while they are bound: they read the scan loop's variables."""
     top = top or LEFT_OUT_TOP_MULT
+    bar = BAR if bar is None else bar           # (this market's own: bar_for)
     step = MULT_STEP
 
     def proj(x):
@@ -1124,12 +1143,12 @@ def clears_at(rate, size_at, usd_at, hrs: float, x0: float = 1.0, top: float = N
     def rec(x, p, sz):
         return {"x": x, "bid": sz[0], "ask": sz[1], "usd": round(usd_at(*sz), 2), "proj": round(p, 3)}
     p_top, sz_top = proj(top)
-    if p_top < BAR:
+    if p_top < bar:
         return rec(None, p_top, sz_top)     # one read: no size clears it
     lo, x = 0.0, max(x0, step)
     while True:
         p, sz = proj(x)
-        if p >= BAR:
+        if p >= bar:
             break
         if x >= top:
             return rec(None, p, sz)
@@ -1137,7 +1156,7 @@ def clears_at(rate, size_at, usd_at, hrs: float, x0: float = 1.0, top: float = N
     k_lo, k_hi = int(math.floor(lo / step + 1e-9)), int(math.ceil(x / step - 1e-9))   # x cleared: k_hi does
     while k_hi - k_lo > 1:
         mid = (k_lo + k_hi) // 2
-        if proj(mid * step)[0] >= BAR:
+        if proj(mid * step)[0] >= bar:
             k_hi = mid
         else:
             k_lo = mid
@@ -1389,6 +1408,7 @@ def score_and_pick(client, cands, L, now, summary):
             ((BAND_LO <= qa <= BAND_HI or sub_a) and near_last_a and not (no_losing and dec == "bid"))
         t_from = max(now, pr["start"])
         hrs = SIM_HOURS or (pr["end"] - t_from).total_seconds() / 3600
+        bar_, up_ok = bar_for(pr, hrs, now)     # (its own bar; no size-up under the $0.01 minimum)
         if not (ok_b or ok_a):
             if HELD_RELIST and t in HELD:
                 # HELD MARKETS RELIST: listed for its unwind at the flat size; it earns nothing
@@ -1461,7 +1481,7 @@ def score_and_pick(client, cands, L, now, summary):
                 sized = size_at(cx)
                 r, mult, carried = rate(*sized), cx, cwhy
                 tried = sized
-        if r * hrs / 24 < BAR and tiers_on and not carried:
+        if r * hrs / 24 < bar_ and tiers_on and not carried:
             # CHEAP SIDES AT THE WAVE'S SIZE: judged again with each cheap side at the
             # tier size the wave's tune will rest it at (the entry keeps the flat size)
             tb = int(round(bs * tier_mult(tb_c, ser, "bid") * max(1.0, cmb))) if ok_b else bs
@@ -1470,9 +1490,9 @@ def score_and_pick(client, cands, L, now, summary):
             if (tb, ta) != capped(fb, fa):
                 r2 = rate(tb, ta)
                 tried = (tb, ta)
-                if r2 * hrs / 24 >= BAR:
+                if r2 * hrs / 24 >= bar_:
                     r, tiered = r2, (tb, ta)
-        if r * hrs / 24 < BAR and MAX_MULT > mult:
+        if r * hrs / 24 < bar_ and MAX_MULT > mult and up_ok:
             # SIZE-UP TO THE BAR: at the bank max, then quarter steps of it up to MAX_MULT
             # (a carried market: the steps above its carry)
             k0 = int(round(mult / MULT_STEP)) + 1 if carried else int(round(1.0 / MULT_STEP))
@@ -1481,7 +1501,7 @@ def score_and_pick(client, cands, L, now, summary):
                 sb, sa = size_at(x_)
                 r3 = rate(sb, sa)
                 tried = (sb, sa)
-                if r3 * hrs / 24 >= BAR:
+                if r3 * hrs / 24 >= bar_:
                     r, sized, mult = r3, (sb, sa), x_
                     break
         def usd_at(sb, sa):
@@ -1495,7 +1515,7 @@ def score_and_pick(client, cands, L, now, summary):
         cap_f, cap_lv, lvl_rec = hard_level(t, caps, L.get(t)) if caps else (None, None, None)
         if cap_f is not None and MULT_FILE:
             usd_max = max(usd_max or 0.0, cap_f)
-        if r * hrs / 24 < BAR and usd_max and cap_lv is None:
+        if r * hrs / 24 < bar_ and usd_max and cap_lv is None and up_ok:
             # ...AND PAST IT, while the market costs at most $usd_max at the touch (Jack
             # 2026-12-04: "democratic primaries quote up to $1k per market")
             k1 = int(math.floor(max(MAX_MULT, mult) / MULT_STEP + 1e-9)) + 1
@@ -1506,7 +1526,7 @@ def score_and_pick(client, cands, L, now, summary):
                     break
                 r3 = rate(sb, sa)
                 tried = (sb, sa)
-                if r3 * hrs / 24 >= BAR:
+                if r3 * hrs / 24 >= bar_:
                     r, sized, mult, usd_sized = r3, (sb, sa), x_, round(usd_at(sb, sa), 2)
                     break
         lvl_ = None
@@ -1548,10 +1568,10 @@ def score_and_pick(client, cands, L, now, summary):
             r = rate(*mcap_)
             tried = mcap_
         held_ = None
-        if r * hrs / 24 < BAR:
+        if r * hrs / 24 < bar_:
             n_lvl_under += lvl_ is not None
-            n_cut_under += cut_ is not None and r_uncut * hrs / 24 >= BAR
-            n_mcap_under += mcap_ is not None and r_unmc * hrs / 24 >= BAR
+            n_cut_under += cut_ is not None and r_uncut * hrs / 24 >= bar_
+            n_mcap_under += mcap_ is not None and r_unmc * hrs / 24 >= bar_
             if not (HELD_RELIST and t in HELD):
                 # OFF ON PURPOSE: every side it could quote capped at 0 by the wave's own side caps
                 # (no size changes that); else under the bar
@@ -1587,7 +1607,7 @@ def score_and_pick(client, cands, L, now, summary):
                                 s2 = size_at(x_)
                                 m2 = market_cut(s2[0], s2[1], cost_b, cost_a, mkt_cap_)
                                 return m2[0] if m2 else s2
-                            rec_["clears"] = clears_at(rate, size_rests, usd_at, hrs, max(mult, 1.0))
+                            rec_["clears"] = clears_at(rate, size_rests, usd_at, hrs, max(mult, 1.0), bar=bar_)
                         except Exception as e:  # noqa: BLE001 -- a name without "what clears" still helps
                             rec_["clears_error"] = str(e)[:120]
                         clears_s += time.monotonic() - t0_
