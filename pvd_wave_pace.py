@@ -502,13 +502,14 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod, now_ts: "float | None" = 
         nb, na = (float(int(x * cap / add)) for x in (nb, na))
     own = ([("bid", pb, nb)] if nb > 0 else []) + ([("ask", pa, na)] if na > 0 else [])
     frac = 0.0
-    proj = getattr(imm_mod, "projected_reward_share", None)
-    if own and proj is not None and prog.get("step") is not None:
+    share_fn = getattr(imm_mod, "projected_reward_share", None)
+    if own and share_fn is not None and prog.get("step") is not None:
         # (ON EXACT PRICES, Jack 2026-12-30: "Yes") a market priced finer than a cent, its grid read
         # by book_check (price_grids): each rung on the best outside level inside its cent, where the
-        # bot rests it. An off market rests nothing of ours: nothing to net out.
-        frac, _q, _x = proj(ob, [[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()], own, (),
-                            tgt, df, prog.get("ranges") or (), float(prog["step"]))
+        # bot first puts it. The levels here are the whole book, as before: an off market is judged
+        # as resting nothing of ours, so nothing is netted out.
+        frac, _q, _x = share_fn(ob, [[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()], own, (),
+                                tgt, df, prog.get("ranges") or (), float(prog["step"]))
     elif own:
         frac, _q = imm_mod.estimate_reward_share([[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()],
                                                  own, tgt, df, own_in_book=False)
