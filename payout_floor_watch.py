@@ -22,9 +22,11 @@ SIX CHECKS, once a day (task "KL payout-floor watch"):
              minimum, a threshold or payouts. "signal".
   programs   live GET /incentive_programs records: a key the spec did not have on
              2026-12-10. "signal".
-  notices    the exchange's public folder of filings and notices: a liquidity document
-             posted after the 2026-12-15 amendment that brings the $0.01 minimum in, which
-             takes effect "upon exchange notice", on or after 2026-12-31. "signal".
+  notices    the exchange's public folder of filings and notices: a document posted after
+             the 2026-12-15 amendment that brings the $0.01 minimum in, which takes effect
+             "upon exchange notice", on or after 2026-12-31. It is read by NAME: liquidity,
+             LIP, incentive, reward or payout (2026-12-30: a notice that does not say
+             "liquidity" was missed before), less the deposit and volume programs. "signal".
   filings    the CFTC's list of KalshiEX rule filings (review R-261226-14): the rewards
              program itself runs only to LIP_ENDS unless Kalshi files again. A Liquidity
              Incentive Program filing newer than LIP_FILING, that filing withdrawn or
@@ -100,7 +102,9 @@ ALL_CHECKS = ("credits", "spec", "changelog", "programs", "notices", "filings")
 _named = [c.strip() for c in os.environ.get("IMM_PAYOUT_FLOOR_CHECKS", "").split(",") if c.strip()]
 CHECKS = tuple(c for c in ALL_CHECKS if not _named or c in _named)
 RETIRED_CHECKS = ("filings",)  # what a retired watch goes on reading
-NOTICE_RX = re.compile(r"liquidity|(?<![A-Za-z])LIP(?![A-Za-z])", re.I)
+NOTICE_RX = re.compile(r"liquidity|(?<![A-Za-z])LIP(?![A-Za-z])|incentive|reward|payout", re.I)
+# Kalshi's other reward programs, which post to the same folder (four documents 9/15-12/15).
+NOTICE_NOT_RX = re.compile(r"deposit and trading|volume incentive", re.I)
 
 # The spec's incentive objects as they stood on 2026-12-10 (docs.kalshi.com/openapi.yaml).
 KNOWN_PROGRAM_FIELDS = frozenset({
@@ -291,7 +295,8 @@ def check_notices(rows: List[Tuple[str, str]]) -> List[dict]:
                     "read it for the date the $0.01 minimum starts and whether running periods are covered: "
                     + NOTICES_URL.split("?")[0] + quote(key))
             for posted, key in sorted(rows)
-            if posted[:10] >= NOTICES_SINCE and NOTICE_RX.search(key.rsplit("/", 1)[-1])]
+            if posted[:10] >= NOTICES_SINCE and NOTICE_RX.search(key.rsplit("/", 1)[-1])
+            and not NOTICE_NOT_RX.search(key.rsplit("/", 1)[-1])]
 
 
 def filing_rows(text: str) -> List[dict]:
