@@ -12413,3 +12413,12 @@ All five are code defaults in `incentive_mm.py`, armed; each off switch below is
 - **Read:** the 1/13 review. KEEP = net per $1k at or above the 28 nights before and the 4-hour mark-out no worse than -3.4c (the whole sports group's figure in the plan); under 5 quoted nights = NO READ. The size ends on 1/13 either way.
 - **Off:** `sports_night_off.txt` in run-logs/incentive-mm (no restart), or `IMM_SPORTS_NIGHT_MULT=1`.
 - **Tests:** test_incentive_mm `TestSportsNightSize`; test_imm_sports_night_report.
+
+## 2026-12-29 — KXRT: bottom-third bids back to x1 (Jack: "Take bottom strike bids back to normal size")
+
+- **What:** `RT_LADDER_LOW_MULTS` (1.5, 1) -> (1, 1): a strike in the bottom third of its film's ladder rests flat, x1 a side, as it did before 11/30. Middle and top thirds (bids x0.75, asks x3), the winner knee, the caps and the floor boost are unchanged.
+- **Why:** the 11/30 step up rested on bottom bids at +23.8c a contract to settlement (the 37-film study). Scored the same way on the bot's own fills (settlement; open films at the book's middle), bottom-third bid fills ran -25c a contract over 11/23-12/28 and lost in 13 of 19 films, against -18c over 10/01-11/22.
+- **Read it with care:** a side's score to settlement mirrors the other side film by film (a film whose prices fall scores every buy as a loss and every sell as a gain), so the film's net is the judge. What is solid is that the bid edge the x1.5 was built on did not show.
+- **Not changed, on purpose:** the winner knee still lets a bottom-third bid add past the hard skew knee, to the strike cap. Jack asked for the size only.
+- **Back:** `IMM_RT_LADDER_LOW=1.5:1` in the launcher env, then restart.
+- **Tests:** test_incentive_mm `TestRtLadderLean` (defaults, each third's lean, the quote loop, `test_the_bottom_bid_lean_comes_back_by_its_knob`).

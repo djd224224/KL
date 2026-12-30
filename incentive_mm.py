@@ -29520,6 +29520,12 @@ def series_side_mults(series: str) -> Tuple[float, float]:
 # Bottom-third bids x1 -> x1.5, middle and top asks x2.25 -> x3; the other two
 # sides unchanged. THE WINNER KNEE (below) lets those same two sides grow past
 # the hard skew knee.
+# 2026-12-29 (Jack: "Take bottom strike bids back to normal size"): bottom-third
+# bids x1.5 -> x1, flat again as before 11/30. Scored to settlement (open films
+# at the book's middle), bottom-third bid fills ran -25c a contract over
+# 11/23-12/28 and lost in 13 of 19 films, against -18c over 10/01-11/22: the
+# +23.8c of the 37-film study did not hold. The other three sides and the
+# winner knee are unchanged. IMM_RT_LADDER_LOW=1.5:1 brings the x1.5 back.
 def _side_pair_env(name: str, default: Tuple[float, float]) -> Tuple[float, float]:
     """A "bid:ask" pair of non-negative multipliers from the environment."""
     try:
@@ -29530,7 +29536,7 @@ def _side_pair_env(name: str, default: Tuple[float, float]) -> Tuple[float, floa
 
 
 RT_LADDER_LEAN = os.environ.get("IMM_RT_LADDER_LEAN", "1") == "1"
-RT_LADDER_LOW_MULTS = _side_pair_env("IMM_RT_LADDER_LOW", (1.5, 1.0))      # (1, 1) until 11/30
+RT_LADDER_LOW_MULTS = _side_pair_env("IMM_RT_LADDER_LOW", (1.0, 1.0))      # (1.5, 1) from 11/30 to 12/29
 RT_LADDER_UPPER_MULTS = _side_pair_env("IMM_RT_LADDER_UPPER", (0.75, 3.0))  # (0.75, 2.25) until 11/30
 RT_LADDER_MIN_STRIKES = 3
 # THE WINNER KNEE (Jack 2026-11-30: "let the winning sides grow past 180 ...

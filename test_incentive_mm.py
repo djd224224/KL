@@ -12209,8 +12209,9 @@ class TestRtLadderLean(unittest.TestCase):
     def test_the_defaults_and_the_split(self):
         self.assertTrue(imm.RT_LADDER_LEAN)
         # Jack 2026-11-30: "Bottom bids: from 1x to 1.5x. Middle and top asks:
-        # from 2.25x to 3x"
-        self.assertEqual(imm.RT_LADDER_LOW_MULTS, (1.5, 1.0))
+        # from 2.25x to 3x"; Jack 2026-12-29: "Take bottom strike bids back to
+        # normal size"
+        self.assertEqual(imm.RT_LADDER_LOW_MULTS, (1.0, 1.0))
         self.assertEqual(imm.RT_LADDER_UPPER_MULTS, (0.75, 3.0))
         self.assertTrue(imm.RT_WINNER_KNEE)
         for k in ("RT_LADDER_LEAN", "RT_LADDER_LOW_MULTS", "RT_LADDER_UPPER_MULTS",
@@ -12252,7 +12253,7 @@ class TestRtLadderLean(unittest.TestCase):
         self._write()
         m = imm.market_side_mults
         for k in (45, 50, 55):
-            self.assertEqual(m(f"{self.EV}-{k}"), (1.5, 1.0), k)
+            self.assertEqual(m(f"{self.EV}-{k}"), (1.0, 1.0), k)
         for k in (60, 65, 70, 75, 80, 85):
             self.assertEqual(m(f"{self.EV}-{k}"), (0.75, 3.0), k)
         # a film or strike the feed does not list: the family lean
@@ -12264,7 +12265,20 @@ class TestRtLadderLean(unittest.TestCase):
         # side_size_mults carries it (the estimator, the floor projection)
         now = utc(2026, 11, 23, 15, 0)
         self.assertEqual(imm.side_size_mults(f"{self.EV}-80", now), (0.75, 3.0))
-        self.assertEqual(imm.side_size_mults(f"{self.EV}-45", now), (1.5, 1.0))
+        self.assertEqual(imm.side_size_mults(f"{self.EV}-45", now), (1.0, 1.0))
+
+    def test_the_bottom_bid_lean_comes_back_by_its_knob(self):
+        """IMM_RT_LADDER_LOW=1.5:1 is the way back to the 11/30 size: the bottom
+        third alone takes it, the estimator's sizes with it."""
+        self._write()
+        with mock.patch.dict(os.environ, {"IMM_RT_LADDER_LOW": "1.5:1"}):
+            pair = imm._side_pair_env("IMM_RT_LADDER_LOW", (1.0, 1.0))
+        self.assertEqual(pair, (1.5, 1.0))
+        now = utc(2026, 11, 23, 15, 0)
+        with mock.patch.object(imm, "RT_LADDER_LOW_MULTS", pair):
+            self.assertEqual(imm.market_side_mults(f"{self.EV}-45"), (1.5, 1.0))
+            self.assertEqual(imm.side_size_mults(f"{self.EV}-45", now), (1.5, 1.0))
+            self.assertEqual(imm.market_side_mults(f"{self.EV}-80"), (0.75, 3.0))
 
     def test_the_switches(self):
         self._write()
@@ -12323,8 +12337,12 @@ class TestRtLadderLean(unittest.TestCase):
         # a top-third strike: bids as before, asks x1.5 -> x3 --
         # and the placement guard lets the x3 ask rest
         self.assertEqual(self._rest(top), {"bid": before["bid"], "ask": round(3.0 * a)})
-        # a bottom-third strike: bids x1.5, asks flat
-        self.assertEqual(self._rest(low), {"bid": round(1.5 * b), "ask": round(a)})
+        # a bottom-third strike: flat, x1 a side (Jack 2026-12-29: "Take bottom
+        # strike bids back to normal size")
+        self.assertEqual(self._rest(low), {"bid": round(b), "ask": round(a)})
+        # ...and x1.5 bids again by the knob (IMM_RT_LADDER_LOW=1.5:1)
+        with mock.patch.object(imm, "RT_LADDER_LOW_MULTS", (1.5, 1.0)):
+            self.assertEqual(self._rest(low), {"bid": round(1.5 * b), "ask": round(a)})
 
     def test_the_winner_sides(self):
         """Jack 2026-11-30: "let the winning sides grow past 180 ... up to the
