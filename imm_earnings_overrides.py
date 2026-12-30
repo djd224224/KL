@@ -17,8 +17,9 @@ run-logs/incentive-mm/event_start_overrides.json (which incentive_mm
 hot-reloads each cycle — no restart). An event nothing can date stops
 quoting IMM_EARNINGS_UNDATED_LEAD_DAYS before its ticker date. Emails on its own ONLY when something
 needs Jack (paste-ready `--set` commands); every run also appends a summary
-to overrides_last_runs.json, which the 7:20 combined "IMM quotes and
-overrides" email (imm_quote_gaps.py) folds in each morning.
+to overrides_last_runs.json. The 7:20 combined "IMM quotes and overrides"
+email (imm_quote_gaps.py) that showed it is off since 10/11, so what the feed
+audit did not ask about goes in the next ACTION email (unsent_notes).
 
 USAGE:
   python imm_earnings_overrides.py            # daily run (scheduled 6:45am)
@@ -71,7 +72,7 @@ from incentive_mm import (Alerter, ET, EVENT_OVERRIDES_FILE,  # noqa: E402
                           load_extra_allow_series, load_file_event_overrides,
                           log, parse_event_date, parse_iso_utc)
 
-# Per-run summary consumed by the 7:20 combined email (imm_quote_gaps.py).
+# Per-run summary, read by imm_review.py and by this task's next run (unsent_notes).
 SUMMARY_FILE = os.path.join(os.path.dirname(EVENT_OVERRIDES_FILE),
                             "overrides_last_runs.json")
 
@@ -3033,8 +3034,12 @@ def main(argv=None) -> int:
                + (f", {len(conflicts)} DATE CONFLICT" if conflicts else "")
                + (f", {len(failed)} step(s) FAILED" if failed else ""))
 
-    # Run summary for the 7:20 combined email (kept for the last 8 runs, so
-    # info from the midday/afternoon runs still reaches the next morning).
+    # WHAT THE FEED AUDIT DID NOT ASK ABOUT reaches Jack with the next ACTION
+    # email (2026-12-30). The 7:20 combined email that showed the info lines has
+    # been off since 10/11, so a note from a run with nothing to ask was read by
+    # nobody. Each run's record carries the notes no ACTION email has sent yet.
+    earlier = []
+    # Run summary (kept for the last 8 runs; imm_review reads it).
     if not args.dry:
         # this task's own record, not a file the bot reads: one that will not
         # read (past _read_json's retries of a lock) is replaced by this run's,
@@ -3045,8 +3050,11 @@ def main(argv=None) -> int:
             log(f"! run summary {SUMMARY_FILE} will not read ({type(e).__name__}: {e}); "
                 f"this run's replaces it")
             runs = []
+        earlier = unsent_notes(runs)
+        noted = [f"{now.astimezone(ET):%m/%d %H:%M} ET {s}" for s in fa_found.get("quiet") or []]
         runs.append({"ts": now.isoformat(), "tallies": tallies,
                      "action_lines": act, "info": inf,
+                     "quiet": [] if act else (earlier + noted)[-QUIET_MAX:],
                      "covered": len(covered),
                      "failed": [list(x) for x in failed]})
         try:
@@ -3055,13 +3063,17 @@ def main(argv=None) -> int:
             step_failed("writing the run summary", e)
 
     # This task emails on its own ONLY when something needs Jack; routine
-    # auto-handled runs surface in the morning combined email instead.
+    # auto-handled runs are in the log and the run summary.
     if not args.dry and act:
         lines = ["Earnings call + release override run — ACTION NEEDED", ""]
         lines += act
         if inf:
             lines.append("auto-handled this run:")
             lines += [f"  {s}" for s in inf]
+            lines.append("")
+        if earlier:
+            lines.append("not asked about, from the runs since your last ACTION email:")
+            lines += [f"  {s}" for s in earlier]
             lines.append("")
         if covered:
             lines.append(f"already covered: {', '.join(covered)}")
@@ -3080,9 +3092,20 @@ def main(argv=None) -> int:
         log(f"{'no action email' if failed else 'no action needed'} ({tallies}); "
             f"{len(covered)} covered, "
             f"{len(provisional_open)} provisional, dry={args.dry}; "
-            f"summary saved for the morning combined email")
+            f"summary saved")
 
     return 1 if failed else 0
+
+
+QUIET_MAX = 30          # notes held for the next ACTION email, newest kept
+
+
+def unsent_notes(runs) -> list:
+    """The feed audit's notes no ACTION email has carried yet: the last run's
+    "quiet" (a run that emailed saved none)."""
+    last = runs[-1] if isinstance(runs, list) and runs else None
+    held = last.get("quiet") if isinstance(last, dict) else None
+    return [str(s) for s in held] if isinstance(held, list) else []
 
 
 def _n_found(found: dict) -> int:

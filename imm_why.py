@@ -38,6 +38,7 @@ import imm_launcher_env
 imm_launcher_env.apply_launcher_env()
 import incentive_mm as imm  # noqa: E402
 import imm_upcoming  # noqa: E402  (rule_stop: a stop by rule names its rule)
+from imm_feed_audit import block_reason  # noqa: E402  (a block's words, one copy)
 
 DARK_MIN = 30.0                    # --dark: resting nothing at least this long
 LOOK_USD = 1.0                     # worth a look: dark for a reason that needs a decision, est $1+/day
@@ -623,29 +624,6 @@ def explain(t: str, ctx: dict) -> dict:
         return bind_released(*rel)
     return bind("not_resting", f"the loop wants {want:g} but nothing rests (placement "
                 "failing or cancelled each cycle)", "check the bot's log for its orders")
-
-
-def block_reason(t: str) -> str:
-    """Which block stops `t`, in _blocked's order."""
-    s = imm.series_of(t)
-    if t in getattr(imm, "ENS_SKIP_MARKETS", ()):
-        return "an election-night session skips it"
-    if imm.earnings_date_series(s):
-        return "a company's earnings date: never quoted, nights included (Jack 2026-12-26)"
-    if any(t.startswith(p) for p in imm.SERIES_BLOCKLIST_PREFIXES):
-        p = next(p for p in imm.SERIES_BLOCKLIST_PREFIXES if t.startswith(p))
-        return f"blocklisted by prefix {p}"
-    if imm.series_pattern_blocked(s):
-        return "blocklisted by a series pattern"
-    if imm.event_pattern_blocked(t):
-        return "blocklisted by an event pattern"
-    if imm.company_kpi_series(s):
-        return "a company KPI series (blocked)"
-    if imm.ca_family_blocked(s):
-        return "a Carbon Arc family block"
-    if s in imm.FREEZE_SERIES:
-        return "frozen (FREEZE_SERIES)"
-    return "blocked (an ended pilot, or a strike-suffix block)"
 
 
 def rule_stop_words(t: str, dec: dict) -> str:
