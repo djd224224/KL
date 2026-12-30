@@ -1,7 +1,10 @@
 """imm_pvd_watch's page-row helpers (the wave dashboards)."""
+import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 os.environ.setdefault("IMM_STATUS_DIR", os.path.join(tempfile.gettempdir(), "imm_pvd_watch_test_status"))
 os.makedirs(os.environ["IMM_STATUS_DIR"], exist_ok=True)
@@ -283,7 +286,6 @@ class TestCarriedFromBeforeGoLive(unittest.TestCase):
         self.tmp.cleanup()
 
     def write(self, day, rows):
-        import json
         with open(os.path.join(self.tmp.name, f"fills_{day}.jsonl"), "w", encoding="utf-8") as fh:
             for r in rows:
                 fh.write(json.dumps(r) + "\n")
@@ -324,6 +326,164 @@ class TestCarriedFromBeforeGoLive(unittest.TestCase):
         self.assertEqual((held, round(cost, 2)), (525.0, 353.5))           # 475 @ 68c carried + 50 @ 61c its own
         self.assertEqual((part["net"], round(part["cost"], 2)), (50.0, 30.5))
         self.assertEqual(part["carried_left"], [(475.0, 68.0)])
+
+
+class PollCase(unittest.TestCase):
+    """poll() itself, on a list, fills logs and a history of its own and with every read faked."""
+    GO = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    STOP = "2099-01-01T05:00:00Z"
+    COMBINED = False
+    A, B, N = "KXDPRESPRIMARY-28AZ-A", "KXPRESSTATEPERSON-28AZ-B", "ECMOV-28NOV07-N"
+    PROGS: dict = {}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.last = {self.A: 10, self.B: 20, self.N: 30}
+        entry = {"stop": self.STOP, "pool_day": 10.0, "kind": "live", "size": 200, "bid_max": 50, "ask_min": 5,
+                 "period_start": "2026-12-25T05:00:00Z"}
+        self.put("list.json", {"markets": {self.A: dict(entry, event="KXDPRESPRIMARY-28AZ"),
+                                           self.B: dict(entry, event="KXPRESSTATEPERSON-28AZ")}})
+        for p in (mock.patch.multiple(
+                w, LOG_DIR=self.dir, LIST_FILE=os.path.join(self.dir, "list.json"), HIST_DIR=self.dir,
+                HIST_FILE=os.path.join(self.dir, "history.json"), SCAN_FILE=os.path.join(self.dir, "none.json"),
+                WAVE_SERIES={"KXDPRESPRIMARY"}, WAVE_EXCLUDE=set(), COMBINED=self.COMBINED, GO_LIVE=self.GO,
+                read_orders=lambda client: [], bot_est_fracs=lambda tickers, now: {},
+                read_markets=lambda ts: {t: mkt(last=self.last[t]) for t in ts}),
+                mock.patch.object(w.pres, "programs", lambda read, now: dict(self.PROGS))):
+            p.start()
+            self.addCleanup(p.stop)
+        w._pre_cache.clear()
+        self.addCleanup(w._pre_cache.clear)
+
+    def put(self, name, obj):
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+
+    def fills(self, day, *rows):
+        with open(os.path.join(self.dir, f"fills_{day}.jsonl"), "w", encoding="utf-8") as fh:
+            for t, ts, n, px, side in rows:
+                fh.write(json.dumps({"ticker": t, "ts": ts, "count": n, "yes_price_cents": px, "our_book_side": side}) + "\n")
+
+    def poll(self, hist, at):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at
+        with mock.patch.object(w, "datetime", Clock):
+            return w.poll(mock.Mock(get=lambda *a, **k: {}), hist)
+
+    @staticmethod
+    def rows(d):
+        return {r["ticker"]: r for r in d["rows"]}
+
+
+class TestToday(PollCase):
+    """Jack 2026-12-29: "Where did I get hit today? I don't see it showing up on either"."""
+
+    def test_the_day_starts_at_the_last_read_before_midnight_et(self):
+        self.fills("2026-12-29", (self.A, self.GO.timestamp() + 60, 100, 12.0, "bid"))
+        hist = {}
+        eve = datetime(2026, 12, 30, 4, 55, tzinfo=timezone.utc)            # 11:55 PM ET on the 29th
+        d = self.poll(hist, eve)
+        # a page with no saved trading starts its day at this read, not at the go-live
+        self.assertEqual((d["totals"]["day_net"], d["totals"]["trade"]), (0.0, -2.0))
+        self.assertEqual(d["totals"]["day_at"], eve.timestamp())
+        self.last[self.A] = 11
+        self.assertEqual(self.poll(hist, eve + timedelta(minutes=4))["totals"]["day_trade"], 1.0)
+        self.last[self.A] = 4
+        d = self.poll(hist, eve + timedelta(minutes=9))                     # 12:04 AM ET
+        self.assertEqual((d["totals"]["day_trade"], self.rows(d)[self.A]["day_net"]), (-7.0, -7.0))
+        self.assertEqual(d["totals"]["day_at"], (eve + timedelta(minutes=4)).timestamp())
+        self.assertEqual(d["totals"]["trade"], -8.0)
+
+    def test_the_day_outlives_a_restart(self):
+        self.fills("2026-12-29", (self.A, self.GO.timestamp() + 60, 100, 12.0, "bid"))
+        t0 = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)
+        self.poll({}, t0)
+        self.last[self.A] = 5
+        d = self.poll(w.load_hist(), t0 + timedelta(minutes=5))
+        self.assertEqual(d["totals"]["day_trade"], -5.0)
+
+    def test_a_page_that_went_live_today_counts_from_its_go_live(self):
+        self.fills("2026-12-20", (self.A, self.GO.timestamp() + 60, 100, 12.0, "bid"))
+        d = self.poll({}, self.GO + timedelta(hours=1))
+        self.assertEqual((d["totals"]["day_trade"], d["totals"]["day_at"]), (-2.0, self.GO.timestamp()))
+
+    def test_a_page_of_one_wave_is_as_it_was(self):
+        d = self.poll({}, self.GO + timedelta(hours=1))
+        self.assertEqual(set(self.rows(d)), {self.A})
+        self.assertIsNone(d["groups"])
+        self.assertEqual(d["left_out"], [])
+        self.assertIsNone(d["wave"])
+        self.assertEqual(w.page_html(), w.PAGE)
+
+
+class TestCombinedPage(PollCase):
+    """Jack 2026-12-29: "Combine the presidential market waves onto 1 dashboard (primaries, states,
+    general election, etc)"."""
+    COMBINED = True
+    PROGS = {"ECMOV-28NOV07-N": ["2026-12-24T00:25:59Z", "2099-01-01T05:00:00Z", 15.0]}
+    NOW = datetime(2026, 12, 30, 3, 0, tzinfo=timezone.utc)
+
+    def hist(self):
+        return {"last_ts": self.NOW.timestamp() - 300, "cum": {self.A: 5.0}, "pcum": {self.A: ["2026-12-25T05:00:00Z", 2.0]},
+                "series": [[self.NOW.timestamp() - 300, 5.0, 0.0, 5.0, 0.0, 0.0, 5.0, 0.0]]}
+
+    def test_the_first_read_joins_the_others_where_they_stood(self):
+        self.put(w.pres.SEED_NAME, {"est": {self.B: [3.0, "2026-12-25T05:00:00Z", 1.0],
+                                            self.N: [2.0, "2026-12-24T00:25:59Z", 0.5]}})
+        self.fills("2026-12-29", (self.B, self.GO.timestamp() + 60, 100, 25.0, "bid"))
+        hist = self.hist()
+        d = self.poll(hist, self.NOW)
+        r = self.rows(d)
+        self.assertEqual({t: (x["est"], x["period_est"], x["trade"], x["day_net"]) for t, x in r.items()},
+                         {self.A: (5.0, 2.0, 0.0, 0.0), self.B: (3.0, 1.0, -5.0, 0.0), self.N: (2.0, 0.5, 0.0, 0.0)})
+        self.assertEqual((d["totals"]["est"], d["totals"]["trade"], d["totals"]["day_net"]), (10.0, -5.0, 0.0))
+        self.assertEqual([g["group"] for g in d["groups"]],
+                         ["Democratic primaries", "States: winning person", "General election"])
+        # the chart has no step where they joined, and moves once
+        moved = [10.0, -5.0, 5.0, 0.0, 0.0, 8.0, -5.0]
+        self.assertEqual(d["series"][0][1:], moved)
+        self.last[self.B] = 15
+        d = self.poll(hist, self.NOW + timedelta(minutes=5))
+        self.assertEqual((d["totals"]["est"], d["totals"]["trade"], d["totals"]["day_trade"]), (10.0, -10.0, -5.0))
+        self.assertEqual(d["series"][0][1:], moved)
+
+    def test_a_failed_first_read_does_not_count_the_seed_twice(self):
+        self.put(w.pres.SEED_NAME, {"est": {self.B: [3.0, "2026-12-25T05:00:00Z", 1.0]}})
+        hist = self.hist()
+        with mock.patch.object(w, "read_orders", side_effect=RuntimeError("torn")):
+            with self.assertRaises(RuntimeError):
+                self.poll(hist, self.NOW)
+        d = self.poll(hist, self.NOW)
+        self.assertEqual((d["totals"]["est"], d["series"][0][1]), (8.0, 8.0))
+
+    def test_the_waves_own_numbers_stay_apart_for_its_report(self):
+        self.put(w.pres.SEED_NAME, {"est": {self.B: [3.0, None, 0.0]}})
+        self.fills("2026-12-29", (self.B, self.GO.timestamp() + 60, 100, 25.0, "bid"),
+                   (self.A, self.GO.timestamp() + 60, 10, 12.0, "bid"))
+        own = self.poll(self.hist(), self.NOW)["wave"]
+        t = own["totals"]
+        self.assertEqual((t["est"], t["trade"], t["listed"], t["fills"], t["cost"]), (5.0, -0.2, 1, 1, 1.2))
+        self.assertEqual(own["pace"]["active"], 1)
+
+    def test_a_normal_path_market_shows_no_list_size_or_limits(self):
+        r = self.rows(self.poll(self.hist(), self.NOW))[self.N]
+        self.assertEqual((r["size"], r["bsize"], r["asize"], r["limits"]), (None, None, None, [None, None]))
+        self.assertEqual((r["kind"], r["src"], r["pool"], r["active"]), ("normal", w.pres.NORMAL_SRC, 15.0, True))
+
+    def test_a_presidential_series_in_no_group_is_named(self):
+        with mock.patch.dict(w.pres._progs, unknown=["KXPRESNEWTHING"]):
+            self.assertEqual(self.poll(self.hist(), self.NOW)["left_out"], ["KXPRESNEWTHING"])
+        self.assertIn("Not on this page, no group yet", w.page_html())
+
+    def test_the_page_is_named_for_it(self):
+        h = w.page_html()
+        self.assertIn("<h1>Presidential markets</h1>", h)
+        for gone in ("Whole wave", "whole wave", "wave's last 40", "wave\\'s last 40", "Dead Books Live"):
+            self.assertNotIn(gone, h)
 
 
 if __name__ == "__main__":

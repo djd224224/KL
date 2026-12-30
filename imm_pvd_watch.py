@@ -40,6 +40,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -150,7 +151,13 @@ os.makedirs(os.environ["IMM_STATUS_DIR"], exist_ok=True)
 sys.path.insert(0, HERE)
 import incentive_mm as imm  # noqa: E402
 import kalshi_reads  # noqa: E402
+import pvd_pres_page as pres  # noqa: E402
 
+# ONE PAGE FOR EVERY PRESIDENTIAL MARKET (Jack 2026-12-29: "Combine the presidential market waves
+# onto 1 dashboard (primaries, states, general election, etc)"): the page whose wave holds the
+# presidential primaries shows the others' too (pvd_pres_page.py: which, the groups, the off file)
+COMBINED = pres.is_home(WAVE_SERIES)
+ET = ZoneInfo("America/New_York")
 PUBLIC = "https://api.elections.kalshi.com/trade-api/v2"
 GO_LIVE = (datetime.fromisoformat(os.environ["PVD_WATCH_GO_LIVE"].replace("Z", "+00:00"))
            if os.environ.get("PVD_WATCH_GO_LIVE")
@@ -201,7 +208,7 @@ _stale = {"markets": 0, "books": 0}
 _cash_cache: dict = {}        # last good /portfolio/balance read: free cash shard 0 / all shards
 
 
-def load_list() -> dict:
+def read_list() -> dict:
     """Listed markets, plus the ones stopped by hand (top-level "stopped",
     which the bot never reads) so their history stays on the page."""
     with open(LIST_FILE, encoding="utf-8") as fh:
@@ -212,11 +219,24 @@ def load_list() -> dict:
             e = dict(s.get("entry") or {})
             e["stopped_at"] = s.get("at")
             out[t] = e
+    return out
+
+
+def load_list() -> dict:
+    """This page's own wave, out of read_list."""
+    out = read_list()
     if WAVE_SERIES:
         out = {t: e for t, e in out.items() if t.split("-")[0] in WAVE_SERIES}
     if WAVE_EXCLUDE:
         out = {t: e for t, e in out.items() if t.split("-")[0] not in WAVE_EXCLUDE}
     return out
+
+
+def joined_list(own: set, hist: dict, seed: dict, now: datetime) -> dict:
+    """The presidential markets off this page's own wave (COMBINED), as list entries."""
+    listed = {t: e for t, e in read_list().items() if t not in own and pres.group_of(t.split("-")[0])}
+    return pres.others(listed, own, hist, seed, pres.programs(_get, now),
+                       pres.traded(LOG_DIR, GO_LIVE.timestamp()), now)
 
 
 def load_hist() -> dict:
@@ -600,9 +620,90 @@ def credit_days(prev, now_ts: float) -> float:
     return (now_ts - GO_LIVE.timestamp()) / 86400.0
 
 
+# TODAY (Jack 2026-12-29: "Where did I get hit today? I don't see it showing up on either"): the
+# page only had totals since the go-live. Each ET day starts from what every market stood at on
+# the last read before midnight; the tile says since when. A page that never saved those (its
+# first read on this code) starts its day at that read.
+def roll_day(hist: dict, now: datetime) -> bool:
+    """Start a new ET day in hist["day0"] when one has begun. True: there was no saved trading
+    to start it from, so the caller sets the start at this read's own numbers."""
+    day = now.astimezone(ET).strftime("%Y-%m-%d")
+    if (hist.get("day0") or {}).get("day") == day:
+        return False
+    if hist.get("trade_by") is None and GO_LIVE.astimezone(ET).strftime("%Y-%m-%d") != day:
+        hist["day0"] = {"day": day, "at": now.timestamp(), "trade": {}, "est": {}}
+        return True
+    hist["day0"] = {"day": day, "at": hist.get("last_ts") or GO_LIVE.timestamp(),
+                    "trade": dict(hist.get("trade_by") or {}), "est": dict(hist.get("cum") or {})}
+    return False
+
+
+def pace_table(rows: dict) -> dict:
+    """PACING THIS PERIOD (Jack 2026-11-07: "in dash, add a table at the top right before the
+    charts that shows this data, refreshed"): every quoted market (active, an order resting) by
+    where it lands -- banked this period + the rate now x the hours to its stop -- against
+    Kalshi's $1 floor and the bank-early target (PACE_BAR with PACE_SPARE_H to spare)."""
+    quoted_rows = [r for r in rows.values() if r["active"] and r["rest_ct"]]
+    pace_b = [{"label": f"${PACE_BAR:.2f} with {PACE_SPARE_H:g}h to spare"},
+              {"label": f"${PACE_BAR:.2f} by the end"}, {"label": "$1.15"},
+              {"label": "$1.00"}, {"label": "$0.75"}, {"label": "under $0.75"}]
+    # UNWINDING markets (holding a position, only the closing order resting) get a row
+    # of their own under the buckets: they aren't quoting to earn, so they aren't paced
+    unw = {"label": "Unwinding: holding a position, only the closing order rests",
+           "n": 0, "rate": 0.0, "proj": 0.0, "zero": 0, "under_1": 0, "pos_ct": 0, "cost": 0.0}
+    for b in pace_b:
+        b.update(n=0, rate=0.0, proj=0.0, zero=0)
+    for r in quoted_rows:
+        end_p = r["period_est"] + r["rate"] * r["hrs_left"] / 24.0
+        early_p = r["period_est"] + r["rate"] * max(0.0, r["hrs_left"] - PACE_SPARE_H) / 24.0
+        if r.get("ustate") in UNWIND_STATES:
+            b = unw
+            unw["under_1"] += 1 if end_p < 1.0 else 0
+            unw["pos_ct"] += abs(r.get("pos") or 0)
+            unw["cost"] += r.get("pos_cost") or 0.0
+        else:
+            i = (0 if early_p >= PACE_BAR else 1 if end_p >= PACE_BAR else 2 if end_p >= 1.15
+                 else 3 if end_p >= 1.00 else 4 if end_p >= 0.75 else 5)
+            b = pace_b[i]
+        b["n"] += 1
+        b["rate"] += r["rate"]
+        b["proj"] += end_p
+        b["zero"] += 1 if not r["rate"] else 0
+    for b in pace_b + [unw]:
+        b["share"] = round(b["n"] / len(quoted_rows), 4) if quoted_rows else 0.0
+        b["rate"], b["proj"], b["cost"] = round(b["rate"], 2), round(b["proj"], 2), round(b.get("cost", 0.0), 2)
+    return {"quoted": len(quoted_rows), "active": sum(1 for r in rows.values() if r["active"]),
+            "src_bot": sum(1 for r in quoted_rows if r.get("est_src") == "bot"),
+            "bar": PACE_BAR, "spare_h": PACE_SPARE_H, "buckets": pace_b, "unwind": unw}
+
+
+def wave_block(rows: dict, own: set, cash0) -> dict:
+    """The page's own wave alone, when other markets share the page: what its report reads
+    (pvd_waves.py report)."""
+    mine = {t: r for t, r in rows.items() if t in own}
+    act = [r for r in mine.values() if r["active"]]
+    tot = {k: round(sum(r[f] for r in mine.values()), 2)
+           for k, f in (("rate", "rate"), ("est", "est"), ("rest_coll", "rest_usd"), ("cost", "cost"),
+                        ("fills", "n_fills"), ("open", "open"), ("real", "real"), ("trade", "trade"))}
+    tot.update(listed=len(act), quoted=sum(1 for r in act if r["rest_ct"]),
+               two_sided=sum(1 for r in act if r["sides"] == 2), cash0=cash0)
+    return {"totals": tot, "pace": pace_table(mine)}
+
+
 def poll(client, hist: dict) -> dict:
     now = datetime.now(timezone.utc)
     lst = load_list()
+    own_wave = set(lst)
+    joining: set = set()                        # the first combined read: the markets that join on it
+    if COMBINED:
+        seed = {} if hist.get("pres_at") else pres.read_seed(HIST_DIR)
+        lst.update(joined_list(own_wave, hist, seed, now))
+        if not hist.get("pres_at"):
+            joining = set(lst) - own_wave
+            if joining and not seed:
+                print(f"{now:%Y-%m-%dT%H:%M:%SZ} {len(joining)} presidential markets join with no {pres.SEED_NAME}: "
+                      f"their rewards count from now (python pvd_pres_page.py seed)", flush=True)
+            pres.apply_seed(hist, joining, seed)
     tickers = sorted(lst)
     mk = read_markets(tickers)
     prefix = imm.CLIENT_ORDER_PREFIX + "-"
@@ -645,7 +746,9 @@ def poll(client, hist: dict) -> dict:
         stop = _ts(e.get("stop"))
         added = str(e.get("added") or "")
         by_scanner = added.startswith("scan 20")      # pvd_scan.py stamps "scan YYYY-MM-DDTHH:MMZ (...)"
-        src = ("stopped by hand" if e.get("stopped_at") else
+        normal = e.get("kind") == pres.NORMAL_KIND     # the bot's normal path: no size or limits of the list's
+        src = (e["src"] if normal else
+               "stopped by hand" if e.get("stopped_at") else
                "extended" if e.get("extended") else
                "scan relit" if by_scanner and "relit" in added else
                "scan new" if by_scanner else "11/04 list")
@@ -672,17 +775,22 @@ def poll(client, hist: dict) -> dict:
                    "our_bid": max((p for s, p, q in own[t] if s == "bid"), default=None),
                    "our_ask": min((p for s, p, q in own[t] if s == "ask"), default=None),
                    "rest_ct": round(sum(q for _s, _p, q in own[t])),
+                   "rest_usd": sum((p if s == "bid" else 100 - p) * q for s, p, q in own[t]) / 100.0,
                    "share": round(frac, 4), "sides": sides, "rate": round(rate, 2), "est_src": est_src,
                    "pool": _f(e.get("pool_day")), "kind": e.get("kind") or "dead",
-                   "size": int(e.get("size") or 40),
+                   "size": None if normal else int(e.get("size") or 40),
                    # (a side sized 0 is OFF since 1b58188: shown as 0, not the size)
-                   "bsize": int(e["bid_size"]) if e.get("bid_size") is not None else int(e.get("size") or 40),
-                   "asize": int(e["ask_size"]) if e.get("ask_size") is not None else int(e.get("size") or 40),
+                   "bsize": None if normal else int(e["bid_size"] if e.get("bid_size") is not None
+                                                    else e.get("size") or 40),
+                   "asize": None if normal else int(e["ask_size"] if e.get("ask_size") is not None
+                                                    else e.get("size") or 40),
                    "stop": e.get("stopped_at") or e.get("stop"),
                    "active": bool(stop and stop > now and not e.get("stopped_at")), "src": src,
                    "period": e.get("period_start") or "wave-1104",
                    "hrs_left": round(max(0.0, (stop - now).total_seconds() / 3600.0), 2) if stop else 0.0}
 
+    day_new = roll_day(hist, now)               # before the integration: a day starts at the last read
+    day0 = hist["day0"]
     # est rewards: integrate each market's rate since the previous read
     prev = hist.get("last_ts")
     dt = credit_days(prev, now.timestamp())
@@ -717,6 +825,7 @@ def poll(client, hist: dict) -> dict:
         per[f["ticker"]].append((d, px))
         per_cost[f["ticker"]].append(px if f.get("our_book_side") == "bid" else 100 - px)
         recent.append({"ts": datetime.fromtimestamp(_f(f.get("ts")), timezone.utc).strftime("%H:%M:%S"),
+                       "at": round(_f(f.get("ts"))),
                        "ticker": f["ticker"], "side": "BUY YES" if d > 0 else "SELL YES",
                        "n": round(n, 1), "px": round(_f(f.get("yes_price_cents")))})
     # FILLS AND CASH BY PRICE (Jack 2026-11-07: "add to dash, fills (and cash held)
@@ -739,7 +848,9 @@ def poll(client, hist: dict) -> dict:
     tot = {"real": 0.0, "open": 0.0, "cost": 0.0, "fills": len(fills),
            "fill_ct": sum(_f(f.get("count")) for f in fills), "rest_coll": round(rest_coll, 2),
            "cash0": _cash_cache.get("shard0"), "cash_all": _cash_cache.get("total"), "cash_at": _cash_cache.get("at"),
-           "carried_n": 0, "carried_ct": 0.0, "carried_cost": 0.0, "carried_closed": 0.0, "carried_real": 0.0}
+           "carried_n": 0, "carried_ct": 0.0, "carried_cost": 0.0, "carried_closed": 0.0, "carried_real": 0.0,
+           "day_trade": 0.0, "day_est": 0.0, "day_at": day0["at"]}
+    trade_by: dict = {}
     for t, r in rows.items():
         # (a position from before the go-live: carried lots, apart from this page's trading)
         carried = fifo(pre_go[t], None)["lots"] if pre_go.get(t) else None
@@ -749,8 +860,16 @@ def poll(client, hist: dict) -> dict:
         r.update(real=round(fx["real"], 2), open=round(fx["open"], 2),
                  trade=round(fx["real"] + fx["open"], 2), pos=round(held),
                  carried=round(sum(q for q, _px in fx["carried_left"])),
-                 est=round(cum.get(t, 0.0), 2), n_fills=len(per[t]))
+                 est=round(cum.get(t, 0.0), 2), n_fills=len(per[t]), cost=round(fx["cost"], 2))
         r["net"] = round(r["trade"] + r["est"], 2)
+        if day_new or t in joining:
+            day0["trade"][t], day0["est"][t] = fx["real"] + fx["open"], cum.get(t, 0.0)
+        day_trade = fx["real"] + fx["open"] - day0["trade"].get(t, 0.0)
+        day_est = cum.get(t, 0.0) - day0["est"].get(t, 0.0)
+        r.update(day_trade=round(day_trade, 2), day_est=round(day_est, 2), day_net=round(day_trade + day_est, 2))
+        tot["day_trade"] += day_trade
+        tot["day_est"] += day_est
+        trade_by[t] = round(fx["real"] + fx["open"], 4)
         # UNWINDING: the position's state and what it ties up at cost (a carried lot too)
         r["pos_cost"] = round(held_cost, 2)
         r["ustate"] = unwind_state(r)
@@ -863,6 +982,7 @@ def poll(client, hist: dict) -> dict:
     tot["trade"] = tot["real"] + tot["open"]
     tot["est"] = sum(cum.get(t, 0.0) for t in tickers)
     tot["net"] = tot["trade"] + tot["est"]
+    tot["day_net"] = tot["day_trade"] + tot["day_est"]
     tot["rate"] = est_rate
     act = [r for r in rows.values() if r["active"]]
     tot["quoted"] = sum(1 for r in act if r["rest_ct"])
@@ -917,6 +1037,10 @@ def poll(client, hist: dict) -> dict:
         for f in ("est", "trade", "real", "open", "rate", "net"):
             k[f] = round(k[f], 2)
     kd, kl = kinds.get("dead", {}), kinds.get("live", {})
+    hist["trade_by"] = trade_by
+    if COMBINED and not hist.get("pres_at"):
+        pres.shift_series(hist.get("series") or [], [rows[t] for t in joining])
+        hist["pres_at"] = now.isoformat()
     hist.setdefault("series", []).append(
         [round(now.timestamp()), round(tot["est"], 2), round(tot["trade"], 2), round(tot["net"], 2),
          kd.get("est", 0.0), kd.get("trade", 0.0), kl.get("est", 0.0), kl.get("trade", 0.0)])
@@ -938,43 +1062,7 @@ def poll(client, hist: dict) -> dict:
         for k in ("est", "trade", "rate"):
             b[k] = round(b[k], 2)
 
-    # PACING THIS PERIOD (Jack 2026-11-07: "in dash, add a table at the top right
-    # before the charts that shows this data, refreshed"): every quoted market
-    # (active, an order resting) by where it lands -- banked this period + the
-    # rate now x the hours to its stop -- against Kalshi's $1 floor and the
-    # bank-early target (PACE_BAR with PACE_SPARE_H to spare)
-    quoted_rows = [r for r in rows.values() if r["active"] and r["rest_ct"]]
-    pace_b = [{"label": f"${PACE_BAR:.2f} with {PACE_SPARE_H:g}h to spare"},
-              {"label": f"${PACE_BAR:.2f} by the end"}, {"label": "$1.15"},
-              {"label": "$1.00"}, {"label": "$0.75"}, {"label": "under $0.75"}]
-    # UNWINDING markets (holding a position, only the closing order resting) get a row
-    # of their own under the buckets: they aren't quoting to earn, so they aren't paced
-    unw = {"label": "Unwinding: holding a position, only the closing order rests",
-           "n": 0, "rate": 0.0, "proj": 0.0, "zero": 0, "under_1": 0, "pos_ct": 0, "cost": 0.0}
-    for b in pace_b:
-        b.update(n=0, rate=0.0, proj=0.0, zero=0)
-    for r in quoted_rows:
-        end_p = r["period_est"] + r["rate"] * r["hrs_left"] / 24.0
-        early_p = r["period_est"] + r["rate"] * max(0.0, r["hrs_left"] - PACE_SPARE_H) / 24.0
-        if r.get("ustate") in UNWIND_STATES:
-            b = unw
-            unw["under_1"] += 1 if end_p < 1.0 else 0
-            unw["pos_ct"] += abs(r.get("pos") or 0)
-            unw["cost"] += r.get("pos_cost") or 0.0
-        else:
-            i = (0 if early_p >= PACE_BAR else 1 if end_p >= PACE_BAR else 2 if end_p >= 1.15
-                 else 3 if end_p >= 1.00 else 4 if end_p >= 0.75 else 5)
-            b = pace_b[i]
-        b["n"] += 1
-        b["rate"] += r["rate"]
-        b["proj"] += end_p
-        b["zero"] += 1 if not r["rate"] else 0
-    for b in pace_b + [unw]:
-        b["share"] = round(b["n"] / len(quoted_rows), 4) if quoted_rows else 0.0
-        b["rate"], b["proj"], b["cost"] = round(b["rate"], 2), round(b["proj"], 2), round(b.get("cost", 0.0), 2)
-    pace = {"quoted": len(quoted_rows), "active": sum(1 for r in rows.values() if r["active"]),
-            "src_bot": sum(1 for r in quoted_rows if r.get("est_src") == "bot"),
-            "bar": PACE_BAR, "spare_h": PACE_SPARE_H, "buckets": pace_b, "unwind": unw}
+    pace = pace_table(rows)
     # ONE SIDE OR BOTH (Jack 2026-11-18: "build into the dash how many markets are one sided
     # vs two sided. and whether they're above threshold or not based on that split"): every
     # active market by the sides WE rest (our bid / our ask -- not the book's qualifying
@@ -1003,6 +1091,8 @@ def poll(client, hist: dict) -> dict:
             "end": end.isoformat() if end else None, "hrs_left": round(hrs_left, 2),
             "totals": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in tot.items()},
             "latest": latest, "sides": sides_tab,
+            "groups": pres.group_table(rows) if COMBINED else None, "left_out": pres.left_out() if COMBINED else [],
+            "wave": wave_block(rows, own_wave, tot["cash0"]) if COMBINED else None,
             "rows": sorted(rows.values(), key=lambda r: r["trade"]),
             "by_series": sorted(by.values(), key=lambda b: b["net"]),
             "by_kind": sorted(kinds.values(), key=lambda k: k["kind"]),
@@ -1049,12 +1139,14 @@ th{font-weight:600;color:var(--mut);font-size:12px;cursor:pointer;user-select:no
 tr.pos td{background:var(--hi)}tr.off td{opacity:.5}
 .err{color:var(--dn);margin:8px 0}.key{font-size:12px}
 .tag{display:inline-block;padding:1px 6px;border-radius:9px;font-size:11px;font-weight:600;color:#fff}.tag.dead{background:var(--dead)}.tag.live{background:var(--live)}
-.tag.unw{background:var(--trade)}.tag.hq{background:var(--est)}tr.unwrow td{font-style:italic}
+.tag.normal{background:var(--mut)}.tag.unw{background:var(--trade)}.tag.hq{background:var(--est)}tr.unwrow td{font-style:italic}
 .scope{margin:18px 0 0;font-size:13px}.scope button{font:inherit;padding:4px 10px;margin-left:6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}.scope button.on{background:var(--fg);color:var(--card);border-color:var(--fg)}
 </style></head><body>
 <h1>Post-vote dead books</h1><div class="mut" id="sub">loading...</div>
 <div class="mut" id="scan" style="font-size:12px;margin-top:2px"></div>
 <div class="err" id="err"></div>
+<div id="grpbox" style="display:none"><h2>By group <span class="mut" id="grpsub" style="font-weight:400;font-size:12px"></span></h2>
+<div class="wrap"><table><thead><tr><th>Group</th><th>Quoting / listed</th><th>Today net</th><th>Today trading</th><th>Today rewards</th><th>Est rewards</th><th>Trading P&amp;L</th><th>Net</th><th>Est $/day now</th><th>Cash held</th><th>Fills</th></tr></thead><tbody id="grp"></tbody></table></div></div>
 <h2 id="lhead" style="display:none"></h2>
 <div class="tiles" id="ltiles"></div>
 <h2 id="thead" style="display:none">Whole wave, every period since go-live</h2>
@@ -1088,13 +1180,13 @@ tr.pos td{background:var(--hi)}tr.off td{opacity:.5}
 <h2>Markets <span id="msub" style="font-weight:400;font-size:13px"></span> <span class="mut" style="font-weight:400;font-size:12px">(click a header to sort; highlighted = holding a position from these quotes -- Status <b>unwinding</b> = only the order that closes it rests, <b>holding + quoting</b> = the adding side rests too; faded = no order resting or past its stop. Banked = est rewards this program period, vs Kalshi's $1 floor)</span></h2>
 <div class="wrap"><table><thead><tr id="mh"></tr></thead><tbody id="rows"></tbody></table></div>
 <h2>Recent fills <span class="mut" id="fsub" style="font-weight:400;font-size:12px"></span></h2>
-<div class="wrap"><table><thead><tr><th>Time (UTC)</th><th>Market</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead><tbody id="fills"></tbody></table></div>
+<div class="wrap"><table><thead><tr><th>Time (ET)</th><th>Market</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead><tbody id="fills"></tbody></table></div>
 <script>
 const $=id=>document.getElementById(id);
 const money=v=>(v<0?'-$':'$')+Math.abs(v).toFixed(2);
 const cls=v=>v>0.005?'up':v<-0.005?'dn':'';
 const COLS=[['ticker','Market'],['kind','Kind'],['src','Source'],['stop','Stop (ET)'],['size','Size'],['bid','Book bid'],['ask','Book ask'],['last','Last'],['our_bid','Our bid'],['our_ask','Our ask'],
- ['limits','Limits'],['pos','Pos'],['ustate','Status'],['trade','Trading P&L'],['est','Est rewards'],['net','Net'],['period_est','Banked (period)'],['proj_period','Proj. by stop'],['rate','Est $/day'],['share','Share'],['n_fills','Fills']];
+ ['limits','Limits'],['pos','Pos'],['ustate','Status'],['day_net','Today'],['trade','Trading P&L'],['est','Est rewards'],['net','Net'],['period_est','Banked (period)'],['proj_period','Proj. by stop'],['rate','Est $/day'],['share','Share'],['n_fills','Fills']];
 const etS=s=>s?new Date(s).toLocaleString('en-US',{timeZone:'America/New_York',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'}):'-';
 const bar=v=>v>=1.3?'up':v>=1.0?'':'dn';
 let sortK='trade',sortDir=1,D=null;
@@ -1116,7 +1208,7 @@ function render(){
   const nxt=d._next?Math.max(0,Math.round(d._next-Date.now()/1000)):null;
   const st=d.stale||{};$('err').textContent=(st.markets||st.books)?`Kalshi rate limit on this read: ${st.markets||0} market and ${st.books||0} book reads reused from the previous read`:($('err').textContent||'');
   $('sub').textContent='updated '+new Date(d.now).toLocaleTimeString('en-US',{timeZone:'America/New_York'})+' ET'+
-    (nxt!=null?' | next read in '+Math.ceil(nxt/60)+' min':'')+' | live since '+new Date(d.go_live).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'numeric',minute:'2-digit'})+' ET | '+
+    (nxt!=null?' | next read in '+Math.ceil(nxt/60)+' min':'')+' | live since '+etS(d.go_live)+' ET | '+
     (d.end?'next stop '+etS(d.end)+' ET (in '+d.hrs_left.toFixed(1)+'h): '+(d.stop_mix||[]).map(([s,n])=>n+' to '+etS(s)).join(', '):'no listed market is active');
   // the relight's own table when the toggle says "This relight" (Jack 2026-11-25: "need to see 'Quotes,
   // rewards, fills and cash by price' section for just the relight")
@@ -1176,8 +1268,19 @@ function render(){
     `${sc.scored??0} clear $${(sc.bar||1.3).toFixed(2)} &middot; <b>added ${sc.taken_n??0}</b>${sc.taken_n?` (~${money(sc.taken_usd_day||0)}/day, ${money(sc.taken_collateral||0)} at risk if filled)`:''}`+
     `${sc.over_budget?` &middot; ${sc.over_budget} over the ${money(sc.budget)} budget`:''} &middot; ${sc.secs}s`
     :'Overnight scanner: no run yet';
+  const gs=d.groups;
+  $('grpbox').style.display=gs?'':'none';
+  if(gs){
+    $('grpsub').textContent=`(today since ${etS(t.day_at*1000)} ET, the rest since go-live; est rewards are modelled, trading is at the last trade; Cash held = every open position at cost)`+((d.left_out||[]).length?` Not on this page, no group yet: ${d.left_out.join(', ')}`:'');
+    const G=k=>gs.reduce((a,g)=>a+(g[k]||0),0);
+    const tr=(g,n)=>`<tr><td>${n}</td><td>${g.quoted.toLocaleString()} / ${g.listed.toLocaleString()}</td><td class="${cls(g.day_net)}"><b>${money(g.day_net)}</b></td><td class="${cls(g.day_trade)}">${money(g.day_trade)}</td><td>${money(g.day_est)}</td>`+
+      `<td style="color:var(--est)">${money(g.est)}</td><td class="${cls(g.trade)}">${money(g.trade)}</td><td class="${cls(g.net)}"><b>${money(g.net)}</b></td><td>${money(g.rate)}</td><td>${money(g.held)}</td><td>${g.fills.toLocaleString()}</td></tr>`;
+    $('grp').innerHTML=gs.map(g=>tr(g,g.group)).join('')+
+      tr(Object.fromEntries(['quoted','listed','day_net','day_trade','day_est','est','trade','net','rate','held','fills'].map(k=>[k,G(k)])),'<span class="mut">total</span>');
+  }
   $('tiles').innerHTML=[
     ['big','Net (est rewards + trading)',`<span class="${cls(t.net)}">${money(t.net)}</span>`,''],
+    ...(t.day_net!=null?[['big','Today',`<span class="${cls(t.day_net)}">${money(t.day_net)}</span>`,`since ${etS(t.day_at*1000)} ET: trading ${money(t.day_trade)}, est rewards ${money(t.day_est)}`]]:[]),
     ['big','Est rewards so far',`<span style="color:var(--est)">${money(t.est)}</span>`,`projected ${money(t.proj_est)} by the end at today's rate`],
     ['big','Trading P&L',`<span class="${cls(t.trade)}">${money(t.trade)}</span>`,`realized ${money(t.real)} (a settled market at what it paid) &middot; open ${money(t.open)} at the last trade`+
       (t.carried_n?` &middot; not in it: ${Math.round(t.carried_ct).toLocaleString()} contracts in ${t.carried_n} market${t.carried_n===1?'':'s'} bought before go-live, ${money(t.carried_cost||0)} at cost`:'')+
@@ -1238,15 +1341,16 @@ function render(){
     if(ax==null)return 1;if(by==null)return -1;return (ax>by?1:ax<by?-1:0)*sortDir});
   const v=x=>x??'<span class="mut">-</span>';
   $('rows').innerHTML=rows.map(r=>`<tr class="${r.pos?'pos':''} ${(r.rest_ct&&r.active)?'':'off'}"><td title="${r.sub}">${r.ticker}<div class="mut" style="font-size:11px">${r.sub}</div></td>
-    <td><span class="tag ${r.kind}">${r.kind}</span></td><td class="mut">${r.src}</td><td class="${r.active?'':'dn'}">${r.active?etS(r.stop):'ended '+etS(r.stop)}</td>
-    <td>${r.bsize===r.asize?r.bsize:r.bsize+' / '+r.asize}</td>
+    <td><span class="tag ${r.kind}">${r.kind}</span></td><td class="mut">${r.src}</td><td class="${r.active?'':'dn'}">${r.active?etS(r.stop):r.stop?'ended '+etS(r.stop):'no program'}</td>
+    <td>${r.bsize===r.asize?v(r.bsize):r.bsize+' / '+r.asize}</td>
     <td>${v(r.bid)}</td><td>${v(r.ask)}</td><td>${v(r.last)}</td><td>${v(r.our_bid)}</td><td>${v(r.our_ask)}</td>
-    <td class="mut">&le;${r.limits[0]} / &ge;${r.limits[1]}</td><td class="${cls(r.pos)}">${r.pos||''}</td>
+    <td class="mut">${r.limits[0]==null&&r.limits[1]==null?'-':`&le;${r.limits[0]} / &ge;${r.limits[1]}`}</td><td class="${cls(r.pos)}">${r.pos||''}</td>
     <td>${r.ustate?`<span class="tag ${r.ustate.startsWith('unwinding')?'unw':'hq'}">${r.ustate}</span>`:''}</td>
+    <td class="${cls(r.day_net)}" title="trading ${money(r.day_trade||0)}, est rewards ${money(r.day_est||0)}">${r.day_net?money(r.day_net):''}</td>
     <td class="${cls(r.trade)}">${money(r.trade)}</td><td style="color:var(--est)">${money(r.est)}</td><td class="${cls(r.net)}"><b>${money(r.net)}</b></td>
     <td class="${bar(r.period_est)}">${money(r.period_est)}</td><td class="${r.active?bar(r.proj_period):'mut'}">${money(r.proj_period)}</td>
     <td>${money(r.rate)}</td><td>${(r.share*100).toFixed(1)}%</td><td>${r.n_fills||''}</td></tr>`).join('');
-  $('fills').innerHTML=(useL?d.recent.filter(f=>tks.has(f.ticker)):d.recent).map(f=>`<tr><td>${f.ts}</td><td>${f.ticker}</td><td class="${f.side==='BUY YES'?'up':'dn'}">${f.side}</td><td>${f.n}</td><td>${f.px}c</td></tr>`).join('')||`<tr><td colspan="5" class="mut">none yet${useL?' in this relight':''}</td></tr>`;
+  $('fills').innerHTML=(useL?d.recent.filter(f=>tks.has(f.ticker)):d.recent).map(f=>`<tr><td>${f.at?etS(f.at*1000):f.ts+' UTC'}</td><td>${f.ticker}</td><td class="${f.side==='BUY YES'?'up':'dn'}">${f.side}</td><td>${f.n}</td><td>${f.px}c</td></tr>`).join('')||`<tr><td colspan="5" class="mut">none yet${useL?' in this relight':''}</td></tr>`;
   chart(d.series);
   fillCharts(d.fill_series);
 }
@@ -1329,6 +1433,16 @@ tick();setInterval(tick,30000);addEventListener('resize',()=>{if(D){chart(D.seri
 </script></body></html>"""
 
 
+def page_html() -> str:
+    """PAGE, named for what a combined page shows."""
+    if not COMBINED:
+        return PAGE
+    return (PAGE.replace("<title>Dead Books Live</title>", "<title>Presidential Markets</title>")
+            .replace("<h1>Post-vote dead books</h1>", "<h1>Presidential markets</h1>")
+            .replace("Whole wave", "All presidential").replace("whole wave", "all presidential")
+            .replace("the wave's last 40", "the last 40").replace("the wave\\'s last 40", "the last 40"))
+
+
 # PHONE ACCESS (Jack 2026-11-07: "Allow for accessing dashboard on mobile"): with
 # PVD_WATCH_HOST=0.0.0.0 the page is served on the home network too. A request from
 # another device must carry PVD_WATCH_TOKEN once (?k=<token>); a cookie keeps it.
@@ -1368,7 +1482,7 @@ class Handler(__import__("http.server").server.BaseHTTPRequestHandler):
                                    "next": _state["next"]}).encode()
             ctype = "application/json"
         else:
-            body, ctype = PAGE.encode(), "text/html; charset=utf-8"
+            body, ctype = page_html().encode(), "text/html; charset=utf-8"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")

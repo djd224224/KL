@@ -1228,6 +1228,8 @@ def cmd_report(a) -> int:
         sizes[int(e.get("size") or 0)] = sizes.get(int(e.get("size") or 0), 0) + 1
     capped = sum(1 for e in live.values() if "cap:" in (e.get("cheap") or ""))
     d = _get(f"http://127.0.0.1:{w['port']}/data")
+    if d and d.get("wave"):     # a page that shows other markets too (pvd_pres_page): this wave's own
+        d = {**d, **d["wave"]}
     summ = {}                   # the email subject's numbers
     L_ = []
     p = L_.append
