@@ -30,8 +30,8 @@ appeared at ~$2,600/day of pool and nothing surfaced them).
 SCHEDULED FOLD (Jack 2026-08-22 "isnt there a daily sweeper? fold into
 that"): imm_earnings_overrides.py (the 6:45a/12:45p/4:45p ET task) calls
 delta_for_email() each run — NEW findings versus feed_audit_state.json become
-ACTION lines in that task's email; a one-line current-state summary rides the
-run-summary file into the 7:20 combined email. The state file holds the
+ACTION lines in that task's email; a one-line current-state summary goes in
+its run summary (overrides_last_runs.json). The state file holds the
 CURRENT finding sets, so a fixed item drops out and a regression re-pings;
 not-allowed families ping once when they first cross NEW_FAMILY_MIN_DPD.
 
@@ -46,10 +46,17 @@ quoting them again 90 s after the programs came back (12/07 18:02Z). A
 family whose rewards really end still pings, 72 h late against the 16 days
 the Aug-4 class went unseen.
 
+A FINDING THAT NEEDS NO ANSWER IS A NOTE, NOT AN ASK (2026-12-30, Jack: "Yes",
+to "Should I fix the alert?"). That morning's ACTION email named 11 families and
+none needed him: two were due back that afternoon, seven had paid us under $1 a
+day, two his own rules keep out. NOTED, NOT ASKED below has the three rules and
+their off switches.
+
 Usage:  python imm_feed_audit.py           # full report to stdout
 Output: one line per excluded-but-paying event; silence below the header means
         nothing is being missed.
 """
+import csv
 import json
 import os
 import sys
@@ -70,6 +77,12 @@ NEW_FAMILY_MIN_DPD = float(os.environ.get("IMM_AUDIT_NEW_FAMILY_MIN_DPD", "300")
 # (Sunday 05:00Z to Tuesday 18:00Z), which the 3x-a-day runs see as 54 h.
 # 0 = ping on the first run that sees it gone (the old rule).
 ABSENT_ALARM_H = float(os.environ.get("IMM_AUDIT_ABSENT_ALARM_H", "72"))
+# An enrolled family that LEFT the feed is asked about only if Kalshi credited it
+# this much a day over the last PAID_DAYS days (NOTED, NOT ASKED). 0 = ask about
+# every one. A ledger whose newest credit is over PAID_STALE_D days old says nothing.
+MIN_PAID_DPD = float(os.environ.get("IMM_AUDIT_MIN_PAID_DPD", "1"))
+PAID_DAYS = 30
+PAID_STALE_D = 3
 
 
 def fetch_active_programs(client) -> dict:
@@ -99,6 +112,73 @@ def _dollars_per_day(p) -> float:
     return (p.get("period_reward") or 0) / 10000.0 / days
 
 
+def fetch_upcoming_programs(client) -> list:
+    """The raw rows of every UPCOMING incentive program."""
+    rows, cursor = [], None
+    while True:
+        params = {"status": "upcoming", "limit": 1000}
+        if cursor:
+            params["cursor"] = cursor
+        resp = client.get("/incentive_programs", params=params) or {}
+        rows += resp.get("incentive_programs") or []
+        cursor = resp.get("next_cursor")
+        if not cursor:
+            return rows
+
+
+def launcher_blocks() -> tuple:
+    """The prefixes the launcher's IMM_BLOCKLIST adds. The overrides task runs on code
+    defaults, so bot._blocked does not know them here. () when they cannot be read."""
+    try:
+        import imm_launcher_env
+        raw = imm_launcher_env.launcher_env().get("IMM_BLOCKLIST") or ""
+    except Exception as e:               # noqa: BLE001 -- the audit runs without them
+        imm.log(f"! feed audit: the launcher's IMM_BLOCKLIST was not read "
+                f"({type(e).__name__}: {str(e)[:120]})")
+        return ()
+    return tuple(p.strip() for p in raw.split(",") if p.strip())
+
+
+def block_reason(t: str) -> str:
+    """Which block stops `t`, in _blocked's order (imm_why.py's words too)."""
+    s = imm.series_of(t)
+    if t in getattr(imm, "ENS_SKIP_MARKETS", ()):
+        return "an election-night session skips it"
+    if imm.earnings_date_series(s):
+        return "a company's earnings date: never quoted, nights included (Jack 2026-12-26)"
+    if any(t.startswith(p) for p in imm.SERIES_BLOCKLIST_PREFIXES):
+        p = next(p for p in imm.SERIES_BLOCKLIST_PREFIXES if t.startswith(p))
+        return f"blocklisted by prefix {p}"
+    if imm.series_pattern_blocked(s):
+        p = next((p.pattern for p in imm.SERIES_BLOCK_PATTERNS if p.fullmatch(s)), "")
+        return f"blocklisted by the series pattern {p}" if p else "blocklisted by a series pattern"
+    if imm.event_pattern_blocked(t):
+        return "blocklisted by an event pattern"
+    if imm.company_kpi_series(s):
+        return "a company KPI series (blocked)"
+    if imm.ca_family_blocked(s):
+        return "a Carbon Arc family block"
+    if s in imm.FREEZE_SERIES:
+        return "frozen (FREEZE_SERIES)"
+    return "blocked (an ended pilot, or a strike-suffix block)"
+
+
+def rule_out(bot, t: str, launcher=()) -> str:
+    """The standing rule that keeps market `t` out, in words: a block, or the info-risk
+    hold. "" = no rule names it; it is only not enrolled."""
+    p = next((p for p in launcher if t.startswith(p)), None)
+    if p:
+        return f"blocklisted by the launcher's prefix {p}"
+    if bot._blocked(t):
+        return block_reason(t)
+    series = imm.series_of(t)
+    held = imm.info_risk_held(series)
+    if held is not None and not imm.info_risk_hand_listed(series):
+        return ("held by the info-risk screen: "
+                + str(held.get("why") or held.get("kind") or "one person or office decides it"))
+    return ""
+
+
 def run_audit(client=None, progs=None) -> dict:
     """Collect every check without printing. Returns:
       n_programs      int
@@ -107,6 +187,8 @@ def run_audit(client=None, progs=None) -> dict:
       unearnable      set[str]        (series whose EVERY live event is UNEARNABLE)
       absent          [str]           (enrolled close-anchored, not blocked, no programs)
       not_allowed     {series: $/day} (every not-allowed series, unfiltered)
+      ruled_out       {series: rule}  (the not-allowed ones a standing rule keeps
+                                      out of every market they pay on, rule_out)
     """
     now = datetime.now(timezone.utc)
     if progs is None:
@@ -281,21 +363,31 @@ def run_audit(client=None, progs=None) -> dict:
     prog_series = {imm.series_of(t) for t in progs}
     # A blocked family losing its programs is no miss (2026-10-11: the
     # OpenRouter share family, blocklisted since 10/09, kept pinging).
+    launcher = launcher_blocks()
     absent = sorted(s for s, ov in imm.SERIES_OVERRIDES.items()
                     if ov.cutoff_from_close_min is not None
                     and s not in prog_series
+                    and not f"{s}-99DEC31-X".startswith(launcher)
                     and not bot._blocked(f"{s}-99DEC31-X"))
 
     # NOT-ALLOWED families by pool $/day — deliberate exclusions, listed so a
     # NEW paying family is visible the day Kalshi lights it up.
     not_allowed = defaultdict(float)
+    ruled_out, unruled = {}, set()
     for t, p in progs.items():
         if not bot._allowed(t):
-            not_allowed[imm.series_of(t)] += _dollars_per_day(p)
+            series = imm.series_of(t)
+            not_allowed[series] += _dollars_per_day(p)
+            why = rule_out(bot, t, launcher)
+            if why:
+                ruled_out.setdefault(series, why)
+            else:
+                unruled.add(series)         # one market no rule names: still a question
 
     return {"n_programs": len(progs), "cap_warning": cap_warning,
             "miss_lines": miss_lines, "unearnable": unearnable,
-            "absent": absent, "not_allowed": dict(not_allowed)}
+            "absent": absent, "not_allowed": dict(not_allowed),
+            "ruled_out": {s: w for s, w in ruled_out.items() if s not in unruled}}
 
 
 def render(a: dict) -> list:
@@ -371,18 +463,78 @@ def standing_stops(series) -> dict:
             if s in series and isinstance(f, dict) and f.get("decision") and f.get("line")}
 
 
+# NOTED, NOT ASKED (Jack 2026-12-30: "Yes", to "Should I fix the alert? These would move to
+# the info lines instead of ACTION: families with a new pool already scheduled; families your
+# rules already block; families that paid us under $1/day over the past 30 days"). Each is
+# named once as a note (delta_for_email's found["quiet"], which the next ACTION email carries):
+#   * an enrolled family gone from the feed whose next pool Kalshi has already listed. It is
+#     not marked as pinged, so it still asks if that pool never comes.
+#     IMM_AUDIT_SCHEDULED_NOT_ASKED=0 asks about it again;
+#   * an enrolled family gone from the feed that paid us under MIN_PAID_DPD a day, by Kalshi's
+#     own credits. One that has never paid us is only ever a note. IMM_AUDIT_MIN_PAID_DPD=0;
+#   * a new paying family that a block or the info-risk screen keeps out of every market it
+#     pays on, with the rule named, so a pattern that catches the wrong family shows.
+#     IMM_AUDIT_RULED_NOT_ASKED=0.
+# A read that fails (the upcoming list, the credits) asks as before.
+def scheduled_pools(client, series, now) -> dict:
+    """{series: (start, $/day)}: the next pool Kalshi has listed for each of `series`."""
+    series = set(series or [])
+    if (not series or client is None
+            or os.environ.get("IMM_AUDIT_SCHEDULED_NOT_ASKED", "1").strip() == "0"):
+        return {}
+    try:
+        up = imm.IncentiveMarketMaker.upcoming_by_market(fetch_upcoming_programs(client), now)
+    except Exception as e:               # noqa: BLE001 -- the audit asks as before
+        imm.log(f"! feed audit: the upcoming programs were not read ({type(e).__name__}: "
+                f"{str(e)[:120]}); asking about {len(series)} absent "
+                f"famil{'y' if len(series) == 1 else 'ies'} as before")
+        return {}
+    out = {}
+    for t, p in up.items():
+        s = imm.series_of(t)
+        if s in series:
+            start, dpd = out.get(s, (p["start"], 0.0))
+            out[s] = (min(start, p["start"]), dpd + p["dollars_per_day"])
+    return out
+
+
+def paid_lately(now, path=None):
+    """{series: $} Kalshi credited us over the last PAID_DAYS days (reward_credits.csv, pulled
+    daily at 07:50 ET). None when it is missing, unreadable or over PAID_STALE_D days behind."""
+    path = path or os.path.join(imm.STATUS_DIR, "reward_credits.csv")
+    today = now.astimezone(imm.ET).date()
+    since = (today - timedelta(days=PAID_DAYS)).isoformat()
+    newest, out = "", defaultdict(float)
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                day = r["credit_date"]
+                newest = max(newest, day)
+                if day > since:
+                    out[imm.series_of(r["event_ticker"])] += float(r["amount"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        imm.log(f"! feed audit: the credits were not read ({type(e).__name__}: {str(e)[:120]}); "
+                f"asking as before")
+        return None
+    if newest < (today - timedelta(days=PAID_STALE_D)).isoformat():
+        imm.log(f"! feed audit: the newest credit is {newest or 'none'}; asking as before")
+        return None
+    return dict(out)
+
+
 def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
                     save_state=True, found=None, now=None):
     """(action_lines, info_lines) for the sweeper task's email machinery:
     action = findings NEW since the saved state (needs Jack), info = one-line
-    current state for the 7:20 combined email. State stores the CURRENT sets,
+    current state for the run summary. State stores the CURRENT sets,
     so fixes drop out and regressions re-ping; a --dry caller passes
     save_state=False so it doesn't consume the new-ness edge.
 
     `found` (a dict, 2026-12-09) gets the NEW findings themselves --
     "unearnable" and "absent" series, "families" as (series, $/day) -- for
     the email's subject: it counted the action LINES ("audit 7 new" for four
-    findings) and named none.
+    findings) and named none. "quiet" (2026-12-30), only when there are any:
+    what this run noted and did not ask about, in words (NOTED, NOT ASKED).
 
     An absent family is NEW only once it has been out ABSENT_ALARM_H hours
     (_absent_hold, 2026-12-13): Kalshi pauses some families every weekend."""
@@ -397,6 +549,17 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
     new_unearn = sorted(a["unearnable"] - set(st.get("unearnable", [])))
     absent_since, new_absent, absent_pinged = _absent_hold(a["absent"], st, now)
     waiting = [s for s in a["absent"] if s not in absent_pinged]
+    # NOTED, NOT ASKED: a pool already listed, then a family that hardly paid
+    pools = scheduled_pools(client, new_absent, now)
+    absent_pinged -= set(pools)                 # it asks if the pool never comes
+    new_absent = [s for s in new_absent if s not in pools]
+    paid = paid_lately(now) if new_absent and MIN_PAID_DPD > 0 else None
+    small = [s for s in new_absent
+             if paid is not None and paid.get(s, 0.0) < MIN_PAID_DPD * PAID_DAYS]
+    new_absent = [s for s in new_absent if s not in small]
+    pool_starts = {s: start.isoformat() for s, (start, _d) in pools.items()}
+    noted = st.get("absent_scheduled") or {}
+    new_pools = sorted(s for s in pools if noted.get(s) != pool_starts[s])     # once per start
     over = {s: d for s, d in a["not_allowed"].items()
             if d >= NEW_FAMILY_MIN_DPD}
     new_fams = sorted(set(over) - set(st.get("not_allowed", [])),
@@ -404,6 +567,10 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
     stops = standing_stops(new_fams)
     stopped = [s for s in new_fams if s in stops]          # named once below, never asked
     new_fams = [s for s in new_fams if s not in stops]
+    rules = ({} if os.environ.get("IMM_AUDIT_RULED_NOT_ASKED", "1").strip() == "0"
+             else a.get("ruled_out") or {})
+    ruled = [s for s in new_fams if s in rules]
+    new_fams = [s for s in new_fams if s not in rules]
 
     if isinstance(found, dict):
         found.update(unearnable=list(new_unearn), absent=list(new_absent),
@@ -448,12 +615,30 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
             + (f" (top: {max(over, key=over.get)} "
                f"${over[max(over, key=over.get)]:,.0f}/day)" if over else "")]
 
+    def cut(words):
+        return words if len(words) <= STOP_LINE_CHARS else words[:STOP_LINE_CHARS - 3] + "..."
+
+    quiet = []
+    if new_pools:
+        quiet.append("feed-audit: out of the feed with the next pool already listed, so not "
+                     "asked: "
+                     + "; ".join(f"{s} back {pools[s][0].astimezone(imm.ET):%m/%d %H:%M} ET "
+                                 f"(${pools[s][1]:,.0f}/day pool)" for s in new_pools))
+    if small:
+        quiet.append(f"feed-audit: programs left the feed {ABSENT_ALARM_H:.0f} h+ ago, under "
+                     f"${MIN_PAID_DPD:g}/day paid to us over {PAID_DAYS} days, so not asked: "
+                     + "; ".join(f"{s} ${paid.get(s, 0.0):,.2f} in all" for s in small))
+    if ruled:
+        quiet.append("feed-audit: newly paying and kept out by your rules, so not asked: "
+                     + "; ".join(f"{s} ${over[s]:,.0f}/day pool -- {cut(rules[s])}"
+                                 for s in ruled))
     if stopped:
-        info.append("feed-audit: newly paying and already stopped by you, so not asked: "
-                    + "; ".join(f"{s} ${over[s]:,.0f}/day pool -- DON'T QUOTE: "
-                                + (stops[s] if len(stops[s]) <= STOP_LINE_CHARS
-                                   else stops[s][:STOP_LINE_CHARS - 3] + "...")
-                                for s in stopped))
+        quiet.append("feed-audit: newly paying and already stopped by you, so not asked: "
+                     + "; ".join(f"{s} ${over[s]:,.0f}/day pool -- DON'T QUOTE: {cut(stops[s])}"
+                                 for s in stopped))
+    info += quiet
+    if quiet and isinstance(found, dict):
+        found["quiet"] = list(quiet)
 
     if save_state:
         try:
@@ -464,6 +649,7 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
                            "absent_since": {s: absent_since[s].strftime("%Y-%m-%dT%H:%M:%SZ")
                                             for s in a["absent"]},
                            "absent_pinged": sorted(absent_pinged),
+                           "absent_scheduled": pool_starts,
                            "not_allowed": sorted(over)}, f, indent=1)
         except OSError as e:
             info.append(f"feed-audit: state save FAILED ({e}) — "

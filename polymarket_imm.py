@@ -2242,7 +2242,7 @@ class PolymarketIMM:
         elif self.live:
             self.sync_account()
         if self.fairs:
-            self.fairs.tick(self._own_all if self.live else dict)
+            self.fairs.tick(self._own_all if self.live else dict, list(self.selected))
         self.maybe_refresh(now_dt)
         if self.feed:
             self.feed.set_markets(self.selected)

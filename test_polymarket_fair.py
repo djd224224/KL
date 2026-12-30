@@ -5,6 +5,7 @@ imm_test_sandbox.install()
 import json
 import os
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -399,6 +400,105 @@ class _Book(unittest.TestCase):
             "out": {f"skistc-aspen-{self.day}": "snow or rain now"}})
 
 
+class TestEachPass(_Book):
+    """What we quote is read at every pass, the rest every TWIN_S."""
+    DEM, REP = "ewc-usp-party-2028-11-07-dem", "ewc-usp-party-2028-11-07-rep"
+
+    def setUp(self):
+        super().setUp()
+        closed = mock.patch.object(pf, "kalshi_closed", return_value=False)
+        closed.start()
+        self.addCleanup(closed.stop)
+        self.markets.append(kalshi("KXPRESPARTY-2028-R", 0.44, 0.45))
+        self.asked, self.hold, self.fail = [], None, False
+
+        def get(path, params):
+            self.asked.append(params)
+            if self.hold:
+                self.hold.wait(10)
+            if self.fail:
+                raise RuntimeError("Kalshi is down")
+            return {"markets": self.markets}
+        self.book._kalshi = get
+        self.book.set_markets({self.DEM: "", self.REP: ""})
+        self.tick()                                             # nothing quoted yet: the full read alone
+        self.assertEqual([list(p) for p in self.asked], [["event_ticker", "limit"]])
+        self.asked.clear()
+
+    def tick(self, *quoted):
+        self.book.tick(dict, quoted)
+        self.book._twin_thread.join(10)
+
+    def prices(self):
+        return [round(self.book._twin[s].p, 4) if s in self.book._twin else None for s in (self.DEM, self.REP)]
+
+    def test_the_pass_that_reads_quotes_on_the_answer(self):
+        rep = self.book._twin[self.REP]
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.56, 0.57), kalshi("KXPRESPARTY-2028-R", 0.43, 0.44)]
+        self.book.tick(dict, [self.DEM, self.ski, "cbbc-duke-unc"])
+        self.assertEqual(self.prices(), [0.565, 0.445])         # there when tick returns; the other waits its turn
+        self.assertIs(self.book._twin[self.REP], rep)
+        self.assertEqual(self.asked, [{"tickers": "KXPRESPARTY-2028-D", "limit": 1000}])
+        self.assertEqual(self.book.get(self.DEM).ticker, "KXPRESPARTY-2028-D")
+        said = self.book.summary()["each_pass"]
+        self.assertEqual((said["on"], said["late"], said["read_at"]), (True, 0, self.book._twin[self.DEM].ts))
+        self.book._twin_at -= pf.TWIN_S
+        self.tick(self.DEM)                                     # a minute is up: both reads
+        self.assertEqual([list(p)[0] for p in self.asked], ["tickers", "tickers", "event_ticker"])
+        self.assertEqual(self.prices(), [0.565, 0.435])
+
+    def test_a_book_that_opens_up_goes_and_comes_back(self):
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.50, 0.60)]
+        self.tick(self.DEM)
+        self.assertEqual((self.prices(), self.book.why(self.DEM)), ([None, 0.445], "Kalshi: wide book"))
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.55, 0.56)]
+        self.tick(self.DEM)
+        self.assertEqual((self.prices(), self.book.why(self.DEM)), ([0.555, 0.445], ""))
+
+    def test_a_failed_or_partial_read_changes_nothing(self):
+        was = dict(self.book._twin)
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-R", 0.44, 0.45)]
+        self.tick(self.DEM)
+        self.fail = True
+        self.tick(self.DEM, self.REP)
+        self.assertEqual((len(self.asked), self.book._twin, self.book._twin_why), (2, was, {}))
+        self.assertIsNone(self.book.summary()["each_pass"]["read_at"])
+
+    def test_a_read_that_hangs_holds_no_pass(self):
+        self.hold = threading.Event()
+        with mock.patch.object(pf, "QUOTED_WAIT_S", 0.05):
+            self.book.tick(dict, [self.DEM])
+            self.book.tick(dict, [self.DEM])                    # still out: not asked again, not waited for
+        self.assertEqual((len(self.asked), self.book._late), (1, 1))
+        self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.56, 0.57)]
+        self.hold.set()
+        self.book._twin_thread.join(10)
+        self.assertEqual(self.prices(), [0.565, 0.445])         # late is still an answer
+
+    def test_the_switches(self):
+        off = os.path.join(self.root, pf.EACH_PASS_OFF)
+        open(off, "w").close()
+        self.tick(self.DEM)
+        self.assertEqual((self.asked, self.book.summary()["each_pass"]["on"]), ([], False))
+        os.remove(off)
+        pf.kalshi_closed.return_value = True
+        self.tick(self.DEM)
+        self.assertEqual(self.asked, [])
+        pf.kalshi_closed.return_value = False
+        self.tick(self.DEM)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_more_than_one_read_holds(self):
+        some = {f"s{i}": f"K-{i:03d}" for i in range(150)}
+        asked = []
+
+        def get(path, params):
+            asked.append(params["tickers"].split(","))
+            return {"markets": [kalshi(t, 0.40, 0.42) for t in asked[-1]]}
+        fairs, why = pf.known_fairs(some, 5.0, get)
+        self.assertEqual(([len(x) for x in asked], len(fairs), why), ([100, 50], 150, {}))
+
+
 class TestFairBook(_Book):
     def test_twins(self):
         dem = "ewc-usp-party-2028-11-07-dem"
@@ -437,9 +537,27 @@ class TestFairBook(_Book):
         self.book.refresh_twins()
         self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.57, 0.58)]
         self.book.refresh_twins()
-        self.book._mids[dem] = (0.30, self.book._mids[dem][1] - pf.TWIN_MAX_AGE_S - 1)
+        self.book._mids[dem] = [(0.30, self.book._mids[dem][-1][1] - pf.TWIN_MAX_AGE_S - 1)]
         self.book.refresh_twins()
         self.assertEqual(self.book._jump, {})
+
+    def test_a_jump_in_small_steps(self):
+        slug = "ewc-usp-party-2028-11-07-dem"
+
+        def jumps(*reads):
+            self.book._mids, self.book._jump, self.logs[:] = {}, {}, []
+            for t, p in reads:
+                self.book._take({slug: pf.Fair(p, 0.03, "twin", "E", t, 0.0, "T")}, {}, t)
+            return len(self.logs), self.book._jump.get("E")
+        self.assertEqual(jumps((1000, 0.50), (1020, 0.51), (1040, 0.52), (1060, 0.53)), (1, 1060 + pf.JUMP_PAUSE_S))
+        self.assertEqual(jumps((1000, 0.50), (1020, 0.52), (1040, 0.51), (1060, 0.52)), (0, None))
+        self.assertEqual(jumps((1000, 0.50), (1040, 0.51), (1080, 0.52), (1120, 0.53)), (0, None))   # over two minutes
+        self.assertEqual(jumps((1000, 0.50), (1080, 0.53)), (1, 1080 + pf.JUMP_PAUSE_S))             # two full reads
+        self.assertEqual(jumps((1000, 0.50), (1290, 0.53)), (1, 1290 + pf.JUMP_PAUSE_S))             # reads failed between
+        self.assertEqual(jumps((1000, 0.50), (1301, 0.53)), (0, None))
+        # where it lands is the new start: one pause, one line
+        self.assertEqual(jumps((1000, 0.50), (1020, 0.54), (1040, 0.54), (1060, 0.55)), (1, 1020 + pf.JUMP_PAUSE_S))
+        self.assertEqual(jumps((1000, 0.50), (1020, 0.54), (1040, 0.51)), (2, 1040 + pf.JUMP_PAUSE_S))
 
     def test_a_stop_takes_the_fair_away(self):
         class Stops:
@@ -477,6 +595,7 @@ class TestFairBook(_Book):
         self.assertEqual(self.book.why(aspen), "snow or rain now")
         self.assertEqual(self.book.summary(), {
             "with_fair": {"ski": 1}, "without": {"ski: snow or rain now": 1},
+            "each_pass": {"on": True, "read_at": None, "late": 0},
             "new_events": {"events": 0, "markets": 0, "off": False, "looked_at": None}})
 
     def test_a_stopped_source_goes_quiet(self):

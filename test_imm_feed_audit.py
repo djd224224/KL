@@ -234,6 +234,193 @@ class TestAbsentWaitsBeforeItPings(unittest.TestCase):
                       inf[0])
 
 
+class TestNotedNotAsked(unittest.TestCase):
+    """2026-12-30 (Jack: "Yes", to "Should I fix the alert?"): the 6:45 ACTION email named 11
+    families and none needed him -- two due back at 13:01 ET, seven that had paid under $1 a day,
+    two his own rules keep out. Each kind is a note, named once."""
+
+    NOW = datetime(2026, 12, 30, 11, 45, tzinfo=timezone.utc)
+    POOL = datetime(2026, 12, 30, 18, 1, 28, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.state = os.path.join(self.tmp, "feed_audit_state.json")
+        self.absent, self.fams, self.ruled = [], {}, {}
+        self.rows, self.reads = [], []
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(fa.imm, "log", lambda *a, **k: None),
+                  mock.patch("imm_ideas.stop_facts", lambda reasons, live=None: ({}, {}))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def gone(self, *series):
+        """`series` left the feed 72 h before NOW, none pinged yet."""
+        self.absent = list(series)
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"unearnable": [], "absent": list(series),
+                       "absent_since": {s: "2026-12-27T11:45:00Z" for s in series},
+                       "absent_pinged": [], "not_allowed": []}, f)
+
+    def pool(self, series, n=9, start=None, kind="liquidity"):
+        """`n` markets of `series`, $20 each over two days: $10 a day a market."""
+        return [dict(_prog(start or self.POOL, days=2.0), market_ticker=f"{series}-02JAN27-T{i}",
+                     incentive_type=kind, period_reward=200000) for i in range(n)]
+
+    def ledger(self, *rows):
+        with open(os.path.join(self.tmp, "reward_credits.csv"), "w", encoding="utf-8") as f:
+            f.write("credit_date,event_ticker,amount,kind\n")
+            f.writelines(f"{d},{e},{a},Liquidity\n" for d, e, a in rows)
+
+    def get(self, path, params=None):
+        self.reads.append((path, params["status"]))
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return {"incentive_programs": self.rows}
+
+    def run_once(self, hours=0.0, **kw):
+        """One sweeper run `hours` after NOW: (action lines, `found`, the notes)."""
+        audit = {"unearnable": set(), "absent": list(self.absent), "miss_lines": [],
+                 "not_allowed": dict(self.fams), "ruled_out": dict(self.ruled)}
+        found = {}
+        with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: audit):
+            act, inf = fa.delta_for_email(state_path=self.state, client=mock.Mock(get=self.get),
+                                          found=found, now=self.NOW + timedelta(hours=hours), **kw)
+        self.assertEqual(inf[1:], found.get("quiet", []))       # the notes ride the info lines
+        return act, found, found.get("quiet", [])
+
+    def asked(self, **kw):
+        """The absent families a run that saves nothing asks about."""
+        return self.run_once(save_state=False, **kw)[1]["absent"]
+
+    # ---- a pool already listed
+    def test_a_listed_pool_is_noted_once_with_when_it_is_back(self):
+        self.gone("KXGOOGVSPEND")
+        self.rows = self.pool("KXGOOGVSPEND") + self.pool("KXOTHER")
+        act, found, quiet = self.run_once()
+        self.assertEqual((act, found["absent"]), ([], []))
+        self.assertEqual(quiet, ["feed-audit: out of the feed with the next pool already listed, so "
+                                 "not asked: KXGOOGVSPEND back 12/30 13:01 ET ($90/day pool)"])
+        self.assertEqual(self.reads, [("/incentive_programs", "upcoming")])
+        act, found, quiet = self.run_once(6)
+        self.assertEqual((act, found["absent"], quiet), ([], [], []))
+
+    def test_a_pool_that_never_comes_still_asks(self):
+        self.gone("KXGOOGVSPEND")
+        self.rows = self.pool("KXGOOGVSPEND")
+        self.run_once()
+        with open(self.state, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["absent_pinged"], [])
+        self.rows = []
+        act, found, _quiet = self.run_once(10)
+        self.assertEqual(found["absent"], ["KXGOOGVSPEND"])
+        self.assertTrue(any("LEFT the feed" in ln for ln in act))
+
+    def test_a_moved_start_is_noted_again(self):
+        self.gone("KXGOOGVSPEND")
+        self.rows = self.pool("KXGOOGVSPEND")
+        self.run_once()
+        self.rows = self.pool("KXGOOGVSPEND", start=self.POOL + timedelta(days=1))
+        self.assertIn("back 12/31 13:01 ET", self.run_once(6)[2][0])
+
+    def test_a_volume_program_a_failed_read_or_the_switch_asks(self):
+        self.gone("KXGOOGVSPEND")
+        for rows, env in ((self.pool("KXGOOGVSPEND", kind="volume"), {}), (OSError("503"), {}),
+                          (self.pool("KXGOOGVSPEND"), {"IMM_AUDIT_SCHEDULED_NOT_ASKED": "0"})):
+            self.rows = rows
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(self.asked(), ["KXGOOGVSPEND"])
+
+    def test_nothing_is_read_while_no_family_is_due(self):
+        self.gone("KXGOOGVSPEND")
+        self.run_once(-1)                                       # 71 h out
+        self.assertEqual(self.reads, [])
+
+    # ---- hardly paid
+    def test_a_family_under_a_dollar_a_day_is_noted_and_an_earner_asks(self):
+        self.gone("KXBIGGESTQUAKEMONTH", "KXEARNER", "KXPARKCSNOW")
+        self.ledger(("2026-12-30", "KXEARNER-26DEC29", 30.0),
+                    ("2026-12-01", "KXBIGGESTQUAKEMONTH-26DEC", 16.59),
+                    ("2026-11-30", "KXBIGGESTQUAKEMONTH-26NOV", 900.0))        # past the 30 days
+        act, found, quiet = self.run_once()
+        self.assertEqual(found["absent"], ["KXEARNER"])
+        self.assertIn("KXEARNER", "\n".join(act))
+        self.assertNotIn("KXPARKCSNOW", "\n".join(act))
+        self.assertEqual(quiet, ["feed-audit: programs left the feed 72 h+ ago, under $1/day paid to "
+                                 "us over 30 days, so not asked: KXBIGGESTQUAKEMONTH $16.59 in all; "
+                                 "KXPARKCSNOW $0.00 in all"])
+        act, found, quiet = self.run_once(6)                    # each named once
+        self.assertEqual((act, found["absent"], quiet), ([], [], []))
+
+    def test_no_ledger_an_old_one_a_torn_one_or_the_switch_asks(self):
+        self.gone("KXPARKCSNOW")
+        self.assertEqual(self.asked(), ["KXPARKCSNOW"])                        # no file
+        self.ledger(("2026-12-26", "KXEARNER-1", 5.0))                         # 4 days behind
+        self.assertEqual(self.asked(), ["KXPARKCSNOW"])
+        self.ledger(("2026-12-30", "KXEARNER-1", "torn"))
+        self.assertEqual(self.asked(), ["KXPARKCSNOW"])
+        self.ledger(("2026-12-27", "KXEARNER-1", 5.0))                         # 3 days: read
+        self.assertEqual(self.asked(), [])
+        with mock.patch.object(fa, "MIN_PAID_DPD", 0.0):
+            self.assertEqual(self.asked(), ["KXPARKCSNOW"])
+
+    # ---- kept out by a rule
+    def test_a_family_a_rule_keeps_out_is_noted_once_with_the_rule(self):
+        self.fams = {"KXTRUMPENDORSEMENTS": 304.0, "KXNEW": 638.0}
+        self.ruled = {"KXTRUMPENDORSEMENTS": "blocklisted by the series pattern KX.*ENDORSE.*"}
+        act, found, quiet = self.run_once()
+        self.assertEqual(found["families"], [("KXNEW", 638.0)])
+        self.assertNotIn("KXTRUMPENDORSEMENTS", "\n".join(act))
+        self.assertEqual(quiet, ["feed-audit: newly paying and kept out by your rules, so not asked: "
+                                 "KXTRUMPENDORSEMENTS $304/day pool -- blocklisted by the series "
+                                 "pattern KX.*ENDORSE.*"])
+        self.assertEqual(self.run_once(6)[2], [])
+
+    def test_the_rules_switch_asks(self):
+        self.fams = {"KXTRUMPENDORSEMENTS": 304.0}
+        self.ruled = {"KXTRUMPENDORSEMENTS": "blocklisted"}
+        with mock.patch.dict(os.environ, {"IMM_AUDIT_RULED_NOT_ASKED": "0"}):
+            _act, found, quiet = self.run_once()
+        self.assertEqual((found["families"], quiet), ([("KXTRUMPENDORSEMENTS", 304.0)], []))
+
+
+class TestRuledOut(unittest.TestCase):
+    """run_audit's "ruled_out": the not-allowed families a block or the info-risk screen keeps
+    out of every market they pay on (2026-12-30)."""
+
+    def audit(self, *tickers):
+        prog = _prog(datetime.now(timezone.utc) - timedelta(hours=1))
+        with mock.patch.object(imm, "EventStartResolver", _NoResolver):
+            return fa.run_audit(progs={t: prog for t in tickers})
+
+    def test_a_block_and_an_info_risk_hold_are_named_and_a_plain_new_family_is_not(self):
+        held = {"KXZZHELD": {"verdict": "hold", "why": "a pick for a post"}}
+        with mock.patch.object(imm, "load_info_risk", lambda *a, **k: 0), \
+                mock.patch.dict(imm.INFO_RISK_HELD, held):
+            a = self.audit("KXTRUMPENDORSEMENTS-27JAN03-T5", "KXZZHELD-27-A", "KXZZPLAIN-27-A")
+        self.assertEqual(set(a["not_allowed"]), {"KXTRUMPENDORSEMENTS", "KXZZHELD", "KXZZPLAIN"})
+        self.assertEqual(set(a["ruled_out"]), {"KXTRUMPENDORSEMENTS", "KXZZHELD"})
+        self.assertRegex(a["ruled_out"]["KXTRUMPENDORSEMENTS"],
+                         "^blocklisted by the series pattern .*ENDORSE")
+        self.assertEqual(a["ruled_out"]["KXZZHELD"],
+                         "held by the info-risk screen: a pick for a post")
+
+    def test_one_market_no_rule_names_keeps_the_family_a_question(self):
+        with mock.patch.object(imm, "ENS_SKIP_MARKETS", {"KXZZPLAIN-27-A"}):
+            self.assertIn("KXZZPLAIN", self.audit("KXZZPLAIN-27-A")["ruled_out"])
+            self.assertNotIn("KXZZPLAIN",
+                             self.audit("KXZZPLAIN-27-A", "KXZZPLAIN-27-B")["ruled_out"])
+
+    def test_the_launchers_own_blocklist_counts(self):
+        import imm_launcher_env
+        with mock.patch.object(imm_launcher_env, "launcher_env",
+                               lambda *a, **k: {"IMM_BLOCKLIST": "KXZZ, KXYY"}):
+            self.assertEqual(self.audit("KXZZPLAIN-27-A")["ruled_out"],
+                             {"KXZZPLAIN": "blocklisted by the launcher's prefix KXZZ"})
+        with mock.patch.object(imm_launcher_env, "launcher_env", side_effect=OSError("gone")), \
+                mock.patch.object(fa.imm, "log", lambda *a, **k: None):
+            self.assertEqual(self.audit("KXZZPLAIN-27-A")["ruled_out"], {})
+
+
 class TestUnearnableIsASeriesVerdict(unittest.TestCase):
 
     def _audit(self, progs):

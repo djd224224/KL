@@ -881,6 +881,41 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
                           "      not scored: the scan has not reached it"])
         self.assertTrue(last["tallies"].endswith(", audit 2 new"), last["tallies"])
 
+    def test_what_was_not_asked_about_reaches_the_next_action_email_once(self):
+        # Jack 2026-12-30 ("Yes" to "Should I fix the alert?"): the audit's notes rode the info
+        # lines, which nobody has been sent since the 7:20 email went off on 10/11
+        feed, says = sys.modules["imm_feed_audit"], {}
+
+        def delta(client=None, save_state=True, found=None):
+            found.update(unearnable=[], absent=list(says["absent"]), families=[])
+            if says["quiet"]:
+                found["quiet"] = list(says["quiet"])
+            return ([f"LEFT the feed: {s}" for s in says["absent"]],
+                    ["the state line"] + says["quiet"])
+        feed.delta_for_email = delta
+        says.update(absent=[], quiet=["feed-audit: KXA not asked"])
+        _rc, last = self._run()
+        self.assertEqual(self.mails, [])
+        self.assertRegex(last["quiet"][0], r"^\d\d/\d\d \d\d:\d\d ET feed-audit: KXA not asked$")
+        says.update(quiet=[])                                   # a run with nothing to say keeps it
+        self.assertEqual(self._run()[1]["quiet"], last["quiet"])
+        says.update(absent=["KXB"], quiet=["feed-audit: KXC not asked"])
+        _rc, sent = self._run()
+        body = self.mails[0][1]
+        self.assertIn("not asked about, from the runs since your last ACTION email:\n  "
+                      + last["quiet"][0] + "\n", body)
+        self.assertEqual((body.count("KXA not asked"), body.count("KXC not asked")), (1, 1))
+        self.assertEqual(sent["quiet"], [])
+        says.update(quiet=[])
+        self._run()                                             # sent once
+        self.assertEqual(len(self.mails), 2)
+        self.assertNotIn("not asked about", self.mails[1][1])
+
+    def test_unsent_notes_reads_any_record(self):
+        for runs in ([], None, {}, [None], [{"ts": "x"}], [{"quiet": None}]):
+            self.assertEqual(ieo.unsent_notes(runs), [])
+        self.assertEqual(ieo.unsent_notes([{"quiet": ["a"]}, {"quiet": ["b"]}]), ["b"])
+
     def test_action_subject_words(self):
         self.assertEqual(ieo.action_subject(), "")
         self.assertEqual(
