@@ -610,8 +610,8 @@ class _Fairs:
     def refresh(self):
         self.passes += 1
 
-    def tick(self, own=dict):
-        self.own = own()
+    def tick(self, own=dict, quoted=()):
+        self.own, self.quoted = own(), quoted
 
     def summary(self):
         return {"with_fair": {"twin": len(self.p)}, "without": {}}
@@ -692,6 +692,7 @@ class TestFairRun(unittest.TestCase):
         # the fair goes away: so do the orders
         del self.f.p[DEM]
         bot.cycle()
+        self.assertEqual(self.f.quoted, [DEM])                     # what is quoted is read before it is quoted again
         self.assertEqual(bot.orders, {})
 
     def test_the_pool_is_split_over_the_markets_sharing_a_question(self):
