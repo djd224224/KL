@@ -422,6 +422,172 @@ class TestOrders(LiveCase):
         self.assertEqual(self.x.open, {})
 
 
+class TestRestart(LiveCase):
+    """Jack 2026-12-30: "Restarts should leave orders up to maximize quote time, like on kalshi"."""
+
+    def go(self, bot, *between, once=False):
+        """run(), with one of `between` called after each pass and Ctrl-C after the last."""
+        steps = list(between)
+
+        def wait(due, start):
+            if steps:
+                steps.pop(0)()
+            if not steps:
+                raise KeyboardInterrupt
+        with mock.patch.object(bot, "_wait", wait), mock.patch.object(bot, "_watchdog"), \
+                mock.patch.object(bot, "_open_streams"):
+            bot.run(once=once)
+
+    def ask(self, bot):
+        open(os.path.join(bot.dir, pm.RESTART), "w").close()
+
+    def handed(self, slugs=(DEM, REP)):
+        """A bot that was asked to restart after its first pass, and what it left resting."""
+        bot = self.bot(list(slugs))
+        self.go(bot, lambda: self.ask(bot), lambda: self.fail("it should have ended"))
+        return bot, dict(self.x.open)
+
+    def after(self, bot, slugs=(DEM, REP)):
+        return self.bot(list(slugs), root=bot.cfg.status_root, x=self.x)
+
+    def test_the_next_run_quotes_the_same_at_its_first_pass(self):
+        bot, left = self.handed()
+        self.assertEqual((bot.handed_over, bot.cycles, len(left), self.x.cancelled), (True, 2, 4, []))
+        self.assertFalse(os.path.exists(os.path.join(bot.dir, pm.RESTART)))      # what the script waits for
+        again, sent, seen = self.after(bot), len(self.x.bodies), []
+        ranked = mock.Mock(side_effect=again.compute_selection)
+
+        def look():
+            again.write_status()
+            seen.append((set(again.orders), list(again.selected), ranked.call_count, dict(again.trouble)))
+        with mock.patch.object(again, "compute_selection", ranked):
+            self.go(again, look, lambda: again._refresher.join(10))
+        self.assertEqual(seen, [(set(left), list(bot.selected), 0, {})])         # no ranking before the first quotes
+        self.assertEqual((ranked.call_count, len(self.x.bodies), again.kept), (1, sent, 4))
+        self.assertEqual(self.x.open, {})                                        # nobody asked: Ctrl-C cancels
+        with open(os.path.join(again.dir, "status.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["kept"], 4)
+
+    def test_what_moved_meanwhile_is_quoted_anew(self):
+        bot, left = self.handed([DEM])
+        self.x.books[DEM] = book(41, 43)
+        again = self.after(bot, [DEM])
+        self.go(again, lambda: self.assertEqual(sorted(o.price for o in again.orders.values()), [41 * C, 43 * C]))
+        self.assertEqual({i for ids in self.x.cancelled[:-1] for i in ids}, set(left))
+
+    def test_a_fill_while_nobody_ran(self):
+        bot, _ = self.handed([DEM])
+        self.x.fill(DEM, "bid", 50)
+        again = self.after(bot, [DEM])
+
+        def look():
+            self.assertEqual((again.ledger[DEM].pos, again.day_fills, self.sides(again, DEM)), (50.0, 1, {"ask"}))
+            self.assertGreater(again.cooldown[(DEM, "bid")], time.time())
+        self.go(again, look)
+
+    def test_a_pause_goes_on_over_a_restart(self):
+        bot = self.bot([DEM])
+
+        def fill_and_ask():
+            self.x.fill(DEM, "bid", 20)
+            self.ask(bot)
+        self.go(bot, fill_and_ask, lambda: self.fail("it should have ended"))
+        self.assertTrue(bot.handed_over)
+        again = self.after(bot, [DEM])
+        self.go(again, lambda: self.assertEqual((self.sides(again, DEM), again.cooldown), ({"ask"}, bot.cooldown)))
+        for k in pm.PolymarketIMM.HISTORY:
+            self.assertEqual(getattr(bot, k)[DEM], getattr(again, k)[DEM][:len(getattr(bot, k)[DEM])], k)
+
+    def test_a_killed_bots_orders_are_taken_over_too(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        left = set(self.x.open)
+        for o in self.x.open.values():
+            o["createTime"] = iso(time.time() + 5)                               # the exchange's clock is ahead
+        os.remove(os.path.join(bot.dir, "resume.json"))                          # or the code before this rule
+        again = self.after(bot, [DEM])
+        self.go(again, lambda: self.assertEqual((set(again.orders), again.kept, self.x.cancelled), (left, 2, [])))
+
+    def test_a_market_the_ranking_drops_loses_its_orders(self):
+        bot, _ = self.handed()
+        os.remove(os.path.join(bot.dir, "resume.json"))
+        self.x.rows = [r for r in self.x.rows if r["marketSlug"] == DEM]
+        again = self.after(bot, [DEM])
+        self.go(again, lambda: self.assertEqual({o["marketSlug"] for o in self.x.open.values()}, {DEM}))
+
+    def test_a_resume_file_that_is_old_or_strange(self):
+        bot, left = self.handed([DEM])
+        path = os.path.join(bot.dir, "resume.json")
+        with open(path, encoding="utf-8") as f:
+            good = json.load(f)
+        old = {**good, "ts": time.time() - bot.cfg.order_ttl_s - 1}
+        other = json.loads(json.dumps(good))
+        other["picks"][0]["cand"]["new_field"] = 1
+        for name, row, want in (("good", good, True), ("old", old, False), ("other", other, False), ("empty", {}, False),
+                                ("no picks", {**good, "picks": []}, False), ("list", {**good, "picks": 5}, False)):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(row, f)
+            again = self.after(bot, [DEM])
+            self.assertEqual((again._resume(), list(again.selected)), (want, [DEM] if want else []), name)
+        self.go(again, lambda: self.assertEqual(set(again.orders), set(left)))   # ranks first, the orders rest
+
+    def test_when_they_must_not_rest(self):
+        def halt(bot):
+            open(os.path.join(bot.cfg.status_root, "HALT"), "w").close()
+
+        def own_halt(bot):
+            open(os.path.join(bot.dir, "HALT"), "w").close()
+
+        def switch(bot):
+            open(os.path.join(bot.cfg.status_root, "fair-test", pm.CANCEL_ON_RESTART), "w").close()
+
+        def loss(bot):
+            bot.halted_until, bot.day_halted = time.time() + 600, True
+            bot._save_state()
+        for stop in (halt, own_halt, switch, loss):
+            bot, left = self.handed([DEM])                                       # it went down first, then the stop
+            self.assertEqual(len(left), 2)
+            stop(bot)
+            again = self.after(bot, [DEM])
+            with mock.patch.object(again, "cycle"):
+                self.go(again, lambda: self.assertEqual((self.x.open, again.selected), ({}, {}), stop.__name__))
+            bot = self.bot([DEM])                                                # both between two passes
+            with mock.patch.object(pm.time, "sleep"):
+                self.go(bot, lambda: (stop(bot), self.ask(bot)), lambda: self.fail("it should have ended"))
+            self.assertEqual((bot.handed_over, self.x.open), (True, {}), stop.__name__)
+
+    def test_a_pass_that_failed_does_not_hand_over(self):
+        bot = self.bot([DEM])
+        real, fail = bot.cycle, [False, True, False]
+
+        def cycle():
+            if fail.pop(0):
+                raise PolymarketUSError(500, "no", "GET", "/")
+            real()
+        with mock.patch.object(bot, "cycle", cycle):
+            self.go(bot, lambda: self.ask(bot), lambda: self.assertFalse(bot.handed_over), lambda: self.fail("ended"))
+        self.assertEqual((bot.handed_over, fail, len(self.x.open)), (True, [], 2))
+
+    def test_an_old_request_and_a_single_pass(self):
+        bot, _ = self.handed([DEM])
+        self.ask(bot)                                                            # the script gave up, and it was late
+        again = self.after(bot, [DEM])
+        self.go(again, lambda: None, lambda: self.assertFalse(again.handed_over))
+        self.assertEqual((again.handed_over, again.cycles), (False, 2))
+        bot, left = self.handed([DEM])
+        self.go(self.after(bot, [DEM]), once=True)
+        self.assertEqual(set(self.x.cancelled[0]), set(left))                    # --once starts clean, as before
+
+    def test_the_process_ends_at_once_after_a_hand_over(self):
+        cfg = base.cfg(status_root=tempfile.mkdtemp(), name="fair-test", fair_gate=True)
+        for over, want in ((True, [mock.call(0)]), (False, [])):
+            with mock.patch.object(pm, "PolymarketIMM") as made, mock.patch.object(pm.os, "_exit") as gone, \
+                    mock.patch.object(pm, "LOG_DIR", None):
+                made.return_value.handed_over = over
+                self.assertEqual(pm.run_fair_test(cfg, live=False, once=False), 0)
+            self.assertEqual(gone.call_args_list, want)
+
+
 class TestLimits(LiveCase):
     def usd(self, bot):
         return bot.measure()[1]

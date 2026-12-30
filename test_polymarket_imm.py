@@ -595,6 +595,8 @@ FED = "rdc-usfed-fomc-2098-01-27-"
 
 class _Fairs:
     """A FairBook with the answers written in."""
+    stream = None
+
     def __init__(self, p):
         self.p, self.changes, self.titles, self.passes, self.offered = dict(p), 0, {}, 0, []
 
@@ -615,6 +617,12 @@ class _Fairs:
 
     def summary(self):
         return {"with_fair": {"twin": len(self.p)}, "without": {}}
+
+    def dump(self):
+        return {"p": self.p}
+
+    def load(self, was):
+        self.p = was["p"]
 
     def stop(self):
         pass

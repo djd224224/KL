@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -31,6 +32,14 @@ def pair(ticker="KXOSCARACTO-27-A", **kw):
 def kalshi(ticker, bid, ask, size=500, status="active", **kw):
     return {"ticker": ticker, "status": status, "yes_bid_dollars": str(bid), "yes_ask_dollars": str(ask),
             "yes_bid_size_fp": str(size), "yes_ask_size_fp": str(size), **kw}
+
+
+def order_book(row):
+    """The order book behind a row of the market list, as /markets/orderbooks has it."""
+    side = lambda px, qty: [["0.0100", "5.00"], [f"{px:.4f}", qty]]
+    return {"ticker": row["ticker"], "orderbook_fp": {
+        "yes_dollars": side(float(row["yes_bid_dollars"]), row["yes_bid_size_fp"]),
+        "no_dollars": side(1 - float(row["yes_ask_dollars"]), row["yes_ask_size_fp"])}}
 
 
 class TestSlugs(unittest.TestCase):
@@ -410,14 +419,18 @@ class TestEachPass(_Book):
         closed.start()
         self.addCleanup(closed.stop)
         self.markets.append(kalshi("KXPRESPARTY-2028-R", 0.44, 0.45))
-        self.asked, self.hold, self.fail = [], None, False
+        self.asked, self.hold, self.fail = [], None, ""
+        self.books = {}                                         # where an order book is not what the list says
 
         def get(path, params):
             self.asked.append(params)
             if self.hold:
                 self.hold.wait(10)
-            if self.fail:
+            if self.fail and path.endswith(self.fail):
                 raise RuntimeError("Kalshi is down")
+            if path == "/markets/orderbooks":
+                rows = {m["ticker"]: m for m in self.markets}
+                return {"orderbooks": [order_book({**rows, **self.books}[t]) for t in params["tickers"] if t in rows]}
             return {"markets": self.markets}
         self.book._kalshi = get
         self.book.set_markets({self.DEM: "", self.REP: ""})
@@ -438,14 +451,80 @@ class TestEachPass(_Book):
         self.book.tick(dict, [self.DEM, self.ski, "cbbc-duke-unc"])
         self.assertEqual(self.prices(), [0.565, 0.445])         # there when tick returns; the other waits its turn
         self.assertIs(self.book._twin[self.REP], rep)
-        self.assertEqual(self.asked, [{"tickers": "KXPRESPARTY-2028-D", "limit": 1000}])
+        self.assertEqual(self.asked, [{"tickers": "KXPRESPARTY-2028-D", "limit": 1000}, {"tickers": ["KXPRESPARTY-2028-D"]}])
         self.assertEqual(self.book.get(self.DEM).ticker, "KXPRESPARTY-2028-D")
         said = self.book.summary()["each_pass"]
         self.assertEqual((said["on"], said["late"], said["read_at"]), (True, 0, self.book._twin[self.DEM].ts))
         self.book._twin_at -= pf.TWIN_S
         self.tick(self.DEM)                                     # a minute is up: both reads
-        self.assertEqual([list(p)[0] for p in self.asked], ["tickers", "tickers", "event_ticker"])
+        self.assertEqual([list(p)[0] for p in self.asked], ["tickers"] * 4 + ["event_ticker"])
         self.assertEqual(self.prices(), [0.565, 0.435])
+
+    def test_the_order_book_is_the_price_and_the_late_list_leaves_it_alone(self):
+        now = kalshi("KXPRESPARTY-2028-D", 0.56, 0.57)
+        self.books["KXPRESPARTY-2028-D"] = now                  # the list still has 55/56
+        self.book._twin_at -= pf.TWIN_S
+        self.tick(self.DEM)                                     # and is read in full right after
+        self.assertEqual(self.prices(), [0.565, 0.445])
+        self.assertEqual([round(p, 4) for p, _ in self.book._mids[self.DEM]], [0.555, 0.565])
+        now.update(yes_bid_dollars="0.50", yes_ask_dollars="0.60")
+        self.book._twin_at -= pf.TWIN_S
+        self.tick(self.DEM)
+        self.assertEqual((self.prices(), self.book.why(self.DEM)), ([None, 0.445], "Kalshi: wide book"))
+        self.book._read_at[self.DEM] -= pf.LIST_LATE_S          # not quoted for a while: the list will do
+        self.book._twin_at -= pf.TWIN_S
+        self.tick()
+        self.assertEqual((self.prices(), self.book.why(self.DEM)), ([0.555, 0.445], ""))
+
+    def test_a_thin_or_empty_side_of_an_order_book(self):
+        self.assertEqual(pf.touch({0.55: 20.0, 0.5: 9.0}, {0.44: 3.0}),
+                         {"yes_bid_dollars": 0.55, "yes_ask_dollars": 0.56, "yes_bid_size_fp": 20.0, "yes_ask_size_fp": 3.0})
+        self.assertEqual(pf.touch({}, {}), dict.fromkeys(("yes_bid_dollars", "yes_ask_dollars", "yes_bid_size_fp",
+                                                          "yes_ask_size_fp"), 0.0))
+        for book, why in ((kalshi("KXPRESPARTY-2028-D", 0.55, 0.56, size=pf.TWIN_MIN_SIZE - 1), "thin book"),
+                          ({"ticker": "KXPRESPARTY-2028-D", "yes_bid_dollars": "0", "yes_ask_dollars": "1",
+                            "yes_bid_size_fp": "0", "yes_ask_size_fp": "0"}, "")):
+            self.books["KXPRESPARTY-2028-D"] = book
+            self.tick(self.DEM)
+            self.assertEqual(self.prices(), [None, 0.445])
+            self.assertIn(why, self.book.why(self.DEM))
+
+    def test_what_kalshis_stream_is_told(self):
+        said = []
+
+        class Stream:
+            watch = staticmethod(lambda tickers, used: said.append((sorted(tickers), used)))
+            stop = staticmethod(lambda: said.append("stopped"))
+        self.book.stream = Stream
+        D, R = "KXPRESPARTY-2028-D", "KXPRESPARTY-2028-R"
+        self.books[R] = kalshi(R, 0.40, 0.50)                   # no fair now, still worth an alarm when it is back
+        self.tick(self.DEM, self.REP, self.ski)
+        self.assertEqual(said.pop(), ([D, R], {D: self.book._twin[self.DEM].p}))
+        for name in (pf.STREAM_OFF, pf.EACH_PASS_OFF):
+            off = os.path.join(self.root, name)
+            open(off, "w").close()
+            self.tick(self.DEM)
+            self.assertEqual(said.pop(), ([], {}), name)
+            os.remove(off)
+        pf.kalshi_closed.return_value = True
+        self.tick(self.DEM)
+        self.assertEqual(said, [([], {})])
+        self.book.stop()
+        self.assertEqual(said[1:], ["stopped"])
+
+    def test_the_next_run_prices_the_same_markets_before_it_reads(self):
+        self.tick(self.DEM)
+        self.book._limits[self.ski] = (time.time(), (0.49, None))
+        self.book._jump["KXPRESPARTY-2028"] = time.time() + 60
+        row = json.loads(json.dumps(self.book.dump()))
+        again = pf.FairBook(self.root, self.logs.append, kalshi=self.book._kalshi, spawn=None, off_file=self.off_file)
+        again.load(row)
+        for k in ("titles", "_ticker", "_twin", "_mids", "_limits", "_jump"):
+            self.assertEqual(getattr(again, k), getattr(self.book, k), k)
+        self.asked.clear()
+        again.tick(dict, [self.DEM])                            # it knows which market to ask for
+        self.assertEqual(self.asked[0], {"tickers": "KXPRESPARTY-2028-D", "limit": 1000})
+        again._twin_thread.join(10)
 
     def test_a_book_that_opens_up_goes_and_comes_back(self):
         self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.50, 0.60)]
@@ -459,9 +538,9 @@ class TestEachPass(_Book):
         was = dict(self.book._twin)
         self.markets[:] = [kalshi("KXPRESPARTY-2028-R", 0.44, 0.45)]
         self.tick(self.DEM)
-        self.fail = True
-        self.tick(self.DEM, self.REP)
-        self.assertEqual((len(self.asked), self.book._twin, self.book._twin_why), (2, was, {}))
+        for self.fail in ("/orderbooks", "/markets"):
+            self.tick(self.DEM, self.REP)
+        self.assertEqual((len(self.asked), self.book._twin, self.book._twin_why), (5, was, {}))
         self.assertIsNone(self.book.summary()["each_pass"]["read_at"])
 
     def test_a_read_that_hangs_holds_no_pass(self):
@@ -472,7 +551,7 @@ class TestEachPass(_Book):
         self.assertEqual((len(self.asked), self.book._late), (1, 1))
         self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.56, 0.57)]
         self.hold.set()
-        self.book._twin_thread.join(10)
+        self.book._quoted_thread.join(10)
         self.assertEqual(self.prices(), [0.565, 0.445])         # late is still an answer
 
     def test_the_switches(self):
@@ -486,17 +565,19 @@ class TestEachPass(_Book):
         self.assertEqual(self.asked, [])
         pf.kalshi_closed.return_value = False
         self.tick(self.DEM)
-        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(len(self.asked), 2)
 
     def test_more_than_one_read_holds(self):
         some = {f"s{i}": f"K-{i:03d}" for i in range(150)}
         asked = []
 
         def get(path, params):
-            asked.append(params["tickers"].split(","))
-            return {"markets": [kalshi(t, 0.40, 0.42) for t in asked[-1]]}
+            books = path == "/markets/orderbooks"
+            asked.append(params["tickers"] if books else params["tickers"].split(","))
+            rows = [kalshi(t, 0.40, 0.42) for t in asked[-1]]
+            return {"orderbooks": [order_book(r) for r in rows]} if books else {"markets": rows}
         fairs, why = pf.known_fairs(some, 5.0, get)
-        self.assertEqual(([len(x) for x in asked], len(fairs), why), ([100, 50], 150, {}))
+        self.assertEqual(([len(x) for x in asked], len(fairs), why), ([100, 100, 50, 50], 150, {}))
 
 
 class TestFairBook(_Book):

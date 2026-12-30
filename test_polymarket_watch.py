@@ -92,6 +92,7 @@ class TestWatch(live.LiveCase):
         self.assertEqual(self.look(stream=feed(2400), closed=True), [])            # Thursday morning
         self.assertEqual((self.look(closed=False), self.look()), (["stream markets"], []))
         self.assertEqual(self.look(stream=None), [])
+        self.assertEqual(self.look(stream={"kalshi": {"down_since": now - 2400, "drops": 0}}), ["stream kalshi"])
 
     def test_limits(self):
         self.assertEqual(self.look(use={"party:2028": 210.0, "budget": 900.0}), [])

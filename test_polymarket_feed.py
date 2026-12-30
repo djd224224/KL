@@ -176,6 +176,137 @@ class TestWake(FeedCase):
         self.assertEqual((f.woke.is_set(), f.why), (True, "jump"))
 
 
+class Kalshi:
+    """What the alarm uses of kalshi_ws.KalshiFeed."""
+
+    def __init__(self):
+        self.books, self.changed, self.want, self.calls = {}, set(), set(), []
+        self.event_flag, self.stats = F.threading.Event(), {"disconnects": 2}
+
+    def put(self, ticker, bid, ask, size=50.0, **more):
+        """A book with this top; `more` = other (price, contracts) levels, by side."""
+        yes, no = {0.01: 500.0, bid: size}, {0.01: 500.0, round(1 - ask, 4): size}
+        yes.update(more.get("yes", ()))
+        no.update(more.get("no", ()))
+        self.books[ticker] = (yes, no)
+        self.changed.add(ticker)
+
+    def set_markets(self, tickers):
+        self.want = set(tickers)
+
+    def drain(self):
+        changed, self.changed = self.changed, set()
+        return changed, [], 0
+
+    def book_levels(self, ticker):
+        return self.books.get(ticker)
+
+    def ready(self, tickers):
+        return sum(t in self.books for t in tickers)
+
+    def start(self):
+        self.calls.append("start")
+
+    def stop(self):
+        self.calls.append("stop")
+
+
+class TestKalshiStream(unittest.TestCase):
+    def setUp(self):
+        self.woke, self.logged, self.k = [], [], Kalshi()
+        self.s = F.KalshiStream(self.woke.append, self.logged.append, self.k)
+        self.k.put("D", 0.55, 0.57)
+        self.s.watch(["D", "R"], {"D": 0.56})
+
+    def rings(self):
+        """How often a turn called the next pass."""
+        self.woke.clear()
+        self.s.turn()
+        self.assertEqual(set(self.woke) - {"kalshi"}, set())
+        return len(self.woke)
+
+    def test_a_move_calls_once_and_the_next_cent_again(self):
+        self.assertEqual((self.rings(), self.k.want), (0, {"D", "R"}))
+        self.k.put("D", 0.56, 0.57)                                      # half a cent
+        self.assertEqual(self.rings(), 0)
+        self.k.put("D", 0.56, 0.58)
+        self.assertEqual((self.rings(), self.rings()), (1, 0))
+        self.k.put("D", 0.56, 0.58, size=70)                             # the same price again
+        self.assertEqual(self.rings(), 0)
+        self.k.put("D", 0.57, 0.59)
+        self.assertEqual(self.rings(), 1)
+        self.s.watch(["D", "R"], {"D": 0.58})                            # a pass has priced from it
+        self.assertEqual((self.rings(), self.s.calls), (0, 2))
+        self.k.put("D", 0.55, 0.57)
+        self.assertEqual(self.rings(), 1)
+
+    def test_a_move_during_the_pass_is_not_lost(self):
+        self.k.put("D", 0.60, 0.62)
+        self.s.watch(["D"], {})                                          # before that pass had a fair for it
+        self.assertEqual(self.rings(), 0)
+        self.s.watch(["D"], {"D": 0.56})                                 # it priced from an older book
+        self.assertEqual(self.rings(), 1)
+
+    def test_one_contract_moves_nothing_and_an_empty_side_does(self):
+        self.k.put("D", 0.55, 0.57, yes={0.56: 9.0}.items(), no={0.99: 1.0}.items())
+        self.assertEqual(self.rings(), 0)
+        self.k.put("D", 0.55, 0.57, size=9.0)                            # what is left lies at 1c and 99c
+        self.assertEqual(self.rings(), 1)
+        self.k.books["D"] = ({0.55: 50.0}, {})
+        self.k.changed.add("D")
+        self.assertEqual(self.rings(), 1)
+
+    def test_what_it_does_not_know_it_leaves_alone(self):
+        self.rings()
+        self.k.put("R", 0.10, 0.12)                                      # watched, without a fair
+        self.k.put("X", 0.10, 0.12)
+        self.assertEqual(self.rings(), 0)
+        del self.k.books["D"]                                            # disconnected
+        self.s.watch(["D"], {"D": 0.20})
+        self.assertEqual(self.rings(), 0)
+
+    def test_down_is_half_the_books_missing(self):
+        self.assertIsNotNone(self.s.down_since)                          # until the first books are there
+        self.rings()
+        self.assertIsNone(self.s.down_since)
+        self.assertEqual(self.s.status(), {"down_since": None, "drops": 2, "calls": 0, "markets": 2, "ready": 1})
+        self.k.books.clear()
+        self.rings()
+        since = self.s.down_since
+        self.rings()
+        self.assertEqual(self.s.down_since, since)
+        self.assertAlmostEqual(since, time.time(), delta=5)
+        self.s.watch([], {})                                             # switched off is not down
+        self.assertEqual((self.rings(), self.s.down_since), (0, None))
+
+    def test_an_alarm_that_breaks_goes_on(self):
+        left = [ValueError("x"), ValueError("x"), None, ValueError("x")]
+
+        def turn():
+            if len(left) == 1:
+                self.s._end = True
+            e = left.pop(0)
+            if e:
+                raise e
+        with mock.patch.object(self.s, "turn", turn), mock.patch.object(F, "TURN_S", 0.0), mock.patch.object(F, "GATHER_S", 0.0):
+            self.s.start()
+            self.s.join(10)
+        self.assertEqual((self.logged, self.k.calls), (["Kalshi's stream: ValueError('x')"] * 2, ["start"]))
+        self.s.stop()
+        self.assertEqual(self.k.calls, ["start", "stop"])
+
+    def test_it_signs_with_the_clients_own_key(self):
+        client = mock.Mock(key_id="K1", sign_pss_text=lambda text: "signed " + text)
+        with mock.patch("kalshi_reads.signed_client", return_value=client), mock.patch.object(F, "KalshiFeed") as feed, \
+                mock.patch.object(F.time, "time", return_value=5.0):
+            F.kalshi_feed(self.logged.append)
+            (url, headers), kw = feed.call_args
+            self.assertEqual(headers(), {"KALSHI-ACCESS-KEY": "K1", "KALSHI-ACCESS-TIMESTAMP": "5000",
+                                         "KALSHI-ACCESS-SIGNATURE": "signed 5000GET/trade-api/ws/v2"})
+        self.assertEqual((url, kw["want_fills"], kw["want_order_groups"]),
+                         ("wss://api.elections.kalshi.com/trade-api/ws/v2", False, False))
+
+
 class _Stream:
     """What the bot uses of the feed."""
 
@@ -185,6 +316,10 @@ class _Stream:
 
     def alive(self):
         return self.up
+
+    def nudge(self, why):
+        self.why = why
+        self.woke.set()
 
     def again(self):
         self.resets += 1
@@ -326,8 +461,8 @@ class TestEarlyPass(live.LiveCase):
             self.assertGreaterEqual(waited(), 0.55)
         self.assertEqual(bot.early, {"fill": 1})
 
-    def test_only_the_live_loop_opens_the_stream(self):
-        made = []
+    def test_only_the_live_loop_opens_the_streams(self):
+        made, alarms = [], []
 
         class Feed(_Stream):
             def __init__(self, sign, look, log):
@@ -340,22 +475,40 @@ class TestEarlyPass(live.LiveCase):
             def stop(self):
                 self.stopped = True
 
+        class Alarm:
+            def __init__(self, nudge, log):
+                alarms.append(self)
+                if self.broken:
+                    raise ValueError("no key here")
+
+            def start(self):
+                alarms.append("started")
+
+            def status(self):
+                return {"down_since": None, "drops": 0, "calls": 3}
+
         def stop_after_one(bot):
             def wait(due, start):
                 raise KeyboardInterrupt
             return mock.patch.object(bot, "_wait", wait)
         for name, is_live, once, off, want in (("live", True, False, False, 1), ("off", True, False, True, 0),
-                                               ("once", True, True, False, 0), ("paper", False, False, False, 0)):
+                                               ("once", True, True, False, 0), ("paper", False, False, False, 0),
+                                               ("no Kalshi", True, False, False, 1)):
             made.clear()
+            alarms.clear()
+            Alarm.broken = name == "no Kalshi"
             bot = self.bot([A], root=tempfile.mkdtemp(), live=is_live)
             self.x.sign_headers = lambda method, path: {}
             if off:
                 open(os.path.join(bot.dir, "NO_STREAM"), "w").close()
             with mock.patch.object(pm.polymarket_feed, "PolymarketFeed", Feed), stop_after_one(bot), \
-                    mock.patch.object(bot, "_watchdog"):
+                    mock.patch.object(pm.polymarket_feed, "KalshiStream", Alarm), mock.patch.object(bot, "_watchdog"):
                 bot.run(once=once)
             self.assertEqual(len(made), want, name)
             self.assertTrue(all(f.stopped for f in made))
+            self.assertEqual("started" in alarms, name == "live")
+            self.assertEqual((bot.cycles, (bot._stream_status() or {}).get("kalshi", {}).get("calls")),
+                             (1, 3 if name == "live" else None))
 
 
 if __name__ == "__main__":

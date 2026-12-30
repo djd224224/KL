@@ -43,6 +43,12 @@ run-logs/polymarket-imm/{paper,live}/ (the fair test's to .../fair-test/). A HAL
 file in that directory cancels everything and idles the bot until it's removed. The fair
 test also reads NO_STREAM there (at its start: books over REST), UNWIND_ONLY (it only closes what it holds) and market_stop.json one
 level up (markets stopped by hand); its other controls are in polymarket_risk.py.
+
+A restart of the live fair test leaves its orders resting (Jack 2026-12-30: "Restarts should leave
+orders up to maximize quote time, like on kalshi"). restart_polymarket.ps1 writes RESTART in the
+same directory; the bot ends after its next pass, and the next one takes the orders over and quotes
+the same markets from its first pass (resume.json). A bot that was killed leaves them too. They are
+cancelled instead after a HALT file or a loss stop, or while cancel_on_restart.txt lies one level up.
 """
 from __future__ import annotations
 
@@ -58,7 +64,7 @@ import time
 import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -102,6 +108,9 @@ RENEW_FROM = 0.6              # an order is renewed between this share of its ti
 ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
 ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives 15 minutes)
 STUCK_S = 600.0               # no new pass for this long: the process ends and the task starts it again
+RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
+CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
+BOOKS_S = 5.0                 # a resumed run waits this long at most for the stream's first books
 
 Level = Tuple[int, float]     # (price in pips, contracts)
 
@@ -122,6 +131,13 @@ def log(msg: str) -> None:
 
 
 _NANOS_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def parse_ts(s: Optional[str]) -> Optional[datetime]:
@@ -1091,6 +1107,10 @@ class PolymarketIMM:
         self.changed: Dict[str, float] = {}        # market -> the last change of its book we know of
         self.seen: Dict[str, tuple] = {}           # market -> its middle and count at the last pass
         self.early: Counter = Counter()            # why passes came early
+        self.kept = 0                              # orders taken over from the run before
+        self.handed_over = False                   # ours stay for the next one
+        self._resumed = False                      # its picks are ours until the first ranking
+        self._priced = False                       # a ranking of this run has read every fair
         if cfg.keep_state:
             self._load_state()
         if self.booked:
@@ -1189,8 +1209,52 @@ class PolymarketIMM:
         try:
             pf.write_json(os.path.join(self.dir, "state.json"), state)
             self._state_ts = time.time()
+            if self.booked:
+                pf.write_json(os.path.join(self.dir, "resume.json"), self._resume_row())
         except OSError as e:
             log(f"state not saved: {e!r}")
+
+    HISTORY = ("recent_fills", "mid_hist", "fill_hist")
+
+    def _resume_row(self) -> dict:
+        """What the next run needs to go on with the same quotes at its first pass, where a
+        ranking would take it about 100 seconds. state.json has what must not be lost."""
+        picks = [asdict(sel) for sel in self.selected.values()]
+        return {"ts": time.time(), "picks": json.loads(json.dumps(picks, default=lambda d: d.isoformat())),
+                "cooldown": [[*key, until] for key, until in self.cooldown.items()], "lost": self.lost,
+                "fairs": self.fairs.dump(), **{k: getattr(self, k) for k in self.HISTORY}}
+
+    def _resume(self) -> bool:
+        """The last run's quotes, when its orders can still rest."""
+        row = pf.read_json(os.path.join(self.dir, "resume.json"))
+        if not row.get("picks") or time.time() - row.get("ts", 0) > self.cfg.order_ttl_s:
+            return False
+        try:
+            picks = {}
+            for p in row["picks"]:
+                c = p["cand"]
+                slices = [Slice(**{**x, "stop": parse_ts(x["stop"])}) for x in c["slices"]]
+                cand = Candidate(**{**c, "event_start": parse_ts(c["event_start"]), "slices": slices})
+                picks[cand.slug] = Selected(**{**p, "cand": cand, "info": MarketInfo(**p["info"])})
+            cooldown = {(slug, side): until for slug, side, until in row["cooldown"]}
+            history = [{s: [tuple(x) for x in rows] for s, rows in row[k].items()} for k in self.HISTORY]
+            lost = [tuple(x) for x in row["lost"]]
+            self.fairs.load(row["fairs"])
+        except (KeyError, TypeError, ValueError, AttributeError) as e:      # another version wrote it: rank first
+            log(f"resume.json not used: {e!r}")
+            return False
+        self.cooldown, self.lost = cooldown, lost
+        for k, h in zip(self.HISTORY, history):
+            setattr(self, k, h)
+        self.selected, self.universe = picks, {s: sel.cand for s, sel in picks.items()}
+        self._resumed = True
+        return True
+
+    def _may_keep(self) -> bool:
+        """Whether our orders may rest while no bot runs. They expire on their own within order_ttl_s."""
+        return self.booked and self.halted_until <= time.time() and not any(os.path.exists(p) for p in (
+            os.path.join(self.cfg.status_root, "HALT"), os.path.join(self.dir, "HALT"),
+            os.path.join(self.cfg.status_root, self.cfg.name, CANCEL_ON_RESTART)))
 
     def _load_state(self) -> None:
         path = os.path.join(self.dir, "state.json")
@@ -1347,8 +1411,9 @@ class PolymarketIMM:
         t0 = time.time()
         programs = self.read_programs()
         if self.cfg.fair_gate:
-            if self.learn_markets(sorted({p["marketSlug"] for p in programs if pf.covers(p["marketSlug"])})) or not self.universe:
+            if self.learn_markets(sorted({p["marketSlug"] for p in programs if pf.covers(p["marketSlug"])})) or not self._priced:
                 self.fairs.refresh()             # a ranking needs the new markets' Kalshi prices now
+                self._priced = True
             universe = {s: c for s, c in build_universe(programs, self.cfg, now, self.pool_key).items() if pf.covers(s)}
             ranked = [c for c in universe.values() if self.fairs.get(c.slug)]
         else:
@@ -1457,6 +1522,9 @@ class PolymarketIMM:
         if self._pending is not None:
             pending, self._pending = self._pending, None
             self.apply_selection(*pending)
+        if self._resumed:                        # first the quotes that are out, then the ranking
+            self._resumed = False
+            return
         now = time.time()
         # a new ski pass or new events re-rank at once: they change which markets have a fair
         changes = self.fairs.changes if self.fairs else 0
@@ -1812,14 +1880,19 @@ class PolymarketIMM:
         return False
 
     def _adopt(self, o: dict) -> bool:
-        """An order of ours the exchange still has and we did not: a cancel that did not take."""
+        """An order of ours the exchange still has and we did not: the last run's, or a cancel
+        that did not take."""
         side, px, made = side_of_order(o), to_pips(pl.number(o.get("price"))), parse_ts(o.get("createTime"))
         if side is None or px is None:
             return False
-        self.trouble["strays"] += 1
+        if not self.cycles or (made and made < self.started):    # the exchange's clock can be ahead of ours
+            self.kept += 1
+        else:
+            self.trouble["strays"] += 1
         self.orders[o["id"]] = LiveOrder(o["id"], o.get("marketSlug") or "", side, px,
                                          pl.number(o.get("leavesQuantity")) or 0.0,
-                                         made.timestamp() if made else time.time())
+                                         made.timestamp() if made else time.time(),
+                                         life=random.uniform(RENEW_FROM, 1.0))
         return True
 
     def _vanished(self, o: LiveOrder) -> None:
@@ -2387,6 +2460,8 @@ class PolymarketIMM:
             self.cancel_market(slug, "not selected")
         self.up_s += dt                # a pass cut short (maintenance) never gets here
         self.cycles += 1
+        if self.cycles == 1 and self.kept:
+            log(f"took over {self.kept} orders of the last run")
         if self.cycles % 6 == 1:
             log(f"cycle {self.cycles}: {len(self.selected)} mkts, {len(self.orders)} orders, "
                 f"est ${est_total * 86400:.2f}/day, accrued ${self.accrued:.4f}, "
@@ -2453,13 +2528,17 @@ class PolymarketIMM:
                 "hold_counts": self.risk.counts, "unwind": self.risk.unwind,
                 "market_halts": {s: t for s, t in self.market_halt.items() if t > now},
                 "trouble": dict(self.trouble), "account": self.account,
-                "stream": self.feed.status() if self.feed else None, "early": dict(self.early),
+                "stream": self._stream_status(), "early": dict(self.early), "kept": self.kept,
                 "limits": {"budget": self.cfg.budget, "daily_loss": self.cfg.daily_loss,
                            "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps,
                            "rest_share": self.cfg.rest_share},
                 "use": {g: round(v, 2) for g, v in self.group_use.items() if v > 0.005},
                 "unwind_only": os.path.exists(os.path.join(self.dir, "UNWIND_ONLY")),
                 "halt_file": any(os.path.exists(os.path.join(d, "HALT")) for d in (self.cfg.status_root, self.dir))}
+
+    def _stream_status(self) -> Optional[dict]:
+        kalshi = self.fairs.stream
+        return self.feed and {**self.feed.status(), **({"kalshi": kalshi.status()} if kalshi else {})}
 
     def _market_status(self, slug: str, now: float) -> dict:
         fair = self.fairs.get(slug)
@@ -2494,15 +2573,19 @@ class PolymarketIMM:
             f"elections {self.cfg.election_size or 'the same'}, "
             f"max {self.cfg.max_markets} mkts, budget ${self.cfg.budget:.0f}, "
             f"periods {','.join(self.cfg.periods)}")
-        if self.live:
+        ask = os.path.join(self.dir, RESTART)
+        if self.live and not once and self._may_keep():
+            log(f"the last run's orders stay; {len(self.selected)} markets as it quoted them" if self._resume()
+                else "the last run's orders stay; ranking first")
+        elif self.live:
             n = self.cancel_stale_from_journal()
             if n:
                 log(f"cancelled {n} orders left by an earlier run")
         if self.booked and not once:
+            remove(ask)                       # it was for the run before
             threading.Thread(target=self._watchdog, name="pmimm-watchdog", daemon=True).start()
             if not os.path.exists(os.path.join(self.dir, "NO_STREAM")):
-                self.feed = polymarket_feed.PolymarketFeed(self.client.sign_headers, self.look, log)
-                self.feed.start()
+                self._open_streams()
         try:
             while True:
                 t0 = time.time()
@@ -2532,11 +2615,18 @@ class PolymarketIMM:
                 self.write_status()
                 if once:
                     break
+                if self.booked and not self.errors and os.path.exists(ask):
+                    log("asked to restart")
+                    self.handed_over = True
+                    break
                 self._wait(t0 + self.cfg.poll_s, t0)
         except KeyboardInterrupt:
             log("interrupted")
         finally:
-            self.cancel_everything("shutdown")
+            if self.handed_over and self._may_keep():
+                log(f"{len(self.orders)} orders stay for the next run")
+            else:
+                self.cancel_everything("shutdown")
             self.write_status()
             if self.feed:
                 self.feed.stop()
@@ -2544,6 +2634,22 @@ class PolymarketIMM:
                 self.fairs.stop()
             if self.cfg.keep_state:
                 self._save_state()
+            if self.handed_over:                 # last: whoever asked waits for this
+                remove(ask)
+
+    def _open_streams(self) -> None:
+        self.feed = polymarket_feed.PolymarketFeed(self.client.sign_headers, self.look, log)
+        self.feed.set_markets(self.selected)
+        self.feed.start()
+        try:
+            self.fairs.stream = polymarket_feed.KalshiStream(self.feed.nudge, log)
+            self.fairs.stream.start()
+        except Exception as e:                   # the bot reads Kalshi at every pass all the same
+            self.fairs.stream = None
+            log(f"no stream from Kalshi: {e!r}")
+        end = time.time() + BOOKS_S              # REST's can be from before our last orders
+        while self.selected and time.time() < end and len(self.feed.books) < len(self.selected):
+            time.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -2704,14 +2810,18 @@ def run_fair_test(cfg: Config, live: bool, once: bool) -> int:
         print(f"already running: {holder}")
         return 0
     LOG_DIR = root
+    bot = None
     try:
-        PolymarketIMM(cfg, live=live).run(once=once)
+        bot = PolymarketIMM(cfg, live=live)
+        bot.run(once=once)
         return 0
     except Exception:
         log(f"stopped: {traceback.format_exc()}")   # the task starts it again
         return 1
     finally:
         lock.release()
+        if bot and bot.handed_over:
+            os._exit(0)                          # a ranking still out would hold the process a minute
 
 
 def main(argv: Optional[List[str]] = None) -> int:

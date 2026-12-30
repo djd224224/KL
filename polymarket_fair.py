@@ -10,8 +10,10 @@ Polymarket is watching it:
         that was wrong all along. Too slow for the quote loop: a child process writes it,
         `polymarket_fair.py ski`.
   twin  the same question listed on Kalshi: the middle of Kalshi's book, while that book is
-        tight and has size on both sides. Read on a thread: what the bot quotes at every pass,
-        the rest every TWIN_S. Which markets are the same is written by hand below for the
+        tight and has size on both sides. Read on a thread: the order books of what the bot
+        quotes at every pass, the rest from Kalshi's market list every TWIN_S. Kalshi's stream
+        never prices anything: a move there only brings the next pass forward
+        (polymarket_feed.KalshiStream). Which markets are the same is written by hand below for the
         events of 2026-12-28; for every later one polymarket_match.py finds it, in a child
         process (`polymarket_fair.py match`), and `use_pairs` takes its answer in.
 
@@ -36,12 +38,13 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import polymarket_match as mm
+from kalshi_ws import rest_book_levels
 from replace_retry import replace_retry
 
 ET = ZoneInfo("America/New_York")
@@ -59,6 +62,8 @@ SKI_RPS = 4              # the child's share of Polymarket's per-address request
 TWIN_S = 60.0
 QUOTED_WAIT_S = 2.0      # a pass waits this long at most for its own read of the markets it quotes
 EACH_PASS_OFF = "each_pass_off.txt"      # while this file is in the fair folder, they wait for TWIN_S as well
+STREAM_OFF = "kalshi_stream_off.txt"     # ... and this one stops Kalshi's stream from calling a pass early
+LIST_LATE_S = 30.0       # Kalshi's market list is up to this far behind its order books
 TWIN_MAX_AGE_S = 5 * 60.0
 TWIN_MAX_SPREAD = 0.03   # Kalshi's book has to be this tight ...
 TWIN_MIN_SIZE = 10.0     # ... with this many contracts on each touch
@@ -357,6 +362,14 @@ def kalshi_mid(m: dict) -> Tuple[Optional[float], str]:
     return (bid + ask) / 2, ""
 
 
+def touch(yes: Dict[float, float], no: Dict[float, float]) -> dict:
+    """The best prices of a Kalshi order book (its YES and NO bids, {price: contracts}), as the
+    market list has them."""
+    y, n = max(yes, default=0.0), max(no, default=0.0)
+    return {"yes_bid_dollars": y, "yes_ask_dollars": round(1 - n, 4) if n else 0.0,
+            "yes_bid_size_fp": yes.get(y, 0.0), "yes_ask_size_fp": no.get(n, 0.0)}
+
+
 def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
     """The one market in Kalshi's event that matches; two matches are no match."""
     if twin.how == "ticker":
@@ -381,15 +394,21 @@ def _twin_fair(slug: str, event: str, m: dict, now_ts: float) -> Tuple[Optional[
 
 def known_fairs(tickers: Dict[str, str], now_ts: float,
                 get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
-    """twin_fairs for markets whose Kalshi ticker is known (slug -> ticker): one read per
-    TICKERS_A_READ. A failed read or a ticker missing from the answer leaves the slug in neither."""
+    """twin_fairs for markets whose Kalshi ticker is known (slug -> ticker), at the prices of
+    their order books. The market list only says which are open: its prices were old in 4 to 5 of
+    10 answers on busy markets, by 6 to 8 seconds as a rule and up to 24; the order books were
+    Kalshi's stream in 1,739 of 1,740 (12/30). A failed read or a ticker missing from either
+    leaves the slug in neither."""
     names, rows = sorted(set(tickers.values())), {}
     for i in range(0, len(names), TICKERS_A_READ):
+        some = names[i:i + TICKERS_A_READ]
         try:
-            markets = get("/markets", {"tickers": ",".join(names[i:i + TICKERS_A_READ]), "limit": 1000}).get("markets")
+            markets = get("/markets", {"tickers": ",".join(some), "limit": 1000}).get("markets") or []
+            books = get("/markets/orderbooks", {"tickers": some}).get("orderbooks") or []
         except Exception:
             continue
-        rows.update({m.get("ticker"): m for m in markets or []})
+        tops = {b.get("ticker"): touch(*rest_book_levels(b)) for b in books}
+        rows.update({m["ticker"]: {**m, **tops[m["ticker"]]} for m in markets if m.get("ticker") in tops})
     fairs: Dict[str, Fair] = {}
     why: Dict[str, str] = {}
     for slug, ticker in tickers.items():
@@ -621,8 +640,11 @@ class FairBook:
         self._twin: Dict[str, Fair] = {}
         self._twin_why: Dict[str, str] = {}
         self._twin_at = 0.0
-        self._twin_thread: Optional[threading.Thread] = None
-        self._reading = threading.Lock()                      # one read of the twins at a time
+        self._twin_thread: Optional[threading.Thread] = None        # reads everything
+        self._quoted_thread: Optional[threading.Thread] = None      # reads what we quote
+        self._reading = threading.Lock()                      # one read of everything at a time
+        self._taking = threading.Lock()                       # one answer at a time
+        self._read_at: Dict[str, float] = {}                  # slug -> the last read of its order book at a pass
         self._ticker: Dict[str, str] = {}                     # slug -> Kalshi's market, from the last full read
         self._quoted_at = 0.0    # the last read at a pass, and how many passes went on without theirs
         self._late = 0
@@ -639,6 +661,7 @@ class FairBook:
         self._offered: List[str] = []         # reward markets no rule covers, for the matcher
         self._looked = frozenset()            # those it has looked at, and when
         self._matched_at = 0.0
+        self.stream = None       # polymarket_feed.KalshiStream; only the bot's live loop opens it
         self._pairs_mtime = 0.0
         self._match_proc = None
         self._match_started = 0.0
@@ -670,22 +693,33 @@ class FairBook:
         with self._reading:
             now, titles = time.time(), self.titles
             fairs, why = twin_fairs({s: titles[s] for s in self._to_read(titles)}, now, self._get())
-            self._take(fairs, why, now)
-            self._twin_why = why
             self._ticker.update({s: f.ticker for s, f in fairs.items() if f.ticker})
+            self._take(fairs, why, now, full=True)
             self._twin_at = time.time()
 
     def refresh_quoted(self, slugs) -> None:
-        """The markets we quote alone, in one read or two."""
-        with self._reading:
-            now = time.time()
-            fairs, why = known_fairs({s: self._ticker[s] for s in slugs if s in self._ticker}, now, self._get())
-            self._take(fairs, why, now)
-            self._twin_why = {**{s: w for s, w in self._twin_why.items() if s not in fairs}, **why}
-            if fairs or why:
-                self._quoted_at = now
+        """The markets we quote alone, a list and their order books."""
+        now = time.time()
+        fairs, why = known_fairs({s: self._ticker[s] for s in slugs if s in self._ticker}, now, self._get())
+        self._take(fairs, why, now)
+        if fairs or why:
+            self._quoted_at = now
 
-    def _take(self, fairs: Dict[str, Fair], why: Dict[str, str], now: float) -> None:
+    def _take(self, fairs: Dict[str, Fair], why: Dict[str, str], now: float, full: bool = False) -> None:
+        """What a read that began at `now` says. The read of everything is of Kalshi's list,
+        which is late: it says nothing about a market whose order book a pass has just read."""
+        with self._taking:
+            if full:
+                newer = {s for s, at in self._read_at.items() if at > now - LIST_LATE_S}
+                fairs, why = ({s: x for s, x in d.items() if s not in newer} for d in (fairs, why))
+                rest = {s: w for s, w in self._twin_why.items() if s in newer}
+            else:
+                self._read_at.update(dict.fromkeys({*fairs, *why}, now))
+                rest = {s: w for s, w in self._twin_why.items() if s not in fairs}
+            self._price(fairs, why, now)
+            self._twin_why = {**rest, **why}
+
+    def _price(self, fairs: Dict[str, Fair], why: Dict[str, str], now: float) -> None:
         """A read's fairs in, those it has a reason against out. Reads come 5 to 80 seconds
         apart, so a middle is held against every one of the last JUMP_S, not the last alone."""
         for slug, f in fairs.items():
@@ -720,39 +754,43 @@ class FairBook:
         return not os.path.exists(os.path.join(self.root, EACH_PASS_OFF))
 
     def _tick_twins(self, now: float, quoted) -> None:
-        """Kalshi's books, on a thread: first what we quote, which this pass waits for, then
-        everything when TWIN_S is up. While a read is still out, no other starts."""
-        if self._twin_thread and self._twin_thread.is_alive():
+        """Kalshi's books, on two threads: what we quote, which this pass waits for, and
+        everything when TWIN_S is up. Neither starts again while its last read is still out."""
+        if kalshi_closed(datetime.now(timezone.utc)):
             return
-        full = now - self._twin_at >= TWIN_S
-        if full:
-            self._twin_at = now                  # a pass that hangs or fails waits its turn too
-            full = any(covers(s) for s in self.titles)
         some = self._to_read(quoted) if self._each_pass() else []
-        if not (full or some) or kalshi_closed(datetime.now(timezone.utc)):
-            return
-        read = threading.Event()
 
-        def work():
+        def read_quoted():
             try:
-                if some:
-                    self.refresh_quoted(some)
+                self.refresh_quoted(some)
             except Exception as e:               # the last fairs live on until they are too old
                 self.log(f"twin read at a pass failed: {e!r}")
-            finally:
-                read.set()
-            if full:
-                self.refresh()
-        self._twin_thread = threading.Thread(target=work, name="pm-twins", daemon=True)
-        self._twin_thread.start()
-        if some and not read.wait(QUOTED_WAIT_S):
-            self._late += 1
+        if some and not (self._quoted_thread and self._quoted_thread.is_alive()):
+            self._quoted_thread = threading.Thread(target=read_quoted, name="pm-quoted", daemon=True)
+            self._quoted_thread.start()
+            self._quoted_thread.join(QUOTED_WAIT_S)
+            self._late += self._quoted_thread.is_alive()
+        if now - self._twin_at >= TWIN_S and not (self._twin_thread and self._twin_thread.is_alive()):
+            self._twin_at = now                  # a read that hangs or fails waits its turn too
+            if any(covers(s) for s in self.titles):
+                self._twin_thread = threading.Thread(target=self.refresh, name="pm-twins", daemon=True)
+                self._twin_thread.start()
+
+    def _watch_stream(self, quoted) -> None:
+        """Tell Kalshi's stream what this pass quotes on, so that it knows what a move is."""
+        on = self._each_pass() and not os.path.exists(os.path.join(self.root, STREAM_OFF)) \
+            and not kalshi_closed(datetime.now(timezone.utc))
+        twins = [s for s in quoted if on and covers(s) == "twin"]
+        fairs = [f for f in map(self.get, twins) if f and f.ticker]
+        self.stream.watch([self._ticker[s] for s in twins if s in self._ticker], {f.ticker: f.p for f in fairs})
 
     def tick(self, own: Callable[[], Dict[str, dict]] = dict, quoted=()) -> None:
         """Start whatever is due. `own` returns our resting orders by market for the ski child;
         `quoted` are the markets this pass is about to quote."""
         now = time.time()
         self._tick_twins(now, quoted)
+        if self.stream:
+            self._watch_stream(quoted)
         off = bool(self.off_file) and os.path.exists(self.off_file)
         if off != self.new_off:
             self.new_off = off
@@ -865,7 +903,24 @@ class FairBook:
         self._ski, self._ski_out, self._ski_mtime = fairs, dict(obj.get("out") or {}), mtime
         self.changes += 1
 
+    def dump(self) -> dict:
+        """What the next run needs to price the same markets at its first pass."""
+        return {"titles": self.titles, "ticker": dict(self._ticker), "jump": dict(self._jump),
+                "twin": {s: asdict(f) for s, f in dict(self._twin).items()}, "mids": dict(self._mids),
+                "limits": dict(self._limits)}
+
+    def load(self, was: dict) -> None:
+        """The last run's `dump`. Its times came with it, so everything ages as it would have."""
+        twin = {s: Fair(**f) for s, f in was["twin"].items()}
+        mids = {s: [(float(p), float(t)) for p, t in rows] for s, rows in was["mids"].items()}
+        limits = {s: (float(t), tuple(row)) for s, (t, row) in was["limits"].items()}
+        self.set_markets(was["titles"])
+        self._ticker, self._jump = dict(was["ticker"]), dict(was["jump"])
+        self._twin, self._mids, self._limits = twin, mids, limits
+
     def stop(self) -> None:
+        if self.stream:
+            self.stream.stop()
         for proc in (self._ski_proc, self._match_proc):
             if proc is not None and proc.poll() is None:
                 proc.kill()

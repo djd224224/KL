@@ -8,6 +8,9 @@ Liquidity Incentive Program. Built 2026-10-04. **The fair test trades real money
 cancelled at the next pass, normally within 20 seconds. What it already bought stays. If the
 bot or the PC dies, its orders expire within 15 minutes.
 
+**To restart it (new code):** `restart_polymarket.ps1`. Its orders stay up; see "A restart keeps
+the orders" below.
+
 The runs so far:
 - **October 2026 pilot (live, 10/04 to 10/18).** Joined whatever touch it found, with no
   opinion of its own. The credits came in well under the model, and the fills cost about as
@@ -24,13 +27,14 @@ The runs so far:
 | `polymarket_match.py` | Finds new events by itself: which Polymarket reward markets ask a question Kalshi lists too. |
 | `polymarket_risk.py` | Kalshi's risk controls for the fair test: what a fill, a sweep, the tape or a loss stops, and for how long. |
 | `polymarket_live.py` | What Polymarket says happened to our orders: our fills from its trade list, checked against its position list. |
-| `polymarket_feed.py` | Polymarket's own streams, live only: every book we quote, and our fills. |
+| `polymarket_feed.py` | Live only. Polymarket's own streams: every book we quote, and our fills. Kalshi's stream, as an alarm for a price that moved there. |
 | `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop, passes a limit, or a stream is down 30 minutes. |
 | `polymarket_daily.py` | One email a day at 7:15am ET on how the live bot did yesterday. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
 | `test_polymarket_{imm,fair,match,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
+| `restart_polymarket.ps1` | One restart of the live bot with its orders left resting. Says how long nobody watched them. |
 | `register_polymarket_daily.ps1` | Task "KL polymarket daily email": 7:15am ET, then every 15 minutes for 3 hours until it has gone out. |
 
 Credentials: `%USERPROFILE%\.polymarket_us\credentials.json` (`key_id`, `secret_key`),
@@ -61,7 +65,7 @@ Logs: `run-logs\polymarket-imm\{paper,live}\`, the fair test's in `...\fair-test
 - `selection_*`, `orders_*`, `fills_*`, `toxic_halts_*`, `daily_*`.
 - `order_journal.jsonl`: live order ids, used for crash cleanup.
 - `halts.json`: markets halted now.
-- Fair test only: `state.json` (what a restart picks up: our positions, the day, the stops now on), `risk_*.jsonl` (each stop as it starts), `pnl_*.jsonl` (every 5 minutes: the day's modelled rewards and trading P&L, by market), `earnings.json` (what Polymarket paid, by day and family), `watch.json`.
+- Fair test only: `state.json` (what a restart picks up: our positions, the day, the stops now on), `risk_*.jsonl` (each stop as it starts), `pnl_*.jsonl` (every 5 minutes: the day's modelled rewards and trading P&L, by market), `earnings.json` (what Polymarket paid, by day and family), `watch.json`, `resume.json` (live: what the next run needs to go on with the same quotes at once).
 
 Drop a `HALT` file in `run-logs\polymarket-imm\` to cancel everything and idle.
 Fair test only: an `UNWIND_ONLY` file in its run folder quotes only what closes a position.
@@ -140,7 +144,9 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 **Where a fair comes from** (`polymarket_fair.py`):
 - **ski**: season snowfall by resort and date, priced by `resort_snow_fair.py` (gauge history, forecast, the last wet hour). A child process writes a pass every 20 minutes. **Its level is Polymarket's own middle** at the first dry read, followed over about a day; gauge reports and the forecast move it from there. It catches weather, not a book that was wrong from the start, and it has no fill record yet (Kalshi's resort markets never filled us). No fair while it snows or rains there and for an hour after, when the morning gauge report is late, or in the last 3 days before the date.
 - **twin**: Kalshi's middle where Kalshi lists the same question (2028 nominees and president, the 50 states' 2028 winners, three state primaries, France, the Fed, CPI, GDP, payrolls), only while Kalshi's book is 3c wide or less with 10+ contracts on both sides. A name that does not match exactly is not quoted. The president markets differ in rules: Polymarket pays on winning the election, Kalshi on who is inaugurated.
-- **How often Kalshi is read** (since 2026-12-30): the markets we quote at every pass (every 20 seconds, or as soon as 5 after the last when the Polymarket stream wakes it), in one read of up to 100 markets, and the pass waits up to 2 seconds for it, so its quotes use that price. Everything else once a minute, as all of it was before. A read that fails or is late changes nothing. The 3c jump rule holds a price against every read of the last 80 seconds, so more reads do not make a move look smaller. `fairs.each_pass` in `status.json` has the last such read and how many passes went on without theirs. **To turn it off:** an empty file `each_pass_off.txt` in the run's `fair\` folder; no restart needed.
+- **How often Kalshi is read** (since 2026-12-30): the markets we quote at every pass (every 20 seconds, or as soon as 5 after the last when a stream wakes it), their order books in one read of up to 100 markets, and the pass waits up to 2 seconds for it, so its quotes use that price. Everything else once a minute from Kalshi's market list, as all of it was before. A read that fails or is late changes nothing. The 3c jump rule holds a price against every read of the last 80 seconds, so more reads do not make a move look smaller. `fairs.each_pass` in `status.json` has the last such read and how many passes went on without theirs. **To turn it off:** an empty file `each_pass_off.txt` in the run's `fair\` folder; no restart needed.
+- **Why order books, and not the market list** (measured 2026-12-30 against Kalshi's stream, on 20 busy crypto markets): the list was behind in 1,822 of 4,080 answers, by 6 to 8 seconds in the middle and up to 24. The order books were current in 1,739 of 1,740. So a read of the list never overwrites an order book read less than 30 seconds before it (`LIST_LATE_S`).
+- **Kalshi's stream** (Jack 2026-12-30: "Why not do kalshi live stream ?", "Yes"): it watches the books of the markets we quote, and when a middle is 1c or more from the one the last pass priced from, the next pass comes early, at least 5 seconds after the last one began. It never prices anything: that pass reads the order books itself. A level under 10 contracts does not count, as for a fair. While it is down the bot goes on reading Kalshi at every pass. `stream.kalshi` in `status.json` has how many books it holds and how often it called. **To turn it off:** an empty file `kalshi_stream_off.txt` in the run's `fair\` folder; no restart needed.
 - **state winners** (added 2026-12-29): `pvwc-usp-<state>-2028-11-07-<dem|rep>` against `KXPRESSTATE-<STATE>-28-<D|R>`, one read of the whole series. Polymarket pays on the statewide vote, Kalshi on the most electoral votes in the state. They would part only on a tie, or if a state gave its electors to the national winner (the popular vote compact). Their tick is 0.1c, so a book sits past Kalshi's middle more often than not. Since later on 2026-12-29 a state quote may sit up to 1c past it (`STATE_SLACK`; 0 = never past it): more states and more second sides, for up to 1c a contract given away on a fill. In `status.json` and the daily rows they are the family `states`.
 - **Kalshi's price on ski** (added 2026-12-29). Where Kalshi asks the same resort for the same or an easier amount, its price is a limit on ours: a Polymarket bid never above what Kalshi's sellers ask for a snowfall at least as easy, an ask never below what its buyers bid for one at least as hard, with 10+ contracts there. It covers 6 of 17 resorts and the bot will not rank ski before it has read them.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
@@ -180,7 +186,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 
 Not carried over: exchange-side order groups (Polymarket has none), so a sweep is seen at the next pass, which a fill brings forward (see "Live"); the national flow stand-down (its tape has no side); mention live events (no such markets quoted); low-risk mode.
 
-**Kept across restarts:** positions, accruals, the day's totals (`state.json`) and market names (`markets.json`). One process at a time.
+**Kept across restarts:** positions, accruals, the day's totals (`state.json`) and market names (`markets.json`); live, also the orders and the quotes themselves (see "Live"). One process at a time.
 
 **The pass bar**, fixed before the run in the same `test.json` (`pass`), read by `polymarket_imm_eval.py --fair-test --live`:
 - 7 full ET days (up and allowed to quote 85% of the day), at least 50 fills, and 7 days Polymarket has paid;
@@ -198,9 +204,10 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 - **More rests than the cash** (Jack 2026-12-29: "Like kalshi, can't I rest more size than the money i have"). Polymarket checks an order against the buying power market by market, so each market's quotes have to fit it on their own and all of them together need not. After a fill it cancels what the cash no longer covers; the bot reads the balance again right then, and a market that no longer fits it rests only what closes a position. What can be held is bounded by the cash in the account, all of it, October's part included.
 - **At most 60 orders go out in a pass** (`PLACES`), the best-ranked markets first; a full book takes several passes. Each order gets its own share of its 15 minutes, 60% to all of it (`RENEW_FROM`), so they are not renewed all at once.
 - **Orders** are post-only with a 15-minute expiry, renewed before it. The fair test never falls back to orders without an expiry. Ten refusals in a row stop placing for 5 minutes.
+- **A restart keeps the orders** (Jack 2026-12-30: "Restarts should leave orders up to maximize quote time, like on kalshi"). `restart_polymarket.ps1` puts an empty file `RESTART` in the run folder. The bot ends after its next pass and leaves its orders; the new one takes them over from the exchange's own list, and quotes the same markets at its first pass (`resume.json`), before it ranks. A bot that was killed leaves them too, for up to their 15 minutes. If `resume.json` is older than that, or another version wrote it, the bot ranks first (about 100 seconds) with the orders resting. They are cancelled instead after a `HALT` file or a loss stop, or while an empty file `cancel_on_restart.txt` lies in `run-logs\polymarket-imm\fair-test\` (**the way to turn this off**). Before this, a restart had no orders out for about 2.5 minutes.
 - **Books come from Polymarket's stream.** The REST book is a public cache and can be 30 seconds old (`Cache-Control: max-age=30`, measured 2026-12-29); the stream is about 0.1 s behind. REST stands in when the stream is down or lacks a change we know of, and every re-rank checks one against the other. A `NO_STREAM` file in the run folder, read at the start, goes back to REST alone.
 - **Our own orders come out of a book as they stood when it was made** (its `transactTime`). Set against today's orders, an old book makes the others look too small after we place and too big after we cancel, and the bot cancels and places again for nothing.
-- **A pass comes early**, at least 5 seconds after the last one began, when one of our orders fills, a middle moves 2c, or 20 contracts trade in a market we quote. `status.json` counts them (`early`).
+- **A pass comes early**, at least 5 seconds after the last one began, when one of our orders fills, a middle moves 2c, 20 contracts trade in a market we quote, or Kalshi's middle leaves the price we used by 1c. `status.json` counts them (`early`).
 - **An order whose answer was lost** is looked for in the exchange's list, and taken on or cancelled.
 - **An order the list leaves out** still counts as resting until Polymarket says it is filled, cancelled, refused or expired, or its 15 minutes are over.
 - **A mark needs real size on both sides, 10c or closer.** Otherwise the last mark stays, moved only as far as the side that is left says, so an emptied book cannot fake a loss.

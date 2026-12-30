@@ -7,6 +7,7 @@
 #   without it: paper, live reads and simulated orders.
 # One task either way, so the two never run together. Stop a running one first:
 #   Stop-ScheduledTask "KL polymarket fair test"
+# For new code alone there is no need to register again: restart_polymarket.ps1.
 #
 # WINDOWLESS: pythonw.exe, as the dashboard server does. Two triggers: at logon,
 # and every 15 minutes as a watchdog (IgnoreNew skips it while the bot runs, and
@@ -15,7 +16,7 @@
 #
 # Read:  python polymarket_imm_eval.py --fair-test [--live]
 # Stop:  an empty file run-logs\polymarket-imm\HALT cancels every order and idles (that first:
-#        a killed process leaves its orders up to 15 minutes). Then
+#        a stopped process leaves its orders resting up to 15 minutes, for the next one). Then
 #        Disable-ScheduledTask "KL polymarket fair test"; Stop-ScheduledTask "KL polymarket fair test"
 param([switch]$Live)
 $Repo = "C:\Users\jackd\Documents\KL"
