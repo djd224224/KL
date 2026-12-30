@@ -74,6 +74,20 @@ def sample(root, **status):
     return run
 
 
+def board(run):
+    """What polymarket_board's pass leaves: a quoted market, unquoted ones, one new, one ending, one to come."""
+    base = {"cat": "FIN", "since": NOW - 90 * 86400, "ends": None, "pool": 50.0, "why": "company numbers: not approved"}
+    os.makedirs(os.path.join(run, "fair"), exist_ok=True)
+    with open(os.path.join(run, "fair", "board.json"), "w", encoding="utf-8") as f:
+        json.dump({"generated_at": iso(NOW - 600), "sports": 33000, "markets": {
+            DEM: {**base, "q": "Winning party 2028", "cat": "POL", "why": "", "ends": NOW + 86400},
+            "kpic-nvda-q4rev-2099-03-01-gt1": {**base, "q": "NVIDIA </script> revenue", "est": 4.0, "usd": 50.0, "since": NOW - 3600},
+            "stsc-suez-2099-02-01-a": {**base, "q": "Ships through Suez", "cat": "GEO", "why": "no match on Kalshi"},
+            "skistc-vail-2099-01-31-90in": {**base, "q": "Vail", "cat": "CLI", "why": "", "est": 1.2, "usd": 30.0}},
+            "upcoming": {"tc-nyc-2099-01-03-a": {"q": "High in New York", "cat": "CLI", "starts": NOW + 5 * 3600, "period": "day_of", "pool": 75.0,
+                                                 "why": "daily weather: not looked at yet"}}}, f)
+
+
 class Page(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
@@ -111,6 +125,19 @@ class Build(Page):
             json.dump({"pairs": {slug: {"event": "KXOSCARACTO-99", "ticker": "KXOSCARACTO-99-A", "me": True, "dir": 1, "bets": [], "dark": []}}}, f)
         self.assertEqual(D.build(run, NOW)["names"][slug][1], "auto")
         self.assertIn("auto", D.FAMILIES)
+
+    def test_what_is_not_quoted_is_new_and_is_coming(self):
+        run = sample(self.root)
+        self.assertEqual(D.build(run, NOW)["board"], {})             # before the first pass
+        board(run)
+        m = D.build(run, NOW)
+        b = m["board"]
+        self.assertEqual([(r["q"], r["est"], r["why"]) for r in b["unquoted"]["rows"]],
+                         [("NVIDIA </script> revenue", 4.0, "company numbers: not approved"), ("Vail", 1.2, "limit:budget"), ("Ships through Suez", 0.0, "no match on Kalshi")])
+        self.assertEqual(([r["q"] for r in b["new"]], [r["kind"] for r in b["upcoming"]], [(r["kind"], r["live"]) for r in b["ends"]]),
+                         (["NVIDIA </script> revenue"], ["Daily temperature"], [("Elections", 3.0)]))
+        self.assertEqual((b["quoted"], b["markets"]), (1, 4))
+        self.assertNotIn("NVIDIA </script>", D.render(m))
 
     def test_the_strip_carries_no_account_figure(self):
         sample(self.root)
@@ -154,14 +181,14 @@ class Render(Page):
 
         def full(run, now=None):
             return real(run, NOW)
-        for name, prep in (("full", lambda: sample(self.root)), ("empty", lambda: shutil.rmtree(os.path.join(self.root, "live")))):
+        for name, prep in (("full", lambda: board(sample(self.root, night=3))), ("empty", lambda: shutil.rmtree(os.path.join(self.root, "live")))):
             prep()
             with mock.patch.object(D, "build", full):
                 D.main(["--root", self.root])
             url = pathlib.Path(self.root, D.PAGE).as_uri()
             for view, w, h in K.VIEWS:
                 marks, bad, _ = K.check_view(K.browser(), url, view, name, w, h, self.root)
-                self.assertEqual((bad, marks["sections"]), ([], 12), (name, view))
+                self.assertEqual((bad, marks["sections"]), ([], 13), (name, view))
 
 
 if __name__ == "__main__":

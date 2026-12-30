@@ -249,6 +249,7 @@ class TestPairs(unittest.TestCase):
         for slug, want in ((BO, "election"), ("pvwc-usp-tx-2028-11-07-dem", "election"), (SKI, "ski"), (jobs, "us_data"),
                            ("rdc-usfed-fomc-2027-01-27-cut50", "us_data"), ("nfpc-usnfp-sa-december-2027-01-08-gt0", "us_data"),
                            ("cpic-uscpi-dec-yoy-2027-01-13-gt2pt5pct", "us_data"), ("gdpc-us-saa-q4-2027-01-28-gt1pt0", "us_data"),
+                           ("tac-oscars-2027-03-14-bestact-a", "awards"), ("tac-gg-2027-01-10-bestdir-b", "awards"),
                            (boj, ""), (ANN, ""), ("cbbc-duke-unc", "")):
             self.assertEqual(pf.size_kind(slug), want, slug)
 
@@ -729,6 +730,78 @@ class TestFairBook(_Book):
         self.book.set_markets({"rdc-usfed-fomc-2099-01-27-nochng": ""})
         self.book.tick()
         self.assertEqual(self.procs, [])
+
+
+class TestBoard(_Book):
+    """The bot's side of polymarket_board: one pass for each reading of the reward list."""
+    ROWS = [{"marketSlug": "kpic-a", "category": "FIN"}]
+
+    def passes(self):
+        return [p for (a, _), p in zip(self.args, self.procs) if a[2] == "board"]
+
+    def test_one_pass_for_each_reading_of_the_list(self):
+        self.book.tick()
+        self.assertEqual(self.procs, [])                            # no list yet
+        self.book.set_markets({"rdc-usfed-fomc-2099-01-27-nochng": ""})
+        self.book.board(self.ROWS, 7)
+        self.book.tick(quoted=["b", "a"])
+        (args, kw), = self.args
+        self.assertEqual(args[1:], [os.path.join(pf.HERE, "polymarket_fair.py"), "board", "--dir", self.root])
+        self.assertEqual(kw["env"]["POLYMARKET_US_MAX_RPS"], str(pf.BOARD_RPS))
+        job = pf.read_json(os.path.join(self.root, "board_in.json"))
+        self.assertEqual((job["rows"], job["sports"], job["quoted"], list(job["why"])),
+                         (self.ROWS, 7, ["a", "b"], ["rdc-usfed-fomc-2099-01-27-nochng"]))
+        self.book.board(self.ROWS, 8)
+        self.book.tick()
+        self.assertEqual(len(self.procs), 1)                        # still running
+        self.procs[0].code = 0
+        self.book.tick()
+        self.assertEqual(len(self.procs), 2)                        # the list was read again meanwhile
+        self.procs[1].code = 1
+        self.book.tick()
+        self.assertEqual(len(self.procs), 2)                        # a failed pass waits for the next list
+        self.assertIn("board pass failed (exit 1); see board.log", self.logs)
+
+    def test_a_hanging_pass_is_stopped_and_so_is_one_at_the_end(self):
+        self.book.board(self.ROWS, 0)
+        self.book.tick()
+        self.book._board_started -= pf.BOARD_KILL_S + 1
+        self.book.tick()
+        self.assertTrue(self.procs[0].killed)
+        self.book.board(self.ROWS, 0)
+        self.book.tick()
+        self.book.stop()
+        self.assertTrue(self.procs[1].killed)
+
+    def test_one_that_cannot_start_does_not_hold_up_the_quotes(self):
+        self.book.board(self.ROWS, 0)
+        with mock.patch.object(pf, "write_json", side_effect=PermissionError("in use")):
+            self.book.tick()
+            self.book.tick()
+        self.assertEqual(([x for x in self.logs if "board" in x], self.procs), (["board pass not started: in use"], []))
+
+    def test_never_beside_the_other_passes_nor_with_the_off_file(self):
+        self.book.board(self.ROWS, 0)
+        for name in ("_ski_proc", "_match_proc"):
+            setattr(self.book, name, _Proc())
+            self.book.tick()
+            self.assertEqual(self.passes(), [], name)
+            setattr(self.book, name, None)
+        off = os.path.join(self.root, pf.BOARD_OFF)
+        pf.write_json(off, {})
+        self.book.tick()
+        self.assertEqual(self.passes(), [])
+        os.remove(off)
+        self.book.tick()
+        self.assertEqual(len(self.passes()), 1)
+        with mock.patch.object(pf, "kalshi_closed", lambda now: False):
+            self.book.offer([ANN])
+            self.book.tick()
+            self.assertEqual(len(self.procs), 1)                    # the matcher waits for it too
+            self.procs[0].code = 0
+            self.book.tick()
+            self.book.tick()
+        self.assertEqual([a[2] for a, _ in self.args], ["board", "match"])
 
 
 class TestNewEvents(_Book):
