@@ -85,6 +85,14 @@ class TestWatch(live.LiveCase):
         self.b.write_status()
         self.assertEqual(self.look(), ["family:ski"])
 
+    def test_a_live_feed_down_for_long(self):
+        now = time.time()
+        feed = lambda s: {"markets": {"down_since": now - s, "drops": 3}, "fills": {"down_since": None, "drops": 0}}
+        self.assertEqual(self.look(stream=feed(1200)), [])
+        self.assertEqual(self.look(stream=feed(2400), closed=True), [])            # Thursday morning
+        self.assertEqual((self.look(closed=False), self.look()), (["stream markets"], []))
+        self.assertEqual(self.look(stream=None), [])
+
     def test_limits(self):
         self.assertEqual(self.look(use={"party:2028": 210.0, "budget": 900.0}), [])
         self.assertEqual(self.look(), ["over party:2028"])

@@ -41,7 +41,7 @@ Modes:
 Config is PMIMM_* env vars (Config.from_env). Logs go to
 run-logs/polymarket-imm/{paper,live}/ (the fair test's to .../fair-test/). A HALT
 file in that directory cancels everything and idles the bot until it's removed. The fair
-test also reads UNWIND_ONLY there (it only closes what it holds) and market_stop.json one
+test also reads NO_STREAM there (at its start: books over REST), UNWIND_ONLY (it only closes what it holds) and market_stop.json one
 level up (markets stopped by hand); its other controls are in polymarket_risk.py.
 """
 from __future__ import annotations
@@ -64,6 +64,7 @@ from zoneinfo import ZoneInfo
 
 import imm_single_instance
 import polymarket_fair as pf
+import polymarket_feed
 import polymarket_live as pl
 import polymarket_risk as pr
 import polymarket_us_client
@@ -85,6 +86,12 @@ GAP_HALT_S = 4 * 3600.0
 REJECT_PAUSE_S = 120.0        # a refused order's side rests this long
 REJECTS_MAX = 10              # this many refused in a row ...
 REJECTS_PAUSE_S = 300.0       # ... and nothing is placed for this long
+CLOCK_S = 1.0                 # how far our clock and the exchange's may be apart
+GONE_KEEP_S = 120.0           # a book older than this is not read any more (REST's cache: 30 s)
+STREAM_LATE_S = 10.0          # the stream is 0.1 s behind; this long without a change we know of = it missed it
+EARLY_S = 5.0                 # passes start at least this far apart, whatever the stream shows
+WAKE_MOVE = 0.02              # what ends the wait for the next pass: the middle moved this much,
+WAKE_QTY = 20.0               # this many contracts traded, or a fill of ours
 LOOKUPS = 10                  # vanished orders looked up per pass
 ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
 ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives 15 minutes)
@@ -345,6 +352,12 @@ class Tape:
     last_px: Optional[int]
     bid: Optional[int]
     ask: Optional[int]
+
+
+def book_time(md: dict) -> Optional[float]:
+    """When the exchange last changed this book."""
+    at = parse_ts(md.get("transactTime"))
+    return at.timestamp() if at else None
 
 
 def read_tape(md: dict, bids: List[Level], offers: List[Level], ts: float) -> Tape:
@@ -1057,11 +1070,17 @@ class PolymarketIMM:
         self._paid_ts = 0.0
         self._account_ts = 0.0
         self.account: dict = {}
+        # Polymarket's stream (polymarket_feed.py): only run() opens it
+        self.feed: Optional[polymarket_feed.PolymarketFeed] = None
+        self.gone: List[Tuple[LiveOrder, float]] = []      # cancelled a moment ago, and when: an older book still has them
+        self.changed: Dict[str, float] = {}        # market -> the last change of its book we know of
+        self.seen: Dict[str, tuple] = {}           # market -> its middle and count at the last pass
+        self.early: Counter = Counter()            # why passes came early
         if cfg.keep_state:
             self._load_state()
         if self.booked:
             self.my_ids = self._journal_recent()
-            self.trades = self.trades or pl.TradeTape(time.time(), parse_ts)
+            self.trades = self.trades or pl.TradeTape(time.time() - CLOCK_S, parse_ts)
 
     @property
     def ledger(self) -> Dict[str, Position]:
@@ -1234,6 +1253,35 @@ class PolymarketIMM:
             self.info_cache[slug] = info
         return info
 
+    def rest_book(self, slug: str) -> dict:
+        md = self.client.book(slug)
+        self.changed[slug] = max(self.changed.get(slug, 0.0), book_time(md) or 0.0)
+        return md
+
+    def read_book(self, slug: str) -> dict:
+        """The stream's book; REST's, up to 30 seconds old, when the stream has none or lacks
+        a change we know of: an order of ours, or one REST has shown."""
+        md = self.feed.book(slug) if self.feed else None
+        if md is None:
+            return self.rest_book(slug)
+        at, known = book_time(md), self.changed.get(slug, 0.0)
+        if at is None or at >= known - CLOCK_S or time.time() - known < STREAM_LATE_S:
+            return md
+        self.changed.pop(slug, None)             # one new connection for it, not one a pass
+        log(f"the stream lacks a change of {slug} from {time.time() - known:.0f} s ago: connecting again")
+        self.feed.markets.again()
+        return self.rest_book(slug)
+
+    def others(self, slug: str, md: dict) -> Tuple[List[Level], List[Level]]:
+        """The book without our orders, as they stood when it was made. Against today's orders
+        an old book makes the others too small after a place and too big after a cancel, and the
+        bot cancelled and placed again for nothing (12/29)."""
+        bids, offers = parse_book(md)
+        if not self.live:
+            return bids, offers
+        at = book_time(md)
+        return subtract_own(bids, self._own(slug, "bid", at)), subtract_own(offers, self._own(slug, "ask", at))
+
     def fetch_books(self, slugs: List[str]) -> Dict[str, Tuple[MarketInfo, dict]]:
         """slug -> (info, book) for many markets at once; the client's pacer
         keeps the total under the rate limit, threads just hide the latency."""
@@ -1242,7 +1290,8 @@ class PolymarketIMM:
                 info = self.market_info(slug)
                 if info is None:
                     return slug, None
-                return slug, (info, self.client.book(slug))
+                md = self.rest_book(slug)        # what we quote is also checked against the stream here
+                return slug, (info, self.read_book(slug) if self.feed and slug in self.selected else md)
             except PolymarketUSError as e:
                 log(f"skip {slug}: {e.status}")
                 return slug, None
@@ -1252,11 +1301,7 @@ class PolymarketIMM:
     def evaluate(self, cand: Candidate, info: MarketInfo, md: dict,
                  at: Optional[float] = None) -> Tuple[List[Quote], float, ShareEst]:
         """Quotes we'd rest (at the time `at`), our expected $/s, and the share estimate."""
-        bids, offers = parse_book(md)
-        own_b = self._own(cand.slug, "bid")
-        own_a = self._own(cand.slug, "ask")
-        if self.live:
-            bids, offers = subtract_own(bids, own_b), subtract_own(offers, own_a)
+        bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels,
@@ -1493,6 +1538,16 @@ class PolymarketIMM:
                     self.risk.on_family_loss(fam, now)
         self.risk.tidy(now)
 
+    def look(self, slug: str, md: dict) -> str:
+        """On the stream's thread: what the next pass should not wait for. Kalshi's bot acts
+        between passes too."""
+        if slug not in self.selected or slug not in self.seen:
+            return ""
+        (mid, shares), now = self.seen[slug], (book_mark(*self.others(slug, md)), book_stats(md)[0])
+        if None not in (mid, now[0]) and abs(now[0] - mid) >= WAKE_MOVE * PIPS:
+            return "jump"
+        return "burst" if None not in (shares, now[1]) and now[1] - shares >= WAKE_QTY else ""
+
     def cancel_held(self) -> None:
         """Cancel at once what a new hold covers, not when each market's turn comes."""
         n = sum(self.risk.counts.values())
@@ -1503,11 +1558,13 @@ class PolymarketIMM:
         if not hit:
             return
         if self.live:
+            at = time.time()
             try:
                 self.client.cancel_orders([(o.order_id, o.slug) for o in hit])
             except PolymarketUSError as e:       # each market's own pass cancels them
                 log(f"batch cancel failed ({e.status})")
                 return
+            self._left(hit, at)
         for o in hit:
             self.orders.pop(o.order_id, None)
             self._sink("orders", {"op": "cancel", "id": o.order_id, "slug": o.slug, "side": o.side,
@@ -1515,12 +1572,22 @@ class PolymarketIMM:
 
     # --------------------------------------------------------------- state
 
-    def _own(self, slug: str, side: str) -> Dict[int, float]:
+    def _own(self, slug: str, side: str, at: Optional[float] = None) -> Dict[int, float]:
+        """Our resting size by price: now, or in a book made at `at`."""
+        rows = list(self.orders.values())       # snapshot: the refresh thread reads this too
+        if at is not None:
+            rows = [o for o in rows if o.placed_ts <= at + CLOCK_S] + [
+                o for o, gone in self.gone if o.placed_ts <= at + CLOCK_S < gone]
         out: Dict[int, float] = {}
-        for o in list(self.orders.values()):    # snapshot: the refresh thread reads this too
+        for o in rows:
             if o.slug == slug and o.side == side:
                 out[o.price] = out.get(o.price, 0.0) + o.remaining
         return out
+
+    def _left(self, orders: List[LiveOrder], at: float) -> None:
+        """Cancelled by a request made at `at`."""
+        self.gone = [g for g in self.gone if at - g[1] < GONE_KEEP_S] + [(o, at) for o in orders]
+        self.changed.update((o.slug, at) for o in orders)
 
     def _halted_sides(self, slug: str, at: Optional[float] = None) -> frozenset:
         now = at or time.time()
@@ -2015,6 +2082,7 @@ class PolymarketIMM:
             return
         self._refused = 0
         self.orders[oid] = LiveOrder(oid, slug, q.side, q.price, q.size, now)
+        self.changed[slug] = now
         self._keep_id(oid, slug)
         self._sink("orders", {"op": "place", "id": oid, "slug": slug, "side": q.side,
                               "price": q.price / PIPS, "qty": q.size, "tif": body["tif"],
@@ -2022,8 +2090,10 @@ class PolymarketIMM:
 
     def cancel(self, o: LiveOrder, reason: str) -> None:
         if self.live:
+            at = time.time()
             try:
                 self.client.cancel_order(o.order_id, o.slug)
+                self._left([o], at)
             except PolymarketUSError as e:
                 if e.status not in (404, 409):
                     raise
@@ -2054,6 +2124,7 @@ class PolymarketIMM:
         if self.orders:
             self._sink("orders", {"op": "cancel_all", "n": len(self.orders), "reason": reason})
             log(f"cancelled {len(self.orders)} orders ({reason})")
+            self._left(list(self.orders.values()), time.time())
         self.orders.clear()
         if self.booked:
             self._verify_cancelled()
@@ -2085,17 +2156,17 @@ class PolymarketIMM:
     # --------------------------------------------------------------- cycle
 
     def read_books(self, slugs: List[str]) -> Iterator[Tuple[str, Optional[dict]]]:
-        """(slug, book) in order, None for a failed read. One at a time by default; with
-        book_threads the next ones are already on their way while a market is quoted."""
+        """(slug, book) in order, None for a failed read. One at a time by default and from the
+        stream; with book_threads the next ones are already on their way while a market is quoted."""
         def one(slug: str):
             try:
-                return slug, self.client.book(slug)
+                return slug, self.read_book(slug)
             except PolymarketUSError as e:
                 if e.status == 503 and self.cfg.book_threads > 1:
                     raise                        # maintenance: run() clears the orders once
                 log(f"book {slug}: {e.status}")
                 return slug, None
-        if self.cfg.book_threads <= 1:
+        if self.cfg.book_threads <= 1 or (self.feed and self.feed.markets.alive()):
             yield from map(one, slugs)
             return
         ex = ThreadPoolExecutor(max_workers=self.cfg.book_threads)
@@ -2140,6 +2211,8 @@ class PolymarketIMM:
         if self.fairs:
             self.fairs.tick(self._own_all if self.live else dict)
         self.maybe_refresh(now_dt)
+        if self.feed:
+            self.feed.set_markets(self.selected)
         self.mark_held()
         self.update_equity()
         pnl = self.day_pnl()
@@ -2179,10 +2252,8 @@ class PolymarketIMM:
             if md.get("state") not in (None, "MARKET_STATE_OPEN"):
                 self.cancel_market(slug, f"state {md.get('state')}")
                 continue
-            bids, offers = parse_book(md)
             last_px = book_stats(md)[1]
-            ext_b = subtract_own(bids, self._own(slug, "bid")) if self.live else bids
-            ext_o = subtract_own(offers, self._own(slug, "ask")) if self.live else offers
+            ext_b, ext_o = self.others(slug, md)
             # two marks: real (dust ignored) values positions and checks the anchor;
             # raw (plain touch) feeds the swing breaker -- on a hollow book the real
             # mark leaps whenever dust near the touch comes and goes (live 10/4:
@@ -2192,6 +2263,7 @@ class PolymarketIMM:
             if mark is not None:
                 self.marks[slug] = mark
             tape = read_tape(md, ext_b, ext_o, time.time())
+            self.seen[slug] = (raw, tape.shares)
             if not self.live:
                 for o in [o for o in self.orders.values() if o.slug == slug]:
                     qty = quantize(paper_fill(o, ext_b, ext_o, self.tapes.get(slug), tape), sel.info.min_qty)
@@ -2347,6 +2419,7 @@ class PolymarketIMM:
                 "hold_counts": self.risk.counts, "unwind": self.risk.unwind,
                 "market_halts": {s: t for s, t in self.market_halt.items() if t > now},
                 "trouble": dict(self.trouble), "account": self.account,
+                "stream": self.feed.status() if self.feed else None, "early": dict(self.early),
                 "limits": {"budget": self.cfg.budget, "daily_loss": self.cfg.daily_loss,
                            "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps},
                 "use": {g: round(v, 2) for g, v in self.group_use.items() if v > 0.005},
@@ -2371,6 +2444,16 @@ class PolymarketIMM:
                 log(f"no pass for {STUCK_S / 60:.0f} min: ending the process")
                 os._exit(3)
 
+    def _wait(self, due: float, start: float) -> None:
+        """Until the next pass is due, or the stream shows what should not wait. With nothing
+        resting there is nothing to protect."""
+        if self.feed and self.orders:
+            time.sleep(max(0.0, min(due, start + EARLY_S) - time.time()))
+            if self.feed.woke.wait(max(0.0, due - time.time())):
+                self.early[self.feed.why] += 1
+                return
+        time.sleep(max(0.0, due - time.time()))
+
     def run(self, once: bool = False) -> None:
         log(f"start: {'LIVE' if self.live else 'paper'}, levels {self.cfg.levels}, "
             f"max {self.cfg.max_markets} mkts, budget ${self.cfg.budget:.0f}, "
@@ -2381,10 +2464,15 @@ class PolymarketIMM:
                 log(f"cancelled {n} orders left by an earlier run")
         if self.booked and not once:
             threading.Thread(target=self._watchdog, name="pmimm-watchdog", daemon=True).start()
+            if not os.path.exists(os.path.join(self.dir, "NO_STREAM")):
+                self.feed = polymarket_feed.PolymarketFeed(self.client.sign_headers, self.look, log)
+                self.feed.start()
         try:
             while True:
                 t0 = time.time()
                 self.closed = False
+                if self.feed:
+                    self.feed.woke.clear()
                 try:
                     self.cycle()
                     self.errors, self.pass_ts = 0, time.time()
@@ -2408,12 +2496,14 @@ class PolymarketIMM:
                 self.write_status()
                 if once:
                     break
-                time.sleep(max(0.0, self.cfg.poll_s - (time.time() - t0)))
+                self._wait(t0 + self.cfg.poll_s, t0)
         except KeyboardInterrupt:
             log("interrupted")
         finally:
             self.cancel_everything("shutdown")
             self.write_status()
+            if self.feed:
+                self.feed.stop()
             if self.fairs:
                 self.fairs.stop()
             if self.cfg.keep_state:

@@ -175,6 +175,15 @@ class TestFillsFromTrades(LiveCase):
         bot.cycle()
         self.assertEqual((sum(p.pos for p in bot.ledger.values()), bot.day_fills), (0, 0))
 
+    def test_a_fill_dated_just_before_the_start_is_booked(self):
+        start = time.time()
+        bot = self.bot([DEM])
+        bot.cycle()
+        row = self.x.fill(DEM, "bid", 50)
+        row["createTime"] = iso(start - 0.5)                             # the exchange's clock is half a second behind
+        bot.cycle()
+        self.assertEqual(bot.day_fills, 1)
+
     def test_the_position_moving_first_pulls_the_quotes_and_books_later(self):
         bot = self.bot([CUT, HOLD])
         bot.cycle()

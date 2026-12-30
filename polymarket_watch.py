@@ -6,7 +6,7 @@ Task "KL polymarket watch", every 5 minutes. It only looks and emails: the bot d
 cancelling, its orders expire within 15 minutes when it dies, and its task starts it again.
 
 What it reads:
-- the bot's status.json: how old it is, its stops, the dollars it says it uses;
+- the bot's status.json: how old it is, its stops, its live feeds, the dollars it says it uses;
 - the exchange itself: our resting orders and what they put at risk, so a bot that counts
   wrong is caught too (what the Kalshi side's limits audit is for).
 
@@ -34,6 +34,9 @@ STALE_S = 600.0          # no finished pass for this long is a stopped bot ...
 CLOSED_S = 3 * 3600.0    # (this long while Polymarket answers "closed": Thursdays 6-8am ET)
 CONFIRM_S = 60.0         # ... if it still is a minute later (the PC may have just woken up)
 TWICE = ("orders", "over", "account")     # these count only on the second check in a row
+STREAM_DOWN_S = 1800.0   # a live feed down this long is worth an email: the bot goes on without it
+STREAMS = {"markets": ("books", "on books up to 30 seconds old"),
+           "fills": ("our fills", "it can see a fill up to 20 seconds late")}
 OVER = 1.02              # a limit is exceeded past this multiple of it
 OFF = "To turn it off: an empty file named HALT in run-logs\\polymarket-imm\\ cancels every order."
 
@@ -97,6 +100,12 @@ def findings(st: dict, now: float, seen: dict, book: Optional[Tuple[int, float]]
         cap = limits.get("budget") if g == "budget" else (limits.get("group_caps") or {}).get(g.split(":")[0])
         if cap and usd > OVER * cap:
             out.append((f"over {g}", f"Over a limit: {g} uses ${usd:.0f} of ${cap:.0f}."))
+    for name, s in (st.get("stream") or {}).items():
+        down = s.get("down_since")
+        if down and now - down > STREAM_DOWN_S and not st.get("closed"):
+            what, cost = STREAMS[name]
+            out.append((f"stream {name}", f"Polymarket's live feed of {what} has been down for {(now - down) / 60:.0f} "
+                                          f"minutes. The bot still quotes, but {cost}."))
     if book is None:
         out.append(("account", "The account could not be read at Polymarket on two checks in a row."))
     else:

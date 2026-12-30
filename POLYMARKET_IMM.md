@@ -23,9 +23,10 @@ The runs so far:
 | `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
 | `polymarket_risk.py` | Kalshi's risk controls for the fair test: what a fill, a sweep, the tape or a loss stops, and for how long. |
 | `polymarket_live.py` | What Polymarket says happened to our orders: our fills from its trade list, checked against its position list. |
-| `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop or passes a limit. |
+| `polymarket_feed.py` | Polymarket's own streams, live only: every book we quote, and our fills. |
+| `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop, passes a limit, or a stream is down 30 minutes. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
-| `test_polymarket_{imm,fair,risk,live,watch,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
+| `test_polymarket_{imm,fair,risk,live,feed,watch,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
 
@@ -160,7 +161,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 | Hand stops, news pauses, election week | Kalshi's own files are read, so a stop there stops the same market here; `market_stop.json` in the run folder adds to them |
 | Limits audit | `polymarket_watch.py`, from Polymarket's own order list |
 
-Not carried over: exchange-side order groups (Polymarket has none), so a sweep is seen at the next pass and not inside it; the national flow stand-down (its tape has no side); mention live events (no such markets quoted); low-risk mode.
+Not carried over: exchange-side order groups (Polymarket has none), so a sweep is seen at the next pass, which a fill brings forward (see "Live"); the national flow stand-down (its tape has no side); mention live events (no such markets quoted); low-risk mode.
 
 **Kept across restarts:** positions, accruals, the day's totals (`state.json`) and market names (`markets.json`). One process at a time.
 
@@ -178,6 +179,9 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 
 - **Our fills are the trades that carry our order ids.** The account also holds October's leftovers and Jack trades it by hand, so its cash and net positions are not the bot's to score: P&L starts at 0 and counts only the bot's own fills. A position that moved without a trade row stops new orders on that side at once; a gap still open after 10 minutes halts the market 4 hours and emails.
 - **Orders** are post-only with a 15-minute expiry, renewed before it. The fair test never falls back to orders without an expiry. Ten refusals in a row stop placing for 5 minutes.
+- **Books come from Polymarket's stream.** The REST book is a public cache and can be 30 seconds old (`Cache-Control: max-age=30`, measured 2026-12-29); the stream is about 0.1 s behind. REST stands in when the stream is down or lacks a change we know of, and every re-rank checks one against the other. A `NO_STREAM` file in the run folder, read at the start, goes back to REST alone.
+- **Our own orders come out of a book as they stood when it was made** (its `transactTime`). Set against today's orders, an old book makes the others look too small after we place and too big after we cancel, and the bot cancels and places again for nothing.
+- **A pass comes early**, at least 5 seconds after the last one began, when one of our orders fills, a middle moves 2c, or 20 contracts trade in a market we quote. `status.json` counts them (`early`).
 - **An order whose answer was lost** is looked for in the exchange's list, and taken on or cancelled.
 - **An order the list leaves out** still counts as resting until Polymarket says it is filled, cancelled, refused or expired, or its 15 minutes are over.
 - **A mark needs real size on both sides, 10c or closer.** Otherwise the last mark stays, moved only as far as the side that is left says, so an emptied book cannot fake a loss.
@@ -203,5 +207,5 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 - **Pool split** across an event's markets: even split assumed, by `question` in the fair test (see above).
 - **Ask-side orders** use `BUY_SHORT` at the YES price (or `SELL_LONG` when long), and bid-side orders use `BUY_LONG` (or `SELL_SHORT`). Netting of YES vs NO inventory is assumed from the docs ("NO is synthetic").
 - **Live fill detection outside the fair test** still uses net-position deltas at our resting price. The trade record does carry the side, order id and price, and the fair test reads them.
-- **Order books are polled over REST**, not streamed. The WebSocket market channel (100 markets/subscription) would cut latency.
+- **Order books outside the live fair test** are polled over REST, so they can be 30 seconds old. Paper runs too: a paper fill is judged on such a book.
 - **Regulatory risk:** the CFTC 8/12 advisory and a reported probe of incentive programs (memory: polymarket-incentives-and-cftc-probe).

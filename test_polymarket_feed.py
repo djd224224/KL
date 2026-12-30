@@ -1,0 +1,355 @@
+"""Unit tests for polymarket_feed.py and what the live fair test does with it
+-- run: python -m unittest test_polymarket_feed"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import polymarket_feed as F
+import polymarket_imm as pm
+import test_polymarket_live as live
+
+A, B = live.VAIL, live.VAIL2
+HEADER = "never in a log line"
+
+
+class Socket:
+    """One connection that reads a list: dicts are messages, exceptions are raised, callables run."""
+
+    def __init__(self, script):
+        self.script, self.sent, self.pongs, self.closed = list(script), [], 0, False
+        self.last_rx = time.monotonic()
+
+    def connect(self):
+        pass
+
+    def settimeout(self, secs):
+        pass
+
+    def send_json(self, obj):
+        self.sent.append(obj)
+
+    def ping(self):
+        self.sent.append("ping")
+
+    def recv_message(self):
+        if not self.script:
+            raise F.WSClosed("end of the script")
+        x = self.script.pop(0)
+        if callable(x):
+            x = x() or TimeoutError()
+        if isinstance(x, Exception):
+            raise x
+        self.last_rx = time.monotonic()
+        return 1, json.dumps(x).encode()
+
+    def close(self):
+        self.closed = True
+
+
+def md(slug, bid=40, ask=42, at=None, qty=900, shares=0):
+    row = live.book(bid, ask, shares=shares)
+    row["bids"][0]["qty"] = row["offers"][0]["qty"] = str(qty)
+    return {**row, "marketSlug": slug, "transactTime": live.iso(at)}
+
+
+def execution(kind):
+    return {"orderSubscriptionUpdate": {"execution": {"type": "EXECUTION_TYPE_" + kind}}}
+
+
+class FeedCase(unittest.TestCase):
+    def setUp(self):
+        self.logged, self.headers = [], []
+
+    def feed(self, *scripts, look=lambda slug, md: ""):
+        """A feed whose connections read these lists, one after the other."""
+        self.socks = [Socket(s) for s in scripts]
+        left = list(self.socks)
+
+        def connect(url, headers):
+            self.headers.append(headers)
+            return left.pop(0)
+        return F.PolymarketFeed(lambda method, path: {"X-Sig": HEADER, "Content-Type": "json"}, look, self.logged.append, connect)
+
+    def play(self, stream):
+        with self.assertRaises(F.WSError):
+            stream._session()
+
+    def asked(self, sock):
+        return [m["subscribe"]["marketSlugs"] for m in sock.sent if m != "ping"]
+
+
+class TestBooks(FeedCase):
+    def test_a_book_is_served_only_while_connected(self):
+        got = []
+        f = self.feed([{"marketData": md(A)}, lambda: got.append((f.book(A), f.book(B)))], [lambda: got.append(f.book(A))])
+        f.set_markets([A])
+        self.play(f.markets)
+        self.assertEqual((got[0][0]["marketSlug"], got[0][1], f.book(A)), (A, None, None))
+        self.play(f.markets)
+        self.assertIsNone(got[1])                                        # connected again, but no book from before
+        self.assertTrue(all(s.closed for s in self.socks))
+        self.assertNotIn("Content-Type", self.headers[0])
+
+    def test_each_market_is_asked_for_once(self):
+        many = [f"m{i:03d}" for i in range(150)]
+        f = self.feed([lambda: f.set_markets(many + [A]), TimeoutError(), lambda: f.set_markets([A]), TimeoutError()])
+        f.set_markets(many)
+        with self.assertRaisesRegex(F.WSClosed, "no longer quote"):       # 150 left over: a new connection
+            f.markets._session()
+        self.assertEqual([len(x) for x in self.asked(self.socks[0])], [100, 50, 1])
+
+    def test_a_refused_subscription_starts_over(self):
+        f = self.feed([{"requestId": "books-1", "error": "slug already subscribed: x"}])
+        f.set_markets([A])
+        with self.assertRaisesRegex(F.WSError, "already subscribed"):
+            f.markets._session()
+
+    def test_silence_is_a_dead_connection(self):
+        seen = []
+
+        def quiet():
+            self.socks[0].last_rx -= F.QUIET_S + 1
+            seen.append((f.markets.alive(), f.book(A)))
+        f = self.feed([{"marketData": md(A)}, quiet])
+        f.set_markets([A])
+        with self.assertRaisesRegex(F.WSClosed, "nothing heard"):
+            f.markets._session()
+        self.assertEqual(seen, [(False, None)])
+
+    def test_asked_to_start_over(self):
+        seen = []
+
+        def again():
+            f.markets.again()
+            seen.append(f.book(A))                                       # not trusted from here on
+        f = self.feed([{"marketData": md(A)}, again, {"marketData": md(A)}], [{"marketData": md(A)}, lambda: seen.append(f.book(A))])
+        with self.assertRaisesRegex(F.WSClosed, "asked for"):
+            f.markets._session()
+        self.play(f.markets)
+        self.assertIsNone(seen[0])
+        self.assertIsNotNone(seen[1])
+
+    def test_down_until_a_connection_has_been_steady(self):
+        f = self.feed([OSError("reset"), ], [lambda: None, F.WSClosed("x")])
+        s, naps = f.markets, []
+
+        def nap(secs):
+            naps.append(secs)
+            if len(naps) == 1:
+                self.assertIsNotNone(s.down_since)
+                mock.patch.object(F, "STEADY_S", 0.0).start()            # the next one is steady at once
+            else:
+                s.stop()
+        self.addCleanup(mock.patch.stopall)
+        with mock.patch.object(F.time, "sleep", nap):
+            s.run()
+        self.assertEqual((s.drops, naps), (2, [1.0, 1.0]))               # steady in between: the wait starts over
+        self.assertIsNotNone(s.down_since)
+        self.assertEqual([m.split()[2] for m in self.logged], ["dropped:", "is", "dropped:"])
+        self.assertNotIn(HEADER, "".join(self.logged))
+
+
+class TestWake(FeedCase):
+    def test_our_fills_wake_the_bot_and_nothing_else_does(self):
+        f = self.feed([execution("NEW"), execution("CANCELED"), lambda: self.assertFalse(f.woke.is_set()),
+                       {"heartbeat": {}}, execution("PARTIAL_FILL")])
+        self.play(f.fills)
+        self.assertEqual((f.woke.is_set(), f.why), (True, "fill"))
+        self.assertEqual(self.socks[0].sent[0]["subscribe"]["subscriptionType"], "SUBSCRIPTION_TYPE_ORDER")
+
+    def test_a_book_the_bot_should_look_at(self):
+        f = self.feed([{"marketData": md(A)}, lambda: self.assertFalse(f.woke.is_set()), {"marketData": md(A, 45, 47)}],
+                      look=lambda slug, md: "jump" if md["bids"][0]["px"]["value"] == "0.45" else "")
+        self.play(f.markets)
+        self.assertEqual((f.woke.is_set(), f.why), (True, "jump"))
+
+
+class _Stream:
+    """What the bot uses of the feed."""
+
+    def __init__(self, books=()):
+        self.books, self.markets, self.want, self.resets, self.up = dict(books), self, set(), 0, True
+        self.woke, self.why = F.threading.Event(), ""
+
+    def alive(self):
+        return self.up
+
+    def again(self):
+        self.resets += 1
+
+    def book(self, slug):
+        return self.books.get(slug) if self.up else None
+
+    def set_markets(self, slugs):
+        self.want = set(slugs)
+
+    def status(self):
+        return {"markets": {"down_since": None, "drops": 0}}
+
+
+class TestOldBooks(live.LiveCase):
+    """REST's book can be from before our own orders (12/29: 34 of 71 cancels were requotes)."""
+
+    def quoting(self, qty, now):
+        bot = self.bot([A])
+        self.x.books[A] = md(A, at=now, qty=qty)
+        bot.cycle()
+        self.assertEqual(self.sides(bot, A), {"bid", "ask"})
+        return bot
+
+    def test_a_book_from_before_our_order_is_all_somebody_elses(self):
+        bot = self.quoting(55, time.time() - 20)
+        bot.cycle()                                                      # still the old book: 55 less our 50 would leave 5
+        self.assertEqual(self.x.cancelled, [])
+        self.x.books[A] = md(A, qty=105)                                 # now with ours in it
+        bot.cycle()
+        self.assertEqual((self.x.cancelled, bot.tops[A][0][0]), ([], (40 * live.C, 55.0)))
+
+    def test_a_book_from_before_our_cancel_still_has_it(self):
+        bot = self.quoting(900, time.time() - 20)
+        placed = time.time()
+        old = md(A, at=placed + 1, qty=950)
+        with mock.patch.object(pm.time, "time", lambda: placed + 10):
+            bot.cancel_market(A, "test")
+        self.assertEqual(bot.others(A, old)[0][0], (40 * live.C, 900.0))
+        self.assertEqual(bot.others(A, md(A, at=placed + 12))[0][0], (40 * live.C, 900.0))
+        with mock.patch.object(pm.time, "time", lambda: placed + 10 + pm.GONE_KEEP_S):
+            bot._left([], pm.time.time())
+        self.assertEqual(bot.gone, [])
+
+    def test_a_held_side_and_a_full_stop_are_remembered_too(self):
+        bot = self.quoting(900, time.time() - 20)
+        bot.cooldown[(A, "bid")] = time.time() + 60
+        bot._holds_n = -1
+        bot.cancel_held()
+        bot.cancel_everything("test")
+        self.assertEqual({o.side for o, _ in bot.gone}, {"bid", "ask"})
+
+    def test_a_book_without_a_time_is_read_as_before(self):
+        bot = self.bot([A])
+        bot.cycle()
+        plain = live.book(40, 42)
+        self.assertEqual(bot.others(A, plain)[0][0], (40 * live.C, 850.0))
+
+
+class TestReads(live.LiveCase):
+    def streaming(self, **books):
+        bot = self.bot([A, B])
+        self.x.books[A] = md(A, at=time.time() - 300)                    # our order is the last change we know of
+        bot.cycle()                                                      # ranked and placed over REST
+        now = time.time() + 2
+        bot.feed = _Stream({A: md(A, at=now), B: md(B, at=now)})
+        self.x.reads.clear()
+        return bot
+
+    def test_the_stream_first_and_rest_behind_it(self):
+        bot = self.streaming()
+        bot.cycle()
+        self.assertEqual((self.x.reads, bot.feed.want), ([], {A, B}))
+        del bot.feed.books[B]
+        bot.cycle()
+        self.assertEqual(self.x.reads, [B])
+        bot.feed.up = False
+        bot.cycle()
+        self.assertEqual(sorted(self.x.reads), [A, B, B])
+
+    def test_a_stream_that_missed_our_order(self):
+        bot = self.streaming()
+        bot.feed.books[A] = md(A, at=time.time() - 300)
+        bot.cycle()
+        self.assertEqual(bot.feed.resets, 0)                             # it may still be on its way
+        bot.changed[A] -= pm.STREAM_LATE_S + 1
+        bot.cycle()
+        self.assertEqual((bot.feed.resets, self.x.reads), (1, [A]))
+        bot.cycle()
+        self.assertEqual(bot.feed.resets, 1)                             # one new connection for it, not one a pass
+
+    def test_a_stream_that_missed_somebody_elses(self):
+        bot = self.streaming()
+        bot.feed.books[A] = md(A, at=time.time() - 300)
+        bot.changed.clear()
+        self.x.books[A] = md(A, 45, 47, at=time.time() - 60)             # REST has a newer one
+        got = bot.fetch_books([A, B])
+        self.assertEqual((bot.feed.resets, pm.parse_book(got[A][1])[0][0][0]), (1, 45 * live.C))
+        self.assertIs(got[B][1], bot.feed.books[B])                      # what we quote is ranked on the newer book
+
+    def test_status(self):
+        bot = self.streaming()
+        bot.early["fill"] += 1
+        bot.write_status()
+        with open(os.path.join(bot.dir, "status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        self.assertEqual((st["stream"]["markets"]["drops"], st["early"]), (0, {"fill": 1}))
+
+
+class TestEarlyPass(live.LiveCase):
+    def test_what_should_not_wait(self):
+        bot = self.bot([A])
+        self.assertEqual(bot.look(A, md(A, 50, 52)), "")                 # nothing to compare with yet
+        bot.cycle()
+        now = time.time() + 2
+        for want, book in (("", md(A, at=now)), ("", md(A, 41, 43, at=now)), ("jump", md(A, 42, 44, at=now)),
+                           ("jump", md(A, 38, 40, at=now)), ("", md(A, at=now, shares=19)), ("burst", md(A, at=now, shares=20))):
+            self.assertEqual(bot.look(A, book), want)
+        self.assertEqual(bot.look(B, md(B, 60, 62)), "")
+        tapes, tops = dict(bot.tapes), dict(bot.tops)
+        bot.look(A, md(A, 45, 47, shares=500))
+        self.assertEqual((bot.tapes, bot.tops), (tapes, tops))           # the burst and bait rules count from the last pass
+
+    def test_the_wait_ends_early_but_not_too_early(self):
+        bot = self.bot([A])
+        bot.feed = _Stream()
+        bot.feed.why = "fill"
+
+        def waited():
+            t = time.time()
+            bot._wait(t + 0.6, t)
+            return time.time() - t
+        with mock.patch.object(pm, "EARLY_S", 0.2):
+            bot.feed.woke.set()
+            self.assertGreaterEqual(waited(), 0.55)                      # nothing rests
+            bot.cycle()
+            self.assertTrue(0.15 <= waited() < 0.5)
+            bot.feed.woke.clear()
+            self.assertGreaterEqual(waited(), 0.55)
+        self.assertEqual(bot.early, {"fill": 1})
+
+    def test_only_the_live_loop_opens_the_stream(self):
+        made = []
+
+        class Feed(_Stream):
+            def __init__(self, sign, look, log):
+                super().__init__()
+                made.append(self)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                self.stopped = True
+
+        def stop_after_one(bot):
+            def wait(due, start):
+                raise KeyboardInterrupt
+            return mock.patch.object(bot, "_wait", wait)
+        for name, is_live, once, off, want in (("live", True, False, False, 1), ("off", True, False, True, 0),
+                                               ("once", True, True, False, 0), ("paper", False, False, False, 0)):
+            made.clear()
+            bot = self.bot([A], root=tempfile.mkdtemp(), live=is_live)
+            self.x.sign_headers = lambda method, path: {}
+            if off:
+                open(os.path.join(bot.dir, "NO_STREAM"), "w").close()
+            with mock.patch.object(pm.polymarket_feed, "PolymarketFeed", Feed), stop_after_one(bot), \
+                    mock.patch.object(bot, "_watchdog"):
+                bot.run(once=once)
+            self.assertEqual(len(made), want, name)
+            self.assertTrue(all(f.stopped for f in made))
+
+
+if __name__ == "__main__":
+    unittest.main()
