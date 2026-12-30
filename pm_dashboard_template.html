@@ -119,7 +119,7 @@
         <div><div class="sub-h">Stops on now<span class="note">the same controls as the Kalshi bot's</span></div><div class="tw" id="haltTable"></div></div>
       </div>
       <div style="display:flex;flex-direction:column;gap:14px">
-        <div><div class="sub-h">Dollars at risk by shared bet<span class="note">held at its worst case plus the riskier resting side</span></div><div class="tw" id="capTable"></div></div>
+        <div><div class="sub-h">Dollars by shared bet<span class="note" id="capNote"></span></div><div class="tw" id="capTable"></div></div>
         <div><div class="sub-h">Stops that started<span class="note">today and yesterday, newest first</span></div><div class="tw" id="holdLog"></div></div>
       </div>
     </div>
@@ -152,7 +152,7 @@
       <div><div class="sub-h">How the numbers are built</div>
         <p class="explain"><b>Modeled rewards</b> are the bot's own estimate: Polymarket's published reward rules on the book as the bot saw it, added up over the time it quoted. It is a model. In October Polymarket paid about a quarter of what the model said, so read <b>Paid</b> beside it.</p>
         <p class="explain"><b>Trading P&amp;L</b> counts the bot's own fills only, marked at the middle of the others' book, with the exchange's maker rebate included. <b>Net</b> is the two added together, both modeled and measured parts.</p>
-        <p class="explain"><b>Dollars at risk</b>: what a held position loses if it settles against us, plus the riskier side of the resting quotes past what they close.</p>
+        <p class="explain"><b>Held</b>: what the positions lose if they settle against us. <b>Resting</b>: the riskier side of each market's quotes, past what they close. It can add up to more than the cash in the account, because few orders fill; Polymarket cancels what the cash no longer covers after a fill. A shared bet counts what is held in full and a share of what rests.</p>
         <p class="explain"><b>Fair</b>: for elections, economy and state winners, the middle of Kalshi's book on the same bet; for ski, a snowfall model. Where Kalshi lists the same resort, its price also limits ours.</p>
         <p class="explain"><b>To turn the bot off</b>: an empty file named HALT in run-logs\polymarket-imm\ cancels every order at the next pass.</p>
       </div>
@@ -292,10 +292,11 @@ function renderSummary() {
   for (const o of B.orders || []) (sides[o.slug] || (sides[o.slug] = {}))[o.side] = 1;
   const two = Object.values(sides).filter((x) => x.bid && x.ask).length, one = Object.keys(sides).length - two;
   const used = num(USE.budget), room = num(LIM.daily_loss) + Math.min(num(B.day_pnl), 0), held = Object.values(B.positions || {}).filter((p) => p.pos);
+  const heldUsd = held.reduce((t, p) => { const m = p.mark == null ? p.avg : p.mark; return t + (p.pos > 0 ? p.pos * m : -p.pos * (1 - m)); }, 0);
   const tiles = [
     { lbl: "Modeled pace", val: fmtUSD(B.est_rate_day) + ' <span class="vs">a day</span>', sub: fmtUSD(B.est_rewards_today) + " so far today", sub2: "at the quotes resting now; a model, not pay" },
     { lbl: "Quoting now", val: fmtNum(two + one) + ' <span class="vs">of ' + fmtNum((B.markets || []).length) + " chosen</span>", sub: fmtNum(two) + " two-sided · " + fmtNum(one) + " one-sided · " + fmtNum(held.length) + " held", sub2: fmtNum((B.orders || []).length) + " orders resting" },
-    { lbl: "Dollars at risk", val: fmtUSD(used, { dp: 0 }) + ' <span class="vs">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>", sub: LIM.budget ? fmtPct(used / LIM.budget, 0) + " of the budget" : "no limits in this run's status", sub2: "held at its worst case plus the riskier resting side" },
+    { lbl: "Held and resting", val: fmtUSD(used, { dp: 0 }) + ' <span class="vs">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>", sub: LIM.budget ? fmtUSD(heldUsd, { dp: 0 }) + " of it held" : "no limits in this run's status", sub2: B.account ? fmtUSD(B.account.buying_power, { dp: 0 }) + " free to trade behind it" : "held at its worst case plus the riskier resting side" },
     { lbl: "Loss room today", val: LIM.daily_loss ? fmtUSD(room) : "—", valCls: LIM.daily_loss && room < LIM.daily_loss / 2 ? "down" : "", sub: "trading today " + money(B.day_pnl), sub2: LIM.daily_loss ? "quoting stops for the day at " + fmtUSD(-LIM.daily_loss, { dp: 0 }) : "" },
   ];
   $("tiles").innerHTML = tiles.map((x) => '<div class="card tile"><div class="lbl"><span>' + x.lbl + '</span></div><div class="val ' + (x.valCls || "") + '">' + x.val + '</div><div class="sub">' + x.sub + '</div><div class="sub2">' + x.sub2 + "</div></div>").join("");
@@ -433,7 +434,7 @@ function renderCash() {
   }).filter((r) => matchQ(r.s, label(r.s), evOf(r.s)));
   $("cashStats").innerHTML = (a ? stat("Account balance", fmtUSD(a.balance), "read " + tET(Date.parse(a.at) / 1000) + ", hand trades included") +
       stat("Free to trade", fmtUSD(a.buying_power), "Polymarket's buying power") + stat("Tied up", fmtUSD(a.margin), "margin behind positions and orders") : stat("Account", "—", "paper: no account is read")) +
-    stat("The bot's budget", fmtUSD(LIM.budget, { dp: 0 }), LIM.budget ? fmtUSD(USE.budget, { dp: 0 }) + " used now" : "") +
+    stat("The bot's cap", fmtUSD(LIM.budget, { dp: 0 }), LIM.budget ? fmtUSD(USE.budget, { dp: 0 }) + " held and resting now" : "") +
     stat("Bot P&amp;L since start", fmtUSD(D.windows.all.curve.length ? D.windows.all.curve.slice(-1)[0][2] : null, { sign: true }), "trading, marked to market");
   table($("heldTable"), [
     { k: "s", label: "Market", sort: (r) => label(r.s), fmt: (r) => mktCell(r.s) },
@@ -489,11 +490,12 @@ function renderRisk() {
   $("meters").innerHTML = !LIM.budget ? '<div class="muted">This run\'s status has no limits in it.</div>' :
     meter("Loss today", -num(B.day_pnl), LIM.daily_loss, money(B.day_pnl) + ' <span class="muted">of ' + fmtUSD(-LIM.daily_loss, { dp: 0 }) + "</span>") +
     Object.keys(today).map((f) => meter("Loss today: " + esc(famName(f)), -num(today[f][1]), LIM.family_loss, money(today[f][1]) + ' <span class="muted">of ' + fmtUSD(-LIM.family_loss, { dp: 0 }) + "</span>")).join("") +
-    meter("Budget", num(USE.budget), LIM.budget, fmtUSD(USE.budget, { dp: 0 }) + ' <span class="muted">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>");
+    meter("Held and resting", num(USE.budget), LIM.budget, fmtUSD(USE.budget, { dp: 0 }) + ' <span class="muted">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>");
   const side = (r) => r.side === "bid" ? "bids" : r.side === "ask" ? "asks" : r.side || "both";
   table($("haltTable"), [{ k: "key", label: "What", sort: (r) => keyName(r.key), fmt: (r) => esc(keyName(r.key)) }, { k: "side", label: "Side", fmt: (r) => esc(side(r)) }, { k: "why", label: "Why" },
     { k: "until", label: "Until", fmt: (r) => r.until ? esc(dtET(r.until)) : "flat" }], stops(), { sortKey: "until", limit: 15, empty: "Nothing is stopped." });
-  table($("capTable"), [{ k: "g", label: "Shared bet", fmt: (r) => esc(keyName(r.g)) }, { k: "usd", label: "At risk", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) }, { k: "cap", label: "Limit", num: true, fmt: (r) => fmtUSD(r.cap, { dp: 0 }) },
+  $("capNote").textContent = "held in full, resting " + (LIM.rest_share == null || LIM.rest_share === 1 ? "in full" : "at " + fmtPct(LIM.rest_share, 0));
+  table($("capTable"), [{ k: "g", label: "Shared bet", fmt: (r) => esc(keyName(r.g)) }, { k: "usd", label: "Counts", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) }, { k: "cap", label: "Limit", num: true, fmt: (r) => fmtUSD(r.cap, { dp: 0 }) },
     { k: "x", label: "Used", num: true, fmt: (r) => r.x == null ? "—" : fmtPct(r.x, 0) }], Object.keys(USE).filter((g) => g !== "budget").map((g) => ({ g, usd: USE[g], cap: capOf(g), x: capOf(g) ? USE[g] / capOf(g) : null })), { sortKey: "usd", limit: 12, empty: "Nothing at risk." });
   table($("holdLog"), [{ k: "t", label: "When", fmt: (r) => esc(dtET(r.t)) }, { k: "key", label: "What", fmt: (r) => esc(r.key ? keyName(r.key) : String(r.event || "").replace(/_/g, " ")) }, { k: "side", label: "Side", fmt: (r) => esc(side(r)) },
     { k: "why", label: "Why", fmt: (r) => esc(r.why || "") }, { k: "until", label: "Until", fmt: (r) => r.until ? esc(tET(r.until)) : "" }], D.holds_log, { limit: 10, empty: "No stop has started." });
@@ -565,7 +567,7 @@ function renderLive() {
     "<span>quoting <b>" + fmtNum(LIVE.quoted) + "</b> of " + fmtNum(LIVE.of) + "</span>" +
     '<span title="modeled rewards a day at the quotes resting now">est <b>' + fmtUSD(LIVE.est) + "</b>/day</span>" +
     "<span>modeled today <b>" + fmtUSD(LIVE.rew) + '</b></span><span>trading today <b class="' + cls(LIVE.pnl) + '">' + fmtUSD(LIVE.pnl, { sign: true }) + "</b></span>" +
-    (LIVE.budget ? "<span>at risk <b>" + fmtUSD(LIVE.used, { dp: 0 }) + "</b> of " + fmtUSD(LIVE.budget, { dp: 0 }) + "</span>" : "") +
+    (LIVE.budget ? "<span>held and resting <b>" + fmtUSD(LIVE.used, { dp: 0 }) + "</b> of " + fmtUSD(LIVE.budget, { dp: 0 }) + "</span>" : "") +
     "<span>" + (halt ? '<span class="bad">' + esc(halt) + "</span>" : LIVE.holds ? LIVE.holds + (LIVE.holds === 1 ? " stop on" : " stops on") : "no stop on") + "</span>";
   b.hidden = false;
 }

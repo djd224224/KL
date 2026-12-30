@@ -45,9 +45,10 @@ class Exchange(base._Exchange):
         self.open, self.done, self.net, self.tape, self.bodies, self.cancelled = {}, {}, {}, [], [], []
         self.answer = None                # what the next creates do: a status, "lost" or "vanish"
         self.earned, self.deaf, self.n = [], 0, 0
+        self.cash = 1150.0
 
     def balances(self):
-        return [{"currency": "USD", "currentBalance": 1300.0, "buyingPower": 1150.0, "marginRequirement": 0}]
+        return [{"currency": "USD", "currentBalance": 1300.0, "buyingPower": self.cash, "marginRequirement": 0}]
 
     def positions(self):
         return {s: {"netPositionDecimal": str(q)} for s, q in self.net.items() if q}
@@ -448,6 +449,57 @@ class TestLimits(LiveCase):
         self.assertNotIn("ask", self.sides(bot, a))
         party = [v for k, v in self.usd(bot).items() if k.startswith("party")]
         self.assertTrue(party and max(party) <= 70.0, self.usd(bot))
+
+    def test_resting_dollars_count_a_share_against_a_shared_bet(self):
+        kw = dict(group_caps={"party": 48.0}, rest_share=0.1)
+        self.assertEqual(len(self.bot(STATES, **{**kw, "rest_share": 1.0}).compute_selection(
+            datetime.now(timezone.utc))[1]), 1)
+        bot = self.bot(STATES, **kw)
+        bot.cycle()
+        self.assertEqual((len(bot.orders), len(bot.selected)), (16, 8))
+        self.assertGreater(self.usd(bot)["budget"], 200.0)            # past the limit, were it counted in full
+        a = next(iter(bot.selected))
+        self.x.fill(a, "ask", 50)
+        bot.cycle()
+        self.ready(bot)
+        bot.cycle()
+        party, = [v for k, v in self.usd(bot).items() if k.startswith("party")]
+        self.assertTrue(29.0 < party <= 48.0, party)                  # what is held counts in full
+        self.assertIn("bid", self.sides(bot, a))
+        self.assertLess(sum(1 for s in bot.selected if len(self.sides(bot, s)) == 2), 8)
+
+    def test_more_rests_than_the_cash_until_a_fill_takes_it(self):
+        bot = self.bot(STATES)
+        self.x.cash = 60.0
+        bot.cycle()
+        self.assertEqual(len(bot.orders), 16)                         # each market fits it on its own
+        self.assertGreater(self.usd(bot)["budget"], 200.0)
+        a = next(iter(bot.selected))
+        self.x.fill(a, "ask", 50)
+        self.x.cash = 12.0                                            # and the exchange clears what that no longer covers
+        for oid, o in list(self.x.open.items()):
+            if o["marketSlug"] != a:
+                self.x.done[oid] = {**self.x.open.pop(oid), "state": "ORDER_STATE_CANCELED"}
+        n = len(self.x.bodies)
+        for _ in range(3):
+            bot.cycle()
+            self.ready(bot)
+        self.assertEqual(bot.account["buying_power"], 12.0)           # read again at the fill, not five minutes on
+        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(a, "bid")})
+        self.assertLessEqual(len(self.x.bodies) - n, 1)               # nothing is sent to be cancelled again
+        self.x.cash = 60.0
+        bot._account_ts = 0.0
+        bot.cycle()
+        self.assertEqual(len({o.slug for o in bot.orders.values()}), 8)
+
+    def test_a_pass_places_so_many_orders_and_the_next_one_the_rest(self):
+        bot = self.bot(STATES)
+        with mock.patch.object(pm, "PLACES", 6):
+            for n in (6, 12, 16, 16):
+                bot.cycle()
+                self.assertEqual(len(bot.orders), n)
+        life = {o.life for o in bot.orders.values()}
+        self.assertTrue(len(life) == 16 and pm.RENEW_FROM <= min(life) and max(life) <= 1.0, life)
 
     def test_an_event_has_a_limit_of_its_own(self):
         bot = self.bot([CUT, HOLD, HIKE], group_caps={"event": 65.0})

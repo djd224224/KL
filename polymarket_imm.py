@@ -50,6 +50,7 @@ import argparse
 import json
 import math
 import os
+import random
 import re
 import sys
 import threading
@@ -92,7 +93,9 @@ STREAM_LATE_S = 10.0          # the stream is 0.1 s behind; this long without a 
 EARLY_S = 5.0                 # passes start at least this far apart, whatever the stream shows
 WAKE_MOVE = 0.02              # what ends the wait for the next pass: the middle moved this much,
 WAKE_QTY = 20.0               # this many contracts traded, or a fill of ours
-LOOKUPS = 10                  # vanished orders looked up per pass
+LOOKUPS = 50                  # vanished orders looked up per pass: one fill can take the cash behind many
+PLACES = 60                   # orders placed per pass at most: one that places 400 looks at nothing for a minute
+RENEW_FROM = 0.6              # an order is renewed between this share of its time and all of it: not all at once
 ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
 ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives 15 minutes)
 STUCK_S = 600.0               # no new pass for this long: the process ends and the task starts it again
@@ -235,6 +238,7 @@ class Config:
     fair_gate: bool = False        # quote only what polymarket_fair.py can price
     fair_max_back: int = 1         # ticks behind the touch a side may go to stay on its side of the fair
     group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet, by kind (pf.groups)
+    rest_share: float = 1.0        # what a resting dollar counts against group_caps; a held one counts in full
     book_threads: int = 1          # book reads in flight while quoting
     row_s: float = 0.0             # one cycle row per market at most this often (0 = every cycle)
     keep_state: bool = False       # positions, accruals and the day's totals survive a restart
@@ -289,16 +293,17 @@ class Config:
     @classmethod
     def fair_test(cls) -> "Config":
         """The fair test's profile: small size, wide breadth, fair values only. Its dollars
-        (budget, paper_cash, daily_loss, group_caps) and its pass bar are in test.json, next
-        to its logs: this repo is public. Without the file, October's budget applies."""
+        (budget, paper_cash, daily_loss, family_loss, group_caps, rest_share) and its pass bar
+        are in test.json, next to its logs: this repo is public. Without the file, October's
+        budget applies."""
         c = cls.from_env()
         c.name, c.fair_gate, c.keep_state = "fair-test", True, True
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
-        c.max_markets, c.max_per_event = 200, 12     # group_caps do the per-bet limiting
+        c.max_markets = c.max_per_event = 300        # the dollars do the limiting
         c.candidate_books, c.min_period_income = 600, 0.10    # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
-            if k in ("budget", "paper_cash", "daily_loss", "family_loss"):
+            if k in ("budget", "paper_cash", "daily_loss", "family_loss", "rest_share"):
                 setattr(c, k, float(v))
             elif k == "group_caps":
                 c.group_caps = {str(g): float(x) for g, x in v.items()}
@@ -808,6 +813,7 @@ class LiveOrder:
     remaining: float
     placed_ts: float
     ahead: float = 0.0     # paper: contracts that trade before ours does
+    life: float = 1.0      # the share of its time after which it is renewed
 
 
 def diff_orders(desired: List[Quote], live: List[LiveOrder], now_ts: float,
@@ -822,7 +828,7 @@ def diff_orders(desired: List[Quote], live: List[LiveOrder], now_ts: float,
         q = want.get(k)
         if (q is not None and k not in kept and o.remaining > 0
                 and o.remaining <= q.size * 1.05
-                and now_ts - o.placed_ts < ttl_s - 3 * poll_s):
+                and now_ts - o.placed_ts < o.life * (ttl_s - 3 * poll_s)):
             kept.add(k)
         else:
             cancel.append(o)
@@ -1053,7 +1059,7 @@ class PolymarketIMM:
         self.tops: Dict[str, tuple] = {}           # market -> the others' book at the last read
         self.new_fills: Dict[str, list] = {}       # market -> fills since its last read
         self.unread: Dict[str, int] = {}           # market -> failed book reads in a row
-        self.use: Dict[str, float] = {}            # market -> $ held and resting ...
+        self.use: Dict[str, Tuple[float, float]] = {}     # market -> $ held, $ resting ...
         self.group_use: Counter = Counter()        # ... and per limit
         # the live fair test's own books
         self._ledger: Dict[str, Position] = {}
@@ -1381,7 +1387,8 @@ class PolymarketIMM:
             cluster = cluster_key(cand.slug)
             program = max(cand.slices, key=lambda s: s.rate_s).program_id
             shared = self._groups(cand.slug)
-            full = [g for g in shared if per_group[g] + reserve > fill * self.cfg.group_caps[g.split(":")[0]]]
+            counted = self._counted(0.0, reserve)
+            full = [g for g in shared if per_group[g] + counted > fill * self.cfg.group_caps[g.split(":")[0]]]
             if full or per_cluster[cluster] >= self.cfg.max_per_event or used + reserve > fill * budget or \
                     (self.cfg.max_per_program and per_program[program] >= self.cfg.max_per_program):
                 if self.risk and cand.slug in held:      # no room to add, but it is still worked off
@@ -1390,7 +1397,7 @@ class PolymarketIMM:
                     skipped.append({"slug": cand.slug, "est_day": round(rate * 86400, 2), "reserve": round(reserve, 2),
                                     "why": full[0] if full else "budget" if used + reserve > fill * budget else "event"})
                 continue
-            per_group.update(dict.fromkeys(shared, reserve))
+            per_group.update(dict.fromkeys(shared, counted))
             chosen[cand.slug] = Selected(cand, info, rate, reserve)
             per_cluster[cluster] += 1
             per_program[program] += 1
@@ -1457,31 +1464,34 @@ class PolymarketIMM:
         self._refresher.start()
 
     def budget_dollars(self) -> float:
-        if not self.live:
+        if not self.live or self.booked:         # resting orders use no cash up: trim() watches what is left
             return self.cfg.budget
         try:
             bp = sum(float(b.get("buyingPower") or 0) for b in self.client.balances()
                      if b.get("currency", "USD") == "USD")
         except PolymarketUSError:
             bp = 0.0
-        if self.booked:                          # the cash we already use is ours to use again
-            return min(self.cfg.budget, bp + sum(self.measure()[0].values()))
         resting = sum(reserve_dollars([Quote(o.side, o.price, o.remaining)])
                       for o in list(self.orders.values()))
         return min(self.cfg.budget, bp + resting)
 
     # ------------------------------------------------- the fair test's limits, every pass
 
-    def measure(self) -> Tuple[Dict[str, float], Counter]:
-        """$ held and resting by market, and the total per limit."""
+    def _counted(self, held: float, resting: float) -> float:
+        """What a market counts against the bets it shares (Jack 2026-12-29: "Like kalshi, can't
+        I rest more size than the money i have"): most resting orders never fill."""
+        return held + self.cfg.rest_share * resting
+
+    def measure(self) -> Tuple[Dict[str, Tuple[float, float]], Counter]:
+        """($ held, $ resting) by market, and what counts against each limit."""
         resting: Dict[str, List[Quote]] = {}
         for o in list(self.orders.values()):
             resting.setdefault(o.slug, []).append(Quote(o.side, o.price, o.remaining))
-        use = {slug: self._held_risk(slug) + added_dollars(resting.get(slug, []), self._pos(slug))
+        use = {slug: (self._held_risk(slug), added_dollars(resting.get(slug, []), self._pos(slug)))
                for slug in set(resting) | set(self.ledger)}
-        total: Counter = Counter({"budget": sum(use.values())})
+        total: Counter = Counter({"budget": sum(map(sum, use.values()))})
         for slug, usd in use.items():
-            total.update(dict.fromkeys(self._groups(slug), usd))
+            total.update(dict.fromkeys(self._groups(slug), self._counted(*usd)))
         return use, total
 
     def _pos(self, slug: str) -> float:
@@ -1493,19 +1503,24 @@ class PolymarketIMM:
         return position_risk(p.pos, self.marks.get(slug, int(p.avg) or PIPS // 2)) if p and p.pos else 0.0
 
     def trim(self, slug: str, sel: Selected, quotes: List[Quote], unwind: bool) -> List[Quote]:
-        """The quotes the limits leave room for: all of them, or only what closes a position."""
+        """The quotes the limits leave room for: all of them, or only what closes a position.
+        The free cash has to cover each market's quotes on their own: the exchange refuses
+        what it does not, and after a fill cancels it."""
         pos, held = self._pos(slug), self._held_risk(slug)
-        usd = held + added_dollars(quotes, pos)
-        groups = ["budget", *self._groups(slug)]
-        mine = self.use.get(slug, 0.0)
-        if unwind or sel.reduce_only or any(
-                self.group_use[g] - mine + usd > 1e-6 + (
-                    self.cfg.budget if g == "budget" else self.cfg.group_caps[g.split(":")[0]]) for g in groups):
+        was, now = self.use.get(slug, (0.0, 0.0)), (held, added_dollars(quotes, pos))
+        groups, cash = self._groups(slug), self.account.get("buying_power")
+
+        def more(g: str) -> float:
+            return sum(now) - sum(was) if g == "budget" else self._counted(*now) - self._counted(*was)
+
+        if unwind or sel.reduce_only or (cash is not None and now[1] > cash) or \
+                self.group_use["budget"] + more("budget") > self.cfg.budget + 1e-6 or \
+                any(self.group_use[g] + more(g) > self.cfg.group_caps[g.split(":")[0]] + 1e-6 for g in groups):
             quotes = [q for q in closing_only(quotes, pos) if q.size >= sel.info.min_qty]
-            usd = held
-        for g in groups:
-            self.group_use[g] += usd - mine
-        self.use[slug] = usd
+            now = (held, 0.0)
+        for g in ("budget", *groups):
+            self.group_use[g] += more(g)
+        self.use[slug] = now
         return quotes
 
     def watch_tape(self, slug: str, tape: Tape, ext_b: List[Level], ext_o: List[Level]) -> None:
@@ -1604,6 +1619,7 @@ class PolymarketIMM:
                   rebate: Optional[float] = None, **more) -> None:
         self.day_fills += 1
         self._state_ts = 0.0           # save at the end of this cycle
+        self._account_ts = 0.0         # and read what cash it left
         if self.booked or not self.live:
             self.ledger.setdefault(slug, Position()).apply_fill(side, qty, px, rebate)
         if rebate is not None:
@@ -2081,7 +2097,8 @@ class PolymarketIMM:
                 self.lost.append((slug, q.side, q.price, float(q.size), now))
             return
         self._refused = 0
-        self.orders[oid] = LiveOrder(oid, slug, q.side, q.price, q.size, now)
+        self.orders[oid] = LiveOrder(oid, slug, q.side, q.price, q.size, now,
+                                     life=random.uniform(RENEW_FROM, 1.0) if self.booked else 1.0)
         self.changed[slug] = now
         self._keep_id(oid, slug)
         self._sink("orders", {"op": "place", "id": oid, "slug": slug, "side": q.side,
@@ -2235,7 +2252,7 @@ class PolymarketIMM:
             self.watch_risk()
             self.cancel_held()
             self.use, self.group_use = self.measure()
-        est_total = 0.0
+        est_total, placed = 0.0, 0
         for slug, sel in list(self.selected.items()):
             stop = sel.cand.stop
             if stop is not None and now_dt >= stop:
@@ -2319,7 +2336,8 @@ class PolymarketIMM:
                     self.trouble["cancels refused"] += 1
                     log(f"cancel failed {slug} {o.side}: {e.status} {e.body[:120]}")
             for q in place:
-                if q.side not in stuck:
+                if q.side not in stuck and (placed < PLACES or not self.booked):    # the rest at the next pass
+                    placed += 1
                     self.place(slug, q, ahead_of(q.side, q.price, ext_b, ext_o))
             resting = [o for o in self.orders.values() if o.slug == slug]
             if resting:
@@ -2421,7 +2439,8 @@ class PolymarketIMM:
                 "trouble": dict(self.trouble), "account": self.account,
                 "stream": self.feed.status() if self.feed else None, "early": dict(self.early),
                 "limits": {"budget": self.cfg.budget, "daily_loss": self.cfg.daily_loss,
-                           "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps},
+                           "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps,
+                           "rest_share": self.cfg.rest_share},
                 "use": {g: round(v, 2) for g, v in self.group_use.items() if v > 0.005},
                 "unwind_only": os.path.exists(os.path.join(self.dir, "UNWIND_ONLY")),
                 "halt_file": any(os.path.exists(os.path.join(d, "HALT")) for d in (self.cfg.status_root, self.dir))}
@@ -2433,7 +2452,7 @@ class PolymarketIMM:
                 "fair": round(fair.p, 4) if fair else None, "source": fair.source if fair else "",
                 "bid": bids[0][0] / PIPS if bids else None, "ask": offers[0][0] / PIPS if offers else None,
                 "half": sorted(self.half.get(slug, ())), "reduce_only": self.selected[slug].reduce_only,
-                "blocked": self.risk.blocked(slug, now), "usd": round(self.use.get(slug, 0.0), 2)}
+                "blocked": self.risk.blocked(slug, now), "usd": round(sum(self.use.get(slug, ())), 2)}
 
     def _watchdog(self) -> None:
         """A pass that hangs leaves the quotes unwatched: end the process, the task starts it
@@ -2650,9 +2669,9 @@ def earnings(days: int) -> None:
     print(f"total {total:.2f} over {len(rows)} rows ({start} .. {end})")
 
 
-# with the ski pass's 4, under the exchange's limit per address; a pass over
-# max_markets books has to fit in poll_s (200 in 20 s)
-FAIR_TEST_RPS = 10
+# with the ski pass's 4, under the exchange's limit per address (25/s); a pass over
+# max_markets books has to fit in poll_s (300 in 20 s)
+FAIR_TEST_RPS = 15
 
 
 def run_fair_test(cfg: Config, live: bool, once: bool) -> int:

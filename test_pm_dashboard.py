@@ -58,7 +58,7 @@ def sample(root, **status):
                                      "rewards_by_family": {"ski": 4.0, "elections": 1.0}, "pnl_by_family": {"ski": -1.0, "elections": -2.0}},
                            "fairs": {"without": {"twin: Kalshi: no two-sided book": 12}}, "trouble": {}, "holds": [], "market_halts": {}, "unwind": {},
                            "account": {"at": iso(NOW - 30), "balance": 1200.0, "buying_power": 1100.0, "margin": 100.0},
-                           "limits": {"budget": 1000, "daily_loss": 50, "family_loss": 25, "group_caps": {"region": 400, "event": 150}},
+                           "limits": {"budget": 1000, "daily_loss": 50, "family_loss": 25, "group_caps": {"region": 400, "event": 150}, "rest_share": 0.1},
                            "use": {"budget": 61.0, "region:utah": 31.0}, "unwind_only": False, "halt_file": False,
                            "markets": [{"slug": SKI, "label": "Alta | 130 in", "family": "ski", "est_day": 8.0, "stop": iso(NOW + 9e5), "bid": 0.40, "ask": 0.44,
                                         "fair": 0.42, "source": "ski", "pos": 50, "usd": 31.0, "half": ["bid"], "blocked": {"ask": "sweep"}, "reduce_only": False},

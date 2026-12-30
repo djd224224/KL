@@ -339,6 +339,12 @@ class TestOrders(unittest.TestCase):
         self.assertEqual([o.order_id for o in cancel], ["b"])
         self.assertEqual(place, [pm.Quote("ask", 42 * C, 50.0)])
 
+    def test_diff_renews_an_order_at_its_own_share_of_its_time(self):
+        for life, renewed in ((1.0, 0), (0.6, 1)):
+            live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0, life=life)]
+            cancel, place = pm.diff_orders([pm.Quote("bid", 40 * C, 50.0)], live, 1000.0 + 600, 900.0, 20.0)
+            self.assertEqual((len(cancel), len(place)), (renewed, renewed))
+
     def test_diff_cancels_oversized_and_expiring(self):
         live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0)]
         cancel, place = pm.diff_orders([pm.Quote("bid", 40 * C, 25.0)], live, 1001.0, 900.0, 10.0)
@@ -817,10 +823,11 @@ class TestFairTestProfile(unittest.TestCase):
     def test_dollars_come_from_the_private_file(self):
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
-        self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, max_markets=9)
+        self.assertEqual(c.rest_share, 1.0)
+        self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
-        self.assertEqual((c.budget, c.daily_loss, c.group_caps), (700.0, 20.0, {"resort": 60.0}))
-        self.assertEqual(c.max_markets, 200)            # only the dollars
+        self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))
+        self.assertEqual(c.max_markets, 300)            # only the dollars
         self.assertLessEqual(c.max_markets / pm.FAIR_TEST_RPS, c.poll_s)     # a pass fits in a poll
 
     def test_live_needs_jacks_word_in_the_file(self):
