@@ -203,6 +203,21 @@ class Notices(unittest.TestCase):
         # the same name posted again on another day is news again
         self.assertNotEqual(got[0]["key"], pfw.check_notices([("2027-01-09T00:00:00.000Z", START_NOTICE[1])])[0]["key"])
 
+    def test_a_notice_that_does_not_say_liquidity_signals(self):
+        # Kalshi's own names in this folder: "Exchange Notice - Volume Incentive Program",
+        # "Spring 2026 Incentive Program". A start notice named like those was missed.
+        day = "2027-01-02T15:00:00.000Z"
+        for name in ("January 2 2027 - Exchange Notice - Incentive Program Reward Days.pdf",
+                     "Exchange Notice - Minimum Payout.pdf", "Reward Day Effective Date.pdf"):
+            self.assertEqual(len(pfw.check_notices([(day, "regulatory/notices/" + name)])), 1, name)
+        # the other reward programs, and notices about something else, stay quiet
+        for name in ("Deposit and Trading Reward Program Amendment 1-2-27.pdf",
+                     "Volume Incentive Program Jan 2027 Update.pdf",
+                     "December 16 2026 - Exchange Notice - Auction Cutover Date.pdf",
+                     "Perpetual Futures Fee Schedule Update - December 18 2026.pdf",
+                     "Kalshi Commodity etc. Perp Minimum Unit Amendment.pdf"):
+            self.assertEqual(pfw.check_notices([(day, "regulatory/notices/" + name)]), [], name)
+
     def test_every_page_is_read(self):
         seen = []
 

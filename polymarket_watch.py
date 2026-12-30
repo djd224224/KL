@@ -98,7 +98,7 @@ def findings(st: dict, now: float, seen: dict, book: Optional[Tuple[int, float]]
         if trouble.get(key, 0) > (seen.get(key, 0) if trouble.get(key, 0) >= seen.get(key, 0) else 0):
             out.append((f"{key} {trouble[key]}", text))
     for g, usd in sorted(use.items()):
-        cap = limits.get("budget") if g == "budget" else (limits.get("group_caps") or {}).get(g.split(":")[0])
+        cap = limits.get("budget") if g == "budget" else pm.cap_of(limits.get("group_caps") or {}, g)
         if cap and usd > OVER * cap:
             out.append((f"over {g}", f"Over a limit: {g} uses ${usd:.0f} of ${cap:.0f}."))
     for name, s in (st.get("stream") or {}).items():

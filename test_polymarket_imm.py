@@ -731,21 +731,24 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual(self.f.passes, 2)                          # their Kalshi prices came with the ranking
         self.assertEqual({o.slug for o in bot.orders.values()}, {DEM, ann, bo})
 
-    def test_elections_rest_their_own_size(self):
-        fed = FED + "cut25"
+    def test_a_kind_rests_its_own_size(self):
+        fed, sizes_100 = FED + "cut25", {"election": 100.0}
         sizes = lambda b: {(o.slug, o.side): o.remaining for o in b.orders.values()}     # noqa: E731
-        bot = self.bot([DEM, fed], election_size=100.0)
+        bot = self.bot([DEM, fed], sizes=sizes_100)
         bot.cycle()
         self.assertEqual(sizes(bot), {(DEM, "bid"): 100.0, (DEM, "ask"): 100.0, (fed, "bid"): 50.0, (fed, "ask"): 50.0})
         for held, bid in ((30.0, 70.0), (60.0, 40.0), (100.0, None)):       # never past pos_cap
-            bot = self.bot([DEM], election_size=100.0)
+            bot = self.bot([DEM], sizes=sizes_100)
             bot.positions[DEM] = pm.Position(held, 40.0 * C)
             bot.cycle()
             self.assertEqual((sizes(bot).get((DEM, "bid")), sizes(bot)[DEM, "ask"]), (bid, 100.0), held)
-        bot = self.bot([DEM], p={DEM: 0.15}, election_size=100.0)           # a long shot's ask is half
+        bot = self.bot([DEM], p={DEM: 0.15}, sizes=sizes_100)               # a long shot's ask is half
         self.x.books[DEM] = book(14, 16)
         bot.cycle()
         self.assertEqual(sizes(bot), {(DEM, "bid"): 100.0, (DEM, "ask"): 50.0})
+        bot = self.bot([DEM, fed], sizes={"us_data": 100.0})
+        bot.cycle()
+        self.assertEqual(sizes(bot), {(DEM, "bid"): 50.0, (DEM, "ask"): 50.0, (fed, "bid"): 100.0, (fed, "ask"): 100.0})
         bot = self.bot([DEM])
         bot.cycle()
         self.assertEqual(set(sizes(bot).values()), {50.0})
@@ -764,6 +767,14 @@ class TestFairRun(unittest.TestCase):
         states = [f"pvwc-usp-{x}-2028-11-07-{p}" for x in ("pa", "tx") for p in ("dem", "rep")]
         bot = self.bot(states, group_caps={"party": 60.0, "person": 10.0})
         self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
+
+    def test_a_shared_bet_may_have_a_limit_of_its_own(self):
+        slugs = [FED + x for x in ("cut25", "cut50", "nochng")]                    # $29 each
+        n = lambda **caps: len(self.bot(slugs, group_caps={k.replace("_", ":"): v for k, v in caps.items()})   # noqa: E731
+                               .compute_selection(datetime.now(timezone.utc))[1])
+        own = "release_2098-01-27"
+        self.assertEqual([n(release=30.0), n(release=30.0, **{own: 60.0}), n(release=90.0, **{own: 30.0}), n(**{own: 30.0}),
+                          n(release=30.0, **{"release_2098-01-28": 90.0})], [1, 2, 1, 1, 1])
 
     def test_a_new_ski_pass_reranks(self):
         bot = self.bot([DEM])
@@ -877,7 +888,8 @@ class TestFairTestProfile(unittest.TestCase):
     def test_dollars_come_from_the_private_file(self):
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
-        self.assertEqual((c.rest_share, c.levels, c.election_size, c.pos_cap), (1.0, ((0, 50.0),), 100.0, 100.0))
+        self.assertEqual((c.rest_share, c.levels, c.pos_cap), (1.0, ((0, 50.0),), 100.0))
+        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0})
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))

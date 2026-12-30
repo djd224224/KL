@@ -480,7 +480,7 @@ function renderOpps() {
   table($("oppWhy"), [{ k: "why", label: "Limit", fmt: (r) => esc(whyName(r.why)) }, { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) },
     { k: "est", label: "$/day", num: true, fmt: (r) => fmtUSD(r.est) }, { k: "usd", label: "Needs", num: true, fmt: (r) => fmtUSD(r.usd, { dp: 0 }) }], Object.values(by), { sortKey: "est", limit: 15, empty: "No limit keeps a market out." });
 }
-function capOf(g) { return g === "budget" ? LIM.budget : (LIM.group_caps || {})[g.split(":")[0]]; }
+function capOf(g) { const c = LIM.group_caps || {}; return g === "budget" ? LIM.budget : c[g] ?? c[g.split(":")[0]]; }
 function meter(lab, val, limit, text) {
   const frac = limit ? Math.min(Math.max(val / limit, 0), 1) : 0, color = frac >= 1 ? "var(--crit)" : frac >= 0.75 ? "var(--warn)" : "var(--good)";
   return '<div class="meter"><div class="mlab"><span>' + lab + "</span><span>" + text + '</span></div><div class="mtrack" role="meter" aria-valuemin="0" aria-valuemax="' + num(limit) + '" aria-valuenow="' + Math.max(0, num(val)).toFixed(2) + '"><div class="mfill" style="left:' + ((1 - frac) * 100).toFixed(1) + "%;background:" + color + '"></div></div></div>';

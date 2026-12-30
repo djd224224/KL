@@ -94,6 +94,11 @@ class TestWatch(live.LiveCase):
         self.assertEqual(self.look(stream=None), [])
         self.assertEqual(self.look(stream={"kalshi": {"down_since": now - 2400, "drops": 0}}), ["stream kalshi"])
 
+    def test_a_limit_of_its_own(self):
+        caps = lambda own: {"budget": 1000.0, "group_caps": {"party": 200.0, "party:2028": own}}     # noqa: E731
+        self.assertEqual(self.look(use={"party:2028": 210.0}, limits=caps(300.0)), [])
+        self.assertEqual((self.look(), self.look(limits=caps(150.0)), self.look()), ([], [], ["over party:2028"]))
+
     def test_limits(self):
         self.assertEqual(self.look(use={"party:2028": 210.0, "budget": 900.0}), [])
         self.assertEqual(self.look(), ["over party:2028"])
