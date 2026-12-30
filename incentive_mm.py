@@ -40396,6 +40396,203 @@ def estimate_reward_share(yes_levels: List[List[float]], no_levels: List[List[fl
     return (share_yes + share_no) / 2.0, sides
 
 
+# REWARD ESTIMATE ON EXACT PRICES (Jack 2026-12-30: "Fix the bot's reward
+# estimate to use exact prices"). estimate_reward_share reads a book floored
+# to the whole cent (orderbook_levels), which is the program's own grid on a
+# whole-cent market. A market priced finer than a cent (tapered_deci_cent:
+# 0.1c steps under 10c and over 90c) is scored by Kalshi on its exact price
+# levels: on the state primaries the cent-merged estimate ran above the pay
+# on every week the bot rested bids inside the reference's cent, because an
+# order 0.1-0.9c under the reference read as sitting AT it (full weight) when
+# the program discounts it by tick.
+#     It errs the other way too: on a market that ticks 0.1c at every price
+#     (deci_cent: the rain / snow day counts) the cent-merged book discounts a
+#     competitor 1c under the reference by df, the program by df ** 10, so our
+#     share there read LOW.
+#   * Measured by replaying these functions on the bot's logged books against
+#     Kalshi's pay per event and period (the handoff entry of 2026-12-30 has
+#     the numbers): the state primaries, the rain / snow day counts, the
+#     French presidency and the local elections. One tick = one step of the
+#     market's own grid fits the 0.1c-everywhere series within about 1% where
+#     the cent-merged estimate was 6-24% under the pay; on the primaries any
+#     weight from 0.35 to 1 of a sub-cent tick fits alike and a whole-cent
+#     tick is ruled out.
+#   * The rule here is the program's, unchanged, walked on exact levels: the
+#     reference is the first level from the best where cumulative size reaches
+#     target/5, an order under it is discounted df per TICK OF THE MARKET'S
+#     GRID (MarketMeta.price_ranges), the walk ends at the target, and a
+#     snapshot counts only when both sides reach it.
+#   * A whole-cent market comes out exactly as before (same walk, one tick a
+#     cent), and a market whose book read carries no exact levels falls back
+#     to the cent-merged estimate.
+#   * Wired where the bot scores what RESTS: the quote loop's estimate (the
+#     cycle log's est_frac, the accrual, zero-share benching) and the universe
+#     refresh's estimate of an incumbent. The projections of a ladder that
+#     does not rest yet (the default-ladder overlay, the floor projection's
+#     hypothetical ladders, the size steps) still score cent-merged books.
+# IMM_REWARD_EST_EXACT=off = the cent-merged estimate everywhere, as before.
+# IMM_REWARD_EST_SUBCENT_TICK: what one tick finer than a cent counts for in
+# the discount (1 = one tick, the published rule; 0.1 on a 0.1c grid = the
+# discount per whole cent of distance).
+REWARD_EST_EXACT = os.environ.get("IMM_REWARD_EST_EXACT", "on").strip().lower() != "off"
+REWARD_EST_SUBCENT_TICK = max(0.0, _env_float("IMM_REWARD_EST_SUBCENT_TICK", 1.0))
+
+
+def reward_ticks_between(lo_yes: float, hi_yes: float, ranges,
+                         price_step: float = 0.01,
+                         subcent_tick: Optional[float] = None) -> float:
+    """Ticks of the market's grid between two YES prices in cents (lo <= hi;
+    0.0 when not). `ranges` is market_price_ranges ((start, end, step) in
+    hundredths of a cent); with none, a uniform grid of `price_step`. A tick
+    finer than a cent counts `subcent_tick` (REWARD_EST_SUBCENT_TICK), any
+    other tick 1. A price between two ticks counts the part of the tick."""
+    k = REWARD_EST_SUBCENT_TICK if subcent_tick is None else float(subcent_tick)
+    return _grid_ticks(lo_yes, hi_yes, _reward_grid(ranges, price_step), k)
+
+
+def _reward_grid(ranges, price_step: float = 0.01) -> List[Tuple[int, int, int]]:
+    """The grid reward_ticks_between walks: `ranges` as integer (start, end,
+    step) in hundredths of a cent, a step of 0 or less left out; with none, a
+    uniform grid of `price_step` (the penny grid when that is a cent or more)."""
+    rs = [tuple(int(v) for v in r) for r in (ranges or ())]
+    rs = [r for r in rs if r[2] > 0]
+    if not rs:
+        st = int(round(float(price_step or 0.01) * 10000))
+        rs = [(0, 10000, st if 0 < st < 100 else 100)]
+    return rs
+
+
+def _grid_ticks(lo_yes: float, hi_yes: float, grid: List[Tuple[int, int, int]],
+                k: float) -> float:
+    """reward_ticks_between on a grid already read (_reward_grid)."""
+    lo = int(round(float(lo_yes) * 100))
+    hi = int(round(float(hi_yes) * 100))
+    if hi <= lo:
+        return 0.0
+    ticks = 0.0
+    for s, e, st in grid:
+        span = min(hi, e) - max(lo, s)
+        if span > 0:
+            ticks += (span / st) * (k if st < 100 else 1.0)
+    return ticks
+
+
+def _side_share_exact(levels_best_first: List[Tuple[float, float]],
+                      own: Dict[float, float], target: float, df: float,
+                      ticks_under) -> Tuple[float, bool]:
+    """_side_share on exact price levels: the same walk, the discount by
+    `ticks_under(reference, price)` -- the grid ticks a level sits under the
+    reference, in the side's own price space."""
+    if not levels_best_first or target <= 0:
+        return 0.0, False
+    ref: Optional[float] = None
+    accumulated = 0.0
+    qualifying: List[Tuple[float, float]] = []
+    for px, size in levels_best_first:
+        qualifying.append((px, size))
+        accumulated += size
+        if ref is None and accumulated >= target / 5.0:
+            ref = px
+        if accumulated >= target:
+            break
+    else:
+        return 0.0, False   # book thinner than target: side doesn't qualify
+    total_score = 0.0
+    our_score = 0.0
+    for px, size in qualifying:
+        w = df ** max(ticks_under(ref, px), 0.0)
+        total_score += w * size
+        our_score += w * min(own.get(px, 0.0), size)
+    if total_score <= 0:
+        return 0.0, False
+    return our_score / total_score, True
+
+
+def estimate_reward_share_exact(yes_levels: List[List[float]],
+                                no_levels: List[List[float]],
+                                own_orders: List[Tuple[str, float, float]],
+                                target: float, df: float, own_in_book: bool,
+                                ranges=(), price_step: float = 0.01,
+                                subcent_tick: Optional[float] = None
+                                ) -> Tuple[float, int]:
+    """estimate_reward_share on EXACT price levels (see REWARD ESTIMATE ON
+    EXACT PRICES): (our_fraction_of_pool, qualifying_sides).
+
+    yes_levels / no_levels: [price in cents at 2 decimals, size], each in its
+    own price space (orderbook_exact_levels). own_orders: (book side, YES
+    price in cents exact, remaining); an ask scores at its NO price, 100 less
+    the YES price. `ranges` / `price_step`: the market's grid
+    (MarketMeta.price_ranges / price_step), which sets what one tick under the
+    reference is; a NO price is mirrored to YES to read it, so a grid that is
+    not symmetric is still read right."""
+    own_yes: Dict[float, float] = {}
+    own_no: Dict[float, float] = {}
+    for book_side, yes_px, remaining in own_orders:
+        if book_side == "bid":
+            k = round(float(yes_px), 2)
+            own_yes[k] = own_yes.get(k, 0.0) + remaining
+        else:
+            k = round(100.0 - float(yes_px), 2)
+            own_no[k] = own_no.get(k, 0.0) + remaining
+
+    def prep(levels: List[List[float]], own: Dict[float, float]) -> List[Tuple[float, float]]:
+        by_px: Dict[float, float] = {}
+        for px, q in levels:
+            k = round(float(px), 2)
+            by_px[k] = by_px.get(k, 0.0) + float(q)
+        if not own_in_book:
+            for px, q in own.items():
+                by_px[px] = by_px.get(px, 0.0) + q
+        return sorted(by_px.items(), key=lambda kv: -kv[0])
+
+    grid = _reward_grid(ranges, price_step)
+    tick_k = REWARD_EST_SUBCENT_TICK if subcent_tick is None else float(subcent_tick)
+
+    def yes_under(ref: float, px: float) -> float:
+        return _grid_ticks(px, ref, grid, tick_k)
+
+    def no_under(ref: float, px: float) -> float:
+        # a NO price under its reference is a YES price over it
+        return _grid_ticks(100.0 - ref, 100.0 - px, grid, tick_k)
+
+    share_yes, q_yes = _side_share_exact(prep(yes_levels, own_yes), own_yes,
+                                         target, df, yes_under)
+    share_no, q_no = _side_share_exact(prep(no_levels, own_no), own_no,
+                                       target, df, no_under)
+    sides = int(q_yes) + int(q_no)
+    if sides < 2:
+        return 0.0, sides   # snapshot excluded: one qualifying side pays nobody
+    return (share_yes + share_no) / 2.0, sides
+
+
+def resting_reward_share(ob, yes_levels: List[List[float]], no_levels: List[List[float]],
+                         own_cent: List[Tuple[str, int, float]],
+                         own_exact: Optional[List[Tuple[str, float, float]]],
+                         target: float, df: float, own_in_book: bool,
+                         ranges=(), price_step: float = 0.01
+                         ) -> Tuple[float, int, bool]:
+    """The reward share of what rests on one market: (fraction of the pool,
+    qualifying sides, scored on exact prices). Exact (estimate_reward_share_exact
+    over `ob`'s exact levels and `own_exact`) on a market priced finer than a
+    cent whose book read carries exact levels, REWARD_EST_EXACT on; else the
+    cent-merged estimate_reward_share over yes_levels / no_levels and
+    `own_cent`, as before. `own_exact` None = no exact prices of ours to score:
+    cent-merged."""
+    if (REWARD_EST_EXACT and own_exact is not None and isinstance(ob, dict)
+            and float(price_step or 0.01) < 0.01 - 1e-12):
+        try:
+            ey, en = orderbook_exact_levels(ob)
+        except Exception:
+            ey, en = [], []
+        if ey or en:
+            frac, sides = estimate_reward_share_exact(
+                ey, en, own_exact, target, df, own_in_book, ranges, price_step)
+            return frac, sides, True
+    frac, sides = estimate_reward_share(yes_levels, no_levels, own_cent, target, df,
+                                        own_in_book)
+    return frac, sides, False
+
+
 def zero_share_strike_counts(frac: float,
                              est_own: List[Tuple[str, int, float]]) -> bool:
     """Is a zero reward share a verdict on the MARKET, or only on us?
@@ -44969,6 +45166,9 @@ class IncentiveMarketMaker:
         # exchange-derived own orders from the last cycle's resting read, for
         # candidate book rows (analytics only; never mutated)
         self._book_own_exch: Dict[str, List[Tuple[str, float, float]]] = {}
+        # the ledger's orders at their exact prices, by ticker, from the last
+        # universe refresh (REWARD ESTIMATE ON EXACT PRICES)
+        self._cand_own_exact: Dict[str, List[Tuple[str, float, float]]] = {}
         # ---- decision-input logging (see GUARD_LOG / SELECTION_INPUTS) ----
         self._guard_now: Dict[str, dict] = {}     # THIS cycle: ticker -> guard record
         self._guard_prev: Dict[str, str] = {}     # last FULL cycle: ticker -> guard
@@ -54637,11 +54837,21 @@ class IncentiveMarketMaker:
         # $25/day pool with an empty near-touch beats a $145/day pool where
         # farmers already stack the qualification walk.
         own_by_ticker: Dict[str, List[Tuple[str, int, float]]] = {}
+        # ...and the same orders at their exact prices, for the estimate of an
+        # incumbent on a market priced finer than a cent (REWARD ESTIMATE ON
+        # EXACT PRICES; _estimate_candidate_yield reads it by ticker)
+        own_exact_cand: Dict[str, List[Tuple[str, float, float]]] = {}
         if self.live:
             for o in self.state.ledger.values():
                 own_by_ticker.setdefault(o.get("ticker", ""), []).append(
                     (o.get("book_side", "bid"), int(o.get("yes_price", 0)),
                      float(o.get("remaining_count", 0))))
+                _ox = order_yes_exact_cents(o)
+                own_exact_cand.setdefault(o.get("ticker", ""), []).append(
+                    (o.get("book_side", "bid"),
+                     _ox if _ox is not None else float(int(o.get("yes_price", 0))),
+                     float(o.get("remaining_count", 0))))
+        self._cand_own_exact = own_exact_cand
         # two-market twins for the complement lead and the TWIN CHECK, and the
         # own orders a twin's book is read without (COMP_LEAD_MODE, TWIN_CHECK_MODE)
         self._comp_own = own_by_ticker
@@ -59868,9 +60078,17 @@ class IncentiveMarketMaker:
                 int(ext_b is not None and _pmin_s <= ext_b <= _pmax_s)
                 + int(ext_a is not None and _pmin_s <= ext_a <= _pmax_s))
         if self.live and own_live:
-            frac, sides = estimate_reward_share(
-                yes_levels, no_levels, own_live,
-                meta.target_size, meta.discount_factor, own_in_book=True)
+            # on EXACT prices where the market is priced finer than a cent
+            # (REWARD ESTIMATE ON EXACT PRICES): the same ledger orders at
+            # their exact prices, set beside `own_live` by the universe
+            # refresh; a caller that hands in its own list has none
+            _own_x = (getattr(self, "_cand_own_exact", None) or {}).get(meta.ticker)
+            if _own_x is not None and len(_own_x) != len(own_live):
+                _own_x = None
+            frac, sides, _x = resting_reward_share(
+                ob, yes_levels, no_levels, own_live, _own_x,
+                meta.target_size, meta.discount_factor, True,
+                meta.price_ranges, meta.price_step)
             n_contracts = sum(r for _s, _p, r in own_live)
             meta.est_side_contracts = max(
                 sum(r for s, _p, r in own_live if s == "bid"),
@@ -65597,9 +65815,21 @@ class IncentiveMarketMaker:
             # both would double-count).
             est_own = own if self.live else \
                 [(q.book_side, q.price_cents, float(q.count)) for q in mq]
-            frac, sides = estimate_reward_share(
-                yes_levels, no_levels, est_own,
-                meta.target_size, meta.discount_factor, own_in_book=self.live)
+            # ...on EXACT prices where the market is priced finer than a cent
+            # (REWARD ESTIMATE ON EXACT PRICES): this cycle's exchange read of
+            # our orders at their exact prices, or the desired rungs' own
+            _est_own_x = (own_exact_by_ticker.get(t, []) if self.live else
+                          [(q.book_side,
+                            float(q.price_exact if q.price_exact is not None
+                                  else q.price_cents), float(q.count)) for q in mq])
+            frac, sides, _est_exact = resting_reward_share(
+                ob, yes_levels, no_levels, est_own, _est_own_x,
+                meta.target_size, meta.discount_factor, self.live,
+                meta.price_ranges, meta.price_step)
+            if _est_exact:
+                # the zero-share strike below judges the orders that produced
+                # `frac` (zero_share_strike_counts)
+                est_own = _est_own_x
             self._coverage(t, sides == 2)   # observability only (see _coverage)
             # Coverage alert (2026-08-02): a member quoting into a snapshot
             # that can't count is the worst rent-per-risk state — page after
