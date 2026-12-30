@@ -16,6 +16,7 @@ places or cancels an order. Only the stream's own thread touches its socket: one
 does not take a read and a write from two threads at once.
 """
 import json
+import ssl
 import threading
 import time
 from typing import Callable, Dict, Iterable, Optional, Set
@@ -100,7 +101,7 @@ class Stream(threading.Thread):
                 self.on_turn(conn)
                 try:
                     _, raw = conn.recv_message()
-                except TimeoutError:
+                except (TimeoutError, ssl.SSLWantReadError):     # the second is a wait that ended on the clock's tick
                     continue
                 msg = json.loads(raw)
                 if msg.get("error"):

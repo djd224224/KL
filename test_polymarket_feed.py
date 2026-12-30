@@ -4,6 +4,7 @@ import imm_test_sandbox  # never the live run-logs, however the tests run (revie
 imm_test_sandbox.install()
 import json
 import os
+import ssl
 import tempfile
 import time
 import unittest
@@ -108,6 +109,12 @@ class TestBooks(FeedCase):
         f.set_markets([A])
         with self.assertRaisesRegex(F.WSError, "already subscribed"):
             f.markets._session()
+
+    def test_a_quiet_turn_keeps_the_connection(self):
+        seen = []
+        f = self.feed([{"marketData": md(A)}, TimeoutError(), ssl.SSLWantReadError(2, "read"), lambda: seen.append(f.book(A))])
+        self.play(f.markets)
+        self.assertIsNotNone(seen[0])
 
     def test_silence_is_a_dead_connection(self):
         seen = []
