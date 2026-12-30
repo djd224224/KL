@@ -430,6 +430,7 @@ class TestPaperFills(unittest.TestCase):
 
 
 class TestPosition(unittest.TestCase):
+    @mock.patch.object(pm, "MAKER_REBATE_THETA", 0.0125)
     def test_round_trip_and_flip(self):
         p = pm.Position()
         p.apply_fill("bid", 50, 40 * C)
@@ -721,6 +722,25 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual(self.f.passes, 2)                          # their Kalshi prices came with the ranking
         self.assertEqual({o.slug for o in bot.orders.values()}, {DEM, ann, bo})
 
+    def test_elections_rest_their_own_size(self):
+        fed = FED + "cut25"
+        sizes = lambda b: {(o.slug, o.side): o.remaining for o in b.orders.values()}     # noqa: E731
+        bot = self.bot([DEM, fed], election_size=100.0)
+        bot.cycle()
+        self.assertEqual(sizes(bot), {(DEM, "bid"): 100.0, (DEM, "ask"): 100.0, (fed, "bid"): 50.0, (fed, "ask"): 50.0})
+        for held, bid in ((30.0, 70.0), (60.0, 40.0), (100.0, None)):       # never past pos_cap
+            bot = self.bot([DEM], election_size=100.0)
+            bot.positions[DEM] = pm.Position(held, 40.0 * C)
+            bot.cycle()
+            self.assertEqual((sizes(bot).get((DEM, "bid")), sizes(bot)[DEM, "ask"]), (bid, 100.0), held)
+        bot = self.bot([DEM], p={DEM: 0.15}, election_size=100.0)           # a long shot's ask is half
+        self.x.books[DEM] = book(14, 16)
+        bot.cycle()
+        self.assertEqual(sizes(bot), {(DEM, "bid"): 100.0, (DEM, "ask"): 50.0})
+        bot = self.bot([DEM])
+        bot.cycle()
+        self.assertEqual(set(sizes(bot).values()), {50.0})
+
     def test_group_caps_count_what_is_held_too(self):
         slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
         # each market reserves $29 (50 asks at 42c)
@@ -848,7 +868,7 @@ class TestFairTestProfile(unittest.TestCase):
     def test_dollars_come_from_the_private_file(self):
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
-        self.assertEqual(c.rest_share, 1.0)
+        self.assertEqual((c.rest_share, c.levels, c.election_size, c.pos_cap), (1.0, ((0, 50.0),), 100.0, 100.0))
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))

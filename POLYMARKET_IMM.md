@@ -96,7 +96,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 
 **Payout.** Calculated within 5 business days after the period ends, then credited within 2 business days. A day's total under $1 is forfeited; the minimum is not per market. `--earnings` reads the ledger.
 
-**Fees.** Takers pay 0.0695·C·p(1−p). Makers get a 0.0125·C·p(1−p) rebate on each fill.
+**Fees.** Takers pay 0.0695·C·p(1−p). Makers got a 0.0125·C·p(1−p) rebate on each fill until 2026-10-19; since then it takes $10M of maker volume a month to get any, so ours is zero (every fill of the live test shows 0).
 
 ## Strategy defaults (micro-probe sized)
 
@@ -144,7 +144,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - **Kalshi's price on ski** (added 2026-12-29). Where Kalshi asks the same resort for the same or an easier amount, its price is a limit on ours: a Polymarket bid never above what Kalshi's sellers ask for a snowfall at least as easy, an ask never below what its buyers bid for one at least as hard, with 10+ contracts there. It covers 6 of 17 resorts and the bot will not rank ski before it has read them.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 
-**New events, by themselves** (Jack 2026-12-30: "Add new events automatically that fit our quoting"; `polymarket_match.py`). The twins above are rules written by hand for one kind of event each. For every other reward market a child process (`polymarket_fair.py match`) looks every 2 hours, or 30 minutes after a new market shows up, whether Kalshi lists the same question. What fits is quoted at the next ranking, with the same size, 3c band, dollar caps and stops as the rest. All of this has to hold:
+**New events, by themselves** (Jack 2026-12-30: "Add new events automatically that fit our quoting"; `polymarket_match.py`). The twins above are rules written by hand for one kind of event each. For every other reward market a child process (`polymarket_fair.py match`) looks every 2 hours, or 30 minutes after a new market shows up, whether Kalshi lists the same question. What fits is quoted at the next ranking, with the same sizes, 3c band, dollar caps and stops as the rest. All of this has to hold:
 - **The same question:** the two titles say the same words once spelling and filler are out ("Oscar Winner: Best Actor" and "Oscar for Best Actor?"). One telling word over (nominee, first round, average, global, exact) and it is another question. Exactly one event on each side fits.
 - **The same date:** a year and month both name agree, and at least one is named by both. A data release may come up to 62 days after the month it is about.
 - **The same outcome:** by name, by rate move, or by strike with the same sign ("above" is not "at least"). A name that fits two is left out.
@@ -162,7 +162,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 - A bid never sits above the fair and an ask never below it, state winners excepted (1c, above). A side may step one tick back to respect that; further back, it is left out.
 - October's last-trade anchor is off: the fair is the better outside opinion.
 
-**What limits it:** 50 contracts a side, 100 net per market, 300 markets (a pass over their books has to fit in a poll), a dollar cap on what is held and resting, a daily loss stop, a loss stop per family, and dollar caps per shared bet (an event; a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release; the parties' national race, which is every state winner plus the party market). A market's dollars are the worst case of what it holds plus the riskier side of what it rests; against a shared bet the held part counts in full and the resting part at `rest_share`. The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
+**What limits it:** 50 contracts a side, 100 on elections (Jack 2026-12-30: "Raise size from 50=>100 on elections"; `election_size`: the 2028 races, primaries and states, and new events Kalshi files under Elections), half of that on the long-shot side; 100 net per market everywhere, so one full election fill ends that side until it is worked off; 300 markets (a pass over their books has to fit in a poll), a dollar cap on what is held and resting, a daily loss stop, a loss stop per family, and dollar caps per shared bet (an event; a resort; a mountain region: Colorado, Utah, Tahoe, the East; a person across markets; a release; the parties' national race, which is every state winner plus the party market). A market's dollars are the worst case of what it holds plus the riskier side of what it rests; against a shared bet the held part counts in full and the resting part at `rest_share`. The dollars are in `run-logs\polymarket-imm\fair-test\test.json`, not here: this repo is public.
 
 **Kalshi's risk controls** (Jack 2026-12-29: "It should have same risk controls as kalshi"; `polymarket_risk.py`, its docstring has the times):
 

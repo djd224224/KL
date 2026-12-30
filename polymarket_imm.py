@@ -75,7 +75,9 @@ from polymarket_us_client import PolymarketUSClient, PolymarketUSError
 PIPS = 10000             # prices are ints in 1/10,000 of a dollar (tick 0.01 = 100)
 ET = ZoneInfo("America/New_York")
 HERE = os.path.dirname(os.path.abspath(__file__))
-MAKER_REBATE_THETA = 0.0125   # fees.md: maker rebate = 0.0125 * C * p * (1-p), paid per fill
+# fees.md: a maker with under $10M a month gets no rebate since 2026-10-19 (0.0125 * C * p * (1-p)
+# a fill before). A live fill carries what the exchange really paid.
+MAKER_REBATE_THETA = 0.0
 MARK_WIDE = 1000              # pips (10c): a book wider than this has no middle worth marking at
 PENDING_GRACE_S = 5.0         # a fresh order may not show in /orders/open yet
 # The fair test, live and paper
@@ -237,6 +239,7 @@ class Config:
     # The fair test (2026-12-28). The defaults are the October bot's behavior.
     name: str = ""                 # a run of its own: status_root/<name>/{paper,live}
     fair_gate: bool = False        # quote only what polymarket_fair.py can price
+    election_size: float = 0.0     # contracts a side on elections (pf.election); 0 = `levels`, as everywhere
     fair_max_back: int = 1         # ticks behind the touch a side may go to stay on its side of the fair
     group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet, by kind (pf.groups)
     rest_share: float = 1.0        # what a resting dollar counts against group_caps; a held one counts in full
@@ -300,6 +303,7 @@ class Config:
         c = cls.from_env()
         c.name, c.fair_gate, c.keep_state = "fair-test", True, True
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
+        c.election_size = 100.0      # Jack 2026-12-30; pos_cap stays, so one full fill ends that side
         c.max_markets = c.max_per_event = 300        # the dollars do the limiting
         c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
@@ -309,6 +313,9 @@ class Config:
             elif k == "group_caps":
                 c.group_caps = {str(g): float(x) for g, x in v.items()}
         return c
+
+    def levels_for(self, slug: str) -> Tuple[Tuple[int, float], ...]:
+        return ((0, self.election_size),) if self.election_size and pf.election(slug) else self.levels
 
 
 def test_json(cfg: Config) -> dict:
@@ -1320,7 +1327,7 @@ class PolymarketIMM:
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
-        quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels,
+        quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels_for(cand.slug),
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
                               self.fairs.get(cand.slug) if self.cfg.fair_gate else None,
                               self.half.get(cand.slug, frozenset()))
@@ -2484,6 +2491,7 @@ class PolymarketIMM:
 
     def run(self, once: bool = False) -> None:
         log(f"start: {'LIVE' if self.live else 'paper'}, levels {self.cfg.levels}, "
+            f"elections {self.cfg.election_size or 'the same'}, "
             f"max {self.cfg.max_markets} mkts, budget ${self.cfg.budget:.0f}, "
             f"periods {','.join(self.cfg.periods)}")
         if self.live:

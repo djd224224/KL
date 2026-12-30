@@ -224,6 +224,14 @@ class TestPairs(unittest.TestCase):
         self.assertEqual((pf.covers(CY), pf.siblings()), (None, {CY: "Oscar Winner: Best Actor"}))
         self.assertEqual(pf.twin_of(BO).key, "T3.8")
 
+    def test_which_markets_are_elections(self):
+        pf.use_pairs({ANN: pair(cat="Entertainment"), BO: pair("GOVPARTYMS-27-D", cat="Elections"), CY: pair()}, {})
+        for slug, want in ((BO, True), ("pvwc-usp-tx-2028-11-07-dem", True), ("ewc-usp-party-2028-11-07-rep", True),
+                           ("ewc-pres-fra-2027-04-11-marlep", True), ("pvwc-uspp-sc-2028-01-22-dem-jonoss", True),
+                           (ANN, False), (CY, False), (SKI, False), ("rdc-usfed-fomc-2027-01-27-cut50", False),
+                           ("nfpc-usnfp-sa-december-2027-01-08-gt0", False), ("cbbc-duke-unc", False)):
+            self.assertIs(pf.election(slug), want, slug)       # CY: a pair saved before pairs had a category
+
     def test_a_rule_written_by_hand_wins(self):
         dem = "pvwc-usp-tx-2028-11-07-dem"
         pf.use_pairs({dem: pair("KXOTHER-28-D"), SKI: pair("KXVAILSNOW-27-1")}, {})

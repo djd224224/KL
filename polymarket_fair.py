@@ -231,6 +231,12 @@ def family(slug: str) -> str:
     return "elections" if twin_of(slug) else "other"
 
 
+def election(slug: str) -> bool:
+    """A vote: a rule of ours above, or a pair whose Kalshi event is in its Elections category."""
+    kind = family(slug)
+    return kind in ("states", "elections") or (kind == "auto" and _PAIRS[slug].get("cat") == "Elections")
+
+
 def event_of(slug: str) -> str:
     """The event a market belongs to: the resort-date, or Kalshi's event."""
     m = _SKI_RE.match(slug)

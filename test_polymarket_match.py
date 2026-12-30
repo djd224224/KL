@@ -235,8 +235,8 @@ class TestMatchAndMerge(unittest.TestCase):
     def test_an_event_goes_in_with_everything_the_bot_needs(self):
         pairs, others, rows = self.w.match()
         self.assertEqual({s: p["ticker"] for s, p in pairs.items()}, {A: "KXOSCARACTO-27-A", B: "KXOSCARACTO-27-B"})
-        self.assertEqual({k: pairs[A][k] for k in ("event", "me", "dir", "bets", "question", "date", "label")},
-                         {"event": "KXOSCARACTO-27", "me": True, "dir": 1, "bets": ["person:ann lee"], "question": WIN,
+        self.assertEqual({k: pairs[A][k] for k in ("event", "cat", "me", "dir", "bets", "question", "date", "label")},
+                         {"event": "KXOSCARACTO-27", "cat": "Entertainment", "me": True, "dir": 1, "bets": ["person:ann lee"], "question": WIN,
                           "date": "2027-03-14", "label": "Ann Lee"})
         self.assertEqual([d[0] for d in pairs[A]["dark"]], ["2027-01-19", "2027-03-12"])
         self.assertEqual(others, {X: WIN})                       # it takes its part of the reward pool

@@ -549,7 +549,8 @@ def match(pm: Dict[str, dict], events: List[dict], markets_of: Callable[[str], L
             continue
         for slug, k in got.items():
             lean, groups = bets(slug, event, e.get("category") or "", kalshi_key(k))
-            pairs[slug] = {"event": event, "ticker": k["ticker"], "me": bool(e.get("mutually_exclusive")),
+            pairs[slug] = {"event": event, "ticker": k["ticker"], "cat": e.get("category") or "",
+                           "me": bool(e.get("mutually_exclusive")),
                            "dir": lean, "bets": groups, "question": key[0], "date": key[1],
                            "label": k.get("yes_sub_title") or "", "dark": dark}
         others.update({s: key[0] for s in members[key] if s not in got})

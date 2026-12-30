@@ -4,7 +4,8 @@ should have same risk controls as kalshi").
 RiskBook turns fills, tape and marks into HOLDS: a side of a market, an event, a person, a
 storm region or a party that stays out until a time. polymarket_imm asks `blocked(slug)`
 before every quote and cancels what a new hold covers at once. Times are Kalshi's; sizes
-are scaled to our 50 contracts a side (Kalshi's are for up to thousands):
+are scaled to our 50 contracts a side, and stay there for the elections' 100 (Kalshi's are
+for up to thousands):
 
 - a fill that takes all that was left of an order, or 20+ contracts on one side of an event
   inside a pass, pulls that side of the event for 10 min; a repeat inside 30 min of the
