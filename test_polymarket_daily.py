@@ -249,6 +249,12 @@ class Investigation(Mail):
 
 
 class Ideas(Mail):
+    def test_a_limit_in_words(self):
+        for why, want in (("budget", "whole cap"), ("event", "per-event limit"), ("region:colorado", "region limit (colorado)"),
+                          ("party:2028", "party limit (2028)"), ("party:2028:dem", "party limit (2028 Democratic side)"),
+                          ("party:2027:rep", "party limit (2027 Republican side)")):
+            self.assertEqual(E.pr.limit_name(why), want)
+
     def test_limits_that_keep_markets_out_and_programs_about_to_end(self):
         self.live()
         text = self.body()

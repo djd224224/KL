@@ -453,6 +453,17 @@ class TestPaperFills(unittest.TestCase):
         self.assertEqual(pm.read_tape(md, self.BIDS, self.ASKS, 7.0),
                          pm.Tape(7.0, 120.0, 48.5, 40 * C, 40 * C, 42 * C))
         self.assertIsNone(pm.read_tape({}, [], [], 7.0).notional)
+        md["stats"]["lastTradeSetTime"] = "2026-12-31T21:58:03Z"
+        self.assertEqual(pm.read_tape(md, self.BIDS, self.ASKS, 7.0).traded_at, "2026-12-31T21:58:03Z")
+
+    def test_a_count_restated_without_a_trade_is_none(self):
+        """5:30 PM ET, every market: 5,000 more contracts and the same last trade."""
+        was, cur = tape(0, 70, 28.0, 40), tape(20, 5070, 2028.0, 40)
+        at = lambda t, when: pm.replace(t, traded_at=when)       # noqa: E731
+        for a, b, want in ((None, None, 5000.0), ("t1", "t2", 5000.0), (None, "t1", 5000.0), ("t1", "t1", 0.0)):
+            self.assertEqual(pm.traded_since(at(was, a), at(cur, b)), want)
+            self.assertEqual(self.fill(self.order(ahead=0.0), at(was, a), at(cur, b)), min(want, 50.0))
+        self.assertEqual((pm.traded_since(None, cur), pm.traded_since(tape(0, None, 0, 40), cur)), (0.0, 0.0))
 
 
 class TestPosition(unittest.TestCase):
@@ -887,7 +898,7 @@ class TestFairRun(unittest.TestCase):
 
     def followed(self, bot, *slugs):
         now = time.time()
-        bot.fairs.own.rows.update({s: [0.41, now - 1800, now - 60, True] for s in slugs})
+        bot.fairs.own.rows.update({s: [0.41, now - 1800, now - 60, True, None] for s in slugs})
 
     def rank(self, bot):
         self.x.reads.clear()
@@ -906,9 +917,21 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual(self.rank(bot), ([ship], [ship]))
         bot.fairs.own.dull[wide] -= pm.pf.po.DULL_S
         self.assertEqual(self.rank(bot), ([ship], [ship, wide]))
-        self.x.books[ship] = book(50, 52)                         # it jumped: out until its slow middle has caught up
-        self.assertEqual(self.rank(bot), ([], [ship]))
-        self.assertIn(ship, bot.fairs.own.dull)
+        self.x.books[ship] = book(50, 52)                         # it jumped: out until it has stood there two hours
+        for later in (0, 1800, 1800, 1700):                       # ... and read all the while, as it would pay
+            bot.fairs.own.rows[ship][2] -= later
+            if later:
+                was, since = bot.fairs.own.rows[ship][4]
+                bot.fairs.own.rows[ship][4] = (was, since - later)
+            self.assertEqual((self.rank(bot), ship in bot.fairs.own.dull), (([], [ship]), False), later)
+        bot.fairs.calm_off = True                                 # without that rule it is left alone, as the wide one is
+        self.assertEqual((self.rank(bot), ship in bot.fairs.own.dull), (([], [ship]), True))
+        bot.fairs.calm_off = False
+        bot.fairs.own.dull.clear()
+        was, since = bot.fairs.own.rows[ship][4]
+        bot.fairs.own.rows[ship][4] = (was, since - 2300)
+        self.assertEqual(self.rank(bot)[0], [ship])
+        self.assertAlmostEqual(bot.fairs.get(ship).p, 0.51)
 
     def test_a_market_on_its_own_price_rests_fifty_a_side_day_and_night(self):
         ship, ski, dem = "stsc-suez-week-2099-01-10-gt40", "skistc-vail-2099-01-15-100in", "ussewc-mn-2099-11-02-dem"
@@ -927,6 +950,10 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual({o.slug for o in bot.orders.values()}, {ski, dem})
         bot.book_fill(dem, "bid", 5.0, 40 * C, "test")
         self.assertEqual([(r["fair"], r["fair_from"]) for r in self.rows(bot, "fills") if r["slug"] == dem], [(0.41, "book")])
+        with mock.patch.object(bot.fairs, "get", return_value=None), \
+                mock.patch.object(bot.fairs, "lately", return_value=pf.Fair(0.4, 0.03, "twin", "e", 0.0)):
+            bot.book_fill(dem, "bid", 5.0, 40 * C, "test 2")      # the trade made Kalshi's book too thin a moment ago
+        self.assertEqual([(r["fair"], r["fair_from"]) for r in self.rows(bot, "fills") if r["slug"] == dem][1:], [(0.4, "twin")])
 
     def test_who_runs_in_2028_rests_only_an_ask(self):
         run, by = "cranc-uspres28-12-31-2098-marrub", "cranc-uspres28-marrub-2099-03-31"
@@ -1022,6 +1049,22 @@ class TestFairRun(unittest.TestCase):
         states = [f"pvwc-usp-{x}-2028-11-07-{p}" for x in ("pa", "tx") for p in ("dem", "rep")]
         bot = self.bot(states, group_caps={"party": 60.0, "person": 10.0})
         self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
+
+    def test_each_party_s_side_has_the_whole_limit(self):
+        def ranked(slugs, off=False, **caps):                    # a market's bids need $20, its asks $29
+            bot = self.bot(slugs, group_caps=caps)
+            if off:
+                os.makedirs(os.path.join(bot.cfg.status_root, bot.cfg.name), exist_ok=True)
+                open(os.path.join(bot.cfg.status_root, bot.cfg.name, pm.LEAN_OFF), "w").close()
+            bot.measure()
+            return len(bot.compute_selection(datetime.now(timezone.utc))[1])
+        dem, dem2, rep = "pvwc-usp-pa-2028-11-07-dem", "pvwc-usp-tx-2028-11-07-dem", "pvwc-usp-az-2028-11-07-rep"
+        self.assertEqual(ranked([dem, rep], party=52.0), 2)      # one's bids and the other's asks: $49 each way
+        self.assertEqual(ranked([dem, rep], off=True, party=52.0), 1)
+        self.assertEqual(ranked([dem, dem2], party=52.0), 1)     # the same way twice: $58
+        self.assertEqual(ranked([dem, dem2], **{"party": 52.0, "party:2028": 62.0}), 2)
+        self.assertEqual(ranked([dem, dem2], **{"party": 52.0, "party:2028:rep": 62.0}), 2)
+        self.assertEqual(ranked([dem, dem2], **{"party": 52.0, "party:2028:dem": 62.0}), 1)
 
     def test_a_shared_bet_may_have_a_limit_of_its_own(self):
         slugs = [FED + x for x in ("cut25", "cut50", "nochng")]                    # $29 each

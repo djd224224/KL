@@ -150,7 +150,7 @@ class Look(Folder):
         k = R.look(run, self.mail, self.facts(skipped=[{"slug": "skistc-vail-2099-01-31-90in", "est_day": 1.2, "why": "region:colorado"}]))
         self.assertEqual({g["kind"]: g["est"] for g in k["unquoted"]}, {"Company numbers": 4.0, "Ski snowfall": 1.2})
         said = [x for x in R.advice(k) if "not quoted" in x]
-        self.assertIn("Ski snowfall: 1 markets not quoted would model at $1.20 a day with 50 a side. Most because: the region colorado limit is full.", said)
+        self.assertIn("Ski snowfall: 1 markets not quoted would model at $1.20 a day with 50 a side. Most because: the region limit (colorado) is full.", said)
         with mock.patch.dict(pb.OUT, {"kpic": "company numbers: not approved"}):
             self.assertFalse(any("Company" in x for x in R.advice(k)))       # a standing decision
 

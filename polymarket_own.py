@@ -16,13 +16,22 @@ so it is here (Jack 2026-12-31: "Quote families if it's quoted on kalshi eg rott
 The price is the slow middle (`OwnBook`): the market's own middle, followed over a day. A book
 that jumps leaves it behind, and a quote needs the two within BOOK_BAND, so whoever knew first
 does not find us at the new price. polymarket_fair also takes it for a ski market whose model
-has no number for the moment, and for a vote or a central bank whose Kalshi book is too wide,
-one-sided or thin for a fair.
+has no number for the moment, and for a vote, a central bank or an award whose Kalshi book is too
+wide, one-sided or thin for a fair.
+
+A price that left that band and has then stood still for BOOK_STILL_S is the price (Jack
+2026-12-31: "I Want to more fully quote State winners, central banks, awards, ship traffic,
+crypto"): ships move 10 to 20 cents in a burst when their count comes in and then hold for hours,
+and the slow middle kept us out for a day after each. Not on ski, where it lost.
 
 This module's code on 15.4 hours of saved books (12/29-12/31), a short test: ski lost $21 on fills
 against $108 of modelled pay, ships $4 against $13, the rest $5 against $6. A middle followed over
 2 hours lost twice as much on ski, 6 to 24 hours came out alike, and nothing jumped far enough to
 tell one BOOK_BAND from another: 3c is the band Kalshi's price has.
+
+What standing still adds, on 26 hours of saved books (12/30-12/31), modelled pay less the loss on
+fills: after 2 hours ships +$2.4, the rest without ski +$3.0, ski -$2.1; after 1 hour ships the same
+and ski -$4.6; after 3 to 6 hours ships +$0.8 to +$1.0. Three or four fills a kind: thin.
 """
 from __future__ import annotations
 
@@ -42,6 +51,8 @@ BOOK_MAX_SPREAD = 0.10   # a wider book has no price to follow
 BOOK_MIN_S = 25 * 60.0   # followed this long before the first quote: a new listing is still finding its price
 BOOK_MAX_AGE_S = 50 * 60.0         # a ranking reads each of them every half hour
 BOOK_KEPT_S = 6 * 3600.0           # not read for this long: it starts again from the price of then
+BOOK_STILL = 0.01        # a middle that stays this close to where it was ...
+BOOK_STILL_S = 2 * 3600.0          # ... for this long has settled there
 DULL_S = 2 * 3600.0      # a market where a ranking found nothing to rest is read again after this
 ELECTION_LAST_DAYS = 6   # an election market leaves this many days before its vote, as on Kalshi
 STRAIT_LAST_DAYS = 1     # ships are counted live: out for the last two days, as Jack ruled on Kalshi (2026-11-08)
@@ -155,7 +166,8 @@ class OwnBook:
     """The slow middles, and the clock. `saw` takes every book the bot reads of these markets."""
 
     def __init__(self):
-        self.rows: Dict[str, list] = {}          # slug -> [slow middle, first read, last read, whether the last was a price]
+        # slug -> [slow middle, first read, last read, whether the last was a price, (the middle it stands at, since when)]
+        self.rows: Dict[str, list] = {}
         self.dull: Dict[str, float] = {}         # slug -> when a ranking found nothing to rest there
         self.decisions: Dict[str, List[str]] = {}          # central bank -> its decision days, from the reward list
         self.film: Dict[str, str] = {}           # slug -> the film it is about, as its question spells it
@@ -238,19 +250,25 @@ class OwnBook:
             return "its vote is this week"
         return None
 
-    def saw(self, slug: str, bids, offers, now: float) -> None:
-        """A book just read, without our own orders: (price in pips, contracts), the best first."""
+    def saw(self, slug: str, bids, offers, now: float, settles: bool = False) -> None:
+        """A book just read, without our own orders: (price in pips, contracts), the best first.
+        With `settles`, a middle out of the band that has stood still long enough is taken as it is."""
         good = bool(bids and offers and 0 < offers[0][0] - bids[0][0] <= BOOK_MAX_SPREAD * PIPS + 1e-9)
         row = self.rows.get(slug)
         if not good:
             if row:
-                row[3] = False
+                row[3], row[4] = False, None
             return
         mid = (bids[0][0] + offers[0][0]) / 2 / PIPS
         if row is None or now - row[2] > BOOK_KEPT_S:
-            self.rows[slug] = [mid, now, now, True]
+            self.rows[slug] = [mid, now, now, True, (mid, now)]
         elif now >= row[2]:
+            stood = row[4]
+            if not stood or abs(mid - stood[0]) > BOOK_STILL + 1e-9 or now - row[2] > BOOK_MAX_AGE_S:
+                stood = row[4] = (mid, now)
             row[0] += (1 - math.exp((row[2] - now) / BOOK_TAU_S)) * (mid - row[0])
+            if settles and abs(mid - row[0]) > BOOK_BAND and now - stood[1] >= BOOK_STILL_S:
+                row[0] = mid
             row[2], row[3] = now, True
 
     def price(self, slug: str, now: float, young: bool = False) -> Tuple[Optional[float], float, str]:
@@ -289,7 +307,8 @@ class OwnBook:
                 "film": dict(self.film)}
 
     def load(self, was: dict) -> None:
-        self.rows = {s: [float(p), float(a), float(b), bool(ok)] for s, (p, a, b, ok) in (was.get("rows") or {}).items()}
+        self.rows = {s: [float(r[0]), float(r[1]), float(r[2]), bool(r[3]), tuple(map(float, r[4])) if len(r) > 4 and r[4] else None]
+                     for s, r in (was.get("rows") or {}).items()}
         self.dull = {s: float(t) for s, t in (was.get("dull") or {}).items()}
         self.decisions = {str(b): [str(d) for d in ds] for b, ds in (was.get("decisions") or {}).items()}
         self.film = {str(s): str(f) for s, f in (was.get("film") or {}).items()}

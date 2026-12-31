@@ -245,6 +245,41 @@ class TestSlowMiddle(unittest.TestCase):
                 self.assertAlmostEqual(self.price(m)[0], 0.42 + 0.20 * (1 - 2.71828 ** (-2.5 / 24)), places=3)
         self.assertAlmostEqual(self.price(60 + 24 * 60)[0], 0.42 + 0.20 * (1 - 2.71828 ** (-24.5 / 24)), places=3)       # over 3c away still
 
+    def settle(self, minutes, bid, ask, **kw):
+        self.own.saw(HORMUZ, *book(bid, ask), self.T + minutes * 60, **{"settles": True, **kw})
+        return round(self.own.rows[HORMUZ][0], 2)
+
+    def test_a_price_that_stood_still_two_hours_is_the_price(self):
+        self.settle(0, 0.40, 0.44)
+        self.settle(30, 0.40, 0.44)
+        for m in (60, 90, 120, 150, 179):
+            self.assertLess(self.settle(m, 0.60, 0.64), 0.45)
+        self.assertEqual(self.settle(180, 0.61, 0.65), 0.63)              # a cent further on is still still
+        self.assertEqual(self.price(180), (0.63, ""))
+        self.assertEqual(self.settle(210, 0.62, 0.66), 0.63)              # inside the band it is slow again
+
+    def test_what_starts_the_two_hours_again(self):
+        for name, at in (("it moved on", lambda: self.settle(120, 0.56, 0.60)), ("a wide book", lambda: self.settle(120, 0.50, 0.70)),
+                         ("nobody looked", lambda: None)):
+            self.own = po.OwnBook()
+            for m, bid in ((0, 0.40), (30, 0.40), (60, 0.60), (90, 0.60)):
+                self.settle(m, bid, bid + 0.04)
+            at()
+            self.assertLess(self.settle(150, 0.60, 0.64), 0.50, name)
+            for m in (180, 210, 240):
+                self.assertLess(self.settle(m, 0.60, 0.64), 0.50, name)
+            self.assertEqual(self.settle(270, 0.60, 0.64), 0.62, name)
+
+    def test_not_where_it_may_not(self):
+        for m in range(0, 301, 30):
+            p = self.settle(m, *((0.40, 0.44) if m < 60 else (0.60, 0.64)), settles=False)
+        self.assertLess(p, 0.50)
+
+    def test_a_row_from_before_the_rule_is_read(self):
+        self.own.load({"rows": {HORMUZ: [0.42, self.T, self.T + 1800, True]}})
+        self.assertEqual(self.price(30), (0.42, ""))
+        self.assertEqual([self.settle(m, 0.60, 0.64) for m in (60, 90, 120, 150, 180)][-1], 0.62)
+
     def test_a_wide_or_empty_book_is_no_price(self):
         self.saw(0, 0.40, 0.55)
         self.assertEqual(self.own.rows, {})

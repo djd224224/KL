@@ -23,8 +23,8 @@ watching it, or where Kalshi's bot quotes without a fair too:
         forecast, in a child process, `polymarket_fair.py noaa`.
   book  Polymarket's own middle, followed slowly: for the kinds of polymarket_own.py, for a ski
         market the model has no number for, for season-long sport Kalshi lacks, and between
-        Kalshi's prices where its book on a vote, a central bank or a season gives no fair
-        (`FairBook._own_fair`).
+        Kalshi's prices where its book on a vote, a central bank, an award or a season gives no
+        fair (`FairBook._own_fair`).
 
 Kalshi's books for six of the ski resorts are too wide for a fair, but we never bid more
 than Kalshi sells the same snow for, nor ask less than it buys it for (`snow_limits`). A
@@ -352,8 +352,8 @@ def election(slug: str) -> bool:
 
 def _follows_twin(slug: str) -> bool:
     """The markets Kalshi lists too that Kalshi's bot would also quote without a fair: votes,
-    central banks and season-long sport, not one person's choice of a running mate."""
-    return slug.startswith("rdc-") or ("-vp-" not in slug and election(slug)) or bool(ps.bet(slug))
+    central banks, awards and season-long sport, not one person's choice of a running mate."""
+    return slug.startswith(("rdc-", "tac-")) or ("-vp-" not in slug and election(slug)) or bool(ps.bet(slug))
 
 
 def size_kind(slug: str) -> str:
@@ -868,7 +868,8 @@ class FairBook:
     def __init__(self, root: str, log: Callable[[str], None] = print,
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
-                 deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = ""):
+                 deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
+                 awards_off_file: str = "", calm_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -876,6 +877,8 @@ class FairBook:
         self.deeper_off_file = deeper_off_file         # ... and this one: of those, only where Kalshi's touch is full
         self.book_off_file = book_off_file             # ... and this one: nothing on Polymarket's own price
         self.kalshi_off_file = kalshi_off_file         # ... and this one: no kind that is in only because Kalshi's bot quotes it
+        self.awards_off_file = awards_off_file         # ... and this one: an award only where Kalshi's book is a fair
+        self.calm_off_file = calm_off_file             # ... and this one: a price that stood still is not taken as it is
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -930,6 +933,8 @@ class FairBook:
         self.deeper_off = bool(deeper_off_file) and os.path.exists(deeper_off_file)
         self.book_off = bool(book_off_file) and os.path.exists(book_off_file)
         self.kalshi_off = bool(kalshi_off_file) and os.path.exists(kalshi_off_file)
+        self.awards_off = bool(awards_off_file) and os.path.exists(awards_off_file)
+        self.calm_off = bool(calm_off_file) and os.path.exists(calm_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -1095,7 +1100,9 @@ class FairBook:
                                  ("models_off", self.models_off_file, "our models of daily weather are"),
                                  ("deeper_off", self.deeper_off_file, "temperatures behind a thin Kalshi price are"),
                                  ("book_off", self.book_off_file, "markets on Polymarket's own price are"),
-                                 ("kalshi_off", self.kalshi_off_file, "kinds quoted because Kalshi's bot does are")):
+                                 ("kalshi_off", self.kalshi_off_file, "kinds quoted because Kalshi's bot does are"),
+                                 ("awards_off", self.awards_off_file, "awards on Polymarket's own price are"),
+                                 ("calm_off", self.calm_off_file, "taking a price that has stood still is")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
@@ -1349,6 +1356,8 @@ class FairBook:
             return None, None, ""
         if source != "twin" or reason not in (ONE_SIDED, WIDE, THIN) or not _follows_twin(slug):
             return None
+        if self.awards_off and slug.startswith("tac-"):
+            return None
         had, (read, near) = self._had.get(slug), self._near.get(slug, (0.0, None))
         return None if at - read > TWIN_MAX_AGE_S or (had and at - had.ts <= LATELY_S) else near
 
@@ -1403,7 +1412,12 @@ class FairBook:
         prices now, so that its own price is ready when they stop."""
         source = covers(slug)
         if source in ("ski", "book") or (source == "twin" and _follows_twin(slug)):
-            self.own.saw(slug, bids, offers, now)
+            self.own.saw(slug, bids, offers, now, self.settles(slug))
+
+    def settles(self, slug: str) -> bool:
+        """Whether Polymarket's own price is taken as it is once it has stood still. Ski has a
+        model, and following its book faster lost."""
+        return not self.calm_off and covers(slug) != "ski"
 
     def lately(self, slug: str, now: Optional[datetime] = None, young: bool = False) -> Optional[Fair]:
         """What a ranking goes by, whose picks stand for half an hour: the fair or, where only

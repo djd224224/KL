@@ -91,12 +91,6 @@ def clock(t: float) -> str:
     return f"{d.hour % 12 or 12}:{d:%M %p}"
 
 
-def limit_name(why: str) -> str:
-    kind, _, name = why.partition(":")
-    return {"budget": "whole cap", "event": "per-event limit"}.get(kind, f"{kind} limit") + \
-        (f" ({name.replace('-', ' ')})" if name and kind != "event" else "")
-
-
 # ------------------------------------------------------------------ reward programs
 
 def daily_pools(programs: List[dict], cfg: pm.Config, now: datetime) -> Dict[str, dict]:
@@ -247,7 +241,7 @@ def ideas(f: dict) -> List[str]:
         n[r["why"]] += 1
     for why, usd in by.most_common(2):
         if usd >= WORTH:
-            out.append(f"The {limit_name(why)} keeps {many(n[why], 'market')} out: up to {money(usd)} a day modeled.")
+            out.append(f"The {pr.limit_name(why)} keeps {many(n[why], 'market')} out: up to {money(usd)} a day modeled.")
     for t, k, usd in f["ending"]:
         if usd >= WORTH:
             day = datetime.fromtimestamp(t, pd.ET)

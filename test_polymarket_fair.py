@@ -1130,9 +1130,42 @@ class TestOwnPrice(_Book):
             self.assertEqual(pf._follows_twin(slug), want, slug)
             self.saw(slug, 0)
             self.assertEqual(slug in self.book.own.rows, want, slug)
-        mate = "enwc-usp-vp-nom-dem-2028-jonoss"
+        mate, award = "enwc-usp-vp-nom-dem-2028-jonoss", "tac-osc-bestpic-2027-03-14-hamnet"
         pf.use_pairs({mate: pair("KXVPRESNOMD-28-JO", cat="Elections"), ANN: pair(cat="Entertainment"), BO: pair(cat="Elections")}, {})
-        self.assertEqual([pf._follows_twin(s) for s in (mate, ANN, BO)], [False, False, True])
+        self.assertEqual([pf._follows_twin(s) for s in (mate, ANN, BO, award)], [False, False, True, True])
+
+    def test_an_award_whose_kalshi_book_is_no_price(self):
+        award = "tac-osc-bestpic-2099-03-14-hamnet"
+        pf.use_pairs({award: pair("KXPRESPARTY-2028-D", cat="Entertainment", bets=[], dark=[])}, {})
+        self.book.set_markets({award: ""})
+        self.saw(award, 0, 30)
+        self.kalshi_says(30, 0.38, 0.46)
+        f = self.book.get(award, self.at(30))
+        self.assertEqual((f.source, round(f.p, 4), f.max_bid, f.min_ask), ("book", 0.415, 0.46, 0.38))
+        self.book.awards_off_file = os.path.join(self.root, "awards_own_off.txt")
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.awards_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((self.book.get(award, self.at(30)), self.book.why(award, self.at(30))), (None, pf.WIDE))
+            os.remove(self.book.awards_off_file)
+            self.book.tick()
+            self.assertEqual(self.book.get(award, self.at(30)).source, "book")
+
+    def test_a_price_that_stood_still_is_taken_but_not_on_ski(self):
+        self.book.calm_off_file = os.path.join(self.root, "calm_off.txt")
+        self.assertEqual([self.book.settles(s) for s in (self.SHIP, self.DEM, self.ski)], [True, True, False])
+        for off, want in ((False, 0.62), (True, 0.43)):
+            self.book.own.rows.clear()
+            if off:
+                open(self.book.calm_off_file, "w").close()
+            with mock.patch.object(self.book, "refresh_twins"):
+                self.book.tick()
+            for slug in (self.SHIP, self.ski):
+                self.saw(slug, 0, 30)
+                self.saw(slug, *range(60, 181, 30), bid=0.60, ask=0.64)
+            self.assertAlmostEqual(self.book.own.rows[self.SHIP][0], want, places=1)
+            self.assertLess(self.book.own.rows[self.ski][0], 0.45)
+        self.assertFalse(self.book.settles(self.SHIP))
 
     def test_a_pass_reads_kalshis_prices_of_what_it_quotes_so(self):
         def get(path, params):

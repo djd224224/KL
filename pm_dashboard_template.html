@@ -211,6 +211,7 @@ function keyName(k) {
   if (i < 0) return KINDS[k] || label(k);
   const kind = k.slice(0, i), v = k.slice(i + 1);
   if (kind === "family") return "Family: " + famName(v);
+  if (kind === "party") return "Parties: " + v.replace(":dem", ", Democratic side").replace(":rep", ", Republican side");
   const m = kind === "event" && (B.markets || []).find((x) => evOf(x.slug) === v);
   return (KINDS[kind] || kind) + ": " + (m ? label(m.slug).split(" | ")[0] : v);
 }
@@ -520,7 +521,12 @@ function renderBoard() {
   table($("bEnds"), [{ k: "ends", label: "Ends", fmt: (r) => esc(dtET(r.ends)) }, { k: "kind", label: "Kind" }, n("events", "Events"), n("n", "Markets"), n("on", "Quoted"), day$("live", "Our $/day", { title: "modeled rewards of our quotes there now" })],
     (BD.ends || []).filter((r) => matchQ(r.kind)), { sortKey: "live", limit: 12, empty: none || "No program ends within 3 days." });
 }
-function capOf(g) { const c = LIM.group_caps || {}; return g === "budget" ? LIM.budget : c[g] ?? c[g.split(":")[0]]; }
+function capOf(g) {   // its own limit, else that of what it is part of: polymarket_imm.cap_of
+  const c = LIM.group_caps || {};
+  if (g === "budget") return LIM.budget;
+  while (!(g in c) && g.includes(":")) g = g.slice(0, g.lastIndexOf(":"));
+  return c[g];
+}
 function meter(lab, val, limit, text) {
   const frac = limit ? Math.min(Math.max(val / limit, 0), 1) : 0, color = frac >= 1 ? "var(--crit)" : frac >= 0.75 ? "var(--warn)" : "var(--good)";
   return '<div class="meter"><div class="mlab"><span>' + lab + "</span><span>" + text + '</span></div><div class="mtrack" role="meter" aria-valuemin="0" aria-valuemax="' + num(limit) + '" aria-valuenow="' + Math.max(0, num(val)).toFixed(2) + '"><div class="mfill" style="left:' + ((1 - frac) * 100).toFixed(1) + "%;background:" + color + '"></div></div></div>';

@@ -627,6 +627,36 @@ class TestLimits(LiveCase):
             bot.cycle()
             self.assertIs(all(len(self.sides(bot, s)) == 2 for s in STATES[:3] if s != a), kept, caps)
 
+    def test_the_parties_are_two_bets(self):
+        dem, rep = STATES[0], "pvwc-usp-az-2028-11-07-rep"
+        bot = self.bot([dem, rep], group_caps={"party": 100.0, "region": 200.0})
+        D, R = "party:2028:dem", "party:2028:rep"
+        long, short = pm.Stake(40.0, 20.0, 30.0), pm.Stake(40.0, 20.0, 30.0, False)
+        for slug, stake, want in ((dem, long, {D: (40.0, 20.0), R: (0.0, 30.0)}), (dem, short, {D: (0.0, 20.0), R: (40.0, 30.0)}),
+                                  (rep, long, {D: (0.0, 30.0), R: (40.0, 20.0)}), (rep, short, {D: (40.0, 30.0), R: (0.0, 20.0)})):
+            self.assertEqual(bot._bets(slug, stake), want, slug)
+        self.assertEqual(bot._bets(VAIL, long), {"region:colorado": (40.0, 30.0)})
+        # what one side holds never pays for the other's
+        bot.ledger[dem], bot.ledger[rep] = pm.Position(100.0, 40.0 * C), pm.Position(100.0, 40.0 * C)
+        use = self.usd(bot)
+        self.assertEqual((round(use[D]), round(use[R]), round(use["budget"])), (40, 40, 80))
+        self.x.net.update({dem: 100.0, rep: 100.0})
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        off = os.path.join(bot.cfg.status_root, "fair-test", pm.LEAN_OFF)
+        open(off, "w").close()
+        self.assertEqual({k: round(v) for k, v in self.usd(bot).items() if k != "budget"}, {"party:2028": 80})
+        os.remove(off)
+        self.assertEqual(len(self.usd(bot)), 3)
+
+    def test_a_full_side_still_lets_the_other_close(self):
+        dem = STATES[0]
+        bot = self.bot([dem], group_caps={"party": 30.0})
+        bot.ledger[dem], bot.recon = pm.Position(100.0, 40.0 * C), pl.Reconciler({dem: 100.0})
+        bot.use, bot.group_use = bot.measure()
+        self.assertTrue(bot._fits(dem, [pm.Quote("ask", 42 * C, 100.0)]))         # only closes: adds to neither
+        self.assertFalse(bot._fits(dem, [pm.Quote("bid", 40 * C, 50.0)]))
+        self.assertTrue(bot._fits(dem, [pm.Quote("ask", 42 * C, 150.0)]))         # $29 the other way
+
     def test_resting_dollars_count_a_share_against_a_shared_bet(self):
         kw = dict(group_caps={"party": 48.0}, rest_share=0.1)
         self.assertEqual(len(self.bot(STATES, **{**kw, "rest_share": 1.0}).compute_selection(
@@ -640,7 +670,7 @@ class TestLimits(LiveCase):
         bot.cycle()
         self.ready(bot)
         bot.cycle()
-        party, = [v for k, v in self.usd(bot).items() if k.startswith("party")]
+        party = max(v for k, v in self.usd(bot).items() if k.startswith("party"))
         self.assertTrue(29.0 < party <= 48.0, party)                  # what is held counts in full
         self.assertIn("bid", self.sides(bot, a))
         self.assertLess(sum(1 for s in bot.selected if len(self.sides(bot, s)) == 2), 8)
@@ -814,6 +844,24 @@ class TestRiskHooks(LiveCase):
         self.assertEqual(self.sides(bot, VAIL), set())
         # a short hold does not cost the markets their place in the next ranking
         self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
+
+    def test_the_count_restated_at_half_past_five_is_no_burst(self):
+        bot = self.bot([VAIL, VAIL2])
+        self.x.books[VAIL] = book(40, 42, shares=70)
+        self.x.books[VAIL]["stats"]["lastTradeSetTime"] = "2026-12-31T21:58:03Z"
+        bot.cycle()
+        again = book(40, 42, shares=5070)
+        again["stats"]["lastTradeSetTime"] = "2026-12-31T21:58:03Z"
+        self.assertEqual(bot.look(VAIL, again), "")
+        self.x.books[VAIL] = again
+        bot.cycle()
+        self.assertEqual((sum(bot.risk.counts.values()), len(self.sides(bot, VAIL))), (0, 2))
+        traded = book(40, 42, shares=5570)                               # and the next real burst counts from there
+        traded["stats"]["lastTradeSetTime"] = "2026-12-31T22:40:00Z"
+        self.assertEqual(bot.look(VAIL, traded), "burst")
+        self.x.books[VAIL] = traded
+        bot.cycle()
+        self.assertEqual((sum(bot.risk.counts.values()), self.sides(bot, VAIL)), (1, set()))
 
     def test_net_short_a_person_gets_no_asks(self):
         with mock.patch.object(base._Exchange, "market", lambda s, slug: {

@@ -329,8 +329,15 @@ def advice(k: dict) -> List[str]:
     return out
 
 
+def limit_name(why: str) -> str:
+    kind, _, name = why.partition(":")
+    name = {"dem": "{} Democratic side", "rep": "{} Republican side"}.get(name[5:], "{}").format(name[:4]) if kind == "party" else name
+    return {"budget": "whole cap", "event": "per-event limit"}.get(kind, f"{kind} limit") + \
+        (f" ({name.replace('-', ' ')})" if name and kind != "event" else "")
+
+
 def why_words(why: str) -> str:
-    return f"the {why[6:].replace(':', ' ')} limit is full" if why.startswith("limit:") else why
+    return f"the {limit_name(why[6:])} is full" if why.startswith("limit:") else why
 
 
 # ------------------------------------------------------------------ in words, by Claude
