@@ -608,6 +608,7 @@ class TestMoney(unittest.TestCase):
 
 WALL = [(15, 13238.0), (16, 21.0)]
 T50 = "KXFOO-26NOV02-T50"
+T51, T52, T53, T54 = (f"KXFOO-26NOV02-T{n}" for n in (51, 52, 53, 54))
 
 
 def book(ts, ours=None, ahead=(), source="managed", tk=T50, side="bid"):
@@ -683,7 +684,8 @@ class TestOrdersAhead(unittest.TestCase):
         self.assertEqual(res["rows"], 11)                    # the loop's rows of T50 only
         S = cm.ahead_summary(ev, 0.5)
         self.assertEqual({k: len(v) for k, v in S.items()},
-                         dict(held=1, fought=1, chased=1, under=0, down=0, gone=1))
+                         dict(held=1, fought=1, joined=0, chased=1, under=0, down=0,
+                              gone=1))
         # with no bar, each spell against the bar of its time: these predate
         # the hold-always rule, so the half bar
         self.assertEqual({k: len(v) for k, v in cm.ahead_summary(ev).items()},
@@ -781,7 +783,8 @@ class TestOrdersAhead(unittest.TestCase):
                 mock.patch.object(cm, "HOLD_HALF_SINCE", _ts(4)):
             S = cm.ahead_summary(res["events"])
             self.assertEqual({k: len(v) for k, v in S.items()},
-                             dict(held=2, fought=1, chased=1, under=0, down=0, gone=0))
+                             dict(held=2, fought=1, joined=0, chased=1, under=0, down=0,
+                                  gone=0))
             text = cm.render_text(ctx)
             self.assertIn("  rule: a lead stays put whatever rests in front of it (Jack 11/01: "
                           f"\"Yes, hold always\"); until {since} it held while it kept 50% of "
@@ -800,6 +803,89 @@ class TestOrdersAhead(unittest.TestCase):
         with mock.patch.object(cm, "HOLD_ALWAYS_SINCE", _ts(4)):
             self.assertIn("  rule: a lead stays put whatever rests in front of it (Jack 11/01: "
                           "\"Yes, hold always\")\n", cm.render_text(ctx))
+
+    def _joins(self):
+        """12/30's shapes under the join rule: a lead behind 1,000 lots keeps
+        nothing and joins the best price; the best moves up as the bot acts
+        and the lead joins it there (T51); it goes past the best (T52); a lead
+        that kept a real share moves up (T53); one that keeps nothing and
+        stays, the best past its cap (T54)."""
+        lines = [lead50("05:00:00")]
+        for tk in (T51, T52, T53, T54):
+            lines.append(lead("05:00:00", tk=tk, side="bid", px=26, best=16, implied=70,
+                              who="its harder strikes' books"))
+        rows = [book(_ts(5, 0, 20), (26, 200), [(27, 1000)]),
+                book(_ts(5, 0, 40), (27, 200), [(27, 1000)]),                 # JOINED +1
+                book(_ts(5, 1, 0), (27, 200), [(28, 1000)]),
+                book(_ts(5, 1, 20), (28, 200), [(28, 1000)]),                 # JOINED +1
+                book(_ts(5, 2, 0), (26, 200), [(27, 1000)], tk=T51),
+                book(_ts(5, 2, 20), (28, 200), [(28, 1000)], tk=T51),         # JOINED +2
+                book(_ts(5, 3, 0), (26, 200), [(27, 1000)], tk=T52),
+                book(_ts(5, 3, 20), (28, 200), [(27, 1000)], tk=T52),         # past it: a chase
+                book(_ts(5, 4, 0), (26, 200), [(27, 31)], tk=T53),
+                book(_ts(5, 4, 20), (27, 200), [(27, 31)], tk=T53),           # it kept 84%: a chase
+                book(_ts(5, 5, 0), (26, 200), [(27, 1000)], tk=T54),
+                book(_ts(5, 5, 20), (26, 200), [(27, 1000)], tk=T54)]         # held
+        return self._run(lines, [("book_depth_2026-10-29_r1.jsonl.gz", rows)])
+
+    def test_a_lead_that_joins_the_top_is_not_a_chase(self):
+        # Jack 2026-12-31: "Yes", to a line of their own for the moves the
+        # bot's join rule makes (12/30: 16 "moved up though the rule held it",
+        # every one a lead that kept nothing behind ~1,000 lots)
+        leads, res = self._joins()
+
+        def ctx(events=None):
+            c = dict(day="2026-10-29", leads=leads, groups=None, fills=[],
+                     hedges=cm.hedge_summary([], [], _ts(12)), est={},
+                     ahead=res if events is None else dict(res, events=events))
+            c["level"], c["reasons"] = cm.verdict(c)
+            return c
+
+        with mock.patch.object(cm, "HOLD_HALF_SINCE", _ts(2)), \
+                mock.patch.object(cm, "HOLD_ALWAYS_SINCE", _ts(3)), \
+                mock.patch.object(cm, "JOIN_TOP_SINCE", _ts(4)):
+            S = cm.ahead_summary(res["events"])
+            self.assertEqual(sorted((e["t"], e["top"], e["moved"]) for e in S["joined"]),
+                             [(T50, 26, 1), (T50, 27, 1), (T51, 26, 2)])
+            self.assertEqual(sorted((e["t"], e["moved"]) for e in S["chased"]),
+                             [(T52, 2), (T53, 1)])
+            self.assertEqual([e["t"] for e in S["held"]], [T54])
+            text, page = cm.render_text(ctx()), cm.render_html(ctx())
+            self.assertIn("  rule: a lead stays put whatever rests in front of it (Jack 11/01: "
+                          "\"Yes, hold always\"); one keeping under 1% of its side there moves up "
+                          "to join the best price, never ahead of it (Jack 12/03: \"join top\")\n",
+                          text)
+            self.assertIn("  joined 3: kept under 1% of its side, moved up to share the best "
+                          "price, a median 1c toward the model (4c in all; a median 1,000 lots in "
+                          "front)\n", text)
+            self.assertIn("  chased 2: moved up though the rule held it, a median 2c toward the "
+                          "model (3c in all; a median 516 lots in front)\n", text)
+            self.assertIn(f"    {T50} bid (complement): 2 -- held 0, joined 2\n", text)
+            self.assertTrue(text.isascii())
+            self.assertIn("kept under 1% of its side, moved up to share the best price, a median "
+                          "1c toward the model", page)
+            self.assertIn("one keeping under 1% of its side there moves up to join the best price",
+                          page)
+            self.assertIn("held 0, joined 2", page)
+            # joins alone: the chase line says no OTHER lead moved up
+            joins = ctx(S["joined"])
+            self.assertIn("  chased 0: no other lead moved up for an order in front\n",
+                          cm.render_text(joins))
+            self.assertIn("no other lead moved up for an order in front", cm.render_html(joins))
+            # the bot's rule switched off: every move up is a chase again
+            with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):
+                S = cm.ahead_summary(res["events"])
+                self.assertEqual((len(S["joined"]), len(S["chased"])), (0, 5))
+                self.assertNotIn("join top", cm.render_text(ctx()))
+            # under a half bar the bot fights before it would join
+            S = cm.ahead_summary(res["events"], 0.5)
+            self.assertEqual((len(S["fought"]), len(S["joined"]), len(S["chased"])), (4, 0, 1))
+        # a day before the join rule went live names no join
+        with mock.patch.object(cm, "HOLD_ALWAYS_SINCE", _ts(3)):
+            self.assertEqual(cm.ahead_summary(res["events"])["joined"], [])
+            self.assertNotIn("join top", cm.render_text(ctx()))
+        self.assertEqual(cm.JOIN_TOP_SINCE,
+                         datetime(2026, 12, 3, 1, 38, 26, tzinfo=timezone.utc).timestamp())
 
 
 class TestHtml(unittest.TestCase):
