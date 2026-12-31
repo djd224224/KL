@@ -6,15 +6,20 @@ review (but can be much more simple)").
     python polymarket_daily.py                 # yesterday's ET day, once: a second run does nothing
     python polymarket_daily.py --day D --dry   # write the page, send nothing, remember nothing
     python polymarket_daily.py --day D --test  # send with [TEST] in the subject, remember nothing
+    ... --no-claude                            # without the half that Claude writes
 
 Task "KL polymarket daily email": 7:15am ET, then every 15 minutes until it has gone out (3
 hours at most), so a mail or network failure is tried again. If the numbers cannot be built
 the email says that instead.
 
-No model writes any of it. The day's numbers come from the bot's own files, read the way the
-dashboard reads them (pm_dashboard.py):
+Every number in the tables comes from the bot's own files, read the way the dashboard reads
+them (pm_dashboard.py):
 - rewards are MODELED until Polymarket lists what it paid, then paid; the email says which;
 - trading P&L is marked to market and counts what is still held.
+Why the day went as it did, and what to do about it, is polymarket_review.py (Jack 2026-12-31:
+"Daily Polymarket review email should do the same"): one half by rule, one half written by a
+Claude run that can only read. The email goes out without either when it fails, and says so.
+
 One read of Polymarket's public list of reward programs finds the ones that are new, the ones
 that end soon, and the ones the bot has no price for. The 2x goal's figures come from the
 Kalshi review's own private files, never from here: this repo is public.
@@ -32,15 +37,18 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 import pm_dashboard as pd
+import polymarket_board as pb
 import polymarket_fair as pf
 import polymarket_imm as pm
 import polymarket_imm_eval as pe
+import polymarket_review as pr
 import polymarket_us_client as px
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REVIEWS = os.path.join(HERE, "run-logs", "incentive-mm", "daily_review")
 DAYS_SHOWN = 14
 ROWS = 10                # fills, positions: the rest is on the page
+LOST = 6                 # losing bets
 FULL_DAY = 0.85          # of the day up and allowed to quote, as in the test's bar
 PAGE_GAP_S = 0.8         # between pages of the reward list: its limit is 5 a second and the bot reads it too
 STALE_S = 900.0
@@ -147,7 +155,8 @@ def gather(root: str, day: str, now: float, programs: Optional[List[dict]], know
         if m.get("bid") is not None and m.get("ask") is not None:
             marks.setdefault(m["slug"], (m["bid"] + m["ask"]) / 2)
     start, end = pd.day_start(day), pd.day_start(pd.next_day(day))
-    fills = [f for f in pd.read_fills(run, marks, now) if start <= f["t"] < end]
+    every = pd.read_fills(run, marks, now)
+    fills = [f for f in every if start <= f["t"] < end]
     sel = pd.files(run, "selection")
     info = pf.read_json(os.path.join(run, "markets.json"))
     names = {s: ": ".join(x for x in v[2:4] if x) for s, v in info.items()}
@@ -158,7 +167,8 @@ def gather(root: str, day: str, now: float, programs: Optional[List[dict]], know
     pools = daily_pools(programs, cfg, at) if programs else None
     pace = {m["slug"]: m.get("est_day") or 0.0 for m in st.get("markets") or []}
     return {"day": day, "now": now, "st": st, "days": days, "row": next((d for d in days if d["d"] == day), None),
-            "markets": pd.window_markets(pnl, [day], fills, start, end), "fills": fills, "names": names, "paid": paid,
+            "markets": pd.window_markets(pnl, [day], fills, start, end), "fills": fills, "names": names, "paid": paid, "pnl": pnl, "every": every,
+            "cats": {s: m.get("cat") or "" for s, m in (pf.read_json(os.path.join(run, "fair", "board.json")).get("markets") or {}).items()},
             "stops": [r for r in pd.rows_of(os.path.join(run, f"risk_{day}.jsonl"))],
             "events": new_events(matched, start, end), "matched_at": pd.epoch(matched.get("generated_at")),
             "watch": pf.read_json(os.path.join(run, "watch.json")).get("told") or [],
@@ -255,8 +265,9 @@ def ideas(f: dict) -> List[str]:
     return out
 
 
-def blocks(f: dict) -> List[Block]:
-    st, row, names = f["st"], f["row"], f["names"]
+def blocks(f: dict, k: Optional[dict] = None, wrote: Optional[dict] = None, silent: str = "") -> List[Block]:
+    """`k` = polymarket_review.look(f), `wrote` what Claude made of it, `silent` why there is none."""
+    st, row, names, wrote = f["st"], f["row"], f["names"], wrote or {}
     out: List[Block] = []
     bad = trouble(f)
     if bad:
@@ -283,16 +294,33 @@ def blocks(f: dict) -> List[Block]:
         share = (avg if full else st.get("est_rate_day") or 0.0) / g["gap"]
         out.append(("p", f"2x goal: the Kalshi review of {day_name(g['day'])} has the firm at {dollars(g['rate'])} a day against {dollars(g['target'])}, "
                          f"{dollars(g['gap'])} short. Polymarket {pace}, {share:.0%} of that gap."))
+    happened = wrote.get("happened") or (pr.told(k) if k else [])
+    if happened:
+        out += [("h", "What happened"), ("li", happened)]
+    if k and k["lost"]:
+        out.append(("table", (["Market", "P&L", "Its rewards", "Why"], [
+            [b["name"], money(b["pnl"], True), money(b["rewards_that_day"]), b["cause"]] for b in k["lost"][:LOST]])))
+    todo = pr.lines(wrote)
+    ruled = (pr.advice(k) if k and not wrote else []) + ideas(f)        # it was given those, to use or to drop
+    out.append(("h", "Suggestions, toward 2x"))
+    if todo:
+        out += [("li", todo), ("p", "Written by Claude from the day's numbers, not tested yet. Name one by its number to have it tested and built.")]
+    elif silent:
+        out.append(("p", f"None from Claude today: {silent}."))
+    if ruled:
+        out += ([("p", "By rule, from the bot's numbers:")] if todo or silent else []) + [("li", ruled)]
+    elif not todo:
+        out.append(("p", "Nothing new: no limit keeps a paying market out, and no reward program is new or about to end."))
     if row:
         fam: Dict[str, List[float]] = {}
         for slug, m in f["markets"].items():
-            r = fam.setdefault(pf.family(slug), [0, 0.0, 0.0, 0])
-            for i, v in enumerate((m["rew"] > 0, m["rew"], m["pnl"], m["fills"])):
+            r = fam.setdefault(pb.kind(slug, f["cats"].get(slug, "")), [0.0, 0.0, 0])
+            for i, v in enumerate((m["rew"], m["pnl"], m["fills"])):
                 r[i] += v
         if fam:
-            out += [("h", "By type of market"), ("table", (["Type", "Markets", "Modeled", "Trading", "Fills"], [
-                [pd.FAMILIES.get(k, k), f"{v[0]}", money(v[1]), money(v[2], True), f"{v[3]}"]
-                for k, v in sorted(fam.items(), key=lambda x: -x[1][1])]))]
+            out += [("h", "By type of market"), ("table", (["Type", "Modeled", "Trading", "Net", "Fills"], [
+                [name, money(v[0]), money(v[1], True), money(v[0] + v[1], True), f"{v[2]}"]
+                for name, v in sorted(fam.items(), key=lambda x: -x[1][0] - x[1][1])]))]
     if f["fills"]:
         out += [("h", "Fills"), ("table", (["Time (ET)", "Market", "", "Price", "Now", "P&L"], [
             [clock(x["t"]), names.get(x["slug"]) or x["slug"], f"{'bought' if x['side'] == 'bid' else 'sold'} {x['qty']:g}",
@@ -328,9 +356,6 @@ def blocks(f: dict) -> List[Block]:
             out.append(("p", f"The {ROWS} with the most markets of {len(ev['added'])}."))
         if ev["dropped"]:
             out.append(("li", [f"Dropped: {q}, {many(n, 'market')}: {why}." for q, n, why in ev["dropped"][:ROWS]]))
-    todo = ideas(f)
-    out.append(("h", "Toward 2x"))
-    out.append(("li", todo) if todo else ("p", "Nothing new: no limit keeps a paying market out, and no reward program is new or about to end."))
     if f["pools"] and (f["known"] is None or datetime.fromtimestamp(f["now"], pd.ET).weekday() == 0):
         blind = sorted(((p, r) for p, r in f["pools"].items() if not r["covered"]), key=lambda x: -x[1]["usd"])[:ROWS]
         out += [("p", "The biggest daily reward pools the bot has no price for (listed on Mondays):"),
@@ -392,7 +417,7 @@ def as_html(title: str, big: Optional[float], items: List[Block]) -> str:
         elif kind == "li":
             out.append('<ul style="margin:0 0 10px;padding-left:20px;line-height:1.5">' + "".join(f"<li>{esc(t)}</li>" for t in x) + "</ul>")
         else:
-            left = [i for i, h in enumerate(x[0]) if h in ("Market", "Held", "Type", "Program", "Day", "Time (ET)", "For example", "Added")]
+            left = [i for i, h in enumerate(x[0]) if h in ("Market", "Held", "Type", "Program", "Day", "Time (ET)", "For example", "Added", "Why")]
             rows = ["<tr>" + "".join(cell(t, n == 0, i in left) for i, t in enumerate(r)) + "</tr>" for n, r in enumerate([x[0], *x[1]])]
             out.append('<table style="border-collapse:collapse;width:100%;margin:0 0 10px">' + "".join(rows) + "</table>")
     return "\n".join(out + ["</div>"])
@@ -421,11 +446,31 @@ def reward_programs(client=None) -> Optional[List[dict]]:
         return None
 
 
+def investigate(root: str, f: dict, claude: bool, kept: dict) -> Tuple[Optional[dict], dict, str]:
+    """(the facts, what Claude wrote, why it wrote nothing). An email that could not be sent is
+    built again a quarter of an hour later: what was written for it (`kept`) is not asked for twice."""
+    if not f["row"]:
+        return None, {}, ""
+    k = None
+    try:
+        k = pr.look(os.path.join(root, "live"), os.path.join(root, "email"), f)
+        if kept.get("day") == f["day"]:
+            return k, kept["wrote"], ""
+        wrote, silent = pr.ask(root, f, k) if claude else ({}, "")
+    except Exception:
+        log(traceback.format_exc())
+        return k, {}, "its run failed, see email-task.log" if k else "the day's facts could not be built, see email-task.log"
+    if claude:
+        log(f"claude: {silent or 'wrote ' + many(len(wrote['do']), 'suggestion')}")
+    return k, wrote, silent
+
+
 def main(argv: Optional[List[str]] = None, root: str = pd.ROOT, now: Optional[float] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--day", help="the ET day to report (default: yesterday)")
     ap.add_argument("--dry", action="store_true", help="write the page, send nothing, remember nothing")
     ap.add_argument("--test", action="store_true", help="send marked [TEST], remember nothing")
+    ap.add_argument("--no-claude", action="store_true", help="leave out the half that Claude writes")
     ap.add_argument("--log", help="append the output here (the task runs without a window)")
     args = ap.parse_args(argv)
     if args.log:
@@ -442,10 +487,15 @@ def main(argv: Optional[List[str]] = None, root: str = pd.ROOT, now: Optional[fl
             not os.path.exists(os.path.join(root, "live", f"pnl_{day}.jsonl")):
         log(f"the live test is off and has nothing for {day}: no email")
         return 0
-    pools = None
+    pools = k = None
+    wrote, unsent = {}, os.path.join(folder, "unsent.json")
+    os.makedirs(folder, exist_ok=True)
     try:
         f = gather(root, day, now, reward_programs(), kept.get("programs"))
-        pools, title, items = f["pools"], subject(f), blocks(f)
+        k, wrote, silent = investigate(root, f, not args.no_claude, {} if trial else pf.read_json(unsent))
+        if wrote and not trial:
+            pf.write_json(unsent, {"day": day, "wrote": wrote})
+        pools, title, items = f["pools"], subject(f), blocks(f, k, wrote, silent)
         text, page = as_text(items), as_html(title.split(":")[0], net(f["row"]) if f["row"] else None, items)
     except Exception:
         why = traceback.format_exc()
@@ -453,7 +503,6 @@ def main(argv: Optional[List[str]] = None, root: str = pd.ROOT, now: Optional[fl
         title = f"Polymarket daily, {day_name(day)}: the numbers could not be built"
         text = "The bot itself is not affected. The error:\n\n" + why[-1500:]
         page = as_html(title, None, [("p", "The bot itself is not affected. The error:"), ("p", why[-1500:])])
-    os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"{day}.html")
     with open(path, "w", encoding="utf-8") as out:
         out.write(page)
@@ -466,6 +515,10 @@ def main(argv: Optional[List[str]] = None, root: str = pd.ROOT, now: Optional[fl
     if not args.test:
         known = sorted(set(kept.get("programs") or []) | set(pools or ()))
         pf.write_json(marker, {"day": day, "at": now, "programs": known or None})
+        if k:
+            pr.remember(folder, k, wrote)
+        if os.path.exists(unsent):
+            os.remove(unsent)
     return 0
 
 

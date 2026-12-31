@@ -107,13 +107,23 @@ def next_day(day: str, n: int = 1) -> str:
 # ------------------------------------------------------------------ the parts
 
 def read_pnl(run: str) -> Dict[str, List[dict]]:
-    """ET day -> its rows in order. The row written as a day ends sits in the next day's file."""
+    """ET day -> its rows in order. The row written as a day ends sits in the next day's file.
+    Only a day's last row keeps its markets: the rest would be some 20 MB a day."""
     out: Dict[str, List[dict]] = {}
+    last: Dict[str, dict] = {}
     for _, path in files(run, "pnl"):
         for r in rows_of(path):
-            t = epoch(r.get("ts"))
-            if t and r.get("day"):
-                out.setdefault(r["day"], []).append({**r, "t": t})
+            t, day = epoch(r.get("ts")), r.get("day")
+            if t and day:
+                r["t"] = t
+                out.setdefault(day, []).append(r)
+                was = last.get(day)
+                if was is None or t >= was["t"]:
+                    last[day] = r
+                else:
+                    was = r
+                if was:
+                    was.pop("markets", None)
     for rows in out.values():
         rows.sort(key=lambda r: r["t"])
     return dict(sorted(out.items()))

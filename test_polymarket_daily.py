@@ -28,13 +28,17 @@ class Mail(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         self.addCleanup(pf.use_pairs, {}, {})
-        self.sent, self.ok = [], True
+        self.sent, self.ok, self.asked = [], True, []
+        self.wrote = {}, "not in a test"
         self.programs = [program("ski_1", SKI), program("politics_1", DEM, end=NOW + 86400)]
         for name, new in (("reward_programs", lambda: self.programs), ("REVIEWS", os.path.join(self.root, "reviews")), ("log", lambda m: None),
                           ("send", lambda title, text, path: self.sent.append((title, text, path)) or self.ok)):
             p = mock.patch.object(E, name, new)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch.object(E.pr, "ask", lambda root, f, k: self.asked.append(f["day"]) or self.wrote)       # never a real run
+        p.start()
+        self.addCleanup(p.stop)
 
     def live(self, **status):
         run = sample(self.root, **status)
@@ -114,8 +118,8 @@ class Numbers(Mail):
         self.live()
         text = self.body()
         ski, dem = [r for r in text.splitlines() if r.startswith(("Ski snowfall |", "Elections |"))]
-        self.assertEqual(ski, "Ski snowfall | 1 | $8.50 | +$1.50 | 1")
-        self.assertTrue(dem.startswith("Elections | 1 | $1.00 | +$0.50"), dem)
+        self.assertEqual(ski, "Ski snowfall | $8.50 | +$1.50 | +$10.00 | 1")
+        self.assertTrue(dem.startswith("Elections | $1.00 | +$0.50 | +$1.50"), dem)
         self.assertIn("bought 50 | 40c | 42c | +$1.00", text)
         self.assertNotIn("sold 20", text)                             # today's fill
         self.assertIn("2 markets quoted with 3 orders", text)
@@ -187,6 +191,61 @@ class Numbers(Mail):
             page = f.read()
         self.assertNotIn("<b>", page)
         self.assertIn('<a href="https://box.example/pm.html">', page)
+
+
+class Investigation(Mail):
+    WROTE = {"happened": ["Snow paid."], "do": [{"id": "PM-0101-1", "what": "Quote more snow.", "why": "It pays.", "worth": "$3 a day.", "check": "A replay."}]}
+
+    def loss(self):
+        """Yesterday with a bet that lost."""
+        run = self.live()
+        put(run, f"pnl_{YDAY}.jsonl", {"ts": iso(MIDNIGHT - 30), "day": YDAY, "rewards": 9.0, "pnl": -28.0, "fills": 2, "markets": {SKI: [8.0, 1.5], DEM: [1.0, -29.5]}})
+        os.remove(os.path.join(run, "pnl_2099-01-02.jsonl"))
+        return run
+
+    def test_what_claude_wrote_leads_and_the_rules_lines_make_way(self):
+        self.loss()
+        by_rule = self.body()
+        self.assertIn("None from Claude today: not in a test.", by_rule)
+        for want in ("The bets that lost, lost $29.50 together", "too big for its pay", "Market | P&L | Its rewards | Why", "| -$29.50 | $1.00 | the price drifted while we held it"):
+            self.assertIn(want, by_rule)
+        self.wrote = self.WROTE, ""
+        text = self.body()
+        for want in ("- Snow paid.", "- PM-0101-1: Quote more snow. It pays. Worth: $3 a day. Check first: A replay.", "not tested yet", "| -$29.50 | $1.00 |", "The whole cap keeps 1 market out"):
+            self.assertIn(want, text)
+        for gone in ("None from Claude", "too big for its pay", "The bets that lost, lost"):
+            self.assertNotIn(gone, text)
+        self.assertLess(text.index("WHAT HAPPENED"), text.index("BY TYPE OF MARKET"))
+
+    def test_it_can_be_left_out(self):
+        self.live()
+        self.assertNotIn("Claude", self.body("--no-claude"))
+        self.assertEqual(self.asked, [])
+
+    def test_a_failure_in_it_never_costs_the_email(self):
+        self.live()
+        with mock.patch.object(E.pr, "look", side_effect=KeyError("odd")):
+            self.assertIn("None from Claude today: the day's facts could not be built", self.body())
+        with mock.patch.object(E.pr, "ask", side_effect=RuntimeError("odd")):
+            self.assertIn("None from Claude today: its run failed", self.body())
+        self.assertIn("Ski snowfall | $8.50", self.sent[-1][1])
+
+    def test_a_failed_send_does_not_ask_twice_and_what_went_out_is_remembered(self):
+        self.live()
+        self.wrote = self.WROTE, ""
+        kept = lambda n: os.path.join(self.root, "email", n)                 # noqa: E731
+        self.run_it("--test")
+        self.assertFalse(any(os.path.exists(kept(n)) for n in ("unsent.json", E.pr.ASKED, E.pr.KEPT)))
+        self.ok = False
+        self.assertEqual(self.run_it(now=MORNING), 1)
+        self.ok = True
+        self.assertEqual(self.run_it(now=MORNING + 900), 0)
+        self.assertEqual(self.asked, [YDAY] * 2)                             # the test run, and once for the email
+        self.assertIn("PM-0101-1", self.sent[-1][1])
+        self.assertFalse(os.path.exists(kept("unsent.json")))
+        for name in (E.pr.ASKED, E.pr.KEPT):
+            with open(kept(name), encoding="utf-8") as f:
+                self.assertEqual([json.loads(x)["day"] for x in f], [YDAY])
 
 
 class Ideas(Mail):

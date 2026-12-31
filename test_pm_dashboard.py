@@ -104,6 +104,13 @@ class Build(Page):
                          [("2099-01-01", 9.5, 2.0, 2.25, False), ("2099-01-02", 5.0, -3.0, None, True)])
         self.assertEqual(m["windows"]["all"]["curve"][-1][1:], [14.5, -1.0])
 
+    def test_only_a_days_last_row_keeps_its_markets(self):
+        run = sample(self.root)
+        put(run, "pnl_2099-01-02.jsonl", {"ts": iso(MIDNIGHT + 1), "day": "2099-01-01", "rewards": 9.4, "pnl": 2.0, "markets": {SKI: [8.4, 1.5]}})       # late to the file
+        got = D.read_pnl(run)
+        self.assertEqual({d: [("markets" in r, r["rewards"]) for r in rows] for d, rows in got.items()},
+                         {"2099-01-01": [(False, 4.0), (False, 9.0), (False, 9.4), (True, 9.5)], "2099-01-02": [(True, 5.0)]})
+
     def test_a_fill_against_what_came_after(self):
         dem, ski = D.build(sample(self.root), NOW)["fills"]           # newest first
         self.assertEqual((dem["side"], dem["m5"], dem["m30"], dem["now"], dem["edge"]), ("ask", -0.02, 0.03, 0.03, 0.01))
