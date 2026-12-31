@@ -57407,6 +57407,230 @@ class TestJoinWait1102(unittest.TestCase):
         self.assertFalse(any("join wait" in s and "wants" in s for s in lines))
 
 
+class TestJoinWaitEdge1231(unittest.TestCase):
+    """Jack 2026-12-31: "Yes", to "Want me to build the fix that makes the
+    anti-bait wait hold in the 1c range, with an off switch, and replay a
+    hold after a pull alongside it?" -- the at-ref rung's envelope lifted a
+    bid the join wait held at 1c to its 2c floor the same cycle (and a bid
+    held under 1c to 1c), so the wait never held under the ladder's floor.
+    Now an adding side the wait holds rests at the held price."""
+
+    def setUp(self):
+        p = mock.patch.dict(imm.SERIES_OVERRIDES)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(imm, "LADDER_MODE", "atref")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_switch_is_on_and_a_run_setting(self):
+        self.assertEqual(imm.JOIN_WAIT_EDGE_MODE, "on")
+        self.assertIn("JOIN_WAIT_EDGE_MODE", imm._CONFIG_CODE_KNOBS)
+
+    def test_only_an_adding_side_held_short_counts(self):
+        held = imm.join_wait_edge_held
+        self.assertTrue(held("bid", 2, 1, 0.0))            # wants 2c, held at 1c
+        self.assertTrue(held("bid", 1, 0, 0.0))            # held under 1c
+        self.assertTrue(held("bid", 2, 1, 500.0))          # long: a bid still adds
+        self.assertFalse(held("bid", 2, 2, 0.0))           # not held
+        self.assertFalse(held("bid", 2, 1, -300.0))        # short: the bid buys back
+        self.assertFalse(held("bid", None, 1, 0.0))
+        self.assertFalse(held("bid", 2, None, 0.0))
+        self.assertTrue(held("ask", 95, 96, 0.0))          # an ask held further off
+        self.assertTrue(held("ask", 99, 100, 0.0))
+        self.assertFalse(held("ask", 95, 95, 0.0))
+        self.assertFalse(held("ask", 95, 96, 300.0))       # long: the ask sells out
+        self.assertTrue(held("ask", 95, 96, -300.0))
+        for mode, want in (("dry", True), ("off", False), ("", False)):
+            with mock.patch.object(imm, "JOIN_WAIT_EDGE_MODE", mode):
+                self.assertEqual(held("bid", 2, 1, 0.0), want, mode)
+
+    def test_a_held_rung_rests_at_the_held_price_not_the_floor(self):
+        def rungs(side, anchor, opp, ref, held, band=(2, 93)):
+            return [q.price_cents for q in build_side_ladder(
+                "T", side, anchor, opp, room=500, levels=[(0, 20)], ref_px=ref,
+                band=band, ref_held=held)]
+        # the book stepped to 2c over a bid the wait holds at 1c: the 2c floor
+        # used to lift it to the very price it waits for
+        self.assertEqual(rungs("bid", 2, 5, 1, False), [2])
+        self.assertEqual(rungs("bid", 2, 5, 1, True), [1])
+        self.assertEqual(rungs("bid", 4, 9, 1, False), [2])
+        self.assertEqual(rungs("bid", 4, 9, 1, True), [1])
+        # a band whose low edge is 5c (a book not healthy) did the same at 5c
+        self.assertEqual(rungs("bid", 6, 9, 3, False, band=(5, 93)), [5])
+        self.assertEqual(rungs("bid", 6, 9, 3, True, band=(5, 93)), [3])
+        # at or over the floor nothing changes
+        self.assertEqual(rungs("bid", 6, 9, 4, True), rungs("bid", 6, 9, 4, False))
+        self.assertEqual(rungs("bid", 6, 9, 4, True), [4])
+        # never better than the best outside price
+        self.assertEqual(rungs("bid", 1, 5, 3, True), [1])
+        # held under 1c: no whole-cent rung (join_wait_subcent_quotes rests it)
+        self.assertEqual(rungs("bid", 1, 5, 0, True), [])
+        self.assertEqual(rungs("bid", 1, 5, 0, False), [1])
+        # an ask held over the 93c top was pulled DOWN to it, toward the taker
+        self.assertEqual(rungs("ask", 94, 90, 96, False), [94])
+        self.assertEqual(rungs("ask", 94, 90, 96, True), [96])
+        self.assertEqual(rungs("ask", 92, 90, 96, False), [93])
+        self.assertEqual(rungs("ask", 92, 90, 96, True), [96])
+        self.assertEqual(rungs("ask", 92, 90, 100, True), [])
+        # the offsets ladder is not touched
+        with mock.patch.object(imm, "LADDER_MODE", "offsets"):
+            self.assertEqual(rungs("bid", 6, 9, 3, True), rungs("bid", 6, 9, 3, False))
+
+    def test_held_under_1c_it_rests_at_the_best_outside_level_under_1c(self):
+        f = imm.join_wait_subcent_quotes
+        yes = [[0.2, 4000.0], [0.4, 500.0], [0.9, 300.0], [1.5, 400.0]]
+        no = [[0.3, 100.0], [0.6, 900.0], [2.0, 50.0]]
+
+        def got(**kw):
+            a = dict(yes_exact=yes, no_exact=no, own_exact=[], bid_size=700,
+                     ask_size=0, lo=0.1, hi=99.9)
+            a.update(kw)
+            return [(q.book_side, q.price_cents, q.price_exact, q.count, q.is_pad)
+                    for q in f("T", **a)]
+        # the highest outside level still under 1c, never the 1.5c it waits for
+        self.assertEqual(got(), [("bid", 0, 0.9, 700, False)])
+        # our own resting order is not an outside level
+        self.assertEqual(got(own_exact=[("bid", 0.9, 300.0)]), [("bid", 0, 0.4, 700, False)])
+        # the band's low edge holds
+        self.assertEqual(got(lo=0.5), [("bid", 0, 0.9, 700, False)])
+        self.assertEqual(got(lo=0.95), [])
+        self.assertEqual(got(yes_exact=[[1.5, 400.0]]), [])     # none under 1c: nothing rests
+        self.assertEqual(got(bid_size=0), [])
+        # an ask held over 99c: the lowest outside level over 99c (NO 0.6 = 99.4)
+        self.assertEqual(got(bid_size=0, ask_size=300), [("ask", 100, 99.4, 300, False)])
+        self.assertEqual(got(bid_size=0, ask_size=300, own_exact=[("ask", 99.4, 900.0)]),
+                         [("ask", 100, 99.7, 300, False)])
+        self.assertEqual(got(bid_size=0, ask_size=300, hi=99.3), [])
+        self.assertEqual(got(bid_size=0, ask_size=300, no_exact=[[2.0, 50.0]]), [])
+
+    def test_a_listed_side_held_under_its_band_is_not_sent_back_to_its_reference(self):
+        mm = imm.IncentiveMarketMaker.__new__(imm.IncentiveMarketMaker)
+        mm._pvd_fb, mm.tag = {}, "[T]"
+        T = "KXJWEDGE-27-A"
+        e = {"bid_max": 78, "ask_min": 20, "cushion": 0, "pmin": 2, "pmax": 97}
+        with mock.patch.object(imm, "log", lambda *_a, **_k: None):
+            imm.PVD_LAST.clear()
+            # as before: a bid under the band falls back to its 2c reference...
+            self.assertEqual(mm._pvd_ref_fallback(T, e, 1, 30, 2, 30), (2, 30))
+            # ...but not the bid the join wait holds there: the guard rests nothing
+            self.assertEqual(mm._pvd_ref_fallback(T, e, 1, 30, 2, 30, held=(True, False)),
+                             (1, 30))
+            self.assertEqual(mm._pvd_ref_fallback(T, e, 0, 30, 2, 30, held=(True, False)),
+                             (0, 30))
+            # an ask held over the band the same
+            self.assertEqual(mm._pvd_ref_fallback(T, e, 30, 98, 30, 97), (30, 97))
+            self.assertEqual(mm._pvd_ref_fallback(T, e, 30, 98, 30, 97, held=(False, True)),
+                             (30, 98))
+            # held INSIDE the band and past the limit toward the taker: the old rule
+            e2 = {"bid_max": 78, "ask_min": 82, "cushion": 2}
+            self.assertEqual(mm._pvd_ref_fallback(T, e2, 80, 85, 78, 86, held=(True, True)),
+                             (78, 85))
+
+    def test_the_note_logs_a_lift_once(self):
+        mm = imm.IncentiveMarketMaker.__new__(imm.IncentiveMarketMaker)
+        mm.tag, lines = "[T]", []
+        with mock.patch.object(imm, "log", lines.append):
+            mm._join_wait_edge_note("T", "bid", True, 1, 2, 2)
+            mm._join_wait_edge_note("T", "bid", True, 1, 2, 2)      # no repeat
+            self.assertEqual(lines, ["[T] join wait floor T bid: held 1c, not lifted "
+                                     "to the ladder's 2c"])
+            mm._join_wait_edge_note("T", "bid", True, 3, 4, 2)      # over the floor: nothing
+            mm._join_wait_edge_note("T", "bid", False, 1, 2, 2)     # not held: nothing
+            self.assertEqual(len(lines), 1)
+            mm._join_wait_edge_note("T", "bid", True, 0, 1, 2)
+            self.assertIn("held under 1c, not lifted to the ladder's 1c", lines[-1])
+            mm._join_wait_edge_note("T", "ask", True, 96, 92, 93)
+            self.assertIn("T ask: held 96c, not lifted to the ladder's 93c", lines[-1])
+            with mock.patch.object(imm, "JOIN_WAIT_EDGE_MODE", "dry"):
+                mm._join_wait_edge_note("T2", "bid", True, 1, 2, 2)
+            self.assertIn("join wait floor (dry) T2 bid", lines[-1])
+            mm._join_wait_edge_note("T", "bid", True, None, None, 2)    # never raises
+        self.assertEqual(len(lines), 4)
+
+    def _cheap_bot(self, lines):
+        client, P = TestJoinWait1102._paris_bot(self, lines)
+        client.markets[P].update(yes_bid_dollars="0.0100", yes_ask_dollars="0.0500")
+        self.book = [["0.0100", "6000.00"]]
+        self.no_book = [["0.9500", "6000.00"]]
+        client.books[P] = {"orderbook_fp": {"yes_dollars": self.book,
+                                            "no_dollars": self.no_book}}
+        return client, P
+
+    def _bids(self, bot, P):
+        return sorted((o["yes_price"], int(o["remaining_count"]))
+                      for o in bot.state.sim_orders.values()
+                      if o["ticker"] == P and o["book_side"] == "bid")
+
+    def test_the_quote_loop_keeps_a_bid_held_at_1c_off_the_2c_floor(self):
+        for mode, top in (("on", 1), ("dry", 2), ("off", 2)):
+            lines = []
+            client, P = self._cheap_bot(lines)
+            with contextlib.ExitStack() as stack:
+                for p in TestJoinWait1102._patches(self, lines) + [
+                        mock.patch.object(imm, "JOIN_WAIT_EDGE_MODE", mode),
+                        mock.patch.object(imm, "JOIN_WAIT_FREE_DOLLARS", 0.0),
+                        mock.patch.object(imm, "series_price_min", return_value=1),
+                        mock.patch.object(imm, "series_pad_to_target", return_value=False)]:
+                    stack.enter_context(p)
+                bot = IncentiveMarketMaker(client=client, live=False)
+                bot.run_cycle()
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+                before = self._bids(bot, P)
+                self.assertTrue(before and max(px for px, _n in before) == 1,
+                                (mode, before, lines[-40:]))
+                # another maker steps to 2c: the bid wants 2c and the wait holds it
+                client.books[P]["orderbook_fp"]["yes_dollars"] = self.book + [
+                    ["0.0200", "9000.00"]]
+                bot.run_cycle()
+                after = self._bids(bot, P)
+                self.assertTrue(any("join wait" in s and "wants 2c, rests 1c" in s
+                                    for s in lines), (mode, [s for s in lines if "join wait" in s]))
+                self.assertEqual(max((px for px, _n in after), default=None), top,
+                                 (mode, after, [s for s in lines if "join wait" in s]))
+                self.assertEqual(any("join wait floor" in s for s in lines), mode != "off")
+
+    def test_the_quote_loop_keeps_a_bid_held_under_1c_under_1c(self):
+        """A 0.1c-step book whose best bid is 0.4c: another maker steps to
+        1.0c. The bid used to rest 1c the same cycle; now it stays at the
+        0.4c level until 1c has stood its wait."""
+        for mode, top in (("on", 0), ("off", 1)):
+            lines = []
+            client, P = self._cheap_bot(lines)
+            client.markets[P].update(yes_bid_dollars="0.0040", price_ranges=[
+                {"start": "0.0000", "end": "1.0000", "step": "0.0010"}])
+            self.book = [["0.0040", "6000.00"]]
+            client.books[P]["orderbook_fp"]["yes_dollars"] = self.book
+            with contextlib.ExitStack() as stack:
+                for p in TestJoinWait1102._patches(self, lines) + [
+                        mock.patch.object(imm, "JOIN_WAIT_EDGE_MODE", mode),
+                        mock.patch.object(imm, "JOIN_WAIT_FREE_DOLLARS", 0.0),
+                        mock.patch.object(imm, "series_price_min", return_value=1),
+                        mock.patch.object(imm, "series_pad_to_target", return_value=False)]:
+                    stack.enter_context(p)
+                bot = IncentiveMarketMaker(client=client, live=False)
+                bot.run_cycle()
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+                before = self._bids(bot, P)
+                self.assertEqual([px for px, _n in before], [0], (mode, before, lines[-40:]))
+                client.books[P]["orderbook_fp"]["yes_dollars"] = self.book + [
+                    ["0.0100", "9000.00"]]
+                bot.run_cycle()
+                after = self._bids(bot, P)
+                self.assertTrue(any("join wait" in s and "wants 1c, rests 0c" in s
+                                    for s in lines), (mode, [s for s in lines if "join wait" in s]))
+                self.assertEqual([px for px, _n in after], [top],
+                                 (mode, after, [s for s in lines if "join wait" in s]))
+                exact = [o.get("yes_price_exact") for o in bot.state.sim_orders.values()
+                         if o["ticker"] == P and o["book_side"] == "bid"]
+                if mode == "on":
+                    self.assertEqual(exact, [0.4], (mode, exact))
+
+
 class TestOwnBookFlatten(unittest.TestCase):
     """Jack 2026-11-04: "i manually offset it. assume there's no exposure on 55"."""
 
@@ -62954,6 +63178,257 @@ class TestTwinCheck(unittest.TestCase):
         self.assertEqual(bot._comp_groups, {})
         self.assertFalse(any(s.startswith("twin check") or " twin check " in s
                              for s in lines if "(2026-11-11)" not in s))
+
+
+class TestCheapLeadTest(unittest.TestCase):
+    """Jack 2026-12-31: "Do 1 and 5. 5 as a test" -- 5 = a cheap-side rung that
+    "shares its price with other makers" "stepping one tenth of a cent ahead".
+    Kalshi scores exact price levels and stops its walk at the target, so the
+    rung alone one tick up takes its side's score. THE LEAD TEST: one tick,
+    from its own listed cent only, same dollars, behind the other side's best,
+    only where it scores 10%+ more, on half the events a reward period."""
+    T = "KXGOOD-99DEC31-A"
+    X = staticmethod(lambda q: None if q is None else (q.book_side, q.price_cents,
+                                                       q.price_exact, q.count))
+
+    def setUp(self):
+        TestCheapSideBooks.setUp(self)
+        imm._off_files.clear()
+
+    def tearDown(self):
+        try:
+            os.remove(os.path.join(imm.STATUS_DIR, imm.CHEAP_LEAD_OFF_NAME))
+        except FileNotFoundError:
+            pass
+        imm._off_files.clear()
+        TestCheapSideBooks.tearDown(self)
+
+    def q_(self, px, ye, ne, lead="on", side="yes", size=7500, step=0.001, own=(), pos=0.0):
+        e = {"size": size, "cheap": {"side": side, "px": px}}
+        y0 = [[int(p), n] for p, n in ye]
+        n0 = [[int(p), n] for p, n in ne]
+        return imm.cheap_side_quote(self.T, e, y0, n0, [], [list(x) for x in ye],
+                                    [list(x) for x in ne], list(own), 1000.0, 0.5, pos,
+                                    step=step, lead=lead)
+
+    SHARED = [(1.0, 5000.0), (0.8, 625.0)]        # 5,000 of other makers' at our 1c
+    OTHER = [(98.8, 10246.0)]                     # the YES ask at 1.2c
+
+    def test_it_steps_one_tick_over_a_shared_level_at_the_same_dollars(self):
+        # holding: 7,500 at 1c beside 5,000 -> 60% of its side
+        q, info = self.q_(1, self.SHARED, self.OTHER, lead="")
+        self.assertEqual(self.X(q), ("bid", 1, 1.0, 7500))
+        self.assertAlmostEqual(info["share"], 7500 / 12500, places=4)
+        self.assertNotIn("lead", info)
+        # leading: 1.1c, 7,500 x 1c / 1.1c = 6,818 -- alone past the target, the walk
+        # stops on it: the side's whole score
+        q, info = self.q_(1, self.SHARED, self.OTHER)
+        self.assertEqual(self.X(q), ("bid", 1, 1.1, 6818))
+        self.assertEqual((info["px"], info["join_px"], info["lead_px"]), (1, 1.1, 1.1))
+        self.assertAlmostEqual(info["share"], 1.0, places=4)
+        self.assertEqual(info["lead"], {"px": 1.1, "n": 6818, "others": 5000.0,
+                                        "share_here": 0.6, "share_lead": 1.0, "took": True})
+        # ...and EARN ONLY keeps it (nothing in front of it)
+        kept, _ = imm.earning_only_quotes([q], [list(x) for x in self.SHARED],
+                                          [list(x) for x in self.OTHER], [], 1000.0)
+        self.assertEqual(len(kept), 1)
+        # a 2c rung: 2.1c; what the side already holds comes off the lead's size too
+        q, _ = self.q_(2, [(2.0, 3000.0)], [(97.0, 5000.0)], size=4000)
+        self.assertEqual(self.X(q), ("bid", 2, 2.1, 3809))
+        q, _ = self.q_(2, [(2.0, 3000.0)], [(97.0, 5000.0)], size=4000, pos=1000.0)
+        self.assertEqual(self.X(q), ("bid", 2, 2.1, 2809))
+        # a NO rung on a near-certainty: the YES ask one tick lower (NO 1.1c)
+        q, info = self.q_(1, [(98.8, 10246.0)], [(1.0, 5000.0)], side="no")
+        self.assertEqual(self.X(q), ("ask", 99, 98.9, 6818))
+        self.assertEqual(info["lead_px"], 1.1)
+
+    def test_our_own_resting_lead_is_not_another_maker(self):
+        # the next cycle: our 6,818 rest at 1.1c over the same 5,000 at 1c -> the
+        # same order again, never a second step
+        q, info = self.q_(1, [(1.1, 6818.0)] + self.SHARED, self.OTHER,
+                          own=[("bid", 1.1, 6818.0)])
+        self.assertEqual(self.X(q), ("bid", 1, 1.1, 6818))
+        self.assertTrue(info["lead"]["took"])
+
+    def test_it_leads_once_and_never_a_level_it_joined(self):
+        # a maker answers at 1.1c with 5,000: the reference is over our cent price,
+        # so the rung JOINS it as it always did and leads nothing
+        q, info = self.q_(1, [(1.1, 5000.0), (1.0, 5000.0)], self.OTHER)
+        self.assertEqual(self.X(q), ("bid", 1, 1.1, 6818))
+        self.assertNotIn("lead", info)
+        self.assertNotIn("lead_px", info)
+        self.assertAlmostEqual(info["share"], 6818 / 11818, places=4)
+        # ...and one that leads us to 1.2c is joined there, no further
+        q, info = self.q_(1, [(1.2, 5000.0), (1.0, 5000.0)], [(98.6, 10246.0)])
+        self.assertEqual(self.X(q)[:3], ("bid", 1, 1.2))
+        self.assertNotIn("lead", info)
+
+    def test_where_it_does_not_lead(self):
+        # alone at its price: nothing to lead
+        q, info = self.q_(1, [(0.8, 625.0)], self.OTHER)
+        self.assertEqual(self.X(q), ("bid", 1, 1.0, 7500))
+        self.assertNotIn("lead", info)
+        # the other side's best one tick up (YES ask 1.1c): it would cross
+        q, info = self.q_(1, self.SHARED, [(98.9, 10246.0)])
+        self.assertEqual(self.X(q), ("bid", 1, 1.0, 7500))
+        self.assertNotIn("lead", info)
+        # 100 of other makers' beside 7,500: 98.7% -> 100% is under +10% -- it stays,
+        # and says what it weighed
+        q, info = self.q_(1, [(1.0, 100.0), (0.8, 625.0)], self.OTHER)
+        self.assertEqual(self.X(q), ("bid", 1, 1.0, 7500))
+        self.assertNotIn("lead_px", info)
+        self.assertEqual((info["lead"]["took"], info["lead"]["share_here"],
+                          info["lead"]["share_lead"]), (False, 0.9868, 1.0))
+        with mock.patch.object(imm, "CHEAP_LEAD_MIN_GAIN", 0.01):
+            self.assertEqual(self.X(self.q_(1, [(1.0, 100.0), (0.8, 625.0)], self.OTHER)[0]),
+                             ("bid", 1, 1.1, 6818))
+        # a rung that rests nothing at its own cent (7,500 beside a wall of 1,500,000 is
+        # 0.5% of its side, under the 1% it needs) is not moved up to rest, though alone
+        # at 1.1c it would score the whole side: the lead moves an order, never adds one
+        wall = [(1.0, 1500000.0)]
+        q, info = self.q_(1, wall, self.OTHER, lead="")
+        self.assertIsNone(q)
+        self.assertIn("under 1%", info["why"])
+        q, info = self.q_(1, wall, self.OTHER)
+        self.assertIsNone(q)
+        self.assertIn("under 1%", info["why"])
+        self.assertEqual((info["lead"]["took"], info["lead"]["share_here"],
+                          info["lead"]["share_lead"]), (False, 0.005, 1.0))
+        self.assertNotIn("lead_px", info)
+        # dry: weighed and reported, the rung stays
+        q, info = self.q_(1, self.SHARED, self.OTHER, lead="dry")
+        self.assertEqual(self.X(q), ("bid", 1, 1.0, 7500))
+        self.assertNotIn("lead_px", info)
+        self.assertEqual((info["lead"]["took"], info["lead"]["share_lead"]), (False, 1.0))
+        # a whole-cent market, and a sub-penny px: no lead to take
+        q, info = self.q_(1, [(1.0, 5000.0)], [(97.0, 10246.0)], step=0.01)
+        self.assertEqual(self.X(q), ("bid", 1, None, 7500))
+        self.assertNotIn("lead", info)
+        q, info = self.q_(0.2, [(0.2, 5000.0), (0.1, 11112.0)], [(99.7, 5000.0)], size=5000)
+        self.assertEqual(self.X(q), ("bid", 0, 0.2, 5000))
+        self.assertNotIn("lead", info)
+        # the default is no lead: the hourly scan (cheap_scan.py) scores both arms alike
+        import inspect as _inspect
+        self.assertEqual(_inspect.signature(imm.cheap_side_quote).parameters["lead"].default, "")
+        with open(os.path.join(os.path.dirname(os.path.abspath(imm.__file__)), "cheap_scan.py"),
+                  encoding="utf-8") as f:
+            self.assertNotIn("lead=", f.read())
+
+    def test_the_arm_is_the_events_coin_plus_the_periods_week(self):
+        A = imm.cheap_lead_arm
+        fri = datetime(2027, 1, 1, 5, 0, tzinfo=timezone.utc)          # a weekly period's start
+        ev = "KXLOCALELECTION-27NCDURHAMMAYOR"
+        a0 = A(ev, fri)
+        self.assertIn(a0, ("lead", "hold"))
+        other = {"lead": "hold", "hold": "lead"}
+        # an event alternates week by week, and holds its arm inside a week
+        self.assertEqual([A(ev, fri + timedelta(days=7 * k)) for k in range(4)],
+                         [a0, other[a0], a0, other[a0]])
+        self.assertEqual(A(ev, fri + timedelta(days=3, hours=15)), a0)
+        self.assertEqual(A(ev, fri - timedelta(seconds=1)), other[a0])
+        self.assertEqual(A(ev, fri.replace(tzinfo=None)), a0)            # a naive start is UTC
+        # no event or no period start: not in the test
+        self.assertEqual((A("", fri), A(ev, None)), ("", ""))
+        # about half the events lead in any week (the coin is the event's own)
+        n = sum(A(f"KXLOCALELECTION-27CITY{i}MAYOR", fri) == "lead" for i in range(200))
+        self.assertTrue(70 <= n <= 130, n)
+        # the salt and the anchor are the test's identity: the readout rebuilds the arms
+        self.assertEqual((imm.CHEAP_LEAD_SALT, imm._CHEAP_LEAD_WEEK0.weekday(),
+                          imm._CHEAP_LEAD_WEEK0.hour), ("cheap-lead-2026-12-31", 4, 5))
+
+    def test_which_rungs_lead_and_the_switches(self):
+        L = imm.cheap_leads
+        fri = datetime(2027, 1, 1, 5, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 2, tzinfo=timezone.utc)
+        e = {"size": 4000, "cheap": {"side": "yes", "px": 2}}
+        self.assertEqual((imm.CHEAP_LEAD_MODE, imm.CHEAP_LEAD_MIN_GAIN, imm.CHEAP_LEAD_UNTIL),
+                         ("test", 0.10, "2027-01-29T05:00:00Z"))
+        with mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "lead"):
+            self.assertEqual(L(e, "EV", fri, now), "on")
+            self.assertEqual(L(dict(e, trial="ca"), "EV", fri, now), "")     # a trial's rung
+            self.assertEqual(L(dict(e, trial="ls"), "EV", fri, now), "")
+            # it ends by itself
+            self.assertEqual(L(e, "EV", fri, datetime(2027, 1, 29, 5, 0, tzinfo=timezone.utc)), "")
+            self.assertEqual(L(e, "EV", fri, datetime(2027, 1, 29, 4, 59, tzinfo=timezone.utc)), "on")
+            with mock.patch.object(imm, "CHEAP_LEAD_MODE", "dry"):
+                self.assertEqual(L(e, "EV", fri, now), "dry")
+            with mock.patch.object(imm, "CHEAP_LEAD_MODE", "off"):
+                self.assertEqual(L(e, "EV", fri, now), "")
+            # the off file, with no restart
+            open(os.path.join(imm.STATUS_DIR, imm.CHEAP_LEAD_OFF_NAME), "w").close()
+            imm._off_files.clear()
+            with mock.patch.object(imm, "log", lambda *a: None):
+                self.assertEqual(L(e, "EV", fri, now), "")
+            os.remove(os.path.join(imm.STATUS_DIR, imm.CHEAP_LEAD_OFF_NAME))
+            imm._off_files.clear()
+            with mock.patch.object(imm, "log", lambda *a: None):
+                self.assertEqual(L(e, "EV", fri, now), "on")
+        with mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "hold"):
+            self.assertEqual(L(e, "EV", fri, now), "")
+        with mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: ""):
+            self.assertEqual(L(e, "EV", fri, now), "")
+        import imm_sibling
+        self.assertIn(imm.CHEAP_LEAD_OFF_NAME, imm_sibling.INPUT_FILES)     # by hand, never the bot's
+
+    def _shared_2c(self):
+        """KXGOOD on a sub-penny grid: 5,000 of other makers' YES bids at 2.0c,
+        the YES ask at 3.0c; listed YES 2c x 4,000."""
+        c = TestCheapSideBooks._long_shot(FakeClient(), yes=(("0.0200", "5000"),),
+                                          no=(("0.9700", "5000"),))
+        c.markets[self.T].update(yes_bid_dollars="0.0200", yes_ask_dollars="0.0300",
+                                 price_ranges=[{"start": "0.0000", "end": "1.0000",
+                                                "step": "0.0010"}])
+        TestCheapSideBooks._write(self, {self.T: {"side": "yes", "px": 2, "size": 4000}})
+        return c
+
+    def _rest(self, bot):
+        return [(o["book_side"], o["yes_price_exact"], o["remaining_count"])
+                for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+
+    def test_the_loop_leads_in_the_lead_arm_and_holds_in_the_other(self):
+        seen = []
+
+        def arm(ev, ps, _a="lead"):
+            seen.append((ev, ps))
+            return _a
+        with mock.patch.object(imm, "CHEAP_LEAD_UNTIL", "2999-01-01T00:00:00Z"), \
+                mock.patch.object(imm, "cheap_lead_arm", arm):
+            bot, lines = TestCheapSideBooks._cycle(self, self._shared_2c())
+            self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])
+            note = [x for x in lines if "cheap KXGOOD-99DEC31-A: YES bid" in x]
+            self.assertTrue(any("YES bid 2.1c x3809 (LEAD TEST: one tick over its shared level, "
+                                "2.1c x3809 over 5,000 of other makers', side share 44% -> 100%)"
+                                in x for x in note), note)
+            # the loop asked with the market's own event and reward period
+            self.assertEqual({ev for ev, _ in seen}, {"KXGOOD-99DEC31"})
+            self.assertTrue(all(isinstance(ps, datetime) and ps.tzinfo is not None
+                                for _, ps in seen), seen)
+            # the same book a cycle later: the lead stays, the same order
+            oid = [o["order_id"] for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+            bot.state.universe_at = 0.0
+            with mock.patch.object(imm, "log", lambda *a: None):
+                bot.run_cycle()
+            self.assertEqual([o["order_id"] for o in bot.state.sim_orders.values()
+                              if o["ticker"] == self.T], oid)
+        with mock.patch.object(imm, "CHEAP_LEAD_UNTIL", "2999-01-01T00:00:00Z"), \
+                mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "hold"):
+            bot, lines = TestCheapSideBooks._cycle(self, self._shared_2c())
+            self.assertEqual(self._rest(bot), [("bid", 2.0, 4000.0)], lines[-40:])
+            self.assertFalse(any("LEAD TEST" in x or "lead test" in x for x in lines))
+        # dry: weighed and logged, the rung rests where it did
+        with mock.patch.object(imm, "CHEAP_LEAD_UNTIL", "2999-01-01T00:00:00Z"), \
+                mock.patch.object(imm, "CHEAP_LEAD_MODE", "dry"), \
+                mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "lead"):
+            bot, lines = TestCheapSideBooks._cycle(self, self._shared_2c())
+            self.assertEqual(self._rest(bot), [("bid", 2.0, 4000.0)], lines[-40:])
+            self.assertTrue(any("lead test DRY: would rest 2.1c x3809" in x for x in lines),
+                            [x for x in lines if "cheap" in x])
+
+    def test_wiring(self):
+        src = bot_class_source()
+        self.assertIn("lead=cheap_leads(_cheap, _meta.event_ticker,", src)
+        self.assertIn("_meta.program_start, now_utc))", src)
+        self.assertIn("cheap-side lead test (2026-12-31): {CHEAP_LEAD_MODE}", src)   # the start-up line
 
 
 class TestCheapRungPassesTheTwinCheck(unittest.TestCase):

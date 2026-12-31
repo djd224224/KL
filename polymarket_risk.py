@@ -16,7 +16,8 @@ for up to thousands):
 - a full lot taken on a person pulls the same side in all of that person's markets, 10 min
   per $50 it cost, 10 to 60 min;
 - the side that filled stays out of that market for 61 min in the families where Kalshi
-  tests the pause (weather, politics), and in events the bot added by itself;
+  tests the pause (weather, politics), in events the bot added by itself, and where nothing
+  but Polymarket's own price says what a market is worth (polymarket_own.py);
 - 100+ contracts traded in an event inside a pass pull both sides for 60 s;
 - two markets of an event marked as picked off in an hour pull the event for 30 min;
 - a person we are net short past half the person limit gets no more asks until we are flat;
@@ -177,7 +178,7 @@ class RiskBook:
         ev = pf.event_of(slug)
         run = [r for r in self.runs.get((ev, side), []) if now - r[0] <= PASS_S] + [(now, qty)]
         self.runs[(ev, side)] = run
-        if pf.family(slug) in PAUSE_FAMILIES:
+        if pf.family(slug) in PAUSE_FAMILIES or pf.covers(slug) == "book":
             self.hold(slug, now + PAUSE_S, "filled within the hour", side)
         if not ((swept and qty >= 1) or sum(q for _, q in run) >= CLUSTER_QTY):
             return

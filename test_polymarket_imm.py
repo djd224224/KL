@@ -618,6 +618,7 @@ class _Fairs:
 
     def __init__(self, p):
         self.p, self.changes, self.titles, self.passes, self.offered, self.had = dict(p), 0, {}, 0, [], {}
+        self.own, self.alone, self.books = pm.pf.po.OwnBook(), set(), []
 
     def offer(self, slugs):
         self.offered = sorted(slugs)
@@ -628,8 +629,14 @@ class _Fairs:
     def get(self, slug, now=None):
         return fair(self.p[slug]) if slug in self.p else None
 
-    def lately(self, slug, now=None):
+    def lately(self, slug, now=None, young=False):
         return self.get(slug) or (fair(self.had[slug]) if slug in self.had else None)
+
+    def follows(self, slug, now=None):
+        return slug in self.alone
+
+    def saw(self, slug, bids, offers, now):
+        self.books.append(slug)
 
     def set_markets(self, titles):
         self.titles = dict(titles)
@@ -638,7 +645,7 @@ class _Fairs:
         self.passes += 1
 
     def tick(self, own=dict, quoted=()):
-        self.own, self.quoted = own(), quoted
+        self.ours, self.quoted = own(), quoted
 
     def summary(self):
         return {"with_fair": {"twin": len(self.p)}, "without": {}}
@@ -848,6 +855,72 @@ class TestFairRun(unittest.TestCase):
         bot.cycle()
         self.assertEqual({s: x.times for s, x in bot.selected.items()}, {DEM: 3, WX: 1})
         self.assertEqual({o.remaining for o in bot.orders.values() if o.slug == WX}, {50.0})
+
+    def own_bot(self, slugs, make=None, **kw):
+        """The real FairBook, for markets on Polymarket's own price; Kalshi lists nothing."""
+        bot = (make or self.bot)(slugs, p={}, **kw)
+        bot.fairs = pf.FairBook(tempfile.mkdtemp(), lambda s: None, kalshi=lambda path, params: {"markets": [], "orderbooks": []},
+                                spawn=lambda *a, **k: mock.Mock(poll=lambda: None))
+        return bot
+
+    def followed(self, bot, *slugs):
+        now = time.time()
+        bot.fairs.own.rows.update({s: [0.41, now - 1800, now - 60, True] for s in slugs})
+
+    def rank(self, bot):
+        self.x.reads.clear()
+        picks = bot.compute_selection(datetime.now(timezone.utc))[1]
+        return sorted(picks), sorted(self.x.reads)
+
+    def test_a_market_on_its_own_price_is_followed_before_it_is_quoted(self):
+        ship, kpi, wide = "stsc-suez-week-2099-01-10-gt40", "kpic-nvda-q4rev-2099-03-01-gt1", "stsc-suez-week-2099-01-10-gt50"
+        bot = self.own_bot([ship, kpi, wide])
+        self.x.books[wide] = book(30, 45)
+        bot.cycle()
+        self.assertEqual((dict(bot.selected), bot.orders, sorted(self.x.reads)), ({}, {}, [ship, wide]))       # company numbers are not read
+        self.assertEqual((list(bot.fairs.own.rows), list(bot.fairs.own.dull)), ([ship], [wide]))
+        self.assertEqual(self.rank(bot), ([], [ship]))            # half an hour on: the wide book is left alone for two
+        bot.fairs.own.rows[ship][1] -= 1800
+        self.assertEqual(self.rank(bot), ([ship], [ship]))
+        bot.fairs.own.dull[wide] -= pm.pf.po.DULL_S
+        self.assertEqual(self.rank(bot), ([ship], [ship, wide]))
+        self.x.books[ship] = book(50, 52)                         # it jumped: out until its slow middle has caught up
+        self.assertEqual(self.rank(bot), ([], [ship]))
+        self.assertIn(ship, bot.fairs.own.dull)
+
+    def test_a_market_on_its_own_price_rests_fifty_a_side_day_and_night(self):
+        ship, ski, dem = "stsc-suez-week-2099-01-10-gt40", "skistc-vail-2099-01-15-100in", "ussewc-mn-2099-11-02-dem"
+        bot = self.own_bot([ship, ski, dem], self.night_bot, sizes={"election": 100.0, "snow": 100.0})
+        now = datetime.now(timezone.utc)
+        pf.write_json(os.path.join(bot.fairs.root, "ski.json"), {"generated_at": now.isoformat(), "markets": {}, "out": {"skistc-vail-2099-01-15": "gauge report is late"}})
+        self.followed(bot, ship, ski, dem)
+        bot.cycle()
+        self.assertEqual({(s, x.times) for s, x in bot.selected.items()}, {(ship, 1), (ski, 1), (dem, 1)})
+        self.assertEqual({(o.slug, o.side, o.price, o.remaining) for o in bot.orders.values()},
+                         {(s, side, px * C, 50.0) for s in (ship, ski, dem) for side, px in (("bid", 40), ("ask", 42))})
+        self.assertEqual({s: tuple(bot._market_status(s, 0)[k] for k in ("fair", "source", "family")) for s in bot.selected},
+                         {ship: (0.41, "book", "ships"), ski: (0.41, "book", "ski"), dem: (0.41, "book", "elections")})
+        self.x.books[ship] = book(46, 48)                         # 6c up between two passes: gone at once
+        bot.cycle()
+        self.assertEqual({o.slug for o in bot.orders.values()}, {ski, dem})
+        bot.book_fill(dem, "bid", 5.0, 40 * C, "test")
+        self.assertEqual([(r["fair"], r["fair_from"]) for r in self.rows(bot, "fills") if r["slug"] == dem], [(0.41, "book")])
+
+    def test_a_ranking_reads_so_many_markets_on_their_own_price(self):
+        ships = [f"stsc-suez-week-2099-01-10-gt{n}" for n in (10, 20, 30, 40, 50)]
+        bot = self.own_bot(ships)
+        for r, pool in zip(self.x.rows, (10, 20, 30, 40, 50)):
+            r["timePeriods"][0]["rewardPool"] = float(pool)
+        with mock.patch.object(pm, "FOLLOW_BOOKS", 2):
+            self.assertEqual(self.rank(bot)[1], ships[3:])        # the best paid first
+            self.assertEqual(self.rank(bot)[1], ships[1:])        # ... those again, and two more
+            for s in ships[1:]:
+                self.x.books[s] = book(20, 60)
+            self.assertEqual(self.rank(bot)[1], ships)            # nothing to rest at four of them now
+            self.assertEqual(self.rank(bot)[1], ships[:1])
+            for s, t in zip(ships[1:], (4, 3, 2, 1)):
+                bot.fairs.own.dull[s] -= pm.pf.po.DULL_S + t
+            self.assertEqual(self.rank(bot)[1], ships[:3])        # two whose last look is the longest ago
 
     def test_an_evening_s_pool_counts_for_its_six_hours(self):
         bot = self.bot([DEM, WX], day_of_programs="^weather_daily_", standdown_min=0.0)

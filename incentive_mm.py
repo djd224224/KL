@@ -14846,6 +14846,38 @@ CHEAP_NEAR_CAP_FRAC = _env_float("IMM_CHEAP_NEAR_CAP_FRAC", 0.5)
 CHEAP_UNWIND_AT_MARKET = frozenset(
     e.strip() for e in os.environ.get("IMM_CHEAP_UNWIND_AT_MARKET", "KXFRENCHPRES-27").split(",")
     if e.strip())
+# THE LEAD TEST (Jack 2026-12-31: "Do 1 and 5. 5 as a test", 5 = a cheap-side
+# rung "stepping one tenth of a cent ahead" where it "shares its price with
+# other makers"). Kalshi scores exact price levels and stops its walk once the
+# levels reach the target (12/30 pay study), so a rung alone one 0.1c tick over
+# a level it shared takes that side's score, where at the shared price it took
+# its part by size. On the 12/28-12/30 logged books that read +$27 a day over
+# 76 sub-penny cheap markets (MODELLED, at the best outside level + 0.1c, and
+# only if nobody answers); what it costs is being first in line on a longshot,
+# and a maker who answers takes it back. So it is a TEST, bounded three ways:
+#   - ONE TICK, ONCE: only a whole-cent rung on a sub-penny book resting at its
+#     own listed cent (it has not joined a level above) leads, to that cent
+#     + 0.1c; it never leads a level it joined, so two makers with this rule
+#     stop one tick up. Never at or past the other side's best. Same dollars
+#     (contracts cut to size x px / the lead price).
+#   - ONLY WHERE IT PAYS: others rest at its price, the rung would rest there
+#     anyway (the lead moves an order, it never adds one), and the lead scores
+#     at least CHEAP_LEAD_MIN_GAIN (10%) more of its side than staying.
+#   - HALF THE EVENTS, BY PERIOD: cheap_lead_arm -- an event's coin plus its
+#     reward period's week, so an event leads one week and holds the next and
+#     about half lead in any week. Kalshi pays by event and period, so each
+#     arm's pay is read from its credits (MEASURED), fills from the fills sink.
+# The trials' rungs (foot traffic, longshot) never lead. It ends by itself at
+# CHEAP_LEAD_UNTIL. IMM_CHEAP_LEAD: test (default) | dry (logged, nothing
+# moves) | off; cheap_lead_off.txt in STATUS_DIR turns it off with no restart
+# (OFF FILES). The hourly scan (cheap_scan.py) scores every market without the
+# lead, so both arms list by the same rule.
+CHEAP_LEAD_MODE = os.environ.get("IMM_CHEAP_LEAD", "test").strip().lower()
+CHEAP_LEAD_MIN_GAIN = max(0.0, _env_float("IMM_CHEAP_LEAD_MIN_GAIN", 0.10))
+CHEAP_LEAD_UNTIL = os.environ.get("IMM_CHEAP_LEAD_UNTIL", "2027-01-29T05:00:00Z").strip()
+CHEAP_LEAD_OFF_NAME = "cheap_lead_off.txt"             # in STATUS_DIR (OFF FILES)
+CHEAP_LEAD_SALT = "cheap-lead-2026-12-31"
+_CHEAP_LEAD_WEEK0 = datetime(2026, 1, 2, 5, 0, tzinfo=timezone.utc)    # a Friday 05:00Z (Kalshi's weekly roll)
 # THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only", to "Build it
 # at up to 5c, $50 a market, with the $300 trial stop?"). The 12/09 band study:
 # 76 Carbon Arc foot traffic markets sat out as extreme_mid (mid outside
@@ -15358,15 +15390,61 @@ def _tick_walk(levels: Dict[float, float]) -> List[Tuple[int, float]]:
     return sorted(w.items(), key=lambda kv: -kv[0])
 
 
+def cheap_lead_live(now_utc: Optional[datetime] = None) -> bool:
+    """THE LEAD TEST runs: test or dry, before CHEAP_LEAD_UNTIL, and no
+    cheap_lead_off.txt (OFF FILES)."""
+    if CHEAP_LEAD_MODE not in ("test", "dry"):
+        return False
+    until = parse_iso_utc(CHEAP_LEAD_UNTIL)
+    if until is not None and (now_utc or datetime.now(timezone.utc)) >= until:
+        return False
+    return not off_file_present(CHEAP_LEAD_OFF_NAME, "cheap-side lead test")
+
+
+def cheap_lead_arm(event: str, program_start: Optional[datetime]) -> str:
+    """THE LEAD TEST's arm for one event in one reward period: "lead" | "hold",
+    "" with no event or no period start (it holds). The event's coin (sha256
+    of CHEAP_LEAD_SALT|event) plus the period's week -- whole weeks from a
+    Friday 05:00Z, Kalshi's weekly roll, to its start -- so an event on weekly
+    periods alternates, and about half the events lead in any week. A pure
+    function: the readout rebuilds every arm from Kalshi's own period starts."""
+    if not event or program_start is None:
+        return ""
+    ps = program_start if program_start.tzinfo is not None \
+        else program_start.replace(tzinfo=timezone.utc)
+    wk = int((ps - _CHEAP_LEAD_WEEK0).total_seconds() // (7 * 86400))
+    coin = hashlib.sha256(f"{CHEAP_LEAD_SALT}|{event}".encode("utf-8")).digest()[0] % 2
+    return "lead" if (coin + wk) % 2 == 1 else "hold"
+
+
+def cheap_leads(entry: dict, event: str, program_start: Optional[datetime],
+                now_utc: Optional[datetime] = None) -> str:
+    """cheap_side_quote's `lead` for one cheap-side book this cycle: "on" (its
+    event's arm leads), "dry" (the same, logged only: IMM_CHEAP_LEAD=dry) or
+    "" -- the test not running, a trial's rung, or its event holding."""
+    if entry.get("trial") or not cheap_lead_live(now_utc) \
+            or cheap_lead_arm(event, program_start) != "lead":
+        return ""
+    return "dry" if CHEAP_LEAD_MODE == "dry" else "on"
+
+
 def cheap_side_quote(ticker: str, entry: dict,
                      yes_levels: List[List[float]], no_levels: List[List[float]],
                      own_in_book: List[Tuple[str, float, float]],
                      yes_exact: List[List[float]], no_exact: List[List[float]],
                      own_exact: List[Tuple[str, float, float]],
                      target: float, df: float, pos: float,
-                     step: Optional[float] = None
+                     step: Optional[float] = None, lead: str = ""
                      ) -> Tuple[Optional["Quote"], dict]:
     """A CHEAP-SIDE BOOK's one rung this cycle, or None, and why.
+
+    `lead` (THE LEAD TEST, cheap_leads: "on" | "dry" | ""): a whole-cent rung
+    on a sub-penny book that rests at its own cent beside other makers steps
+    ONE 0.1c tick over them -- same dollars, strictly behind the other side's
+    best, only a rung that would rest without it, and only where that scores
+    CHEAP_LEAD_MIN_GAIN more of its side.
+    info["lead"] says what it weighed; info["lead_px"] is set when it took it
+    ("dry" weighs and logs, the rung stays).
 
     Its size less what the side already holds (the side's position cap is its
     size); at its own price `px` (the cheap side's cents), or the highest
@@ -15480,6 +15558,35 @@ def cheap_side_quote(ticker: str, entry: dict,
             if n < 1:
                 info["why"] = f"at its dollars at {jp:g}c ({held:+.0f} held of {size} @ {px}c)"
                 return None, info
+        if lead and jp <= p + 1e-9 and n >= 1:
+            # THE LEAD TEST: at its own cent beside other makers -> one tick up
+            _others = float(mine_x.get(round(float(p), 2), 0.0))
+            _lp = round(float(p) + 0.1, 2)
+            if _others >= 1.0 and _lp < hi - 1e-9:
+                _ln = int(max(0.0, min(float(n), math.floor(size * px / _lp + 1e-9)
+                                       - max(0.0, held))))
+                _tw = dict(_tick_walk(mine_x))
+
+                def _at(price: float, count: int) -> Tuple[float, bool]:
+                    _k = int(round(price * 10))
+                    _w = dict(_tw)
+                    _w[_k] = _w.get(_k, 0.0) + count
+                    return _side_share(sorted(_w.items(), key=lambda kv: -kv[0]),
+                                       {_k: float(count)}, target, df)
+                _s_here, _ok_here = _at(float(p), n)
+                _s_lead, _ok_lead = _at(_lp, _ln) if _ln >= 1 else (0.0, False)
+                # ...only a rung that rests WITHOUT the lead (it scores its 1% at its
+                # own cent): the lead moves an order, it never adds one
+                _pays = bool(_ok_here and _s_here > 0 and _s_here >= CHEAP_MIN_SHARE
+                             and _ok_lead and _s_lead > 0
+                             and _s_lead >= _s_here * (1.0 + CHEAP_LEAD_MIN_GAIN) - 1e-12)
+                info["lead"] = {"px": _lp, "n": _ln, "others": _others,
+                                "share_here": round(_s_here, 4),
+                                "share_lead": round(_s_lead, 4),
+                                "took": _pays and lead == "on"}
+                if _pays and lead == "on":
+                    jp, n = _lp, _ln
+                    info.update(join_px=jp, n=n, lead_px=_lp)
         k0 = int(round(jp * 10))
         walk = dict(_tick_walk(mine_x))
         walk[k0] = walk.get(k0, 0.0) + n
@@ -22732,6 +22839,7 @@ _CONFIG_CODE_KNOBS = (
     "JOIN_WAIT_MODE", "JOIN_WAIT_SECS_PER_DOLLAR", "JOIN_WAIT_FREE_DOLLARS",
     "JOIN_WAIT_ANCHOR_MIN", "JOIN_WAIT_MEMORY_MIN", "JOIN_WAIT_SUBPENNY",
     "JOIN_WAIT_REST_MEMORY_H",
+    "JOIN_WAIT_EDGE_MODE",      # the wait holds under the ladder's floor (2026-12-31)
     # off-usual size on listed markets (2026-11-08)
     "PVD_OFF_USUAL_MODE", "PVD_OFF_USUAL_C", "PVD_OFF_USUAL_FRAC", "PVD_OFF_USUAL_HOURS", "PVD_CLOSE_CLAMP_MODE", "PVD_ZERO_OFF", "PVD_CLOSE_CLAMP_C", "UNWIND_WAVES_EXEMPT_NEW",
     "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
@@ -40143,6 +40251,86 @@ JOIN_WAIT_SUBPENNY = os.environ.get("IMM_JOIN_WAIT_SUBPENNY", "on").strip().lowe
 # JOIN_WAIT_REST_MEMORY_H hours (state.join_wait_last, persisted) and a side
 # with no rung starts from it, so the moved price has to stand its wait. 0 off.
 JOIN_WAIT_REST_MEMORY_H = _env_float("IMM_JOIN_WAIT_REST_MEMORY_H", 24.0)
+# THE WAIT HOLDS UNDER THE LADDER'S FLOOR (Jack 2026-12-31: "Yes", to "Want me to
+# build the fix that makes the anti-bait wait hold in the 1c range, with an off
+# switch, and replay a hold after a pull alongside it?"). The at-ref rung's
+# envelope (build_side_ladder: RUNG_DEEP_FLOOR 2c on a healthy book, the band's
+# low edge on any other; STICKY_PRICE_MAX on an ask) LIFTED a price under it to
+# its edge, so a wait that held a bid at 1c rested it at 2c the same cycle: the
+# price it was told to wait for. Seen 12/31 on KXDPRESPRIMARY-28HI-REMA, where
+# another maker's bid stepped over ours every three minutes: "wants 2c, rests 1c
+# ... 2c must stand 471s", and seven seconds later 6,943 placed at 2.6c. The same
+# night, on the state primaries, a hold at 2c or over held in about 99 of 100,
+# a hold at 1c in under half; a hold UNDER 1c (the 0c bucket) went to 1c the same
+# way. Now an ADDING side the wait holds short of where it wants rests at the
+# held price: deeper than the floor, so cheaper and a smaller worst fill at any
+# size. Held under 1c (an ask: over 99c) it rests ONE rung at the best outside
+# level still under 1c, where the market is priced finer than a cent and its
+# band reaches 1c (join_wait_subcent_quotes, sized like the sub-cent edge rung);
+# with no such level nothing rests on that side until the wait is served. The
+# reducing side keeps its own rules (a buy-back and a close price themselves:
+# unwind no-lead, the wave unwind). A listed wave's side held OUTSIDE its band
+# on the far side from the taker is no longer sent back to its reference
+# (_pvd_ref_fallback, built for join-ahead pushing a rung PAST the limit): its
+# guard admits the sub-cent rung, or rests nothing until the wait is served.
+# IMM_JOIN_WAIT_EDGE: on (default) | dry (logged, rests as before) | off.
+JOIN_WAIT_EDGE_MODE = os.environ.get("IMM_JOIN_WAIT_EDGE", "on").strip().lower()
+
+
+def join_wait_edge_held(side: str, wanted: Optional[int], rests: Optional[int],
+                        own_pos: float) -> bool:
+    """THE WAIT HOLDS UNDER THE LADDER'S FLOOR: is `side` ("bid" / "ask", YES
+    cents) an ADDING side the join wait holds short of the price it wanted?
+    `wanted` its at-ref price before the wait, `rests` after it. False with
+    the rule off, for a side the wait left alone and for the reducing side of
+    a position."""
+    if JOIN_WAIT_EDGE_MODE not in ("on", "dry") or wanted is None or rests is None:
+        return False
+    if side == "bid":
+        return own_pos > -1 and int(rests) < int(wanted)
+    return own_pos < 1 and int(rests) > int(wanted)
+
+
+def join_wait_subcent_quotes(ticker: str, yes_exact: List[List[float]],
+                             no_exact: List[List[float]],
+                             own_exact: List[Tuple[str, float, float]],
+                             bid_size: int, ask_size: int,
+                             lo: float, hi: float) -> List["Quote"]:
+    """THE WAIT HOLDS UNDER THE LADDER'S FLOOR, under 1c / over 99c: the one
+    rung of a side the join wait holds in the 0c (a bid) / 100c (an ask)
+    bucket -- AT the best outside level still inside it: a bid at the highest
+    external level in [lo, 1c), an ask at the lowest in (99c, hi]. Levels and
+    our own orders as subcent_edge_quotes reads them (ours netted out). A
+    size <= 0, or no such level, rests nothing. Never the touch: the side
+    wants a price past this bucket, so the level is behind the best price."""
+    ext_y: Dict[float, float] = {}
+    ext_n: Dict[float, float] = {}
+    for px, q in yes_exact:
+        k = round(float(px), 2)
+        ext_y[k] = ext_y.get(k, 0.0) + float(q)
+    for px, q in no_exact:
+        k = round(float(px), 2)
+        ext_n[k] = ext_n.get(k, 0.0) + float(q)
+    for side, yx, q in own_exact:
+        if side == "bid":
+            k = round(float(yx), 2)
+            ext_y[k] = ext_y.get(k, 0.0) - float(q)
+        else:
+            k = round(100.0 - float(yx), 2)
+            ext_n[k] = ext_n.get(k, 0.0) - float(q)
+    out: List["Quote"] = []
+    if bid_size > 0:
+        b = max((k for k, q in ext_y.items()
+                 if q > 1e-9 and lo - 1e-9 <= k < 1.0 - 1e-9), default=None)
+        if b is not None:
+            out.append(Quote(ticker, "bid", 0, int(bid_size), price_exact=b))
+    if ask_size > 0:
+        a = min((round(100.0 - k, 2) for k, q in ext_n.items()
+                 if q > 1e-9 and 99.0 + 1e-9 < round(100.0 - k, 2) <= hi + 1e-9),
+                default=None)
+        if a is not None:
+            out.append(Quote(ticker, "ask", 100, int(ask_size), price_exact=a))
+    return out
 
 
 def join_wait_needed_secs(size: float, cents_over_anchor: float) -> float:
@@ -43892,7 +44080,8 @@ def build_side_ladder(ticker: str, book_side: str, anchor: int,
                       ref_px: Optional[int] = None,
                       band: Optional[Tuple[int, int]] = None,
                       hour_mult: float = 1.0,
-                      min_total: int = 0) -> List[Quote]:
+                      min_total: int = 0,
+                      ref_held: bool = False) -> List[Quote]:
     """Ladder behind (never improving) the join anchor. `anchor` is the best
     EXTERNAL price on our side; `opposite_best` the best external price on the
     other side (post-only: never cross it). Sizes come from `levels` (the
@@ -43905,7 +44094,10 @@ def build_side_ladder(ticker: str, book_side: str, anchor: int,
     `ref_px` (side's own price space: YES cents for bids, YES-ask cents for
     asks): the amended-rules reference level. In LADDER_MODE 'atref' the whole
     side collapses to one rung at that level — deepest full-weight price —
-    clamped inside the series band and never improving the anchor."""
+    clamped inside the series band and never improving the anchor.
+    `ref_held` (THE WAIT HOLDS UNDER THE LADDER'S FLOOR): `ref_px` is where
+    the join wait holds the side, so the atref rung rests there and is not
+    lifted to the envelope's edge; no rung where that leaves 1-99c."""
     if levels is None:
         levels = LEVELS
     quotes: List[Quote] = []
@@ -43979,13 +44171,15 @@ def build_side_ladder(ticker: str, book_side: str, anchor: int,
         lo_env = max(pmin, RUNG_DEEP_FLOOR)
         hi_env = min(pmax, STICKY_PRICE_MAX)
         if book_side == "bid":
-            px = min(anchor, max(ref_px, lo_env))
+            px = min(anchor, ref_px if ref_held else max(ref_px, lo_env))
             if safe_cap is not None:
                 px = min(px, safe_cap)
         else:
-            px = max(anchor, min(ref_px, hi_env))
+            px = max(anchor, ref_px if ref_held else min(ref_px, hi_env))
             if safe_cap is not None:
                 px = max(px, safe_cap)
+        if ref_held and not 1 <= px <= 99:
+            return quotes
         quotes.append(Quote(ticker, book_side, px, count))
         return quotes
     for ticks, size in levels:
@@ -52022,12 +52216,16 @@ class IncentiveMarketMaker:
     def _pvd_ref_fallback(self, t: str, pvd: dict, pl_bid: Optional[int],
                           pl_ask: Optional[int], ref_bid: Optional[int],
                           ref_ask: Optional[int],
-                          close_side: Optional[str] = None
+                          close_side: Optional[str] = None,
+                          held: Tuple[bool, bool] = (False, False)
                           ) -> Tuple[Optional[int], Optional[int]]:
         """A post-vote dead book's placement price per side: as join-ahead /
         join wait set it while it stays inside the guard (pvd_limits and the
         3-97c band), else the side's reference when that is inside -- logged
-        once per move."""
+        once per move. `held` (bid, ask; THE WAIT HOLDS UNDER THE LADDER'S
+        FLOOR): a side the join wait holds on the FAR side of the band from
+        the taker (a bid under it, an ask over it) keeps the held price -- the
+        guard then rests nothing there until the wait is served."""
         bmax, amin = pvd_limits(pvd, PVD_LAST.get(t), t)
 
         lo, hi = pvd.get("pmin", PVD_PRICE_MIN), pvd.get("pmax", PVD_PRICE_MAX)
@@ -52043,7 +52241,11 @@ class IncentiveMarketMaker:
             return px <= bmax if side == "bid" else px >= amin
 
         out = []
-        for side, px, ref in (("bid", pl_bid, ref_bid), ("ask", pl_ask, ref_ask)):
+        for side, px, ref, hd in (("bid", pl_bid, ref_bid, held[0]),
+                                  ("ask", pl_ask, ref_ask, held[1])):
+            if hd and px is not None and (px < lo if side == "bid" else px > hi):
+                out.append(px)        # held outside the band, away from the taker
+                continue
             if px is not None and px != ref and not ok(side, px) and ok(side, ref):
                 if self._pvd_fb.get((t, side)) != (px, ref):
                     self._pvd_fb[(t, side)] = (px, ref)
@@ -56582,6 +56784,37 @@ class IncentiveMarketMaker:
                                     if now_ts - float(v.get("s", 0.0)) <= mem}
         return out[0], out[1]
 
+    def _join_wait_edge_note(self, t: str, side: str, on: bool, px: Optional[int],
+                             anchor: Optional[int], edge: int) -> None:
+        """THE WAIT HOLDS UNDER THE LADDER'S FLOOR: log, once per change, a
+        side whose held price the ladder's envelope would have lifted to
+        `edge` (YES cents). Never raises."""
+        try:
+            noted = self.__dict__.setdefault("_jw_edge_noted", {})
+            key = (t, side)
+            hit = None
+            if on and px is not None and anchor is not None:
+                old = (min(anchor, max(px, edge)) if side == "bid"
+                       else max(anchor, min(px, edge)))
+                new = min(anchor, px) if side == "bid" else max(anchor, px)
+                if old != new:
+                    hit = (int(new), int(old))
+            if hit is None:
+                noted.pop(key, None)
+                return
+            if noted.get(key) == hit:
+                return
+            noted[key] = hit
+            if len(noted) > 20000:
+                noted.clear()
+            where = (f"{hit[0]}c" if 1 <= hit[0] <= 99 else
+                     "under 1c" if side == "bid" else "over 99c")
+            log(f"{self.tag} join wait floor"
+                f"{'' if JOIN_WAIT_EDGE_MODE == 'on' else ' (dry)'} {t} {side}: "
+                f"held {where}, not lifted to the ladder's {hit[1]}c")
+        except Exception:
+            pass
+
     def _join_wait_note(self, t: str, side: str, ev: str, st: dict, want: int,
                         rest: int, room: float, held_s: float, now_ts: float) -> None:
         """Log and sink one join-wait event (join_wait_<date>.jsonl)."""
@@ -59526,6 +59759,9 @@ class IncentiveMarketMaker:
         """Log a CHEAP-SIDE BOOK's rung when it starts, moves or stands aside."""
         key = (None, info.get("why")) if q is None else (q.book_side, q.price_cents,
                                                          q.price_exact, q.count)
+        _ld = info.get("lead") if isinstance(info.get("lead"), dict) else None
+        if _ld is not None and q is not None:
+            key = key + (bool(_ld.get("took")), _ld.get("px"))
         if self._cheap_noted.get(t) == key:
             return
         self._cheap_noted[t] = key
@@ -59537,8 +59773,21 @@ class IncentiveMarketMaker:
         # a whole-cent px on a sub-penny book rests at its join (cheap_side_quote)
         _jp = info.get("join_px")
         info = dict(info, px=_jp) if _jp is not None else info
+        _how = " (joined the sub-penny reference)" if _jp is not None else ""
+        if _ld is not None:
+            # THE LEAD TEST: what it weighed, taken or not
+            _lw = (f"{_ld.get('px'):g}c x{_ld.get('n')} over {float(_ld.get('others') or 0):,.0f} "
+                   f"of other makers', side share {float(_ld.get('share_here') or 0) * 100:.0f}% -> "
+                   f"{float(_ld.get('share_lead') or 0) * 100:.0f}%")
+            if _ld.get("took"):
+                _how = f" (LEAD TEST: one tick over its shared level, {_lw})"
+            elif float(_ld.get("share_lead") or 0) >= float(_ld.get("share_here") or 0) \
+                    * (1.0 + CHEAP_LEAD_MIN_GAIN) - 1e-12 and float(_ld.get("share_lead") or 0) > 0:
+                _how += f" (lead test DRY: would rest {_lw})"
+            else:
+                _how += f" (lead test: stays, {_lw} is under +{CHEAP_LEAD_MIN_GAIN * 100:g}%)"
         log(f"{self.tag} cheap {t}: {side} bid {float(info.get('px') or 0):g}c x{q.count}"
-            f"{' (joined the sub-penny reference)' if _jp is not None else ''}"
+            f"{_how}"
             f"{' (dry: not placed)' if CHEAP_MODE != 'on' else ''} -- side share "
             f"{float(info.get('share') or 0) * 100:.0f}%, ~${usd:.2f}/day of "
             f"${float(meta.dollars_per_day or 0):.2f}, ${q.count * float(info.get('px') or 0) / 100:.0f} "
@@ -64996,11 +65245,16 @@ class IncentiveMarketMaker:
             # free); a worse price at once. After join-ahead, before the leads
             # and FAIR CLOSE (they keep their own prices). The room stays the
             # unheld reference's, so a held rung never grows.
+            _eh_b = _eh_a = False       # THE WAIT HOLDS UNDER THE LADDER'S FLOOR
             if (JOIN_WAIT_MODE in ("on", "dry") and LADDER_MODE == "atref"
                     and (meta.price_step >= 0.01 or JOIN_WAIT_SUBPENNY)):
+                _jw_wb, _jw_wa = pl_bid_px, pl_ask_px
                 pl_bid_px, pl_ask_px = self._join_wait(
                     t, pl_bid_px, pl_ask_px, room_buy if lv_bid else 0.0,
                     room_sell if lv_ask else 0.0, own, now_ts)
+                _eh_b = join_wait_edge_held("bid", _jw_wb, pl_bid_px, own_pos)
+                _eh_a = join_wait_edge_held("ask", _jw_wa, pl_ask_px, own_pos)
+            _eh_bpx, _eh_apx = pl_bid_px, pl_ask_px
 
             # a POST-VOTE DEAD BOOK rung that join-ahead / join wait moved past
             # its guard limit falls back to its reference, which the guard
@@ -65011,7 +65265,8 @@ class IncentiveMarketMaker:
             if pvd is not None:
                 pl_bid_px, pl_ask_px = self._pvd_ref_fallback(
                     t, pvd, pl_bid_px, pl_ask_px, ref_bid_px, ref_ask_px,
-                    close_side=("bid" if own_pos <= -1 else "ask" if own_pos >= 1 else None))
+                    close_side=("bid" if own_pos <= -1 else "ask" if own_pos >= 1 else None),
+                    held=((_eh_b, _eh_a) if JOIN_WAIT_EDGE_MODE == "on" else (False, False)))
 
             # a leading side rests at its lead price, anchored there (the
             # anchor caps an at-ref rung) and at least target/5
@@ -65118,11 +65373,19 @@ class IncentiveMarketMaker:
                     # the side's own rung first: the diff then resizes an old
                     # rung into it and places the closing rung beside it
                     if rest_b > 0:
+                        # (a side the join wait holds rests AT the held price: THE
+                        # WAIT HOLDS UNDER THE LADDER'S FLOOR; a lead or a close
+                        # that took the price over keeps the envelope)
+                        _eh_on = (_eh_b and not lead_on_b and pl_bid_px == _eh_bpx
+                                  and pl_bid_px is not None)
+                        self._join_wait_edge_note(t, "bid", _eh_on, pl_bid_px, anc_bid,
+                                                  max(rung_lo, RUNG_DEEP_FLOOR))
                         mq.extend(build_side_ladder(
                             t, "bid", anc_bid, ext_ask, rest_b, levels=lv_bid,
                             ref_px=pl_bid_px, band=(rung_lo, pmax_s), hour_mult=hm,
                             min_total=max(0 if close_on_b else unwind_bid,
-                                          lead_n if lead_on_b else 0, rt_lock_n)))
+                                          lead_n if lead_on_b else 0, rt_lock_n),
+                            ref_held=_eh_on and JOIN_WAIT_EDGE_MODE == "on"))
                     if n_c:
                         mq.extend(build_side_ladder(t, "bid", close_b[0], ext_ask, n_c,
                                                     levels=lv_bid, ref_px=close_b[0],
@@ -65140,11 +65403,16 @@ class IncentiveMarketMaker:
                     # the side's own rung first: the diff then resizes an old
                     # rung into it and places the closing rung beside it
                     if rest_a > 0:
+                        _eh_on = (_eh_a and not lead_on_a and pl_ask_px == _eh_apx
+                                  and pl_ask_px is not None)
+                        self._join_wait_edge_note(t, "ask", _eh_on, pl_ask_px, anc_ask,
+                                                  min(pmax_s, STICKY_PRICE_MAX))
                         mq.extend(build_side_ladder(
                             t, "ask", anc_ask, ext_bid, rest_a, levels=lv_ask,
                             ref_px=pl_ask_px, band=(rung_lo, pmax_s), hour_mult=hm,
                             min_total=max(0 if close_on_a else unwind_ask,
-                                          lead_n if lead_on_a else 0, rt_lock_n)))
+                                          lead_n if lead_on_a else 0, rt_lock_n),
+                            ref_held=_eh_on and JOIN_WAIT_EDGE_MODE == "on"))
                     if n_c:
                         mq.extend(build_side_ladder(t, "ask", close_a[0], ext_bid, n_c,
                                                     levels=lv_ask, ref_px=close_a[0],
@@ -65214,6 +65482,28 @@ class IncentiveMarketMaker:
                     ask_size=(int(min(side_max_ask, room_sell))
                               if (lv_ask and "ask" not in _has) else 0),
                     lo=_sce[0], hi=_sce[1]))
+            # THE WAIT HOLDS UNDER THE LADDER'S FLOOR, under 1c / over 99c: a
+            # side the join wait holds in the 0c / 100c bucket has no ladder
+            # rung (build_side_ladder, ref_held); it rests at the best outside
+            # level still inside that bucket, else nothing until the wait is
+            # served (join_wait_subcent_quotes)
+            if JOIN_WAIT_EDGE_MODE == "on" and _sce is not None and (
+                    (_eh_b and pl_bid_px == _eh_bpx) or (_eh_a and pl_ask_px == _eh_apx)):
+                _has = {q.book_side for q in mq if not q.is_pad}
+                _jb = (_eh_b and pl_bid_px == _eh_bpx and pl_bid_px is not None
+                       and pl_bid_px < 1 and not lead_on_b and "bid" not in _has)
+                _ja = (_eh_a and pl_ask_px == _eh_apx and pl_ask_px is not None
+                       and pl_ask_px > 99 and not lead_on_a and "ask" not in _has)
+                if _jb or _ja:
+                    _yx, _nx = orderbook_exact_levels(ob)
+                    mq.extend(join_wait_subcent_quotes(
+                        t, _yx, _nx,
+                        own_exact_by_ticker.get(t, []) if self.live else [],
+                        bid_size=(int(min(side_max_bid, room_buy))
+                                  if (lv_bid and _jb) else 0),
+                        ask_size=(int(min(side_max_ask, room_sell))
+                                  if (lv_ask and _ja) else 0),
+                        lo=_sce[0], hi=_sce[1]))
             # WAVE SUB-CENT REFERENCE (PVD_SUBCENT_REF_MODE, Jack 2026-12-08): a
             # listed side whose reference sits under 1c / over 99c on a market
             # priced in tenths of a cent rests at that exact reference, which
@@ -65618,7 +65908,10 @@ class IncentiveMarketMaker:
                         *orderbook_exact_levels(_ob),
                         own_exact_by_ticker.get(_t, []) if self.live else [],
                         _meta.target_size, _meta.discount_factor, p,
-                        step=_meta.price_step)
+                        step=_meta.price_step,
+                        # THE LEAD TEST: its event's arm this reward period
+                        lead=cheap_leads(_cheap, _meta.event_ticker,
+                                         _meta.program_start, now_utc))
                 _rung = None
                 _cnear = None
                 if not (_cstop or _ccap):
@@ -71280,6 +71573,14 @@ class IncentiveMarketMaker:
                "position the earning ones leave uncovered (the unwind)"
                + (" -- DRY: logged, everything rests" if EARN_ONLY_MODE == "dry" else "")
                if EARN_ONLY_MODE in ("on", "dry") else " -- every rung rests as built"))
+        log(f"cheap-side lead test (2026-12-31): {CHEAP_LEAD_MODE}"
+            + (f" -- a whole-cent rung on a sub-penny book sharing its price steps one 0.1c "
+               f"tick ahead where that scores {CHEAP_LEAD_MIN_GAIN * 100:g}%+ more of its side; "
+               f"half the events a reward period (cheap_lead_arm), until {CHEAP_LEAD_UNTIL}: "
+               f"{'RUNNING' if cheap_lead_live() else 'not running now'}; "
+               f"off file {CHEAP_LEAD_OFF_NAME}"
+               + (" -- DRY: logged, nothing moves" if CHEAP_LEAD_MODE == "dry" else "")
+               if CHEAP_LEAD_MODE in ("test", "dry") else " -- every cheap-side rung rests as before"))
         log(f"no bid under the reference price (2026-12-30): {REF_ONLY_MODE}"
             + (f" on {', '.join(sorted(REF_ONLY_SERIES)) or 'no series'} -- with EARN ONLY: a bid "
                "that adds rests only with under a fifth of the target in front of it "
@@ -71516,6 +71817,12 @@ class IncentiveMarketMaker:
                + (f"; a side with no rung starts from where it last rested "
                   f"({JOIN_WAIT_REST_MEMORY_H:g} h memory)" if JOIN_WAIT_REST_MEMORY_H > 0
                   else "; no rest memory (IMM_JOIN_WAIT_REST_MEMORY_H=0)")
+               + ("; a side it holds under the ladder's floor rests at the held "
+                  "price (2026-12-31)" if JOIN_WAIT_EDGE_MODE == "on"
+                  else "; a hold under the ladder's floor is logged, not kept "
+                  "(IMM_JOIN_WAIT_EDGE=dry)" if JOIN_WAIT_EDGE_MODE == "dry"
+                  else "; a hold under the ladder's floor is lifted to it "
+                  "(IMM_JOIN_WAIT_EDGE=off)")
                + ("" if JOIN_WAIT_MODE == "on" else " (dry: logged, nothing held)")
                if _jw_live and LADDER_MODE == "atref"
                else " (inactive: needs IMM_LADDER_MODE=atref)" if _jw_live else ""))

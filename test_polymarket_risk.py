@@ -87,6 +87,15 @@ class TestSweeps(_Base):
         self.r.on_fill(ann, "bid", 48, 40 * C, True, T + 4000)
         self.assertEqual(self.out(bo, T + 4001), {"bid", "ask"})      # one winner: every other name is stale
 
+    def test_a_market_on_its_own_price_pauses_after_any_fill(self):
+        ship, more, boc = "stsc-suez-week-2027-01-10-gt40", "stsc-suez-week-2027-01-10-gt50", "rdc-boc-2027-03-03-cut25"
+        self.r.on_fill(ship, "bid", 2, 40 * C, False, T)
+        self.assertEqual((self.out(ship, T + 3600), self.out(ship, T + 3661), self.out(more)), ({"bid"}, set(), set()))
+        self.r.on_fill(ship, "bid", 48, 40 * C, True, T + 4000)
+        self.assertEqual(self.out(more, T + 4001), {"bid"})           # a ladder: more ships is more ships at every strike
+        self.r.on_fill(boc, "bid", 2, 40 * C, False, T)
+        self.assertEqual((self.out(boc, T + 3600), self.out(FED + "cut25", T + 3600)), ({"bid"}, set()))
+
     def test_small_partials_add_up_to_a_sweep(self):
         self.r.on_fill(CPI, "bid", 9, 40 * C, False, T)
         self.assertEqual(self.out(CPI), set())
