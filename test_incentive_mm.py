@@ -69554,6 +69554,126 @@ class TestEarningOnlyQuotes(unittest.TestCase):
         kept, _ = self.f(qs, yes, no, pos=-0.4)
         self.assertEqual(kept, [("ask", 35, 40)])
 
+    # ---- NO BID UNDER THE REFERENCE PRICE (Jack 2026-12-30: "Yes") ----
+
+    def r(self, qs, yes, no, own=(), pos=0.0, target=1000.0, sides=("bid",), reach=None):
+        kept, info = imm.earning_only_quotes(qs, yes, no, list(own), target, pos,
+                                             unwind_reach_c=reach, ref_sides=sides)
+        return [(q.book_side, q.price_cents, q.count) for q in kept], info
+
+    def test_a_bid_under_the_reference_price_does_not_rest(self):
+        Q, T = imm.Quote, "KXDPRESPRIMARY-28NC-WMOO"
+        no = [[90.0, 5000.0]]
+        # 200.01 rests at 6.4c, a fifth of the 1,000 target: the reference price. Our bid
+        # at 6.0c is in the walk (EARN ONLY keeps it) and under the reference
+        yes = [[6.4, 200.01], [6.0, 3000.0]]
+        bid, ask = Q(T, "bid", 6, 500, price_exact=6.0), Q(T, "ask", 9, 500, price_exact=9.0)
+        kept, info = self.f([bid, ask], yes, no)
+        self.assertEqual(kept, [("bid", 6, 500), ("ask", 9, 500)])
+        self.assertEqual(info["under_ref"], [])
+        kept, info = self.r([bid, ask], yes, no)
+        self.assertEqual(kept, [("ask", 9, 500)])
+        self.assertEqual(info["under_ref"], [("bid", 6.0, 500, 200.01)])
+        self.assertEqual(info["dropped"], [("bid", 6.0, 500)])
+        # one contract short of a fifth in front: the walk's reference is our own level
+        kept, info = self.r([bid, ask], [[6.4, 199.0], [6.0, 3000.0]], no)
+        self.assertEqual(kept, [("bid", 6, 500), ("ask", 9, 500)])
+        self.assertEqual(info["under_ref"], [])
+        # joining the reference level, or better than it: it rests
+        kept, _ = self.r([Q(T, "bid", 6, 500, price_exact=6.4), ask], yes, no)
+        self.assertEqual(kept, [("bid", 6, 500), ("ask", 9, 500)])
+        kept, _ = self.r([Q(T, "bid", 6, 500, price_exact=6.5), ask], yes, no)
+        self.assertEqual(kept, [("bid", 6, 500), ("ask", 9, 500)])
+        # our own resting order at 6.4c is netted out of what is in front (100.01 left)
+        kept, _ = self.r([bid, ask], yes, no, own=[("bid", 6.4, 100.0)])
+        self.assertEqual(kept, [("bid", 6, 500), ("ask", 9, 500)])
+        # a rung past the whole walk is EARN ONLY's drop, not this rule's
+        kept, info = self.r([bid, ask], [[6.4, 1200.0], [6.0, 3000.0]], no)
+        self.assertEqual((kept, info["under_ref"]), ([("ask", 9, 500)], []))
+        self.assertEqual(info["dropped"], [("bid", 6.0, 500)])
+
+    def test_only_a_bid_that_adds_is_judged_by_the_reference(self):
+        Q, T = imm.Quote, "KXRPRESPRIMARY-28IL-JMCE"
+        yes, no = [[6.4, 400.0], [6.0, 3000.0]], [[92.0, 400.0], [90.0, 5000.0]]
+        bid, ask = Q(T, "bid", 6, 500, price_exact=6.0), Q(T, "ask", 9, 500, price_exact=9.0)
+        # the ask has 400 in front of it too (NO bids at 92c): asks stay EARN ONLY's alone
+        kept, _ = self.r([bid, ask], yes, no)
+        self.assertEqual(kept, [("ask", 9, 500)])
+        # short 300: the bid closes it, so it rests as the unwind, up to the position
+        kept, info = self.r([bid, ask], yes, no, pos=-300.0)
+        self.assertEqual(kept, [("bid", 6, 300), ("ask", 9, 500)])
+        self.assertEqual(info["unwind"], [("bid", 6.0, 300)])
+        self.assertEqual(info["under_ref"], [("bid", 6.0, 200, 400.0)])
+        # ...inside the unwind reach (0.4c behind its side's best here), not past it
+        kept, _ = self.r([bid, ask], yes, no, pos=-300.0, reach=10.0)
+        self.assertEqual(kept, [("bid", 6, 300), ("ask", 9, 500)])
+        kept, _ = self.r([bid, ask], yes, no, pos=-300.0, reach=0.3)
+        self.assertEqual(kept, [("ask", 9, 500)])
+        # long 300: the bid adds, and goes
+        kept, _ = self.r([bid, ask], yes, no, pos=300.0)
+        self.assertEqual(kept, [("ask", 9, 500)])
+        # a pad is not judged by it (900 in front of this one)
+        pad = Q(T, "bid", 1, 1000, is_pad=True)
+        kept, _ = self.r([Q(T, "bid", 6, 500, price_exact=6.4), ask, pad], [[6.4, 400.0]], no)
+        self.assertEqual(kept, [("bid", 6, 500), ("ask", 9, 500), ("bid", 1, 1000)])
+        # no side named: EARN ONLY as it was
+        kept, info = self.r([bid, ask], yes, no, sides=())
+        self.assertEqual((kept, info["under_ref"]), ([("bid", 6, 500), ("ask", 9, 500)], []))
+
+    def test_the_reference_rule_covers_the_state_primaries_with_an_off_switch(self):
+        self.assertEqual(imm.REF_ONLY_SERIES, {"KXDPRESPRIMARY", "KXRPRESPRIMARY"})
+        self.assertEqual(imm.REF_ONLY_MODE, "on")
+        self.assertEqual(imm.ref_only_sides("KXDPRESPRIMARY-28NC-WMOO"), ("bid",))
+        self.assertEqual(imm.ref_only_sides("KXRPRESPRIMARY-28IL-JMCE"), ("bid",))
+        self.assertEqual(imm.ref_only_sides("KXPRESSTATE-28NC-D"), ())
+        with mock.patch.object(imm, "REF_ONLY_MODE", "off"):
+            self.assertEqual(imm.ref_only_sides("KXDPRESPRIMARY-28NC-WMOO"), ())
+        with mock.patch.object(imm, "REF_ONLY_MODE", "dry"):
+            self.assertEqual(imm.ref_only_sides("KXDPRESPRIMARY-28NC-WMOO"), ("bid",))
+        with mock.patch.object(imm, "REF_ONLY_SERIES", frozenset()):
+            self.assertEqual(imm.ref_only_sides("KXDPRESPRIMARY-28NC-WMOO"), ())
+
+    def step(self, t, mode, logs):
+        """The quote loop's own step (_earn_only) on a stand-in bot: (kept, the cycle's counts)."""
+        import types
+        bot = types.SimpleNamespace(tag="[t]", _earn_cyc={}, _earn_only_noted={},
+                                    _earn_only_err_logged=False)
+        meta = types.SimpleNamespace(price_step=0.01, target_size=1000.0)
+        Q = imm.Quote
+        mq = [Q(t, "bid", 6, 500), Q(t, "ask", 9, 500)]
+        yes, no = [[7, 400.0], [6, 3000.0]], [[90, 5000.0]]
+        with mock.patch.object(imm, "REF_ONLY_MODE", mode), \
+                mock.patch.object(imm, "log", side_effect=logs.append):
+            kept = imm.IncentiveMarketMaker._earn_only(bot, t, meta, mq, None, yes, no, [], [],
+                                                       0.0, 7, 9)
+            imm.IncentiveMarketMaker._earn_only_summary(bot)
+        return [(q.book_side, q.price_cents, q.count) for q in kept], bot._earn_cyc
+
+    def test_the_quote_loops_step_applies_it_on_the_primaries_only(self):
+        both = [("bid", 6, 500), ("ask", 9, 500)]
+        # a primary: the bid under the reference does not rest, with its own log lines
+        logs = []
+        kept, c = self.step("KXDPRESPRIMARY-28NC-WMOO", "on", logs)
+        self.assertEqual(kept, [("ask", 9, 500)])
+        self.assertEqual((c["ref_markets"], c["ref_rungs"], c["ref_contracts"]), (1, 1, 500))
+        self.assertEqual(len([l for l in logs if "ref-only KXDPRESPRIMARY-28NC-WMOO: not resting "
+                              "bid 500 @ 6c (400 in front)" in l]), 1)
+        self.assertEqual(len([l for l in logs if "ref-only: 1 bid(s), 500 contracts on 1 market(s)" in l]), 1)
+        self.assertFalse([l for l in logs if "past the walk" in l])      # not EARN ONLY's words
+        # dry: logged, and it rests
+        logs = []
+        kept, c = self.step("KXDPRESPRIMARY-28NC-WMOO", "dry", logs)
+        self.assertEqual(kept, both)
+        self.assertEqual(c["ref_contracts"], 500)
+        self.assertTrue([l for l in logs if "ref-only (dry) KXDPRESPRIMARY-28NC-WMOO" in l])
+        # off, or another series: EARN ONLY alone, and it keeps the bid
+        for t, mode in (("KXDPRESPRIMARY-28NC-WMOO", "off"), ("KXPRESSTATE-28NC-D", "on")):
+            logs = []
+            kept, c = self.step(t, mode, logs)
+            self.assertEqual(kept, both, (t, mode))
+            self.assertNotIn("ref_markets", c)
+            self.assertFalse([l for l in logs if "ref-only" in l])
+
     def g(self, qs, yes, no, pos, reach, own=(), target=1000.0):
         kept, info = imm.earning_only_quotes(qs, yes, no, list(own), target, pos,
                                              unwind_reach_c=reach)

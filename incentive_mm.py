@@ -35430,13 +35430,45 @@ EARN_ONLY_LOG_MAX = _env_int("IMM_EARN_ONLY_LOG_MAX", 25)
 # the best external price on its own side. A rung past that reach does not rest;
 # the position rides. IMM_EARN_ONLY_UNWIND_REACH_C=0 restores every reducing rung.
 EARN_ONLY_UNWIND_REACH_C = _env_float("IMM_EARN_ONLY_UNWIND_REACH_C", 10.0)
+# NO BID UNDER THE REFERENCE PRICE, the state primaries (Jack 2026-12-30: "Yes", to "Want
+# me to build it for the primaries now, with an off switch, so it is live before the 1/01
+# relist?"; that morning: "Hold it until the January programs list", and Kalshi listed the
+# Republican primaries for 1/01-1/08 that evening). Kalshi pays full credit at its reference
+# price -- the first level from the best where the resting size reaches a fifth of the
+# target -- and discounts every level below it by its ticks away; what it paid on the
+# primaries fits a credit that halves every 0.1c-0.3c under that price (12/30 replay), so a
+# bid a cap holds under it (the national ceiling, the own-level cap) earns next to nothing
+# and still fills. EARN ONLY lets such a bid rest until the whole target sits in front of
+# it. On these series a bid that ADDS to the position rests only while the size strictly in
+# front of it is under a fifth of the target: at the reference price or better. Nothing
+# else changes: asks, pads, and the unwind (a bid that closes a short still rests, up to
+# the position, by EARN ONLY's own rules). Judged at the same last step, on the same book
+# (exact price levels, our resting orders netted out, the rungs as built overlaid). Logs:
+# `ref-only <t>: not resting ...` when a market's set changes, and a `ref-only:` total per
+# full cycle.
+# IMM_REF_ONLY: on (default) | dry (log what it would drop, rest it all) | off.
+# IMM_REF_ONLY_SERIES: the series it covers.
+REF_ONLY_MODE = os.environ.get("IMM_REF_ONLY", "on").strip().lower()
+REF_ONLY_SERIES = frozenset(
+    s.strip().upper() for s in os.environ.get(
+        "IMM_REF_ONLY_SERIES", "KXDPRESPRIMARY,KXRPRESPRIMARY").split(",") if s.strip())
+REF_ONLY_SIDES = ("bid",)
+
+
+def ref_only_sides(ticker: str) -> Tuple[str, ...]:
+    """The book sides of `ticker` on which a rung must sit at Kalshi's reference price or
+    better to rest (NO BID UNDER THE REFERENCE PRICE); () where the rule does not apply."""
+    if REF_ONLY_MODE not in ("on", "dry") or series_of(ticker) not in REF_ONLY_SERIES:
+        return ()
+    return REF_ONLY_SIDES
 
 
 def earning_only_quotes(quotes: List["Quote"], yes_levels: List[List[float]],
                         no_levels: List[List[float]],
                         own_in_book: List[Tuple[str, float, float]],
                         target: float, own_pos: float = 0.0,
-                        unwind_reach_c: Optional[float] = None
+                        unwind_reach_c: Optional[float] = None,
+                        ref_sides: Tuple[str, ...] = ()
                         ) -> Tuple[List["Quote"], Dict[str, list]]:
     """(kept, info): `quotes` minus every rung the program's walk would not
     pay, but for the unwind (see EARN ONLY above). yes_levels / no_levels:
@@ -35449,8 +35481,12 @@ def earning_only_quotes(quotes: List["Quote"], yes_levels: List[List[float]],
     info: "dropped", "unwind" and "far" (dropped as past the reach, with
     how far behind) as [(book side, YES price, contracts[, cents behind])],
     "short" the book sides under the target (the snapshot then pays
-    nobody)."""
-    info: Dict[str, list] = {"dropped": [], "unwind": [], "short": [], "far": []}
+    nobody). ref_sides (NO BID UNDER THE REFERENCE PRICE): on these book
+    sides a non-pad rung earns only at the reference price or better -- the
+    size strictly in front of it under a fifth of the target; one the walk
+    reaches but that sits under it is in info "under_ref" as (book side, YES
+    price, contracts not resting, contracts in front)."""
+    info: Dict[str, list] = {"dropped": [], "unwind": [], "short": [], "far": [], "under_ref": []}
     if not quotes or target <= 0:
         return quotes, info
 
@@ -35479,13 +35515,26 @@ def earning_only_quotes(quotes: List["Quote"], yes_levels: List[List[float]],
     short = [s for s in ("bid", "ask") if sum(depth[s].values()) < target - 1e-9]
     info["short"] = short
 
+    def front_of(q: "Quote") -> float:
+        k = key(q.book_side, px_of(q))
+        return sum(n for k2, n in depth[q.book_side].items() if k2 > k + 1e-9)
+
     def earns(q: "Quote") -> bool:
         if short:
             return False
-        k = key(q.book_side, px_of(q))
-        return sum(n for k2, n in depth[q.book_side].items() if k2 > k + 1e-9) < target
+        return front_of(q) < target
 
     ok = [earns(q) for q in quotes]
+    # NO BID UNDER THE REFERENCE PRICE: a rung the walk reaches, with a fifth of the target
+    # or more in front of it, sits under the reference price (the estimator's own test)
+    under: Dict[int, float] = {}
+    if ref_sides:
+        for i, q in enumerate(quotes):
+            if ok[i] and not q.is_pad and q.book_side in ref_sides:
+                ahead = front_of(q)
+                if ahead >= target / 5.0 - 1e-9:
+                    ok[i] = False
+                    under[i] = ahead
     any_earning = any(e and not q.is_pad for q, e in zip(quotes, ok))
     red = "ask" if own_pos >= 1 else ("bid" if own_pos <= -1 else None)
     keep_n: Dict[int, int] = {}
@@ -35515,10 +35564,14 @@ def earning_only_quotes(quotes: List["Quote"], yes_levels: List[List[float]],
             info["unwind"].append((q.book_side, px_of(q), n))
             if n < q.count:
                 info["dropped"].append((q.book_side, px_of(q), q.count - n))
+                if i in under:
+                    info["under_ref"].append((q.book_side, px_of(q), q.count - n, round(under[i], 2)))
         else:
             info["dropped"].append((q.book_side, px_of(q), q.count))
             if i in far:
                 info["far"].append((q.book_side, px_of(q), q.count, far[i]))
+            if i in under:
+                info["under_ref"].append((q.book_side, px_of(q), q.count, round(under[i], 2)))
     return kept, info
 
 
@@ -56729,17 +56782,27 @@ class IncentiveMarketMaker:
         only within EARN_ONLY_UNWIND_REACH_C of their side's best. A failure
         never costs the cycle: the quotes as built."""
         reach = None if (purposeful or EARN_ONLY_UNWIND_REACH_C <= 0) else EARN_ONLY_UNWIND_REACH_C
+        # NO BID UNDER THE REFERENCE PRICE (REF_ONLY_MODE): the same judge, stricter on
+        # the sides ref_only_sides names; dry judges it beside the quotes EARN ONLY keeps
+        _ref = ref_only_sides(t)
+        _ref_dry = bool(_ref) and REF_ONLY_MODE == "dry"
         try:
             if meta.price_step < 0.01:
                 # the walk runs over exact levels (see drop_unearning_sides)
                 _ey, _en = orderbook_exact_levels(ob)
-                kept, info = earning_only_quotes(mq, _ey, _en, own_exact,
-                                                 float(meta.target_size or 0.0), own_pos,
-                                                 unwind_reach_c=reach)
+                _ly, _ln, _lo = _ey, _en, own_exact
             else:
-                kept, info = earning_only_quotes(mq, yes_levels, no_levels, own_in_book,
-                                                 float(meta.target_size or 0.0), own_pos,
-                                                 unwind_reach_c=reach)
+                _ly, _ln, _lo = yes_levels, no_levels, own_in_book
+            kept, info = earning_only_quotes(mq, _ly, _ln, _lo,
+                                             float(meta.target_size or 0.0), own_pos,
+                                             unwind_reach_c=reach,
+                                             ref_sides=() if _ref_dry else _ref)
+            under_ref = info.get("under_ref") or []
+            if _ref_dry:
+                under_ref = earning_only_quotes(mq, _ly, _ln, _lo,
+                                                float(meta.target_size or 0.0), own_pos,
+                                                unwind_reach_c=reach,
+                                                ref_sides=_ref)[1].get("under_ref") or []
         except Exception as e:
             if not self._earn_only_err_logged:
                 self._earn_only_err_logged = True
@@ -56761,11 +56824,30 @@ class IncentiveMarketMaker:
         if far:
             c["far_markets"] = c.get("far_markets", 0) + 1
             c["far_contracts"] = c.get("far_contracts", 0) + int(sum(f[2] for f in far))
+        if under_ref:
+            c["ref_markets"] = c.get("ref_markets", 0) + 1
+            c["ref_rungs"] = c.get("ref_rungs", 0) + len(under_ref)
+            c["ref_contracts"] = c.get("ref_contracts", 0) + int(sum(u[2] for u in under_ref))
+        if _ref:
+            _rn = self.__dict__.setdefault("_ref_only_noted", {})
+            _rsig = tuple(sorted((s, round(p, 2)) for s, p, _n, _a in under_ref))
+            if _rsig != _rn.get(t, ()):
+                if under_ref and c.get("ref_logged", 0) < EARN_ONLY_LOG_MAX:
+                    c["ref_logged"] = c.get("ref_logged", 0) + 1
+                    log(f"{self.tag} ref-only{' (dry)' if _ref_dry else ''} {t}: not resting "
+                        + ", ".join(f"{s} {n} @ {p:g}c ({a:.0f} in front)" for s, p, n, a in under_ref)
+                        + f" -- a fifth of the {meta.target_size:.0f} target or more rests at "
+                        f"better prices, so it sits under Kalshi's reference price "
+                        f"(book {ext_bid}x{ext_ask})")
+                _rn[t] = _rsig
+        # (a rung the reference rule took has its own line above)
+        _ref_took = set() if _ref_dry else {(s, round(p, 2)) for s, p, _n, _a in under_ref}
         sig = (tuple(sorted((s, round(p, 2)) for s, p, _n in dropped)), tuple(short))
         if sig != self._earn_only_noted.get(t, ((), ())):
-            if dropped and c.get("logged", 0) < EARN_ONLY_LOG_MAX:
+            _plain = [d for d in dropped if (d[0], round(d[1], 2)) not in _ref_took]
+            if _plain and c.get("logged", 0) < EARN_ONLY_LOG_MAX:
                 c["logged"] = c.get("logged", 0) + 1
-                what = ", ".join(f"{s} {n} @ {p:g}c" for s, p, n in dropped)
+                what = ", ".join(f"{s} {n} @ {p:g}c" for s, p, n in _plain)
                 why = (f"the book's {'/'.join(short)} side is under the "
                        f"{meta.target_size:.0f} target, so the snapshot pays nobody"
                        if short else
@@ -56820,6 +56902,11 @@ class IncentiveMarketMaker:
     def _earn_only_summary(self) -> None:
         """One line per full cycle: what EARN ONLY kept off the book."""
         c = self._earn_cyc
+        if c.get("ref_markets"):
+            log(f"{self.tag} ref-only{' (dry: rested anyway)' if REF_ONLY_MODE == 'dry' else ''}: "
+                f"{c.get('ref_rungs', 0)} bid(s), {c.get('ref_contracts', 0)} contracts on "
+                f"{c.get('ref_markets', 0)} market(s) not resting -- under Kalshi's reference "
+                f"price (a fifth of the target or more in front)")
         if not (c.get("markets") or c.get("unwind_markets")):
             return
         dry = " (dry: rested anyway)" if EARN_ONLY_MODE == "dry" else ""
@@ -71193,6 +71280,12 @@ class IncentiveMarketMaker:
                "position the earning ones leave uncovered (the unwind)"
                + (" -- DRY: logged, everything rests" if EARN_ONLY_MODE == "dry" else "")
                if EARN_ONLY_MODE in ("on", "dry") else " -- every rung rests as built"))
+        log(f"no bid under the reference price (2026-12-30): {REF_ONLY_MODE}"
+            + (f" on {', '.join(sorted(REF_ONLY_SERIES)) or 'no series'} -- with EARN ONLY: a bid "
+               "that adds rests only with under a fifth of the target in front of it "
+               "(Kalshi's reference price or better); asks, pads and the unwind as before"
+               + (" -- DRY: logged, everything rests" if REF_ONLY_MODE == "dry" else "")
+               if REF_ONLY_MODE in ("on", "dry") else " -- EARN ONLY alone judges those bids"))
         log(f"goodreads cheap-ask block (2026-11-27): {GOODREADS_CHEAP_ASK_MODE}"
             + (f" -- no KXGOODREADS YES ask at {GOODREADS_CHEAP_ASK_MAX_C:g}c or under "
                f"rests (a side tying up {100 - GOODREADS_CHEAP_ASK_MAX_C:g}c+ a contract), "
