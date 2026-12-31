@@ -99,7 +99,7 @@ def daily_pools(programs: List[dict], cfg: pm.Config, now: datetime) -> Dict[str
             continue
         for s in c.slices:
             r = out.setdefault(s.program_id, {"usd": 0.0, "n": 0, "covered": 0, "slug": slug})
-            r["usd"] += s.rate_s * 86400
+            r["usd"] += s.pool / s.group_n
             r["n"] += 1
             r["covered"] += bool(pf.covers(slug))
     return out

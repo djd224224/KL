@@ -17,6 +17,7 @@ from polymarket_us_client import PolymarketUSError
 
 MON = datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc)      # a Monday evening in New York
 SKI = "skistc-vail-2027-01-15-100in"
+NYC, RAIN = "tc-temp-nychigh-2026-12-31-gte42lt43f", "raincli-rain-daily-2026-12-31-ksea"
 
 
 ANN, BO, CY = (f"oscw-2027-03-14-{x}" for x in "abc")
@@ -65,6 +66,12 @@ class TestSlugs(unittest.TestCase):
             ("gdpc-us-saa-q4-2027-01-28-gt1pt0", "KXGDP-27JAN28", "strike", 1.0),
             ("nfpc-usnfp-sa-december-2027-01-08-gt25k", "KXPAYROLLS-26DEC", "strike", 25000.0),
             ("nfpc-usnfp-sa-december-2027-01-08-gt0", "KXPAYROLLS-26DEC", "strike", 0.0),
+            ("tc-temp-nychigh-2026-12-31-gte42lt43f", "KXHIGHNY-26DEC31", "bucket", (42, 43)),
+            ("tc-temp-auslow-2027-01-02-gte50f", "KXLOWTAUS-27JAN02", "bucket", (50, None)),
+            ("tc-temp-seahigh-2026-12-31-lt42f", "KXHIGHTSEA-26DEC31", "bucket", (None, 42)),
+            ("raincli-rain-daily-2026-12-31-ksea", "KXRAIN-26DEC31", "ticker", "SEA"),
+            ("raincli-rain-daily-2026-12-31-kdfw", "KXRAIN-26DEC31", "ticker", "DAL"),
+            ("raincli-rain-daily-2026-12-31-kord", "KXRAIN-26DEC31", "ticker", "KORD"),       # its pool counts it
         ]:
             with self.subTest(slug):
                 tw = pf.twin_of(slug)
@@ -74,7 +81,9 @@ class TestSlugs(unittest.TestCase):
 
     def test_shapes_without_a_checked_twin_are_not_covered(self):
         for slug in ("rvcus-fedfnds-ondt-2027", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-ann-2026-gt2pt0",
-                     "tc-temp-nychigh-2026-12-29-gt40", "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
+                     "tc-temp-nychigh-2026-12-29-gt40", "tc-temp-nychigh-2026-12-29-f", "tc-temp-nychigh-2026-02-30-gte40f",
+                     "tc-temp-dsmhigh-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-klga-2026-12-31-gte30",
+                     "snowcli-snow-daily-2026-12-31-knyc", "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
             self.assertIsNone(pf.covers(slug), slug)
         self.assertEqual(pf.covers(SKI), "ski")
 
@@ -84,6 +93,7 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual(pf.family("ewc-usp-party-2028-11-07-dem"), "elections")
         self.assertEqual(pf.family("pvwc-usp-tx-2028-11-07-dem"), "states")
         self.assertEqual(pf.family("pvwc-uspp-sc-2028-01-22-dem-jonoss"), "elections")
+        self.assertEqual((pf.family(NYC), pf.family(RAIN)), ("weather", "weather"))
         self.assertEqual(pf.family("cbbc-duke-unc"), "other")
 
     def test_names(self):
@@ -105,15 +115,18 @@ class TestSlugs(unittest.TestCase):
                             ("pvwc-usp-pa-2028-11-07-rep", "Republican Party"),
                             ("ewc-usp-party-2028-11-07-dem", "Democratic Party")):
             self.assertEqual(pf.groups(slug, title), ["party:2028"])
-
+        # one evening's forecasts, whatever the city and the kind
+        self.assertEqual([pf.groups(s) for s in (NYC, RAIN)], [["weather:2026-12-31"]] * 2)
+        self.assertEqual([pf.size_kind(s) for s in (NYC, RAIN)], [pf.size_kind("cbbc-duke-unc")] * 2)
 
     def test_events_and_directions(self):
         self.assertEqual(pf.event_of(SKI), "skistc-vail-2027-01-15")
         self.assertEqual(pf.event_of("pvwc-usp-tx-2028-11-07-rep"), "KXPRESSTATE-TX-28")
         self.assertEqual(pf.event_of("cbbc-duke-unc"), "cbbc-duke-unc")
+        self.assertEqual((pf.event_of(NYC), pf.event_of(RAIN)), ("KXHIGHNY-26DEC31", "KXRAIN-26DEC31-SEA"))
         self.assertEqual([pf.exclusive(s) for s in (SKI, "cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct",
                                                     "rdc-usfed-fomc-2027-01-27-cut50", "ewc-usp-2028-11-07-jdvan",
-                                                    "pvwc-usp-tx-2028-11-07-dem")], [False, False, True, True, True])
+                                                    "pvwc-usp-tx-2028-11-07-dem", NYC)], [False, False, True, True, True, True])
         self.assertEqual([pf.direction(s) for s in (SKI, "pvwc-usp-tx-2028-11-07-rep",
                                                     "ewc-usp-party-2028-11-07-dem")], [1, -1, 1])
 
@@ -141,6 +154,27 @@ class TestClock(unittest.TestCase):
         self.assertIsNone(pf.standing_aside(SKI, thu))
         self.assertIsNone(pf.standing_aside("ewc-usp-party-2028-11-07-dem", thu + timedelta(hours=2)))
 
+    def test_weather_is_out_until_its_evening_and_from_its_first_minute(self):
+        at = lambda h, m=0, d=30: datetime(2026, 12, d, h, m, tzinfo=pf.ET)      # noqa: E731
+        la = "tc-temp-laxhigh-2026-12-31-gte70f"
+        self.assertEqual((pf.weather(NYC)[1], pf.weather(la)[1], pf.weather("raincli-rain-daily-2026-12-31-klax")[1]),
+                         (at(0, d=31), at(3, d=31), at(0, d=31)))                # rain: midnight Eastern in every city
+        for slug, now, why in ((NYC, at(16, 59), "six hours before"), (NYC, at(17), None), (NYC, at(23, 59), None),
+                               (NYC, at(0, d=31), "has begun"), (NYC, at(12, d=31), "has begun"),
+                               (la, at(19, 59), "six hours before"), (la, at(20), None), (la, at(2, 30, 31), None),
+                               (la, at(3, d=31), "has begun")):
+            got = pf.standing_aside(slug, now)
+            self.assertTrue(got is None if why is None else why in (got or ""), (slug, now, got))
+        with mock.patch.object(pf, "kalshi_closed", lambda now: True):
+            self.assertIn("closure", pf.standing_aside(la, at(22)))
+
+    def test_the_days_whose_weather_pays_now(self):
+        at = lambda h, m=0, d=30: datetime(2026, 12, d, h, m, tzinfo=pf.ET)      # noqa: E731
+        slugs = [NYC, RAIN, "tc-temp-laxhigh-2026-12-31-gte70f", "tc-temp-nychigh-2027-01-01-gte42lt43f", SKI]
+        ny, la = at(0, d=31), at(3, d=31)
+        self.assertEqual([pf.weather_paying(slugs, now) for now in (at(17, 59), at(18), at(21), at(23, 59), ny, la)],
+                         [frozenset(), {ny}, {ny, la}, {ny, la}, {la}, frozenset()])
+
 
 class TestTwins(unittest.TestCase):
     def test_the_book_has_to_be_tight_and_two_sided(self):
@@ -167,6 +201,27 @@ class TestTwins(unittest.TestCase):
         ge = kalshi("KXCPI-26DEC-B0.2", 0.4, 0.41, strike_type="greater_or_equal", floor_strike=0.2)
         self.assertIs(pf.find_twin(tw, "", [ge, up]), up)
         self.assertIsNone(pf.find_twin(tw, "", [ge]))
+
+    def test_a_temperature_is_the_same_whole_degrees(self):
+        temp = lambda k, kind, lo=None, hi=None: kalshi(k, 0.3, 0.32, strike_type=kind, floor_strike=lo, cap_strike=hi)   # noqa: E731
+        low, mid, high = temp("LOW", "less", hi=42), temp("MID", "between", 42, 43), temp("HIGH", "greater", lo=49)
+        ms = [low, mid, high, temp("ODD", "structured"), temp("BARE", "greater")]
+        for ends, want in (("lt42f", low), ("gte50f", high), ("gte49f", None), ("lt43f", None), ("gte43lt44f", None)):
+            tw = pf.twin_of("tc-temp-nychigh-2026-12-31-" + ends)
+            self.assertIs(pf.find_twin(tw, "", ms), want, ends)
+
+    def test_rain_is_one_read_and_an_event_for_each_city(self):
+        calls = []
+
+        def get(path, params):
+            calls.append(params["event_ticker"])
+            return {"markets": [kalshi("KXRAIN-26DEC31-SEA", 0.70, 0.72), kalshi("KXRAIN-26DEC31-MIA", 0.10, 0.11)]}
+        mia, ord_ = "raincli-rain-daily-2026-12-31-kmia", "raincli-rain-daily-2026-12-31-kord"
+        fairs, why = pf.twin_fairs(dict.fromkeys((RAIN, mia, ord_), ""), 1000.0, get)
+        self.assertEqual(calls, ["KXRAIN-26DEC31"])
+        self.assertEqual({s: (round(f.p, 3), f.event, f.slack) for s, f in fairs.items()},
+                         {RAIN: (0.71, "KXRAIN-26DEC31-SEA", 0.0), mia: (0.105, "KXRAIN-26DEC31-MIA", 0.0)})
+        self.assertEqual(list(why), [ord_])
 
     def test_one_read_per_event_and_a_failed_read_says_nothing(self):
         calls = []
@@ -802,6 +857,48 @@ class TestBoard(_Book):
             self.book.tick()
             self.book.tick()
         self.assertEqual([a[2] for a, _ in self.args], ["board", "match"])
+
+
+class TestWeather(_Book):
+    """Its hours and its switch, in the book."""
+    def setUp(self):
+        super().setUp()
+        self.reads = []
+        self.off_file = os.path.join(self.root, "weather_off.txt")
+        self.markets = [kalshi("KXHIGHNY-26DEC31-B42.5", 0.40, 0.42, strike_type="between", floor_strike=42, cap_strike=43)]
+        self.book = pf.FairBook(self.root, self.logs.append, spawn=None, weather_off_file=self.off_file,
+                                kalshi=lambda path, params: self.reads.append(params) or {"markets": self.markets})
+        self.aside = None
+        p = mock.patch.object(pf, "standing_aside", lambda slug, now: self.aside)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_switch(self):
+        self.book.set_markets({NYC: ""})
+        self.book.refresh_twins()
+        self.assertAlmostEqual(self.book.get(NYC).p, 0.41)
+        open(self.off_file, "w").close()
+        self.book.tick()
+        self.assertEqual((self.book.get(NYC), self.book.why(NYC)), (None, "daily weather is switched off"))
+        self.assertEqual((self.book.changes, self.logs), (1, ["daily weather is switched off"]))
+        n = len(self.reads)
+        self.book.refresh_twins()
+        self.assertEqual(len(self.reads), n)
+        os.remove(self.off_file)
+        self.book.tick()
+        self.book.refresh_twins()
+        self.assertAlmostEqual(self.book.get(NYC).p, 0.41)
+        self.assertEqual((self.book.changes, self.logs[-1]), (2, "daily weather is switched on"))
+
+    def test_the_switch_is_read_at_the_start_too(self):
+        open(self.off_file, "w").close()
+        self.assertTrue(pf.FairBook(self.root, self.logs.append, weather_off_file=self.off_file).weather_off)
+
+    def test_outside_its_hours_it_is_not_read(self):
+        self.aside = "pays only in the six hours before its day"
+        self.book.set_markets({NYC: ""})
+        self.book.refresh_twins()
+        self.assertEqual((self.reads, self.book.why(NYC)), ([], self.aside))
 
 
 class TestNewEvents(_Book):

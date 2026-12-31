@@ -43,6 +43,16 @@ class TestSweeps(_Base):
         self.assertEqual(self.out(VAIL, T + 3600), {"bid"})                   # the post-fill pause
         self.assertEqual(self.out(VAIL, T + 3661), set())
 
+    def test_weather_rests_an_hour_and_one_city_s_rain_is_its_own(self):
+        rain = "raincli-rain-daily-2026-12-31-"
+        self.r.on_fill(rain + "ksea", "bid", 50, 40 * C, True, T)
+        self.assertEqual((self.out(rain + "ksea", T + 3600), self.out(rain + "ksea", T + 3661)), ({"bid"}, set()))
+        self.assertEqual(self.out(rain + "kmia"), set())
+        temp = "tc-temp-nychigh-2026-12-31-"
+        self.r.on_fill(temp + "gte42lt43f", "ask", 50, 40 * C, True, T)
+        self.assertEqual(self.out(temp + "gte44lt45f"), {"bid", "ask"})       # one of them comes true
+        self.assertEqual(self.out(temp + "gte44lt45f", T + 601), set())
+
     def test_an_exclusive_event_loses_both_sides_elsewhere(self):
         self.r.on_fill(FED + "cut25", "bid", 50, 20 * C, True, T)
         self.assertEqual(self.out(FED + "cut25"), {"bid"})

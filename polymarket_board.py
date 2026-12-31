@@ -54,10 +54,10 @@ KINDS = {
 CATEGORIES = {"CUL": "Culture, other", "CLI": "Climate, other", "CRY": "Crypto, other", "MAC": "Economy, other", "POL": "Politics, other",
               "TECH": "Tech, other", "FIN": "Companies, other", "GEO": "World, other", "SCI": "Science"}
 _FAST = "its price moves by the second"
-_WEATHER = "daily weather: not looked at yet"
 OUT = {"kpic": "company numbers: not approved", "apdc": "one person knows first", "aaagaspc": "gas and diesel: decided against",
        **dict.fromkeys(("cpc", "cpceth", "cpcsol", "cpcxrp", "cpagsp", "cpausp", "cpngf", "cpwtif"), _FAST),
-       **dict.fromkeys(("tc", "windcli", "raincli", "snowcli"), _WEATHER)}
+       "tc": "no Kalshi market for that city", "windcli": "Kalshi has no market on a day's gusts",
+       "raincli": "not a day's rain", "snowcli": "Kalshi counts a trace of snow, Polymarket from 0.1 inch"}
 
 
 def listed(p: dict) -> bool:

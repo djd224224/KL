@@ -51,7 +51,7 @@ FILLS_SHOWN = 400
 CURVE_POINTS = 300
 MARK_LATE_S = 600.0         # a mark this much past its horizon is not that horizon's
 FAMILIES = {"ski": "Ski snowfall", "elections": "Elections", "states": "State winners", "macro": "Economy",
-            "auto": "New events", "other": "Other"}
+            "weather": "Daily weather", "auto": "New events", "other": "Other"}
 
 
 # ------------------------------------------------------------------ reading

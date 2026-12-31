@@ -196,6 +196,18 @@ class Ideas(Mail):
         self.assertIn("The whole cap keeps 1 market out: up to $1.20 a day modeled.", text)
         self.assertIn("Programs that end Sat Jan 3, 1:00 PM ET, unless renewed, pay for 1 market we quote: $3.00 a day modeled.", text)
 
+    def test_an_evening_s_pool_is_a_day_s_dollars(self):
+        rows = [program("ski_1", SKI, pool=100.0)] + [program("weather_daily_x", s, pool=75.0) for s in
+                ("tc-temp-nychigh-2099-01-02-gte42lt43f", "tc-temp-nychigh-2099-01-02-lt42f")]
+        at = E.pm.parse_ts("2099-01-02T02:00:00Z")
+        for r in rows[1:]:
+            r["timePeriods"][0]["period"], r["eventStartTime"] = "day_of", "2099-01-02T05:00:00Z"
+        for r in rows:
+            r["timePeriods"][0]["start"] = "2098-12-01T00:00:00Z"
+        with mock.patch.dict(os.environ, {"PMIMM_STATUS_DIR": self.root}):
+            got = E.daily_pools(rows, E.pm.Config.fair_test(), at)
+        self.assertEqual({p: (r["usd"], r["n"], r["covered"]) for p, r in got.items()}, {"ski_1": (100.0, 1, 1), "weather_daily_x": (75.0, 2, 2)})
+
     def test_a_program_is_new_once_and_the_first_run_only_learns_them(self):
         self.live()
         self.run_it(now=MORNING)

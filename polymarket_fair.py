@@ -21,8 +21,8 @@ Kalshi's books for six of the ski resorts are too wide for a fair, but we never 
 than Kalshi sells the same snow for, nor ask less than it buys it for (`snow_limits`).
 
 No fair, no quote. A fair also goes away on a clock: `standing_aside` (a data release from
-midnight ET of its day, a ski date's last days, an election's last week, Kalshi's weekly
-closure), snow falling now, a late gauge, a Kalshi price that just jumped, a stop
+midnight ET of its day, a ski date's last days, an election's last week, a weather day that
+has begun, Kalshi's weekly closure), snow falling now, a late gauge, a Kalshi price that just jumped, a stop
 (polymarket_risk.Stops), or a source that stopped refreshing (`max_age`).
 
 The bot asks one question, FairBook.get(slug); FairBook.why(slug) says what is missing.
@@ -70,6 +70,7 @@ TWIN_MIN_SIZE = 10.0     # ... with this many contracts on each touch
 JUMP = 0.03              # a Kalshi middle that moved this far from one read to the next ...
 JUMP_S = 80.0            # ... or within this long, however many reads that is ...
 JUMP_PAUSE_S = 300.0     # ... leaves its event without a fair this long: news is still landing
+WEATHER_H = 7.0          # daily weather is priced from this long before its day: it pays for the last six
 ELECTION_LAST_DAYS = 6   # an election market leaves this many days before its vote, as on Kalshi
 LIMIT_S = 5 * 60.0       # Kalshi's snowfall books are read this often ...
 LIMIT_MAX_AGE_S = 15 * 60.0        # ... and hold our ski quotes back this long
@@ -131,14 +132,27 @@ _CPI_SERIES = {("uscpi", "mom"): "KXCPI", ("uscpi", "yoy"): "KXCPIYOY",
                ("uscpicore", "mom"): "KXCPICORE", ("uscpicore", "yoy"): "KXCPICOREYOY"}
 _GDP_RE = re.compile(r"^gdpc-us-saa-q[1-4]-(\d{4})-(\d\d)-(\d\d)-gt(.+)$")
 _US_DATA_RE = re.compile(r"^(rdc-usfed|cpic-us|gdpc-us|nfpc-us|urc-us)")      # with those found by polymarket_match.py
+# Daily temperature: city and high/low -> Kalshi's series, and the hours its standard time is behind
+# UTC. Kalshi's number was the NWS daily report's, which Polymarket pays on, on 528 of 528 city-days
+# (11/01-12/30). Des Moines has no market there; daily wind and snow ask another question.
+_TEMP_RE = re.compile(r"^tc-temp-([a-z]+)-(\d{4}-\d\d-\d\d)-(?:gte(\d+))?(?:lt(\d+))?f$")
+_TEMPS = {"nychigh": ("KXHIGHNY", 5), "phlhigh": ("KXHIGHPHIL", 5), "atlhigh": ("KXHIGHTATL", 5),
+          "miahigh": ("KXHIGHMIA", 5), "mdwhigh": ("KXHIGHCHI", 6), "aushigh": ("KXHIGHAUS", 6),
+          "laxhigh": ("KXHIGHLAX", 8), "seahigh": ("KXHIGHTSEA", 8), "sfohigh": ("KXHIGHTSFO", 8),
+          "nyclow": ("KXLOWTNYC", 5), "mdwlow": ("KXLOWTCHI", 6), "auslow": ("KXLOWTAUS", 6)}
+# Daily rain: station -> Kalshi's city, at the same station; 0.01 inch or more on both, and the same
+# answer on 345 of 345 city-days. Polymarket starts every city's day at midnight Eastern.
+_RAIN_RE = re.compile(r"^raincli-rain-daily-(\d{4}-\d\d-\d\d)-([a-z]+)$")
+_RAINS = {"kdjt": "WPB", "klax": "LAX", "ksea": "SEA", "kaus": "AUS", "kdfw": "DAL", "ksfo": "SFO",
+          "kmia": "MIA", "khou": "HOU"}
 _JOBS_RE = re.compile(r"^nfpc-usnfp-sa-([a-z]+)-(\d{4})-(\d\d)-\d\d-gt(neg)?(\d+)(k?)$")
 
 
 @dataclass(frozen=True)
 class Twin:
     event: str           # Kalshi's event ticker
-    how: str             # "name" | "strike" | "ticker"
-    key: object          # None (use the title) | the strike | the market's ticker suffix
+    how: str             # "name" | "strike" | "ticker" | "bucket"
+    key: object          # None (use the title) | the strike | the market's ticker suffix | (from, to) degrees
 
 
 def _num(text: str) -> Optional[float]:
@@ -191,6 +205,30 @@ def twin_of(slug: str) -> Optional[Twin]:
     return Twin(p["event"], "ticker", p["ticker"][len(p["event"]) + 1:]) if p else _by_hand(slug)
 
 
+def weather(slug: str) -> Optional[Tuple[Twin, datetime]]:
+    """A daily temperature or rain market: Kalshi's, and when its day starts. Every market of
+    such an event answers, a strike Kalshi lacks too: it still takes its part of the pool."""
+    m, r = _TEMP_RE.match(slug), _RAIN_RE.match(slug)
+    if m and m[1] in _TEMPS and (m[3] or m[4]):
+        series, behind = _TEMPS[m[1]]
+        day, how, key = m[2], "bucket", tuple(int(x) if x else None for x in (m[3], m[4]))
+    elif r:
+        series, behind, day, how, key = "KXRAIN", 5, r[1], "ticker", _RAINS.get(r[2], r[2].upper())
+    else:
+        return None
+    try:
+        start = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(hours=behind)
+    except ValueError:
+        return None
+    return Twin(f"{series}-{start:%y%b%d}".upper(), how, key), start
+
+
+def weather_paying(slugs, now: datetime) -> frozenset:
+    """The starts of the days whose weather pays now."""
+    starts = {w[1] for w in map(weather, slugs) if w}
+    return frozenset(t for t in starts if timedelta(0) < t - now <= timedelta(hours=6))
+
+
 def _by_hand(slug: str) -> Optional[Twin]:
     """Checked by hand on 2026-12-28: same source, same release or office, strictly 'above'
     on both sides. 2028 states on 12-29: Polymarket pays the statewide vote, Kalshi the most
@@ -221,7 +259,8 @@ def _by_hand(slug: str) -> Optional[Twin]:
         ref = _ref_month(m[1], m[2], m[3])
         x = float(m[5]) * (1000.0 if m[6] else 1.0) * (-1.0 if m[4] else 1.0)
         return Twin(f"KXPAYROLLS-{ref}", "strike", x) if ref else None
-    return None
+    w = weather(slug)
+    return w[0] if w else None
 
 
 def covers(slug: str) -> Optional[str]:
@@ -240,6 +279,8 @@ def family(slug: str) -> str:
         return "macro"
     if _STATE_RE.match(slug):
         return "states"
+    if weather(slug):
+        return "weather"
     return "elections" if twin_of(slug) else "other"
 
 
@@ -260,11 +301,14 @@ def size_kind(slug: str) -> str:
 
 
 def event_of(slug: str) -> str:
-    """The event a market belongs to: the resort-date, or Kalshi's event."""
+    """The event a market belongs to: the resort-date, or Kalshi's event. Kalshi has a day's
+    rain in one event, but each city's is its own: rain in one is no news of another."""
     m = _SKI_RE.match(slug)
     if m:
         return f"skistc-{m[1]}-{m[2]}"
     tw = twin_of(slug)
+    if _RAIN_RE.match(slug):
+        return f"{tw.event}-{tw.key}"
     return tw.event if tw else slug
 
 
@@ -309,7 +353,7 @@ _REGION = {**dict.fromkeys(("killington", "loon", "mount-snow", "okemo", "stowe"
 def groups(slug: str, title: str = "") -> List[str]:
     """The bets this market shares with others, as 'kind:which' (Config.group_caps limits
     the dollars in each): one storm, one resort, one person, one data release, one
-    national swing between the parties."""
+    evening's forecasts, one national swing between the parties."""
     m = _SKI_RE.match(slug)
     if m:
         return [f"resort:{m[1]}", f"region:{_REGION.get(m[1], 'other')}"]
@@ -319,6 +363,8 @@ def groups(slug: str, title: str = "") -> List[str]:
     if fam == "macro":
         d = _DATE_RE.search(slug)
         return [f"release:{d[1] if d else slug}"]
+    if fam == "weather":
+        return [f"weather:{_DATE_RE.search(slug)[1]}"]
     if fam == "states" or _PARTY_RE.match(slug):
         return ["party:2028"]            # both sides of it: Democratic up is Republican down
     if fam == "elections":
@@ -343,7 +389,12 @@ def standing_aside(slug: str, now: datetime) -> Optional[str]:
     p = _PAIRS.get(slug)
     if p:
         return p.get("off") or mm.dark_now(p["dark"], today) or ("Kalshi's weekly closure" if kalshi_closed(now) else None)
-    d = _DATE_RE.search(slug)
+    w = weather(slug)
+    if w and now >= w[1]:
+        return "its day has begun"
+    if w and w[1] - now > timedelta(hours=WEATHER_H):
+        return "pays only in the six hours before its day"
+    d = _DATE_RE.search(slug) if not w else None
     if d and today >= date.fromisoformat(d[1]):
         return "its release or vote is today" if today.isoformat() == d[1] else "its date has passed"
     if d and family(slug) != "macro" and (date.fromisoformat(d[1]) - today).days <= ELECTION_LAST_DAYS:
@@ -384,6 +435,14 @@ def touch(yes: Dict[float, float], no: Dict[float, float]) -> dict:
             "yes_bid_size_fp": yes.get(y, 0.0), "yes_ask_size_fp": no.get(n, 0.0)}
 
 
+def _bucket(m: dict) -> Optional[tuple]:
+    """A Kalshi temperature market in the words of Polymarket's slugs (from, to), whole degrees:
+    "above 49" is from 50, "below 42" is to 42, and "42 to 43" has both its numbers in it on both."""
+    low, high = m.get("floor_strike"), m.get("cap_strike")
+    return {"between": (low, high), "greater": (None if low is None else low + 1, None),
+            "less": (None, high)}.get(m.get("strike_type"))
+
+
 def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
     """The one market in Kalshi's event that matches; two matches are no match."""
     if twin.how == "ticker":
@@ -391,6 +450,8 @@ def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
     elif twin.how == "strike":
         hits = [m for m in markets if m.get("strike_type") == "greater" and m.get("floor_strike") is not None
                 and abs(_f(m["floor_strike"]) - float(twin.key)) < 1e-6]
+    elif twin.how == "bucket":
+        hits = [m for m in markets if _bucket(m) == twin.key]
     else:
         want = norm_name(title)
         hits = [m for m in markets if want and norm_name(m.get("yes_sub_title") or "") == want]
@@ -463,7 +524,7 @@ def twin_fairs(titles: Dict[str, str], now_ts: float,
             if m is None:
                 why[slug] = f"no match in {tw.event}"
                 continue
-            fair, reason = _twin_fair(slug, tw.event, m, now_ts)
+            fair, reason = _twin_fair(slug, event_of(slug), m, now_ts)
             if fair:
                 fairs[slug] = fair
             else:
@@ -642,9 +703,10 @@ class FairBook:
 
     def __init__(self, root: str, log: Callable[[str], None] = print,
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
-                 stops=None, off_file: str = ""):
+                 stops=None, off_file: str = "", weather_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
+        self.weather_off_file = weather_off_file       # ... and this one: no daily weather
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -683,6 +745,7 @@ class FairBook:
         self._board_proc = None
         self._board_started = 0.0
         self.new_off = bool(off_file) and os.path.exists(off_file)
+        self.weather_off = bool(weather_off_file) and os.path.exists(weather_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -707,7 +770,8 @@ class FairBook:
     def _to_read(self, slugs) -> List[str]:
         at = datetime.now(timezone.utc)
         return [s for s in slugs if covers(s) == "twin"
-                and not (s in _PAIRS and (self.new_off or standing_aside(s, at)))]
+                and not (s in _PAIRS and (self.new_off or standing_aside(s, at)))
+                and not (weather(s) and (self.weather_off or standing_aside(s, at)))]
 
     def refresh_twins(self) -> None:
         """One pass over Kalshi's books."""
@@ -817,6 +881,11 @@ class FairBook:
             self.new_off = off
             self.changes += 1
             self.log(f"new events are switched {'off' if off else 'on'}")
+        off = bool(self.weather_off_file) and os.path.exists(self.weather_off_file)
+        if off != self.weather_off:
+            self.weather_off = off
+            self.changes += 1
+            self.log(f"daily weather is switched {'off' if off else 'on'}")
         self.load_pairs()
         self._tick_match(now)
         self._tick_board(now, quoted)
@@ -979,6 +1048,8 @@ class FairBook:
             return None, "no source"
         if self.new_off and slug in _PAIRS:
             return None, "new events are switched off"
+        if self.weather_off and weather(slug):
+            return None, "daily weather is switched off"
         aside = standing_aside(slug, now)
         if aside:
             return None, aside

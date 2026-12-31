@@ -258,6 +258,7 @@ class Config:
     # The fair test (2026-12-28). The defaults are the October bot's behavior.
     name: str = ""                 # a run of its own: status_root/<name>/{paper,live}
     fair_gate: bool = False        # quote only what polymarket_fair.py can price
+    day_of_programs: str = ""      # regex on programId: its day_of pools are quoted too, whatever `periods` says
     sizes: Dict[str, float] = field(default_factory=dict)   # contracts a side by pf.size_kind; not there = `levels`
     night_hours: Tuple[int, int] = (0, 0)   # ET, from and to: when a market may rest and hold more than that ...
     night_times: Tuple[int, int] = (1, 1)   # ... up to this many times it; on a Saturday the second
@@ -331,7 +332,10 @@ class Config:
         # Jack 2026-12-30: "Apply the kalshi overnight size up too": the launcher's
         # IMM_HOUR_SIZE_MULT_NEXT and incentive_mm.SAT_QUIET_HOUR_MULT
         c.night_hours, c.night_times = (0, 9), (3, 4)
-        c.max_markets = c.max_per_event = 300        # the dollars do the limiting
+        # Jack 2026-12-30: "Quote daily weather too". It pays until its day starts, and no game is
+        # among them: no stand-down before that
+        c.day_of_programs, c.standdown_min = "^weather_daily_", 0.0
+        c.max_markets = c.max_per_event = 600        # the dollars do the limiting
         c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
@@ -670,6 +674,11 @@ class Candidate:
         return sum(s.rate_s for s in self.slices)
 
     @property
+    def pay_s(self) -> float:
+        """How much of a day it pays: a day_of pool's six hours, else all of it."""
+        return 21600.0 if all(s.period == "day_of" for s in self.slices) else 86400.0
+
+    @property
     def stop(self) -> Optional[datetime]:
         stops = [s.stop for s in self.slices if s.stop]
         return min(stops) if stops else None
@@ -679,6 +688,7 @@ def build_universe(programs: List[dict], cfg: Config, now: datetime,
                    group: Callable[[str], str] = event_key) -> Dict[str, Candidate]:
     inc = re.compile(cfg.include_programs) if cfg.include_programs else None
     exc = re.compile(cfg.exclude_programs) if cfg.exclude_programs else None
+    day_of = re.compile(cfg.day_of_programs) if cfg.day_of_programs else None
     entries = []
     for prog in programs:
         if prog.get("instrumentState", "INSTRUMENT_STATE_OPEN") != "INSTRUMENT_STATE_OPEN":
@@ -692,7 +702,7 @@ def build_universe(programs: List[dict], cfg: Config, now: datetime,
             period = tp.get("period") or ""
             pid = tp.get("programId") or ""
             if (tp.get("programType") != "liquidityProgram" or tp.get("status") != "active"
-                    or period not in cfg.periods
+                    or not (period in cfg.periods or (day_of and period == "day_of" and day_of.search(pid)))
                     or (period in ("daily_event", "daily") and cat in cfg.daily_exclude_categories)
                     or (inc and not inc.search(pid)) or (exc and exc.search(pid))):
                 continue
@@ -1092,8 +1102,9 @@ class PolymarketIMM:
         self.fairs = fairs or (pf.FairBook(
             os.path.join(self.dir, "fair"), log,
             stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json")),
-            off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt")) if cfg.fair_gate else None)
-        self._ranked_on = (0, 1)       # the fairs' `changes` and the overnight step of the current picks
+            off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt"),
+            weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt")) if cfg.fair_gate else None)
+        self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0
         self._row: Dict[str, List[float]] = {}     # market -> [row start, $ accrued, seconds]
@@ -1518,7 +1529,7 @@ class PolymarketIMM:
                 if self.risk and cand.slug in held:      # no room to add, but it is still worked off
                     chosen[cand.slug] = Selected(cand, info, rate, 0.0, reduce_only=True)
                 elif self.risk and len(skipped) < SKIPPED_KEPT:
-                    skipped.append({"slug": cand.slug, "est_day": round(rate * 86400, 2), "reserve": round(reserve, 2),
+                    skipped.append({"slug": cand.slug, "est_day": round(rate * cand.pay_s, 2), "reserve": round(reserve, 2),
                                     "why": full[0] if full else "budget" if used + reserve > fill * budget else "event"})
                 continue
             per_group.update(dict.fromkeys(shared, counted))
@@ -1532,7 +1543,7 @@ class PolymarketIMM:
             "universe": len(universe), "books": len(books), "scored": len(scored),
             "budget": round(budget, 2), "secs": round(time.time() - t0, 1),
             "chosen": [{"slug": s.cand.slug, "programs": [x.program_id for x in s.cand.slices],
-                        "est_day": round(s.est_rate_s * 86400, 2), "reserve": round(s.reserve, 2),
+                        "est_day": round(s.est_rate_s * s.cand.pay_s, 2), "reserve": round(s.reserve, 2),
                         **({"times": s.times} if s.times > 1 else {})}
                        for s in chosen.values()], **({"skipped": skipped} if self.risk else {})}
         return universe, chosen, summary
@@ -1541,10 +1552,11 @@ class PolymarketIMM:
                  room: float, per_group: Counter, fill: float) -> None:
         """Overnight: a second, third ... day's size where the limits have room for it, the best
         next dollar first. Every pick already has its first: no market pays for another's third.
-        A bigger order has to fit the shared bets' limits when it fills whole."""
+        A bigger order has to fit the shared bets' limits when it fills whole. Not for weather:
+        its hours are the evening's, also where they run past midnight here."""
         def step(sel: Selected) -> Optional[tuple]:
             times, slug = sel.times + 1, sel.cand.slug
-            if times > night or sel.reduce_only:
+            if times > night or sel.reduce_only or pf.family(slug) == "weather":
                 return None
             quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times)
             reserve, more = added_dollars(quotes, self._pos(slug)), rate - sel.est_rate_s
@@ -1588,7 +1600,7 @@ class PolymarketIMM:
         self._sink("selection", summary)
         log(f"universe {summary['universe']} in-window markets, {summary['books']} books, "
             f"{summary['scored']} viable, selected {len(chosen)} "
-            f"(est ${sum(s.est_rate_s for s in chosen.values()) * 86400:.2f}/day, "
+            f"(est ${sum(s.est_rate_s * s.cand.pay_s for s in chosen.values()):.2f}/day, "
             f"budget ${summary['budget']:.0f}) in {summary['secs']:.0f}s")
 
     def maybe_refresh(self, now_dt: datetime) -> None:
@@ -1603,8 +1615,9 @@ class PolymarketIMM:
             return
         now = time.time()
         # a new ski pass or new events re-rank at once: they change which markets have a fair;
-        # so do the hours in which more may rest, when they start and end
-        changes = (self.fairs.changes if self.fairs else 0, self.cfg.night(now_dt))
+        # so do the hours in which more may rest, and those of a day's weather, when they start and end
+        changes = (self.fairs.changes if self.fairs else 0, self.cfg.night(now_dt),
+                   pf.weather_paying(self.fairs.titles, now_dt) if self.fairs else frozenset())
         if (now - self.universe_ts < self.cfg.universe_s and changes == self._ranked_on) or \
                 (self._refresher is not None and self._refresher.is_alive()):
             return
@@ -2425,7 +2438,7 @@ class PolymarketIMM:
             self.watch_risk()
             self.cancel_held()
             self.use, self.group_use = self.measure()
-        est_total, placed = 0.0, 0
+        placed = 0
         for slug, sel in list(self.selected.items()):
             stop = sel.cand.stop
             if stop is not None and now_dt >= stop:
@@ -2528,7 +2541,6 @@ class PolymarketIMM:
                 fam = pf.family(slug)
                 self.fam_accrued[fam] = self.fam_accrued.get(fam, 0.0) + rate * dt
                 self.slug_accrued[slug] = self.slug_accrued.get(slug, 0.0) + rate * dt
-                est_total += rate
             else:
                 rate = 0.0
             self.est_rates[slug] = rate
@@ -2541,7 +2553,7 @@ class PolymarketIMM:
                 "bid_depth": round(est.bid_depth, 2), "ask_depth": round(est.ask_depth, 2),
                 "share_bid": round(est.bid, 5), "share_ask": round(est.ask, 5),
                 "pays": [est.bid_pays, est.ask_pays], "resting": len(resting),
-                "est_day": round(rate * 86400, 3),
+                "est_day": round(rate * 86400, 3),       # the pace now: polymarket_imm_eval.py adds it up
                 "pos": self._pos(slug)})
         for slug in {o.slug for o in self.orders.values()} - set(self.selected):
             self.cancel_market(slug, "not selected")
@@ -2551,7 +2563,7 @@ class PolymarketIMM:
             log(f"took over {self.kept} orders of the last run")
         if self.cycles % 6 == 1:
             log(f"cycle {self.cycles}: {len(self.selected)} mkts, {len(self.orders)} orders, "
-                f"est ${est_total * 86400:.2f}/day, accrued ${self.accrued:.4f}, "
+                f"est ${self._est_day():.2f}/day, accrued ${self.accrued:.4f}, "
                 f"equity {self.equity if self.equity is None else round(self.equity, 2)}")
         if self.cfg.keep_state and time.time() - self._state_ts >= 60:
             if self.fairs:
@@ -2565,6 +2577,10 @@ class PolymarketIMM:
         return {s: {side: self._own(s, side) for side in ("bid", "ask")}
                 for s in {o.slug for o in list(self.orders.values())}}
 
+    def _est_day(self) -> float:
+        """What a day of the quotes resting now would pay, dollars."""
+        return sum(self.est_rates.get(s, 0.0) * sel.cand.pay_s for s, sel in self.selected.items())
+
     def write_status(self) -> None:
         status = {
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2574,9 +2590,9 @@ class PolymarketIMM:
             "halted_until": self.halted_until or None, "tif": self.tif,
             "last_pass": self.pass_ts, "closed": self.closed,       # updated_at moves when a pass fails too
             "est_rewards_total": round(self.accrued, 4), "est_rewards_today": round(self.accrued_day, 4),
-            "est_rate_day": round(sum(self.est_rates.get(s, 0) for s in self.selected) * 86400, 3),
+            "est_rate_day": round(self._est_day(), 3),
             "markets": [{"slug": s, "programs": [x.program_id for x in sel.cand.slices],
-                         "est_day": round(self.est_rates.get(s, 0) * 86400, 3),
+                         "est_day": round(self.est_rates.get(s, 0) * sel.cand.pay_s, 3),
                          "stop": sel.cand.stop.isoformat() if sel.cand.stop else None}
                         for s, sel in self.selected.items()],
             "orders": [{"id": o.order_id, "slug": o.slug, "side": o.side,
@@ -2800,12 +2816,12 @@ def fair_scan(bot: PolymarketIMM, now: datetime, top: int) -> None:
     for sel in chosen.values():
         row = by_fam.setdefault(pf.family(sel.cand.slug), [0, 0.0, 0.0])
         row[0] += 1
-        row[1] += sel.est_rate_s * 86400
+        row[1] += sel.est_rate_s * sel.cand.pay_s
         row[2] += sel.reserve
     for sel in sorted(chosen.values(), key=lambda x: -x.est_rate_s)[:top]:
         fair = bot.fairs.get(sel.cand.slug)
         print(f"{sel.cand.slug[:52]:52} pool/{sel.cand.slices[0].group_n:<3} fair "
-              f"{fair.p if fair else float('nan'):.3f}  est ${sel.est_rate_s * 86400:6.2f}/day  ${sel.reserve:5.0f}")
+              f"{fair.p if fair else float('nan'):.3f}  est ${sel.est_rate_s * sel.cand.pay_s:6.2f}/day  ${sel.reserve:5.0f}")
     for fam, (n, est, reserve) in sorted(by_fam.items()):
         print(f"{fam:10} {n:3} markets  est ${est:7.2f}/day  ${reserve:6.0f} reserved")
     print("Modelled, before trading losses, at today's books.")
@@ -2842,7 +2858,7 @@ def _preflight(cfg: Config) -> int:
     print(f"positions {len(bot.positions)}; open orders from earlier runs {len(stale)}")
     universe, chosen, summary = bot.compute_selection(datetime.now(timezone.utc))
     print(f"universe {summary['universe']}, {summary['books']} books, {summary['scored']} viable, "
-          f"{len(chosen)} chosen (est ${sum(s.est_rate_s for s in chosen.values()) * 86400:.2f}/day "
+          f"{len(chosen)} chosen (est ${sum(s.est_rate_s * s.cand.pay_s for s in chosen.values()):.2f}/day "
           f"before adverse selection)\n")
     ok = bad = 0
     reserve = 0.0
@@ -2882,7 +2898,7 @@ def earnings(days: int) -> None:
 
 
 # with the ski pass's 4, under the exchange's limit per address (25/s); a pass over
-# max_markets books has to fit in poll_s (300 in 20 s)
+# poll_s times this many books come from REST while the stream is down (300; more make that pass longer)
 FAIR_TEST_RPS = 15
 
 

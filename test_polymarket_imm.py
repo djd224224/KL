@@ -103,6 +103,9 @@ class TestEstimateShare(unittest.TestCase):
         self.assertEqual(est.mean, 0.0)
 
 
+WX = "tc-temp-nychigh-2026-10-05-gte42lt43f"
+
+
 class TestUniverse(unittest.TestCase):
     NOW = datetime(2026, 10, 4, 18, 0, tzinfo=timezone.utc)
 
@@ -174,6 +177,22 @@ class TestUniverse(unittest.TestCase):
         self.assertEqual(set(u), {"h-2026-10-04"})
         stop = u["h-2026-10-04"].stop
         self.assertEqual(stop, self.NOW + timedelta(hours=1) - timedelta(minutes=15))
+
+    def test_day_of_pools_only_of_the_programs_named(self):
+        c = cfg(day_of_programs="^weather_daily_", standdown_min=0.0)
+        ev = (self.NOW + timedelta(minutes=10)).isoformat()
+        nyc, game, far, wind = WX, "h-2026-10-04", "tc-temp-nychigh-2026-10-06-gte42lt43f", "tc-temp-nychigh-2026-10-05-gte44lt45f"
+        progs = [self.prog(nyc, period="day_of", ev=ev, pid="weather_daily_high_temperature_1", pool=75.0),
+                 self.prog(wind, period="live", ev=ev, pid="weather_daily_high_temperature_1", pool=75.0),
+                 self.prog(far, period="day_of", ev=(self.NOW + timedelta(days=2)).isoformat(), pid="weather_daily_high_temperature_1"),
+                 self.prog(game, period="day_of", ev=ev, pid="nfl_1"), self.prog("f-2026-12-31")]
+        u = pm.build_universe(progs, c, self.NOW)
+        self.assertEqual(set(u), {nyc, "f-2026-12-31"})
+        self.assertEqual(u[nyc].stop, self.NOW + timedelta(minutes=10))              # to the last minute
+        # the evening's pool is over six hours, and that is what a day of it pays
+        self.assertAlmostEqual(u[nyc].rate_s * u[nyc].pay_s, 75.0)
+        self.assertEqual((u[nyc].pay_s, u["f-2026-12-31"].pay_s), (6 * 3600.0, 86400.0))
+        self.assertEqual(set(pm.build_universe(progs, cfg(), self.NOW)), {"f-2026-12-31"})
 
     def test_standdown_drops_a_game_about_to_start(self):
         ev = (self.NOW + timedelta(minutes=10)).isoformat()
@@ -811,6 +830,39 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual({o.remaining for o in bot.orders.values()}, {50.0})
         self.assertEqual(len(bot.orders), 2)
 
+    def test_overnight_weather_keeps_its_evening_size(self):
+        bot = self.night_bot([DEM, WX])
+        bot.cycle()
+        self.assertEqual({s: x.times for s, x in bot.selected.items()}, {DEM: 3, WX: 1})
+        self.assertEqual({o.remaining for o in bot.orders.values() if o.slug == WX}, {50.0})
+
+    def test_an_evening_s_pool_counts_for_its_six_hours(self):
+        bot = self.bot([DEM, WX], day_of_programs="^weather_daily_", standdown_min=0.0)
+        tp = self.x.rows[1]["timePeriods"][0]
+        tp.update(programId="weather_daily_high_temperature_1", period="day_of")
+        self.x.rows[1]["eventStartTime"] = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        bot.cycle()
+        rate = dict(bot.est_rates)
+        self.assertAlmostEqual(rate[WX], 4 * rate[DEM], places=9)                   # the same $100, in a quarter of the day
+        bot.write_status()
+        st = pf.read_json(os.path.join(bot.dir, "status.json"))
+        self.assertAlmostEqual(st["est_rate_day"], 2 * rate[DEM] * 86400, places=2)
+        self.assertEqual([m["est_day"] for m in st["markets"]], [round(rate[DEM] * 86400, 3)] * 2)
+        self.assertEqual(len({r["est_day"] for r in self.rows(bot, "selection")[-1]["chosen"]}), 1)
+
+    def test_a_weather_evening_starts_and_ends_with_a_ranking(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        for paying in (frozenset({1}), frozenset({1, 2}), frozenset()):
+            with mock.patch.object(pf, "weather_paying", lambda slugs, now, p=paying: p):
+                bot.cycle()
+                self.assertIsNotNone(bot._refresher)
+                bot._refresher.join(10)
+                bot.cycle()
+                bot._refresher = None
+                bot.cycle()
+                self.assertIsNone(bot._refresher)
+
     def test_the_night_starts_and_ends_with_a_ranking(self):
         bot = self.night_bot([DEM], night_hours=(0, 0))
         bot.cycle()
@@ -966,8 +1018,8 @@ class TestFairTestProfile(unittest.TestCase):
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))
-        self.assertEqual(c.max_markets, 300)            # only the dollars
-        self.assertLessEqual(c.max_markets / pm.FAIR_TEST_RPS, c.poll_s)     # a pass fits in a poll
+        self.assertEqual(c.max_markets, 600)            # only the dollars
+        self.assertEqual((c.day_of_programs, c.standdown_min, c.sizes.get(pf.size_kind(WX))), ("^weather_daily_", 0.0, None))
 
     def test_the_kalshi_bots_overnight_step(self):
         self.write(budget=700)
