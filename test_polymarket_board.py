@@ -81,14 +81,21 @@ class Rules(unittest.TestCase):
     def test_the_reason_nothing_is_quoted(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, True)
-        pf.write_json(os.path.join(root, "pairs.json"), {"looked": [SHIP, "aimc-x-2099-01-31", "rotc-y", "fin-z"], "rows": [
+        pf.write_json(os.path.join(root, "pairs.json"), {"looked": ["snapc-w", "tac-x-2099-01-31", "ccrc-y", "fin-z"], "rows": [
             {"question": "A", "date": "2099-01-31", "why": "Kalshi has it for another date"}, {"question": "Y", "date": "", "why": ""},
             {"question": "Z", "date": None, "why": "category Companies"}]})
         why = pb.reasons(root, {DEM: "Kalshi: wide book"})
-        self.assertEqual([why(s, q) for s, q in ((DEM, ""), ("ewc-usp-party-2028-11-07-rep", ""), (KPI, ""), ("aimc-x-2099-01-31", "A"), ("rotc-y", "Y"),
-                                                 ("fin-z", "Z"), (SHIP, "Ships"), ("new-one", "New"))],
-                         ["Kalshi: wide book", "", "company numbers: not approved", "Kalshi has it for another date", "Kalshi does not list this one",
+        self.assertEqual([why(s, q) for s, q in ((DEM, ""), ("ewc-usp-party-2028-11-07-rep", ""), (KPI, ""), ("tac-x-2099-01-31", "A"), ("ccrc-y", "Y"),
+                                                 ("fin-z", "Z"), ("snapc-w", "W"), ("new-one", "New"))],
+                         ["Kalshi: wide book", "", "company numbers: off, as on Kalshi", "Kalshi has it for another date", "Kalshi does not list this one",
                           "Kalshi files it under Companies: not quoted", "no match on Kalshi", "not looked at yet"])
+
+    def test_a_kind_is_quoted_by_its_rule_or_has_the_rule_that_keeps_it_out(self):
+        self.assertEqual([p for p in pb.OUT if pf.po.family(p + "-x-2099-01-31")], [])
+        why = pb.reasons(tempfile.gettempdir(), {SHIP: "one-sided or wide book"})
+        self.assertEqual(why(SHIP, "Ships"), "one-sided or wide book")                    # the bot's own word
+        for slug, word in (("apdc-x", "knows first"), ("cranc-x", "knows first"), ("cpc-btc", "by the second"), ("pic-x", "impeachment"), ("rotc-x", "only with a fair")):
+            self.assertIn(word, why(slug, "q"))
 
 
 class Pass(unittest.TestCase):
@@ -120,7 +127,7 @@ class Pass(unittest.TestCase):
         # 50 a side beside 200 at the touch: 20% of each half of a pool of 50
         self.assertAlmostEqual(m[KPI]["est"], 10.0, places=2)
         self.assertAlmostEqual(m[KPI]["usd"], 50 * 0.58, places=2)
-        self.assertEqual((m[KPI]["why"], m[KPI]["cat"], m[KPI]["ends"]), ("company numbers: not approved", "FIN", None))
+        self.assertEqual((m[KPI]["why"], m[KPI]["cat"], m[KPI]["ends"]), ("company numbers: off, as on Kalshi", "FIN", None))
         self.assertEqual(m[SHIP]["ends"], int((self.now + timedelta(days=1)).timestamp()))
         self.assertNotIn("est", m[DEM])                                                  # quoted: the bot knows
         self.assertNotIn(DEM, self.x.read)

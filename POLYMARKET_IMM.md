@@ -15,15 +15,16 @@ The runs so far:
 - **October 2026 pilot (live, 10/04 to 10/18).** Joined whatever touch it found, with no
   opinion of its own. The credits came in well under the model, and the fills cost about as
   much as they paid. It ended without a clean stop: its last status still listed resting orders.
-- **The fair test (paper 2026-12-28/29, live from 2026-12-29).** Quotes only where something
-  outside Polymarket is watching the market: Kalshi's book, or a weather forecast. See "The fair
-  test" and "Live" below.
+- **The fair test (paper 2026-12-28/29, live from 2026-12-29).** Quotes where something
+  outside Polymarket is watching the market (Kalshi's book, or a weather forecast) and, since
+  2026-12-31, the kinds Kalshi's bot quotes without a fair too. See "The fair test" and "Live" below.
 
 | File | What |
 |---|---|
 | `polymarket_us_client.py` | Signed REST client (Ed25519). Reads go to the signed host: the public gateway is Cloudflare-throttled (429 after ~5 requests). |
 | `polymarket_imm.py` | The bot: universe, scoring, selection, quoting, paper fills, risk, logs. |
 | `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
+| `polymarket_own.py` | Which kinds are quoted on Polymarket's own price, when they are out, and that price. |
 | `polymarket_noaa.py` | Values for the daily weather Kalshi lists no same bet on (Des Moines, gusts, snow), from NOAA's hourly forecast. |
 | `polymarket_match.py` | Finds new events by itself: which Polymarket reward markets ask a question Kalshi lists too. |
 | `polymarket_board.py` | For the page: the reward markets the bot does not quote and why, the new ones and the coming ones. Places nothing. |
@@ -33,7 +34,7 @@ The runs so far:
 | `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop, passes a limit, or a stream is down 30 minutes. |
 | `polymarket_daily.py` | One email a day at 7:15am ET on how the live bot did yesterday. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
-| `test_polymarket_{imm,fair,noaa,match,board,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
+| `test_polymarket_{imm,fair,own,noaa,match,board,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
 | `restart_polymarket.ps1` | One restart of the live bot with its orders left resting. Says how long nobody watched them. |
@@ -141,7 +142,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 
 ## The fair test
 
-`--fair-test` is the same bot with one more rule: **no fair value, no quote.**
+`--fair-test` is the same bot with one more rule: **no fair value, no quote.** For the kinds Kalshi's bot quotes without a fair, the fair is Polymarket's own slow middle (see "Markets on Polymarket's own price").
 
 **Where a fair comes from** (`polymarket_fair.py`):
 - **ski**: season snowfall by resort and date, priced by `resort_snow_fair.py` (gauge history, forecast, the last wet hour). A child process writes a pass every 20 minutes. **Its level is Polymarket's own middle** at the first dry read, followed over about a day; gauge reports and the forecast move it from there. It catches weather, not a book that was wrong from the start, and it has no fill record yet (Kalshi's resort markets never filled us). No fair while it snows or rains there and for an hour after, when the morning gauge report is late, or in the last 3 days before the date.
@@ -160,7 +161,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
     | a full best price | 78,612 | 0.962 | 0.5c away, over 3c in 4.0% |
     | a thin one, read deeper | 48,841 | 0.986 (0.000 to 0.048 more, by day) | 1.2c away, over 3c in 7.7% |
 
-    Levels of 5, 20 or 50 contracts scored the same (0.985 to 0.990), and so did 15 other cities (0.943 against 0.951). The lows have 40 evenings of last summer in other cities (108 books, 0.825 against 0.827), so theirs is a thin check. Rain has no such archive and stays at the best price. **To turn it off:** an empty file `weather_deeper_off.txt` in `run-logs\polymarket-immair-test\`; it works at the next pass, no restart.
+    Levels of 5, 20 or 50 contracts scored the same (0.985 to 0.990), and so did 15 other cities (0.943 against 0.951). The lows have 40 evenings of last summer in other cities (108 books, 0.825 against 0.827), so theirs is a thin check. Rain has no such archive and stays at the best price. **To turn it off:** an empty file `weather_deeper_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
   - *What Kalshi has no same bet for* (Jack 2026-12-30: "Build fairs for all of them") has a fair of our own. Each was scored on days it had not seen, by its mean squared miss x 10,000 a market (less is better):
 
     | | Fair | Its score | To compare |
@@ -181,6 +182,25 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 - A ranking picks for half an hour, so a fair that is missing for a moment does not cost a market its place: where Kalshi's book is too wide or thin, its price just jumped, or it is closed for the week, the ranking goes by the last fair, up to 30 minutes old (`FairBook.lately`; the two hours of the closure not counted). Nothing is quoted until the fair is back.
 
+**Markets on Polymarket's own price** (Jack 2026-12-31: "Why aren't these quoting? Quote based on same philosophy that kalshi would quote something"; `polymarket_own.py`). Kalshi's bot does not quote whatever pays. Without a fair, a kind has to pass two tests there: nobody decides the answer alone, and takers cannot see it coming (no live feed prices it, and the bot is out before it is published). The same tests here:
+
+| Quoted | Out |
+|---|---|
+| Ship traffic (`stsc-`) | the last two days of its period (UTC), as Jack ruled for Kalshi's strait markets on 2026-11-08; the markets without a week keep a date of their own on Kalshi and get the same two days here |
+| Central banks and the Fed's rate without a match on Kalshi (`rdc-`, `cbpac-`, `rvcus-`, `rvcusd-`) | from the day before a decision; the days come from the reward list's own names, and a bank without a known day is not quoted |
+| Elections without a match on Kalshi | from 6 days before the vote; running mates always |
+| U.S. births (`gfrc-`), hottest years (`trc-`), union members (`unmbc-`), a state ban on vaccine mandates (`lawec-anyst-vaxmandban-`) | from 1 April after its year; from 1 December of its year; 15 January to 1 March; on its date |
+
+What stays out has its rule in `polymarket_board.OUT`, and the page shows it: one person, company or office decides (out of a job, presidential runs, AI releases, halftime songs, pandemic), a price that moves by the second (coins, metals, oil and gas), or a kind that is off on Kalshi too (company numbers, gas and diesel, AI rankings, impeachment). A new kind of market is never taken by itself: it needs a line in `polymarket_own.py`.
+
+- **The price** is Polymarket's own middle, followed over a day (`OwnBook`; 3c band). A book that jumps leaves it behind and the market is not quoted until the two meet. It catches a jump, not a book that is wrong. A market is followed for 25 minutes before its first quote, over a book 10c wide or less.
+- **It also stands in** for a ski market whose model has no number (no gauge report yet, no first anchor), but never while it snows or rains there, for an hour after, or without a weather report; and for a vote or a central bank whose Kalshi book is one-sided, over 3c wide or thin, inside what Kalshi's book still says. Not within 30 minutes of a fair from Kalshi: a book that just went wide may be news.
+- **Tested**, this code on 15.4 hours of saved books (12/29 to 12/31), 50 a side, half an hour or more between two reads, a fill counted when the market traded at or through our price: ski $108 of modelled pay and $21 lost on 53 fills, ships $13 and $4 on 10, the rest $6 and $5 on 10. The replay did not know the weather, so it quoted ski in the snow too. Of 30 pairs of speed and band, a middle followed over 2 hours lost twice as much on ski ($39), 6 to 24 hours came out alike ($96 to $101 after losses), and the band made no difference that can be told from chance: nothing jumped far. One short stretch: a first look, not a proof.
+- **Its limits:** 50 a side for every kind, no overnight size-up, 61 minutes out on the side of a fill, one dollar cap for everything on one strait (`region`), and all limits of the rest.
+- **Reading them:** a ranking reads the books of those that paid at their last look, and of up to 200 others; one with nothing to rest is read again after two hours.
+- `source` is `book` in `status.json`, "own" on the page, `fair_from` in the fills.
+- **To turn it off:** an empty file `book_fairs_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
+
 **New events, by themselves** (Jack 2026-12-30: "Add new events automatically that fit our quoting"; `polymarket_match.py`). The twins above are rules written by hand for one kind of event each. For every other reward market a child process (`polymarket_fair.py match`) looks every 2 hours, or 30 minutes after a new market shows up, whether Kalshi lists the same question. What fits is quoted at the next ranking, with the same sizes, 3c band, dollar caps and stops as the rest. All of this has to hold:
 - **The same question:** the two titles say the same words once spelling and filler are out ("Oscar Winner: Best Actor" and "Oscar for Best Actor?"). One telling word over (nominee, first round, average, global, exact) and it is another question. Exactly one event on each side fits.
 - **The same date:** a year and month both name agree, and at least one is named by both. A data release may come up to 62 days after the month it is about.
@@ -195,7 +215,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 - To keep one event out: the start its slugs share, in `market_stop.json` in the same folder (`{"tickers": {"oscw-2027-03-14-actor": {"until": "2027-03-15T00:00:00Z", "why": "..."}}}`; without an `until` it does nothing).
 
 **What the fair does:**
-- The book's middle must sit within 4c (ski, NOAA) or 3c (twin) of the fair, or nobody quotes it.
+- The book's middle must sit within 4c (ski, NOAA) or 3c (twin, Polymarket's own) of the fair, or nobody quotes it.
 - A bid never sits above the fair and an ask never below it, state winners excepted (1c, above). A side may step one tick back to respect that; further back, it is left out.
 - October's last-trade anchor is off: the fair is the better outside opinion.
 
@@ -214,7 +234,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 | Order groups, event sweep breaker | 20 contracts or a whole order taken on one side of an event in a pass: that side of the event is out 10, then 30, then 60 minutes |
 | Correlated-group breaker | two events of one region, release or party swept the same way |
 | Candidate breaker, name unwind | a full lot on a person; net short past half the person cap = no more asks until flat |
-| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather, politics and new events; half size against a move |
+| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather, politics, new events and on Polymarket's own price; half size against a move |
 | Tape burst, toxic fills, bait stop | 100+ contracts traded in an event in a pass; two markets picked off in an hour; an order bought out alone at a price only we held |
 | Loss halts | the day's, and one per family |
 | Hand stops, news pauses, election week | Kalshi's own files are read, so a stop there stops the same market here; `market_stop.json` in the run folder adds to them |
@@ -254,7 +274,7 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 **The page** (Jack 2026-12-29: "Build an IMM dashboard for Polymarket that's the same as the kalshi and have it on Tailscale too"): `pm_dashboard.py` writes it every 5 minutes (task "KL polymarket dashboard") from the bot's own files, with the Kalshi page's own styles, charts and tables. `imm_dashboard_serve.py` serves it to the tailnet at `/pm_dashboard.html`, beside the Kalshi one.
 
 **Its section "Unquoted, new and upcoming"** (Jack 2026-12-30: "Make sure Polymarket dashboard has a section that shows unquoted markets, new markets, upcoming markets"; `polymarket_board.py`). Each time the bot reads the reward list, every half hour, a child process (`polymarket_fair.py board`) looks at every paying market outside sport:
-- **Unquoted**, by kind and by event, with the reason: the bot's own word where it has a rule for the market, else what the matcher made of it, or that the kind was decided against or never looked at. The dollars are what 50 a side at the best prices would be paid **by the model, before any loss on fills and with no outside price**: they say where to look, not what to quote.
+- **Unquoted**, by kind and by event, with the reason: the bot's own word where it has a rule for the market, else what the matcher made of it, or that the kind was decided against or never looked at. The dollars are what 50 a side at the best prices would be paid **by the model, before any loss on fills and with no outside price**: they say where to look, not what to quote. A kind that stays out shows the rule that keeps it out (`OUT`).
 - **New**: rewards first seen in the last 7 days (before the first pass: listed by Polymarket). **Upcoming**: a reward period announced and not begun. **Ending**: rewards that stop within 3 days with none listed after them.
 - A pass reads up to 500 books at 2 requests a second, never beside the ski or the matching pass; the rest keep their last answer until their turn. Files in the run's `fair\` folder: `board_in.json`, `board.json`, `board_seen.json` (since when), `board.log`.
 - `board_<day>.jsonl` there keeps the books that would pay 10c a day or more, and all of the company numbers (`kpic-`). **Kept on purpose, nothing deletes them**: what quotes there would have lost can only be measured on them, and Jack asked about company numbers ("Any other markets worth quoting eg company KPIs?"). They are not quoted.

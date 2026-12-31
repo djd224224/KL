@@ -103,7 +103,7 @@ class TestSlugs(unittest.TestCase):
                 self.assertEqual(pf.covers(slug), "noaa" if how == "noaa" else "twin")
 
     def test_shapes_without_a_checked_twin_are_not_covered(self):
-        for slug in ("rvcus-fedfnds-ondt-2027", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-ann-2026-gt2pt0",
+        for slug in ("kpic-tsla-dlvs-2026-q4-gt400k", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-ann-2026-gt2pt0",
                      "tc-temp-nychigh-2026-12-29-gt40", "tc-temp-nychigh-2026-12-29-f", "tc-temp-nychigh-2026-02-30-gte40f",
                      "tc-temp-dsmlow-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-kjfk-2026-12-31-gte30",
                      "windcli-wind-daily-klga-2026-12-31-30", "snowcli-snow-daily-2026-12-31-kden", "snowcli-snow-newyearseve-knyc",
@@ -563,7 +563,8 @@ class TestSki(unittest.TestCase):
 
     def test_wet_late_and_failed_resorts_stay_out(self):
         ago = lambda m: (MON - timedelta(minutes=m)).isoformat()
-        for st, why in [(None, "no reading"), ({"error": "x", "why": "no gauge"}, "no gauge"),
+        for st, why in [(None, "no reading"), ({"error": "x", "why": "no gauge", "wet": False}, "no gauge"),
+                        ({"error": "x", "wet": True}, "now"), ({"error": "x"}, "no weather"),
                         ({"wet": None}, "no weather"), ({"wet": True}, "now"),
                         ({"wet": False, "last_wet_at": ago(30)}, "last hour"),
                         ({"wet": False, "last_wet_at": "soon"}, "unreadable"),
@@ -895,7 +896,7 @@ class TestFairBook(_Book):
         def jumps(*reads):
             self.book._mids, self.book._jump, self.logs[:] = {}, {}, []
             for t, p in reads:
-                self.book._take({slug: pf.Fair(p, 0.03, "twin", "E", t, 0.0, "T")}, {}, t)
+                self.book._take({slug: pf.Fair(p, 0.03, "twin", "E", t, 0.0, "T")}, {}, t, {})
             return len(self.logs), self.book._jump.get("E")
         self.assertEqual(jumps((1000, 0.50), (1020, 0.51), (1040, 0.52), (1060, 0.53)), (1, 1060 + pf.JUMP_PAUSE_S))
         self.assertEqual(jumps((1000, 0.50), (1020, 0.52), (1040, 0.51), (1060, 0.52)), (0, None))
@@ -986,6 +987,174 @@ class TestFairBook(_Book):
         self.book.set_markets({"rdc-usfed-fomc-2099-01-27-nochng": ""})
         self.book.tick()
         self.assertEqual(self.procs, [])
+
+
+class TestOwnPrice(_Book):
+    """Polymarket's own middle: where nothing outside prices a market, and where the model or
+    Kalshi's book has no number for the moment."""
+    SHIP, DEM = "stsc-hormuz-week-2027-01-10-gte20lt40", "ewc-usp-party-2028-11-07-dem"
+
+    def setUp(self):
+        super().setUp()
+        self.t0 = self.noon.timestamp()
+        self.book.book_off_file = os.path.join(self.root, "book_fairs_off.txt")
+        closed = mock.patch.object(pf, "kalshi_closed", return_value=False)
+        closed.start()
+        self.addCleanup(closed.stop)
+
+    def at(self, minutes=0.0):
+        return datetime.fromtimestamp(self.t0 + minutes * 60, timezone.utc)
+
+    def saw(self, slug, *minutes, bid=0.40, ask=0.43):
+        for m in minutes:
+            self.book.saw(slug, [(round(bid * pm.PIPS), 90.0)], [(round(ask * pm.PIPS), 90.0)], self.t0 + m * 60)
+
+    def kalshi_says(self, minutes, bid, ask, size=500):
+        """One read of Kalshi's market on DEM, at that minute."""
+        with mock.patch.object(pf.time, "time", return_value=self.t0 + minutes * 60):
+            self.markets[:] = [kalshi("KXPRESPARTY-2028-D", bid, ask, size)]
+            self.book.refresh_twins()
+
+    def ski_says(self, minutes, **st):
+        """One pass of the model, at that minute, on a resort it has no number for."""
+        out, path = pf.ski_out({"wet": False, **st}, self.at(minutes)), os.path.join(self.root, "ski.json")
+        pf.write_json(path, {"generated_at": self.at(minutes).isoformat(), "markets": {}, "out": {f"skistc-vail-{self.day}": out}})
+        self.book.load_ski()
+        self.book._ski_mtime = self.t0 + minutes * 60
+        return out
+
+    def test_a_market_nothing_outside_prices(self):
+        ship = self.SHIP
+        self.assertEqual((pf.covers(ship), pf.family(ship), pf.event_of(ship), pf.exclusive(ship), pf.direction(ship), pf.groups(ship)),
+                         ("book", "ships", "stsc-hormuz-week-2027-01-10", False, 1, ["region:hormuz"]))
+        self.assertEqual((pf.family("ussewc-mn-2027-11-02-dem"), pf.groups("ussewc-mn-2027-11-02-dem", "Democratic Party")), ("elections", []))
+        self.assertEqual(pf.groups("enwc-uspgov-nom-rep-ms-2027-08-03-annlee", "Ann Lee"), ["person:ann lee"])
+        self.book.set_markets({ship: ""})
+        self.assertEqual((self.book.follows(ship, self.at()), self.book.why(ship, self.at())), (True, "its own price is not read yet"))
+        self.saw(ship, 0)
+        self.assertIsNone(self.book.lately(ship, self.at()))                              # too young to quote ...
+        self.assertAlmostEqual(self.book.lately(ship, self.at(), young=True).p, 0.415)    # ... but it can be ranked
+        self.saw(ship, 30)
+        f = self.book.get(ship, self.at(30))
+        self.assertEqual((round(f.p, 4), f.band, f.source, f.event, f.max_bid, f.min_ask), (0.415, 0.03, "book", "stsc-hormuz-week-2027-01-10", None, None))
+        self.assertEqual(self.book.why(ship, datetime(2027, 1, 9, 12, tzinfo=timezone.utc)), "ships are counted live, its last two days")
+        self.assertFalse(self.book.follows(ship, datetime(2027, 1, 9, 12, tzinfo=timezone.utc)))
+
+    def test_what_stays_out_stays_out(self):
+        for slug in ("kpic-nvda-q4rev-2027-03-01-gt1", "cpc-btc-100k-01-31-2027", "apdc-x-2027-01-31"):
+            self.saw(slug, 0, 30)
+            self.assertEqual((self.book.follows(slug, self.at(30)), self.book.why(slug, self.at(30))), (False, "no source"))
+        self.assertEqual(self.book.own.rows, {})
+
+    def test_a_market_kalshi_starts_to_list_goes_over_to_its_price(self):
+        slug = "rdc-boc-2027-03-03-cut25"
+        self.assertEqual(pf.covers(slug), "book")
+        pf.use_pairs({slug: pair("KXCADRATE-27MAR-C25", cat="Economics", bets=[], dark=[])}, {})
+        self.assertEqual((pf.covers(slug), pf.family(slug)), ("twin", "auto"))
+
+    def test_a_resort_without_a_number_goes_by_its_own_price(self):
+        self.book.set_markets({self.ski: ""})
+        self.saw(self.ski, 0, 30)
+        self.assertEqual(self.book.why(self.ski, self.at(30)), "no model value")          # the model has not spoken
+        for st in ({"error": "x", "why": "no anchor yet"}, {"stale_cli": True}):
+            why = self.ski_says(30, **st)
+            f = self.book.get(self.ski, self.at(30))
+            self.assertEqual((why in pf.SKI_HOLDS, f.source, round(f.p, 4), f.band, f.event), (False, "book", 0.415, 0.03, f"skistc-vail-{self.day}"))
+        for read, want in ((0, (None, None)), (20, (0.41, 0.39))):                        # Kalshi's snow prices hold for it, while fresh
+            self.book._limits[self.ski] = (self.t0 + read * 60, (0.41, 0.39))
+            f = self.book.get(self.ski, self.at(30))
+            self.assertEqual((f.max_bid, f.min_ask), want)
+        self.saw(self.ski, 85)
+        self.assertIsNone(self.book.get(self.ski, self.at(30 + pf.SKI_MAX_AGE_S / 60 + 1)))         # the model stopped: nobody watches the weather
+
+    def test_no_price_of_a_resort_in_the_snow(self):
+        self.book.set_markets({self.ski: ""})
+        self.saw(self.ski, 0, 30)
+        for st in ({"wet": True}, {"wet": None}, {"wet": True, "error": "x"}, {"error": "x", "wet": None},
+                   {"last_wet_at": self.at(0).isoformat()}, {"last_wet_at": "soon"}):
+            why = self.ski_says(30, **st)
+            self.assertIn(why, pf.SKI_HOLDS)
+            self.assertEqual((self.book.get(self.ski, self.at(30)), self.book.why(self.ski, self.at(30)), self.book.follows(self.ski, self.at(30))),
+                             (None, why, False))
+
+    def test_a_vote_whose_kalshi_book_is_no_price_stays_inside_it(self):
+        self.book.set_markets({self.DEM: ""})
+        self.saw(self.DEM, 0)
+        for m, bid, ask, size, max_bid, min_ask in ((30, 0.38, 0.46, 500, 0.46, 0.38), (31, 0.41, 0.42, 5, 0.42, 0.41), (32, 0, 0.44, 500, 0.44, None)):
+            self.saw(self.DEM, m)
+            self.kalshi_says(m, bid, ask, size)
+            f = self.book.get(self.DEM, self.at(m))
+            self.assertEqual((f.source, round(f.p, 4), f.max_bid, f.min_ask, f.ticker), ("book", 0.415, max_bid, min_ask, "KXPRESPARTY-2028-D"))
+        self.assertIsNone(self.book.get(self.DEM, self.at(32 + pf.TWIN_MAX_AGE_S / 60 + 1)))        # Kalshi's word is old
+        self.kalshi_says(33, 0.41, 0.42)
+        self.assertEqual(self.book.get(self.DEM, self.at(33)).source, "twin")             # and its price comes first
+
+    def test_not_right_after_kalshis_price_went_away(self):
+        self.book.set_markets({self.DEM: ""})
+        self.saw(self.DEM, 0, 29, 31)
+        self.kalshi_says(0, 0.41, 0.42)
+        for m in (1, 29):
+            self.kalshi_says(m, 0.30, 0.42)
+            self.assertEqual((self.book.get(self.DEM, self.at(m)), self.book.why(self.DEM, self.at(m)), self.book.follows(self.DEM, self.at(m))), (None, pf.WIDE, False))
+        self.kalshi_says(31, 0.30, 0.42)
+        self.assertEqual(self.book.get(self.DEM, self.at(31)).source, "book")
+        self.book._jump["KXPRESPARTY-2028"] = self.t0 + 32 * 60
+        self.assertEqual(self.book.why(self.DEM, self.at(31)), pf.JUMPED)
+        self.book._jump.clear()
+        self.book.stops = mock.Mock(why=lambda slug, ticker, now: ticker)                 # a stop on Kalshi's market holds here
+        self.assertEqual(self.book.why(self.DEM, self.at(31)), "KXPRESPARTY-2028-D")
+        self.book.stops = None
+        pf.kalshi_closed.return_value = True
+        self.assertEqual(self.book.why(self.DEM, self.at(31)), pf.CLOSED)
+
+    def test_which_of_kalshis_markets_may(self):
+        for slug, want in ((self.DEM, True), ("pvwc-usp-tx-2028-11-07-dem", True), ("rdc-usfed-fomc-2027-03-17-cut25", True),
+                           ("enwc-uspres-nom-dem-2028-jonoss", True), ("cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct", False), (NYC, False), (RAIN, False)):
+            self.assertEqual(pf._follows_twin(slug), want, slug)
+            self.saw(slug, 0)
+            self.assertEqual(slug in self.book.own.rows, want, slug)
+        mate = "enwc-usp-vp-nom-dem-2028-jonoss"
+        pf.use_pairs({mate: pair("KXVPRESNOMD-28-JO", cat="Elections"), ANN: pair(cat="Entertainment"), BO: pair(cat="Elections")}, {})
+        self.assertEqual([pf._follows_twin(s) for s in (mate, ANN, BO)], [False, False, True])
+
+    def test_a_pass_reads_kalshis_prices_of_what_it_quotes_so(self):
+        def get(path, params):
+            return {"orderbooks": [order_book(m) for m in self.markets]} if "orderbooks" in path else {"markets": self.markets}
+        self.book.set_markets({self.DEM: ""})
+        self.kalshi_says(0, 0.38, 0.46)
+        self.assertEqual(self.book._ticker[self.DEM], "KXPRESPARTY-2028-D")
+        self.book._kalshi = get
+        for m, bid, ask, near, twin in ((1, 0.39, 0.45, {self.DEM: (self.t0 + 60, (0.45, 0.39, "KXPRESPARTY-2028-D"))}, False), (2, 0.41, 0.42, {}, True)):
+            self.markets[:] = [kalshi("KXPRESPARTY-2028-D", bid, ask)]
+            with mock.patch.object(pf.time, "time", return_value=self.t0 + m * 60):
+                self.book.refresh_quoted([self.DEM])
+            self.assertEqual((self.book._near, self.DEM in self.book._twin), (near, twin))
+
+    def test_the_switch(self):
+        self.book.set_markets({self.SHIP: ""})
+        self.saw(self.SHIP, 0, 30)
+        off, now = "markets on Polymarket's own price are switched off", self.at(30)
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.book_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((self.book.get(self.SHIP, now), self.book.follows(self.SHIP, now), self.book.why(self.SHIP, now)), (None, False, off))
+            self.assertIn(off, self.logs)
+            changes = self.book.changes
+            os.remove(self.book.book_off_file)
+            self.book.tick()
+            self.assertEqual((self.book.get(self.SHIP, now).source, self.book.changes), ("book", changes + 1))
+
+    def test_the_next_run_has_the_same_price(self):
+        self.book.set_markets({self.SHIP: ""})
+        now = time.time()
+        for s in (now - 1800, now):
+            self.book.saw(self.SHIP, [(4000, 90.0)], [(4300, 90.0)], s)
+        again = pf.FairBook(self.root, self.logs.append, kalshi=self.book._kalshi, spawn=None)
+        again.load(json.loads(json.dumps(self.book.dump())))
+        self.assertEqual((len(again.own.rows), again.own.dump()), (1, self.book.own.dump()))
+        was = {k: v for k, v in self.book.dump().items() if k != "own"}                   # a file from before this price
+        again.load(json.loads(json.dumps(was)))
+        self.assertEqual(again.own.rows, {})
 
 
 class TestBoard(_Book):

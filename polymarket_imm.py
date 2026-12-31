@@ -92,6 +92,7 @@ PENDING_GRACE_S = 5.0         # a fresh order may not show in /orders/open yet
 UNREAD_MAX = 3                # passes a market's orders rest without a readable book
 RANK_FILL = 0.98              # a ranking fills this much of a limit: prices move before the next one
 SKIPPED_KEPT = 40             # markets a full limit kept out, written with each ranking
+FOLLOW_BOOKS = 200            # markets on Polymarket's own price a ranking reads beside those worth following
 # ... live only
 GAP_S = 600.0                 # the exchange's position may differ from our fills this long
 GAP_HALT_S = 4 * 3600.0
@@ -1105,7 +1106,8 @@ class PolymarketIMM:
             off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt"),
             weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt"),
             models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt"),
-            deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt")) if cfg.fair_gate else None)
+            deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt"),
+            book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt")) if cfg.fair_gate else None)
         self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0
@@ -1442,14 +1444,19 @@ class PolymarketIMM:
     def evaluate(self, cand: Candidate, info: MarketInfo, md: dict, at: Optional[float] = None,
                  times: int = 1, ranking: bool = False) -> Tuple[List[Quote], float, ShareEst]:
         """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
-        the share estimate. A `ranking` goes by the last fair where it is missing for the moment."""
+        the share estimate. A `ranking` goes by the last fair where it is missing for the moment.
+        On Polymarket's own price a market rests the plain size, day and night."""
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
-        quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels_for(cand.slug),
+        fair, levels = None, self.cfg.levels_for(cand.slug)
+        if self.cfg.fair_gate:
+            fair = self.fairs.lately(cand.slug, young=True) if ranking else self.fairs.get(cand.slug)
+            if fair and fair.source == "book":
+                levels, times = self.cfg.levels, 1
+        quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
-                              (self.fairs.lately if ranking else self.fairs.get)(cand.slug) if self.cfg.fair_gate else None,
-                              self.half.get(cand.slug, frozenset()), times)
+                              fair, self.half.get(cand.slug, frozenset()), times)
         qb = {q.price: q.size for q in quotes if q.side == "bid"}
         qa = {q.price: q.size for q in quotes if q.side == "ask"}
         rate = 0.0
@@ -1460,17 +1467,29 @@ class PolymarketIMM:
             rate += s.rate_s * e.mean
         return quotes, rate, est
 
+    def _to_follow(self, cands: List[Candidate]) -> Dict[str, Candidate]:
+        """Of the markets on Polymarket's own price, whose books this ranking reads: all worth
+        following, then FOLLOW_BOOKS of those never read (the best paid first) and those whose
+        last look is the longest ago."""
+        now = time.time()
+        due = [(at, -c.rate_s, c.slug, c) for c in cands for at in [self.fairs.own.due(c.slug, now)] if at is not None]
+        live = [d for d in due if d[0] < 0]
+        return {d[2]: d[3] for d in live + heapq.nsmallest(FOLLOW_BOOKS, (d for d in due if d[0] >= 0), key=lambda d: d[:3])}
+
     def compute_selection(self, now: datetime) -> Tuple[Dict[str, Candidate], Dict[str, Selected], dict]:
         """Programs -> books -> ranked picks. Reads the bot's state but writes
         none of it, so it can run on the refresh thread while the loop quotes."""
         t0 = time.time()
-        programs = self.read_programs()
+        programs, follow = self.read_programs(), {}
         if self.cfg.fair_gate:
             if self.learn_markets(sorted({p["marketSlug"] for p in programs if pf.covers(p["marketSlug"])})) or not self._priced:
                 self.fairs.refresh()             # a ranking needs the new markets' Kalshi prices now
                 self._priced = True
             universe = {s: c for s, c in build_universe(programs, self.cfg, now, self.pool_key).items() if pf.covers(s)}
-            ranked = [c for c in universe.values() if self.fairs.lately(c.slug)]
+            fairs = {s: self.fairs.lately(s) for s in universe}
+            ranked = [c for s, c in universe.items() if fairs[s] and fairs[s].source != "book"]
+            follow = self._to_follow([c for s, c in universe.items()
+                                      if (fairs[s].source == "book" if fairs[s] else self.fairs.follows(s))])
         else:
             universe = build_universe(programs, self.cfg, now)
             ranked = list(universe.values())
@@ -1479,7 +1498,7 @@ class PolymarketIMM:
         held = {s for s, p in list(self.ledger.items()) if abs(p.pos) > 1e-9}
         # a hold that ends well before the next ranking does not cost a market its place
         at = time.time() + self.cfg.universe_s / 2 if self.risk else None
-        pool = {c.slug: c for c in ranked[:self.cfg.candidate_books]}
+        pool = {**{c.slug: c for c in ranked[:self.cfg.candidate_books]}, **follow}
         pool.update({s: universe[s] for s in keep | held if s in universe})
         books = self.fetch_books(list(pool))
         scored = []
@@ -1487,19 +1506,24 @@ class PolymarketIMM:
             cand = pool[slug]
             if md.get("state") not in (None, "MARKET_STATE_OPEN"):
                 continue
+            if self.cfg.fair_gate:
+                self.fairs.saw(slug, *self.others(slug, md), time.time())
             b_, o_ = parse_book(md)
             last_ = book_stats(md)[1]
             if self._off_anchor(real_mark(b_, o_, self.cfg.min_join), book_mark(b_, o_), last_) or \
                     self.market_halt.get(slug, 0) > time.time():
                 continue
             quotes, rate, est = self.evaluate(cand, info, md, at, ranking=True)
-            if not quotes:
+            horizon = 86400.0 if cand.stop is None else (cand.stop - now).total_seconds()
+            pays = bool(quotes) and rate * min(horizon, 86400.0) >= self.cfg.min_period_income
+            if slug in follow:
+                self.fairs.own.found(slug, pays, time.time())
+            if not quotes or not (pays or slug in held):
                 continue
+            if self.cfg.fair_gate and not self.fairs.lately(slug):
+                continue                         # its own price is followed for too short a time
             reserve = added_dollars(quotes, self.ledger.get(slug, Position()).pos) if self.risk \
                 else reserve_dollars(quotes)
-            horizon = 86400.0 if cand.stop is None else (cand.stop - now).total_seconds()
-            if rate * min(horizon, 86400.0) < self.cfg.min_period_income and slug not in held:
-                continue
             # inventory first, so the reducing side keeps working it off (paper 10/4:
             # a capped long got deselected and just sat); then IMM-style stickiness
             bonus = 100.0 if slug in held else 1.15 if slug in keep else 1.0
@@ -1808,7 +1832,7 @@ class PolymarketIMM:
             more["rebate"] = rebate
         fair = self.fairs.get(slug) if self.fairs else None
         if fair:
-            more["fair"] = round(fair.p, 4)
+            more.update(fair=round(fair.p, 4), fair_from=fair.source)
         self._sink("fills", {"slug": slug, "side": side, "qty": qty, "price": px / PIPS,
                              "source": source, **more})
         log(f"FILL {slug} {side} {qty:g} @ {px / PIPS:.4f} ({source})")
@@ -2459,6 +2483,8 @@ class PolymarketIMM:
                 continue
             last_px = book_stats(md)[1]
             ext_b, ext_o = self.others(slug, md)
+            if self.cfg.fair_gate:
+                self.fairs.saw(slug, ext_b, ext_o, now)
             # two marks: real (dust ignored) values positions and checks the anchor;
             # raw (plain touch) feeds the swing breaker -- on a hollow book the real
             # mark leaps whenever dust near the touch comes and goes (live 10/4:
