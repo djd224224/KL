@@ -8,7 +8,7 @@ import os
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -638,7 +638,10 @@ class _Fairs:
     def saw(self, slug, bids, offers, now):
         self.books.append(slug)
 
-    def set_markets(self, titles):
+    def aside(self, slug):
+        return None
+
+    def set_markets(self, titles, questions=None):
         self.titles = dict(titles)
 
     def refresh(self):
@@ -746,7 +749,7 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual({o.slug for o in bot.orders.values()}, {DEM, REP})      # at the first pass that has it
 
     def test_the_board_gets_every_market_outside_sport(self):
-        kpi, game, over = "kpic-nvda-q4rev-2099-03-01-gt1", "cbbc-duke-unc", "cpc-btc-1h"
+        kpi, game, over = "kpic-googl-fy27capexg-2099-03-01-above-275b", "cbbc-duke-unc", "cpc-btc-1h"
         bot = self.bot([DEM, kpi, game, over], {DEM: 0.41})
         for r in self.x.rows:
             r["category"] = {kpi: "FIN", game: "SPR", over: ""}.get(r["marketSlug"], "POL")
@@ -873,11 +876,11 @@ class TestFairRun(unittest.TestCase):
         return sorted(picks), sorted(self.x.reads)
 
     def test_a_market_on_its_own_price_is_followed_before_it_is_quoted(self):
-        ship, kpi, wide = "stsc-suez-week-2099-01-10-gt40", "kpic-nvda-q4rev-2099-03-01-gt1", "stsc-suez-week-2099-01-10-gt50"
+        ship, kpi, wide = "stsc-suez-week-2099-01-10-gt40", "kpic-googl-fy27capexg-2099-03-01-above-275b", "stsc-suez-week-2099-01-10-gt50"
         bot = self.own_bot([ship, kpi, wide])
         self.x.books[wide] = book(30, 45)
         bot.cycle()
-        self.assertEqual((dict(bot.selected), bot.orders, sorted(self.x.reads)), ({}, {}, [ship, wide]))       # company numbers are not read
+        self.assertEqual((dict(bot.selected), bot.orders, sorted(self.x.reads)), ({}, {}, [ship, wide]))       # guidance is not read
         self.assertEqual((list(bot.fairs.own.rows), list(bot.fairs.own.dull)), ([ship], [wide]))
         self.assertEqual(self.rank(bot), ([], [ship]))            # half an hour on: the wide book is left alone for two
         bot.fairs.own.rows[ship][1] -= 1800
@@ -905,6 +908,28 @@ class TestFairRun(unittest.TestCase):
         self.assertEqual({o.slug for o in bot.orders.values()}, {ski, dem})
         bot.book_fill(dem, "bid", 5.0, 40 * C, "test")
         self.assertEqual([(r["fair"], r["fair_from"]) for r in self.rows(bot, "fills") if r["slug"] == dem], [(0.41, "book")])
+
+    def test_who_runs_in_2028_rests_only_an_ask(self):
+        run, by = "cranc-uspres28-12-31-2098-marrub", "cranc-uspres28-marrub-2099-03-31"
+        bot = self.own_bot([run, by])
+        self.followed(bot, run, by)
+        bot.cycle()
+        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(run, "ask"), (by, "bid"), (by, "ask")})
+
+    def test_a_night_market_is_read_before_its_hours_and_rests_in_them(self):
+        eps, wide = "kpic-nvda-q4eps-2099-02-24-above-2pt1", "kpic-nvda-q4eps-2099-02-24-above-2pt5"
+        bot = self.own_bot([eps, wide])
+        self.x.books[wide] = book(30, 45)
+        hours = lambda h: mock.patch.multiple(pm.pf.po, NIGHTS_UNTIL=date(2099, 1, 1), NIGHT_END_H=h)       # noqa: E731
+        with hours(0), mock.patch.object(pm.pf.po, "FOLLOW_AHEAD", timedelta(0)):      # by day
+            self.assertEqual(self.rank(bot), ([], []))
+        with hours(0), mock.patch.object(bot.fairs, "follows", return_value=True):     # the hour before
+            self.assertEqual(self.rank(bot), ([], [eps, wide]))
+            self.assertEqual((list(bot.fairs.own.rows), bot.fairs.own.dull), ([eps], {}))        # not quoted yet says nothing about its pay
+        bot.fairs.own.rows[eps][1] -= 1800
+        with hours(24):
+            self.assertEqual(self.rank(bot), ([eps], [eps, wide]))
+            self.assertEqual(list(bot.fairs.own.dull), [wide])
 
     def test_a_ranking_reads_so_many_markets_on_their_own_price(self):
         ships = [f"stsc-suez-week-2099-01-10-gt{n}" for n in (10, 20, 30, 40, 50)]

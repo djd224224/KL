@@ -474,8 +474,8 @@ def check_credit_staleness(alerter, state: dict, now: str) -> None:
 # crypto fleets sat out the end of September on a dry shard 2. Two triggers,
 # per shard:
 #   * LOW: a shard that has ever held cash is under its floor
-#     (IMM_SHARD_CASH_FLOORS "shard:dollars,...", default shard 0 $1,000;
-#     any other shard IMM_SHARD_CASH_FLOOR_OTHER, $100);
+#     (IMM_SHARD_CASH_FLOORS "shard:dollars,...", default shard 0 $5,000,
+#     the mirror's $1,000; any other shard IMM_SHARD_CASH_FLOOR_OTHER, $100);
 #   * REFUSED: at least IMM_SHARD_REFUSAL_MIN orders in the IMM orders log
 #     refused for cash since the last run. This catches a shard that was
 #     never funded, which LOW cannot.
@@ -484,6 +484,18 @@ def check_credit_staleness(alerter, state: dict, now: str) -> None:
 # Read-only: it never moves money; the transfer command in the email is
 # Jack's to run. balance_breakdown is ACCOUNT-WIDE, so a subaccount's cash
 # counts on its shard (the sniper's $300 sits on shard 0).
+# SHARD 0 AT $5,000 (Jack 2026-12-31: "Yes", to raising the main shard's alert
+# from $1,000). At $1,000 it came after the bot was already short: one market's
+# orders may add $2,500 (MARKET_USD_CAP) and one order takes at most 90% of its
+# shard's free cash (SHARD_CASH_FIT), so under $2,778 the usual market is cut;
+# on 11/30 bids were refused for 5.7 h with ~$3,000 there. $5,000 is a warning
+# ahead of that, not a level that funds every order: the after-events FX and
+# Treasury strikes may ask $5,000-8,000 each. The measure is the cash itself.
+# Collateral Kalshi has handed back early is spendable and is not netted out:
+# the payouts it was advanced against cover it. The mirror keeps $1,000: its
+# account was planned with about $5k on shard 0 (MIRROR_RUNBOOK.md).
+SHARD_FLOORS_DEFAULT = "0:5000"
+SHARD_FLOORS_DEFAULT_MIRROR = "0:1000"
 SHARD_NAMES = {0: "default: the IMM's main book, KXHIGH",
                1: "combos",
                2: "crypto + commodities: the crypto bots",
@@ -522,9 +534,11 @@ def shard_retired(spec: str = None) -> set:
 
 
 def shard_floors(spec: str = None) -> dict:
-    """{shard: floor $} from IMM_SHARD_CASH_FLOORS ("0:1000,3:200")."""
+    """{shard: floor $} from IMM_SHARD_CASH_FLOORS ("0:5000,3:200")."""
     if spec is None:
-        spec = os.environ.get("IMM_SHARD_CASH_FLOORS", "0:1000")
+        spec = os.environ.get("IMM_SHARD_CASH_FLOORS",
+                              SHARD_FLOORS_DEFAULT if INSTANCE == imm_sibling.PRIMARY
+                              else SHARD_FLOORS_DEFAULT_MIRROR)
     out = {}
     for part in spec.split(","):
         k, _, v = part.partition(":")

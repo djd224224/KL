@@ -12512,6 +12512,26 @@ Jack 2026-12-31: "Yes", to "Want me to build the fix that makes the anti-bait wa
 - **Off:** `IMM_JOIN_WAIT_EDGE=off` (or `dry`: logged, rests as before) in the launcher + `restart_imm.ps1 -Task`.
 - **Tests:** test_incentive_mm `TestJoinWaitEdge1231` (which sides count, the ladder at and under its floor on both sides, the rung under 1c, the listed side's fallback, the log, and the quote loop end to end at 1c and under 1c, on / dry / off).
 
+## 2026-12-31 — A listed cheap-side market is held at its series' $ cap instead of leaving the list (Jack: "Yes")
+
+Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-up past a cap takes the market off the list, which is how both Greece bids came off. With the fix, the market would keep its smaller bid, as long as that bid still earns enough."
+
+- **Before.** `cap_series` kept or dropped whole rungs. At 07:27 ET on 12/31 KXVOTEGREECE-27ND-38's $1 top-up went from $80 to $100 and -40's ordinary pick grew to $80, both past the $40 cap, so both came off with a $40 rung resting.
+- **Now (`fit_listed`, `rung_within`, `hold_row` in `cheap_scan.py`).** Only where the markets listed THIS program period ask for more than the cap together: each first keeps the dollars it already rests, where a rung that size still earns enough; one that needs more takes it from the room left, cheapest first; what is left goes to growth, those short of the $1.20 aim first. No market's growth takes another off.
+- **"Earns enough"** is the scan's own test for a listed market: $1.00 for the period with what is banked, or the day rate x EXIT_FRAC once Kalshi's $0.01 minimum covers the period. Nothing that fits does: off the list, as before, and its room is used.
+- **What does not change.** The caps. A series whose listed rungs fit its cap. A market new to the list, every market at a renewal included: still all or nothing, best reward per $ first, after the listed ones. A market already off (Greece) does not come back by this.
+- **Logs.** `series cap: <ticker> held at YES 2c x2000 ($40) ..., not YES 2c x4000 ($80) ...` or `... nothing that fits ... earns enough: OFF the list` in `run-logs/cheap-scan/scan.log`; the summary line counts `held at the series cap`.
+- **Checked on live books** (08:39 ET, copies of the live files, nothing written) with the two 2032 nominee caps cut to $300 and $200: the old code dropped KXPRESNOMR-32-JMCE and left $40 of the cap unused, the new one held it at $40. With the real caps no 2032 rung was held.
+- **Tests:** test_cheap_scan `TestSeriesCapFit`.
+
+## 2026-12-31 — The 2032 presidential nominees relist as a market wave when Kalshi renews them (w0101-nom2032; Jack: "Also 2032 should trigger another market wave if it renews")
+
+- **What was added.** A registry wave, `w0101-nom2032` (page :8791), on KXPRESNOMD-32 and KXPRESNOMR-32 only (19 markets). No code change: `pvd_waves.py add` + `set events` + the standing election settings + the presidential waves' side caps (no bid at 90c+, 300 on an ask under 10c).
+- **When it lists.** Only a program that starts at or after 04:30Z 1/01. The current one (12/30 02:00Z to 1/01 05:00Z) stays with the cheap-side list. The waves task's pass 7 (every 15 min) lists a new period by itself; with none, the wave stays empty.
+- **What wins.** The bot keeps the wave entry of a market on both lists, so at a renewal the wave's two-sided quotes replace the cheap-side rungs and the $480 / $560 cheap-side caps do not hold them.
+- **Checked 12/31.** Preflight PASS (0 fail, 1 warn: the election tiers). A live pass listed nothing, as it should. Dry run as relit: 19 of 19 clear $1.10 over 168 h and over 51 h. About $6,070 rests at the tuned sizes ($930 bids, $5,150 asks).
+- **Off.** `python pvd_waves.py stop w0101-nom2032`.
+
 ## 2026-12-31 — The cheap-side join wait: a cheap rung takes a higher level inside its cent only once it has stood (Jack: "Cheap books should have a wait")
 
 - **What happened.** A whole-cent cheap-side rung on a sub-penny book follows its side's level up inside its own cent (the 11/15 join), and it followed one cycle after each move. 13:03-13:08Z 12/31 a 1,000-contract order stepped the YES side of KXLOCALELECTION-27INFORTWAYNEMAYOR-RJEH 2.2 -> 2.3 -> 2.9c in five minutes and our $80 rung rested beside it each time: first in line at 2.9c, 2,758 contracts for the dollars that bought 4,000 at 2c. The main book's join wait never sees a cheap-side rung, and priced its way (the dollars a walk back costs, $50 free) a move inside one cent is free at these sizes.

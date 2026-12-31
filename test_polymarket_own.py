@@ -2,8 +2,11 @@
 import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
 imm_test_sandbox.install()
 import json
+import os
+import tempfile
 import unittest
 from datetime import date, datetime, timezone
+from unittest import mock
 
 import polymarket_own as po
 
@@ -11,6 +14,10 @@ HORMUZ, SUEZ = "stsc-hormuz-week-2027-01-10-gte20lt40", "stsc-suez-highavg-2027-
 BOC, FED27, NEXT = "rdc-boc-2027-03-03-cut25", "rvcus-fedfnds-ondt-2027-06-30-gt3pt5", "cbpac-cut-boj-2027-06-30"
 GOV, VP = "enwc-uspgov-nom-rep-ms-2027-08-03-annsmi", "enwc-usp-vp-nom-dem-2028-08-01-annsmi"
 BIRTHS, HOT, UNIONS, VAX = "gfrc-us-2026-gt1pt6", "trc-hottest-2027-1st", "unmbc-us-2026-gt10pct", "lawec-anyst-vaxmandban-2027-12-31"
+FILM, SONG, BOND = "rotc-t-artifi-2027-01-11-gte75", "sbhscd-biggame-firstsong-2027-02-14-x", "fcrcjb-nextbondgirl-2027-12-31-x"
+LIST28, RUBIO = "cranc-uspres28-12-31-2027-marrub", "cranc-uspres28-marrub-2027-03-31"
+SEC, STAFF, GPT = "apdc-seaduf-sectrans-2027-03-31", "apdc-trumpadmin-2026-kashpatel", "aimc-openai-gpt-7-2027-03-31"
+EPS, REV, GTA = "kpic-nvda-q4eps-2027-02-24-above-2pt1", "kpic-nvda-q4rev-2027-02-24-above-80b", "kpic-ttwo-gta6units-2027-03-31-gte100m"
 
 
 def et(*a):
@@ -30,14 +37,49 @@ class TestKinds(unittest.TestCase):
             self.assertEqual(po.family(slug), want, slug)
 
     def test_what_is_not(self):
-        for slug in (VP, "kpic-nvda-q4rev-2027-03-01-gt1", "cpc-btc-100k-01-31-2027", "aimrc-x", "apdc-x-2027-01-31", "aaagaspc-x", "cranc-x",
-                     "lawec-anyst-other-2027-12-31", "lawec-usfarmbill-2026-12-31", "tac-oscars-2027-03-14-x", "stscx-a", "skistc-vail-2027-01-15-100in", ""):
+        for slug in (VP, "cpc-btc-100k-01-31-2027", "aimrc-x", "apdc-x-2027-01-31", "aaagaspc-x", "lawec-anyst-other-2027-12-31",
+                     "lawec-usfarmbill-2026-12-31", "tac-oscars-2027-03-14-x", "stscx-a", "skistc-vail-2027-01-15-100in", ""):
             self.assertEqual(po.family(slug), "", slug)
+
+    def test_what_is_quoted_because_kalshis_bot_does(self):
+        for slug, family, series, nights in (
+                (FILM, "shows", "KXRT", False), (SONG, "shows", "KXFIRSTSUPERBOWLSONG", False), ("sbhscd-biggame-setlist-2027-02-14-x", "shows", "KXSBSETLISTS", False),
+                (LIST28, "politicians", "KXPRESRUN", False), (RUBIO, "politicians", "KXPRESRUN", False), (BOND, "shows", "KXPERFORMROLE007", True),
+                (SEC, "politicians", "KXTRUMPADMINLEAVE", True), (STAFF, "politicians", "KXTRUMPADMINLEAVE", True), (GPT, "companies", "KXGPT", True),
+                (EPS, "companies", "KXAVGOEPS", True), (REV, "companies", "KXAVGOREV", True), ("kpic-nvda-fy28dcrev-2028-02-23-above-400b", "companies", "KXNVDADCREV", True),
+                (GTA, "companies", "KXGTA6UNITS", True)):
+            got = po.as_kalshi(slug)
+            self.assertEqual((po.family(slug), series in got[0], got[1]), (family, True, nights), slug)
+        for slug in (HORMUZ, BOC, GOV, ""):
+            self.assertIsNone(po.as_kalshi(slug), slug)
+
+    def test_the_rest_of_those_kinds_stays_out(self):
+        """Kalshi's bot holds them, or has never quoted one."""
+        for slug in ("apdc-jenhua-nvda-ceo-again-2027-12-31", "apdc-andburpm-2027-06-30", "aimc-anthropic-claude-6-2027-03-31", "sbhacd-x-2027-02-14",
+                     "kpic-googl-fy27capexg-2027-02-04-above-275b", "kpic-ant-q4rev-2027-02-25-above-20pt5b", "kpic-oai-q4rev-2027-02-25-above-20b",
+                     "kpic-nvda-q4gm-2027-02-24-above-75pct", "kpic-tsla-dlvs-2027-01-02-above-400k"):
+            self.assertEqual((po.family(slug), po.as_kalshi(slug)), ("", None), slug)
+
+    def test_only_asks_on_who_runs_in_2028(self):
+        self.assertEqual([po.asks_only(s) for s in (LIST28, "cranc-uspres28-12-31-2026-jdvan", RUBIO, FILM, "ewc-usp-party-2028-11-07-dem")], [True, True, False, False, False])
+
+    def test_the_day_in_a_slug(self):
+        self.assertEqual([po.day_of(s) for s in (FILM, LIST28, STAFF, HORMUZ, "trc-hottest-2027-1st", "stsc-suez-week-2027-02-31-gt4", "cranc-uspres28-13-31-2027-x")],
+                         [date(2027, 1, 11), date(2027, 12, 31), date(2026, 12, 31), date(2027, 1, 10), None, None, None])
+
+    def test_a_politician_is_named_by_the_question(self):
+        for slug, question, title, want in (
+                (RUBIO, "Marco Rubio Announces a Presidential Run by...?", "March 31, 2027", "Marco Rubio"), (SEC, "Sean Duffy Announced Out by...?", "March 31", "Sean Duffy"),
+                ("cranc-uspres28-aleoca-2027-03-31", "AOC Announces a Presidential Run by...?", "March 31", "Alexandria Ocasio-Cortez"),
+                (LIST28, "Who Will Announce a Presidential Run Before 2028?", "Marco Rubio", "Marco Rubio"), (SEC, "", "March 31", "March 31"),
+                (FILM, "Marco Rubio Announces a Presidential Run", "75 or more", "75 or more")):
+            self.assertEqual(po.title_of(slug, question, title), want, slug)
 
     def test_events_winners_and_directions(self):
         self.assertEqual([po.event_of(s) for s in (HORMUZ, BOC, VAX, HOT)],
                          ["stsc-hormuz-week-2027-01-10", "rdc-boc-2027-03-03", "lawec-anyst-vaxmandban", "trc-hottest-2027"])
         self.assertEqual([po.exclusive(s) for s in (BOC, GOV, HOT, HORMUZ, FED27, NEXT, VAX)], [True, True, True, False, False, False, False])
+        self.assertEqual([po.exclusive(s) for s in (SONG, BOND, "sbhscd-biggame-setlist-2027-02-14-x", LIST28, EPS, FILM)], [True, True, False, False, False, False])
         for slug, want in ((HORMUZ, 1), ("stsc-suez-week-2027-01-10-lte20", -1), (BOC, -1), ("rdc-boc-2027-03-03-hike25", 1), ("rdc-boc-2027-03-03-nochng", 0),
                            (NEXT, -1), ("rvcusd-fed-2027-12-31-eq0", -1), ("ussewc-mn-2027-11-02-dem", 1), ("ussewc-mn-2027-11-02-rep", -1), ("stsc-suez-clsd-2027-01-31", -1)):
             self.assertEqual(po.direction(slug), want, slug)
@@ -47,6 +89,11 @@ class TestKinds(unittest.TestCase):
         self.assertEqual(po.groups("stsc-bab-el-mandeb-week-2027-01-10-gt20"), ["region:bab-el-mandeb"])
         self.assertNotEqual(po.groups(SUEZ), po.groups(HORMUZ))
         self.assertEqual(po.groups(BOC), [])
+
+    def test_one_companys_report_is_one_group(self):
+        self.assertEqual((po.groups(EPS), po.groups(REV)), (["release:nvda-2027-02-24"],) * 2)
+        self.assertNotEqual(po.groups(EPS), po.groups("kpic-amd-q4eps-2027-02-24-above-1"))
+        self.assertNotEqual(po.groups(EPS), po.groups("kpic-nvda-q1eps-2027-05-26-above-2"))
 
 
 class TestClock(unittest.TestCase):
@@ -96,6 +143,74 @@ class TestClock(unittest.TestCase):
 
     def test_kalshis_weekly_closure_is_no_matter_here(self):
         self.assertFalse(self.out(HORMUZ, 2026, 12, 31, 4))
+
+    def test_the_nights_of_kalshis_pilot(self):
+        for slug in (SEC, GPT, EPS, BOND):
+            self.assertEqual([self.out(slug, *at) for at in ((2027, 1, 5, 23, 59), (2027, 1, 6, 0, 0), (2027, 1, 6, 6, 59), (2027, 1, 6, 7, 0))], [True, False, False, True], slug)
+        self.assertIn("midnight to 7am", self.own.aside(EPS, et(2027, 1, 6, 12)))
+        self.assertEqual([self.out(EPS, *at) for at in ((2027, 1, 31, 3), (2027, 2, 1, 0), (2027, 2, 1, 3))], [False, True, True])
+        self.assertIn("pilot, which is over", self.own.aside(EPS, et(2027, 2, 1, 3)))
+        self.assertIn("today", self.own.aside(EPS, et(2027, 2, 24, 3)))                       # the day itself comes first
+
+    def test_any_hour_where_kalshi_has_any_hour(self):
+        for slug, last in ((LIST28, (2027, 12, 30)), (RUBIO, (2027, 3, 30)), (SONG, (2027, 2, 13))):
+            self.assertEqual([self.out(slug, *last, h) for h in (3, 12, 23)], [False] * 3, slug)
+            self.assertTrue(self.out(slug, last[0], last[1], last[2] + 1), slug)
+
+    def test_a_film_leaves_a_week_before_its_score_is_read(self):
+        self.assertEqual([self.out(FILM, 2027, 1, d, 12) for d in (3, 4, 10)], [False, True, True])
+        self.assertIn("within a week", self.own.aside(FILM, et(2027, 1, 4)))
+
+
+class TestReviews(unittest.TestCase):
+    """The review counts of the Kalshi bot's gate."""
+    def setUp(self):
+        self.own, self.now = po.OwnBook(), et(2027, 1, 2, 12)
+        self.own.learn([FILM], self.now.date(), {FILM: "Artificial Rotten Tomatoes Score?"})
+        self.path = os.path.join(tempfile.mkdtemp(), "rt_fair.json")
+
+    def counted(self, n, minutes=1.0, landed=None):
+        ago = lambda m: datetime.fromtimestamp(self.now.timestamp() - m * 60, timezone.utc).isoformat()    # noqa: E731
+        row = {"n": n, "read_at": ago(minutes), **({"jump_at": ago(landed)} if landed is not None else {})}
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"films": {"KXRT-ART": row, "KXRT-GONE": row}, "open_events": {"KXRT-ART": {"title": "Artificial"}}}, f)
+        self.own._reviews_mtime = 0.0
+        self.own.read_reviews(self.path)
+        return self.own.aside(FILM, self.now)
+
+    def test_new_reviews_and_the_first_few(self):
+        self.assertEqual([self.counted(n) for n in (0, 9, 10, 103)], [None, "only its first 9 reviews are in", None, None])
+        self.assertEqual([self.counted(103, landed=m) for m in (0, 29, 30)], ["new reviews just landed"] * 2 + [None])
+
+    def test_a_film_nobody_counted_lately_is_quoted_as_there(self):
+        self.assertEqual((self.counted(9, 30), self.counted(9, 31), self.counted(103, 31, landed=5)), ("only its first 9 reviews are in", None, None))
+        self.own.film = {}
+        self.assertIsNone(self.counted(9))
+
+    def test_a_file_that_is_missing_or_broken_keeps_the_last_count(self):
+        self.counted(9)
+        for text in ('{"films": {', "[]", "{}", '{"films": {"KXRT-ART": {}}, "open_events": {"KXRT-ART": {"title": "Artificial"}}}'):
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.own._reviews_mtime = 0.0
+            self.own.read_reviews(self.path)
+            self.assertEqual(self.own._film_out(FILM, self.now.timestamp()), "only its first 9 reviews are in", text)
+        self.own.read_reviews(self.path + "x")
+        self.assertEqual(list(self.own.reviews), ["Artificial"])
+
+    def test_it_is_read_once_until_it_changes(self):
+        self.counted(9)
+        with mock.patch.object(po.json, "load", side_effect=AssertionError):
+            self.own.read_reviews(self.path)
+
+    def test_the_film_of_a_market_is_kept(self):
+        again = po.OwnBook()
+        again.load(json.loads(json.dumps(self.own.dump())))
+        self.assertEqual(again.film, {FILM: "Artificial"})
+        again.learn([FILM], self.now.date())                     # a list without its question
+        self.assertEqual(again.film, {FILM: "Artificial"})
+        again.learn([HORMUZ], self.now.date())
+        self.assertEqual(again.film, {})
 
 
 class TestSlowMiddle(unittest.TestCase):
