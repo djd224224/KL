@@ -14846,6 +14846,38 @@ CHEAP_NEAR_CAP_FRAC = _env_float("IMM_CHEAP_NEAR_CAP_FRAC", 0.5)
 CHEAP_UNWIND_AT_MARKET = frozenset(
     e.strip() for e in os.environ.get("IMM_CHEAP_UNWIND_AT_MARKET", "KXFRENCHPRES-27").split(",")
     if e.strip())
+# THE LEAD TEST (Jack 2026-12-31: "Do 1 and 5. 5 as a test", 5 = a cheap-side
+# rung "stepping one tenth of a cent ahead" where it "shares its price with
+# other makers"). Kalshi scores exact price levels and stops its walk once the
+# levels reach the target (12/30 pay study), so a rung alone one 0.1c tick over
+# a level it shared takes that side's score, where at the shared price it took
+# its part by size. On the 12/28-12/30 logged books that read +$27 a day over
+# 76 sub-penny cheap markets (MODELLED, at the best outside level + 0.1c, and
+# only if nobody answers); what it costs is being first in line on a longshot,
+# and a maker who answers takes it back. So it is a TEST, bounded three ways:
+#   - ONE TICK, ONCE: only a whole-cent rung on a sub-penny book resting at its
+#     own listed cent (it has not joined a level above) leads, to that cent
+#     + 0.1c; it never leads a level it joined, so two makers with this rule
+#     stop one tick up. Never at or past the other side's best. Same dollars
+#     (contracts cut to size x px / the lead price).
+#   - ONLY WHERE IT PAYS: others rest at its price, the rung would rest there
+#     anyway (the lead moves an order, it never adds one), and the lead scores
+#     at least CHEAP_LEAD_MIN_GAIN (10%) more of its side than staying.
+#   - HALF THE EVENTS, BY PERIOD: cheap_lead_arm -- an event's coin plus its
+#     reward period's week, so an event leads one week and holds the next and
+#     about half lead in any week. Kalshi pays by event and period, so each
+#     arm's pay is read from its credits (MEASURED), fills from the fills sink.
+# The trials' rungs (foot traffic, longshot) never lead. It ends by itself at
+# CHEAP_LEAD_UNTIL. IMM_CHEAP_LEAD: test (default) | dry (logged, nothing
+# moves) | off; cheap_lead_off.txt in STATUS_DIR turns it off with no restart
+# (OFF FILES). The hourly scan (cheap_scan.py) scores every market without the
+# lead, so both arms list by the same rule.
+CHEAP_LEAD_MODE = os.environ.get("IMM_CHEAP_LEAD", "test").strip().lower()
+CHEAP_LEAD_MIN_GAIN = max(0.0, _env_float("IMM_CHEAP_LEAD_MIN_GAIN", 0.10))
+CHEAP_LEAD_UNTIL = os.environ.get("IMM_CHEAP_LEAD_UNTIL", "2027-01-29T05:00:00Z").strip()
+CHEAP_LEAD_OFF_NAME = "cheap_lead_off.txt"             # in STATUS_DIR (OFF FILES)
+CHEAP_LEAD_SALT = "cheap-lead-2026-12-31"
+_CHEAP_LEAD_WEEK0 = datetime(2026, 1, 2, 5, 0, tzinfo=timezone.utc)    # a Friday 05:00Z (Kalshi's weekly roll)
 # THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only", to "Build it
 # at up to 5c, $50 a market, with the $300 trial stop?"). The 12/09 band study:
 # 76 Carbon Arc foot traffic markets sat out as extreme_mid (mid outside
@@ -15358,15 +15390,61 @@ def _tick_walk(levels: Dict[float, float]) -> List[Tuple[int, float]]:
     return sorted(w.items(), key=lambda kv: -kv[0])
 
 
+def cheap_lead_live(now_utc: Optional[datetime] = None) -> bool:
+    """THE LEAD TEST runs: test or dry, before CHEAP_LEAD_UNTIL, and no
+    cheap_lead_off.txt (OFF FILES)."""
+    if CHEAP_LEAD_MODE not in ("test", "dry"):
+        return False
+    until = parse_iso_utc(CHEAP_LEAD_UNTIL)
+    if until is not None and (now_utc or datetime.now(timezone.utc)) >= until:
+        return False
+    return not off_file_present(CHEAP_LEAD_OFF_NAME, "cheap-side lead test")
+
+
+def cheap_lead_arm(event: str, program_start: Optional[datetime]) -> str:
+    """THE LEAD TEST's arm for one event in one reward period: "lead" | "hold",
+    "" with no event or no period start (it holds). The event's coin (sha256
+    of CHEAP_LEAD_SALT|event) plus the period's week -- whole weeks from a
+    Friday 05:00Z, Kalshi's weekly roll, to its start -- so an event on weekly
+    periods alternates, and about half the events lead in any week. A pure
+    function: the readout rebuilds every arm from Kalshi's own period starts."""
+    if not event or program_start is None:
+        return ""
+    ps = program_start if program_start.tzinfo is not None \
+        else program_start.replace(tzinfo=timezone.utc)
+    wk = int((ps - _CHEAP_LEAD_WEEK0).total_seconds() // (7 * 86400))
+    coin = hashlib.sha256(f"{CHEAP_LEAD_SALT}|{event}".encode("utf-8")).digest()[0] % 2
+    return "lead" if (coin + wk) % 2 == 1 else "hold"
+
+
+def cheap_leads(entry: dict, event: str, program_start: Optional[datetime],
+                now_utc: Optional[datetime] = None) -> str:
+    """cheap_side_quote's `lead` for one cheap-side book this cycle: "on" (its
+    event's arm leads), "dry" (the same, logged only: IMM_CHEAP_LEAD=dry) or
+    "" -- the test not running, a trial's rung, or its event holding."""
+    if entry.get("trial") or not cheap_lead_live(now_utc) \
+            or cheap_lead_arm(event, program_start) != "lead":
+        return ""
+    return "dry" if CHEAP_LEAD_MODE == "dry" else "on"
+
+
 def cheap_side_quote(ticker: str, entry: dict,
                      yes_levels: List[List[float]], no_levels: List[List[float]],
                      own_in_book: List[Tuple[str, float, float]],
                      yes_exact: List[List[float]], no_exact: List[List[float]],
                      own_exact: List[Tuple[str, float, float]],
                      target: float, df: float, pos: float,
-                     step: Optional[float] = None
+                     step: Optional[float] = None, lead: str = ""
                      ) -> Tuple[Optional["Quote"], dict]:
     """A CHEAP-SIDE BOOK's one rung this cycle, or None, and why.
+
+    `lead` (THE LEAD TEST, cheap_leads: "on" | "dry" | ""): a whole-cent rung
+    on a sub-penny book that rests at its own cent beside other makers steps
+    ONE 0.1c tick over them -- same dollars, strictly behind the other side's
+    best, only a rung that would rest without it, and only where that scores
+    CHEAP_LEAD_MIN_GAIN more of its side.
+    info["lead"] says what it weighed; info["lead_px"] is set when it took it
+    ("dry" weighs and logs, the rung stays).
 
     Its size less what the side already holds (the side's position cap is its
     size); at its own price `px` (the cheap side's cents), or the highest
@@ -15480,6 +15558,35 @@ def cheap_side_quote(ticker: str, entry: dict,
             if n < 1:
                 info["why"] = f"at its dollars at {jp:g}c ({held:+.0f} held of {size} @ {px}c)"
                 return None, info
+        if lead and jp <= p + 1e-9 and n >= 1:
+            # THE LEAD TEST: at its own cent beside other makers -> one tick up
+            _others = float(mine_x.get(round(float(p), 2), 0.0))
+            _lp = round(float(p) + 0.1, 2)
+            if _others >= 1.0 and _lp < hi - 1e-9:
+                _ln = int(max(0.0, min(float(n), math.floor(size * px / _lp + 1e-9)
+                                       - max(0.0, held))))
+                _tw = dict(_tick_walk(mine_x))
+
+                def _at(price: float, count: int) -> Tuple[float, bool]:
+                    _k = int(round(price * 10))
+                    _w = dict(_tw)
+                    _w[_k] = _w.get(_k, 0.0) + count
+                    return _side_share(sorted(_w.items(), key=lambda kv: -kv[0]),
+                                       {_k: float(count)}, target, df)
+                _s_here, _ok_here = _at(float(p), n)
+                _s_lead, _ok_lead = _at(_lp, _ln) if _ln >= 1 else (0.0, False)
+                # ...only a rung that rests WITHOUT the lead (it scores its 1% at its
+                # own cent): the lead moves an order, it never adds one
+                _pays = bool(_ok_here and _s_here > 0 and _s_here >= CHEAP_MIN_SHARE
+                             and _ok_lead and _s_lead > 0
+                             and _s_lead >= _s_here * (1.0 + CHEAP_LEAD_MIN_GAIN) - 1e-12)
+                info["lead"] = {"px": _lp, "n": _ln, "others": _others,
+                                "share_here": round(_s_here, 4),
+                                "share_lead": round(_s_lead, 4),
+                                "took": _pays and lead == "on"}
+                if _pays and lead == "on":
+                    jp, n = _lp, _ln
+                    info.update(join_px=jp, n=n, lead_px=_lp)
         k0 = int(round(jp * 10))
         walk = dict(_tick_walk(mine_x))
         walk[k0] = walk.get(k0, 0.0) + n
@@ -59526,6 +59633,9 @@ class IncentiveMarketMaker:
         """Log a CHEAP-SIDE BOOK's rung when it starts, moves or stands aside."""
         key = (None, info.get("why")) if q is None else (q.book_side, q.price_cents,
                                                          q.price_exact, q.count)
+        _ld = info.get("lead") if isinstance(info.get("lead"), dict) else None
+        if _ld is not None and q is not None:
+            key = key + (bool(_ld.get("took")), _ld.get("px"))
         if self._cheap_noted.get(t) == key:
             return
         self._cheap_noted[t] = key
@@ -59537,8 +59647,21 @@ class IncentiveMarketMaker:
         # a whole-cent px on a sub-penny book rests at its join (cheap_side_quote)
         _jp = info.get("join_px")
         info = dict(info, px=_jp) if _jp is not None else info
+        _how = " (joined the sub-penny reference)" if _jp is not None else ""
+        if _ld is not None:
+            # THE LEAD TEST: what it weighed, taken or not
+            _lw = (f"{_ld.get('px'):g}c x{_ld.get('n')} over {float(_ld.get('others') or 0):,.0f} "
+                   f"of other makers', side share {float(_ld.get('share_here') or 0) * 100:.0f}% -> "
+                   f"{float(_ld.get('share_lead') or 0) * 100:.0f}%")
+            if _ld.get("took"):
+                _how = f" (LEAD TEST: one tick over its shared level, {_lw})"
+            elif float(_ld.get("share_lead") or 0) >= float(_ld.get("share_here") or 0) \
+                    * (1.0 + CHEAP_LEAD_MIN_GAIN) - 1e-12 and float(_ld.get("share_lead") or 0) > 0:
+                _how += f" (lead test DRY: would rest {_lw})"
+            else:
+                _how += f" (lead test: stays, {_lw} is under +{CHEAP_LEAD_MIN_GAIN * 100:g}%)"
         log(f"{self.tag} cheap {t}: {side} bid {float(info.get('px') or 0):g}c x{q.count}"
-            f"{' (joined the sub-penny reference)' if _jp is not None else ''}"
+            f"{_how}"
             f"{' (dry: not placed)' if CHEAP_MODE != 'on' else ''} -- side share "
             f"{float(info.get('share') or 0) * 100:.0f}%, ~${usd:.2f}/day of "
             f"${float(meta.dollars_per_day or 0):.2f}, ${q.count * float(info.get('px') or 0) / 100:.0f} "
@@ -65618,7 +65741,10 @@ class IncentiveMarketMaker:
                         *orderbook_exact_levels(_ob),
                         own_exact_by_ticker.get(_t, []) if self.live else [],
                         _meta.target_size, _meta.discount_factor, p,
-                        step=_meta.price_step)
+                        step=_meta.price_step,
+                        # THE LEAD TEST: its event's arm this reward period
+                        lead=cheap_leads(_cheap, _meta.event_ticker,
+                                         _meta.program_start, now_utc))
                 _rung = None
                 _cnear = None
                 if not (_cstop or _ccap):
@@ -71280,6 +71406,14 @@ class IncentiveMarketMaker:
                "position the earning ones leave uncovered (the unwind)"
                + (" -- DRY: logged, everything rests" if EARN_ONLY_MODE == "dry" else "")
                if EARN_ONLY_MODE in ("on", "dry") else " -- every rung rests as built"))
+        log(f"cheap-side lead test (2026-12-31): {CHEAP_LEAD_MODE}"
+            + (f" -- a whole-cent rung on a sub-penny book sharing its price steps one 0.1c "
+               f"tick ahead where that scores {CHEAP_LEAD_MIN_GAIN * 100:g}%+ more of its side; "
+               f"half the events a reward period (cheap_lead_arm), until {CHEAP_LEAD_UNTIL}: "
+               f"{'RUNNING' if cheap_lead_live() else 'not running now'}; "
+               f"off file {CHEAP_LEAD_OFF_NAME}"
+               + (" -- DRY: logged, nothing moves" if CHEAP_LEAD_MODE == "dry" else "")
+               if CHEAP_LEAD_MODE in ("test", "dry") else " -- every cheap-side rung rests as before"))
         log(f"no bid under the reference price (2026-12-30): {REF_ONLY_MODE}"
             + (f" on {', '.join(sorted(REF_ONLY_SERIES)) or 'no series'} -- with EARN ONLY: a bid "
                "that adds rests only with under a fifth of the target in front of it "
