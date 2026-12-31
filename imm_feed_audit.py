@@ -146,6 +146,8 @@ def block_reason(t: str) -> str:
         return "an election-night session skips it"
     if imm.earnings_date_series(s):
         return "a company's earnings date: never quoted, nights included (Jack 2026-12-26)"
+    if imm.far_trial_series(s) and imm.far_trial_ended():
+        return f"the far-dated trial, ended ({imm.FAR_TRIAL_OFF_FILE})"
     if any(t.startswith(p) for p in imm.SERIES_BLOCKLIST_PREFIXES):
         p = next(p for p in imm.SERIES_BLOCKLIST_PREFIXES if t.startswith(p))
         return f"blocklisted by prefix {p}"
@@ -154,8 +156,6 @@ def block_reason(t: str) -> str:
         return f"blocklisted by the series pattern {p}" if p else "blocklisted by a series pattern"
     if imm.event_pattern_blocked(t):
         return "blocklisted by an event pattern"
-    if imm.far_trial_series(s) and imm.far_trial_ended():
-        return f"the far-dated trial, ended ({imm.FAR_TRIAL_OFF_FILE})"
     if imm.company_kpi_series(s) and not imm.far_trial_open(t):
         return ("a company KPI series (blocked): the far-dated trial quotes an event only with a "
                 "stop day ahead (IMM_FAR_TRIAL_STOPS)" if imm.far_trial_series(s)

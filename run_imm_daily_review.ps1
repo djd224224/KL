@@ -361,7 +361,7 @@ if ($sn.ExitCode -eq 3 -and -not $sn.TimedOut) {
     Send-Alert "IMM review ${Day}: sports nights exit=$($sn.ExitCode)" "imm_sports_night_report.py exit=$($sn.ExitCode) timedout=$($sn.TimedOut)`n`n$snOut`n`nLog: $LogPath"
 }
 
-# 1f. THE FAR-DATED TRIAL (Jack 2026-12-31): its end rule. Once its fourteen series are $100 down
+# 1f. THE FAR-DATED TRIAL (Jack 2026-12-31): its end rule. Once its fifteen series are $100 down
 # since 1/01, rewards counted, this writes far_trial_off.txt and the bot stops quoting them, no
 # restart (imm_far_trial_report.py). Exit 3 = it ended the trial: Jack gets an email. Test runs
 # and hand-named days dry-run it, as above. Nothing to do before 1/01 or once the trial is over.

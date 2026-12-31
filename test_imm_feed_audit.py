@@ -409,8 +409,9 @@ class TestRuledOut(unittest.TestCase):
         self.assertRegex(fa.block_reason("KXLUVA-28JANSEATS-1"),
                          r"^a company KPI series \(blocked\): .* \(IMM_FAR_TRIAL_STOPS\)$")
         self.assertIn("KXLUVA", self.audit("KXLUVA-28JANSEATS-1")["ruled_out"])
+        self.assertEqual(fa.block_reason("KXLUV-27APRFARE-1"), "blocklisted by prefix KXLUV-")
         with mock.patch.object(imm, "far_trial_ended", return_value=True):
-            for t in ("KXLUVA-28JANSEATS-1", "KXCITYCHAMPS-A-1"):
+            for t in ("KXLUVA-28JANSEATS-1", "KXCITYCHAMPS-A-1", "KXLUV-27APRSEATS-1"):
                 self.assertEqual(fa.block_reason(t), "the far-dated trial, ended (far_trial_off.txt)")
 
     def test_one_market_no_rule_names_keeps_the_family_a_question(self):
