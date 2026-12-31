@@ -12523,3 +12523,11 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Logs.** `series cap: <ticker> held at YES 2c x2000 ($40) ..., not YES 2c x4000 ($80) ...` or `... nothing that fits ... earns enough: OFF the list` in `run-logs/cheap-scan/scan.log`; the summary line counts `held at the series cap`.
 - **Checked on live books** (08:39 ET, copies of the live files, nothing written) with the two 2032 nominee caps cut to $300 and $200: the old code dropped KXPRESNOMR-32-JMCE and left $40 of the cap unused, the new one held it at $40. With the real caps no 2032 rung was held.
 - **Tests:** test_cheap_scan `TestSeriesCapFit`.
+
+## 2026-12-31 — The 2032 presidential nominees relist as a market wave when Kalshi renews them (w0101-nom2032; Jack: "Also 2032 should trigger another market wave if it renews")
+
+- **What was added.** A registry wave, `w0101-nom2032` (page :8791), on KXPRESNOMD-32 and KXPRESNOMR-32 only (19 markets). No code change: `pvd_waves.py add` + `set events` + the standing election settings + the presidential waves' side caps (no bid at 90c+, 300 on an ask under 10c).
+- **When it lists.** Only a program that starts at or after 04:30Z 1/01. The current one (12/30 02:00Z to 1/01 05:00Z) stays with the cheap-side list. The waves task's pass 7 (every 15 min) lists a new period by itself; with none, the wave stays empty.
+- **What wins.** The bot keeps the wave entry of a market on both lists, so at a renewal the wave's two-sided quotes replace the cheap-side rungs and the $480 / $560 cheap-side caps do not hold them.
+- **Checked 12/31.** Preflight PASS (0 fail, 1 warn: the election tiers). A live pass listed nothing, as it should. Dry run as relit: 19 of 19 clear $1.10 over 168 h and over 51 h. About $6,070 rests at the tuned sizes ($930 bids, $5,150 asks).
+- **Off.** `python pvd_waves.py stop w0101-nom2032`.
