@@ -1104,7 +1104,8 @@ class PolymarketIMM:
             stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json")),
             off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt"),
             weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt"),
-            models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt")) if cfg.fair_gate else None)
+            models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt"),
+            deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt")) if cfg.fair_gate else None)
         self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0

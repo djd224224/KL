@@ -449,6 +449,38 @@ class TestCurve(unittest.TestCase):
         fairs, why = pf.twin_fairs(dict.fromkeys(OVER, ""), 5.0, get)
         self.assertEqual((fairs, set(why.values())), ({}, {"Kalshi: wide book in its event"}))
 
+    def test_a_temperature_behind_a_thin_touch_is_priced_one_level_deeper(self):
+        rows = highs()
+        bid, ask = (float(rows[1][k]) for k in ("yes_bid_dollars", "yes_ask_dollars"))
+        self.assertEqual(rows[1]["ticker"], "KXHIGHNY-26DEC31-B42.5")
+        rows[1]["yes_bid_size_fp"] = "9"                        # its bid; the ask holds 500
+        for below, p, no in ((0.01, (bid - 0.01 + ask) / 2, None), (0.02, None, "Kalshi: wide book")):
+            get, asked = self.answers(rows, {rows[1]["ticker"]: [[f"{bid - below:.4f}", "10.00"]]})
+            fairs, why = pf.twin_fairs({NYC: ""}, 5.0, get)
+            self.assertEqual([f for f, _ in asked], ["markets", "markets", "orderbooks"])
+            self.assertEqual((why.get(NYC), NYC in fairs), (no, p is not None))
+            again, _ = pf.known_fairs({NYC: rows[1]["ticker"]}, 5.0, get)                 # what a pass reads
+            self.assertEqual(again, fairs)
+            if p:
+                self.assertAlmostEqual(fairs[NYC].p, p)
+                self.assertEqual((fairs[NYC].ticker, fairs[NYC].mids, fairs[NYC].band), (rows[1]["ticker"], (), pf.TWIN_BAND))
+            asked.clear()                                       # switched off, it has no fair and costs no read
+            self.assertEqual(pf.twin_fairs({NYC: ""}, 5.0, get, False), ({}, {NYC: pf.THIN}))
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(pf.known_fairs({NYC: rows[1]["ticker"]}, 5.0, get, False), ({}, {NYC: pf.THIN}))
+
+    def test_a_full_touch_is_the_price_as_before_and_rain_stays_at_the_touch(self):
+        get, asked = self.answers(highs())
+        self.assertEqual(pf.twin_fairs({NYC: ""}, 5.0, get), pf.twin_fairs({NYC: ""}, 5.0, get, False))
+        self.assertEqual([f for f, _ in asked], ["markets"] * 2)
+        some = {NYC: "KXHIGHNY-26DEC31-B42.5"}
+        self.assertEqual(pf.known_fairs(some, 5.0, get), pf.known_fairs(some, 5.0, get, False))
+        wet = kalshi("KXRAIN-26DEC31-SEA", 0.40, 0.41, size=9)
+        get, asked = self.answers([wet], {wet["ticker"]: [["0.3900", "50.00"]]})
+        self.assertEqual(pf.twin_fairs({RAIN: ""}, 5.0, get), ({}, {RAIN: pf.THIN}))
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(pf.known_fairs({RAIN: wet["ticker"]}, 5.0, get), ({}, {RAIN: pf.THIN}))
+
     def test_a_failed_read_or_a_missing_market_says_nothing(self):
         for fail in ("orderbooks", "markets"):
             get, _ = self.answers(highs(), fail=fail)
@@ -1074,7 +1106,8 @@ class TestOurModels(_Book):
     """Daily weather Kalshi lists no same bet on: the line through its event, and NOAA's child."""
     def setUp(self):
         super().setUp()
-        self.off, self.no_weather = (os.path.join(self.root, f) for f in ("weather_models_off.txt", "weather_off.txt"))
+        self.off, self.no_weather, self.no_deeper = (os.path.join(self.root, f) for f in (
+            "weather_models_off.txt", "weather_off.txt", "weather_deeper_off.txt"))
         self.markets = highs()
 
         def get(path, params):
@@ -1091,7 +1124,7 @@ class TestOurModels(_Book):
 
     def new(self):
         return pf.FairBook(self.root, self.logs.append, kalshi=self.get, spawn=self.spawn,
-                           weather_off_file=self.no_weather, models_off_file=self.off)
+                           weather_off_file=self.no_weather, models_off_file=self.off, deeper_off_file=self.no_deeper)
 
     def write(self, ps, age_s=0.0, out=None):
         ts = datetime.now(timezone.utc) - timedelta(seconds=age_s)
@@ -1153,6 +1186,32 @@ class TestOurModels(_Book):
         open(self.no_weather, "w").close()
         self.book.tick()
         self.assertEqual({self.book.why(s) for s in (OVER[1], NYC, GUST, SNOW)}, {"daily weather is switched off"})
+
+    def test_the_switch_for_a_thin_touch(self):
+        books = self.get
+
+        def get(path, params):
+            said = books(path, params)
+            for b in said.get("orderbooks", ()):
+                b["orderbook_fp"]["yes_dollars"].append([f"{bid - 0.01:.4f}", "40.00"])
+            return said
+        self.get, self.book = get, None
+        bid, self.markets[1]["yes_bid_size_fp"] = float(self.markets[1]["yes_bid_dollars"]), "2"
+        self.book = self.new()
+        self.book.set_markets({NYC: "", OVER[1]: ""})
+        self.book.refresh_twins()
+        self.assertTrue(self.book.get(NYC) and self.book.get(OVER[1]))
+        open(self.no_deeper, "w").close()
+        self.book.tick(dict, [NYC, OVER[1]])
+        self.assertEqual(self.logs[-1], "temperatures behind a thin Kalshi price are switched off")
+        self.assertTrue(self.new().deeper_off)
+        self.book.tick(dict, [NYC, OVER[1]])                    # the next pass prices without them
+        self.assertEqual((self.book.why(NYC), bool(self.book.get(OVER[1]))), (pf.THIN, True))
+        self.assertEqual(self.book.lately(NYC).p, self.book._had[NYC].p)                  # ... a ranking for half an hour more
+        os.remove(self.no_deeper)
+        self.book.tick()
+        self.book.tick(dict, [NYC])
+        self.assertTrue(self.book.get(NYC))
 
     def test_its_child_runs_in_the_hours_it_prices_something(self):
         self.book.set_markets(dict.fromkeys((OVER[1], NYC, GUST, SNOW), ""))
