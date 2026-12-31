@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 
-import pvd_pres_page as p
+import imm_test_sandbox  # noqa: E402  (before anything that imports incentive_mm)
+imm_test_sandbox.install()
+
+import pvd_pres_page as p  # noqa: E402
 
 NOW = datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc)
 GO = datetime(2026, 11, 11, 12, 13, 9, tzinfo=timezone.utc)
