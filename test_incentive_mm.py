@@ -469,6 +469,50 @@ from incentive_mm import (
 from KalshiClientsBaseV2ApiKey_FIXED import HttpError
 
 
+_BOT_CLASS_SRC: list = []
+
+
+def bot_class_source() -> str:
+    """IncentiveMarketMaker's source, cut ONCE a run (Jack 2026-12-31: "Do 1 and 5", 1 = this
+    module's run time). inspect.getsource on a CLASS re-parses the whole bot file on every call
+    (Python 3.12 walks ast.parse of the module to find the class: about 32 s of a 72k-line file on
+    the box, 2026-12-30), and eight tests asked for it: half of this module's 520 s against
+    kl_ship's 600 s a module. The same text inspect returns, found the cheap way: the module's
+    lines (no parse), the class's one statement at column 0, and inspect's own block cut.
+    A test that needs the class's text calls this, never inspect.getsource(IncentiveMarketMaker);
+    a METHOD's source is cheap either way (inspect reads its line from the code object)."""
+    if not _BOT_CLASS_SRC:
+        lines, _ = inspect.findsource(imm)
+        at = [i for i, ln in enumerate(lines) if ln.startswith("class IncentiveMarketMaker")
+              and ln[len("class IncentiveMarketMaker")] in ":("]
+        if len(at) != 1:
+            raise AssertionError(f"IncentiveMarketMaker's class statement: {len(at)} found")
+        _BOT_CLASS_SRC.append("".join(inspect.getblock(lines[at[0]:])))
+    return _BOT_CLASS_SRC[0]
+
+
+class TestBotClassSource(unittest.TestCase):
+    """bot_class_source is the whole class and nothing after it, so a test reading it for a line
+    of the loop reads what inspect.getsource(IncentiveMarketMaker) would have."""
+
+    def test_it_is_the_whole_class_and_only_the_class(self):
+        src = bot_class_source()
+        self.assertTrue(src.startswith("class IncentiveMarketMaker"))
+        # its methods, first to last by line, each whole (a method's own source is cheap)
+        fns = [f for f in vars(IncentiveMarketMaker).values()
+               if isinstance(getattr(f, "__func__", f), types.FunctionType)]
+        fns = [getattr(f, "__func__", f) for f in fns]
+        fns = [f for f in fns if f.__code__.co_filename == imm.IncentiveMarketMaker.run.__code__.co_filename]
+        self.assertGreater(len(fns), 200)
+        first = min(fns, key=lambda f: f.__code__.co_firstlineno)
+        last = max(fns, key=lambda f: f.__code__.co_firstlineno)
+        for f in (first, last, IncentiveMarketMaker.run, IncentiveMarketMaker.run_cycle):
+            self.assertIn(inspect.getsource(f), src, f.__name__)
+        self.assertTrue(src.rstrip().endswith(inspect.getsource(last).rstrip()), last.__name__)
+        self.assertNotIn("\ndef main(", src)                 # the statement after the class
+        self.assertIs(bot_class_source(), src)               # cut once
+
+
 def utc(y, mo, d, h=0, mi=0):
     return datetime(y, mo, d, h, mi, tzinfo=timezone.utc)
 
@@ -19532,7 +19576,7 @@ class TestDroughtFamily(unittest.TestCase):
         import imm_risk_controls
         self.assertIn("drought_fair", imm_risk_controls.GATE_GUARDS)
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         self.assertIn('name="drought-fair"', src)
         self.assertIn("drought_fair.write_files(DROUGHT_FILE, get_json)", src)
         self.assertIn("mq = mort_cap_quotes(mq, *_dr_lim)", src)
@@ -19713,7 +19757,7 @@ class TestWeatherSiblings(unittest.TestCase):
 
     def test_the_writers_are_told_the_feed_s_siblings(self):
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         for want in ("self._precip_amt_feed: Set[str] = set()", "self._tornado_feed: Set[str] = set()",
                      "self._precip_amt_feed = _pa", "self._tornado_feed = _tn",
                      "extra_series=tuple(sorted(self._precip_amt_feed))",
@@ -19797,7 +19841,7 @@ class TestTornadoFamily(unittest.TestCase):
         for name in ("tornado_fair.json", "tornado_record"):
             self.assertIn(name, imm_sibling.OWN_FILES)
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         self.assertIn('name="tornado-fair"', src)
         self.assertIn("tornado_fair.write_files(", src)
         self.assertIn("extra_series=tuple(sorted(self._tornado_feed))", src)
@@ -19960,7 +20004,7 @@ class TestPrecipAmountFamily(unittest.TestCase):
         self.assertEqual(imm_risk_controls.GUARD_LABELS["precip_amt"], "precipitation amount")
         self.assertIn("precip_amount_fair.json", imm_sibling.OWN_FILES)
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         self.assertIn('name="precip-amount-fair"', src)
         self.assertIn("precip_amount_fair.write_files(", src)
         self.assertIn("extra_series=tuple(sorted(self._precip_amt_feed))", src)
@@ -20130,7 +20174,7 @@ class TestCpiFar(unittest.TestCase):
         self.assertFalse(hasattr(imm, "cpi_far_active"))   # no wave condition left
         # the bot runs the fair itself (no wave fair_cmd): thread cpi-far-fair
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         self.assertIn('name="cpi-far-fair"', src)
         self.assertIn("cpi_far_fair.write_files(CPI_FAR_FILE, None, get_all)", src)
         self.assertIn("cpi_far_fair.pce_note(CPI_FAR_FILE)", src)      # PCE's own log line
@@ -48327,7 +48371,7 @@ class TestEstimateFairGate(unittest.TestCase):
         2026-11-07, CA_FAIR_BAND_GATE, and takes its caps from ca_fair_caps)."""
         import inspect
         import re
-        loop = inspect.getsource(IncentiveMarketMaker)
+        loop = bot_class_source()
         est = (inspect.getsource(IncentiveMarketMaker._estimate_candidate_yield)
                + inspect.getsource(imm.estimate_fair_caps))
         gates = set(re.findall(r"_caps = (\w+_gate)\(\s*t,", loop)) \
@@ -48568,7 +48612,7 @@ class TestHitFamily(unittest.TestCase):
         self.assertIn("hit_fair", imm_risk_controls.GATE_GUARDS)
         self.assertEqual(imm_risk_controls.GUARD_LABELS["hit_fair"], "Pyth hit family")
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         self.assertIn('name="hit-fair"', src)
         self.assertIn("ht_why, ht_in, itc_caps = hit_gate(t, now_ts)", src)
         self.assertIn('_hit_state["known"] = ', src)
@@ -72749,7 +72793,7 @@ class TestFearFamily(unittest.TestCase):
         self.assertIn("fear_fair.json", imm_sibling.OWN_FILES)
         self.assertIn("fear_record", imm_sibling.OWN_FILES)
         import inspect
-        src = inspect.getsource(IncentiveMarketMaker)
+        src = bot_class_source()
         self.assertIn('name="fear-fair"', src)
         self.assertIn("fear_fair.FearWatch(fair_reader(),", src)
         self.assertIn("mq = mort_cap_quotes(mq, *_fg_lim)", src)
