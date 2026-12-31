@@ -14878,6 +14878,44 @@ CHEAP_LEAD_UNTIL = os.environ.get("IMM_CHEAP_LEAD_UNTIL", "2027-01-29T05:00:00Z"
 CHEAP_LEAD_OFF_NAME = "cheap_lead_off.txt"             # in STATUS_DIR (OFF FILES)
 CHEAP_LEAD_SALT = "cheap-lead-2026-12-31"
 _CHEAP_LEAD_WEEK0 = datetime(2026, 1, 2, 5, 0, tzinfo=timezone.utc)    # a Friday 05:00Z (Kalshi's weekly roll)
+# THE CHEAP JOIN WAIT (Jack 2026-12-31: "Cheap books should have a wait"). A
+# whole-cent rung on a sub-penny book follows its side's reference up inside its
+# own cent (cheap_side_quote's join), and it followed one cycle after each move:
+# 13:03-13:08Z 12/31 a 1,000-contract order stepped the YES side of
+# KXLOCALELECTION-27INFORTWAYNEMAYOR-RJEH 2.2 -> 2.3 -> 2.9c in five minutes and
+# our $80 rung rested beside it each time -- first in line at 2.9c, 2,758
+# contracts for the dollars that bought 4,000 at 2c. The main book's join wait
+# never sees a cheap-side rung (the rung REPLACES what the plain path built), and
+# priced its way -- the dollars a walk back would cost, the first $50 free -- a
+# move inside one cent is free at these sizes.
+# Now the rung takes a price ABOVE where it rests only once its join has wanted
+# that price or better, without a break, for CHEAP_JOIN_WAIT_SECS_PER_TICK
+# seconds for each 0.1c the price stands over the rung's ANCHOR: the lowest
+# price it rested at in the last JOIN_WAIT_ANCHOR_MIN minutes (join_wait_step in
+# 0.1c ticks: the main book's clocks, anchor and memory). So one tick up waits
+# one unit and a jump to the top of the cent nine. A lower price is taken at
+# once and the rung's dollars never change. A rung with no clocks starts from
+# where its order rests, else from its own listed cent (a restart or a new
+# listing does not join a moved level at once). Kept in memory only: the book
+# stays up over a restart, so the resting order is the memory.
+# THE LEAD TEST's own tick is not a join: a lead is never held, the rung does
+# not lead while the wait holds its join, and a level other makers bring to our
+# lead is joined without a wait (the rung rests there already).
+# While it waits the rung rests where it did only if that still scores 1% of its
+# side; under a level that fills the target alone it is out of the scored walk
+# and rests nothing until the wait is served (EARN ONLY, as ever).
+# Replay of the built functions (every logged cycle 12/28-12/31, 64 listed
+# markets, 3.56 days; MODELLED: the exact estimate, full size, nobody reacting):
+# the join moved up 187 times; of the 117 levels it moved to and later left, 57%
+# were gone inside 60 s and 80% inside two minutes. At 60 s a tick it moves up 43
+# times and gives up $0.29 of $87.86 a day (15 s: 61 moves, $0.15; 120 s: 33,
+# $0.44; 300 s: 22, $0.76). It delays a level that stays, it does not refuse it:
+# the 12/31 walk to 2.9c would have been joined about eight minutes later.
+# IMM_CHEAP_JOIN_WAIT: on (default) | dry (logged, joins as before) | off;
+# cheap_join_wait_off.txt in STATUS_DIR turns it off with no restart (OFF FILES).
+CHEAP_JOIN_WAIT_MODE = os.environ.get("IMM_CHEAP_JOIN_WAIT", "on").strip().lower()
+CHEAP_JOIN_WAIT_SECS_PER_TICK = max(0.0, _env_float("IMM_CHEAP_JOIN_WAIT_SECS_PER_TICK", 60.0))
+CHEAP_JOIN_WAIT_OFF_NAME = "cheap_join_wait_off.txt"   # in STATUS_DIR (OFF FILES)
 # THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only", to "Build it
 # at up to 5c, $50 a market, with the $300 trial stop?"). The 12/09 band study:
 # 76 Carbon Arc foot traffic markets sat out as extreme_mid (mid outside
@@ -15428,15 +15466,73 @@ def cheap_leads(entry: dict, event: str, program_start: Optional[datetime],
     return "dry" if CHEAP_LEAD_MODE == "dry" else "on"
 
 
+def cheap_join_wait_mode() -> str:
+    """THE CHEAP JOIN WAIT this cycle: "on", "dry" (computed and logged, the
+    rung joins as before) or "" -- off by IMM_CHEAP_JOIN_WAIT, by a rate of 0,
+    or by the file cheap_join_wait_off.txt (OFF FILES)."""
+    if CHEAP_JOIN_WAIT_MODE not in ("on", "dry") or CHEAP_JOIN_WAIT_SECS_PER_TICK <= 0:
+        return ""
+    if off_file_present(CHEAP_JOIN_WAIT_OFF_NAME, "cheap-side join wait"):
+        return ""
+    return CHEAP_JOIN_WAIT_MODE
+
+
+def cheap_join_wait_needed_secs(size: float, ticks_over_anchor: float) -> float:
+    """Seconds a cheap-side rung's join needs a price to stand before it rests
+    `ticks_over_anchor` 0.1c ticks over its anchor (join_wait_step's `needed`;
+    `size` is not priced: the rung's dollars are the same at every price)."""
+    return CHEAP_JOIN_WAIT_SECS_PER_TICK * max(0.0, float(ticks_over_anchor))
+
+
+def cheap_join_wait_step(st: Optional[dict], want_px: float, base_px: float,
+                         resting_px: Optional[float], now: float,
+                         led_px: Optional[float] = None
+                         ) -> Tuple[dict, float, Optional[str], float]:
+    """One cycle of THE CHEAP JOIN WAIT on one rung, in its side's own cents.
+    `want_px` where the join would rest it (cheap_side_quote's join, never
+    under `base_px`, the cent it rests in), `resting_px` where its order rests
+    now (None = nothing resting: a rung with no clocks starts from its cent),
+    `led_px` where THE LEAD TEST rested it last cycle (other makers coming to
+    our lead is not a move to wait for). Returns (state, rest_px, event,
+    held_secs) as join_wait_step does, its state in 0.1c ticks."""
+    base = int(round(float(base_px) * 10))
+    want = max(base, int(round(float(want_px) * 10)))
+    if st is not None:
+        to = None
+        if int(st["c"]) < base:
+            to = base                    # its own cent is never waited for
+        if led_px is not None:
+            led = int(round(float(led_px) * 10))
+            if max(int(st["c"]), to or 0) < want <= led:
+                to = want                # the rung rests there already, by its lead
+        if to is not None:
+            st["c"] = to
+            st["w"] = max(int(st["w"]), to)
+            for p in [p for p in st["since"] if p <= to]:
+                del st["since"][p]
+            st["h"].append([now, to])
+    rest0 = base if resting_px is None else max(base, int(round(float(resting_px) * 10)))
+    st, c, ev, held = join_wait_step(st, want, 0.0, now, rest0,
+                                     needed=cheap_join_wait_needed_secs)
+    return st, max(base, int(c)) / 10.0, ev, held
+
+
 def cheap_side_quote(ticker: str, entry: dict,
                      yes_levels: List[List[float]], no_levels: List[List[float]],
                      own_in_book: List[Tuple[str, float, float]],
                      yes_exact: List[List[float]], no_exact: List[List[float]],
                      own_exact: List[Tuple[str, float, float]],
                      target: float, df: float, pos: float,
-                     step: Optional[float] = None, lead: str = ""
+                     step: Optional[float] = None, lead: str = "",
+                     join_hold: Optional[Callable[[float, float], float]] = None
                      ) -> Tuple[Optional["Quote"], dict]:
     """A CHEAP-SIDE BOOK's one rung this cycle, or None, and why.
+
+    `join_hold` (THE CHEAP JOIN WAIT; None = no wait, as the hourly scan and
+    every replay call it): called once with (the price the join wants, the
+    rung's cent) on a whole-cent rung on a sub-penny book; the rung rests at
+    what it returns, never over the join's price and never under its cent.
+    info["join_held"] = {"want", "rests"} while it holds the rung short.
 
     `lead` (THE LEAD TEST, cheap_leads: "on" | "dry" | ""): a whole-cent rung
     on a sub-penny book that rests at its own cent beside other makers steps
@@ -15552,14 +15648,24 @@ def cheap_side_quote(ticker: str, entry: dict,
             else:
                 jp = max((k for k in mine_x if p + 1e-9 < k < hi - 1e-9), default=float(p))
         jp = round(jp, 2)
+        _jwant = jp
+        if join_hold is not None:
+            # THE CHEAP JOIN WAIT: a price over where the rung rests is taken
+            # only once it has stood its wait (called every cycle: a price
+            # that went away takes its clocks with it)
+            _jh = round(min(jp, max(float(p), float(join_hold(jp, float(p))))), 2)
+            if _jh < jp - 1e-9:
+                info["join_held"] = {"want": jp, "rests": _jh}
+                jp = _jh
         if jp > p + 1e-9:
             n = int(max(0.0, min(float(n), math.floor(size * px / jp + 1e-9) - max(0.0, held))))
             info.update(join_px=jp, n=n)
             if n < 1:
                 info["why"] = f"at its dollars at {jp:g}c ({held:+.0f} held of {size} @ {px}c)"
                 return None, info
-        if lead and jp <= p + 1e-9 and n >= 1:
+        if lead and _jwant <= p + 1e-9 and jp <= p + 1e-9 and n >= 1:
             # THE LEAD TEST: at its own cent beside other makers -> one tick up
+            # (never while THE CHEAP JOIN WAIT holds its join short of a level)
             _others = float(mine_x.get(round(float(p), 2), 0.0))
             _lp = round(float(p) + 0.1, 2)
             if _others >= 1.0 and _lp < hi - 1e-9:
@@ -22840,6 +22946,7 @@ _CONFIG_CODE_KNOBS = (
     "JOIN_WAIT_ANCHOR_MIN", "JOIN_WAIT_MEMORY_MIN", "JOIN_WAIT_SUBPENNY",
     "JOIN_WAIT_REST_MEMORY_H",
     "JOIN_WAIT_EDGE_MODE",      # the wait holds under the ladder's floor (2026-12-31)
+    "CHEAP_JOIN_WAIT_MODE", "CHEAP_JOIN_WAIT_SECS_PER_TICK",   # the cheap join wait (2026-12-31)
     # off-usual size on listed markets (2026-11-08)
     "PVD_OFF_USUAL_MODE", "PVD_OFF_USUAL_C", "PVD_OFF_USUAL_FRAC", "PVD_OFF_USUAL_HOURS", "PVD_CLOSE_CLAMP_MODE", "PVD_ZERO_OFF", "PVD_CLOSE_CLAMP_C", "UNWIND_WAVES_EXEMPT_NEW",
     "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
@@ -40358,7 +40465,8 @@ def join_wait_anchor(st: dict, now: float) -> int:
 
 
 def join_wait_step(st: Optional[dict], want: int, size: float, now: float,
-                   resting: Optional[int] = None
+                   resting: Optional[int] = None,
+                   needed: Optional[Callable[[float, float], float]] = None
                    ) -> Tuple[dict, int, Optional[str], float]:
     """One cycle of the JOIN WAIT on one side, in the side's own price space
     (YES cents for a bid, NO cents for an ask: higher = nearer the touch).
@@ -40371,8 +40479,11 @@ def join_wait_step(st: Optional[dict], want: int, size: float, now: float,
     State: c = where it rests, w = where it wants, s = when it last wanted a
     price, since = {px: when `want` last reached px} for c < px <= w, h = the
     change points [ts, c] of c inside the anchor window, hs = the hold's
-    start."""
+    start. `needed` (size, steps over the anchor) -> seconds replaces
+    join_wait_needed_secs: THE CHEAP JOIN WAIT runs these clocks in 0.1c
+    ticks at its own rate (cheap_join_wait_step)."""
     want = int(want)
+    _need = needed or join_wait_needed_secs
     if st is None or now - float(st.get("s", 0.0)) > JOIN_WAIT_MEMORY_MIN * 60.0:
         c0 = want if resting is None else min(int(resting), want)
         st = {"c": c0, "w": c0, "s": now, "since": {}, "h": [[now, c0]], "hs": None}
@@ -40391,7 +40502,7 @@ def join_wait_step(st: Optional[dict], want: int, size: float, now: float,
         anchor = min(join_wait_anchor(st, now), c)
         new_c = c
         for p in range(c + 1, want + 1):
-            if now - since.get(p, now) >= join_wait_needed_secs(size, p - anchor):
+            if now - since.get(p, now) >= _need(size, p - anchor):
                 new_c = p
             else:
                 break
@@ -45307,6 +45418,10 @@ class IncentiveMarketMaker:
         self._nfl_unearning: Dict[str, Set[str]] = {}  # sides dropped as unearning
         self._pvd_out: Dict[str, Set[str]] = {}  # post-vote dead-book sides the guard dropped
         self._cheap_noted: Dict[str, tuple] = {}  # CHEAP-SIDE BOOK rung last logged
+        # THE CHEAP JOIN WAIT: ticker -> join_wait_step's state in 0.1c ticks
+        # (memory only), and where THE LEAD TEST rested the rung last cycle
+        self._cheap_jw: Dict[str, dict] = {}
+        self._cheap_led: Dict[str, float] = {}
         # THE $100 STOP: cheap markets whose one order this cycle is the unwind
         # -> (its book side, its count), for the placement backstop's side cap
         self._cheap_unwind: Dict[str, Tuple[str, int]] = {}
@@ -59754,6 +59869,54 @@ class IncentiveMarketMaker:
             f"{' (dry: not placed)' if CHEAP_MODE != 'on' else ''} (book "
             f"{info.get('best_bid')}x{info.get('best_ask')}c)")
 
+    def _cheap_join_hold(self, t: str, side: str, want: float, base: float,
+                         own_exact, now_ts: float) -> float:
+        """THE CHEAP JOIN WAIT for one rung this cycle (cheap_side_quote's
+        `join_hold`): the price its join may rest at -- `want` with the wait
+        off or dry, else what cheap_join_wait_step allows. `own_exact` the
+        market's own resting orders (book side, YES cents, count). Never
+        raises: a failure rests the rung where the join wants (logged once)."""
+        try:
+            mode = cheap_join_wait_mode()
+            if not mode:
+                self._cheap_jw.pop(t, None)
+                return want
+            mine = [float(yx) if bs == "bid" else 100.0 - float(yx)
+                    for bs, yx, n in (own_exact or [])
+                    if n and bs == ("bid" if side == "yes" else "ask")]
+            mine = [x for x in mine if base - 1e-9 <= x < base + 1.0 - 1e-9]
+            st, rest, ev, held_s = cheap_join_wait_step(
+                self._cheap_jw.get(t), want, base, max(mine) if mine else None,
+                now_ts, self._cheap_led.get(t))
+            self._cheap_jw[t] = st
+            if ev is not None:
+                dry = "" if mode == "on" else " (dry)"
+                if ev == "hold":
+                    need = cheap_join_wait_needed_secs(
+                        0.0, int(round(want * 10)) - min(join_wait_anchor(st, now_ts),
+                                                         int(st["c"])))
+                    log(f"{self.tag} cheap join wait{dry} {t}: its side's level is "
+                        f"{want:g}c, the rung stays at {rest:g}c until that has stood "
+                        f"{need:.0f}s ({CHEAP_JOIN_WAIT_SECS_PER_TICK:g}s for each 0.1c "
+                        f"over where it rested)")
+                elif ev == "join":
+                    log(f"{self.tag} cheap join wait{dry} {t}: joined {rest:g}c after "
+                        f"{held_s:.0f}s")
+                else:
+                    log(f"{self.tag} cheap join wait{dry} {t}: the level it waited on "
+                        f"left after {held_s:.0f}s; the rung is at {rest:g}c")
+            if len(self._cheap_jw) > 4000:            # rungs gone past their memory
+                mem = JOIN_WAIT_MEMORY_MIN * 60.0
+                self._cheap_jw = {k: v for k, v in self._cheap_jw.items()
+                                  if now_ts - float(v.get("s", 0.0)) <= mem}
+            return rest if mode == "on" else want
+        except Exception as e:          # never costs the cycle: where the join wants
+            if not getattr(self, "_cheap_jw_err_logged", False):
+                self._cheap_jw_err_logged = True
+                log(f"{self.tag} ! cheap join wait failed on {t} ({e!r}); the rung "
+                    f"joins where it wants (logged once)")
+            return want
+
     def _cheap_side_note(self, t: str, q: Optional["Quote"], info: dict,
                          meta: "MarketMeta") -> None:
         """Log a CHEAP-SIDE BOOK's rung when it starts, moves or stands aside."""
@@ -59767,13 +59930,21 @@ class IncentiveMarketMaker:
         self._cheap_noted[t] = key
         side = str(info.get("side", "?")).upper()
         if q is None:
-            log(f"{self.tag} cheap {t}: {side} side rests nothing -- {info.get('why')}")
+            _jh0 = info.get("join_held") if isinstance(info.get("join_held"), dict) else None
+            log(f"{self.tag} cheap {t}: {side} side rests nothing -- {info.get('why')}"
+                + (f" (join wait: its side's level is {float(_jh0.get('want') or 0):g}c, not "
+                   f"yet stood its wait)" if _jh0 is not None else ""))
             return
         usd = float(info.get("share") or 0.0) / 2.0 * float(meta.dollars_per_day or 0.0)
         # a whole-cent px on a sub-penny book rests at its join (cheap_side_quote)
         _jp = info.get("join_px")
         info = dict(info, px=_jp) if _jp is not None else info
         _how = " (joined the sub-penny reference)" if _jp is not None else ""
+        _jh = info.get("join_held") if isinstance(info.get("join_held"), dict) else None
+        if _jh is not None:
+            # THE CHEAP JOIN WAIT holds it short of its side's level
+            _how = (f" (join wait: its side's level is {float(_jh.get('want') or 0):g}c, "
+                    f"not yet stood its wait)")
         if _ld is not None:
             # THE LEAD TEST: what it weighed, taken or not
             _lw = (f"{_ld.get('px'):g}c x{_ld.get('n')} over {float(_ld.get('others') or 0):,.0f} "
@@ -65911,7 +66082,12 @@ class IncentiveMarketMaker:
                         step=_meta.price_step,
                         # THE LEAD TEST: its event's arm this reward period
                         lead=cheap_leads(_cheap, _meta.event_ticker,
-                                         _meta.program_start, now_utc))
+                                         _meta.program_start, now_utc),
+                        # THE CHEAP JOIN WAIT: a level over the rung stands first
+                        join_hold=lambda _w, _b: self._cheap_join_hold(
+                            _t, _cheap["cheap"]["side"], _w, _b,
+                            own_exact_by_ticker.get(_t, []) if self.live else [],
+                            now_ts))
                 _rung = None
                 _cnear = None
                 if not (_cstop or _ccap):
@@ -65919,6 +66095,11 @@ class IncentiveMarketMaker:
                         _rung = _csq(cap_pos)
                     except Exception as e:  # never costs the cycle: nothing rests
                         _rung = (None, {"why": f"failed ({e!r})"})
+                    # where THE LEAD TEST rests it (THE CHEAP JOIN WAIT reads it next cycle)
+                    if _rung[0] is not None and _rung[1].get("lead_px") is not None:
+                        self._cheap_led[t] = float(_rung[1]["lead_px"])
+                    else:
+                        self._cheap_led.pop(t, None)
                     _rheld = cap_pos if _cs == "yes" else -cap_pos
                     if _rung[0] is None and _rheld >= 1 and CHEAP_CAP_UNWIND \
                             and CHEAP_NEAR_CAP_FRAC > 0 \
@@ -65936,6 +66117,7 @@ class IncentiveMarketMaker:
                 else:
                     self.state.cheap_cap_unwind.pop(t, None)
                 if _cstop or _ccap:
+                    self._cheap_led.pop(t, None)      # no rung: no lead to remember
                     try:
                         _cq, _ci = cheap_unwind_quote(
                             t, _cs, own_pos, _cavg, *orderbook_exact_levels(ob),
@@ -71581,6 +71763,14 @@ class IncentiveMarketMaker:
                f"off file {CHEAP_LEAD_OFF_NAME}"
                + (" -- DRY: logged, nothing moves" if CHEAP_LEAD_MODE == "dry" else "")
                if CHEAP_LEAD_MODE in ("test", "dry") else " -- every cheap-side rung rests as before"))
+        log(f"cheap-side join wait (2026-12-31): {CHEAP_JOIN_WAIT_MODE}"
+            + (f" -- a whole-cent rung on a sub-penny book takes a higher level inside its "
+               f"cent only once that has stood {CHEAP_JOIN_WAIT_SECS_PER_TICK:g}s for each "
+               f"0.1c over where the rung rested (a lower one at once, the dollars unchanged): "
+               f"{'RUNNING' if cheap_join_wait_mode() else 'not running now'}; "
+               f"off file {CHEAP_JOIN_WAIT_OFF_NAME}"
+               + (" -- DRY: logged, joins as before" if CHEAP_JOIN_WAIT_MODE == "dry" else "")
+               if CHEAP_JOIN_WAIT_MODE in ("on", "dry") else " -- the join follows at once"))
         log(f"no bid under the reference price (2026-12-30): {REF_ONLY_MODE}"
             + (f" on {', '.join(sorted(REF_ONLY_SERIES)) or 'no series'} -- with EARN ONLY: a bid "
                "that adds rests only with under a fifth of the target in front of it "

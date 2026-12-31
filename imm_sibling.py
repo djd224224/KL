@@ -104,6 +104,7 @@ INPUT_FILES: Tuple[str, ...] = (
     "tox_pause_off.txt", "tox_halve_off.txt", "precip_pull_test_off.txt",
     "sports_night_off.txt",          # the sports ladders' overnight size (2026-12-29)
     "cheap_lead_off.txt",            # the cheap-side lead test (2026-12-31)
+    "cheap_join_wait_off.txt",       # the cheap-side join wait (2026-12-31)
     # the family ceilings (by hand) and the size steps (imm_size_steps.py)
     "size_ceilings.json", "size_steps.json",
     # the info-risk gate's verdicts (imm_info_risk.py) and Jack's keeps

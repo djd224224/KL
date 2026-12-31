@@ -63427,8 +63427,325 @@ class TestCheapLeadTest(unittest.TestCase):
     def test_wiring(self):
         src = bot_class_source()
         self.assertIn("lead=cheap_leads(_cheap, _meta.event_ticker,", src)
-        self.assertIn("_meta.program_start, now_utc))", src)
+        self.assertIn("_meta.program_start, now_utc),", src)
         self.assertIn("cheap-side lead test (2026-12-31): {CHEAP_LEAD_MODE}", src)   # the start-up line
+
+
+class TestCheapJoinWait(unittest.TestCase):
+    """Jack 2026-12-31: "Cheap books should have a wait". A whole-cent rung on
+    a sub-penny book followed its side's level up inside its cent one cycle
+    after each move (13:03-13:08Z 12/31, KXLOCALELECTION-27INFORTWAYNEMAYOR-
+    RJEH: 2.2 -> 2.3 -> 2.9c behind a 1,000-contract order). THE CHEAP JOIN
+    WAIT: a higher price is taken only once the join has wanted it for 60 s
+    for each 0.1c over where the rung rested; a lower one at once."""
+    T = "KXGOOD-99DEC31-A"
+    X = staticmethod(TestCheapLeadTest.X)
+
+    def setUp(self):
+        TestCheapSideBooks.setUp(self)
+        imm._off_files.clear()
+
+    def tearDown(self):
+        try:
+            os.remove(os.path.join(imm.STATUS_DIR, imm.CHEAP_JOIN_WAIT_OFF_NAME))
+        except FileNotFoundError:
+            pass
+        imm._off_files.clear()
+        TestCheapSideBooks.tearDown(self)
+
+    def test_a_higher_price_stands_its_wait_and_a_lower_one_is_taken_at_once(self):
+        S = imm.cheap_join_wait_step
+        self.assertEqual((imm.CHEAP_JOIN_WAIT_MODE, imm.CHEAP_JOIN_WAIT_SECS_PER_TICK),
+                         ("on", 60.0))
+        self.assertEqual(imm.cheap_join_wait_needed_secs(4000, 5), 300.0)
+        self.assertEqual(imm.cheap_join_wait_needed_secs(99999, 0), 0.0)     # dollars not priced
+        t0 = 1_000_000.0
+        # nothing resting, its side's level at 2.5c: it starts from its own cent
+        st, rest, ev, _ = S(None, 2.5, 2.0, None, t0)
+        self.assertEqual((rest, ev), (2.0, "hold"))
+        # one tick a minute over its anchor, the clocks side by side: 2.1c after 60 s...
+        st, rest, ev, _ = S(st, 2.5, 2.0, None, t0 + 59)
+        self.assertEqual((rest, ev), (2.0, None))
+        st, rest, ev, _ = S(st, 2.5, 2.0, None, t0 + 60)
+        self.assertEqual((rest, ev), (2.1, None))
+        st, rest, ev, _ = S(st, 2.5, 2.0, None, t0 + 179)
+        self.assertEqual(rest, 2.2)
+        # ...and the level itself after 5 x 60 s: priced from the anchor (2c), not from 2.2c
+        st, rest, ev, _ = S(st, 2.5, 2.0, None, t0 + 299)
+        self.assertEqual((rest, ev), (2.4, None))
+        st, rest, ev, held = S(st, 2.5, 2.0, None, t0 + 300)
+        self.assertEqual((rest, ev, held), (2.5, "join", 300.0))
+        # the level steps on to 2.9c: nine ticks over the anchor still in the window
+        st, rest, ev, _ = S(st, 2.9, 2.0, None, t0 + 400)
+        self.assertEqual((rest, ev), (2.5, "hold"))
+        st, rest, ev, _ = S(st, 2.9, 2.0, None, t0 + 400 + 479)
+        self.assertEqual(rest, 2.7)
+        # it drops back: taken at once, and the clocks over it are gone
+        st, rest, ev, _ = S(st, 2.2, 2.0, None, t0 + 900)
+        self.assertEqual((rest, ev), (2.2, "gone"))
+        st, rest, ev, _ = S(st, 2.9, 2.0, None, t0 + 901)
+        self.assertEqual((rest, ev), (2.2, "hold"))
+        # a level that left before its wait was served
+        st, rest, ev, _ = S(None, 2.3, 2.0, None, t0)
+        st, rest, ev, held = S(st, 2.0, 2.0, None, t0 + 30)
+        self.assertEqual((rest, ev, held), (2.0, "gone", 30.0))
+        # a rung that has rested at 2.5c: 2.6c is one tick over it
+        st, rest, _, _ = S(None, 2.5, 2.0, 2.5, t0)
+        self.assertEqual(rest, 2.5)
+        st, rest, _, _ = S(st, 2.5, 2.0, 2.5, t0 + 31 * 60)
+        st, rest, _, _ = S(st, 2.6, 2.0, 2.5, t0 + 31 * 60 + 1)
+        st, rest, _, _ = S(st, 2.6, 2.0, 2.5, t0 + 31 * 60 + 61)
+        self.assertEqual(rest, 2.6)
+
+    def test_where_it_starts_and_what_is_never_waited_for(self):
+        S = imm.cheap_join_wait_step
+        t0 = 1_000_000.0
+        # no clocks (a restart): it starts from where its order rests -- a level it
+        # already joined is kept, a level over its order waits
+        self.assertEqual(S(None, 2.5, 2.0, 2.5, t0)[1:3], (2.5, None))
+        self.assertEqual(S(None, 2.9, 2.0, 2.5, t0)[1:3], (2.5, "hold"))
+        self.assertEqual(S(None, 2.3, 2.0, 2.9, t0)[1:3], (2.3, None))     # lower: at once
+        # an order outside its cent is no memory: its own cent
+        self.assertEqual(S(None, 2.5, 2.0, 1.4, t0)[1:3], (2.0, "hold"))
+        # its own cent is never waited for: it rested in the 1c cent (the other side's
+        # best had pushed it down), now it is a 2c rung again
+        st, rest, _, _ = S(None, 1.4, 1.0, 1.4, t0)
+        st, rest, ev, _ = S(st, 2.0, 2.0, None, t0 + 60)
+        self.assertEqual((rest, ev), (2.0, None))
+        # THE LEAD TEST: other makers came to OUR 2.1c lead -- the rung rests there
+        # already, nothing to wait for...
+        st, rest, _, _ = S(None, 2.0, 2.0, None, t0)
+        st, rest, ev, _ = S(st, 2.1, 2.0, None, t0 + 60, led_px=2.1)
+        self.assertEqual((rest, ev), (2.1, None))
+        # ...a level OVER the lead waits like any other, priced from the 2c it rested at
+        st, rest, ev, _ = S(st, 2.4, 2.0, None, t0 + 120, led_px=None)
+        self.assertEqual((rest, ev), (2.1, "hold"))
+        # ...and without the lead the same move waits
+        st, rest, _, _ = S(None, 2.0, 2.0, None, t0)
+        self.assertEqual(S(st, 2.1, 2.0, None, t0 + 30)[1:3], (2.0, "hold"))
+        # the main book's wait is what it was: its own price by default
+        # (4,000 one cent up is $40 at risk, inside its $50 allowance; two cents is not)
+        self.assertEqual(imm.join_wait_step(None, 44, 4000.0, t0, 42)[1], 43)
+        self.assertEqual(imm.join_wait_step(None, 44, 4000.0, t0, 42,
+                                            needed=lambda size, steps: 0.0)[1], 44)
+
+    def q_(self, px, ye, ne, hold=None, lead="", side="yes", size=4000, step=0.001):
+        e = {"size": size, "cheap": {"side": side, "px": px}}
+        return imm.cheap_side_quote(self.T, e, [[int(p), n] for p, n in ye],
+                                    [[int(p), n] for p, n in ne], [], [list(x) for x in ye],
+                                    [list(x) for x in ne], [], 1000.0, 0.5, 0.0,
+                                    step=step, lead=lead, join_hold=hold)
+
+    REF = [(2.5, 300.0), (2.0, 3000.0)]           # the side's level at 2.5c, 3,000 at our 2c
+    OTHER = [(97.0, 5000.0)]                      # the YES ask at 3c
+
+    def test_the_rung_rests_at_what_the_wait_allows_at_the_same_dollars(self):
+        # no wait (the hourly scan, every replay): the join as it always was
+        q, info = self.q_(2, self.REF, self.OTHER)
+        self.assertEqual(self.X(q), ("bid", 2, 2.5, 3200))
+        self.assertNotIn("join_held", info)
+        calls = []
+
+        def hold(to):
+            def f(want, base):
+                calls.append((want, base))
+                return to
+            return f
+        # held at its cent: its own price and size, and it says so
+        q, info = self.q_(2, self.REF, self.OTHER, hold=hold(2.0))
+        self.assertEqual(self.X(q), ("bid", 2, 2.0, 4000))
+        self.assertEqual(info["join_held"], {"want": 2.5, "rests": 2.0})
+        self.assertNotIn("join_px", info)
+        self.assertEqual(calls, [(2.5, 2.0)])
+        # part of the way: 2.2c, 4,000 x 2c / 2.2c = 3,636 -- the dollars never change
+        q, info = self.q_(2, self.REF, self.OTHER, hold=hold(2.2))
+        self.assertEqual(self.X(q), ("bid", 2, 2.2, 3636))
+        self.assertEqual((info["join_px"], info["join_held"]), (2.2, {"want": 2.5, "rests": 2.2}))
+        # served: the join, nothing held
+        q, info = self.q_(2, self.REF, self.OTHER, hold=hold(2.5))
+        self.assertEqual(self.X(q), ("bid", 2, 2.5, 3200))
+        self.assertNotIn("join_held", info)
+        # never over the join's price, never under its cent
+        self.assertEqual(self.X(self.q_(2, self.REF, self.OTHER, hold=hold(2.9))[0]),
+                         ("bid", 2, 2.5, 3200))
+        self.assertEqual(self.X(self.q_(2, self.REF, self.OTHER, hold=hold(0.0))[0]),
+                         ("bid", 2, 2.0, 4000))
+        # THE LEAD TEST does not lead while the wait holds the join (3,000 share our 2c)...
+        q, info = self.q_(2, self.REF, self.OTHER, hold=hold(2.0), lead="on")
+        self.assertEqual(self.X(q), ("bid", 2, 2.0, 4000))
+        self.assertNotIn("lead", info)
+        # ...and leads as before where the join wants its own cent (the wait is still
+        # told: a price that went away takes its clocks with it)
+        del calls[:]
+        q, info = self.q_(2, [(2.0, 3000.0)], self.OTHER, hold=hold(2.0), lead="on")
+        self.assertEqual(self.X(q), ("bid", 2, 2.1, 3809))
+        self.assertEqual(calls, [(2.0, 2.0)])
+        # a NO rung: the same in its own cents (YES ask 97.5c -> held at 98c)
+        q, info = self.q_(2, [(97.0, 5000.0)], self.REF, side="no", hold=hold(2.0))
+        self.assertEqual(self.X(q), ("ask", 98, 98.0, 4000))
+        self.assertEqual(info["join_held"], {"want": 2.5, "rests": 2.0})
+        # a level that fills the target alone (5,000 of 1,000): a rung held under it is out
+        # of the scored walk, so it rests NOTHING until the wait is served (EARN ONLY)
+        q, info = self.q_(2, [(2.5, 5000.0), (2.0, 3000.0)], self.OTHER, hold=hold(2.0))
+        self.assertIsNone(q)
+        self.assertEqual((info["why"], info["join_held"]),
+                         ("the rung is out of the scored walk", {"want": 2.5, "rests": 2.0}))
+        # a whole-cent market and a sub-penny rung have no join: the wait is never asked
+        del calls[:]
+        self.q_(2, [(2.0, 3000.0)], self.OTHER, hold=hold(2.0), step=0.01)
+        self.q_(0.5, [(0.5, 3000.0)], [(99.0, 5000.0)], hold=hold(0.5))
+        self.assertEqual(calls, [])
+        # the hourly scan lists without it
+        with open("cheap_scan.py", encoding="utf-8") as f:
+            self.assertNotIn("join_hold", f.read())
+
+    def _level(self, yes=(("0.0210", "300"),)):
+        """KXGOOD on a sub-penny grid: other makers' YES bids (default 300 at
+        2.1c, a fifth of the 1,000 target and more: the side's level), the YES
+        ask at 3.0c; listed YES 2c x 4,000."""
+        c = TestCheapSideBooks._long_shot(FakeClient(), yes=yes, no=(("0.9700", "5000"),))
+        c.markets[self.T].update(yes_bid_dollars="0.0200", yes_ask_dollars="0.0300",
+                                 price_ranges=[{"start": "0.0000", "end": "1.0000",
+                                                "step": "0.0010"}])
+        TestCheapSideBooks._write(self, {self.T: {"side": "yes", "px": 2, "size": 4000}})
+        return c
+
+    def _rest(self, bot):
+        return [(o["book_side"], o["yes_price_exact"], o["remaining_count"])
+                for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+
+    def _again(self, bot):
+        lines = []
+        bot.state.universe_at = 0.0
+        with mock.patch.object(imm, "log", lines.append):
+            bot.run_cycle()
+        return lines
+
+    def test_the_loop_waits_then_joins(self):
+        with mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "hold"):
+            bot, lines = TestCheapSideBooks._cycle(self, self._level())
+            # a level at 2.1c it has not seen stand: the rung rests at its own cent
+            self.assertEqual(self._rest(bot), [("bid", 2.0, 4000.0)], lines[-40:])
+            self.assertTrue(any("cheap join wait KXGOOD-99DEC31-A: its side's level is 2.1c, "
+                                "the rung stays at 2c until that has stood 60s (60s for each "
+                                "0.1c over where it rested)" in x for x in lines),
+                            [x for x in lines if "cheap" in x])
+            self.assertTrue(any("YES bid 2c x4000 (join wait: its side's level is 2.1c, not "
+                                "yet stood its wait)" in x for x in lines),
+                            [x for x in lines if "cheap" in x])
+            # the same book a cycle later, inside the wait: the same order
+            oid = [o["order_id"] for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+            self._again(bot)
+            self.assertEqual([o["order_id"] for o in bot.state.sim_orders.values()
+                              if o["ticker"] == self.T], oid)
+            # the level has stood its minute: joined, at the same dollars
+            st = bot._cheap_jw[self.T]
+            st["since"] = {p: v - 100.0 for p, v in st["since"].items()}
+            st["h"] = [[a - 100.0, b] for a, b in st["h"]]
+            st["hs"] -= 100.0
+            lines = self._again(bot)
+            self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])
+            self.assertTrue(any("cheap join wait KXGOOD-99DEC31-A: joined 2.1c after" in x
+                                for x in lines), [x for x in lines if "cheap" in x])
+            # off: the join follows at once, as before
+            with mock.patch.object(imm, "CHEAP_JOIN_WAIT_MODE", "off"):
+                bot, lines = TestCheapSideBooks._cycle(self, self._level())
+                self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])
+                self.assertFalse(any("join wait" in x and "cheap" in x for x in lines))
+            # dry: computed and logged, the rung joins as before
+            with mock.patch.object(imm, "CHEAP_JOIN_WAIT_MODE", "dry"):
+                bot, lines = TestCheapSideBooks._cycle(self, self._level())
+                self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])
+                self.assertTrue(any("cheap join wait (dry) KXGOOD-99DEC31-A: its side's level "
+                                    "is 2.1c" in x for x in lines),
+                                [x for x in lines if "cheap" in x])
+
+    def test_other_makers_joining_our_lead_is_not_waited_for(self):
+        with mock.patch.object(imm, "CHEAP_LEAD_UNTIL", "2999-01-01T00:00:00Z"), \
+                mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "lead"):
+            c = self._level(yes=(("0.0200", "5000"),))
+            bot, lines = TestCheapSideBooks._cycle(self, c)
+            self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])    # the lead
+            self.assertEqual(bot._cheap_led, {self.T: 2.1})
+            # a maker answers at 2.1c: the rung is there already -- the same order, no wait
+            oid = [o["order_id"] for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+            c.books[self.T]["orderbook_fp"]["yes_dollars"] = [["0.0210", "300"],
+                                                              ["0.0200", "5000"]]
+            lines = self._again(bot)
+            self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])
+            self.assertEqual([o["order_id"] for o in bot.state.sim_orders.values()
+                              if o["ticker"] == self.T], oid)
+            self.assertFalse(any("cheap join wait" in x for x in lines),
+                             [x for x in lines if "cheap" in x])
+            self.assertEqual(bot._cheap_led, {})        # a join now, not a lead
+            # the maker steps on to 2.3c: that waits
+            c.books[self.T]["orderbook_fp"]["yes_dollars"] = [["0.0230", "300"],
+                                                              ["0.0200", "5000"]]
+            lines = self._again(bot)
+            self.assertEqual(self._rest(bot), [("bid", 2.1, 3809.0)], lines[-40:])
+            self.assertTrue(any("cheap join wait KXGOOD-99DEC31-A: its side's level is 2.3c, "
+                                "the rung stays at 2.1c until that has stood 180s" in x
+                                for x in lines), [x for x in lines if "cheap" in x])
+
+    def test_the_bot_side_and_the_switches(self):
+        with mock.patch.object(imm, "cheap_lead_arm", lambda ev, ps: "hold"):
+            bot, _ = TestCheapSideBooks._cycle(self, self._level())
+        H = bot._cheap_join_hold
+        t0 = 2_000_000.0
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            # no clocks: it starts from its own resting order -- a YES rung's bid...
+            bot._cheap_jw.clear()
+            self.assertEqual(H(self.T, "yes", 2.5, 2.0, [("bid", 2.5, 3200.0)], t0), 2.5)
+            # ...a NO rung's is a YES ask (97.5c = NO 2.5c); the other side's orders (an
+            # unwind) and orders outside its cent are not its rung
+            bot._cheap_jw.clear()
+            self.assertEqual(H(self.T, "no", 2.5, 2.0, [("ask", 97.5, 3200.0)], t0), 2.5)
+            bot._cheap_jw.clear()
+            self.assertEqual(H(self.T, "yes", 2.5, 2.0, [("ask", 2.5, 3200.0),
+                                                         ("bid", 1.5, 100.0)], t0), 2.0)
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("cheap join wait KXGOOD-99DEC31-A: its side's level is 2.5c, the rung "
+                          "stays at 2c until that has stood 300s", lines[0])
+            # dry: where the join wants, the clocks still kept
+            bot._cheap_jw.clear()
+            with mock.patch.object(imm, "CHEAP_JOIN_WAIT_MODE", "dry"):
+                self.assertEqual(H(self.T, "yes", 2.5, 2.0, [], t0), 2.5)
+                self.assertIn(self.T, bot._cheap_jw)
+            # off, a rate of 0, the off file: where the join wants, and the clocks are dropped
+            with mock.patch.object(imm, "CHEAP_JOIN_WAIT_MODE", "off"):
+                self.assertEqual(imm.cheap_join_wait_mode(), "")
+                self.assertEqual(H(self.T, "yes", 2.5, 2.0, [], t0), 2.5)
+                self.assertEqual(bot._cheap_jw, {})
+            with mock.patch.object(imm, "CHEAP_JOIN_WAIT_SECS_PER_TICK", 0.0):
+                self.assertEqual(imm.cheap_join_wait_mode(), "")
+            self.assertEqual(imm.cheap_join_wait_mode(), "on")
+            open(os.path.join(imm.STATUS_DIR, imm.CHEAP_JOIN_WAIT_OFF_NAME), "w").close()
+            imm._off_files.clear()
+            self.assertEqual(imm.cheap_join_wait_mode(), "")
+            self.assertEqual(H(self.T, "yes", 2.5, 2.0, [], t0), 2.5)
+            os.remove(os.path.join(imm.STATUS_DIR, imm.CHEAP_JOIN_WAIT_OFF_NAME))
+            imm._off_files.clear()
+            self.assertEqual(imm.cheap_join_wait_mode(), "on")
+            self.assertEqual(H(self.T, "yes", 2.5, 2.0, [], t0), 2.0)
+            # a failure never costs the rung: where the join wants, logged once
+            del lines[:]
+            with mock.patch.object(imm, "cheap_join_wait_step",
+                                   mock.Mock(side_effect=RuntimeError("boom"))):
+                self.assertEqual(H(self.T, "yes", 2.5, 2.0, [], t0), 2.5)
+                self.assertEqual(H(self.T, "yes", 2.5, 2.0, [], t0), 2.5)
+            self.assertEqual(len([x for x in lines if "cheap join wait failed" in x]), 1, lines)
+        import imm_sibling
+        self.assertIn(imm.CHEAP_JOIN_WAIT_OFF_NAME, imm_sibling.INPUT_FILES)   # by hand, never the bot's
+
+    def test_wiring(self):
+        src = bot_class_source()
+        self.assertIn("join_hold=lambda _w, _b: self._cheap_join_hold(", src)
+        self.assertIn("cheap-side join wait (2026-12-31): {CHEAP_JOIN_WAIT_MODE}", src)   # the start-up line
+        self.assertIn("self._cheap_led[t] = float(_rung[1][\"lead_px\"])", src)
+        with open("incentive_mm.py", encoding="utf-8") as f:
+            whole = f.read()
+        self.assertIn('"CHEAP_JOIN_WAIT_MODE", "CHEAP_JOIN_WAIT_SECS_PER_TICK",', whole)   # in the run config
 
 
 class TestCheapRungPassesTheTwinCheck(unittest.TestCase):
