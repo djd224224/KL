@@ -11,7 +11,9 @@ side in any family, the buy side in two-market election pairs. A lead that
 fills is hedged on its siblings once the set locks a profit; an order resting
 ahead of a lead was fought to a 5c stop, from 2026-10-30 only once it left
 the lead under half of its side (Jack: "Hold at one half"), and since
-2026-11-01 never: a lead stays where it rests (Jack: "Yes, hold always").
+2026-11-01 never: a lead stays where it rests (Jack: "Yes, hold always"),
+unless it keeps under 1% of its side there: since 2026-12-03 it then moves up
+to join the side's best price, never ahead of it (Jack: "join top").
 
 Since 2026-10-29 (Jack: "1 and 2") every maker fill that opens a position
 in such an event, or on a threshold ladder ("above X" strikes of one
@@ -110,9 +112,12 @@ pulled, etc"):
               side where it rested (the bot's _side_share, at the last cycle
               before it acted) and what the bot did, against the hold bar of
               the time -- held (it kept the bar and stayed), fought (under
-              the bar: it re-led nearer the model), chased (it moved up
-              while it kept the bar: the old 95% bar's habit, none expected
-              since c06a4f7, and since the hold-always rule any move up),
+              the bar: it re-led nearer the model), joined (it kept under
+              1% of its side and moved up to the side's best price: the
+              bot's JOIN THE TOP rule since 2026-12-03; its own line since
+              Jack 2026-12-31: "Yes"), chased (it moved up while it kept
+              the bar: the old 95% bar's habit, none expected since
+              c06a4f7, and since the hold-always rule any other move up),
               stayed under the bar (the order sat at or past the lead's
               cap), moved down, stopped resting; then the sides most orders
               stood ahead of
@@ -192,6 +197,9 @@ HALF_BAR = 0.5                  # the hold bar from HOLD_HALF_SINCE to HOLD_ALWA
 # 89b956f live (Jack 2026-11-01: "Yes, hold always"; run e07e312c): before it
 # a lead fought any order that left it under half of its side
 HOLD_ALWAYS_SINCE = datetime(2026, 11, 1, 16, 7, 43, tzinfo=timezone.utc).timestamp()
+# 5c62511 live (Jack 2026-12-03: "dont re-lead but join top"; run 361ea2a9):
+# before it a lead that kept next to nothing held, or re-led ahead at zero
+JOIN_TOP_SINCE = datetime(2026, 12, 3, 1, 38, 26, tzinfo=timezone.utc).timestamp()
 
 _LEAD = re.compile(
     r"^(\S+ \S+)Z \[IMM\] (comp|fair) lead( \(dry\))? (\S+) (bid|ask): (\d+) @ (\d+)c, "
@@ -810,7 +818,8 @@ def orders_ahead(leads: dict, a_ts: float, b_ts: float) -> dict:
     rested (the bot's _side_share at the last cycle before the spell ended:
     what the bot acted on; "low" its lowest) and how the spell ended --
     "held" (the lead stayed until nothing was ahead, or the rows end),
-    "fought" (it moved up), "down" (it moved down), "gone" (it stopped
+    "fought" (it moved up; "best_after" the side's best external price in
+    the row that shows it there), "down" (it moved down), "gone" (it stopped
     resting, or the side stopped leading). A spell is one lead price with
     orders ahead of it, however they come and go. A lead is the side's top
     rung while the day log has the side leading (spans LEAD_GAP_SECS apart
@@ -827,10 +836,10 @@ def orders_ahead(leads: dict, a_ts: float, b_ts: float) -> dict:
     open_: dict = {}
     rows = 0
 
-    def close(key, outcome, moved=None):
+    def close(key, outcome, moved=None, best_after=None):
         e = open_.pop(key, None)
         if e is not None:
-            e.update(outcome=outcome, moved=moved)
+            e.update(outcome=outcome, moved=moved, best_after=best_after)
             events.append(e)
 
     def noted(key, ts):
@@ -867,7 +876,7 @@ def orders_ahead(leads: dict, a_ts: float, b_ts: float) -> dict:
             e = open_.get(key)
             if e is not None and top != e["top"]:
                 if lead_like:
-                    close(key, "fought" if top > e["top"] else "down", top - e["top"])
+                    close(key, "fought" if top > e["top"] else "down", top - e["top"], best)
                 else:
                     close(key, "gone")          # the lead is no longer the top rung
                 e = None
@@ -903,21 +912,46 @@ def bar_at(ts: float) -> float:
     return HALF_BAR if ts < HOLD_ALWAYS_SINCE else hold_bar()
 
 
+def joined_top(e: dict) -> bool:
+    """Did this move up follow the bot's JOIN THE TOP rule: the lead kept
+    under COMP_LEAD_JOIN_TOP_SHARE of its side where it rested and went to
+    the side's best external price, never past it -- the best in front of it
+    at the last cycle before, or, where that had moved by the time the bot
+    acted, the best beside it after."""
+    return (e["outcome"] == "fought" and e["last"] >= JOIN_TOP_SINCE
+            and e["kept"] < imm.COMP_LEAD_JOIN_TOP_SHARE
+            and e["top"] + e["moved"] in (e["best"], e.get("best_after")))
+
+
+def _join_pct() -> str:
+    return f"{100 * imm.COMP_LEAD_JOIN_TOP_SHARE:g}%"
+
+
+def join_rule(ev: list) -> str:
+    """The hold-always rule's exception as the section words it, or "" (the
+    rule off, or a day wholly before it)."""
+    if imm.COMP_LEAD_JOIN_TOP_SHARE <= 0 or not any(e["last"] >= JOIN_TOP_SINCE for e in ev):
+        return ""
+    return (f"; one keeping under {_join_pct()} of its side there moves up to join the best "
+            f"price, never ahead of it (Jack 12/03: \"join top\")")
+
+
 def ahead_summary(ev: list, bar=None) -> dict:
     """The events by what the bot did, against the hold rule: "held" (kept
     the bar or more and stayed), "fought" (kept under it and moved up),
-    "chased" (moved up while it kept the bar -- the old 95% habit; under
-    the hold-always rule any move up), "under" (kept under it and stayed:
-    the order sat at or past the lead's cap, or left within a cycle),
-    "down", "gone". `bar` None: each spell against the bar of its time
-    (bar_at its last row, when the bot acted)."""
-    out: dict = {k: [] for k in ("held", "fought", "chased", "under", "down", "gone")}
+    "joined" (kept next to nothing and joined the side's best price: the
+    bot's own rule, joined_top), "chased" (moved up while it kept the bar --
+    the old 95% habit; under the hold-always rule any other move up),
+    "under" (kept under it and stayed: the order sat at or past the lead's
+    cap, or left within a cycle), "down", "gone". `bar` None: each spell
+    against the bar of its time (bar_at its last row, when the bot acted)."""
+    out: dict = {k: [] for k in ("held", "fought", "joined", "chased", "under", "down", "gone")}
     for e in ev:
         b = bar_at(e["last"]) if bar is None else bar
         if e["outcome"] == "held":
             out["held" if e["kept"] >= b else "under"].append(e)
         elif e["outcome"] == "fought":
-            out["chased" if e["kept"] >= b else "fought"].append(e)
+            out["fought" if e["kept"] < b else "joined" if joined_top(e) else "chased"].append(e)
         else:
             out[e["outcome"]].append(e)
     return out
@@ -1336,7 +1370,8 @@ def _ahead_lines(ctx) -> list:
         rule = ("  rule: a lead stays put whatever rests in front of it (Jack 11/01: \"Yes, hold "
                 "always\")"
                 + (f"; until {since} it held while it kept {HALF_BAR:.0%} of its side and moved "
-                   f"up below that" if any(e["last"] < HOLD_ALWAYS_SINCE for e in ev) else ""))
+                   f"up below that" if any(e["last"] < HOLD_ALWAYS_SINCE for e in ev) else "")
+                + join_rule(ev))
     else:
         rule = (f"  rule: a lead stays put while it keeps {bar:.0%} of its side, and moves up "
                 f"toward the model below that (Jack 10/30: \"Hold at one half\")")
@@ -1351,11 +1386,12 @@ def _ahead_lines(ctx) -> list:
     # the bar the fights and the stays under were held to: since the
     # hold-always rule only the half bar's, before it went live
     fbar = bar if 0 < bar <= 1.0 else HALF_BAR
-    for k in ("fought", "chased"):
+    other = "other " if S["joined"] else ""
+    for k in ("fought", "joined", "chased"):
         g = S[k]
         if not g:
             if k == "chased":
-                out.append("  chased 0: no lead moved up for an order in front" if bar <= 0
+                out.append(f"  chased 0: no {other}lead moved up for an order in front" if bar <= 0
                            else f"  chased 0: none moved up while it kept {bar:.0%} of its side")
             continue
         walked = [e["moved"] for e in g]
@@ -1363,6 +1399,9 @@ def _ahead_lines(ctx) -> list:
             what = "moved up" if bar > 1.0 else f"kept under {fbar:.0%}, moved up"
             note = (f"; all of them before the hold-always rule went live ({since})"
                     if bar <= 0 else "")
+        elif k == "joined":
+            what = f"kept under {_join_pct()} of its side, moved up to share the best price,"
+            note = ""
         else:
             what = ("moved up though the rule held it," if bar <= 0
                     else f"moved up though it kept {bar:.0%} or more,")
@@ -1387,7 +1426,8 @@ def _ahead_lines(ctx) -> list:
         s = ahead_summary(g)
         held = [e["kept"] for e in s["held"]]
         parts = [f"held {len(held)}" + (f" ({min(held):.0%}-{max(held):.0%})" if held else "")]
-        parts += [f"{k} {len(s[k])}" for k in ("fought", "chased", "under", "down") if s[k]]
+        parts += [f"{k} {len(s[k])}" for k in ("fought", "joined", "chased", "under", "down")
+                  if s[k]]
         kind = "fair" if g[0]["kind"] == "fair" else "complement"
         out.append(f"    {t} {side} ({kind}): {len(g)} -- {', '.join(parts)}")
     return out
@@ -2145,7 +2185,8 @@ def _ahead_html(ctx) -> list:
         rule = ("The rule: a lead stays put whatever rests in front of it (Jack 11/01: \"Yes, hold "
                 "always\")"
                 + (f"; until {since} it held while it kept {HALF_BAR:.0%} of its side and moved "
-                   f"up below that" if any(e["last"] < HOLD_ALWAYS_SINCE for e in ev) else "") + ".")
+                   f"up below that" if any(e["last"] < HOLD_ALWAYS_SINCE for e in ev) else "")
+                + join_rule(ev) + ".")
     else:
         rule = (f"The rule: a lead stays put while it keeps {bar:.0%} of its side, and moves up "
                 f"toward the model below that (Jack 10/30: \"Hold at one half\").")
@@ -2159,11 +2200,13 @@ def _ahead_html(ctx) -> list:
                      f"stayed put, kept a median {_med(kept):.0%} of its side (lowest {min(kept):.0%}), "
                      f"a median {_med([e['ahead'] for e in S['held']]):,.0f} lots in front"])
     fbar = bar if 0 < bar <= 1.0 else HALF_BAR
-    for k in ("fought", "chased"):
+    other = "other " if S["joined"] else ""
+    for k in ("fought", "joined", "chased"):
         g = S[k]
         if not g:
             if k == "chased":
-                rows.append(["chased", "0", "no lead moved up for an order in front" if bar <= 0
+                rows.append(["chased", "0",
+                             f"no {other}lead moved up for an order in front" if bar <= 0
                              else f"none moved up while it kept {bar:.0%} of its side"])
             continue
         walked = [e["moved"] for e in g]
@@ -2171,6 +2214,9 @@ def _ahead_html(ctx) -> list:
             what = "moved up" if bar > 1.0 else f"kept under {fbar:.0%}, moved up"
             note = (f"; all of them before the hold-always rule went live ({since})"
                     if bar <= 0 else "")
+        elif k == "joined":
+            what = f"kept under {_join_pct()} of its side, moved up to share the best price,"
+            note = ""
         else:
             what = ("moved up though the rule held it," if bar <= 0
                     else f"moved up though it kept {bar:.0%} or more,")
@@ -2200,7 +2246,8 @@ def _ahead_html(ctx) -> list:
         s = ahead_summary(g)
         held = [e["kept"] for e in s["held"]]
         parts = [f"held {len(held)}" + (f" ({min(held):.0%}-{max(held):.0%})" if held else "")]
-        parts += [f"{k} {len(s[k])}" for k in ("fought", "chased", "under", "down") if s[k]]
+        parts += [f"{k} {len(s[k])}" for k in ("fought", "joined", "chased", "under", "down")
+                  if s[k]]
         srows.append([_esc(t) + _small(side), "fair" if g[0]["kind"] == "fair" else "complement",
                       f"{len(g):,}", _esc(", ".join(parts))])
     h.append(f'<p style="{S_P}">Most often ({len(top)} of {len(by_side)} sides):</p>')
