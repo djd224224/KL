@@ -8660,6 +8660,7 @@ SERIES_BLOCKLIST_PREFIXES = tuple(
     + [f"{_s}-" for _s in _CUT_1202_ONE_PERSON_SERIES]
     + [p for p in os.environ.get("IMM_BLOCKLIST", "").split(",") if p]
 )
+_HAND_BLOCKLIST = frozenset(os.environ.get("IMM_BLOCKLIST", "").split(","))
 
 
 # COMPANY KPIs OFF (Jack 2026-11-08: "turn off company KPIs from quoting in
@@ -11791,7 +11792,7 @@ def testscores_cutoff(event_ticker: str) -> datetime:
 
 
 # FAR-DATED TRIAL (Jack 2026-12-31: "Don't drop far dated trial. Build with KPI block
-# lifted."; the size: "Prefer starting with quoting 100"). Fourteen series that
+# lifted."; the size: "Prefer starting with quoting 100"). Fifteen series that
 # were not quoted (KXDASH: nights only), each only while what decides it is 60 days off or more:
 #   * size: x5 (FAR_TRIAL_SIZE_MULT, the size_mult wire: 100 a side, 750 a market), the
 #     same at every hour (is_daily_series), with no size-up behind the touch
@@ -11807,20 +11808,26 @@ def testscores_cutoff(event_ticker: str) -> datetime:
 #     is 60 days before that report, and ahead of any earlier report by the same company.
 #     A company event with no day there stays blocked. Our own fills since 9/06 on the
 #     company markets, 14-60 days from the report: $342 of modelled rewards, -$569 of
-#     trading. The headcount block (EVENT_BLOCK_PATTERNS) is a rule of its own and stays;
+#     trading. The headcount block (EVENT_BLOCK_PATTERNS) is a rule of its own and stays.
+#     KXLUV is on the 2026-10-03 cut too (_CUT_KPI_SERIES): that entry stands aside for the
+#     same event over the same days (_blocked), an IMM_BLOCKLIST entry never does;
 #   * a $100 stop a day on the day's own fills (budget FAR_TRIAL_HALT_KEY), and the end:
 #     $100 down since the start, rewards counted, and imm_far_trial_report.py --enforce
 #     (the daily review's job) writes FAR_TRIAL_OFF_FILE in STATUS_DIR. While that file is
-#     there the fourteen are blocked and their positions ride, with no restart.
+#     there the fifteen are blocked and their positions ride, with no restart.
 # KXDASH-27MAYORDERS (first-quarter orders) is out 2/08: DoorDash's last three
 # fourth-quarter reports came on 2/18/2026, 2/11/2025 and 2/15/2024. KXDASH leaves the
 # nights family while the trial is on (ASTEST_MLB_SERIES).
+# KXLUV-27APRSEATS (seats flown in the first quarter; Jack 2026-12-31: "Yes", to adding it)
+# is out 1/26. Southwest's April report decides it, but its January one comes first and
+# guides the first quarter: the call is 1/28/2027 on the company's calendar, and the last
+# four releases came the afternoon before the call.
 # IMM_FAR_TRIAL=0 turns all of it off and puts KXDASH back in the nights;
 # IMM_FAR_TRIAL_STOPS sets the days (<event ticker>=<YYYY-MM-DD>, comma-separated).
 FAR_TRIAL_ENABLE = os.environ.get("IMM_FAR_TRIAL", "1") == "1"
 FAR_TRIAL_KPI_SERIES: Tuple[str, ...] = (
     "KXLUVA", "KXALKA", "KXDASH", "KXAMZNA", "KXUALA", "KXCTCA", "KXAALA", "KXMELIA",
-    "KXACA", "KXHOODA")
+    "KXACA", "KXHOODA", "KXLUV")
 FAR_TRIAL_SERIES: Tuple[str, ...] = FAR_TRIAL_KPI_SERIES + (
     "KXANTHROPICMILLENNIUM", "KXNFLSTADIUM", "KXCITYCHAMPS", "KXPRIMEENGCONSUMPTION")
 FAR_TRIAL_SIZE_MULT = _env_float("IMM_FAR_TRIAL_SIZE_MULT", 5.0)
@@ -11829,7 +11836,9 @@ FAR_TRIAL_DAILY_LOSS = _env_float("IMM_FAR_TRIAL_DAILY_LOSS", 100.0)
 FAR_TRIAL_STOP_DAYS = _env_float("IMM_FAR_TRIAL_STOP_DAYS", 60.0)
 FAR_TRIAL_STOPS: Dict[str, str] = dict(
     p.strip().split("=", 1) for p in
-    os.environ.get("IMM_FAR_TRIAL_STOPS", "KXDASH-27MAYORDERS=2027-02-08").split(",") if "=" in p)
+    os.environ.get("IMM_FAR_TRIAL_STOPS",
+                   "KXDASH-27MAYORDERS=2027-02-08,KXLUV-27APRSEATS=2027-01-26").split(",")
+    if "=" in p)
 FAR_TRIAL_OFF_FILE = "far_trial_off.txt"                        # in STATUS_DIR (OFF FILES)
 FAR_TRIAL_HALT_KEY = "FARTRIAL"
 if FAR_TRIAL_ENABLE:
@@ -11859,7 +11868,8 @@ def far_trial_stop_day(event_ticker: str) -> Optional[datetime]:
 
 def far_trial_open(ticker: str, now_utc: Optional[datetime] = None) -> bool:
     """A company market (or event) of the trial whose stop day is on file and still ahead:
-    COMPANY_KPI_BLOCK stands aside for it, and for nothing else of its series."""
+    COMPANY_KPI_BLOCK (and KXLUV's 2026-10-03 cut) stands aside for it, and for nothing
+    else of its series."""
     if not FAR_TRIAL_ENABLE or series_of(ticker) not in FAR_TRIAL_KPI_SERIES:
         return False
     stop = far_trial_stop_day(event_ticker_of(ticker))
@@ -18625,7 +18635,10 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
 # hand list; IMM_LEAD_NEW_FAMILIES=on lets every new family lead again.
 # A code family built new is listed here too until Jack opts it in (the
 # tornado count family, 2026-12-17: "Leads shouldn't auto apply to new
-# families" holds for one he asked for the same day it starts quoting).
+# families" holds for one he asked for the same day it starts quoting). A new
+# family Jack asked for by name sits on a hand list, which read as his opt-in:
+# HAND_NO_LEAD_SERIES names those (Lake Mead and the test scores, enrolled
+# 2026-12-28 with "no lead" in their own notes; Jack 2026-12-31: "Yes").
 NEW_FAMILY_PATHS = frozenset({
     "tornado count (tornado_fair.json)",
     "enroller file (extra_allow_series.json)",
@@ -18647,6 +18660,8 @@ NEW_FAMILY_PATHS = frozenset({
     # FAR PCE, 2026-12-27: the same (far CPI leads as before)
     "far PCE (cpi_far_fair.json)",
 })
+HAND_NO_LEAD_SERIES: Dict[str, str] = {
+    MEAD_SERIES: "Lake Mead", **{s: "US test scores" for s in TESTSCORES_SERIES}}
 LEAD_NEW_FAMILIES = os.environ.get("IMM_LEAD_NEW_FAMILIES", "off").strip().lower() == "on"
 LEAD_NEW_FAMILY_OK: Tuple[str, ...] = tuple(
     p.strip().upper() for p in os.environ.get("IMM_LEAD_NEW_FAMILY_OK", "").split(",")
@@ -18668,7 +18683,8 @@ def new_family_paths(ticker: str, now_ts: Optional[float] = None
     """The enroller paths that alone admit `ticker` while its series is a NEW
     FAMILY not opted into leads; None for one of Jack's families, an opt-in,
     the switch on, or a market no path admits. Cached NEW_FAMILY_CACHE_S. The
-    far-dated trial takes no lead though Jack listed it (2026-12-31)."""
+    far-dated trial and HAND_NO_LEAD_SERIES take no lead though Jack listed them
+    (2026-12-31)."""
     if LEAD_NEW_FAMILIES:
         return None
     series = ticker.split("-")[0]
@@ -18676,6 +18692,8 @@ def new_family_paths(ticker: str, now_ts: Optional[float] = None
         return None
     if far_trial_series(series):
         return ("far-dated trial",)
+    if series in HAND_NO_LEAD_SERIES:
+        return (HAND_NO_LEAD_SERIES[series],)
     now_ts = time.time() if now_ts is None else now_ts
     hit = _new_family_cache.get(ticker)
     if hit is not None and 0.0 <= now_ts - hit[0] < NEW_FAMILY_CACHE_S:
@@ -54387,6 +54405,11 @@ class IncentiveMarketMaker:
         if fuel_cut_waived(series_of(ticker)):
             # GAS ON COMBOS (2026-11-17): a listed combo with a gas leg is no gas market
             prefixes = tuple(p for p in prefixes if p not in _CUT_FUEL_ENTRIES)
+        if series_of(ticker) in _CUT_KPI_SERIES and far_trial_open(ticker):
+            # the far-dated trial (2026-12-31): the 2026-10-03 cut stands aside for an
+            # event with its stop day ahead; a hand's entry (IMM_BLOCKLIST) never does
+            cut = f"{series_of(ticker)}-"
+            prefixes = tuple(p for p in prefixes if p != cut or p in _HAND_BLOCKLIST)
         # the opportunistic AS test's states (2026-10-26): the state pattern
         # block stands aside for its members -- and for a gas-state daily
         # pick's event (2026-10-27, astest_pick_gas_ticker)

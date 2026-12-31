@@ -12561,3 +12561,13 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off.** `far_trial_off.txt` in run-logs/incentive-mm (no restart; KXDASH then quotes nothing), or `IMM_FAR_TRIAL=0` in the launcher + `restart_imm.ps1 -Task` (KXDASH back in the nights).
 - **To add a company event.** `IMM_FAR_TRIAL_STOPS` = `<event ticker>=<YYYY-MM-DD>`, comma-separated; the launcher's value replaces the default, so keep KXDASH-27MAYORDERS in it.
 - **Tests:** test_incentive_mm `test_the_far_trial_*` (open and blocked by event, the stop, the size at every hour and depth, no lead, the budget, the switch), test_imm_far_trial_report, test_imm_feed_audit (the words).
+
+## 2026-12-31 — Southwest's first-quarter seats join the far-dated trial; Lake Mead and the test scores lead only by opt-in (Jack: "Yes", to both)
+
+- **KXLUV-27APRSEATS** (Southwest's seats flown in the first quarter of 2027) quotes on the trial's terms: 100 a side, 750 a side in the event, no lead, the shared $100 budget. The trial is fifteen series now.
+- **Out 00:00 ET 1/26/2027** (`FAR_TRIAL_STOPS`). Southwest's April report decides it, but the January report comes first and guides the first quarter. The company's calendar has that call on 1/28/2027, no release date; the last four releases came the afternoon before the call. After the January report a second stop day near 2/20 (60 days before the April one) is possible, by hand.
+- **Two blocks stood in the way.** The 11/08 company KPI block, and Jack's own 10/03 cut (`_CUT_KPI_SERIES`, "KXLUV-"). `_blocked` now sets the cut's entry aside for a trial event whose stop day is ahead, and for nothing else: KXLUV-27APRFARE stays out, every other cut company stays out, and a `KXLUV-` entry in `IMM_BLOCKLIST` still wins. `series_blocklisted("KXLUV")` still says yes, so no enroller picks the series up.
+- **Lake Mead and the test scores** (KXMEAD, KXUSTESTSREADING, KXUSTESTSMATH) could take a book or ladder lead: a hand list admits them, and that read as an opt-in, though their notes say "no lead". `HAND_NO_LEAD_SERIES` names them in `new_family_paths`; `IMM_LEAD_NEW_FAMILY_OK` still opts one in. Every series put on a hand list since the 12/16 rule was checked: these three were the only ones with the hole.
+- `imm_feed_audit.block_reason` reads the ended trial ahead of the prefix list, as `_blocked` does.
+- **Off.** Southwest alone: `IMM_FAR_TRIAL_STOPS=KXDASH-27MAYORDERS=2027-02-08` in the launcher, or `KXLUV-` in `IMM_BLOCKLIST`, + `restart_imm.ps1 -Task`; market_stop.json without a restart. The whole trial: as in the entry above.
+- **Tests:** test_incentive_mm `test_the_far_trial_lifts_southwests_cut_for_its_seats_event_alone`, `test_lake_mead_and_the_scores_lead_only_by_opt_in`; test_imm_feed_audit.

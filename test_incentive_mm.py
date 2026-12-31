@@ -4330,15 +4330,34 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         for k in ("TESTSCORES_SIZE_MULT", "TESTSCORES_STOPS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
 
+    def test_lake_mead_and_the_scores_lead_only_by_opt_in(self):
+        # Jack 2026-12-31: "Yes" -- a hand list admits them, which had read as an opt-in
+        imm._new_family_cache.clear()
+        self.addCleanup(imm._new_family_cache.clear)
+        want = {"KXMEAD-27JAN-A1043": "Lake Mead", "KXUSTESTSREADING-26-SI": "US test scores",
+                "KXUSTESTSMATH-26-NSD": "US test scores"}
+        self.assertEqual(set(imm.HAND_NO_LEAD_SERIES), {imm.series_of(t) for t in want})
+        for t, name in want.items():
+            s = imm.series_of(t)
+            self.assertIsNotNone(imm.info_risk_hand_listed(s))          # the hole
+            self.assertEqual(imm.new_family_paths(t), (name,))
+            with mock.patch.object(imm, "log"):
+                self.assertFalse(imm.new_family_lead_ok(t))
+            with mock.patch.object(imm, "LEAD_NEW_FAMILY_OK", (s,)):    # IMM_LEAD_NEW_FAMILY_OK
+                self.assertIsNone(imm.new_family_paths(t))
+                self.assertTrue(imm.new_family_lead_ok(t))
+        self.assertIsNone(imm.new_family_paths("KXGTEMP-27JAN-T1"))     # an older hand family
+
     def test_the_far_trial_opens_a_company_event_only_with_a_stop_day_ahead(self):
         # Jack 2026-12-31: "Don't drop far dated trial. Build with KPI block lifted."
         a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
-        self.assertEqual(len(imm.FAR_TRIAL_SERIES), 14)
+        self.assertEqual(len(imm.FAR_TRIAL_SERIES), 15)
         self.assertEqual(set(imm.FAR_TRIAL_KPI_SERIES),
                          {s for s in imm.FAR_TRIAL_SERIES if imm.company_kpi_series(s)})
         dash = "KXDASH-27MAYORDERS-T900"
         stop = utc(2027, 2, 8, 5)                             # 00:00 ET 2/08
-        self.assertEqual(imm.FAR_TRIAL_STOPS, {"KXDASH-27MAYORDERS": "2027-02-08"})
+        self.assertEqual(imm.FAR_TRIAL_STOPS, {"KXDASH-27MAYORDERS": "2027-02-08",
+                                               "KXLUV-27APRSEATS": "2027-01-26"})
         self.assertEqual(imm.far_trial_stop_day("KXDASH-27MAYORDERS"), stop)
         self.assertTrue(imm.far_trial_open(dash, stop - timedelta(seconds=1)))
         self.assertFalse(imm.far_trial_open(dash, stop))
@@ -4365,6 +4384,36 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
             for t in (dash, "KXNFLSTADIUM-28SEP01EVERBRENO", "KXPRIMEENGCONSUMPTION-30-T1"):
                 self.assertTrue(b(t), t)                      # ended: positions ride
             self.assertFalse(b("KXUSTESTSMATH-26-SI"))
+
+    def test_the_far_trial_lifts_southwests_cut_for_its_seats_event_alone(self):
+        # Jack 2026-12-31: "Yes", to adding Southwest's first-quarter seats. KXLUV is on the
+        # 2026-10-03 cut as well as under the company KPI block
+        b = IncentiveMarketMaker._blocked
+        seats, stop = "KXLUV-27APRSEATS-T56000000", utc(2027, 1, 26, 5)       # 00:00 ET 1/26
+        self.assertIn("KXLUV-", imm.SERIES_BLOCKLIST_PREFIXES)
+        self.assertTrue(imm.far_trial_open(seats, stop - timedelta(seconds=1)))
+        self.assertFalse(imm.far_trial_open(seats, stop))
+        self.assertEqual(imm.far_trial_cutoff("KXLUV-27APRSEATS", utc(2027, 8, 19, 14)), stop)
+        ahead = (datetime.now(timezone.utc) + timedelta(days=9)).strftime("%Y-%m-%d")
+        gone = (datetime.now(timezone.utc) - timedelta(days=9)).strftime("%Y-%m-%d")
+        with mock.patch.dict(imm.FAR_TRIAL_STOPS, {"KXLUV-27APRSEATS": ahead, "KXBA-27APRX": ahead}):
+            self.assertFalse(b(seats))
+            self.assertFalse(b("KXLUV-27APRSEATS"))           # the event, as the freeze paths pass it
+            self.assertTrue(IncentiveMarketMaker._allowed(seats))
+            for t in ("KXLUV-27APRFARE-T200", "KXLUV-27JULSEATS-T1", "KXLUV-X",
+                      "KXBA-27APRX-T1"):                      # a cut series outside the trial
+                self.assertTrue(b(t), t)
+            for hand in ("KXLUV-", "KXLUV", "KXLUV-27APRSEATS"):        # IMM_BLOCKLIST wins
+                with mock.patch.object(imm, "_HAND_BLOCKLIST", frozenset({hand})), \
+                        mock.patch.object(imm, "SERIES_BLOCKLIST_PREFIXES",
+                                          imm.SERIES_BLOCKLIST_PREFIXES + (hand,)):
+                    self.assertTrue(b(seats), hand)
+            with mock.patch.object(imm, "FAR_TRIAL_ENABLE", False):
+                self.assertTrue(b(seats))
+            with mock.patch.object(imm, "far_trial_ended", return_value=True):
+                self.assertTrue(b(seats))
+        with mock.patch.dict(imm.FAR_TRIAL_STOPS, {"KXLUV-27APRSEATS": gone}):
+            self.assertTrue(b(seats))
 
     def test_the_far_trial_is_out_60_days_before_the_close_or_on_its_stop_day(self):
         close = utc(2028, 9, 1, 14)

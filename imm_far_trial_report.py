@@ -2,7 +2,7 @@
 """The far-dated trial: its score, and its end rule (incentive_mm FAR-DATED TRIAL; Jack
 2026-12-31: "Don't drop far dated trial. Build with KPI block lifted.").
 
-Fourteen series that were not quoted before it, 100 a side, each only while what decides it is 60 days
+Fifteen series that were not quoted before it, 100 a side, each only while what decides it is 60 days
 off or more. The score, every hour of every ET day since START:
   rewards    modelled $ (the review's moat/hourly days)
   trading    our fills since START, marked to date: settled at the settlement, else at the
@@ -14,7 +14,7 @@ off or more. The score, every hour of every ET day since START:
 
 Verdicts:
   STOP       net (rewards plus trading) at or under -$100 since START. --enforce writes
-             far_trial_off.txt in the bot's STATUS_DIR: the fourteen are blocked, their
+             far_trial_off.txt in the bot's STATUS_DIR: the fifteen are blocked, their
              positions ride, no restart
   OFF        the off file is there and the end rule did not put it there
   RUNNING    before day 90
@@ -44,7 +44,8 @@ SHOW_AFTER_DAYS = 14                        # an ended trial's review row stays 
 STOP_LOSS = 100.0                           # $ net since START
 MIN_DAYS = 30
 SERIES = ("KXLUVA", "KXALKA", "KXDASH", "KXAMZNA", "KXUALA", "KXCTCA", "KXAALA", "KXMELIA", "KXACA",
-          "KXHOODA", "KXANTHROPICMILLENNIUM", "KXNFLSTADIUM", "KXCITYCHAMPS", "KXPRIMEENGCONSUMPTION")
+          "KXHOODA", "KXLUV", "KXANTHROPICMILLENNIUM", "KXNFLSTADIUM", "KXCITYCHAMPS",
+          "KXPRIMEENGCONSUMPTION")
 OFF_FILE = "far_trial_off.txt"              # incentive_mm.FAR_TRIAL_OFF_FILE
 KEY, LABEL = "far-trial", "Far-dated trial, 100 a side"
 _STOPPED = re.compile(r"imm_far_trial_report\.py --enforce: stopped after (\d{4}-\d\d-\d\d)")
@@ -174,7 +175,7 @@ def review_rows(status_dir: str, day: date) -> list:
     t = s["tot"]
     return [{
         "key": KEY, "label": LABEL, "kind": "ab", "status": s["verdict"], "series": sorted(SERIES),
-        "how": "fourteen far-dated series at 100 a side, out 60 days before what decides them "
+        "how": "fifteen far-dated series at 100 a side, out 60 days before what decides them "
                "(imm_far_trial_report.py)",
         "until": rv.et_bounds(START + timedelta(days=DAYS))[0], "days_left": float(max(0, DAYS - s["n_days"])),
         "since_from": START.isoformat(),
