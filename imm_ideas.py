@@ -147,6 +147,15 @@ TAPE_DIR = os.path.join(REVIEW_DIR, "moat", "ideas", "tape")
 BLOCKS = (("00-07", 0, 7), ("07-12", 7, 12), ("12-17", 12, 17), ("17-24", 17, 24))
 NIGHT_BLOCK = "00-07"          # the night family's window: a pass here needs no code
 BAR_USD = 1.10                 # the payout bar the scans use ($1 floor + margin)
+
+
+def scan_bar(now_ts: float) -> float:
+    """What the average bar market must accrue for a block to count: BAR_USD while Kalshi pays a
+    period only from $1.00, and Kalshi's own minimum ($0.01) once a period that starts now is
+    under the new rule (payout_floor.py, dormant until `payout_floor.py set`; Jack 2026-12-30:
+    "Idea scan doesn't need to judge on 1.1"). The scan prices windows from now on, so the rule
+    of a period starting now is the one its ideas would be quoted under."""
+    return payout_floor.floor_of(now_ts, old=BAR_USD, at=now_ts)
 X3_FROM_X1 = 2.5               # blocklisted gap rows carry x1 only; the scan's x3/x1 runs 2.3-2.7
 FILL_SHARE = 0.3               # bot_vs_tape 11/26: ~0.3x its modelled reward share of the fills
 BOT_WORSE_C = 2.0              # ... and ~2c a contract worse than the tape's average maker
@@ -921,7 +930,7 @@ def window_prize(row: dict, block: tuple, now_ts: float,
                  periods: Optional[List[Tuple[float, float, float]]] = None) -> dict:
     """The block's floor-checked reward a window (MODELLED). The average bar
     market's accrual in the block's hours left before the program ends must
-    reach BAR_USD; then a window pays x3 x (block hours / 24). A night block
+    reach scan_bar(now); then a window pays x3 x (block hours / 24). A night block
     also counts its markets over the payout floor in their `periods`
     (night_periods)."""
     name, h0, h1 = block
@@ -931,11 +940,12 @@ def window_prize(row: dict, block: tuple, now_ts: float,
     # x3_floor: the cap cuts the prize, and the markets the bot keeps take the room)
     x3f = _f(row.get("x3_floor")) if row.get("x3_floor") is not None else x3
     per = x3f / bar_n if bar_n else (x3f / n if n else 0.0)
-    said = per * hours_left / 24.0 >= BAR_USD and bar_n != 0      # on the scan's own figure
+    bar = scan_bar(now_ts)
+    said = per * hours_left / 24.0 >= bar and bar_n != 0          # on the scan's own figure
     # (R-261223-01: the floor is checked on what the factor leaves, at_size's floor_real)
     per *= _f(row.get("floor_real"), 1.0)
     acc = per * hours_left / 24.0
-    clears = acc >= BAR_USD and bar_n != 0
+    clears = acc >= bar and bar_n != 0
     prize = x3 * (h1 - h0) / 24.0 if clears else 0.0
     out = {"windows_left": n_left, "hours_left": round(hours_left, 1), "next": first,
            "per_market_day": round(per, 3), "window_accrual": round(acc, 3), "clears": clears,
@@ -2673,8 +2683,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     # ...under the family's event cap where an event's markets share it (2026-12-21)
     ncaps = night_caps(status_dir) if nsize else None
     floor_on = floor_after_factor()                    # R-261223-01: ...its floor after the factor
-    if floor_on:
-        payout_floor.load(status_dir or STATUS_DIR)
+    payout_floor.load(status_dir or STATUS_DIR)        # the check's bar reads the switch too (scan_bar)
     progs = night_programs(set(rows), status_dir or STATUS_DIR) if ncaps or floor_on else ({}, None)
     pers = night_periods(progs[0], now_ts) if floor_on else {}
     ev_n, ev_err = (night_event_markets(set(rows), status_dir or STATUS_DIR, now_ts, progs) if ncaps
@@ -2856,7 +2865,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
            "night_members": _members_or_error(members, nsize, status_dir or STATUS_DIR, day, own_night, now_ts),
            "quiet_moved": len(moved),
            "tax_cut": sum(1 for sc in scored if sc.get("rewards_why")),
-           "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
+           "bar": {"bar_usd": scan_bar(now_ts), "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
                    "min_reward": MIN_REWARD, "min_contracts": MIN_CONTRACTS, "quiet_abs": QUIET_ABS,
                    "quiet_rel": QUIET_REL, "news_ratio": NEWS_RATIO,
                    "quiet_rule": "and" if os.environ.get("IMM_IDEAS_JUMP_RATIO", "1") != "0" else "or",
@@ -2940,7 +2949,7 @@ def floor_lines(res: dict) -> List[str]:
         # (most of its markets reach the $1, and the check's bar is over it: said, not labelled)
         out.append(f"  {'UNDER THE FLOOR' if r.get('under_floor') else 'under the bar'} {r['series']} {NIGHT_BLOCK} ET: "
                    + (floor_text(r) or "markets not counted")
-                   + ("" if r.get("under_floor") else f", the average one under the check's ${BAR_USD:.2f}")
+                   + ("" if r.get("under_floor") else f", the average one under the check's ${_f((res.get('bar') or {}).get('bar_usd'), BAR_USD):.2f}")
                    + f"; rewards {_f(r['prize']):.2f} a window, the scan's figure {said(r):.2f}")
     return out
 

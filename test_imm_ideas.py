@@ -89,6 +89,32 @@ class TestFloorScreen(unittest.TestCase):
         g = ii.window_prize({"x3": 20.0, "x3_bar": None, "n": 2, "end": SUN}, ii.BLOCKS[0], NOW)
         self.assertAlmostEqual(g["window_accrual"], 10.0 * 7 / 24, places=3)
 
+    def test_the_bar_is_kalshis_own_minimum_once_the_one_cent_rule_is_in(self):
+        # Jack 2026-12-30: "Idea scan doesn't need to judge on 1.1". No date set: the $1.10 stands
+        pf = ii.payout_floor
+        self.addCleanup(setattr, pf, "_sw", pf._sw)
+        pf._sw = None
+        self.assertEqual(ii.scan_bar(NOW), ii.BAR_USD)
+        before, after, end = ts(2027, 1, 4, 12), ts(2027, 1, 8, 12), ts(2027, 1, 10, 5)
+        # $0.20 a day for the average bar market: five nights come to $0.29, one to $0.06
+        row = {"x3": 3.8, "x3_bar": 19, "n": 23, "end": end}
+        self.assertFalse(ii.window_prize(row, ii.BLOCKS[0], before)["clears"])
+        # a date set and not reached: still $1.10
+        pf._sw = pf.parse({"effective_at": "2027-01-05T05:00:00Z"})
+        self.assertEqual(ii.scan_bar(before), ii.BAR_USD)
+        self.assertFalse(ii.window_prize(row, ii.BLOCKS[0], before)["clears"])
+        # past it a period that starts now pays from $0.01: the same block counts, on one night
+        self.assertEqual(ii.scan_bar(after), 0.01)
+        w = ii.window_prize(row, ii.BLOCKS[0], after)
+        self.assertEqual((w["clears"], w["windows_left"]), (True, 1))
+        self.assertAlmostEqual(w["prize"], 3.8 * 7 / 24, places=2)
+        # no market over the scan's own count: still nothing, whatever the bar
+        self.assertFalse(ii.window_prize(dict(row, x3_bar=0), ii.BLOCKS[0], after)["clears"])
+        # the date taken back: $1.10 again
+        pf._sw = None
+        self.assertEqual(ii.scan_bar(after), ii.BAR_USD)
+        self.assertFalse(ii.window_prize(row, ii.BLOCKS[0], after)["clears"])
+
 
 class TestBlockScore(unittest.TestCase):
     def setUp(self):
