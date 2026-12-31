@@ -425,7 +425,7 @@ def groups(slug: str, title: str = "") -> List[str]:
         return [f"weather:{_DATE_RE.search(slug)[1]}"]
     if fam == "states" or _PARTY_RE.match(slug):
         return ["party:2028"]            # both sides of it: Democratic up is Republican down
-    if fam == "elections" and not (_own(slug) and slug.endswith(("-dem", "-rep"))):      # a party is no person
+    if fam == "politicians" or (fam == "elections" and not (_own(slug) and slug.endswith(("-dem", "-rep")))):      # a party is no person
         return [f"person:{norm_name(title) or slug}"]
     return po.groups(slug)
 
@@ -852,13 +852,14 @@ class FairBook:
     def __init__(self, root: str, log: Callable[[str], None] = print,
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
-                 deeper_off_file: str = "", book_off_file: str = ""):
+                 deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
         self.models_off_file = models_off_file         # ... and this one: of that, only the bets Kalshi has too
         self.deeper_off_file = deeper_off_file         # ... and this one: of those, only where Kalshi's touch is full
         self.book_off_file = book_off_file             # ... and this one: nothing on Polymarket's own price
+        self.kalshi_off_file = kalshi_off_file         # ... and this one: of that, no kind that is in only because Kalshi's bot quotes it
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -909,13 +910,14 @@ class FairBook:
         self.models_off = bool(models_off_file) and os.path.exists(models_off_file)
         self.deeper_off = bool(deeper_off_file) and os.path.exists(deeper_off_file)
         self.book_off = bool(book_off_file) and os.path.exists(book_off_file)
+        self.kalshi_off = bool(kalshi_off_file) and os.path.exists(kalshi_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
 
-    def set_markets(self, titles: Dict[str, str]) -> None:
+    def set_markets(self, titles: Dict[str, str], questions: Optional[Dict[str, str]] = None) -> None:
         self.titles = dict(titles)
-        self.own.learn(titles, datetime.now(ET).date())
+        self.own.learn(titles, datetime.now(ET).date(), questions)
         self.own.tidy(titles, time.time())
 
     def offer(self, slugs) -> None:
@@ -1053,12 +1055,14 @@ class FairBook:
                                  ("weather_off", self.weather_off_file, "daily weather is"),
                                  ("models_off", self.models_off_file, "our models of daily weather are"),
                                  ("deeper_off", self.deeper_off_file, "temperatures behind a thin Kalshi price are"),
-                                 ("book_off", self.book_off_file, "markets on Polymarket's own price are")):
+                                 ("book_off", self.book_off_file, "markets on Polymarket's own price are"),
+                                 ("kalshi_off", self.kalshi_off_file, "kinds quoted because Kalshi's bot does are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
                 self.changes += 1
                 self.log(f"{what} switched {'off' if off else 'on'}")
+        self.own.read_reviews(os.path.join(mm.kalshi_dir(), "rt_fair.json"))
         self.load_pairs()
         self._tick_match(now)
         self._tick_board(now, quoted)
@@ -1263,7 +1267,13 @@ class FairBook:
             return "new events are switched off"
         if self.weather_off and weather(slug):
             return "daily weather is switched off"
+        if self.kalshi_off and source == "book" and po.as_kalshi(slug):
+            return "kinds quoted because Kalshi's bot does are switched off"
         return self.own.aside(slug, now) if source == "book" else standing_aside(slug, now)
+
+    def aside(self, slug: str) -> Optional[str]:
+        """`_aside` now: a look at its book says nothing about whether it will pay."""
+        return self._aside(slug, covers(slug), datetime.now(timezone.utc))
 
     def _outside(self, slug: str, source: str, now: datetime) -> Tuple[Optional[Fair], str]:
         """What the model or Kalshi's book says."""
@@ -1305,7 +1315,8 @@ class FairBook:
         p, ts, why = self.own.price(slug, now.timestamp(), young)
         if p is None:
             return None, reason or why
-        return Fair(p, po.BOOK_BAND, "book", event_of(slug), ts, ticker=near[2], max_bid=near[0], min_ask=near[1]), ""
+        max_bid = 0.0 if po.asks_only(slug) else near[0]
+        return Fair(p, po.BOOK_BAND, "book", event_of(slug), ts, ticker=near[2], max_bid=max_bid, min_ask=near[1]), ""
 
     def _look(self, slug: str, now: Optional[datetime] = None, young: bool = False) -> Tuple[Optional[Fair], str]:
         now = now or datetime.now(timezone.utc)
@@ -1332,9 +1343,10 @@ class FairBook:
         return self._look(slug, now)[0]
 
     def follows(self, slug: str, now: Optional[datetime] = None) -> bool:
-        """Whether it is Polymarket's own price that would price it now: a ranking then reads its book."""
+        """Whether it is Polymarket's own price that would price it now, or within the hour: a
+        ranking then reads its book."""
         now, source = now or datetime.now(timezone.utc), covers(slug)
-        if self.book_off or self._aside(slug, source, now):
+        if self.book_off or (self._aside(slug, source, now) and (source != "book" or self._aside(slug, source, now + po.FOLLOW_AHEAD))):
             return False
         fair, reason = self._outside(slug, source, now)
         return fair is None and self._stands_in(slug, source, reason, now) is not None

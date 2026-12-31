@@ -1107,7 +1107,8 @@ class PolymarketIMM:
             weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt"),
             models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt"),
             deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt"),
-            book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt")) if cfg.fair_gate else None)
+            book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
+            kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt")) if cfg.fair_gate else None)
         self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0
@@ -1172,7 +1173,7 @@ class PolymarketIMM:
 
     def _title(self, slug: str) -> str:
         info = self.info_cache.get(slug)
-        return info.title if info else ""
+        return pf.po.title_of(slug, info.question, info.title) if info else ""
 
     # ------------------------------------------------------------- logging
 
@@ -1375,9 +1376,9 @@ class PolymarketIMM:
                 list(ex.map(one, new))
             pf.write_json(os.path.join(self.dir, "markets.json"),
                            {s: [i.tick, i.min_qty, i.question, i.title] for s, i in list(self.info_cache.items())})
-        titles = {s: self.info_cache[s].title for s in slugs if s in self.info_cache}
-        fresh = not titles.keys() <= self.fairs.titles.keys()
-        self.fairs.set_markets(titles)
+        known = {s: self.info_cache[s] for s in slugs if s in self.info_cache}
+        fresh = not known.keys() <= self.fairs.titles.keys()
+        self.fairs.set_markets({s: i.title for s, i in known.items()}, {s: i.question for s, i in known.items()})
         return fresh
 
     def pool_key(self, slug: str) -> str:
@@ -1516,7 +1517,7 @@ class PolymarketIMM:
             quotes, rate, est = self.evaluate(cand, info, md, at, ranking=True)
             horizon = 86400.0 if cand.stop is None else (cand.stop - now).total_seconds()
             pays = bool(quotes) and rate * min(horizon, 86400.0) >= self.cfg.min_period_income
-            if slug in follow:
+            if slug in follow and not self.fairs.aside(slug):       # a night market is followed before its hours
                 self.fairs.own.found(slug, pays, time.time())
             if not quotes or not (pays or slug in held):
                 continue

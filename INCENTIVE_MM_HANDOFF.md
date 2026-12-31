@@ -12512,7 +12512,7 @@ Jack 2026-12-31: "Yes", to "Want me to build the fix that makes the anti-bait wa
 - **Off:** `IMM_JOIN_WAIT_EDGE=off` (or `dry`: logged, rests as before) in the launcher + `restart_imm.ps1 -Task`.
 - **Tests:** test_incentive_mm `TestJoinWaitEdge1231` (which sides count, the ladder at and under its floor on both sides, the rung under 1c, the listed side's fallback, the log, and the quote loop end to end at 1c and under 1c, on / dry / off).
 
-## 2026-12-31: a listed cheap-side market is held at its series' $ cap instead of leaving the list (Jack: "Yes")
+## 2026-12-31 — A listed cheap-side market is held at its series' $ cap instead of leaving the list (Jack: "Yes")
 
 Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-up past a cap takes the market off the list, which is how both Greece bids came off. With the fix, the market would keep its smaller bid, as long as that bid still earns enough."
 

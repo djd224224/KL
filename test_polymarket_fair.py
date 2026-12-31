@@ -1041,7 +1041,7 @@ class TestOwnPrice(_Book):
         self.assertFalse(self.book.follows(ship, datetime(2027, 1, 9, 12, tzinfo=timezone.utc)))
 
     def test_what_stays_out_stays_out(self):
-        for slug in ("kpic-nvda-q4rev-2027-03-01-gt1", "cpc-btc-100k-01-31-2027", "apdc-x-2027-01-31"):
+        for slug in ("kpic-googl-fy27capexg-2027-02-04-above-275b", "cpc-btc-100k-01-31-2027", "apdc-x-2027-01-31"):
             self.saw(slug, 0, 30)
             self.assertEqual((self.book.follows(slug, self.at(30)), self.book.why(slug, self.at(30))), (False, "no source"))
         self.assertEqual(self.book.own.rows, {})
@@ -1143,6 +1143,62 @@ class TestOwnPrice(_Book):
             os.remove(self.book.book_off_file)
             self.book.tick()
             self.assertEqual((self.book.get(self.SHIP, now).source, self.book.changes), ("book", changes + 1))
+
+    # Kalshi's bot quotes these kinds, so this one does (Jack 2026-12-31)
+    LIST28, RUBIO, FILM = "cranc-uspres28-12-31-2027-marrub", "cranc-uspres28-marrub-2027-03-31", "rotc-t-artifi-2027-01-20-gte75"
+    EPS = "kpic-nvda-q4eps-2027-02-24-above-2pt1"
+
+    def test_a_person_and_a_report_are_one_bet_across_events(self):
+        for slug, title, family, groups in ((self.LIST28, "Marco Rubio", "politicians", ["person:marco rubio"]), (self.RUBIO, "Marco Rubio", "politicians", ["person:marco rubio"]),
+                                            (self.EPS, "", "companies", ["release:nvda-2027-02-24"]), (self.FILM, "75 or more", "shows", [])):
+            self.assertEqual((pf.covers(slug), pf.family(slug), pf.groups(slug, title)), ("book", family, groups), slug)
+
+    def test_who_runs_in_2028_is_only_sold(self):
+        self.book.set_markets({self.LIST28: "Marco Rubio", self.RUBIO: "Marco Rubio"})
+        for slug, max_bid in ((self.LIST28, 0.0), (self.RUBIO, None)):
+            self.saw(slug, 0, 30)
+            f = self.book.get(slug, self.at(30))
+            self.assertEqual((round(f.p, 4), f.max_bid, f.min_ask), (0.415, max_bid, None), slug)
+
+    def test_a_night_market_is_followed_from_an_hour_before(self):
+        self.book.set_markets({self.EPS: ""})
+        et = lambda d, h, m=0: datetime(2027, 1, d, h, m, tzinfo=pf.ET)     # noqa: E731
+        self.assertEqual([self.book.follows(self.EPS, et(*at)) for at in ((5, 22, 59), (5, 23), (6, 3), (6, 7), (6, 12))], [False, True, True, False, False])
+        self.assertEqual([bool(self.book.why(self.EPS, et(*at)) or "") for at in ((5, 23), (6, 3))], [True, True])        # 3:00: only not read yet
+        self.assertIn("midnight", self.book.why(self.EPS, et(5, 23)))
+        self.assertIn("not read yet", self.book.why(self.EPS, et(6, 3)))
+        self.assertFalse(self.book.follows(self.EPS, datetime(2027, 1, 31, 23, tzinfo=pf.ET)))        # the pilot ends that midnight
+
+    def test_the_hour_ahead_is_for_these_prices_alone(self):
+        dem = self.DEM
+        with mock.patch.object(self.book, "_aside", side_effect=lambda slug, source, now: "out" if now < self.at(30) else None):
+            self.assertEqual((self.book.follows(dem, self.at()), self.book.follows(self.SHIP, self.at())), (False, True))
+
+    def test_the_reviews_come_from_the_kalshi_bots_file(self):
+        folder, now = tempfile.mkdtemp(), datetime.now(timezone.utc)
+        film = f"rotc-t-artifi-{(now + timedelta(days=30)).date()}-gte75"
+        self.book.set_markets({film: "75 or more"}, {film: "Artificial Rotten Tomatoes Score?"})
+        pf.write_json(os.path.join(folder, "rt_fair.json"), {"films": {"KXRT-ART": {"n": 4, "read_at": now.isoformat()}}, "open_events": {"KXRT-ART": {"title": "Artificial"}}})
+        self.assertIsNone(self.book.aside(film))
+        with mock.patch.object(self.book, "refresh_twins"), mock.patch.object(pf.mm, "kalshi_dir", return_value=folder):
+            self.book.tick()
+        self.assertEqual((self.book.aside(film), self.book.follows(film)), ("only its first 4 reviews are in", True))      # its price is followed on
+
+    def test_the_switch_for_the_kinds_quoted_because_kalshi_does(self):
+        self.book.kalshi_off_file = os.path.join(self.root, "kalshi_kinds_off.txt")
+        self.book.set_markets({self.SHIP: "", self.RUBIO: "Marco Rubio"})
+        self.saw(self.SHIP, 0, 30)
+        self.saw(self.RUBIO, 0, 30)
+        off, now = "kinds quoted because Kalshi's bot does are switched off", self.at(30)
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.kalshi_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((self.book.get(self.RUBIO, now), self.book.follows(self.RUBIO, now), self.book.why(self.RUBIO, now)), (None, False, off))
+            self.assertEqual(self.book.get(self.SHIP, now).source, "book")                 # the rest goes on
+            self.assertIn(off, self.logs)
+            os.remove(self.book.kalshi_off_file)
+            self.book.tick()
+            self.assertEqual(self.book.get(self.RUBIO, now).source, "book")
 
     def test_the_next_run_has_the_same_price(self):
         self.book.set_markets({self.SHIP: ""})
