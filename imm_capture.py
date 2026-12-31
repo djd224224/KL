@@ -337,14 +337,21 @@ REFRESH_GAP_S = 45 * 60              # the selection refreshes every ~10 min; no
 TOP_HELD = 14
 HELD_SERIES = 3
 UNNAMED = ("selected", "no_data")    # not a named reason (the share the review's metric reads)
+# "Not a selection candidate" is three different things, split since R-261229-18 (Jack 2026-12-31:
+# "Do 1,2"): on 12/29 it was $10.13/day of lag under one label none of whose causes fitted its
+# top series. The bot logs a decision only for a market that reached its screen, so for one that
+# never did (absent:never) its own sinks cannot say which gate stopped it: imm_why.py can.
+ABSENT_NEVER, ABSENT_RESTART, ABSENT_GONE = "absent:never", "absent:restart", "absent:gone:"
 REASON_TEXT = {
     "pass_wait": "no selection refresh since the start yet",
-    "absent": "not a selection candidate (not allowed, not enrolled, or dropped before the pick)",
+    ABSENT_NEVER: "never a candidate up to then (not enrolled, not allowed, or stopped before the screen)",
+    ABSENT_RESTART: "a candidate until a restart whose first refresh did not name it",
     "selected": "selected, no guard logged (quoted and earned nothing, or a gate the guard log does not record)",
     "no_pass": "no selection refresh for 45 min+ (the bot down or restarting)",
     "no_data": "no record (no file for the day, or no row for the market since the read began)",
 }
-REASON_SHORT = {"pass_wait": "first refresh", "absent": "not a candidate", "selected": "selected, no guard",
+REASON_SHORT = {"pass_wait": "first refresh", ABSENT_NEVER: "never a candidate",
+                ABSENT_RESTART: "not named after a restart", "selected": "selected, no guard",
                 "no_pass": "no refresh (bot down)", "no_data": "no record"}
 
 
@@ -355,6 +362,9 @@ def _reason(k: str, short: bool = False) -> str:
         return f"selection: {k[4:]}"
     if k.startswith("guard:"):
         return f"guard: {k[6:]}"
+    if k.startswith(ABSENT_GONE):            # its program lapsed, or a gate before the screen closed on it
+        d = _reason("sel:" + k[len(ABSENT_GONE):])[len("selection: "):]
+        return f"left after {d}" if short else f"left the candidates; the last decision on it was {d}"
     return (REASON_SHORT if short else REASON_TEXT).get(k, k)
 
 
@@ -411,9 +421,10 @@ def _dix(d: date) -> int:
 def read_selection(status_dir: str, need: set, t0: float, t1: float) -> dict:
     """The selection's decision on each market in `need`, from selection_events_<UTC
     day>.jsonl: one row per market whose decision changed at a refresh (~10 min);
-    "gone" = it left the candidates. A new run_id re-emits every candidate at its
-    first refresh, so a market that refresh does not name is no candidate from then.
-    {"refresh": sorted refresh times, "trans": {market: [(ts, decision | "absent")]},
+    "gone" = it left the candidates (kept as "absent:gone:<its last decision>"). A new
+    run_id re-emits every candidate at its first refresh, so a market that refresh does
+    not name is no candidate from then ("absent:restart").
+    {"refresh": sorted refresh times, "trans": {market: [(ts, decision | "absent:...")]},
      "resets": [restart ts], "days": {UTC day index read}, "files", "runs"}."""
     clock = _clock()
     refresh: set = set()
@@ -430,9 +441,9 @@ def read_selection(status_dir: str, need: set, t0: float, t1: float) -> dict:
         if pend and now > pend[0]:
             T, left = pend
             for t in left:
-                if cur.get(t) != "absent":
-                    cur[t] = "absent"
-                    trans[t].append((T, "absent"))
+                if not cur.get(t, "").startswith("absent"):
+                    cur[t] = ABSENT_RESTART
+                    trans[t].append((T, ABSENT_RESTART))
             pend.clear()
 
     for d in _days(t0, t1):
@@ -450,16 +461,17 @@ def read_selection(status_dir: str, need: set, t0: float, t1: float) -> dict:
             if rid and rid != run:
                 if run is not None:
                     resets.append(ts)
-                    pend[:] = [ts, {t for t, v in cur.items() if v != "absent"}]
+                    pend[:] = [ts, {t for t, v in cur.items() if not v.startswith("absent")}]
                 run = rid
                 runs.add(rid)
             refresh.add(ts)
             t = _field(line, b'"ticker": "')
             if t not in need:
                 continue
-            dec = _field(line, b'"decision": "') or "absent"
+            dec = _field(line, b'"decision": "') or "gone"
             if dec == "gone":
-                dec = "absent"
+                was = cur.get(t) or _field(line, b'"prev": "') or "no row"
+                dec = was if was.startswith("absent") else ABSENT_GONE + was
             elif dec == "cutoff":               # which stop: its wave list's, Vercel's, Zillow's ...
                 src = _field(line, b'"cutoff_src": "')
                 if src:
@@ -543,13 +555,13 @@ def _state(m: float, start: float, sel: dict, tts: List[float], tr: List[Tuple[f
     j = bisect.bisect_right(tts, m) - 1
     dec = tr[j][1] if j >= 0 else None
     if dec is None and sel["resets"] and sel["resets"][0] <= m:
-        dec = "absent"                      # a restart since the read began named every candidate
+        dec = ABSENT_NEVER                  # a restart since the read began named every candidate
     if R[k] < start and dec != "selected":
         return "pass_wait"
     if dec is None:
         return "no_data"
-    if dec == "absent":
-        return "absent"
+    if dec.startswith("absent"):
+        return dec
     if dec != "selected":
         return "sel:" + dec
     for x, y, g in iv:
@@ -656,7 +668,9 @@ def held_summary(cap: List[dict], days: float) -> Optional[dict]:
                                   for s, c in sorted(by_series[k].items(), key=lambda kv: -kv[1])[:HELD_SERIES]]}
                       for k, v in sp.items()), key=lambda x: -x["cost"])
     unnamed = sum(v for k, v in sp.items() if k in UNNAMED)
-    return {"periods": len(rows), "cost": round(total, 2),
+    absent = sum(v for k, v in sp.items() if k.startswith("absent"))
+    return {"absent": {"cost_day": round(absent / days, 2), "share": round(absent / total, 3) if total else None},
+            "periods": len(rows), "cost": round(total, 2),
             "named_share": round(1 - unnamed / total, 3) if total else None,
             "reasons": reasons[:TOP_HELD], "more": max(0, len(reasons) - TOP_HELD)}
 
@@ -710,6 +724,13 @@ def _render_held(cp: dict, a: Callable[[str], None]) -> None:
           + (", ".join(f"{s['series']} ${s['cost_day']:,.2f}" for s in x.get("series") or []) or "-") + " |")
     if hd.get("more"):
         a(f"- {hd['more']} smaller reasons not shown.")
+    ab = hd.get("absent") or {}
+    if ab.get("cost_day"):
+        a(f"- Not a selection candidate, whichever way: ${ab['cost_day']:,.2f}/day ({_pct(ab['share'] or 0, 1)}). "
+          "\"Never\" is an enrolment or a gate before the screen, and no sink of the bot's says which "
+          "(`python imm_why.py <TICKER>` does); \"left after\" is a market that was being decided on until its "
+          "program lapsed or such a gate closed, so for a renewal it is the gap between two programs; \"a restart\" "
+          "is the bot coming back without it.")
     if sc:
         miss = sc.get("days_missing") or []
         a(f"- Read {sc.get('events_files', 0)} selection_events and {sc.get('guard_files', 0)} guard_skips day "

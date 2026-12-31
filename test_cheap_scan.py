@@ -246,6 +246,76 @@ class TestDiscover(_TempPaths):
         self.assertEqual(c["timing"], "scheduled")
 
 
+    def test_every_book_read_is_kept_with_why_it_is_out(self):
+        """R-261230-12: 193 books read, 9 named, and nothing said about the other 184."""
+        now = datetime.now(timezone.utc)
+        far = (now + timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        near = (now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def prog(pd, hrs_left=96.0, days=5.0):
+            end = now + timedelta(hours=hrs_left)
+            return {"pd": pd, "start": end - timedelta(days=days), "end": end, "target": 1000.0, "df": 0.5}
+        lone = _book([], [(97, 5000)])                 # an empty YES side: a 1c bid holds it
+        spec = {"KXF-28-LISTS": (prog(20.0), lone, "0.01"),
+                "KXF-28-LATE": (prog(4.0, hrs_left=6.0), lone, "0.01"),        # $2/day, 6 hours left
+                "KXF-28-POOR": (prog(0.2), lone, "0.01"),                      # $0.10/day for a whole period
+                "KXF-28-MINE": (prog(20.0), lone, "0.01"),
+                "KXF-28-FULL": (prog(20.0), _book([(9, 900000)], [(90, 900000)]), "0.09"),
+                "KXF-28-SHORT": (prog(20.0), _book([], [(97, 100)]), "0.01"),  # 100 NO against a 1,000 target
+                "KXF-28-DEAD": (prog(20.0), None, "0.01"),
+                "KXF-26-NEAR": (prog(20.0), lone, "0.01"),
+                "KXF-28-MID": (prog(20.0), lone, "0.40")}
+        markets = {t: {"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
+                       "expected_expiration_time": near if "NEAR" in t else far,
+                       "close_time": near if "NEAR" in t else far, "yes_bid_dollars": yb,
+                       "yes_ask_dollars": "0.45" if yb == "0.40" else "0.10", "yes_sub_title": t[-4:], "title": t}
+                   for t, (_p, _b, yb) in spec.items()}
+
+        def rd(path, params=None):
+            if path == "/markets":
+                return {"markets": [markets[t] for t in params["tickers"].split(",") if t in markets]}
+            if path.endswith("/orderbook"):
+                return spec[path.split("/")[2]][1]
+            return None
+        with mock.patch.object(cs, "programs", lambda client, keep, now: {t: p for t, (p, _b, _y) in spec.items()}), \
+                mock.patch.object(cs, "rd", rd), \
+                mock.patch.object(cs, "own_orders", lambda client: ({}, {}, {"KXF-28-MINE"})), \
+                mock.patch.object(cs, "day_rate", lambda pr, now=None: None), \
+                mock.patch.object(imm, "_fair_reader_client", lambda: None), \
+                mock.patch.object(imm.IncentiveMarketMaker, "_blocked", staticmethod(lambda t: False)), \
+                mock.patch.object(cs, "run_claude", lambda prompt: ("{}", 0.0, "")), \
+                mock.patch.object(cs.time, "sleep", lambda s: None):
+            self.assertEqual(cs.discover(self._args()), 0)
+        with open(cs.DISCOVER_OUT, encoding="utf-8") as fh:
+            d = json.load(fh)
+        got = {r["ticker"][7:]: r for r in d["scored"]}
+        self.assertEqual({k: r["outcome"] for k, r in got.items()},
+                         {"LISTS": "lists", "LATE": "under the bar", "POOR": "under the bar",
+                          "MINE": "your orders there", "FULL": "side full", "SHORT": "other side short",
+                          "DEAD": "book unread"})
+        self.assertEqual(len(d["scored"]), d["far_near_best"])                  # one outcome a book, none dropped
+        self.assertEqual((d["books"], len(d["candidates"])), (6, 1))
+        self.assertEqual(d["scored"][0]["ticker"], "KXF-28-LISTS")              # in OUTCOMES' order
+        self.assertEqual(d["not_read"], {"not active or blocked": 0, "under the days bar": 1, "no side near 0": 1,
+                                         "past the read cap": 0})
+        # a late rung is not a poor one: the same $/day over the whole period clears the bar
+        self.assertLess(got["LATE"]["proj"], 1.10)
+        self.assertGreater(got["LATE"]["proj_full"], 1.10)
+        self.assertLess(got["POOR"]["proj_full"], 1.10)
+        # the nearest miss and the bot's own words for it
+        self.assertIn("the other side is under target", got["SHORT"]["why"])
+        self.assertGreater(got["SHORT"]["share"], 0.9)
+        self.assertTrue(got["FULL"]["why"].startswith("the rung"), got["FULL"]["why"])
+        # a reason that cannot be read never costs the check its run
+        with mock.patch.object(cs.imm, "cheap_side_quote", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                cs.rung_why(prog(20.0), lone, [], [], 50.0)
+
+    def test_the_reviews_words_cover_every_outcome(self):
+        import imm_review as rv
+        self.assertEqual(tuple(rv.CHEAP_OUT_WORDS), cs.OUTCOMES)
+
+
 class TestTimingCheck(_TempPaths):
     def _cands(self):
         return [{"series": s, "title": f"{s} title", "category": "Science", "horizon_min": "2028-01-07T15:00:00Z",

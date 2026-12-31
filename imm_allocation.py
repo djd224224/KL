@@ -96,6 +96,8 @@ import json
 import math
 import os
 import random
+import re
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -105,6 +107,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import imm_launcher_env  # noqa: E402
 import imm_review as rv  # noqa: E402
 
 WINDOW_DAYS = 30
@@ -129,6 +132,9 @@ ALLOC_LOG = "allocation.jsonl"
 HOLDOUT = os.environ.get("IMM_REVIEW_ALLOC_HOLDOUT", "1") != "0"
 HOLDOUT_SALT = "alloc-holdout"      # an arm is sha256("<salt>:<family>:<series>")[0] odd: the step
 HOLDOUT_DAYS = 7                    # read out like any registered change
+HOLDOUT_KNOB = "IMM_SIZE_TEST_FAMILY"   # the bot's one-family filter on its size split test (12/26)
+HOLDOUT_MIN_T = 1.0                 # the scorer's own bar (imm_size_test_report: KEEP past one standard error)
+ARMS_TIMEOUT = 180                  # s: a cold import of the bot beside the live one
 LIVE_DAYS = 3                       # the live book: the window's last 3 ET days (R-261203-07) ...
 LIVE_REST_FRAC = 0.25               # ... resting under this share of the window's mean, or no fill: WAITS
 LIVE_GUARD = os.environ.get("IMM_REVIEW_ALLOC_LIVE_GUARD", "1") != "0"
@@ -184,6 +190,7 @@ def family_stats(days: List[str], fams: Dict[str, dict]) -> Dict[str, dict]:
                   "rest_share": sum(v["rest"]) / tot_rest if tot_rest > 0 else None,
                   "net_per_1k": _per1k(sum(v["rew"]), sum(v["pnl"]), sum(v["rest"])),
                   "trade_c": rv.cpc(sum(v["pnl"]), sum(v["cts"])),
+                  "sd": round(sd, 2),              # of the family's net from day to day
                   "t": round(mean / (sd / n ** 0.5), 2) if sd > 0 else None,
                   "share": round(sum(s * r for s, r in sh) / w, 5) if w > 0 else None,
                   "share_days": len(sh),
@@ -227,6 +234,18 @@ def live_groups(days: List[str], families) -> Dict[str, List[Tuple[str, float]]]
     n = len(days) or 1
     return {f: sorted(((g, round(x / n, 0)) for g, x in gs.items()), key=lambda kv: -kv[1])
             for f, gs in acc.items()}
+
+
+def family_series(days: List[str], families) -> Dict[str, Dict[str, float]]:
+    """{family: {series: $ resting a day}} on `days`, from the day archive."""
+    want = set(families)
+    acc: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for d in days:
+        for t, v in rv.market_rows(rv.load_archive(d) or {}):
+            rest, s = rv._f(v.get("rest")), rv.series_of(t)
+            if rest > 0 and rv.family_of(s)[0] in want:
+                acc[rv.family_of(s)[0]][s] += rest / (len(days) or 1)
+    return {f: dict(x) for f, x in acc.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +453,93 @@ def holdout_arm(family: str, series: str) -> str:
             else "hold")
 
 
+# CAN THE HOLDOUT RUN, AND COULD IT TELL (R-261230-09; Jack 2026-12-31: "Do 1,2"). Until 12/31 the
+# card said the bot's size split test was "book-wide today, so running this needs a family filter",
+# five days after the filter shipped (12/26, IMM_SIZE_TEST_FAMILY): a sentence, not a check. Now the
+# knob is read off the bot's source, and two things that sentence hid are measured before a card
+# asks for anything:
+#   - WHO STEPS, by the bot's own size_test_arm in a process of its own. It leaves out what Jack
+#     sized by hand, so a family can have no series to step (Rotten Tomatoes on 12/30: KXRT and the
+#     rest excluded, 0 of its series): that holdout waits, resizing nothing;
+#   - THE EXPECTED t after read_days: the step half's modelled gain over the noise of the two
+#     halves' gap (the family's day-to-day SD, over the root of the days). Weather on 12/30: $12 a
+#     day against an SD of $233, t 0.14, so no reading of it could tell the step from nothing.
+# The scorer also takes off a baseline gap with noise of its own, so the real t is lower still.
+_ARMS_SRC = ("import json, sys\n"
+             "names = json.load(sys.stdin)\n"
+             "import incentive_mm as imm\n"
+             "print('ARMS ' + json.dumps({s: imm.size_test_arm(s) for s in names}))\n")
+
+
+def bot_arms(family: str, series: List[str]) -> dict:
+    """{"arms": {series: "test" | "control" | None}} from the bot's own
+    size_test_arm with this holdout's knobs set and the launcher's env, or
+    {"why": what stopped the check}. Read-only: the bot's module in a process
+    of its own, whose environment ends with it."""
+    try:
+        with open(os.path.join(rv.LIVE_REPO, "incentive_mm.py"), encoding="utf-8", errors="replace") as fh:
+            has_knob = re.search(rf"environ\.get\(\s*[\"']{HOLDOUT_KNOB}[\"']", fh.read()) is not None
+    except OSError:
+        return {"why": "the bot's source could not be read"}
+    if not has_knob:
+        return {"why": f"the bot's source has no {HOLDOUT_KNOB}: its split test is book-wide", "no_knob": True}
+    if not series:
+        return {"why": "the day archive names no series of the family"}
+    try:
+        env = dict(os.environ)
+        imm_launcher_env.apply(imm_launcher_env.launcher_env(
+            os.path.join(rv.LIVE_REPO, "run_incentive_mm.ps1")), env)
+        env.update({HOLDOUT_KNOB: family, "IMM_SIZE_TEST_SALT": f"{HOLDOUT_SALT}:{family}",
+                    "PYTHONIOENCODING": "utf-8"})
+        p = subprocess.run([sys.executable, "-c", _ARMS_SRC], cwd=rv.LIVE_REPO, env=env,
+                           input=json.dumps(sorted(series)), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=ARMS_TIMEOUT)
+        line = [ln for ln in (p.stdout or "").splitlines() if ln.startswith("ARMS ")]
+        if p.returncode or not line:
+            err = ((p.stderr or "").strip().splitlines() or ["no output"])[-1]
+            return {"why": f"the bot's module did not answer: {err[:160]}"}
+        return {"arms": json.loads(line[-1][5:])}
+    except Exception as e:  # noqa: BLE001 -- a check that fails says so; the section still prints
+        return {"why": f"the bot's module did not answer: {type(e).__name__}"}
+
+
+def holdout_check(h: dict, sd: float, series: Dict[str, float]) -> dict:
+    """What an add holdout would do, and whether its reading could tell:
+    {"verdict": "runs" | "blind" | "empty" | "no knob", "why": what could not be
+    checked, "step" / "hold" / "out": [series, $ resting a day], "gain": the step
+    half's modelled $/day, "sd": the halves' gap's, "t", "days_t2"}. "empty" =
+    no series steps or none holds; "blind" = the expected t is under HOLDOUT_MIN_T."""
+    got = bot_arms(h["family"], list(series))
+    out: dict = {"why": got.get("why")}
+    f_step = f_hold = 0.5                       # not checked: the halves as the card always took them
+    if got.get("arms") is not None:
+        tot = sum(series.values()) or 1.0
+        for name, arm in (("step", "test"), ("hold", "control"), ("out", None)):
+            mine = [s for s in series if got["arms"].get(s) == arm]
+            out[name] = [len(mine), round(sum(series[s] for s in mine), 0)]
+        out["steps"] = sorted((s for s in series if got["arms"].get(s) == "test"), key=lambda s: -series[s])[:8]
+        if not out["step"][0] or not out["hold"][0]:
+            return dict(out, verdict="empty")
+        f_step, f_hold = out["step"][1] / tot, out["hold"][1] / tot
+    gain_, gap = h["p50"] * f_step, sd * (f_step + f_hold) ** 0.5
+    if gap > 0 and gain_ > 0:
+        t1 = gain_ / gap                        # the expected t of one day
+        out.update(gain=round(gain_, 2), sd=round(gap, 2), t=round(t1 * h["read_days"] ** 0.5, 2),
+                   days_t2=int(math.ceil((2.0 / t1) ** 2)))
+    out["verdict"] = ("no knob" if got.get("no_knob") else
+                      "blind" if out.get("t") is not None and out["t"] < HOLDOUT_MIN_T else "runs")
+    return out
+
+
+def holdout_lines(h: dict) -> List[str]:
+    """The launcher's lines that start this holdout (PowerShell's own env, not
+    the bot's cmd line: a family's name can hold an "&")."""
+    return [f'$env:{k} = "{v}"' for k, v in (
+        (HOLDOUT_KNOB, h["family"]), ("IMM_SIZE_TEST_SALT", f"{h.get('salt')}:{h['family']}"),
+        ("IMM_SIZE_TEST_MULT", f"{h['k']:g}"), ("IMM_SIZE_TEST_DAYS", str(h.get("read_days"))),
+        ("IMM_SIZE_TEST_FROM", "<the ET day it starts, YYYY-MM-DD>"))]
+
+
 def gate(cands: List[dict]) -> Tuple[List[dict], List[dict], List[dict]]:
     """(proposals, holdouts, waits) from the candidates that clear the bar
     (R-261205-10; see the module doc): a family no change touched in
@@ -538,6 +644,14 @@ def sec_allocation(day: date, log: bool = True) -> dict:
             c["live"].update(days=len(live_days), groups=(grp.get(c["family"]) or [])[:6],
                              groups_n=len(grp.get(c["family"]) or []))
     props, holdouts, waits = gate(cands)
+    # R-261230-09: what each holdout would resize, and whether its reading could tell
+    if holdouts:
+        by_series = family_series(live_days, {h["family"] for h in holdouts})
+        for h in holdouts:
+            h["check"] = holdout_check(h, stats[h["family"]]["sd"], by_series.get(h["family"]) or {})
+            h["lines"] = holdout_lines(h)
+        waits = [h for h in holdouts if h["check"]["verdict"] == "empty"] + waits
+        holdouts = [h for h in holdouts if h["check"]["verdict"] != "empty"]
     waits = sorted(live_waits, key=lambda c: -c["p50"]) + waits
     experiment = None
     if not any(p["kind"] == "add" for p in props):

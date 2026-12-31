@@ -217,7 +217,7 @@ class FamilySeriesTests(unittest.TestCase):
     def out(self):
         rows = cp.measure(self.P, self.H, END, lambda t: t.split("-")[1])
         for r in rows:
-            r["held"] = {"absent": r["lag"] * 3600.0}
+            r["held"] = {"absent:never": r["lag"] * 3600.0}
         return cp.summarize(rows, DAY)
 
     def lines(self, out):
@@ -238,7 +238,7 @@ class FamilySeriesTests(unittest.TestCase):
         i = next(k for k, x in enumerate(got) if x.startswith(self.BLOCK))
         self.assertTrue(got[i - 1].startswith("- KXNIGHT01 (Launch)"), got[i - 1])     # under the book-wide list
         self.assertEqual(got[i + 1], got[i - cp.TOP_SERIES])          # a line reads as it does there
-        self.assertIn(": ONE-OFF; held by not a candidate (100%)", got[i + 1])
+        self.assertIn(": ONE-OFF; held by never a candidate (100%)", got[i + 1])
         slow = next(x for x in got if x.startswith("- KXSLOWA"))
         self.assertIn("- KXSLOWA (Slow): 5 periods, median 2 h, max 2 h, cost $40 ($1.43/day); "
                       "5 start time(s) with a cost, 20% from", slow)
@@ -376,11 +376,11 @@ class HeldTests(unittest.TestCase):
         self.assertEqual(self.mins(R["KXA-1"]), {"pass_wait": 5, "sel:payout_floor": 20, "selected": 35 + 90,
                                                  "guard:vercel_fair": 30})
         # never named before the restart: no record; the restart named every candidate: not one
-        self.assertEqual(self.mins(R["KXB-1"]), {"pass_wait": 5, "no_data": 40, "absent": 75})
+        self.assertEqual(self.mins(R["KXB-1"]), {"pass_wait": 5, "no_data": 40, "absent:never": 75})
         # a guard from the old run ends at the restart, which re-enters only what it still holds
         self.assertEqual(self.mins(R["KXC-1"]), {"guard:league_live": 45, "selected": 15})
         # a tracked market the new run's first refresh does not name is no candidate from then
-        self.assertEqual(self.mins(R["KXD-1"]), {"selected": 45, "absent": 15})
+        self.assertEqual(self.mins(R["KXD-1"]), {"selected": 45, "absent:restart": 15})
         # a cutoff keeps the stop the bot names for it
         self.assertEqual(self.mins(R["KXE-1"]), {"pass_wait": 5, "sel:cutoff:its wave list's stop": 55})
         # the rows stop at S+175 min: 45 min later the bot reads as down
@@ -388,6 +388,47 @@ class HeldTests(unittest.TestCase):
         # no file for the day
         self.assertEqual(self.mins(R["KXG-1"]), {"no_data": 120})
         self.assertNotIn("held", R["KXH-1"])                               # on time: nothing to split
+
+    def test_a_market_that_left_the_candidates_keeps_its_last_decision(self):
+        # R-261229-18: "not a selection candidate" was one label for three things
+        S, M = self.S, 60
+        p = os.path.join(self.d, f"selection_events_{self.d0.isoformat()}.jsonl")
+        with open(p, encoding="utf-8") as fh:
+            ev = [json.loads(x) for x in fh]
+
+        def add(mins, t, dec, prev=None, **kw):
+            at = S + mins * M
+            ev.append({"ticker": t, "decision": dec, "prev": prev, **kw, "ts": bot_ts(at),
+                       "run_id": "r1" if mins < 45 else "r2", "config_hash": "c1"})
+        add(-55, "KXI-1", "cutoff", cutoff_src="stop:its wave list's stop")
+        add(5, "KXI-1", "gone", "cutoff")                 # its stop is on the row before, not on this one
+        add(15, "KXJ-1", "gone", "selected")              # left on a row from before the read began ...
+        add(105, "KXJ-1", "selected", "gone")             # ... and came back
+        with open(p, "w", encoding="utf-8") as fh:
+            for r in sorted(ev, key=lambda r: r["ts"]):
+                fh.write(json.dumps(r) + "\n")
+        rows = [{"t": t, "s": S, "lag": 2, "series": t.split("-")[0], "f": "x", "cost": 2.0}
+                for t in ("KXI-1", "KXJ-1")]
+        cp.attribute(rows, self.d)
+        # the restart 40 min later does not name it either: it had left already, for the same reason
+        self.assertEqual(self.mins(rows[0]), {"pass_wait": 5, "absent:gone:cutoff:its wave list's stop": 115})
+        self.assertEqual(self.mins(rows[1]), {"pass_wait": 5, "no_data": 10, "absent:gone:selected": 90,
+                                              "selected": 15})
+        self.assertEqual([cp._reason(k) for k in ("absent:gone:cutoff:its wave list's stop", "absent:gone:selected")],
+                         ["left the candidates; the last decision on it was cutoff (its wave list's stop)",
+                          "left the candidates; the last decision on it was selected"])
+        self.assertEqual(cp._reason("absent:gone:selected", True), "left after selected")
+        # the three together keep the old label's total
+        for r in rows:
+            r["held"] = {"absent:never": 1.0, "absent:restart": 1.0, "absent:gone:selected": 1.0, "selected": 1.0}
+        hs = cp.held_summary(rows, 2)
+        self.assertEqual(hs["absent"], {"cost_day": 1.5, "share": 0.75})
+        L = []
+        cp._render_held({"held": dict(hs, scan={"events_files": 1})}, L.append)
+        md = "\n".join(L)
+        self.assertIn("- Not a selection candidate, whichever way: $1.50/day (75%).", md)
+        self.assertIn("| never a candidate up to then (not enrolled, not allowed, or stopped before the screen) |", md)
+        self.assertIn("| a candidate until a restart whose first refresh did not name it |", md)
 
     def test_the_cost_is_shared_by_time_and_rendered(self):
         cp.attribute(self.rows, self.d)

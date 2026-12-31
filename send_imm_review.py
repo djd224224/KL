@@ -877,8 +877,8 @@ def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
 # Jack 2026-12-29: "each large loss or consistent pattern of losses should be
 # picked up and investigated on daily review email, with a proposed suggestion
 # if needed. exactly like what you did here". The collector finds them by rule
-# (section 3d: a market's day marked against us at the outside book, a round
-# trip that lost, a series where they repeat) and flags each; this block shows
+# (section 3d: a market's day marked against us at the outside book and at the
+# last trade, a round trip that lost, a series where they repeat) and flags each; this block shows
 # every one with what the review found and what it suggests, and marks the
 # ones it did not investigate. IMM_REVIEW_EMAIL_LOSSES=0 puts them back in the
 # flags block as plain lines.
@@ -937,9 +937,9 @@ def render_losses(ctx: dict, fallback: bool = False) -> str:
         lines.append(f'<div style="padding:6px 0;border-top:1px solid {LINE}">{head}{body}</div>')
     missed = [r for r in rows if not r["today"] and not r["held"]]
     head = (f'<div style="font-size:13px;color:{MUTED};margin-bottom:4px">Found by rule on trading alone, market by '
-            f'market, rewards not netted: a market whose day is marked against us at the outside book, a round trip '
-            f'that lost, or a series where they repeat. Each one is investigated; the suggestion waits for your '
-            f'yes.</div>')
+            f'market, rewards not netted: a market whose day is marked against us on the kinder of two marks (the '
+            f'outside book, and the last trade when somebody else made it), a round trip that lost, or a series where '
+            f'they repeat. Each one is investigated; the suggestion waits for your yes.</div>')
     tail = ""
     if missed and not fallback:
         tail = (f'<div style="margin-top:6px;font-size:13px;color:{RED}">{len(missed)} of {len(rows)} not '
@@ -1602,7 +1602,9 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
     al = ev.get("allocation") or {}
     if al and not al.get("error"):   # where the next dollar of size goes (imm_allocation.py)
         ps, hs = al.get("proposals") or [], al.get("holdouts") or []
-        hn = f"{len(hs)} add holdout{'s' if len(hs) != 1 else ''}"     # R-261205-10
+        noisy = [h for h in hs if (h.get("check") or {}).get("verdict") == "blind"]     # R-261230-09
+        hn = (f"{len(hs)} add holdout{'s' if len(hs) != 1 else ''}"     # R-261205-10
+              + (f", {len(noisy) if len(hs) > 1 else ''}{' ' if len(hs) > 1 else ''}too noisy to read" if noisy else ""))
         if ps:
             out.append((f"Allocation: {len(ps)} move{'s' if len(ps) != 1 else ''}, "
                         f"+${sum(rv._f(p.get('p50')) for p in ps):,.0f}/day modelled"

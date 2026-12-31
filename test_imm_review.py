@@ -3111,11 +3111,66 @@ class LossCasesTests(Base):
                    "- **PATTERN KXWALK** (Fam KXWA): cases in 3 markets on 3 days, -$147.00 to date",
                    "- **PATTERN KXDRIP** (Fam KXDR): marked under zero on 5 of 7 days, -$100.00 to date",
                    "- **KXWALK-28AA-X1** (Fam KXWA, pattern KXWALK): marked -$102.00",
-                   "value now 2.5c (outside book; last trade 4.2c)",
+                   "value now 2.5c (outside book) -$102.00; last trade 4.2c +$0.00 (our own fill)",
                    "our bid 4.2c x 6,000, order 3 min old, position 0 -> 6,000, outside book 4.0 / 6.0",
                    "bid 3.9 ask None | 3.0 / 7.0", "`", "join wait KXWALK-28AA-X1 bid: joins 4c",
                    "Earlier in the window (2 shown, largest first)"):
             self.assertIn(s_, text)
+
+    def _marks(self, **rows):
+        """The day's one fill a market (100 bought at 80c, or sold at 20c for a name ending -S), against
+        the given mark rows."""
+        d = datetime.fromtimestamp(self.now - 600, timezone.utc)
+        rows = {f"KXTWO-E1-{k.replace('_', '-')}": v for k, v in rows.items()}
+        u = datetime.fromtimestamp(self.d0 + 9 * 3600, timezone.utc).date().isoformat()
+        self.jsonl(f"fills_{u}.jsonl", [
+            {"ts": self.d0 + 9 * 3600, "ticker": t, "series": "KXTWO", "event_ticker": "KXTWO-E1", "count": 200,
+             "yes_price_cents": 20 if t.endswith("-S") else 80, "our_book_side": "ask" if t.endswith("-S") else "bid",
+             "fill_id": f"two-{t}", "pos_before": 0, "pos_after": -200 if t.endswith("-S") else 200} for t in rows])
+        self.jsonl(f"marks_{d.date()}.jsonl", [dict(ts=d.isoformat(), ticker=t, pos=1, **v) for t, v in rows.items()])
+
+    def test_a_case_clears_the_bar_on_the_smaller_loss_of_its_two_marks(self):
+        # R-261230-08: on 12/30 three of the four cases flagged were priced at what a one-sided book would
+        # pay us, one of them -$124 at a 1c bid with the market at 71 / 73
+        self._marks(
+            DUMP=dict(last_cents=80, mark_cents=79, halt_mark_cents=1),            # our own fill last, one side gone
+            THEIRS=dict(last_cents=76, mark_cents=76, halt_mark_cents=1),          # somebody else traded at 76c
+            SHORT_S=dict(last_cents=20, mark_cents=20, halt_mark_cents=78),        # the same on a sold market
+            BLOCK=dict(last_cents=80, mark_cents=55, halt_mark_cents=55),          # our own fill last, a real middle
+            BOTH=dict(last_cents=50, mark_cents=52, halt_mark_cents=40),           # a loss at either: the smaller
+            WORSE=dict(last_cents=10, mark_cents=60, halt_mark_cents=60))          # the outside book is the smaller
+        lc = rv.sec_loss_cases(DAY, now=self.now)
+        got = {c["ticker"].split("-", 2)[2]: (c["usd"], c["value"], c["value_src"], c["outside_usd"], c["last_usd"],
+                                              c["last_own"]) for c in lc["cases"] if c["series"] == "KXTWO"}
+        self.assertEqual(got, {"BLOCK": (-50.0, 55.0, "outside book", -50.0, 0.0, True),
+                               "BOTH": (-60.0, 50.0, "last trade", -80.0, -60.0, False),
+                               "WORSE": (-40.0, 60.0, "outside book", -40.0, -140.0, False)})
+        self.assertEqual([(c["ticker"].split("-", 2)[2], c["outside_usd"], c["usd"], c["value_src"], c["last_own"])
+                          for c in lc["set_aside"]],
+                         [("DUMP", -158.0, -2.0, "bot's own mark", True), ("THEIRS", -158.0, -8.0, "last trade", False),
+                          ("SHORT-S", -116.0, 0.0, "bot's own mark", True)])
+        # the pattern's $ is the cases' own: no set-aside market in it
+        p = {p["series"]: p for p in lc["patterns"]}["KXTWO"]
+        self.assertEqual((p["usd"], p["markets"], sorted(c["ticker"].split("-", 2)[2] for c in p["cases"])),
+                         (-150.0, 3, ["BLOCK", "BOTH", "WORSE"]))
+        self.assertFalse([f for f in rv.loss_case_flags(DAY, {"loss_cases": lc}) if "dump" in f["fingerprint"]])
+        L = []
+        rv._ev_loss_cases({"loss_cases": lc}, L.append)
+        text = "\n".join(L)
+        self.assertIn("value now 50.0c (last trade) -$60.00; outside book 40.0c -$80.00", text)
+        self.assertIn("Set aside, over the bar at the outside book alone (3, the day's first; no flag): 11-24 "
+                      "KXTWO-E1-DUMP -$158.00 at the outside book's 1.0c, -$2.00 at the bot's own mark, 79.0c", text)
+
+    def test_our_own_newest_fill_names_the_last_trade_even_after_the_day(self):
+        self._marks(BLOCK=dict(last_cents=81, mark_cents=55, halt_mark_cents=55))      # not the 80c we paid ...
+        self.assertEqual([c["ticker"] for c in rv.sec_loss_cases(DAY, now=self.now)["cases"]
+                          if c["series"] == "KXTWO"], [])
+        ts = self.d1 + 1800                                                            # ... until we buy more at 81c
+        u = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+        self.jsonl(f"fills_{u}.jsonl", [{"ts": ts, "ticker": "KXTWO-E1-BLOCK", "count": 5, "yes_price_cents": 81,
+                                         "our_book_side": "bid", "fill_id": "late"}])
+        c = [c for c in rv.sec_loss_cases(DAY, now=self.now)["cases"] if c["series"] == "KXTWO"]
+        self.assertEqual([(x["usd"], x["last_own"], x["n_fills"]) for x in c], [(-50.0, True, 1)])
 
     def test_a_round_trip_is_read_at_our_own_prices_and_an_unwind_is_not_one(self):
         lc = rv.sec_loss_cases(DAY - timedelta(days=1), now=self.now)
@@ -5237,6 +5292,41 @@ class CheapApprovalsTests(Base):
                                                   "size": 5000, "share": 0.25, "usd_day": 2.0})
         self.assertNotIn("new", ca["new"][0])                                       # the check's flag is not kept
 
+    def test_every_far_book_is_counted_with_why_it_is_out(self):
+        # R-261230-12: the check read 193 far books and the pack named 9
+        def row(t, out, usd=None, full=None, **kw):
+            r = {"ticker": t, "series": t.split("-")[0], "sub": "A", "outcome": out, "hrs_left": 10.0}
+            if usd is not None:
+                r.update(side="yes", px=2, size=4000, share=0.5, usd_day=usd, risk=80.0, proj=usd * 10 / 24,
+                         proj_full=full, bot_usd_day=0.0)
+            return dict(r, **kw)
+        self._write([], series=self.SERIES)
+        self.assertNotIn("scored", rv.sec_cheap_approvals(DAY))                 # a check that predates it: no line
+        p = os.path.join(rv.cheap_dir(), "discover.json")
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+        d["scored"] = [row("KXA-28-A", "lists", 3.0, 6.0), row("KXB-28-A", "under the bar", 0.3, 0.6),
+                       row("KXB-28-B", "under the bar", 2.0, 4.0), row("KXC-28-A", "side full", why="x", share=0.0),
+                       row("KXC-28-B", "side full", why="x", share=0.0)]
+        d["not_read"] = {"under the days bar": 700, "past the read cap": 0}
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        sc = rv.sec_cheap_approvals(DAY)["scored"]
+        self.assertEqual(sc["rows"], [("lists", 1, 1, 3.0, 80.0), ("under the bar", 2, 1, 2.3, 160.0),
+                                      ("side full", 2, 1, None, None)])
+        self.assertEqual((sc["n"], sc["n_under"], sc["late"]), (5, 2, {"n": 1, "usd_day": 2.0, "risk": 80.0}))
+        self.assertEqual([r["ticker"] for r in sc["near"]], ["KXB-28-B", "KXB-28-A"])
+        L = []
+        rv._ev_cheap(self._collect(), L.append)
+        text = "\n".join(L)
+        self.assertIn("EVERY FAR BOOK READ, with why it is out (5 books;", text)
+        self.assertIn("| under the bar | 2 | 1 | 2.30 | 160 |", text)
+        self.assertIn("| side full | 2 | 1 |  |  |", text)
+        self.assertIn("Under the $1.10 bar: 1 of 2 clear it over a whole program period ($2.00/day, $80 if filled)", text)
+        self.assertIn("- KXB-28-B (A): YES 2c x 4,000, 50% of its side, $2.00/day, $0.83 in the 10h left ($4.00 over a "
+                      "whole period), $80 if filled", text)
+        self.assertIn("Not read, outside the list's series: under the days bar 700.", text)
+
     def test_an_unreadable_series_json_falls_back_and_is_never_written_over(self):
         self._write([self._c("KXNEW"), self._c("KXOLD", new=False)], series="{not json")
         ca = rv.sec_cheap_approvals(DAY)
@@ -5710,6 +5800,46 @@ class BooksTests(Base):
         with mock.patch.object(rv, "ensure_hourly", return_value={}):
             fl = rv.sec_flags(DAY, {"books": bk, "system": {}})
         self.assertIn("book:dark-named", {f["fingerprint"] for f in fl["flags"]})
+
+    def test_a_running_tests_own_end_date_maps_itself(self):
+        # R-261229-17 / -19: SPORTS_NIGHT_UNTIL flagged on 12/29 as PRECIP_DAYS_PULL_UNTIL had on 12/23,
+        # each answered by hand with one more name in BOOK_KEYS_KNOWN
+        self.config(dict(self.CFG, **{"code:SPORTS_NIGHT_UNTIL": "2027-01-13", "code:FOO_PILOT_UNTIL": "2099-01-01",
+                                      "code:SPORTS_NIGHT_ENABLE": "x", "code:LATE_FOO_UNTIL": "2027-02-01"}))
+        bk = self.books()
+        self.assertEqual(sorted(u["key"] for u in bk["unmapped"]),
+                         ["FOO_PILOT_UNTIL", "LATE_FOO_UNTIL", "SPORTS_NIGHT_UNTIL"])
+        end = rv.et_bounds(date(2027, 1, 13))[0]
+        te = {"tests": [{"key": "sports-night", "label": "Sports ladders", "until": end},
+                        {"key": "tox-halve", "label": "Halving", "until": end}, {"key": "cheap", "label": "Cheap"}],
+              "ends": [{"key": "late-foo", "label": "Late foo", "until": rv.et_bounds(date(2027, 2, 2))[0]}]}
+        fl = {f["fingerprint"]: f for f in rv.book_flags(DAY, {"books": bk, "tests": te})
+              if f["fingerprint"].startswith("book:unmapped")}
+        # the same words and another day is still a flag, and says what section 1c has
+        self.assertEqual(sorted(fl), ["book:unmapped-foo-pilot-until", "book:unmapped-late-foo-until"])
+        self.assertIn("section 1c: Late foo ends Feb 1 ET", fl["book:unmapped-late-foo-until"]["evidence"][0])
+        self.assertEqual(fl["book:unmapped-foo-pilot-until"]["evidence"], ["FOO_PILOT_UNTIL = 2099-01-01"])
+        L = []
+        rv._ev_books({"books": bk, "tests": te}, L.append)
+        md = "\n".join(L)
+        self.assertIn("Running tests' own end dates (section 1c): `SPORTS_NIGHT_UNTIL` = 2027-01-13 (Sports ladders).", md)
+        # no section 1c, or a failed one: every key stands
+        for x in (None, {"error": "x"}):
+            self.assertEqual(len(rv.test_end_keys(bk, x)[1]), 3)
+        # an end written as a time reads as the ET day it falls on
+        got = rv.test_end_keys({"unmapped": [{"key": "SPORTS_NIGHT_UNTIL", "value": "2027-01-13 05:00:00+00:00"},
+                                             {"key": "SPORTS_NIGHT_UNTIL", "value": "None"}]}, te)
+        self.assertEqual(([u["test"] for u in got[0]], len(got[1])), (["Sports ladders"], 1))
+
+    def test_the_dated_tests_ends_are_the_bots_own_keys(self):
+        # sec_tests carries each dated report's end even after its row stops showing, under words its key has
+        import imm_precip_pull_report as pull
+        import imm_sports_night_report as night
+        ends = [rv._test_end(m) for m in (pull, night)]
+        bk = {"unmapped": [{"key": "PRECIP_DAYS_PULL_UNTIL", "value": "2027-01-21"},
+                           {"key": "SPORTS_NIGHT_UNTIL", "value": "2027-01-13"}]}
+        self.assertEqual([(u["key"], u["test"]) for u in rv.test_end_keys(bk, {"tests": [], "ends": ends})[0]],
+                         [("PRECIP_DAYS_PULL_UNTIL", pull.LABEL), ("SPORTS_NIGHT_UNTIL", night.LABEL)])
 
     def test_time_of_day_rewards_fills_and_carry(self):
         os.makedirs(os.path.dirname(rv.hourly_path(DAY.isoformat())), exist_ok=True)

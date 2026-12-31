@@ -1706,6 +1706,43 @@ def unmapped_book_keys(day: date) -> List[dict]:
     return out
 
 
+def test_end_keys(bk: dict, te: Optional[dict]) -> Tuple[List[dict], List[dict]]:
+    """(the running tests' own end dates, the keys still unmapped) out of
+    unmapped_book_keys. A `<NAME>_UNTIL` key is a test's end date, and not a
+    strategy the email leaves out, when section 1c has a test whose key's words
+    are all in <NAME> and which ends on the same ET day ("test": its label).
+    The same words and another day stays unmapped, with what 1c says ("other"):
+    that report scores the wrong days.
+    R-261229-17 / -19 (Jack 2026-12-31: "Do 1,2"): SPORTS_NIGHT_UNTIL flagged on
+    12/29 as PRECIP_DAYS_PULL_UNTIL had on 12/23, each answered by one more name
+    in BOOK_KEYS_KNOWN; section 1c already had both tests and their dates."""
+    ends, left = [], []
+    te = te or {}
+    tests = [(r, set(_slug(str(r.get("key") or "")).split("-")) - {""})
+             for r in (te.get("tests") or []) + (te.get("ends") or []) if r.get("until") is not None]
+    for u in bk.get("unmapped") or []:
+        name = u["key"]
+        words = set(name.lower().split("_")) if name.endswith("_UNTIL") else set()
+        same = [r for r, w in tests if w and w <= words]
+        got = re.match(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}.*)?$", str(u.get("value") or "").strip())
+        at = None
+        if got:             # a bare day is midnight ET of it, a time is what it says
+            v = got.group(0)
+            at = et_bounds(date.fromisoformat(v))[0] if len(v) == 10 else _ts_any(v)
+        on = [r for r in same if at is not None and _et_day_of(r["until"]) == _et_day_of(at)]
+        if on:
+            ends.append(dict(u, test=on[0].get("label") or on[0]["key"]))
+        elif same:
+            left.append(dict(u, other=f"{same[0].get('label') or same[0]['key']} ends {_until_words(same[0]['until'])}"))
+        else:
+            left.append(u)
+    return ends, left
+
+
+def _et_day_of(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), ET).date().isoformat()
+
+
 def past_end(series: Iterable[str], until: float, at: float) -> dict:
     """A strategy's series against its end, from Kalshi's own program list
     (imm_program_life over reward_programs.json; nothing modelled): how many have
@@ -1893,14 +1930,17 @@ def book_flags(day: date, ev: dict) -> List[dict]:
                          "dropped or counted twice: a bug in imm_review.py (sec_books / partition_day).",
                          [f"rewards {usd(tie.get('rew'))} vs {usd(tie.get('day_rew'))}; trading "
                           f"{usd(tie.get('pnl'))} vs {usd(tie.get('day_pnl'))}"]))
-    for u in bk.get("unmapped") or []:
+    for u in test_end_keys(bk, ev.get("tests"))[1]:      # a running test's own end date is no strategy
         out.append(_flag(f"book:unmapped-{_slug(u['key'])}", "review", "P2",
                          f"Config key {u['key']} looks like a strategy of its own, and the strategy table does not "
                          f"map it",
                          "Section 1b names every strategy it knows (BOOK_KEYS_KNOWN in imm_review.py); a key shaped "
                          "like an AS family switch, a pilot's key, an end date or a quote window that it does not "
                          "know may be a strategy the email folds into its family unseen. Map it there: to a "
-                         "strategy row, or to why it is not one.", [f"{u['key']} = {u.get('value')}"]))
+                         "strategy row, or to why it is not one. (A running test's `_UNTIL` key maps itself once "
+                         "section 1c has a test of that name ending that day: a test that flags here has no row in "
+                         "1c, or a row with another end.)",
+                         [f"{u['key']} = {u.get('value')}" + (f"; section 1c: {u['other']}" if u.get("other") else "")]))
     # a strategy ending within BOOK_ENDING_DAYS (Jack 2026-12-14: the foot traffic trial ran +$142
     # in four days and its 12/16 end reached no review): extend it, change it or let it end
     s_day, e_day = et_bounds(day)
@@ -2042,10 +2082,12 @@ def _ev_books(ev: dict, a) -> None:
         if u is not None and r.get("status") != "off" and s_day < u <= e_day + BOOK_ENDING_DAYS * 86400:
             a(f"\n**{r['label']} ends {_until_words(u)}** (a flag in section 0): "
               + past_end_words(r.get("after_end") or {}, u) + ".")
-    um = bk.get("unmapped") or []
+    ends, um = test_end_keys(bk, ev.get("tests"))
     a("\nStrategy-shaped config keys the table does not map: "
       + ("none." if not um else "; ".join(f"`{u['key']}` = {u.get('value')}" for u in um)
-         + " (each a flag in section 0)."))
+         + " (each a flag in section 0).")
+      + ("" if not ends else " Running tests' own end dates (section 1c): "
+         + "; ".join(f"`{u['key']}` = {u.get('value')} ({u['test']})" for u in ends) + "."))
 
 
 # ---------------------------------------------------------------------------
@@ -2150,6 +2192,12 @@ def sat_out_on_price(day: date) -> dict:
             "covered": sum(b["covered"] for b in rows), "series": rows[:SAT_OUT_TOP]}
 
 
+def _test_end(mod) -> dict:
+    """A dated test's key and end from its own report (START + DAYS): test_end_keys
+    maps its config key by this after the report stops showing a row, too."""
+    return {"key": mod.KEY, "label": mod.LABEL, "until": et_bounds(mod.START + timedelta(days=mod.DAYS))[0]}
+
+
 def sec_tests(day: date, ev: dict) -> dict:
     """1c: each running test's record, end and stop rule (from section 1b), and
     what the bot sat out on price (sat_out_on_price)."""
@@ -2181,15 +2229,17 @@ def sec_tests(day: date, ev: dict) -> dict:
         rows.extend(imm_tox_ab_report.review_rows(STATUS_DIR, day))
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         ab_error = f"{type(ex).__name__}: {ex}"
-    pull_error = None
+    pull_error, ends = None, []            # ends: each dated test's last day, its row shown today or not
     try:
         import imm_precip_pull_report
+        ends.append(_test_end(imm_precip_pull_report))
         rows.extend(imm_precip_pull_report.review_rows(STATUS_DIR, day))
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         pull_error = f"{type(ex).__name__}: {ex}"
     night_error = None
     try:
         import imm_sports_night_report
+        ends.append(_test_end(imm_sports_night_report))
         rows.extend(imm_sports_night_report.review_rows(STATUS_DIR, day))
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         night_error = f"{type(ex).__name__}: {ex}"
@@ -2197,7 +2247,7 @@ def sec_tests(day: date, ev: dict) -> dict:
         sat = sat_out_on_price(day)
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         sat = {"error": f"{type(ex).__name__}: {ex}"}
-    out = {"tests": rows, "sat_out": sat}
+    out = {"tests": rows, "sat_out": sat, "ends": ends}
     if ab_error:
         out["ab_error"] = ab_error
     if pull_error:
@@ -2945,9 +2995,14 @@ def sec_adverse(day: date) -> dict:
 # Jack's own question to find them. This section finds them by rule, on TRADING
 # alone, market by market:
 #   - a market whose fills of the day are marked LOSS_CASE_USD or worse to date,
-#     a held market at the OUTSIDE book's middle and not at the last trade (in a
-#     thin market the last trade is our own fill: a bought block reads as no
-#     loss, which is the other reason the reviews passed these);
+#     a held market at BOTH its marks (loss_marks, R-261230-08; Jack 2026-12-31:
+#     "Do 1,2"): the OUTSIDE book (our own orders out), and the last trade when
+#     somebody else made it. In a thin market the last trade is our own fill and a
+#     bought block reads as no loss there, which is the other reason the reviews
+#     passed these; but on a one-sided or wide book the outside mark is the price
+#     we could dump at, not a middle: on 12/30 KXCHISNOWM-27JAN-2, bought at 84c
+#     and 73c, read -$124 at a 1c bid with the market at 71 / 73, one of three such
+#     cases out of the day's four flagged;
 #   - a market whose round trips closed in the day (a position opened and closed
 #     again inside LOSS_RT_HOURS, at our own fill prices) net LOSS_RT_USD or worse;
 #   - a series with such cases in LOSS_PATTERN_MIN+ markets, or on that many
@@ -2970,6 +3025,7 @@ LOSS_PATTERN_MIN = 3          # cases in this many markets, or on this many days
 LOSS_PATTERN_USD = 50.0       # ... whose markets' fills over the window come to this or worse: a pattern
 LOSS_DRIP_DAYS = 5            # a series' fills marked under zero on this many days of the window ...
 LOSS_DRIP_USD = 75.0          # ... and this far under in sum: a pattern of its own
+LOSS_OWN_LAST_C = 0.51        # a last trade this near our own newest fill is ours (incentive_mm._refresh_marks)
 LOSS_FLAGS_MAX = 6            # the day's largest lone cases flagged one by one; the rest are listed
 LOSS_TRACE_MAX = 8            # cases whose order path and log lines the section reads
 LOSS_TRACE_HOURS = 24.0       # how far before a case's first fill its trace starts
@@ -3026,6 +3082,27 @@ def loss_round_trips(rows: List[dict], t0: float, hours: float = LOSS_RT_HOURS) 
         if keep:
             out[t] = keep
     return out
+
+
+def loss_marks(snap_row: dict, own_px: Optional[float]) -> dict:
+    """A held market's two marks from the bot's own mark row, each (cents, name).
+    "outside": the halt mark, other people's book with our own orders out: its
+    middle, or on a one-sided or wide book the price we could close at now.
+    "other": the last trade when somebody else made it. When our own newest fill
+    (`own_px`) made it, it is no price of anyone's (the block bought at 4.2c that
+    trades at 4.2c), so the bot's own mark stands in: the same middle on a real
+    two-sided book, so a loss there stands, and the last trade held inside the
+    outside touch where the book is one-sided or wide. A loss case has to clear
+    its bar on the smaller loss of the two (R-261230-08)."""
+    ob, mk = _loss_num(snap_row.get("halt_mark_cents")), _loss_num(snap_row.get("mark_cents"))
+    last = _loss_num(snap_row.get("last_cents"))
+    own = last is not None and own_px is not None and abs(last - own_px) < LOSS_OWN_LAST_C
+    other = None
+    if last is not None and not own:
+        other = (last, "last trade")
+    elif mk is not None:
+        other = (mk, "bot's own mark")
+    return {"outside": None if ob is None else (ob, "outside book"), "other": other, "last": last, "last_own": own}
 
 
 def loss_traces(wanted: Dict[str, Tuple[float, float]]) -> Dict[str, dict]:
@@ -3122,13 +3199,37 @@ def loss_traces(wanted: Dict[str, Tuple[float, float]]) -> Dict[str, dict]:
     return out
 
 
+def _loss_day() -> dict:
+    """One market-day of section 3d: "mark" its fills at the outside book (then at the mark that
+    counts), "other" at the other mark, "at_last" at the last trade."""
+    return {"mark": 0.0, "other": 0.0, "at_last": 0.0, "valued": True, "bought": 0.0, "sold": 0.0, "fills": [],
+            "rt": 0.0, "legs": []}
+
+
+def _loss_marks_words(c: dict) -> str:
+    """A case's value with the mark it is at, then its other marks, each with what the day's fills
+    read there: 'value now 2.5c (outside book) -$102.00; last trade 4.2c +$0.00 (our own fill)'."""
+    s = f"value now {c['value']}c ({c['value_src']})"
+    if c.get("outside") is None:             # settled, or nothing held: one value
+        return s
+    s += f" {usd(c['mark_usd'])}"
+    if c["value_src"] != "outside book":
+        s += f"; outside book {c['outside']}c {usd(c['outside_usd'])}"
+    if c.get("last") is None:
+        return s + "; never traded"
+    if c["value_src"] != "last trade":
+        s += f"; last trade {c['last']}c {usd(c['last_usd'])}" + (" (our own fill)" if c.get("last_own") else "")
+    return s
+
+
 def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
     """Section 3d (Jack 2026-12-29): the day's loss cases, market by market, on
     trading alone, and the series where they repeat (the header comment above
     has the rules). $ to date = the settlement; else, for a market still held,
-    the outside book's middle (the bot's halt mark: our own orders out); else
-    the market record. A round trip is at our own fill prices. MEASURED;
-    read-only."""
+    the smaller loss of its two marks (loss_marks), both kept on the case; else
+    the market record. A market-day over the bar at the outside book alone is
+    listed as set aside, never dropped unsaid. A round trip is at our own fill
+    prices. MEASURED; read-only."""
     import imm_quoted_windows as qw
     now = time.time() if now is None else float(now)
     lo = day - timedelta(days=LOSS_PATTERN_DAYS - 1)
@@ -3140,7 +3241,7 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
                           "pattern_min": LOSS_PATTERN_MIN, "pattern_usd": LOSS_PATTERN_USD,
                           "drip_days": LOSS_DRIP_DAYS, "drip_usd": LOSS_DRIP_USD},
                  "fills": sum(1 for r in rows if _f(r.get("ts")) >= t0), "cases": [], "earlier": [],
-                 "patterns": [], "traces": {}, "unvalued": 0}
+                 "set_aside": [], "patterns": [], "traces": {}, "unvalued": 0}
     if not out["fills"]:
         return out
     tickers = {r["ticker"] for r in rows}
@@ -3149,15 +3250,17 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
     held = {t: v for t, v in ((t, _loss_num(r.get("mark_cents")) if _loss_num(r.get("last_cents")) is None
                                  else _loss_num(r.get("last_cents"))) for t, r in snap.items()) if v is not None}
     vals = qw.now_values(tickers, qw.load_settlements(STATUS_DIR, t0, max(t1, now)), held, _markets_meta())
-    # A market we still hold is valued at the OUTSIDE book (the bot's halt mark: other people's
-    # two-sided middle, our own orders out), not at the last trade. In a thin market the last
-    # trade is our own fill, so at the last trade a bought block shows no loss at all until
-    # someone else trades: KXDPRESPRIMARY-28KY-JPRI, 12/28, a block bought at 4.2c, last trade
-    # 4.2c and outside middle 2.5c the morning after.
-    for t in tickers:
-        ob = _loss_num((snap.get(t) or {}).get("halt_mark_cents"))
-        if ob is not None and (vals.get(t) or (None, ""))[1] != "settled":
-            vals[t] = (ob, "outside book")
+    # A market we still hold has two marks (loss_marks). In a thin market the last trade is our
+    # own fill, so at the last trade a bought block shows no loss at all until someone else trades:
+    # KXDPRESPRIMARY-28KY-JPRI, 12/28, a block bought at 4.2c, last trade 4.2c and outside middle
+    # 2.5c the morning after. Our newest fill up to now, not to the day's end, names that trade.
+    own_px = {r["ticker"]: _f(r.get("yes_price_cents")) for r in
+              sorted(rows + (loss_fill_rows(t1, now) if now > t1 else []), key=lambda r: _f(r.get("ts")))}
+    marks = {t: loss_marks(snap[t], own_px.get(t)) for t in tickers
+             if t in snap and (vals.get(t) or (None, ""))[1] != "settled"}
+    marks = {t: m for t, m in marks.items() if m["outside"]}
+    for t, m in marks.items():
+        vals[t] = m["outside"]
     et_day = lambda ts: datetime.fromtimestamp(ts, ET).date().isoformat()     # noqa: E731
     md: Dict[Tuple[str, str], dict] = {}             # (ticker, ET day) -> that market-day
     for r in rows:
@@ -3165,14 +3268,17 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
         if ts < t0:
             continue
         t, side, px, n = r["ticker"], _loss_side(r), _f(r.get("yes_price_cents")), _f(r.get("count"))
-        m = md.setdefault((t, et_day(ts)), {"mark": 0.0, "valued": True, "bought": 0.0, "sold": 0.0, "fills": [],
-                                             "rt": 0.0, "legs": []})
+        m = md.setdefault((t, et_day(ts)), _loss_day())
         v = vals.get(t)
         if v is None:
             m["valued"] = False
             out["unvalued"] += 1
         else:
-            m["mark"] += (1.0 if side == "bid" else -1.0) * (v[0] - px) * n / 100.0
+            sgn = 1.0 if side == "bid" else -1.0
+            m["mark"] += sgn * (v[0] - px) * n / 100.0
+            two = marks.get(t) or {}
+            m["other"] += sgn * ((two.get("other") or v)[0] - px) * n / 100.0
+            m["at_last"] += sgn * (_f(two.get("last"), v[0]) - px) * n / 100.0
         m["bought" if side == "bid" else "sold"] += n
         m["fills"].append({"ts": ts, "side": side, "px": px, "n": n, "taker": bool(r.get("is_taker")),
                            "pad": bool(r.get("is_pad")), "age_s": _loss_num(r.get("order_age_secs")),
@@ -3182,8 +3288,7 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
         for g in legs:
             if g["closed"] < t0:
                 continue
-            m = md.setdefault((t, et_day(g["closed"])), {"mark": 0.0, "valued": True, "bought": 0.0, "sold": 0.0,
-                                                         "fills": [], "rt": 0.0, "legs": []})
+            m = md.setdefault((t, et_day(g["closed"])), _loss_day())
             m["rt"] += g["usd"]
             m["legs"].append(g)
     cases_by_series: Dict[str, List[dict]] = defaultdict(list)
@@ -3191,6 +3296,15 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
     mk_usd: Dict[str, float] = defaultdict(float)                # a market's fills over the window, $ to date
     for (t, iso), m in md.items():
         s = series_of(t)
+        # the smaller loss of the two marks is the one that counts, everywhere below
+        outside, two = m["mark"], marks.get(t)
+        src = vals.get(t)
+        if two and two["other"] and m["other"] > outside:
+            m["mark"], src = m["other"], two["other"]
+            if outside <= -LOSS_CASE_USD < m["mark"] and m["rt"] > -LOSS_RT_USD:
+                out["set_aside"].append({"ticker": t, "series": s, "day": iso, "outside_usd": round(outside, 2),
+                                         "outside": round(two["outside"][0], 2), "usd": round(m["mark"], 2),
+                                         "value": round(src[0], 2), "value_src": src[1], "last_own": two["last_own"]})
         # a market with no value to date (flat again, no record) counts by its round trips alone
         got = m["mark"] if t in vals else m["rt"]
         ser_day[s][iso] += got
@@ -3198,15 +3312,17 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
         kind = "round trip" if m["rt"] <= -LOSS_RT_USD else ("marked" if m["mark"] <= -LOSS_CASE_USD else None)
         if not kind:
             continue
-        v = vals.get(t)
         fl = sorted(m["fills"], key=lambda f: f["ts"])
         cases_by_series[s].append({
             "ticker": t, "series": s, "event": event_of(t), "family": family_of(s)[0], "day": iso, "kind": kind,
             "usd": round(m["rt"] if kind == "round trip" else m["mark"], 2), "mark_usd": round(m["mark"], 2),
             "rt_usd": round(m["rt"], 2), "valued": m["valued"], "bought": round(m["bought"], 1),
             "sold": round(m["sold"], 1), "n_fills": len(fl),
-            "value": None if v is None else round(v[0], 2), "value_src": None if v is None else v[1],
-            "last": last.get(t),
+            "value": None if src is None else round(src[0], 2), "value_src": None if src is None else src[1],
+            "last": last.get(t), "last_own": bool(two and two["last_own"]),
+            "outside": round(two["outside"][0], 2) if two else None,
+            "outside_usd": round(outside, 2) if two else None,
+            "last_usd": round(m["at_last"], 2) if two and two["last"] is not None else None,
             "first_ts": fl[0]["ts"] if fl else min(g["opened"] for g in m["legs"]),
             "last_ts": fl[-1]["ts"] if fl else max(g["closed"] for g in m["legs"]),
             "fills": sorted(fl, key=lambda f: -f["n"])[:10],
@@ -3243,6 +3359,7 @@ def sec_loss_cases(day: date, now: Optional[float] = None) -> dict:
     out["earlier"] = [{"ticker": c["ticker"], "series": c["series"], "day": c["day"], "kind": c["kind"],
                        "usd": c["usd"], "pattern": c["pattern"]}
                       for c in sorted((c for c in every if c["day"] != today), key=lambda c: c["usd"])[:40]]
+    out["set_aside"].sort(key=lambda c: (c["day"] != today, c["outside_usd"]))
     # the traces: the day's largest lone cases, and each pattern's two largest of the day
     want: Dict[str, Tuple[float, float]] = {}
     per_pat: Counter = Counter()
@@ -3294,7 +3411,7 @@ def loss_case_flags(day: date, ev: dict) -> List[dict]:
                          "Investigate it as step 4 says and propose the fix, or say in one line why it is the "
                          "ordinary cost of the market. Section 3d has its fills and its trace.",
                          [f"bought {_fmt(c['bought'], 0)}, sold {_fmt(c['sold'], 0)} in {c['n_fills']} fills; "
-                          f"value now {c['value']}c ({c['value_src']})"]))
+                          + _loss_marks_words(c)]))
     return out
 
 
@@ -3309,8 +3426,10 @@ def _ev_loss_cases(ev: dict, a) -> None:
         return
     b = lc.get("bars") or {}
     a(f"A case = a market whose fills of the day are marked {usd(-_f(b.get('case')))} or worse to date (a market "
-      f"still held at the outside book's middle, our own orders out, NOT at the last trade: in a thin market the "
-      f"last trade is our own fill, and the scorecard's P&L does not show the loss yet), or whose "
+      f"still held has two marks and must clear the bar on the SMALLER loss: the outside book, our own orders out, "
+      f"and the last trade when somebody else made it. When our own fill made it, the bot's own mark stands in: the "
+      f"same middle on a real two-sided book, so a bought block still shows, and not the price we could dump at on "
+      f"a one-sided or wide one), or whose "
       f"round trips closed in the day (opened and closed inside {_fmt(_f(b.get('rt_hours')), 0)} h, at our own fill "
       f"prices) net {usd(-_f(b.get('rt')))} or worse. A pattern = a series with cases in "
       f"{b.get('pattern_min')}+ markets or on {b.get('pattern_min')}+ days of the {lc.get('days')} ET days "
@@ -3342,9 +3461,7 @@ def _ev_loss_cases(ev: dict, a) -> None:
           f"{c['kind']} {usd(c['usd'])} -- the day's fills {usd(c['mark_usd'])} to date"
           + ("" if c.get("valued") else " (some unvalued)")
           + f", round trips {usd(c['rt_usd'])}; bought {_fmt(c['bought'], 0)}, sold {_fmt(c['sold'], 0)} in "
-          f"{c['n_fills']} fills; value now {c['value']}c ({c['value_src']}"
-          + (f"; last trade {c['last']}c" if c.get("last") is not None and c.get("value_src") == "outside book"
-             else "") + ")")
+          f"{c['n_fills']} fills; " + _loss_marks_words(c))
         for g in c.get("legs") or []:
             a(f"  - round trip ({g['dir']}): {_fmt(g['contracts'], 0)} opened {et_str(g['opened'])} at "
               f"{g['open_c']}c, closed {et_str(g['closed'])} at {g['close_c']}c: {usd(g['usd'])}")
@@ -3369,6 +3486,13 @@ def _ev_loss_cases(ev: dict, a) -> None:
                 a(f"    - `{s}`")
     if lc.get("traces_error"):
         a(f"- the traces failed to read: {lc['traces_error']} (a finding of kind review)")
+    sa = lc.get("set_aside") or []
+    if sa:
+        a(f"- Set aside, over the bar at the outside book alone ({len(sa)}, the day's first; no flag): "
+          + "; ".join(f"{c['day'][5:]} {c['ticker']} {usd(c['outside_usd'])} at the outside book's {c['outside']}c, "
+                      f"{usd(c['usd'])} at the {c['value_src']}, {c['value']}c" for c in sa[:12])
+          + ". The outside mark there is what a one-sided or wide book would pay us now: a loss only if we sell into "
+            "it.")
     er = lc.get("earlier") or []
     if er:
         a(f"- Earlier in the window ({len(er)} shown, largest first): "
@@ -12442,6 +12566,47 @@ CHEAP_WAITING_SHOW = 10          # the waiting series listed (the biggest $/day 
 CHEAP_KEEP = ("series", "title", "category", "first_seen", "n_list", "yours", "bot_more", "usd_day", "risk",
               "proj", "horizon_min", "horizon_max", "program_end", "early", "timing", "timing_why", "timing_err")
 CHEAP_TOP_KEEP = ("ticker", "sub", "side", "px", "size", "share", "usd_day")
+# EVERY FAR BOOK, WITH WHY IT IS OUT (R-261230-12; Jack 2026-12-31: "Do 1,2"). The check read 193
+# books and this section named the 9 that would list, so nothing said whether the list is short
+# because the books are full or because the bar is high. discover.json's "scored" has one outcome a
+# book; 6d counts them, prices the ones a rule of ours keeps out (the bar, the bot's own quotes,
+# Jack's orders) and names the nearest.
+CHEAP_OUT_WORDS = {
+    "lists": "would list: the series below, before the timing check",
+    "under the bar": "a rung pays, but under the bar by the program's end",
+    "bot earns more": "the bot earns more there under its family rules",
+    "your orders there": "your own orders rest there (the bot stands off)",
+    "side full": "our best rung scores under 1% of its side, or sits behind the prices that score",
+    "other side short": "the other side is under target: the snapshot pays nobody",
+    "no room at 1-2c": "a 1-2c rung would cross",
+    "book unread": "the book read failed"}
+CHEAP_NEAR_SHOW = 8              # the nearest misses named
+
+
+def cheap_scored(disc: dict) -> Optional[dict]:
+    """discover.json's scored books summed: {"rows": [(outcome, books, series, $/day, $ at risk)],
+    "near": the best under-the-bar rungs, "late": how many of those clear the bar over a whole
+    program period, with their $/day}; None from a check that predates it."""
+    rows = [r for r in (disc.get("scored") or []) if isinstance(r, dict) and r.get("outcome")]
+    if not rows:
+        return None
+    bar = _f(disc.get("bar"), 1.1)
+    by: Dict[str, List[dict]] = defaultdict(list)
+    for r in rows:
+        by[str(r["outcome"])].append(r)
+    order = list(CHEAP_OUT_WORDS)
+    under = sorted(by.get("under the bar") or [], key=lambda r: -_f(r.get("usd_day")))
+    late = [r for r in under if _f(r.get("proj_full")) >= bar]
+    keep = ("ticker", "sub", "side", "px", "size", "share", "usd_day", "risk", "proj", "proj_full", "hrs_left")
+    return {"n": len(rows), "bar": bar,
+            "rows": [(o, len(x), len({r.get("series") for r in x}),
+                      round(sum(_f(r.get("usd_day")) for r in x), 2) if any(r.get("usd_day") for r in x) else None,
+                      round(sum(_f(r.get("risk")) for r in x), 0) if any(r.get("risk") for r in x) else None)
+                     for o, x in sorted(by.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else 99)],
+            "near": [{k: r.get(k) for k in keep} for r in under[:CHEAP_NEAR_SHOW]], "n_under": len(under),
+            "late": {"n": len(late), "usd_day": round(sum(_f(r.get("usd_day")) for r in late), 2),
+                     "risk": round(sum(_f(r.get("risk")) for r in late), 0)},
+            "not_read": {k: int(_f(v)) for k, v in (disc.get("not_read") or {}).items() if _f(v)}}
 
 
 def cheap_dir() -> str:
@@ -12485,6 +12650,9 @@ def sec_cheap_approvals(day: date) -> dict:
                bar=_f(disc.get("bar"), 1.1), max_usd=_f(disc.get("max_usd"), 100.0),
                timing_cost=_f(disc.get("timing_cost_usd")))
     out["stale"] = at is None or out["age_h"] > CHEAP_STALE_HOURS
+    sc = cheap_scored(disc)
+    if sc:
+        out["scored"] = sc
     new, waiting, out_new, out_seen, decided = [], [], [], [], []
     for c in disc.get("candidates") or []:
         if not isinstance(c, dict) or not c.get("series"):
@@ -12704,6 +12872,29 @@ def _ev_cheap(ev: dict, a) -> None:
     for c in out_new:
         a(f"- left out ({c.get('timing')}: {_cell(c.get('timing_why'), 100)}): {c['series']} -- "
           f"{_cell(c.get('title'), 60)}, ${_f(c.get('usd_day')):.2f}/day")
+    sc = ca.get("scored")
+    if not sc:
+        return
+    a(f"EVERY FAR BOOK READ, with why it is out ({sc['n']:,} books; $ MODELLED on the one book read, a rung's "
+      f"share of the day's pool; every row in run-logs/cheap-scan/discover.json's \"scored\"):")
+    a("| Outcome | Books | Series | $/day | $ if filled | What it means |")
+    a("|---|---:|---:|---:|---:|---|")
+    for o, n, ns, u, r in sc["rows"]:
+        a(f"| {o} | {n} | {ns} | {'' if u is None else f'{u:,.2f}'} | {'' if r is None else f'{r:,.0f}'} | "
+          f"{CHEAP_OUT_WORDS.get(o, '')} |")
+    if sc["n_under"]:
+        lt = sc["late"]
+        a(f"Under the ${sc['bar']:.2f} bar: {lt['n']} of {sc['n_under']} clear it over a whole program period "
+          f"(${lt['usd_day']:,.2f}/day, ${lt['risk']:,.0f} if filled): the check met them late in this one. The "
+          "hourly scan lists them early in the next, if Kalshi renews the program and their series is approved. "
+          "The biggest under the bar:")
+        for r in sc["near"]:
+            a(f"- {r['ticker']} ({_cell(r.get('sub'), 30)}): {str(r.get('side') or '').upper()} {_f(r.get('px')):g}c x "
+              f"{int(_f(r.get('size'))):,}, {_f(r.get('share')) * 100:.0f}% of its side, ${_f(r.get('usd_day')):.2f}/day, "
+              f"${_f(r.get('proj')):.2f} in the {_f(r.get('hrs_left')):.0f}h left (${_f(r.get('proj_full')):.2f} over a "
+              f"whole period), ${_f(r.get('risk')):,.0f} if filled")
+    if sc.get("not_read"):
+        a("Not read, outside the list's series: " + ", ".join(f"{k} {v:,}" for k, v in sc["not_read"].items()) + ".")
 
 
 # ---------------------------------------------------------------------------
@@ -17142,6 +17333,34 @@ def _q_str(q: Optional[dict]) -> str:
     return f"{usd(q.get('p50'))} [{usd(q.get('p10'))}, {usd(q.get('p90'))}]"
 
 
+def holdout_check_words(h: dict) -> List[str]:
+    """An add holdout's check in words (R-261230-09; imm_allocation.holdout_check)."""
+    ck = h.get("check") or {}
+    if not ck:
+        return []
+    out = []
+    if ck.get("verdict") == "no knob":
+        out.append(f"CANNOT RUN YET: {ck.get('why')}.")
+    elif ck.get("why"):
+        out.append(f"Which series would step was not checked: {ck['why']}. The halves are taken as equal below.")
+    else:
+        (ns, rs), (nh, rh), (no, ro) = ck["step"], ck["hold"], ck["out"]
+        out.append(f"The bot's own split of the {ns + nh + no} series resting now: {ns} step ({usd0(rs, False)}/day: "
+                   f"{', '.join(ck.get('steps') or [])}{' ...' if ns > len(ck.get('steps') or []) else ''}), "
+                   f"{nh} hold ({usd0(rh, False)}), {no} out of the test, sized by hand or excluded "
+                   f"({usd0(ro, False)}).")
+    if ck.get("t") is not None:
+        out.append(f"Could it tell? The step half models {usd(ck.get('gain'))}/day; the gap between the halves moves "
+                   f"about {usd(ck.get('sd'), False)} from one day to the next. Expected t after {h.get('read_days')} "
+                   f"days: about {_fmt(ck['t'], 2)}, before the baseline's own noise (the test's scorer calls KEEP at "
+                   f"1); a t of 2 takes about {ck['days_t2']:,} days."
+                   + (" TOO NOISY TO READ: do not file it as a card." if ck.get("verdict") == "blind" else ""))
+    if ck.get("verdict") != "no knob":
+        out.append("To run it, in run_incentive_mm.ps1: " + "; ".join(h.get("lines") or [])
+                   + ". size_test_stop.txt in the bot's status folder ends it.")
+    return out
+
+
 def render_allocation(al: dict, a) -> None:
     a("\n## 14. Capital allocation (where the next dollar of size goes)")
     if not al:
@@ -17233,14 +17452,15 @@ def render_allocation(al: dict, a) -> None:
             fam = h["family"]
             a(f"- HOLDOUT {fam} x{_fmt(h['k'])} on half its series for {h.get('read_days')} days: a series steps "
               f"when sha256(\"{h.get('salt')}:{fam}:<series>\")'s first byte is odd (imm_allocation.holdout_arm; "
-              f"the bot's size split test hashes the same way with IMM_SIZE_TEST_SALT=\"{h.get('salt')}:{fam}\", "
-              "but it is book-wide today, so running this needs a family filter). Metric: net per $1k resting a "
+              "the bot's size split test, IMM_SIZE_TEST_*, hashes the same way). Metric: net per $1k resting a "
               "day, the step half minus the hold half. The whole step models net "
               f"{usd(h['p50'])}/day [{usd(h['p10'])}, {usd(h['p90'])}], P(gain) {_fmt(h.get('p_gain'), 2)}; the step "
               f"half rests about {usd(h.get('arm_capital'))} more a day. Both halves carry "
               f"{len(h.get('carries') or [])} change(s) ({', '.join((h.get('carries') or [])[:6])}"
               + (" ..." if len(h.get("carries") or []) > 6 else "")
               + f"); {len(h.get('unknown') or [])} with no expected move on file under the p10.")
+            for ln in holdout_check_words(h):
+                a("  - " + ln)
     ex = al.get("experiment")
     if ex:
         a(f"ADD EXPERIMENT (no add clears the bar; the best-measured family): {ex['family']} x{_fmt(ex['k'])} "
@@ -17249,6 +17469,14 @@ def render_allocation(al: dict, a) -> None:
           f"if the next dollar earned the average, {usd(ex.get('calibrated'))}/day at the adds' measured "
           "calibration. Only as a pre-registered experiment with a stop rule.")
     for c in al.get("waits") or []:
+        ck = c.get("check") or {}
+        if ck.get("verdict") == "empty":        # R-261230-09: the bot's own split has no two halves here
+            (ns, rs), (nh, rh), (no, ro) = ck["step"], ck["hold"], ck["out"]
+            a(f"- WAITS: the add holdout on {c['family']} would clear the bar ({usd(c['p50'])}/day), but the bot's "
+              f"own split leaves nothing to compare: {ns} of its {ns + nh + no} series resting "
+              f"({usd0(rs, False)}/day) would step, {nh} ({usd0(rh, False)}) hold and {no} ({usd0(ro, False)}) are "
+              "out of the test, sized by hand or excluded (incentive_mm.size_test_arm).")
+            continue
         lv = c.get("live")
         if lv:          # R-261203-07: the family's live book is gone
             nd = lv.get("days") or ru.get("live_days")

@@ -59,6 +59,8 @@ orders of yours there, the bot not earning more -- and writes the series with
 at least one such market to run-logs/cheap-scan/discover.json; the daily email
 (send_cheap_report.py) shows them, NEW the first day a series pays. It never
 lists anything: whether the answer is really 6M+ away is Jack's call.
+Every far book it reads is kept there too, "scored" (review R-261230-12), with
+its outcome and numbers: until 12/31 it read 193 and named the 9 that paid.
 --approve puts a series in scope for the hourly scan (exact series ticker).
 --cap-usd goes with it (Jack 2026-12-23, KXFRPRES1RDEPT1ST: approved at $630 if
 every rung fills, and a day later the same scan read $1,443): the scan lists the
@@ -446,6 +448,58 @@ def best_rung(t, pr, ob, own, own_exact, max_usd, hrs, cap_usd=None, step=None, 
     cur_frac, _s, _x = imm.resting_reward_share(ob, y0, n0, own, own_exact, pr["target"], pr["df"], True,
                                                 ranges or (), _st)
     return (pick, cur_frac * pr["pd"], cands) if cap_usd is not None else (pick, cur_frac * pr["pd"])
+
+
+# WHY A FAR BOOK IS OUT (review R-261230-12; Jack 2026-12-31: "Do 1,2"). --discover read 193
+# books and wrote down the 9 that would list; the other 184 left no trace, so nothing said whether
+# the list is short because the market is full or because the bar is high. Every book read now has
+# one outcome:
+OUTCOMES = ("lists", "under the bar", "bot earns more", "your orders there", "side full",
+            "other side short", "no room at 1-2c", "book unread")
+
+
+def rung_why(pr, ob, own, own_exact, max_usd, step=None):
+    """(outcome, the bot's own words, best attempt) for a book where no rung pays: every rung
+    rung_cands would try, through cheap_side_quote, and the refusal of the one that came
+    nearest (the largest share of its side). Read-only, and --discover's alone: the hourly
+    scan's picks do not pass through here."""
+    y0, n0 = imm.orderbook_levels(ob)
+    ye, ne = imm.orderbook_exact_levels(ob)
+    best = None
+    for side in ("yes", "no"):
+        for px, sizes in rung_prices(ye, ne, step):
+            for n in sizes:
+                if n * px / 100.0 > max_usd + 1e-9 or n > imm.CHEAP_MAX_SIZE:
+                    continue
+                q, info = imm.cheap_side_quote("", {"size": n, "cheap": {"side": side, "px": px}}, y0, n0,
+                                               own, ye, ne, own_exact, pr["target"], pr["df"], 0.0, step=step)
+                if q is not None:
+                    continue                # (a sub-penny size stepped down under $10: not a rung)
+                share, why = float(info.get("share") or 0.0), info.get("why") or ""
+                out = ("other side short" if why.startswith("the other side is under target") else
+                       "side full" if why.startswith("the rung") else "no room at 1-2c")
+                # the nearest miss; at no share at all, a rung that could rest before one that could not
+                k = (share, -OUTCOMES.index(out), -n * px)
+                if best is None or k > best[0]:
+                    best = (k, out, why, {"side": side, "px": px, "size": n, "share": round(share, 4)})
+    return best[1:] if best else ("no room at 1-2c", "no 1-2c rung fits under the cap", None)
+
+
+def scored_row(t, m, pr, hrs, outcome, pick=None, cur=None, why="", near=None) -> dict:
+    """One far book's outcome for discover.json's "scored". `proj_full` is the rung over the whole
+    program period: a rung under the bar today that clears it over a full one is late, not poor."""
+    r = {"ticker": t, "series": series_of(t), "sub": (m.get("yes_sub_title") or "")[:40], "outcome": outcome,
+         "pool_day": round(pr["pd"], 2), "hrs_left": round(hrs, 1), "stop": zs(pr["end"])}
+    if pick is not None:
+        per = max((pr["end"] - pr["start"]).total_seconds() / 3600.0, hrs)
+        r.update(side=pick["side"], px=pick["px"], size=pick["size"], share=round(float(pick["share"]), 4),
+                 usd_day=round(pick["usd_day"], 2), risk=round(pick["risk"], 2), proj=round(pick["proj"], 2),
+                 proj_full=round(pick["usd_day"] * per / 24.0, 2), bot_usd_day=round(cur or 0.0, 2))
+    elif near:
+        r.update(near, why=why)
+    elif why:
+        r["why"] = why
+    return r
 
 
 def period_banked(path=None):
@@ -904,23 +958,28 @@ def discover(a) -> int:
         j = rd("/markets", {"tickers": ",".join(tick[i:i + 100]), "limit": 1000}) or {}
         for m in j.get("markets") or []:
             mk[m["ticker"]] = m
-    far = {}
+    far, unread = {}, {"not active or blocked": 0, "under the days bar": 0, "no side near 0": 0,
+                       "past the read cap": 0}
     for t in tick:
         m = mk.get(t) or {}
         if m.get("status") not in ("active", "open") or imm.IncentiveMarketMaker._blocked(t):
+            unread["not active or blocked"] += 1
             continue
         ds = [ts(m[k]) for k in ("expected_expiration_time", "close_time") if m.get(k)]
         if not ds or (min(ds) - now).total_seconds() / 86400 < a.min_days:
+            unread["under the days bar"] += 1
             continue
         yb = float(m.get("yes_bid_dollars") or 0)
         ya = float(m.get("yes_ask_dollars") or 0)
         # a 1-2c rung earns only near its side's best: a YES bid when the best
         # YES bid is within NEAR_BEST of 0, a NO bid when the best NO bid is
         if not (yb <= NEAR_BEST or ya <= 0 or ya >= 1 - NEAR_BEST):
+            unread["no side near 0"] += 1
             continue
         far[t] = (m, min(ds))
     if len(far) > MAX_DISCOVER_BOOKS:
         log(f"discover: {len(far)} candidate books, reading the {MAX_DISCOVER_BOOKS} biggest pools")
+        unread["past the read cap"] = len(far) - MAX_DISCOVER_BOOKS
         far = {t: far[t] for t in sorted(far, key=lambda t: -outside[t]["pd"])[:MAX_DISCOVER_BOOKS]}
     own, own_exact, foreign = own_orders(client)
 
@@ -930,24 +989,37 @@ def discover(a) -> int:
         return t, ob
     with ThreadPoolExecutor(4) as ex:
         books = dict(ex.map(book, sorted(far)))
-    by, n_read = {}, 0
+    by, n_read, scored = {}, 0, []
     for t, (m, hz) in sorted(far.items()):
         ob = books.get(t)
-        if not ob:
-            continue
-        n_read += 1
         pr = outside[t]
         hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
+        if not ob:
+            scored.append(scored_row(t, m, pr, hrs, "book unread"))
+            continue
+        n_read += 1
+        step = imm.market_price_step(m)
         pick, cur = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), a.max_usd, hrs,
-                              step=imm.market_price_step(m), ranges=imm.market_price_ranges(m))
-        if pick is None or under_bar(pick, a.bar, day_rate(pr, now)):
+                              step=step, ranges=imm.market_price_ranges(m))
+        if pick is None:
+            try:                        # a reason that cannot be read never costs the check its run
+                out, why, near = rung_why(pr, ob, own.get(t, []), own_exact.get(t, []), a.max_usd, step=step)
+            except Exception as e:  # noqa: BLE001
+                out, why, near = "no room at 1-2c", f"reason not read ({type(e).__name__})", None
+            scored.append(scored_row(t, m, pr, hrs, out, why=why, near=near))
+            continue
+        if under_bar(pick, a.bar, day_rate(pr, now)):
+            scored.append(scored_row(t, m, pr, hrs, "under the bar", pick, cur))
             continue
         g = by.setdefault(series_of(t), {"markets": [], "yours": 0, "bot_more": 0})
         if t in foreign:
             g["yours"] += 1             # the manual standoff: a rung would never rest there
+            scored.append(scored_row(t, m, pr, hrs, "your orders there", pick, cur))
         elif (cur or 0.0) >= pick["usd_day"]:
             g["bot_more"] += 1          # the bot earns more there under its family rules
+            scored.append(scored_row(t, m, pr, hrs, "bot earns more", pick, cur))
         else:
+            scored.append(scored_row(t, m, pr, hrs, "lists", pick, cur))
             g["markets"].append({
                 "ticker": t, "event": m.get("event_ticker"), "sub": (m.get("yes_sub_title") or "")[:40],
                 "title": (m.get("title") or "")[:90], "side": pick["side"], "px": pick["px"],
@@ -993,13 +1065,18 @@ def discover(a) -> int:
     res = {"at": zs(now), "bar": a.bar, "max_usd": a.max_usd, "min_days": a.min_days,
            "programs": len(progs), "outside": len(outside), "rejected_markets": n_rej,
            "far_near_best": len(far), "books": n_read, "watching": list(prefixes) + sorted(approved),
-           "rejected": sorted(rejected), "timing_cost_usd": round(t_cost, 4), "candidates": cands}
+           "rejected": sorted(rejected), "timing_cost_usd": round(t_cost, 4), "candidates": cands,
+           "scored": sorted(scored, key=lambda r: (OUTCOMES.index(r["outcome"]), -r.get("usd_day", 0.0),
+                                                   -(r.get("share") or 0.0), r["ticker"])),
+           "not_read": unread}
     tmp = DISCOVER_OUT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(res, fh, indent=1)
     os.replace(tmp, DISCOVER_OUT)
     log(f"discover: {len(progs)} program markets, {len(outside)} outside the list's series "
         f"({n_rej} in rejected series), {len(far)} far with a side near 0, {n_read} books read; "
+        + "; ".join(f"{o} {n}" for o, n in ((o, sum(1 for r in scored if r["outcome"] == o)) for o in OUTCOMES)
+                    if n) + "; "
         f"{len(cands)} series would list ({sum(1 for c in cands if c['new'])} new; timing check "
         f"${t_cost:.2f}): "
         + (", ".join(f"{c['series']} {c['n_list']} ${c['usd_day']:.2f}/d {c.get('timing') or 'unchecked'}"

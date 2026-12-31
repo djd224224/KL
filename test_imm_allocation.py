@@ -259,10 +259,14 @@ class SectionTests(Base):
         text = "\n".join(L)
         for s in ("or an add whose family's changes each have an expected move on file under its p10",
                   "ADD HOLDOUTS (R-261205-10", "- HOLDOUT Stars x1.50 on half its series for 7 days",
-                  'sha256("alloc-holdout:Stars:<series>")', 'IMM_SIZE_TEST_SALT="alloc-holdout:Stars"',
-                  "needs a family filter", "the step half minus the hold half",
+                  'sha256("alloc-holdout:Stars:<series>")', "the step half minus the hold half",
+                  # R-261230-09: no bot in this tree, so the split is not checked and says so
+                  "Which series would step was not checked: the bot's source could not be read.",
+                  '$env:IMM_SIZE_TEST_FAMILY = "Stars"; $env:IMM_SIZE_TEST_SALT = "alloc-holdout:Stars"; '
+                  '$env:IMM_SIZE_TEST_MULT = "1.5"; $env:IMM_SIZE_TEST_DAYS = "7"',
                   "Both halves carry 1 change(s) (star1); 1 with no expected move on file under the p10."):
             self.assertIn(s, text)
+        self.assertNotIn("needs a family filter", text)       # the bot has had it since 12/26
         chips = dict(sr.health_checks({"allocation": sec}))
         mv = [c for c in chips if c.startswith("Allocation: 1 move, +$")]
         self.assertEqual(len(mv), 1)
@@ -275,6 +279,74 @@ class SectionTests(Base):
                                               "step +$"), only[0])
         self.assertTrue(only[0][0].endswith("/day modelled); Steady add experiment"), only[0])
         self.assertEqual(only[0][1], "gray")
+
+    # R-261230-09: the card said "needs a family filter" for five runs after the bot had one
+
+    def test_the_bots_own_split_names_who_steps(self):
+        """The bot's real module in its own process: its knob is there to find, its
+        arms are holdout_arm's, and what it leaves out has no arm."""
+        fam = "Econ & rates"
+        with mock.patch.object(rv, "LIVE_REPO", al.HERE):
+            got = al.bot_arms(fam, ["KXCPI", "KXCPIYOY", "KXCPICORE", "KXRT"])
+        self.assertNotIn("why", got)
+        for s in ("KXCPI", "KXCPIYOY", "KXCPICORE"):
+            self.assertEqual(got["arms"][s], {"step": "test", "hold": "control"}[al.holdout_arm(fam, s)], s)
+        self.assertIsNone(got["arms"]["KXRT"])                # another family's, and sized by hand
+        # a bot without the knob: named, never run
+        with open(os.path.join(self.root, "incentive_mm.py"), "w") as fh:
+            fh.write("SIZE_TEST_SALT = 1\n")
+        with mock.patch.object(al.subprocess, "run") as run:
+            self.assertTrue(al.bot_arms(fam, ["KXCPI"])["no_knob"])
+        run.assert_not_called()
+
+    def stars(self, arms):
+        """The Stars holdout with the bot's split given: {series: (arm, $ resting)}."""
+        self.setup_book(self.star_change())
+        self.live_archive({s: r for s, (_a, r) in arms.items()})
+        base = rv.family_of
+        with mock.patch.object(rv, "family_of", side_effect=lambda s: ("Stars", s) if s in arms else base(s)), \
+                mock.patch.object(al, "bot_arms", side_effect=lambda f, ss: {"arms": {s: arms[s][0] for s in ss}}):
+            sec = al.sec_allocation(DAY, log=False)
+        L = []
+        rv.render_allocation(sec, L.append)
+        return sec, "\n".join(L)
+
+    def test_a_holdout_whose_family_the_bot_leaves_out_waits(self):
+        sec, text = self.stars({"KXSA": (None, 3000.0), "KXSB": ("control", 1000.0)})
+        self.assertEqual(sec["holdouts"], [])
+        w = sec["waits"][0]
+        self.assertEqual((w["family"], w["check"]["verdict"], w["check"]["step"], w["check"]["out"]),
+                         ("Stars", "empty", [0, 0], [1, 3000.0]))
+        self.assertIn("- WAITS: the add holdout on Stars would clear the bar (+$", text)
+        self.assertIn("0 of its 2 series resting ($0/day) would step, 1 ($1,000) hold and 1 ($3,000) are out of the "
+                      "test, sized by hand or excluded", text)
+        self.assertNotIn("- HOLDOUT Stars", text)
+
+    def test_a_holdout_says_whether_its_reading_could_tell(self):
+        arms = {"KXSA": ("test", 1000.0), "KXSB": ("control", 2000.0), "KXSC": (None, 1000.0)}
+        sec, text = self.stars(arms)
+        h, = sec["holdouts"]
+        ck, sd = h["check"], {r["family"]: r for r in sec["families"]}["Stars"]["sd"]
+        # a quarter of the resting steps and three quarters are in the test at all
+        self.assertAlmostEqual(ck["gain"], h["p50"] / 4, delta=0.01)
+        self.assertAlmostEqual(ck["sd"], sd * 0.75 ** 0.5, delta=0.01)
+        self.assertAlmostEqual(ck["t"] / (h["p50"] / 4 / (sd * 0.75 ** 0.5) * 7 ** 0.5), 1.0, delta=0.01)
+        self.assertEqual(ck["verdict"], "runs")
+        self.assertIn("The bot's own split of the 3 series resting now: 1 step ($1,000/day: KXSA), 1 hold ($2,000), "
+                      "1 out of the test, sized by hand or excluded ($1,000).", text)
+        self.assertNotIn("TOO NOISY", text)
+        # the same step on a family that moves far more from one day to the next
+        ck = al.holdout_check({"family": "Stars", "p50": 24.0, "read_days": 7}, 233.0, {})
+        self.assertEqual((ck["verdict"], ck["t"], ck["gain"], ck["days_t2"]), ("blind", 0.14, 12.0, 1509))
+        noisy = dict(sec, proposals=[], experiment=None,
+                     holdouts=[{"family": "Weather", "k": 1.5, "p50": 24.0, "p10": 5.0, "p90": 40.0, "read_days": 7,
+                                "salt": al.HOLDOUT_SALT, "check": ck}])
+        L = []
+        rv.render_allocation(noisy, L.append)
+        self.assertIn("Expected t after 7 days: about 0.14, before the baseline's own noise (the test's scorer calls "
+                      "KEEP at 1); a t of 2 takes about 1,509 days. TOO NOISY TO READ: do not file it as a card.", "\n".join(L))
+        chip, = [c for c, _k in sr.health_checks({"allocation": noisy}) if c.startswith("Allocation")]
+        self.assertIn("1 add holdout, too noisy to read (Weather first", chip)
 
     def test_moves_use_each_familys_calibration_and_a_changed_family_waits(self):
         self.setup_book()
