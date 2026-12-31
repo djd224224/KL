@@ -433,7 +433,7 @@ function renderQuoting() {
   table($("quoteTable"), [
     { k: "slug", label: "Market", sort: (r) => label(r.slug), fmt: (r) => mktCell(r.slug) },
     { k: "f", label: "Family", sort: (r) => famName(r.f), fmt: (r) => esc(famName(r.f)) },
-    { k: "fair", label: "Fair", num: true, title: "Kalshi's middle on the same bet, or one of our weather models", fmt: (r) => cents(r.fair) + (r.source ? ' <span class="muted small">' + (r.source === "twin" ? "Kalshi" : "model") + "</span>" : "") },
+    { k: "fair", label: "Fair", num: true, title: "Kalshi's middle on the same bet, one of our weather models, or Polymarket's own middle followed over a day (own)", fmt: (r) => cents(r.fair) + (r.source ? ' <span class="muted small">' + ({ twin: "Kalshi", book: "own" }[r.source] || "model") + "</span>" : "") },
     { k: "bid", label: "Book", num: true, fmt: (r) => cents(r.bid) + " / " + cents(r.ask) },
     { k: "ob", label: "Our bid", num: true, sort: (r) => r.o.bid && r.o.bid[0], fmt: (r) => px(r.o.bid) },
     { k: "oa", label: "Our ask", num: true, sort: (r) => r.o.ask && r.o.ask[0], fmt: (r) => px(r.o.ask) },
