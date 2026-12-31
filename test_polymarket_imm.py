@@ -617,7 +617,7 @@ class _Fairs:
     stream = None
 
     def __init__(self, p):
-        self.p, self.changes, self.titles, self.passes, self.offered = dict(p), 0, {}, 0, []
+        self.p, self.changes, self.titles, self.passes, self.offered, self.had = dict(p), 0, {}, 0, [], {}
 
     def offer(self, slugs):
         self.offered = sorted(slugs)
@@ -627,6 +627,9 @@ class _Fairs:
 
     def get(self, slug, now=None):
         return fair(self.p[slug]) if slug in self.p else None
+
+    def lately(self, slug, now=None):
+        return self.get(slug) or (fair(self.had[slug]) if slug in self.had else None)
 
     def set_markets(self, titles):
         self.titles = dict(titles)
@@ -724,6 +727,16 @@ class TestFairRun(unittest.TestCase):
         bot.cycle()
         self.assertEqual(self.f.quoted, [DEM])                     # what is quoted is read before it is quoted again
         self.assertEqual(bot.orders, {})
+
+    def test_a_fair_missing_for_a_moment_does_not_cost_a_place(self):
+        bot = self.bot([DEM, REP], {DEM: 0.41})
+        self.f.had = {REP: 0.41}
+        bot.cycle()
+        self.assertEqual(set(bot.selected), {DEM, REP})
+        self.assertEqual({o.slug for o in bot.orders.values()}, {DEM})           # picked, not quoted
+        self.f.p[REP] = 0.41
+        bot.cycle()
+        self.assertEqual({o.slug for o in bot.orders.values()}, {DEM, REP})      # at the first pass that has it
 
     def test_the_board_gets_every_market_outside_sport(self):
         kpi, game, over = "kpic-nvda-q4rev-2099-03-01-gt1", "cbbc-duke-unc", "cpc-btc-1h"

@@ -732,6 +732,35 @@ class TestEachPass(_Book):
         self.assertEqual(self.asked[0], {"tickers": "KXPRESPARTY-2028-D", "limit": 1000})
         again._twin_thread.join(10)
 
+    def test_a_ranking_goes_by_the_last_fair_for_a_while(self):
+        fair, lately = self.book.get(self.DEM), lambda s=0: self.book.lately(self.DEM, datetime.fromtimestamp(time.time() + s, timezone.utc))
+        self.assertIs(lately(), fair)
+        self.assertIs(lately(pf.LATELY_S - 60), fair)           # Kalshi has not answered for a while
+        self.assertIsNone(lately(pf.LATELY_S + 60))
+        self.books["KXPRESPARTY-2028-D"] = kalshi("KXPRESPARTY-2028-D", 0.50, 0.60)
+        self.tick(self.DEM)
+        self.assertEqual((self.book.get(self.DEM), self.book.why(self.DEM)), (None, "Kalshi: wide book"))
+        self.assertIs(lately(), fair)
+        self.assertIsNone(lately(pf.LATELY_S + 60))
+        again = pf.FairBook(self.root, self.logs.append, kalshi=self.book._kalshi, spawn=None, off_file=self.off_file)
+        again.load(json.loads(json.dumps(self.book.dump())))
+        self.assertEqual((again.get(self.DEM), again._had[self.DEM]), (None, fair))
+        del self.books["KXPRESPARTY-2028-D"]
+        self.book._jump["KXPRESPARTY-2028"] = time.time() + 60
+        self.tick(self.DEM)
+        self.assertEqual((self.book.why(self.DEM), lately()), (pf.JUMPED, self.book._twin[self.DEM]))
+        self.book.stops = mock.Mock(why=lambda *a: "stopped by hand")       # that is no matter of the moment
+        self.book._jump.clear()
+        self.assertIsNone(lately())
+
+    def test_a_ranking_goes_by_the_last_fair_through_the_weekly_closure(self):
+        at = lambda h, m: datetime(2026, 12, 31, h, m, tzinfo=pf.ET)         # noqa: E731
+        self.book._had[self.DEM] = fair = pf.replace(self.book._twin[self.DEM], ts=at(2, 54).timestamp())
+        self.book._twin[self.DEM] = fair
+        pf.kalshi_closed.side_effect = lambda now: (2, 55) <= (now.astimezone(pf.ET).hour, now.astimezone(pf.ET).minute) < (5, 10)
+        self.assertEqual([self.book.lately(self.DEM, at(*x)) for x in ((2, 56), (4, 59), (5, 11), (5, 38), (5, 45))], [fair] * 4 + [None])
+        self.assertEqual([self.book.get(self.DEM, at(*x)) for x in ((2, 56), (5, 11))], [None, None])
+
     def test_a_book_that_opens_up_goes_and_comes_back(self):
         self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.50, 0.60)]
         self.tick(self.DEM)

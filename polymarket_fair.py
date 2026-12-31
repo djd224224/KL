@@ -74,6 +74,8 @@ LIST_LATE_S = 30.0       # Kalshi's market list is up to this far behind its ord
 TWIN_MAX_AGE_S = 5 * 60.0
 TWIN_MAX_SPREAD = 0.03   # Kalshi's book has to be this tight ...
 TWIN_MIN_SIZE = 10.0     # ... with this many contracts on each touch
+LATELY_S = 30 * 60.0     # a ranking still goes by a fair that went missing this long ago at most ...
+CLOSURE_S = 135 * 60.0   # ... and, around Kalshi's weekly closure, by one from before it
 JUMP = 0.03              # a Kalshi middle that moved this far from one read to the next ...
 JUMP_S = 80.0            # ... or within this long, however many reads that is ...
 JUMP_PAUSE_S = 300.0     # ... leaves its event without a fair this long: news is still landing
@@ -408,6 +410,9 @@ def groups(slug: str, title: str = "") -> List[str]:
     return []
 
 
+CLOSED, JUMPED, STALE = "Kalshi's weekly closure", "Kalshi's price just jumped", "twin source is stale"
+
+
 def kalshi_closed(now: datetime) -> bool:
     """Kalshi's weekly maintenance, Thursdays 03:00-05:00 ET, with a margin: its books stand
     still while the world does not."""
@@ -424,7 +429,7 @@ def standing_aside(slug: str, now: datetime) -> Optional[str]:
         return f"{max(left, 0)} days to its date" if left < SKI_LAST_DAYS else None
     p = _PAIRS.get(slug)
     if p:
-        return p.get("off") or mm.dark_now(p["dark"], today) or ("Kalshi's weekly closure" if kalshi_closed(now) else None)
+        return p.get("off") or mm.dark_now(p["dark"], today) or (CLOSED if kalshi_closed(now) else None)
     w = weather(slug)
     if w and now >= w[1]:
         return "its day has begun"
@@ -435,7 +440,7 @@ def standing_aside(slug: str, now: datetime) -> Optional[str]:
         return "its release or vote is today" if today.isoformat() == d[1] else "its date has passed"
     if d and family(slug) != "macro" and (date.fromisoformat(d[1]) - today).days <= ELECTION_LAST_DAYS:
         return "its vote is this week"
-    return "Kalshi's weekly closure" if kalshi_closed(now) else None
+    return CLOSED if kalshi_closed(now) else None
 
 
 # ---------------------------------------------------------------------------
@@ -822,6 +827,7 @@ class FairBook:
         self.titles: Dict[str, str] = {}
         self._twin: Dict[str, Fair] = {}
         self._twin_why: Dict[str, str] = {}
+        self._had: Dict[str, Fair] = {}                       # slug -> its last twin fair, for `lately`
         self._twin_at = 0.0
         self._twin_thread: Optional[threading.Thread] = None        # reads everything
         self._quoted_thread: Optional[threading.Thread] = None      # reads what we quote
@@ -931,6 +937,7 @@ class FairBook:
                 old = []                         # one move, one pause
             self._mids[slug] = old + [(f.p, now)]
         self._twin = {**{s: f for s, f in self._twin.items() if s not in why}, **fairs}
+        self._had = {**{s: f for s, f in self._had.items() if now - f.ts <= LATELY_S + CLOSURE_S}, **fairs}
 
     def refresh_limits(self) -> None:
         """Kalshi's snowfall books, for the ski and snow-day quotes they hold back."""
@@ -1174,16 +1181,16 @@ class FairBook:
         """What the next run needs to price the same markets at its first pass."""
         return {"titles": self.titles, "ticker": dict(self._ticker), "jump": dict(self._jump),
                 "twin": {s: asdict(f) for s, f in dict(self._twin).items()}, "mids": dict(self._mids),
-                "limits": dict(self._limits)}
+                "limits": dict(self._limits), "had": {s: asdict(f) for s, f in dict(self._had).items() if s not in self._twin}}
 
     def load(self, was: dict) -> None:
         """The last run's `dump`. Its times came with it, so everything ages as it would have."""
-        twin = {s: Fair(**{**f, "mids": tuple(f.get("mids") or ())}) for s, f in was["twin"].items()}
+        twin, had = ({s: Fair(**{**f, "mids": tuple(f.get("mids") or ())}) for s, f in was.get(k, {}).items()} for k in ("twin", "had"))
         mids = {s: [(float(p), float(t)) for p, t in rows] for s, rows in was["mids"].items()}
         limits = {s: (float(t), tuple(row)) for s, (t, row) in was["limits"].items()}
         self.set_markets(was["titles"])
         self._ticker, self._jump = dict(was["ticker"]), dict(was["jump"])
-        self._twin, self._mids, self._limits = twin, mids, limits
+        self._twin, self._mids, self._limits, self._had = twin, mids, limits, {**twin, **had}
 
     def stop(self) -> None:
         if self.stream:
@@ -1216,7 +1223,7 @@ class FairBook:
         if now.timestamp() - fair.ts > {"ski": SKI_MAX_AGE_S, "noaa": NOAA_MAX_AGE_S}.get(source, TWIN_MAX_AGE_S):
             return None, f"{source} source is stale"
         if self._jump.get(fair.event, 0.0) > now.timestamp():
-            return None, "Kalshi's price just jumped"
+            return None, JUMPED
         stopped = self.stops.why(slug, fair.ticker, now.timestamp()) if self.stops else ""
         if stopped:
             return None, stopped
@@ -1227,6 +1234,17 @@ class FairBook:
 
     def get(self, slug: str, now: Optional[datetime] = None) -> Optional[Fair]:
         return self._look(slug, now)[0]
+
+    def lately(self, slug: str, now: Optional[datetime] = None) -> Optional[Fair]:
+        """What a ranking goes by, whose picks stand for half an hour: the fair or, where only
+        Kalshi's book has none for the moment, the last one. A quote takes `get`."""
+        now = now or datetime.now(timezone.utc)
+        fair, why = self._look(slug, now)
+        old = self._had.get(slug)
+        if fair or not old or why not in (CLOSED, JUMPED, STALE, self._twin_why.get(slug)):
+            return fair
+        closure = kalshi_closed(now) or kalshi_closed(now - timedelta(seconds=LATELY_S))
+        return old if now.timestamp() - old.ts <= LATELY_S + closure * CLOSURE_S else None
 
     def why(self, slug: str, now: Optional[datetime] = None) -> str:
         return self._look(slug, now)[1]

@@ -1439,15 +1439,15 @@ class PolymarketIMM:
             return {slug: r for slug, r in ex.map(one, slugs) if r is not None}
 
     def evaluate(self, cand: Candidate, info: MarketInfo, md: dict, at: Optional[float] = None,
-                 times: int = 1) -> Tuple[List[Quote], float, ShareEst]:
+                 times: int = 1, ranking: bool = False) -> Tuple[List[Quote], float, ShareEst]:
         """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
-        the share estimate."""
+        the share estimate. A `ranking` goes by the last fair where it is missing for the moment."""
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, self.cfg.levels_for(cand.slug),
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
-                              self.fairs.get(cand.slug) if self.cfg.fair_gate else None,
+                              (self.fairs.lately if ranking else self.fairs.get)(cand.slug) if self.cfg.fair_gate else None,
                               self.half.get(cand.slug, frozenset()), times)
         qb = {q.price: q.size for q in quotes if q.side == "bid"}
         qa = {q.price: q.size for q in quotes if q.side == "ask"}
@@ -1469,7 +1469,7 @@ class PolymarketIMM:
                 self.fairs.refresh()             # a ranking needs the new markets' Kalshi prices now
                 self._priced = True
             universe = {s: c for s, c in build_universe(programs, self.cfg, now, self.pool_key).items() if pf.covers(s)}
-            ranked = [c for c in universe.values() if self.fairs.get(c.slug)]
+            ranked = [c for c in universe.values() if self.fairs.lately(c.slug)]
         else:
             universe = build_universe(programs, self.cfg, now)
             ranked = list(universe.values())
@@ -1491,7 +1491,7 @@ class PolymarketIMM:
             if self._off_anchor(real_mark(b_, o_, self.cfg.min_join), book_mark(b_, o_), last_) or \
                     self.market_halt.get(slug, 0) > time.time():
                 continue
-            quotes, rate, est = self.evaluate(cand, info, md, at)
+            quotes, rate, est = self.evaluate(cand, info, md, at, ranking=True)
             if not quotes:
                 continue
             reserve = added_dollars(quotes, self.ledger.get(slug, Position()).pos) if self.risk \
@@ -1559,7 +1559,7 @@ class PolymarketIMM:
             times, slug = sel.times + 1, sel.cand.slug
             if times > night or sel.reduce_only or pf.family(slug) == "weather":
                 return None
-            quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times)
+            quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times, ranking=True)
             reserve, more = added_dollars(quotes, self._pos(slug)), rate - sel.est_rate_s
             return (-more / max(reserve - sel.reserve, 1.0), slug, times, rate, reserve) if more > 0 else None
 
