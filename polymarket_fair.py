@@ -411,6 +411,7 @@ def groups(slug: str, title: str = "") -> List[str]:
 
 
 CLOSED, JUMPED, STALE = "Kalshi's weekly closure", "Kalshi's price just jumped", "twin source is stale"
+THIN = "Kalshi: thin book"
 
 
 def kalshi_closed(now: datetime) -> bool:
@@ -464,7 +465,7 @@ def kalshi_mid(m: dict) -> Tuple[Optional[float], str]:
     if ask - bid > TWIN_MAX_SPREAD + 1e-9:
         return None, "Kalshi: wide book"
     if min(_f(m.get("yes_bid_size_fp")), _f(m.get("yes_ask_size_fp"))) < TWIN_MIN_SIZE:
-        return None, "Kalshi: thin book"
+        return None, THIN
     return (bid + ask) / 2, ""
 
 
@@ -548,13 +549,15 @@ def _curve_fair(slug: str, event: str, markets: List[dict], now_ts: float) -> Tu
     return Fair(p, TWIN_BAND, "twin", event, now_ts, ticker=",".join(m["ticker"] for _, m in rows), mids=tuple(mids)), ""
 
 
-def known_fairs(tickers: Dict[str, str], now_ts: float,
-                get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
+def known_fairs(tickers: Dict[str, str], now_ts: float, get: Callable[[str, dict], dict],
+                deeper: bool = True) -> Tuple[Dict[str, Fair], Dict[str, str]]:
     """twin_fairs for markets whose Kalshi ticker is known (slug -> ticker), at the prices of
     their order books. The market list only says which are open: its prices were old in 4 to 5 of
     10 answers on busy markets, by 6 to 8 seconds as a rule and up to 24; the order books were
     Kalshi's stream in 1,739 of 1,740 (12/30). A failed read or a ticker missing from either
-    leaves the slug in neither."""
+    leaves the slug in neither. A temperature is priced, like the line, from the best levels with
+    TWIN_MIN_SIZE contracts (`deeper`): 48,841 evening books whose touch held less scored 0.986 of
+    a calibrated price's expected miss that way, those with a full touch 0.962 (5/08-12/30)."""
     names, rows, books = sorted({t for some in tickers.values() for t in some.split(",")}), {}, {}
     for i in range(0, len(names), TICKERS_A_READ):
         some = names[i:i + TICKERS_A_READ]
@@ -570,7 +573,8 @@ def known_fairs(tickers: Dict[str, str], now_ts: float,
     for slug, some in tickers.items():
         legs = some.split(",")
         if all(t in rows for t in legs):
-            ms = [{**rows[t], **touch(*books[t], TWIN_MIN_SIZE if len(legs) > 1 else 0.0)} for t in legs]
+            least = TWIN_MIN_SIZE if len(legs) > 1 or (deeper and _TEMP_RE.match(slug)) else 0.0
+            ms = [{**rows[t], **touch(*books[t], least)} for t in legs]
             fair, reason = _curve_fair(slug, event_of(slug), ms, now_ts) if len(ms) > 1 \
                 else _twin_fair(slug, event_of(slug), ms[0], now_ts)
             if fair:
@@ -580,12 +584,12 @@ def known_fairs(tickers: Dict[str, str], now_ts: float,
     return fairs, why
 
 
-def twin_fairs(titles: Dict[str, str], now_ts: float,
-               get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
+def twin_fairs(titles: Dict[str, str], now_ts: float, get: Callable[[str, dict], dict],
+               deeper: bool = True) -> Tuple[Dict[str, Fair], Dict[str, str]]:
     """(slug -> Fair, slug -> why there is none), one read per Kalshi event, per series in
     _BY_SERIES, or per TICKERS_A_READ of the pairs (1,000 markets in 120 events), and the order
-    books of the events that need a line. A slug whose read failed is in neither, so its last
-    fair lives on until it is too old."""
+    books of the events that need a line and of temperatures with a thin touch. A slug whose read
+    failed is in neither, so its last fair lives on until it is too old."""
     reads: Dict[Tuple[str, str], List[Tuple[str, Twin]]] = {}
     twins = {slug: twin_of(slug) for slug in titles}
     paired = [(slug, tw) for slug, tw in sorted(twins.items()) if tw and slug in _PAIRS]
@@ -599,7 +603,7 @@ def twin_fairs(titles: Dict[str, str], now_ts: float,
             reads.setdefault(key, []).append((slug, tw))
     fairs: Dict[str, Fair] = {}
     why: Dict[str, str] = {}
-    lines: Dict[str, str] = {}
+    in_books: Dict[str, str] = {}               # the list, which has the touch alone, does not price these
     for (by, name), members in sorted(reads.items()):
         try:
             markets = get("/markets", {by: name, "limit": 1000}).get("markets") or []
@@ -608,14 +612,16 @@ def twin_fairs(titles: Dict[str, str], now_ts: float,
         for slug, tw in members:
             m = find_twin(tw, titles[slug], markets)
             if m is None and tw.how == "bucket" and len(markets) > 1:
-                lines[slug] = ",".join(sorted(x["ticker"] for x in markets))
+                in_books[slug] = ",".join(sorted(x["ticker"] for x in markets))
                 continue
             fair, reason = _twin_fair(slug, event_of(slug), m, now_ts) if m else (None, f"no match in {tw.event}")
             if fair:
                 fairs[slug] = fair
+            elif deeper and reason == THIN and _TEMP_RE.match(slug):
+                in_books[slug] = m["ticker"]
             else:
                 why[slug] = reason
-    more, no = known_fairs(lines, now_ts, get) if lines else ({}, {})
+    more, no = known_fairs(in_books, now_ts, get, deeper) if in_books else ({}, {})
     return {**fairs, **more}, {**why, **no}
 
 
@@ -814,11 +820,13 @@ class FairBook:
 
     def __init__(self, root: str, log: Callable[[str], None] = print,
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
-                 stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = ""):
+                 stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
+                 deeper_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
         self.models_off_file = models_off_file         # ... and this one: of that, only the bets Kalshi has too
+        self.deeper_off_file = deeper_off_file         # ... and this one: of those, only where Kalshi's touch is full
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -865,6 +873,7 @@ class FairBook:
         self.new_off = bool(off_file) and os.path.exists(off_file)
         self.weather_off = bool(weather_off_file) and os.path.exists(weather_off_file)
         self.models_off = bool(models_off_file) and os.path.exists(models_off_file)
+        self.deeper_off = bool(deeper_off_file) and os.path.exists(deeper_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -896,7 +905,7 @@ class FairBook:
         """One pass over Kalshi's books."""
         with self._reading:
             now, titles = time.time(), self.titles
-            fairs, why = twin_fairs({s: titles[s] for s in self._to_read(titles)}, now, self._get())
+            fairs, why = twin_fairs({s: titles[s] for s in self._to_read(titles)}, now, self._get(), not self.deeper_off)
             self._ticker.update({s: f.ticker for s, f in fairs.items() if f.ticker})
             self._take(fairs, why, now, full=True)
             self._twin_at = time.time()
@@ -904,7 +913,7 @@ class FairBook:
     def refresh_quoted(self, slugs) -> None:
         """The markets we quote alone, a list and their order books."""
         now = time.time()
-        fairs, why = known_fairs({s: self._ticker[s] for s in slugs if s in self._ticker}, now, self._get())
+        fairs, why = known_fairs({s: self._ticker[s] for s in slugs if s in self._ticker}, now, self._get(), not self.deeper_off)
         self._take(fairs, why, now)
         if fairs or why:
             self._quoted_at = now
@@ -1002,7 +1011,8 @@ class FairBook:
             self._watch_stream(quoted)
         for name, path, what in (("new_off", self.off_file, "new events are"),
                                  ("weather_off", self.weather_off_file, "daily weather is"),
-                                 ("models_off", self.models_off_file, "our models of daily weather are")):
+                                 ("models_off", self.models_off_file, "our models of daily weather are"),
+                                 ("deeper_off", self.deeper_off_file, "temperatures behind a thin Kalshi price are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
