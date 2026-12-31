@@ -15,10 +15,11 @@ import polymarket_board as pb
 import polymarket_fair as pf
 from polymarket_us_client import PolymarketUSError
 
-KPI, KPI2 = "kpic-nvda-q4rev-2099-03-01-gt1", "kpic-nvda-q4rev-2099-03-01-gt2"
+KPI, KPI2 = "kpic-googl-fy27capexg-2099-03-01-above-275b", "kpic-googl-fy27capexg-2099-03-01-above-300b"
+KPI_OUT = "guidance, spending, launches and private companies: off, as on Kalshi"
 SHIP, COIN, DEM = "stsc-suez-2099-02-01-a", "cpc-btc-100k-01-31-2099", "ewc-usp-party-2028-11-07-dem"
 RAIN = "raincli-nyc-2099-01-01-any"
-Q = {KPI: "NVIDIA revenue", KPI2: "NVIDIA revenue", SHIP: "Ships through Suez", COIN: "Bitcoin at 100k", DEM: "Winning party 2028",
+Q = {KPI: "Alphabet capex guidance", KPI2: "Alphabet capex guidance", SHIP: "Ships through Suez", COIN: "Bitcoin at 100k", DEM: "Winning party 2028",
      RAIN: "Rain in New York"}
 
 
@@ -87,15 +88,18 @@ class Rules(unittest.TestCase):
         why = pb.reasons(root, {DEM: "Kalshi: wide book"})
         self.assertEqual([why(s, q) for s, q in ((DEM, ""), ("ewc-usp-party-2028-11-07-rep", ""), (KPI, ""), ("tac-x-2099-01-31", "A"), ("ccrc-y", "Y"),
                                                  ("fin-z", "Z"), ("snapc-w", "W"), ("new-one", "New"))],
-                         ["Kalshi: wide book", "", "company numbers: off, as on Kalshi", "Kalshi has it for another date", "Kalshi does not list this one",
+                         ["Kalshi: wide book", "", KPI_OUT, "Kalshi has it for another date", "Kalshi does not list this one",
                           "Kalshi files it under Companies: not quoted", "no match on Kalshi", "not looked at yet"])
 
     def test_a_kind_is_quoted_by_its_rule_or_has_the_rule_that_keeps_it_out(self):
         self.assertEqual([p for p in pb.OUT if pf.po.family(p + "-x-2099-01-31")], [])
         why = pb.reasons(tempfile.gettempdir(), {SHIP: "one-sided or wide book"})
         self.assertEqual(why(SHIP, "Ships"), "one-sided or wide book")                    # the bot's own word
-        for slug, word in (("apdc-x", "knows first"), ("cranc-x", "knows first"), ("cpc-btc", "by the second"), ("pic-x", "impeachment"), ("rotc-x", "only with a fair")):
+        for slug, word in (("apdc-x", "knows first"), ("aimc-x", "knows first"), ("cpc-btc", "by the second"), ("pic-x", "impeachment"), ("tenyc-x", "only with a fair")):
             self.assertIn(word, why(slug, "q"))
+        kinds = ("rotc-a-2099-01-31-gte75", "cranc-uspres-a-2099-01-31", "kpic-nvda-q4rev-2099-01-31-above-1b")
+        why = pb.reasons(tempfile.gettempdir(), dict.fromkeys(kinds, "quoted from midnight to 7am ET, as on Kalshi"))
+        self.assertEqual([why(s, "q") for s in kinds], ["quoted from midnight to 7am ET, as on Kalshi"] * 3)
 
 
 class Pass(unittest.TestCase):
@@ -127,7 +131,7 @@ class Pass(unittest.TestCase):
         # 50 a side beside 200 at the touch: 20% of each half of a pool of 50
         self.assertAlmostEqual(m[KPI]["est"], 10.0, places=2)
         self.assertAlmostEqual(m[KPI]["usd"], 50 * 0.58, places=2)
-        self.assertEqual((m[KPI]["why"], m[KPI]["cat"], m[KPI]["ends"]), ("company numbers: off, as on Kalshi", "FIN", None))
+        self.assertEqual((m[KPI]["why"], m[KPI]["cat"], m[KPI]["ends"]), (KPI_OUT, "FIN", None))
         self.assertEqual(m[SHIP]["ends"], int((self.now + timedelta(days=1)).timestamp()))
         self.assertNotIn("est", m[DEM])                                                  # quoted: the bot knows
         self.assertNotIn(DEM, self.x.read)
@@ -234,7 +238,7 @@ class Page(unittest.TestCase):
         p = self.page({KPI: {"est": 4.0, "usd": 20.0}, KPI2: {"est": 0.05, "usd": 30.0}, SHIP: {"cat": "GEO"}, DEM: {"cat": "POL", "why": ""}},
                       st={"markets": [{"slug": DEM, "est_day": 3.0}]})
         kpi, ship = p["unquoted"]["rows"]
-        self.assertEqual((kpi["q"], kpi["n"], kpi["on"], kpi["pool"], kpi["est"], kpi["usd"], kpi["unread"]), ("NVIDIA revenue", 2, 0, 100.0, 4.0, 20.0, 0))   # 5c a day is not worth an order
+        self.assertEqual((kpi["q"], kpi["n"], kpi["on"], kpi["pool"], kpi["est"], kpi["usd"], kpi["unread"]), ("Alphabet capex guidance", 2, 0, 100.0, 4.0, 20.0, 0))   # 5c a day is not worth an order
         self.assertEqual((ship["kind"], ship["unread"]), ("Ship traffic", 1))
         self.assertEqual({k: p["unquoted"][k] for k in ("events", "n", "est", "unread")}, {"events": 2, "n": 3, "est": 4.0, "unread": 1})
         self.assertEqual([(g["kind"], g["events"], g["n"], g["est"]) for g in p["kinds"]], [("Company numbers", 1, 2, 4.0), ("Ship traffic", 1, 1, 0.0)])
@@ -254,7 +258,7 @@ class Page(unittest.TestCase):
         p = self.page({KPI: {"since": self.NOW - 2 * day}, KPI2: {"since": self.NOW - 30 * day, "ends": self.NOW + day},
                        SHIP: {"since": self.NOW - 8 * day, "ends": self.NOW + day, "cat": "GEO"}, DEM: {"ends": self.NOW + 5 * day}},
                       st={"markets": [{"slug": SHIP, "est_day": 1.5}]})
-        self.assertEqual([(e["q"], e["new"], e["n"], e["since"]) for e in p["new"]], [("NVIDIA revenue", 1, 2, self.NOW - 2 * day)])
+        self.assertEqual([(e["q"], e["new"], e["n"], e["since"]) for e in p["new"]], [("Alphabet capex guidance", 1, 2, self.NOW - 2 * day)])
         self.assertEqual([(e["kind"], e["n"], e["on"], e["live"]) for e in p["ends"]], [("Ship traffic", 1, 1, 1.5)])      # NVIDIA goes on in one of its two
 
     def test_upcoming_by_start_and_kind(self):
@@ -263,7 +267,7 @@ class Page(unittest.TestCase):
         up[KPI] = {"q": Q[KPI], "cat": "FIN", "starts": None, "period": "daily", "pool": 10.0, "why": "x"}
         p = self.page({KPI: {}}, up)
         self.assertEqual([(u["kind"], u["events"], u["n"], u["pool"], u["q"], u["now"], u["starts"]) for u in p["upcoming"]],
-                         [("Daily temperature", 2, 2, 150.0, "High in la", 0, t), ("Company numbers", 1, 1, 10.0, "NVIDIA revenue", 1, None)])
+                         [("Daily temperature", 2, 2, 150.0, "High in la", 0, t), ("Company numbers", 1, 1, 10.0, "Alphabet capex guidance", 1, None)])
 
 
 if __name__ == "__main__":

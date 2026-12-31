@@ -33,7 +33,7 @@ SIZE = 50.0
 BOOKS = 500                 # books one pass reads; the rest keep their last answer
 MAX_SPREAD = 0.10           # wider books pay next to nothing at the touch: not read
 PAYS = 0.10                 # $ a day under which the bot leaves a market too (min_period_income)
-FIRST = "kpic-"             # read at every pass: their quoting is Jack's open question
+FIRST = "kpic-"             # read at every pass: what quotes there would have lost is measured on their books
 SEEN_DAYS = 60              # a market without rewards this long is new again when they return
 NEW_DAYS = 7
 ENDS_DAYS = 3
@@ -54,17 +54,18 @@ KINDS = {
     "tenyc": "Treasury yields", "twoyc": "Treasury yields", "fivyc": "Treasury yields", "thryc": "Treasury yields"}
 CATEGORIES = {"CUL": "Culture, other", "CLI": "Climate, other", "CRY": "Crypto, other", "MAC": "Economy, other", "POL": "Politics, other",
               "TECH": "Tech, other", "FIN": "Companies, other", "GEO": "World, other", "SCI": "Science"}
-# Kalshi's bot leaves the same kinds alone, for the same reasons
+# Kalshi's bot leaves the same kinds alone, for the same reasons. Where it quotes part of a kind
+# (polymarket_own._KALSHI) this is the rule for the rest
 _FAST = "its price moves by the second"
 _ONE = "one person, company or office decides it, and knows first"
 _FAIR = "Kalshi's bot quotes it only with a fair; there is none here"
-OUT = {"kpic": "company numbers: off, as on Kalshi", "aaagaspc": "gas and diesel: off, as on Kalshi",
+OUT = {"kpic": "guidance, spending, launches and private companies: off, as on Kalshi", "aaagaspc": "gas and diesel: off, as on Kalshi",
        **dict.fromkeys(("aimrc", "aimsclmad"), "AI rankings: off, as on Kalshi"),
        **dict.fromkeys(("pic", "bpchc"), "impeachment: off, as on Kalshi"),
        **dict.fromkeys(("cpc", "cpceth", "cpcsol", "cpcxrp", "cpagsp", "cpausp", "cpngf", "cpwtif", "pnwpc"), _FAST),
-       **dict.fromkeys(("apdc", "opdc", "cranc", "aimc", "prdc", "iarc", "nphc", "nocc", "pandc", "usgcc", "ipcc", "ccdoc", "alrdc",
+       **dict.fromkeys(("apdc", "opdc", "aimc", "prdc", "iarc", "nphc", "nocc", "pandc", "usgcc", "ipcc", "ccdoc", "alrdc",
                         "sbhscd", "sbhacd", "sbacd", "fcrcjb", "phc", "patc", "pintc", "tpoyc"), _ONE),
-       **dict.fromkeys(("rotc", "tenyc", "twoyc", "fivyc", "thryc"), _FAIR),
+       **dict.fromkeys(("tenyc", "twoyc", "fivyc", "thryc"), _FAIR),
        "tc": "no price source for that city", "windcli": "no price source for that airport",
        "raincli": "not a day's rain", "snowcli": "not a day's snow at an airport we model"}
 

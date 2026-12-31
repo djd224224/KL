@@ -9,6 +9,10 @@ Kalshi's bot does not quote whatever pays. Without a fair a family has to pass t
 `family` names the kinds here that pass both and that neither Kalshi's book nor a model of ours
 prices; `aside` is their clock. The rest stays out: polymarket_board.OUT says why, kind by kind.
 
+A kind that fails a test there is quoted all the same where Jack has let Kalshi's bot quote it, and
+so it is here (Jack 2026-12-31: "Quote families if it's quoted on kalshi eg rotten tomatoes"):
+`_KALSHI` names those kinds, each with Kalshi's series and that bot's hours for it.
+
 The price is the slow middle (`OwnBook`): the market's own middle, followed over a day. A book
 that jumps leaves it behind, and a quote needs the two within BOOK_BAND, so whoever knew first
 does not find us at the new price. polymarket_fair also takes it for a ski market whose model
@@ -22,7 +26,9 @@ tell one BOOK_BAND from another: 3c is the band Kalshi's price has.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
@@ -39,6 +45,12 @@ BOOK_KEPT_S = 6 * 3600.0           # not read for this long: it starts again fro
 DULL_S = 2 * 3600.0      # a market where a ranking found nothing to rest is read again after this
 ELECTION_LAST_DAYS = 6   # an election market leaves this many days before its vote, as on Kalshi
 STRAIT_LAST_DAYS = 1     # ships are counted live: out for the last two days, as Jack ruled on Kalshi (2026-11-08)
+NIGHT_END_H = 7          # Kalshi's nights pilot: from midnight ET until then ...
+NIGHTS_UNTIL = date(2027, 2, 1)    # ... and until this day. IMM_ASTEST_MLB_UNTIL in the Kalshi launcher: move both
+FOLLOW_AHEAD = timedelta(hours=1)  # a night market is followed from this long before its hours
+FILM_LAST_DAYS = 7       # Kalshi's bot leaves a film this many days before its score is read
+FILM_READ_S = FILM_HOLD_S = 30 * 60.0        # its gate: how old a review count may be; out after new reviews
+FILM_MIN_REVIEWS = 10    # fewer than this, and not none: the score still jumps with each one
 
 _FAMILIES = (
     (re.compile(r"^stsc-"), "ships"),
@@ -46,16 +58,64 @@ _FAMILIES = (
     (re.compile(r"^(enwc|ewc|usgubewc|ussewc|usmayewc|mlaec|paccc)-(?!.*-vp-)"), "elections"),     # one person picks a running mate
     (re.compile(r"^(gfrc|trc)-|^lawec-anyst-vaxmandban-"), "other"),
 )
+# (kind, family, the series Kalshi's bot quotes, only in its nights)
+_KALSHI = (
+    (re.compile(r"^rotc-"), "shows", "KXRT", False),
+    (re.compile(r"^sbhscd-biggame-(firstsong|setlist)-"), "shows", "KXFIRSTSUPERBOWLSONG, KXSBSETLISTS", False),
+    (re.compile(r"^cranc-"), "politicians", "KXPRESRUN", False),
+    (re.compile(r"^fcrcjb-nextbondgirl-"), "shows", "KXPERFORMROLE007", True),
+    # Trump's cabinet and staff; not a CEO, a judge or a police chief
+    (re.compile(r"^apdc-(trumpadmin-|petehegseth-|kashpatel-|[a-z]+-sec[a-z]+-)"), "politicians", "KXTRUMPADMINLEAVE", True),
+    (re.compile(r"^aimc-openai-gpt-"), "companies", "KXGPT", True),
+    # a quarter's or a year's earnings and revenue; not guidance, capex, launches or a private company's books
+    (re.compile(r"^kpic-(?!ant-|oai-)[a-z]+-((q\d|fy\d\d)(eps|rev|dcrev)|gta6units)-"), "companies",
+     "KXAVGOEPS, KXAVGOREV, KXNVDADCREV, KXGTA6UNITS", True),
+)
+# who runs in 2028: "quote the No side" (Jack 2026-10-11, of KXPRESRUN-28)
+_ASKS_ONLY = re.compile(r"^cranc-uspres28-\d\d-\d\d-20\d\d-")
+_WHO_RE = re.compile(r"^(.+?) Announce(?:s a Presidential Run|d Out)\b")
+_ALIAS = {"AOC": "Alexandria Ocasio-Cortez"}
+_SCORE = " Rotten Tomatoes Score?"
 _DATE_RE = re.compile(r"-(\d{4}-\d\d-\d\d)(?:-|$)")
+_US_DATE_RE = re.compile(r"-(\d\d)-(\d\d)-(20\d\d)(?:-|$)")
 _YEAR_RE = re.compile(r"-(20\d\d)-")
 _BANK_RE = re.compile(r"^rdc-([a-z]+)-(?:fomc-)?(\d{4}-\d\d-\d\d)-")
 _STRAIT_RE = re.compile(r"^stsc-(bab-el-mandeb|[a-z]+)-")
-_ONE_WINNER = ("rdc-", "enwc-", "ewc-", "usgubewc-", "ussewc-", "usmayewc-", "mlaec-", "paccc-", "trc-")
+_ONE_WINNER = ("rdc-", "enwc-", "ewc-", "usgubewc-", "ussewc-", "usmayewc-", "mlaec-", "paccc-", "trc-",
+               "sbhscd-biggame-firstsong-", "fcrcjb-")
 
 
 def family(slug: str) -> str:
     """The family of a market of these kinds, or ''."""
-    return next((name for rx, name in _FAMILIES if rx.match(slug)), "")
+    return next((row[1] for row in _FAMILIES + _KALSHI if row[0].match(slug)), "")
+
+
+def as_kalshi(slug: str) -> Optional[Tuple[str, bool]]:
+    """(series, nights only) of a market quoted because Kalshi's bot quotes its kind."""
+    return next(((series, nights) for rx, _, series, nights in _KALSHI if rx.match(slug)), None)
+
+
+def asks_only(slug: str) -> bool:
+    return bool(_ASKS_ONLY.match(slug))
+
+
+def day_of(slug: str) -> Optional[date]:
+    """The day in a slug: '-2027-01-11', '-12-31-2027-', the end of the year in 'apdc-trumpadmin-2026-'."""
+    iso, us, year = _DATE_RE.search(slug), _US_DATE_RE.search(slug), _YEAR_RE.search(slug)
+    try:
+        if iso:
+            return date.fromisoformat(iso[1])
+        if us:
+            return date(int(us[3]), int(us[1]), int(us[2]))
+    except ValueError:
+        return None
+    return date(int(year[1]), 12, 31) if year and slug.startswith("apdc-") else None
+
+
+def title_of(slug: str, question: str, title: str) -> str:
+    """The market's name; where that is a date and the question names a politician, the politician."""
+    m = _WHO_RE.match(question or "") if family(slug) == "politicians" else None
+    return _ALIAS.get(m[1], m[1]) if m else title
 
 
 def event_of(slug: str) -> str:
@@ -79,9 +139,16 @@ def direction(slug: str) -> int:
 
 
 def groups(slug: str) -> List[str]:
-    """What moves with it across events: every bet on one strait. The rest is in polymarket_fair.groups."""
+    """What moves with it across events: every bet on one strait, or on one company's report. The
+    rest is in polymarket_fair.groups."""
     m = _STRAIT_RE.match(slug)
+    if slug.startswith("kpic-"):
+        return [f"release:{slug.split('-')[1]}-{day_of(slug)}"]
     return [f"region:{m[1]}"] if m else []
+
+
+def _epoch(iso) -> float:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else 0.0
 
 
 class OwnBook:
@@ -91,14 +158,43 @@ class OwnBook:
         self.rows: Dict[str, list] = {}          # slug -> [slow middle, first read, last read, whether the last was a price]
         self.dull: Dict[str, float] = {}         # slug -> when a ranking found nothing to rest there
         self.decisions: Dict[str, List[str]] = {}          # central bank -> its decision days, from the reward list
+        self.film: Dict[str, str] = {}           # slug -> the film it is about, as its question spells it
+        self.reviews: Dict[str, Tuple[float, int, float]] = {}       # film -> (when counted, reviews, when new ones last landed)
+        self._reviews_mtime = 0.0
 
-    def learn(self, slugs, today: date) -> None:
-        """The decision days in the reward list's own slugs. A day stays known until it is over,
-        also when its market has left the list."""
+    def learn(self, slugs, today: date, questions: Optional[Dict[str, str]] = None) -> None:
+        """The decision days in the reward list's own slugs, and the films in its questions. A day
+        stays known until it is over, also when its market has left the list."""
+        said = {s: q[:-len(_SCORE)].strip() for s, q in (questions or {}).items() if s.startswith("rotc-") and q.endswith(_SCORE)}
+        self.film = {s: f for s, f in {**self.film, **said}.items() if s in slugs}
         days = {b: {d for d in ds if d >= today.isoformat()} for b, ds in self.decisions.items()}
         for m in filter(None, map(_BANK_RE.match, slugs)):
             days.setdefault(m[1], set()).add(m[2])
         self.decisions = {b: sorted(ds) for b, ds in days.items() if ds}
+
+    def read_reviews(self, path: str) -> None:
+        """The review counts the Kalshi bot's own gate goes by (rt_fair.json), where they are new."""
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime == self._reviews_mtime:
+                return
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            self.reviews = {d["open_events"][e]["title"]: (_epoch(r["read_at"]), int(r["n"]), _epoch(r.get("jump_at")))
+                            for e, r in d["films"].items() if e in d["open_events"]}
+            self._reviews_mtime = mtime
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            pass                                 # none, or half a file: the next pass reads it again
+
+    def _film_out(self, slug: str, now: float) -> Optional[str]:
+        """Kalshi's gate: out while a film has its first few reviews, and for half an hour after a
+        wave of them. A film nobody has counted lately is quoted, there and here."""
+        read, n, landed = self.reviews.get(self.film.get(slug, ""), (0.0, 0, 0.0))
+        if now - read > FILM_READ_S:
+            return None
+        if 0 <= now - landed < FILM_HOLD_S:
+            return "new reviews just landed"
+        return f"only its first {n} reviews are in" if 0 < n < FILM_MIN_REVIEWS else None
 
     def _deciding(self, bank: str, today: date) -> Optional[str]:
         days = self.decisions.get(bank)
@@ -110,13 +206,8 @@ class OwnBook:
 
     def aside(self, slug: str, now: datetime) -> Optional[str]:
         """The clock's reasons not to quote. No weekly closure: Kalshi's books have no part in these."""
-        today, kind = now.astimezone(ET).date(), slug.split("-")[0]
-        m = _DATE_RE.search(slug)
-        try:
-            day = date.fromisoformat(m[1]) if m else None
-        except ValueError:
-            day = None
-        year = _YEAR_RE.search(slug)
+        here, kind = now.astimezone(ET), slug.split("-")[0]
+        today, day, year = here.date(), day_of(slug), _YEAR_RE.search(slug)
         if kind == "trc":                        # NASA posts every month: by December the year's rank shows
             return None if year and today < date(int(year[1]), 12, 1) else "its year is all but over"
         if kind == "gfrc":                       # the count of the year before comes out in spring
@@ -130,6 +221,12 @@ class OwnBook:
                 if now.astimezone(timezone.utc).date() >= day - timedelta(days=STRAIT_LAST_DAYS) else None
         if today >= day:
             return "its date is today or has passed"
+        if kind == "rotc":
+            return "its score is read within a week" if (day - today).days <= FILM_LAST_DAYS else self._film_out(slug, now.timestamp())
+        if (as_kalshi(slug) or ("", False))[1]:
+            if today >= NIGHTS_UNTIL:
+                return "Kalshi's bot quoted these in its nights pilot, which is over"
+            return None if here.hour < NIGHT_END_H else "quoted from midnight to 7am ET, as on Kalshi"
         if kind == "rdc":
             return "its bank decides now" if today >= day - timedelta(days=1) else None
         if kind in ("rvcus", "rvcusd"):
@@ -188,9 +285,11 @@ class OwnBook:
         self.dull = {s: t for s, t in list(self.dull.items()) if s in slugs}
 
     def dump(self) -> dict:
-        return {"rows": {s: list(r) for s, r in list(self.rows.items())}, "dull": dict(self.dull), "decisions": dict(self.decisions)}
+        return {"rows": {s: list(r) for s, r in list(self.rows.items())}, "dull": dict(self.dull), "decisions": dict(self.decisions),
+                "film": dict(self.film)}
 
     def load(self, was: dict) -> None:
         self.rows = {s: [float(p), float(a), float(b), bool(ok)] for s, (p, a, b, ok) in (was.get("rows") or {}).items()}
         self.dull = {s: float(t) for s, t in (was.get("dull") or {}).items()}
         self.decisions = {str(b): [str(d) for d in ds] for b, ds in (was.get("decisions") or {}).items()}
+        self.film = {str(s): str(f) for s, f in (was.get("film") or {}).items()}
