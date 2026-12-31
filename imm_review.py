@@ -13071,8 +13071,9 @@ def _capital_map_lines(cm: Optional[dict], a) -> None:
     a(f"  {tie}"
       + (f"; {cm['unmarked']} market(s) had no last trade or mark and are valued at cost" if cm.get("unmarked") else "")
       + (f". Cash {_usd(cash, False)}" if cash is not None else "")
-      + (f", of which {_usd(rel, False)} is collateral Kalshi released early and takes back" if rel is not None else "")
-      + (f"; Kalshi's own valuation of the account, net of it, is {_usd(cm.get('account_value'), False)}"
+      + (f". Kalshi's own valuation of the account is {_usd(cm.get('account_value'), False)}"
+         + (f": it counts once the {_usd(rel, False)} Kalshi has already paid out on positions that are certain to "
+            "return it, which is in both the cash and the positions value here" if rel else "")
          if cm.get("account_value") is not None else "") + ".")
     idle = cm.get("idle_families") or []
     if idle:
@@ -13314,10 +13315,6 @@ def sec_northstar(day: date, ev: dict) -> dict:
         rw = rates.get(f"{win}d") or {}
         if rw and last["av"]:
             firm["return_on_account_yr"] = round(rw["usd_day"] * 365 / last["av"], 3)
-        # the collateral Kalshi released early: cash it takes back when the positions change or settle
-        snap = _load_json(os.path.join(os.path.dirname(BALANCE_CSV), f"pf_snapshot_{last['d']}.json"))
-        if isinstance(snap, dict) and snap.get("collateral_returned") is not None:
-            firm["collateral_returned"] = round(_f(snap.get("collateral_returned")), 2)
         try:                # where it sits (C2); never fail the section over it
             firm["capital_map"] = capital_map(last["d"])
         except Exception as e:      # noqa: BLE001
@@ -15505,14 +15502,15 @@ def _ev_northstar(ev: dict, a) -> None:
               f"Sharpe {_fmt(rw.get('sharpe'))}, worst day {_usd(rw.get('worst'))}, max drawdown "
               f"{_usd(rw.get('max_dd'))}.")
         roa = f.get("return_on_account_yr")
-        coll = f.get("collateral_returned")
+        # the cash as Kalshi holds it, never less the collateral it handed back early: that is
+        # an advance on payouts that are certain, spendable now and covered by them (Jack
+        # 2026-12-31: "didn't kalshi automatically give back collateral", then "Yes" to
+        # dropping the net figure, which had read as a shortfall)
         cash = f.get("cash")
         a(f"- **Capital [M]:** account {_usd(f.get('account_value'), False)}, net invested "
           f"{_usd(f.get('net_invested'), False)}"
           + (f"; the run-rate over {_ns_span(win)} is {roa * 100:.0f}% a year on the account" if roa is not None else "")
-          + (f"; cash {_usd(cash, False)} counts {_usd(coll, False)} of collateral Kalshi released early and takes "
-             f"back as the positions change or settle (net of it {_usd(_f(cash) - _f(coll), False)})"
-             if coll is not None and cash is not None else "") + ".")
+          + (f"; cash {_usd(cash, False)}" if cash is not None else "") + ".")
         _capital_map_lines(f.get("capital_map"), a)
         daily = f.get("daily") or []
         if daily:

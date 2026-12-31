@@ -6974,17 +6974,22 @@ class NorthStarTests(Base):
         self.assertEqual((r["usd_day"], r["days"], r["from"], r["full"]), (100.0, 34, got[5]["d"], False))
         self.assertIsNone(rv.firm_rate(got[:1], "profit", 30))
 
-    def test_risk_reads_the_drawdown_from_the_peak_and_the_released_collateral(self):
+    def test_risk_reads_the_drawdown_from_the_peak_and_cash_is_never_net_of_the_advances(self):
+        """Jack 2026-12-31: "didn't kalshi automatically give back collateral". The collateral it hands
+        back early is spendable and the payouts cover it; cash less it is no shortfall."""
         self.firm([0, 500, 1000, 400, 700, 600])
         with open(os.path.join(self.root, "portfolio_daily", f"pf_snapshot_{self.END.isoformat()}.json"), "w") as fh:
             json.dump({"collateral_returned": 12345.67}, fh)
         f = rv.sec_northstar(self.END, {})["firm"]
         self.assertEqual((f["peak"], f["drawdown_now"]), ({"d": "2026-12-07", "profit": 1020.0}, -400.0))
         self.assertEqual((f["risk_all"]["worst"], f["risk_all"]["max_dd"], f["risk_all"]["green"]), (-600.0, -600.0, 3))
-        self.assertEqual(f["collateral_returned"], 12345.67)
+        self.assertNotIn("collateral_returned", f)
         L = []
         rv._ev_northstar({"northstar": rv.sec_northstar(self.END, {})}, L.append)
-        self.assertIn("counts $12,346 of collateral Kalshi released early", "\n".join(L))
+        cap = next(x for x in L if x.startswith("- **Capital [M]:**"))
+        self.assertTrue(cap.endswith(f"; cash {rv._usd(f['cash'], False)}."), cap)
+        self.assertNotIn("net of it", "\n".join(L))
+        self.assertNotIn("$12,346", cap)
 
     # ---- the capital map (north star C2, R-261227-09)
     def capital(self, positions_value=225.0, **kw):
@@ -7042,7 +7047,8 @@ class NorthStarTests(Base):
         self.assertIn("| Other (in no bot's book) | 1 | 20 | $10 | $10 | 4.4% |", text)
         self.assertIn("| **All positions** | 6 | 390 | $219 | $225 | 100.0% |", text)
         self.assertIn("ties to the digest's positions value $225; 1 market(s) had no last trade or mark and are "
-                      "valued at cost. Cash $1,000, of which $300 is collateral Kalshi released early", text)
+                      "valued at cost. Cash $1,000. Kalshi's own valuation of the account is $925: it counts once the "
+                      "$300 Kalshi has already paid out on positions that are certain to return it", text)
         self.assertIn("The IMM's $165 that no program pays now (73.3% of positions), by family: ", text)
         self.assertLess(text.index("**Capital [M]:**"), text.index("**Where the capital sits [M]**"))
         self.assertLess(text.index("**Where the capital sits [M]**"), text.index("**Day by day [M]**"))

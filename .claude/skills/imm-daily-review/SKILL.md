@@ -113,6 +113,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **Read where the capital sits** (section 0b's table under the capital line, since 2026-12-28; north star C2, R-261227-09). Every account position on the digest's 07:00 ET snapshot, by engine, and the IMM's by whether Kalshi's program list pays the market at that hour, at cost and at Kalshi's last trade.
   - The rows sum to the digest's positions value. A gap of a dollar or more is a data finding.
   - The IMM's share that no program pays is capital earning no rewards. Say the share and its largest families, and whether it grew or shrank against the last pack.
+  - **Cash is the cash.** Never subtract the collateral Kalshi handed back early from it, and never call the result free cash, a shortfall or a floor: history.md's 12/31 decision.
   - "No program now or ahead" is Kalshi's list as it stands, not a forecast: a family whose programs re-list every week is waiting, not dead. Read its program history (section 4's `program:` lines) before calling it idle.
   - What to do with it is sections 2 and 2c's question, and Jack's call. He rejected closing the exit book on 12/18: don't re-ask without new facts.
   - "Other (in no bot's book)" is a position outside the bot's own snapshot and outside the crypto and weather prefixes: a hand trade, or a market the bot stopped tracking. A row that grows is worth one line.
