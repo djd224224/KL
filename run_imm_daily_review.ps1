@@ -361,6 +361,21 @@ if ($sn.ExitCode -eq 3 -and -not $sn.TimedOut) {
     Send-Alert "IMM review ${Day}: sports nights exit=$($sn.ExitCode)" "imm_sports_night_report.py exit=$($sn.ExitCode) timedout=$($sn.TimedOut)`n`n$snOut`n`nLog: $LogPath"
 }
 
+# 1f. THE FAR-DATED TRIAL (Jack 2026-12-31): its end rule. Once its fourteen series are $100 down
+# since 1/01, rewards counted, this writes far_trial_off.txt and the bot stops quoting them, no
+# restart (imm_far_trial_report.py). Exit 3 = it ended the trial: Jack gets an email. Test runs
+# and hand-named days dry-run it, as above. Nothing to do before 1/01 or once the trial is over.
+$ftArgs = "imm_far_trial_report.py --enforce --day $Day"
+if ($NoEmail -or $SkipClaude -or $DayGiven -or ($CodeDir -ne $Repo)) { $ftArgs += " --dry" }
+$ft = Invoke-Proc $Python $ftArgs 5
+$ftOut = ($ft.Out + $ft.Err).Trim()
+Log "far-dated trial exit=$($ft.ExitCode) timedout=$($ft.TimedOut): $($ftOut -replace '\s+', ' ')"
+if ($ft.ExitCode -eq 3 -and -not $ft.TimedOut) {
+    Send-Alert "IMM far-dated trial ended by its stop rule (review $Day)" "$ftOut`n`nNothing for you to do: the bot reads the file by itself, no restart.`n`nLog: $LogPath"
+} elseif ($ft.ExitCode -ne 0 -or $ft.TimedOut) {
+    Send-Alert "IMM review ${Day}: far-dated trial exit=$($ft.ExitCode)" "imm_far_trial_report.py exit=$($ft.ExitCode) timedout=$($ft.TimedOut)`n`n$ftOut`n`nLog: $LogPath"
+}
+
 # 2. the analysis
 $Findings = Join-Path $Dir "findings.json"
 $Review = Join-Path $Dir "review.md"

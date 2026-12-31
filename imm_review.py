@@ -2243,6 +2243,13 @@ def sec_tests(day: date, ev: dict) -> dict:
         rows.extend(imm_sports_night_report.review_rows(STATUS_DIR, day))
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
         night_error = f"{type(ex).__name__}: {ex}"
+    far_error = None
+    try:
+        import imm_far_trial_report
+        ends.append(_test_end(imm_far_trial_report))
+        rows.extend(imm_far_trial_report.review_rows(STATUS_DIR, day))
+    except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
+        far_error = f"{type(ex).__name__}: {ex}"
     try:
         sat = sat_out_on_price(day)
     except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
@@ -2254,6 +2261,8 @@ def sec_tests(day: date, ev: dict) -> dict:
         out["pull_error"] = pull_error
     if night_error:
         out["night_error"] = night_error
+    if far_error:
+        out["far_error"] = far_error
     return out
 
 
@@ -2293,6 +2302,8 @@ def _ev_tests(ev: dict, a) -> None:
         a(f"\nThe precipitation pull test's row FAILED: {te['pull_error']} -- a finding of kind review.")
     if te.get("night_error"):
         a(f"\nThe sports ladders' overnight row FAILED: {te['night_error']} -- a finding of kind review.")
+    if te.get("far_error"):
+        a(f"\nThe far-dated trial's row FAILED: {te['far_error']} -- a finding of kind review.")
     so = te.get("sat_out") or {}
     a("\n### Sat out on price while a program paid (where a 1-2c rung could be the next test)")
     if so.get("error"):

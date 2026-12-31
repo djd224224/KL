@@ -2025,7 +2025,8 @@ def size_evidence(day, ev, now_utc: datetime, trials=None) -> dict:
     if not al or al.get("error"):
         return {"error": f"the {day} review has no size results "
                          f"({(al or {}).get('error') or 'not collected'})"}
-    te_error = next((te[k] for k in ("error", "pull_error", "night_error") if te.get(k)), None) if te else None
+    te_error = next((te[k] for k in ("error", "pull_error", "night_error", "far_error") if te.get(k)),
+                    None) if te else None
     if not te or te_error:
         return {"error": f"the {day} review does not list its running tests ({te_error or 'not collected'})"}
     if trials is None:

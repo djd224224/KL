@@ -154,8 +154,12 @@ def block_reason(t: str) -> str:
         return f"blocklisted by the series pattern {p}" if p else "blocklisted by a series pattern"
     if imm.event_pattern_blocked(t):
         return "blocklisted by an event pattern"
-    if imm.company_kpi_series(s):
-        return "a company KPI series (blocked)"
+    if imm.far_trial_series(s) and imm.far_trial_ended():
+        return f"the far-dated trial, ended ({imm.FAR_TRIAL_OFF_FILE})"
+    if imm.company_kpi_series(s) and not imm.far_trial_open(t):
+        return ("a company KPI series (blocked): the far-dated trial quotes an event only with a "
+                "stop day ahead (IMM_FAR_TRIAL_STOPS)" if imm.far_trial_series(s)
+                else "a company KPI series (blocked)")
     if imm.ca_family_blocked(s):
         return "a Carbon Arc family block"
     if s in imm.FREEZE_SERIES:

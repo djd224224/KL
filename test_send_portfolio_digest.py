@@ -1968,6 +1968,7 @@ class SizeGateTests(unittest.TestCase):
                        (self.ev(tests={"error": "boom"}), "does not list its running tests (boom)"),
                        (self.ev(tests={"tests": [], "pull_error": "x"}), "running tests (x)"),
                        (self.ev(tests={"tests": [], "night_error": "y"}), "running tests (y)"),
+                       (self.ev(tests={"tests": [], "far_error": "z"}), "running tests (z)"),
                        (pf.size_evidence("2026-10-18", _size_ev(), self.NOW, None),
                         "the QUOTE trials file will not read"),
                        (pf.size_evidence("2026-10-18", ev, self.NOW, {}),

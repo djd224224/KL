@@ -404,6 +404,15 @@ class TestRuledOut(unittest.TestCase):
         self.assertEqual(a["ruled_out"]["KXZZHELD"],
                          "held by the info-risk screen: a pick for a post")
 
+    def test_the_far_dated_trials_company_events_say_what_keeps_them_out(self):
+        self.assertEqual(fa.block_reason("KXCCLA-28JANALBD-1"), "a company KPI series (blocked)")
+        self.assertRegex(fa.block_reason("KXLUVA-28JANSEATS-1"),
+                         r"^a company KPI series \(blocked\): .* \(IMM_FAR_TRIAL_STOPS\)$")
+        self.assertIn("KXLUVA", self.audit("KXLUVA-28JANSEATS-1")["ruled_out"])
+        with mock.patch.object(imm, "far_trial_ended", return_value=True):
+            for t in ("KXLUVA-28JANSEATS-1", "KXCITYCHAMPS-A-1"):
+                self.assertEqual(fa.block_reason(t), "the far-dated trial, ended (far_trial_off.txt)")
+
     def test_one_market_no_rule_names_keeps_the_family_a_question(self):
         with mock.patch.object(imm, "ENS_SKIP_MARKETS", {"KXZZPLAIN-27-A"}):
             self.assertIn("KXZZPLAIN", self.audit("KXZZPLAIN-27-A")["ruled_out"])

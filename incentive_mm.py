@@ -356,6 +356,9 @@ def capped_ref_mult(anchor: Optional[int], ref_px: Optional[int],
     if series is not None and globals().get("TWK_ENABLE") \
             and series in globals().get("TWK_SERIES", ()):
         m = min(m, max(1.0, globals().get("TWK_REF_MULT_CAP", 1.0)))
+    # the far-dated trial (2026-12-31): 100 a side wherever the reference sits
+    if series is not None and globals().get("far_trial_series", lambda s_: False)(series):
+        m = min(m, 1.0)
     return m
 
 
@@ -2215,6 +2218,9 @@ def is_daily_series(series: str) -> bool:
         return True
     # ... and the Nation's Report Card test scores (2026-12-28), the same
     if series in globals().get("TESTSCORES_SERIES", ()):
+        return True
+    # ... and the far-dated trial (2026-12-31), the same
+    if globals().get("far_trial_series", lambda s: False)(series):
         return True
     # ... and the monthly cold thresholds (2026-10-30), quoted the same way
     _tts = globals().get("temp_threshold_series")
@@ -4150,6 +4156,8 @@ def size_step_mult(series: str) -> float:
         return 1.0
     if globals().get("quote_trial_series", lambda s_: False)(series):
         return 1.0      # a QUOTE trial is x1: no family step (landing review 2026-12-04)
+    if globals().get("far_trial_series", lambda s_: False)(series):
+        return 1.0      # the far-dated trial is 100 a side: no family step (2026-12-31)
     fams = _hot_json(globals().get("SIZE_STEPS_FILE"), _size_steps).get("families") or {}
     if not isinstance(fams, dict) or not fams:
         return 1.0
@@ -4302,6 +4310,9 @@ def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
     series = series_of(event_ticker)
     if _share_x1(series):
         return SHARE_EVENT_CAP, True
+    # the far-dated trial (2026-12-31): FAR_TRIAL_EVENT_CAP
+    if globals().get("far_trial_series", lambda s: False)(series):
+        return globals()["FAR_TRIAL_EVENT_CAP"], True
     # an art lot (ART FLOOR BOOST, 2026-11-11): ART_EVENT_CAP
     if globals().get("art_boost_series", lambda s: False)(series):
         return globals()["ART_EVENT_CAP"], True
@@ -11779,6 +11790,94 @@ def testscores_cutoff(event_ticker: str) -> datetime:
     return ET.localize(day).astimezone(timezone.utc)
 
 
+# FAR-DATED TRIAL (Jack 2026-12-31: "Don't drop far dated trial. Build with KPI block
+# lifted."; the size: "Prefer starting with quoting 100"). Fourteen series that
+# were not quoted (KXDASH: nights only), each only while what decides it is 60 days off or more:
+#   * size: x5 (FAR_TRIAL_SIZE_MULT, the size_mult wire: 100 a side, 750 a market), the
+#     same at every hour (is_daily_series), with no size-up behind the touch
+#     (capped_ref_mult), no per-market boost (_market_size_mult) and no family step;
+#     FAR_TRIAL_EVENT_CAP contracts a side in one event;
+#   * safe-join, and no lead of any kind (new_family_paths);
+#   * out FAR_TRIAL_STOP_DAYS before the market's scheduled close, and at 00:00 ET on
+#     the event's day in FAR_TRIAL_STOPS where that is earlier (far_trial_cutoff);
+#   * COMPANY_KPI_BLOCK stands aside for a company series' event only while its day in
+#     FAR_TRIAL_STOPS is ahead (far_trial_open). Kalshi closes a company market months
+#     after the report that decides it (KXLUVA-28JANSEATS: close 2028, decided by
+#     Southwest's January 2027 report), so the close alone says nothing: the day on file
+#     is 60 days before that report, and ahead of any earlier report by the same company.
+#     A company event with no day there stays blocked. Our own fills since 9/06 on the
+#     company markets, 14-60 days from the report: $342 of modelled rewards, -$569 of
+#     trading. The headcount block (EVENT_BLOCK_PATTERNS) is a rule of its own and stays;
+#   * a $100 stop a day on the day's own fills (budget FAR_TRIAL_HALT_KEY), and the end:
+#     $100 down since the start, rewards counted, and imm_far_trial_report.py --enforce
+#     (the daily review's job) writes FAR_TRIAL_OFF_FILE in STATUS_DIR. While that file is
+#     there the fourteen are blocked and their positions ride, with no restart.
+# KXDASH-27MAYORDERS (first-quarter orders) is out 2/08: DoorDash's last three
+# fourth-quarter reports came on 2/18/2026, 2/11/2025 and 2/15/2024. KXDASH leaves the
+# nights family while the trial is on (ASTEST_MLB_SERIES).
+# IMM_FAR_TRIAL=0 turns all of it off and puts KXDASH back in the nights;
+# IMM_FAR_TRIAL_STOPS sets the days (<event ticker>=<YYYY-MM-DD>, comma-separated).
+FAR_TRIAL_ENABLE = os.environ.get("IMM_FAR_TRIAL", "1") == "1"
+FAR_TRIAL_KPI_SERIES: Tuple[str, ...] = (
+    "KXLUVA", "KXALKA", "KXDASH", "KXAMZNA", "KXUALA", "KXCTCA", "KXAALA", "KXMELIA",
+    "KXACA", "KXHOODA")
+FAR_TRIAL_SERIES: Tuple[str, ...] = FAR_TRIAL_KPI_SERIES + (
+    "KXANTHROPICMILLENNIUM", "KXNFLSTADIUM", "KXCITYCHAMPS", "KXPRIMEENGCONSUMPTION")
+FAR_TRIAL_SIZE_MULT = _env_float("IMM_FAR_TRIAL_SIZE_MULT", 5.0)
+FAR_TRIAL_EVENT_CAP = _env_float("IMM_FAR_TRIAL_EVENT_CAP", 750.0)
+FAR_TRIAL_DAILY_LOSS = _env_float("IMM_FAR_TRIAL_DAILY_LOSS", 100.0)
+FAR_TRIAL_STOP_DAYS = _env_float("IMM_FAR_TRIAL_STOP_DAYS", 60.0)
+FAR_TRIAL_STOPS: Dict[str, str] = dict(
+    p.strip().split("=", 1) for p in
+    os.environ.get("IMM_FAR_TRIAL_STOPS", "KXDASH-27MAYORDERS=2027-02-08").split(",") if "=" in p)
+FAR_TRIAL_OFF_FILE = "far_trial_off.txt"                        # in STATUS_DIR (OFF FILES)
+FAR_TRIAL_HALT_KEY = "FARTRIAL"
+if FAR_TRIAL_ENABLE:
+    for _s in FAR_TRIAL_SERIES:
+        SERIES_OVERRIDES[_s] = SeriesOverride(safe_join=True, size_mult=FAR_TRIAL_SIZE_MULT)
+
+
+def far_trial_series(series: str) -> bool:
+    """In the FAR-DATED TRIAL (ended by its off file or not)?"""
+    return FAR_TRIAL_ENABLE and series in FAR_TRIAL_SERIES
+
+
+def far_trial_ended() -> bool:
+    """The trial's end rule, or a hand, has written its off file."""
+    return off_file_present(FAR_TRIAL_OFF_FILE, "far-dated trial")
+
+
+def far_trial_stop_day(event_ticker: str) -> Optional[datetime]:
+    """00:00 ET on the event's day in FAR_TRIAL_STOPS; None with no day, or one that
+    does not read."""
+    try:
+        day = datetime.strptime(FAR_TRIAL_STOPS[event_ticker].strip(), "%Y-%m-%d")
+    except (KeyError, ValueError):
+        return None
+    return ET.localize(day).astimezone(timezone.utc)
+
+
+def far_trial_open(ticker: str, now_utc: Optional[datetime] = None) -> bool:
+    """A company market (or event) of the trial whose stop day is on file and still ahead:
+    COMPANY_KPI_BLOCK stands aside for it, and for nothing else of its series."""
+    if not FAR_TRIAL_ENABLE or series_of(ticker) not in FAR_TRIAL_KPI_SERIES:
+        return False
+    stop = far_trial_stop_day(event_ticker_of(ticker))
+    return stop is not None and (now_utc or datetime.now(timezone.utc)) < stop
+
+
+def far_trial_cutoff(event_ticker: str, close_time: Optional[datetime]) -> datetime:
+    """When a trial market must be out: FAR_TRIAL_STOP_DAYS before its scheduled close, or
+    its event's stop day where that comes first. RELEASE_GUARD_UNKNOWN (stand down) with no
+    close time, for a company event with no stop day, or for a day that does not read."""
+    stop = far_trial_stop_day(event_ticker)
+    if close_time is None or (stop is None and (
+            event_ticker in FAR_TRIAL_STOPS or series_of(event_ticker) in FAR_TRIAL_KPI_SERIES)):
+        return RELEASE_GUARD_UNKNOWN
+    out = close_time - timedelta(days=FAR_TRIAL_STOP_DAYS)
+    return out if stop is None else min(out, stop)
+
+
 # USGS EARTHQUAKES (Jack 2026-09-27: "yes build the USGS bid-only gate").
 # KXBIGGESTQUAKE settles on the biggest USGS-displayed magnitude of a UTC day
 # -- a live public feed the open-scan tier rejects on `usgs.gov`. This
@@ -12402,6 +12501,8 @@ ALLOW_SERIES = frozenset(
                 + "," + ",".join(RAMP_AI_SERIES)
                 # US test scores (2026-12-28, TESTSCORES_SERIES)
                 + "," + ",".join(TESTSCORES_SERIES)
+                # the far-dated trial (2026-12-31, FAR_TRIAL_SERIES)
+                + "," + (",".join(FAR_TRIAL_SERIES) if FAR_TRIAL_ENABLE else "")
                 # open-scan graduates (2026-10-03, SCAN_GRADUATE_SERIES)
                 + "," + ",".join(sorted(SCAN_GRADUATE_SERIES))
                 ).split(",") if s) | FINECON_SERIES
@@ -17201,6 +17302,7 @@ def graduate_auto_rules(series: str) -> bool:
 #   quote_trials_off.txt          QUOTE TRIALS (P2)        or IMM_QUOTE_TRIALS=0
 #   shape_auto_off.txt            ENROLL BY SHAPE (P2)     or IMM_SHAPE_AUTO=0
 #   fallback_cutoff_rule_off.txt  FALLBACK CUTOFFS (P6)    or IMM_FALLBACK_CUTOFF_RULE=0
+#   far_trial_off.txt             FAR-DATED TRIAL (its end rule writes it)  or IMM_FAR_TRIAL=0
 OFF_FILE_TTL_S = 30.0               # each file is looked up at most this often
 _off_files: Dict[str, Tuple[float, bool]] = {}      # path -> (looked up at, there)
 
@@ -18565,12 +18667,15 @@ def new_family_paths(ticker: str, now_ts: Optional[float] = None
                      ) -> Optional[Tuple[str, ...]]:
     """The enroller paths that alone admit `ticker` while its series is a NEW
     FAMILY not opted into leads; None for one of Jack's families, an opt-in,
-    the switch on, or a market no path admits. Cached NEW_FAMILY_CACHE_S."""
+    the switch on, or a market no path admits. Cached NEW_FAMILY_CACHE_S. The
+    far-dated trial takes no lead though Jack listed it (2026-12-31)."""
     if LEAD_NEW_FAMILIES:
         return None
     series = ticker.split("-")[0]
     if LEAD_NEW_FAMILY_OK and series.startswith(LEAD_NEW_FAMILY_OK):
         return None
+    if far_trial_series(series):
+        return ("far-dated trial",)
     now_ts = time.time() if now_ts is None else now_ts
     hit = _new_family_cache.get(ticker)
     if hit is not None and 0.0 <= now_ts - hit[0] < NEW_FAMILY_CACHE_S:
@@ -19417,7 +19522,7 @@ ASTEST_PICK_FAMILY_KEY = "*PICK"
 ASTEST_MLB_ENABLE = os.environ.get("IMM_ASTEST_MLB_ENABLE", "1") == "1"
 ASTEST_MLB_SERIES = frozenset(
     s.strip() for s in os.environ.get("IMM_ASTEST_MLB_SERIES", "KXMLBNEXTTEAM").split(",")
-    if s.strip())
+    if s.strip() and not far_trial_series(s.strip()))   # (KXDASH: at all hours in the FAR-DATED TRIAL)
 ASTEST_MLB_STOP_FILE = "astest_mlb_stop.txt"                    # in STATUS_DIR
 ASTEST_MLB_LABEL = "MLB next team"
 ASTEST_MLB_WINDOW_ET = tuple(os.environ.get(
@@ -19482,7 +19587,7 @@ ASTEST_MLB_HALT_KEY = "ASTEST:MLB"
 # and the stand-aside to the roll are unchanged, and so is every other pilot budget.
 # IMM_TWK_HALT_NEW_ONLY=0 = the whole book again (env => restart_imm.ps1 -Task).
 TWK_HALT_NEW_ONLY = os.environ.get("IMM_TWK_HALT_NEW_ONLY", "1") == "1"
-TWK_NEW_ONLY_KEYS = frozenset({ASTEST_MLB_HALT_KEY})
+TWK_NEW_ONLY_KEYS = frozenset({ASTEST_MLB_HALT_KEY, FAR_TRIAL_HALT_KEY})
 ASTEST_MLB_FAMILY_KEY = "*MLB"
 # the picks in force (load_astest_picks): series -> its picked event, and the
 # series set the family hooks read
@@ -22865,6 +22970,9 @@ _CONFIG_CODE_KNOBS = (
     "GTEMP_SIZE_MULT",            # KXGTEMP x3 (2026-11-24)
     "MEAD_SIZE_MULT", "MEAD_STOP_HOURS",   # KXMEAD x4 (2026-12-28)
     "TESTSCORES_SIZE_MULT", "TESTSCORES_STOPS",   # KXUSTESTS* x6, out 2/01 (2026-12-28)
+    # the far-dated trial (2026-12-31)
+    "FAR_TRIAL_ENABLE", "FAR_TRIAL_SERIES", "FAR_TRIAL_SIZE_MULT", "FAR_TRIAL_EVENT_CAP",
+    "FAR_TRIAL_DAILY_LOSS", "FAR_TRIAL_STOP_DAYS", "FAR_TRIAL_STOPS",
     "ART_PRICE_MIN", "ART_PRICE_MAX",                    # KXART 2-98c (2026-11-11)
     "OSCAR_PRICE_MIN", "OSCAR_PRICE_MAX",                # KXOSCAR* 1-99c (2026-11-13)
     "GOODREADS_PRICE_MIN", "GOODREADS_PRICE_MAX",        # KXGOODREADS 1-99c (2026-11-26)
@@ -33790,6 +33898,9 @@ def pilot_halt_key(series: str) -> Optional[str]:
         return series
     if nfl_h2h_series(series) and NFL_H2H_DAILY_LOSS_LIMIT > 0:
         return NFL_H2H_HALT_KEY
+    # the far-dated trial (2026-12-31): one budget, all of its series
+    if far_trial_series(series) and FAR_TRIAL_DAILY_LOSS > 0:
+        return FAR_TRIAL_HALT_KEY
     # the YouTube #1 leader-bid pilot (2026-10-14): one budget, its series
     if yt1_series(series) and YT1_DAILY_LOSS_LIMIT > 0:
         return series
@@ -33836,6 +33947,8 @@ def pilot_budget_key(ticker: str) -> Optional[str]:
 def pilot_halt_limit(key: str) -> float:
     if key == NFL_H2H_HALT_KEY:
         return NFL_H2H_DAILY_LOSS_LIMIT
+    if key == FAR_TRIAL_HALT_KEY:
+        return FAR_TRIAL_DAILY_LOSS
     if key == YT1_SERIES:
         return YT1_DAILY_LOSS_LIMIT
     if key == LOWT_HALT_KEY:
@@ -33863,6 +33976,8 @@ def pilot_halt_keys() -> List[str]:
         keys.append(NFL_H2H_HALT_KEY)
     if YT1_ENABLE and YT1_DAILY_LOSS_LIMIT > 0:
         keys.append(YT1_SERIES)
+    if FAR_TRIAL_ENABLE and FAR_TRIAL_DAILY_LOSS > 0:
+        keys.append(FAR_TRIAL_HALT_KEY)
     if LOWT_ENABLE and LOWT_DAILY_LOSS_LIMIT > 0:
         keys.append(LOWT_HALT_KEY)
     if HIGHT_ENABLE and HIGHT_DAILY_LOSS_LIMIT > 0:
@@ -38385,6 +38500,18 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"-- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
     _moved("stop", "the test scores' stop before their release", "no stop day for its event")
+    if far_trial_series(series):
+        # FAR-DATED TRIAL (2026-12-31): out 60 days before it closes, or on its
+        # event's stop day; nothing to judge that by -> stood down (fail closed). A
+        # company event with no day on file is held out on purpose: no gap to report
+        stop = far_trial_cutoff(event_ticker, close_time)
+        if stop == RELEASE_GUARD_UNKNOWN and not company_kpi_series(series):
+            _config_gap(series, event_ticker,
+                        f"the far-dated trial needs {event_ticker}'s close time, and a day "
+                        f"that reads where IMM_FAR_TRIAL_STOPS has one -- standing it down "
+                        f"(fail closed)")
+        cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the far-dated trial's 60 days", "no stop day for its event")
     if first_snow_series(series):
         # FIRST SNOW (2026-12-09): the guard's station, from the ladder's rules
         note_first_snow_station(series, market)
@@ -54246,6 +54373,8 @@ class IncentiveMarketMaker:
             return True                   # an election night session's skip
         if earnings_date_series(series_of(ticker)):
             return True                   # never, at any hour (2026-12-26): nights included
+        if far_trial_series(series_of(ticker)) and far_trial_ended():
+            return True                   # the far-dated trial, over: its positions ride
         if night_open_series(series_of(ticker)):
             # NIGHT FAMILY OPEN (2026-12-06): a live night member answers only
             # to another bot's book
@@ -54267,7 +54396,7 @@ class IncentiveMarketMaker:
                     and named_event_of(ticker) is None
                     and weekend_weekly_window(ticker) is None) \
                 or event_pattern_blocked(ticker) \
-                or company_kpi_series(series_of(ticker)) \
+                or (company_kpi_series(series_of(ticker)) and not far_trial_open(ticker)) \
                 or ca_family_blocked(series_of(ticker)):
             # A wind-down event (BLOCKLIST_WIND_DOWN_EVENTS) is the one
             # exception to a prefix block. Accept the market ticker or the
@@ -54470,6 +54599,8 @@ class IncentiveMarketMaker:
         if home_x1(series_of(ticker)):          # (Zillow's PRE-RELEASE WINDOW: x1)
             return 1.0
         if named_event_day_mult(series_of(ticker)) is not None:   # (NAMED_EVENT_DAY_SIZE: x1)
+            return 1.0
+        if far_trial_series(series_of(ticker)):  # (FAR-DATED TRIAL: 100 a side)
             return 1.0
         return (max(self._near_cliff_size_mult(ticker), self._rt_floor_boost.get(ticker, 1.0),
                     self._vercel_boost_mult(ticker), self._art_boost_mult(ticker))
@@ -72036,6 +72167,8 @@ class IncentiveMarketMaker:
             + (f"OFF -- every series Kalshi tags KPIs in {', '.join(sorted(COMPANY_KPI_CATEGORIES))} "
                f"is frozen ({len(_COMPANY_KPI_SNAPSHOT)} in the snapshot, "
                f"{len(company_kpi_tagged())} tagged in the dashboard cache); positions ride"
+               + ("; lifted for the far-dated trial's events with a stop day ahead"
+                  if FAR_TRIAL_ENABLE else "")
                if COMPANY_KPI_BLOCK else "quotable (IMM_COMPANY_KPI_BLOCK=0)"))
         log("carbon arc families (2026-11-08): "
             + (f"OFF -- {', '.join(sorted(CA_FAMILY_BLOCK))} (frozen: no new orders, "
@@ -72404,6 +72537,14 @@ class IncentiveMarketMaker:
                 f"{SPORTS_NIGHT_FROM} until {SPORTS_NIGHT_UNTIL}, on "
                 f"{', '.join(SPORTS_NIGHT_SERIES)}: {'ON' if _on else 'not running now'}; "
                 f"off file {SPORTS_NIGHT_OFF_FILE}")
+        if FAR_TRIAL_ENABLE:
+            _stops = ", ".join(f"{e} to {d}" for e, d in sorted(FAR_TRIAL_STOPS.items()))
+            log(f"far-dated trial (2026-12-31): {'ENDED' if far_trial_ended() else 'ON'}: "
+                f"{', '.join(FAR_TRIAL_SERIES)} x{FAR_TRIAL_SIZE_MULT:g} on the family wire at "
+                f"every hour, no lead, {FAR_TRIAL_EVENT_CAP:g} contracts a side in an event, out "
+                f"{FAR_TRIAL_STOP_DAYS:g} days before the close; a company event only with a stop "
+                f"day on file: {_stops or 'none'}; pauses at -${FAR_TRIAL_DAILY_LOSS:g} a day; "
+                f"off file {FAR_TRIAL_OFF_FILE}")
         if PAD_STICKY:
             log(f"sticky pads (2026-10-22): a resting pad is not pulled or shrunk "
                 f"until the depth outside it reaches {PAD_STICKY_RELEASE_MULT:g}x "

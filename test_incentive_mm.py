@@ -4330,6 +4330,132 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         for k in ("TESTSCORES_SIZE_MULT", "TESTSCORES_STOPS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
 
+    def test_the_far_trial_opens_a_company_event_only_with_a_stop_day_ahead(self):
+        # Jack 2026-12-31: "Don't drop far dated trial. Build with KPI block lifted."
+        a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
+        self.assertEqual(len(imm.FAR_TRIAL_SERIES), 14)
+        self.assertEqual(set(imm.FAR_TRIAL_KPI_SERIES),
+                         {s for s in imm.FAR_TRIAL_SERIES if imm.company_kpi_series(s)})
+        dash = "KXDASH-27MAYORDERS-T900"
+        stop = utc(2027, 2, 8, 5)                             # 00:00 ET 2/08
+        self.assertEqual(imm.FAR_TRIAL_STOPS, {"KXDASH-27MAYORDERS": "2027-02-08"})
+        self.assertEqual(imm.far_trial_stop_day("KXDASH-27MAYORDERS"), stop)
+        self.assertTrue(imm.far_trial_open(dash, stop - timedelta(seconds=1)))
+        self.assertFalse(imm.far_trial_open(dash, stop))
+        ahead = (datetime.now(timezone.utc) + timedelta(days=9)).strftime("%Y-%m-%d")
+        gone = (datetime.now(timezone.utc) - timedelta(days=9)).strftime("%Y-%m-%d")
+        with mock.patch.dict(imm.FAR_TRIAL_STOPS, {
+                "KXDASH-27MAYORDERS": ahead, "KXLUVA-28JANSEATS": gone, "KXACA-27FEBPLF": "Feb 1",
+                "KXAMZNA-28JANHEAD": ahead, "KXCCLA-28JANPAX": ahead}):
+            self.assertFalse(b(dash))
+            self.assertTrue(a(dash))
+            for t in ("KXLUVA-28JANSEATS-T1",                 # its day has passed
+                      "KXACA-27FEBPLF-T1",                    # a day that does not read
+                      "KXDASH-27AUGORDERS-T1", "KXHOODA-28JANFUNDED-T1",      # none on file
+                      "KXAMZNA-28JANHEAD-T1",                 # the headcount rule is its own
+                      "KXCCLA-28JANPAX-T1"):                  # a company outside the trial
+                self.assertTrue(b(t), t)
+        for s in set(imm.FAR_TRIAL_SERIES) - set(imm.FAR_TRIAL_KPI_SERIES):
+            self.assertFalse(b(f"{s}-30-T1"), s)
+            self.assertTrue(a(f"{s}-30-T1"), s)
+            self.assertFalse(a(f"{s}X-30-T1"), s)             # exact series only
+            self.assertFalse(imm.far_trial_open(f"{s}-30-T1"), s)     # nothing to lift
+        with mock.patch.object(imm, "off_file_present",
+                               side_effect=lambda name, *_a: name == imm.FAR_TRIAL_OFF_FILE):
+            for t in (dash, "KXNFLSTADIUM-28SEP01EVERBRENO", "KXPRIMEENGCONSUMPTION-30-T1"):
+                self.assertTrue(b(t), t)                      # ended: positions ride
+            self.assertFalse(b("KXUSTESTSMATH-26-SI"))
+
+    def test_the_far_trial_is_out_60_days_before_the_close_or_on_its_stop_day(self):
+        close = utc(2028, 9, 1, 14)
+
+        def cut(event, cutoff=None, close_time=close):
+            why = []
+            with mock.patch.object(imm, "_config_gap") as gap:
+                got = imm.apply_series_cutoff_adjustments(
+                    event.split("-")[0], event, cutoff, close_time=close_time, moved_by=why)
+            return got, why, gap.call_count
+
+        sixty, unknown = "the far-dated trial's 60 days", imm.RELEASE_GUARD_UNKNOWN
+        self.assertEqual(cut("KXNFLSTADIUM-28SEP01EVERBRENO"),
+                         (close - timedelta(days=60), [("stop", sixty)], 0))
+        early = utc(2027, 1, 5)                               # an earlier cutoff wins
+        self.assertEqual(cut("KXPRIMEENGCONSUMPTION-30", early)[0], early)
+        self.assertEqual(cut("KXDASH-27MAYORDERS")[:2], (utc(2027, 2, 8, 5), [("stop", sixty)]))
+        near = utc(2027, 3, 1)                                # the close comes first
+        self.assertEqual(cut("KXDASH-27MAYORDERS", None, near)[0], near - timedelta(days=60))
+        none = [("unknown", "no stop day for its event")]
+        self.assertEqual(cut("KXPRIMEENGCONSUMPTION-30", None, None), (unknown, none, 1))
+        self.assertEqual(cut("KXLUVA-28JANSEATS"), (unknown, none, 0))    # held out on purpose
+        with mock.patch.dict(imm.FAR_TRIAL_STOPS, {"KXCITYCHAMPS-A": "2028-01-15",
+                                                   "KXCITYCHAMPS-B": "soon"}):
+            self.assertEqual(cut("KXCITYCHAMPS-A")[0], utc(2028, 1, 15, 5))
+            self.assertEqual(cut("KXCITYCHAMPS-B"), (unknown, none, 1))
+        self.assertEqual(cut("KXSB-28", None)[1:], ([], 0))   # nobody else's cutoff
+
+    def test_the_far_trial_rests_100_a_side_at_every_hour_and_depth(self):
+        fri = imm.ET.localize(datetime(2027, 1, 1)).astimezone(timezone.utc)
+        mm = IncentiveMarketMaker.__new__(IncentiveMarketMaker)
+        for s in imm.FAR_TRIAL_SERIES:
+            self.assertEqual(imm.SERIES_OVERRIDES[s],
+                             imm.SeriesOverride(safe_join=True, size_mult=5.0))
+            self.assertIn(s, imm.ALLOW_SERIES)
+            self.assertTrue(imm.is_daily_series(s))
+            self.assertFalse(imm.yield_size_eligible(s))
+            self.assertEqual(mm._market_size_mult(f"{s}-30-T1"), 1.0)
+            self.assertEqual(imm.event_cap_static(f"{s}-30"), 750.0)
+            with mock.patch.object(imm, "size_test_mult", return_value=1.0), \
+                    mock.patch.object(imm, "HOUR_SIZE_MULTS", {h: 3.0 for h in range(9)}), \
+                    mock.patch.object(imm, "SAT_SIZE_MULT", 1.5), \
+                    mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                    mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                    mock.patch.object(imm, "_hot_json", return_value={"families": {s: {"mult": 1.5}}}):
+                self.assertEqual(imm.size_step_mult(s), 1.0)
+                self.assertEqual(imm.applied_mention_mult(s), 5.0)
+                for h in range(48):                           # Friday and Saturday
+                    now = fri + timedelta(hours=h)
+                    self.assertEqual(imm.hour_scaled_levels(s, now), [(0, 100)], h)
+                    for back in (0, 1, 4, 12):                # ticks behind the touch
+                        self.assertEqual(imm.capped_ref_mult(50, 50 - back, "bid", 1.0, s, now), 1.0)
+                        self.assertEqual(imm.capped_ref_mult(50, 50 + back, "ask", 1.0, s, now), 1.0)
+        with mock.patch.object(imm, "LADDER_MODE", "atref"):      # the size-up everyone else has
+            self.assertGreater(imm.capped_ref_mult(50, 46, "bid", 1.0, "KXSB", fri), 1.0)
+
+    def test_the_far_trial_never_leads_and_has_one_budget(self):
+        for s in imm.FAR_TRIAL_SERIES:
+            t = f"{s}-30-T1"
+            self.assertEqual(imm.new_family_paths(t), ("far-dated trial",))
+            self.assertEqual(imm.pilot_halt_key(s), "FARTRIAL")
+            self.assertEqual(imm.pilot_budget_key(t), "FARTRIAL")
+            self.assertNotIn(s, imm.ASTEST_MLB_SERIES)
+        self.assertEqual(imm.pilot_halt_limit("FARTRIAL"), 100.0)
+        self.assertIn("FARTRIAL", imm.pilot_halt_keys())
+        self.assertIn("FARTRIAL", imm.TWK_NEW_ONLY_KEYS)
+        self.assertNotIn("FARTRIAL", {imm.pilot_halt_key(s) for s in imm.TESTSCORES_SERIES})
+        for k in ("FAR_TRIAL_ENABLE", "FAR_TRIAL_SERIES", "FAR_TRIAL_SIZE_MULT", "FAR_TRIAL_EVENT_CAP",
+                  "FAR_TRIAL_DAILY_LOSS", "FAR_TRIAL_STOP_DAYS", "FAR_TRIAL_STOPS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_the_far_trial_turned_off_puts_the_old_book_back(self):
+        # a fresh import on IMM_FAR_TRIAL=0, and on 1 with the launcher's nights list
+        import subprocess
+        import sys
+        code = ("import imm_test_sandbox; imm_test_sandbox.install(); import incentive_mm as m; "
+                "print(m.IncentiveMarketMaker._blocked('KXDASH-27MAYORDERS-T1'), "
+                "'KXDASH' in m.ASTEST_MLB_SERIES, 'KXNFLSTADIUM' in m.ALLOW_SERIES, "
+                "m.pilot_halt_key('KXNFLSTADIUM'), 'FARTRIAL' in m.pilot_halt_keys(), "
+                "'KXNFLSTADIUM' in m.SERIES_OVERRIDES)")
+        got = {}
+        for on in ("0", "1"):
+            env = dict(os.environ, IMM_FAR_TRIAL=on, IMM_ASTEST_MLB_SERIES="KXMLBNEXTTEAM,KXDASH",
+                       IMM_FAR_TRIAL_STOPS="KXDASH-27MAYORDERS=2099-01-01")
+            r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
+                               cwd=os.path.dirname(os.path.abspath(imm.__file__)), timeout=300)
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            got[on] = r.stdout.split()[-6:]
+        self.assertEqual(got["0"], ["True", "True", "False", "None", "False", "False"])
+        self.assertEqual(got["1"], ["False", "False", "True", "FARTRIAL", "True", "True"])
+
     def test_first_snow_and_coachella_join_the_weather_family(self):
         # Jack 2026-12-07: "quote" KXFIRSTSNOWCHI and KXRAINCOACHELLA (the family
         # watch's "a weather series no family takes"): safe-join (first snow by name since 12/09)
@@ -32966,7 +33092,7 @@ class TestNflAutoFamilies(unittest.TestCase):
                         "contract_url": "https://x/FOOTBALLENTITYSTAT.pdf"},
             "KXNFLLASTTOWIN": {"category": "Sports", "tags": ["Football"], "title": "Last to win",
                                "contract_url": "https://x/ENTITYOUTCOME.pdf"},
-            "KXNFLSTADIUM": {"category": "Sports", "tags": ["Football"], "title": "Stadium",
+            "KXNFLVENUE": {"category": "Sports", "tags": ["Football"], "title": "Stadium",
                              "contract_url": "https://x/SPORTSPROJECTS.pdf"},
             "KXNFLXAPPS": {"category": "Companies", "tags": [], "title": "App"}}
         rules = {"KXNFLTD-26OCT15SEADEN-SEAEWILSON23-3":
@@ -32979,7 +33105,7 @@ class TestNflAutoFamilies(unittest.TestCase):
                     return {"incentive_programs": [
                         {"market_ticker": "KXNFLTD-26OCT15SEADEN-SEAEWILSON23-3"},
                         {"market_ticker": "KXNFLLASTTOWIN-27-MIA"},
-                        {"market_ticker": "KXNFLSTADIUM-27MAR01TENNSTAD-Y"},
+                        {"market_ticker": "KXNFLVENUE-27MAR01TENNSTAD-Y"},
                         {"market_ticker": "KXNFLXAPPS-26NOV08-T5"}]}
                 if path.startswith("/series/"):
                     return {"series": meta.get(path[8:], {})}
@@ -32993,7 +33119,7 @@ class TestNflAutoFamilies(unittest.TestCase):
         with mock.patch.object(ieo, "nfl_auto_notify", lambda adds: sent.append(dict(adds))):
             enrolled, review = ieo.enroll_new_series(_Client(), dry=False)
         self.assertEqual(sorted(s for s, _w, _x in enrolled), ["KXNFLLASTTOWIN", "KXNFLTD"])
-        self.assertEqual(sorted(s for s, _w, _x in review), ["KXNFLSTADIUM", "KXNFLXAPPS"])
+        self.assertEqual(sorted(s for s, _w, _x in review), ["KXNFLVENUE", "KXNFLXAPPS"])
         self.assertEqual(sorted(sent[0]), ["KXNFLLASTTOWIN", "KXNFLTD"])
         with open(imm.nfl_auto_path(), encoding="utf-8") as f:
             ser = json.load(f)["series"]
@@ -56594,7 +56720,7 @@ class TestOpportunisticAsTestMlbNights(unittest.TestCase):
 
     def test_a_carried_positions_loss_does_not_stop_the_night(self):
         self.assertTrue(imm.TWK_HALT_NEW_ONLY)
-        self.assertEqual(imm.TWK_NEW_ONLY_KEYS, {self.KEY})
+        self.assertEqual(imm.TWK_NEW_ONLY_KEYS, {self.KEY, imm.FAR_TRIAL_HALT_KEY})
         for k in ("TWK_HALT_NEW_ONLY", "TWK_NEW_ONLY_KEYS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         quotes = TestOpportunisticAsTestBillboardVoteHub._quotes
