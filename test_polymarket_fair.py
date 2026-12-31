@@ -23,6 +23,8 @@ DSM, GUST, SNOW = "tc-temp-dsmhigh-2026-12-31-gte40lt41f", "windcli-wind-daily-k
 OVER = [f"tc-temp-nychigh-2026-12-31-{x}f" for x in ("lt43", "gte43lt44", "gte45lt46", "gte47lt48", "gte49lt50", "gte51")]
 
 ANN, BO, CY = (f"oscw-2027-03-14-{x}" for x in "abc")
+GOALS, POINTS = "aachc-nhl-plrgoals40-2027-04-10-artpan", "aachc-nhl-plrpts100-2027-04-10-artpan"
+OPENING, SEASON = "asscmlb-mlb-openingday-2027-08-31-mar31", "agpcmlb-mlb-seasongames-2027-12-31-gt1215"
 
 
 def pair(ticker="KXOSCARACTO-27-A", **kw):
@@ -87,6 +89,9 @@ class TestSlugs(unittest.TestCase):
             ("raincli-rain-daily-2026-12-31-ksea", "KXRAIN-26DEC31", "ticker", "SEA"),
             ("raincli-rain-daily-2026-12-31-kdfw", "KXRAIN-26DEC31", "ticker", "DAL"),
             ("raincli-rain-daily-2026-12-31-kord", "KXRAIN-26DEC31", "ticker", "KORD"),       # its pool counts it
+            (GOALS, "KXNHLSEASONGOALS-27C40", "name", None),
+            (OPENING, "KXMLBOPENINGDAY-27", "ticker", "27APR01"),
+            (SEASON, "KXMLBSEASONGAMES-27", "strike", 1215.0),
             # no such bet on Kalshi: the airport, what, and the first and last number that wins
             (DSM, "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", 40, 41)),
             ("tc-temp-dsmhigh-2026-12-31-lt40f", "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", None, 39)),
@@ -107,7 +112,7 @@ class TestSlugs(unittest.TestCase):
                      "tc-temp-nychigh-2026-12-29-gt40", "tc-temp-nychigh-2026-12-29-f", "tc-temp-nychigh-2026-02-30-gte40f",
                      "tc-temp-dsmlow-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-kjfk-2026-12-31-gte30",
                      "windcli-wind-daily-klga-2026-12-31-30", "snowcli-snow-daily-2026-12-31-kden", "snowcli-snow-newyearseve-knyc",
-                     "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
+                     "pvwc-uspp-nh-2028-01-22-dem-jonoss", "aachc-nhl-plrassists60-2027-04-10-conmcd", "tec-mlb-nlds-sd-mil-2026-10-09-w-sd"):
             self.assertIsNone(pf.covers(slug), slug)
         self.assertEqual(pf.covers(SKI), "ski")
 
@@ -118,6 +123,7 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual(pf.family("pvwc-usp-tx-2028-11-07-dem"), "states")
         self.assertEqual(pf.family("pvwc-uspp-sc-2028-01-22-dem-jonoss"), "elections")
         self.assertEqual({pf.family(s) for s in (NYC, RAIN, DSM, GUST, SNOW)}, {"weather"})
+        self.assertEqual({pf.family(s) for s in (GOALS, POINTS, OPENING, SEASON)}, {"sports"})
         self.assertEqual(pf.family("cbbc-duke-unc"), "other")
 
     def test_names(self):
@@ -143,12 +149,17 @@ class TestSlugs(unittest.TestCase):
         some = (NYC, RAIN, DSM, GUST, SNOW)
         self.assertEqual([pf.groups(s) for s in some], [["weather:2026-12-31"]] * 5)
         self.assertEqual([pf.size_kind(s) for s in some], [pf.size_kind("cbbc-duke-unc")] * 5)
+        # a player's season is one bet, so is the end of baseball's lockout
+        self.assertEqual([pf.groups(s, "Artemi Panarin") for s in (GOALS, POINTS)], [["person:artemi panarin"]] * 2)
+        self.assertEqual([pf.groups(s, "April 1") for s in (OPENING, SEASON)], [["release:mlb-2027"]] * 2)
 
     def test_events_and_directions(self):
         self.assertEqual(pf.event_of(SKI), "skistc-vail-2027-01-15")
         self.assertEqual(pf.event_of("pvwc-usp-tx-2028-11-07-rep"), "KXPRESSTATE-TX-28")
         self.assertEqual(pf.event_of("cbbc-duke-unc"), "cbbc-duke-unc")
         self.assertEqual((pf.event_of(NYC), pf.event_of(RAIN)), ("KXHIGHNY-26DEC31", "KXRAIN-26DEC31-SEA"))
+        self.assertEqual([pf.event_of(s) for s in (GOALS, POINTS, OPENING)], ["nhl-2027-artpan"] * 2 + ["KXMLBOPENINGDAY-27"])
+        self.assertEqual({pf.exclusive(s) for s in (GOALS, POINTS, OPENING, SEASON)}, {False})        # one can win with another
         self.assertEqual([pf.exclusive(s) for s in (SKI, "cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct",
                                                     "rdc-usfed-fomc-2027-01-27-cut50", "ewc-usp-2028-11-07-jdvan",
                                                     "pvwc-usp-tx-2028-11-07-dem", NYC)], [False, False, True, True, True, True])
@@ -172,6 +183,12 @@ class TestClock(unittest.TestCase):
         self.assertIsNone(pf.standing_aside(slug, datetime(2027, 4, 4, 15, tzinfo=timezone.utc)))
         self.assertIn("this week", pf.standing_aside(slug, datetime(2027, 4, 5, 15, tzinfo=timezone.utc)))
         self.assertIsNone(pf.standing_aside("enwc-uspres-nom-dem-2028-jonoss", MON))       # no date in it
+
+    def test_a_season_bet_leaves_on_its_last_day(self):
+        at = lambda *a: pf.standing_aside(OPENING, datetime(*a, tzinfo=pf.ET))      # noqa: E731
+        self.assertIsNone(at(2027, 3, 30, 23, 59))
+        self.assertIn("today", at(2027, 3, 31, 0, 1))
+        self.assertEqual(at(2027, 1, 7, 4), pf.CLOSED)
 
     def test_kalshis_closure_stops_twins_only(self):
         thu = datetime(2026, 12, 31, 9, 0, tzinfo=timezone.utc)         # Thursday 04:00 ET
@@ -1199,6 +1216,110 @@ class TestOwnPrice(_Book):
             os.remove(self.book.kalshi_off_file)
             self.book.tick()
             self.assertEqual(self.book.get(self.RUBIO, now).source, "book")
+
+    # season-long sport: Kalshi's price, Polymarket's own where Kalshi has none, nothing during a game
+    def season(self):
+        """Two players' 40 goals, a season that is on whenever this runs, and a scoreboard without a game."""
+        last = (datetime.now(pf.ET) + timedelta(days=60)).date()
+        self.panarin, self.kemp = (f"aachc-nhl-plrgoals40-{last}-{x}" for x in ("artpan", "adrkem"))
+        self.event = f"KXNHLSEASONGOALS-{last:%y}C40"
+        self.games_on = []
+        self.book.games = pf.ps.Games(get=lambda url: {"events": self.games_on}, log=self.logs.append)
+        self.book.set_markets({self.panarin: "Artemi Panarin", self.kemp: "Adrian Kempe"})
+        self.markets[:] = [kalshi(f"{self.event}-PAN", 0.40, 0.42, yes_sub_title="Artemi Panarin")]
+
+    def scoreboard(self, minutes, *games):
+        self.games_on[:] = games
+        self.book.games.read("NHL", self.t0 + minutes * 60)
+
+    def game(self, minutes, state="pre"):
+        return {"id": "1", "date": self.at(minutes).isoformat(), "status": {"type": {"state": state}}}
+
+    def read_kalshi(self, minutes):
+        with mock.patch.object(pf.time, "time", return_value=self.t0 + minutes * 60), mock.patch.object(self.book, "_aside", return_value=None):
+            self.book.refresh_twins()
+
+    def test_a_season_goes_by_kalshi_and_by_its_own_price_where_kalshi_lacks_it(self):
+        self.season()
+        self.scoreboard(0)
+        self.read_kalshi(0)
+        for m in (0, 30):
+            self.book.saw(self.kemp, [(2000, 90.0)], [(2300, 90.0)], self.t0 + m * 60)
+        self.read_kalshi(30)
+        f, g = self.book.get(self.panarin, self.at(30)), self.book.get(self.kemp, self.at(30))
+        self.assertEqual((f.source, round(f.p, 4), f.ticker), ("twin", 0.41, f"{self.event}-PAN"))
+        self.assertEqual((g.source, round(g.p, 4), g.max_bid, g.min_ask, g.event), ("book", 0.215, None, None, pf.event_of(self.kemp)))
+        self.assertEqual([self.book.follows(s, self.at(30)) for s in (self.panarin, self.kemp)], [False, True])
+
+    def test_a_wide_kalshi_book_on_a_season_is_a_limit(self):
+        self.season()
+        self.scoreboard(0)
+        self.markets[:] = [kalshi(f"{self.event}-PAN", 0.36, 0.45, yes_sub_title="Artemi Panarin")]
+        for m in (0, 30):
+            self.saw(self.panarin, m)
+            self.read_kalshi(m)
+        f = self.book.get(self.panarin, self.at(30))
+        self.assertEqual((f.source, round(f.p, 4), f.max_bid, f.min_ask, f.ticker), ("book", 0.415, 0.45, 0.36, f"{self.event}-PAN"))
+
+    def test_nothing_of_a_league_during_its_games(self):
+        self.season()
+        self.assertEqual(self.book.why(self.panarin, self.at()), "no NHL scoreboard to go by")
+        self.scoreboard(0, self.game(10))
+        self.read_kalshi(9)
+        self.assertIsNotNone(self.book.get(self.panarin, self.at(9)))
+        for slug in (self.panarin, self.kemp):
+            self.assertEqual((self.book.get(slug, self.at(10)), self.book.why(slug, self.at(10)), self.book.follows(slug, self.at(10))),
+                             (None, "NHL games are on", False), slug)
+        self.assertIsNone(self.book.lately(self.panarin, self.at(10)))                    # not even ranked
+        self.assertIsNone(self.book._aside(SEASON, "twin", self.at(10)))                  # no game moves it
+
+    def test_kalshi_is_not_read_for_a_league_that_plays(self):
+        self.season()
+        now = time.time()
+        self.games_on[:] = [{"id": "1", "date": datetime.fromtimestamp(now, timezone.utc).isoformat(), "status": {"type": {"state": "in"}}}]
+        self.book.games.read("NHL", now)
+        self.assertEqual(self.book._to_read([self.panarin, self.DEM]), [self.DEM])
+        self.games_on[:] = []
+        self.book.games.read("NHL", now)
+        self.assertEqual(self.book._to_read([self.panarin, self.DEM]), [self.panarin, self.DEM])
+
+    def test_a_league_that_comes_back_is_ranked_again_once_kalshi_is_read(self):
+        self.season()
+        now = time.time()
+        none, one = {"NHL": (now, [])}, {"NHL": (now, [("1", now - 60, "in")])}
+        with mock.patch.object(self.book.games, "tick") as reads:
+            for boards, said, ranked in (({}, "no NHL scoreboard to go by", 0), (none, "no game on", 1), (none, "no game on", 1),
+                                         (one, "NHL games are on", 1), (none, "no game on", 2)):
+                self.book.games.boards = boards
+                before = self.book.changes
+                self.book._tick_games(now)
+                self.assertEqual((self.book.changes, self.logs[-1]), (before, "NHL: " + said))
+                self.book.refresh_twins()
+                self.assertEqual((self.book.changes, self.book.get(self.panarin) is not None), (ranked, said == "no game on"))
+            self.assertEqual(reads.call_args[0][0], {"NHL"})
+            self.book.set_markets({self.SHIP: ""})
+            self.book._tick_games(now)
+            self.assertEqual(reads.call_args[0][0], set())                                # nobody asks for its games
+
+    def test_the_switch_is_for_sport_too(self):
+        self.season()
+        self.scoreboard(0)
+        self.read_kalshi(0)
+        self.book.kalshi_off = True
+        self.assertEqual(self.book.why(self.panarin, self.at()), "kinds quoted because Kalshi's bot does are switched off")
+        with mock.patch.object(self.book.games, "tick") as reads:
+            self.book._tick_games(self.t0)
+        self.assertEqual(reads.call_args[0][0], set())
+
+    def test_the_next_run_knows_the_games(self):
+        self.season()
+        self.scoreboard(0, self.game(10))
+        again = pf.FairBook(self.root, self.logs.append, kalshi=self.book._kalshi, spawn=None)
+        again.load(json.loads(json.dumps(self.book.dump())))
+        self.assertEqual(again.games.boards, self.book.games.boards)
+        was = {k: v for k, v in self.book.dump().items() if k != "games"}                 # a file from before them
+        again.load(json.loads(json.dumps(was)))
+        self.assertEqual(again.games.boards, {})
 
     def test_the_next_run_has_the_same_price(self):
         self.book.set_markets({self.SHIP: ""})

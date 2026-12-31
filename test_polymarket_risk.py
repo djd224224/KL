@@ -182,6 +182,8 @@ class TestOtherHolds(_Base):
         self.assertEqual((self.out(VAIL, midnight - 1), self.out(VAIL, midnight + 1)), ({"bid"}, set()))
         self.r.on_family_loss("ski", T)
         self.assertEqual((self.out(KILL), self.out(CPI)), ({"bid", "ask"}, set()))
+        self.r.on_family_loss("sports", T)
+        self.assertEqual(self.out("agpcmlb-mlb-seasongames-2027-12-31-gt1215"), {"bid", "ask"})
 
     def test_baited(self):
         self.assertTrue(pr.baited(50, 0, 3.0, 50, 10))

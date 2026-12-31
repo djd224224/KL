@@ -254,6 +254,7 @@ class Config:
     # Sports futures in daily pools reprice with every game, and the bot can't
     # see the schedule: live 10/4 it got picked off on an MLB series market
     # (bid 0.38, mark 0.315 21s later) while that series' game was in play.
+    # The fair test does see it for the ones in polymarket_sports.py: those are in.
     daily_exclude_categories: Tuple[str, ...] = ("SPR",)
     status_root: str = os.path.join(HERE, "run-logs", "polymarket-imm")
     # The fair test (2026-12-28). The defaults are the October bot's behavior.
@@ -704,7 +705,8 @@ def build_universe(programs: List[dict], cfg: Config, now: datetime,
             pid = tp.get("programId") or ""
             if (tp.get("programType") != "liquidityProgram" or tp.get("status") != "active"
                     or not (period in cfg.periods or (day_of and period == "day_of" and day_of.search(pid)))
-                    or (period in ("daily_event", "daily") and cat in cfg.daily_exclude_categories)
+                    or (period in ("daily_event", "daily") and cat in cfg.daily_exclude_categories
+                        and not (cfg.fair_gate and pf.covers(slug)))
                     or (inc and not inc.search(pid)) or (exc and exc.search(pid))):
                 continue
             win = period_window(period, tp, ev_start, now)
@@ -1352,8 +1354,9 @@ class PolymarketIMM:
                 nonlocal sports
                 if pb.listed(p):
                     board.append(p)
-                sports += (p.get("category") or "").upper() == "SPR" and p.get("instrumentState") not in pb.GONE
-                return bool(pf.covers(p.get("marketSlug") or "")) or mm.wanted(p)
+                ours = bool(pf.covers(p.get("marketSlug") or ""))
+                sports += (p.get("category") or "").upper() == "SPR" and p.get("instrumentState") not in pb.GONE and not ours
+                return ours or mm.wanted(p)
             self._programs = self.client.incentives(keep=keep)
             self._programs_ts = time.time()
             self.fairs.board(board, sports)
@@ -1382,6 +1385,9 @@ class PolymarketIMM:
         return fresh
 
     def pool_key(self, slug: str) -> str:
+        """The markets that split a pool: those with one question; in sport that is the player."""
+        if pf.family(slug) == "sports":
+            return event_key(slug)
         info = self.info_cache.get(slug)
         return (info.question if info else "") or pf.siblings().get(slug) or event_key(slug)
 

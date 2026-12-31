@@ -203,7 +203,18 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - Kalshi's price is not the fair for them: its film strikes sit a point away ("above 75", here "75 or more") and its run list has another end date (7 November 2028). They go by Polymarket's own price, below.
 - Person caps count a politician across events, release caps a company's report (`polymarket_fair.groups`).
 - *Tested*, this code on 17 hours of saved books (12/30 to 12/31, one night), 50 a side: $3.50 of modelled pay, 15 fills, up $1.60 on them at the last price. Too little to judge the kinds by.
-- **To turn these kinds off** and keep the rest: an empty file `kalshi_kinds_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
+- **Season-long sport** (`polymarket_sports.py`), all other sport stays out:
+
+  | Quoted | Kalshi's series | The fair | When |
+  |---|---|---|---|
+  | An NHL player's goals and points (`aachc-nhl-plrgoals`, `-plrpts`) | KXNHLSEASONGOALS, KXNHLSEASONPPTS | Kalshi's middle, matched by name | not while an NHL game is on, nor for 15 minutes after one ends |
+  | The day the 2027 baseball season opens (`asscmlb-mlb-openingday-`) | KXMLBOPENINGDAY ("before" the day after) | Kalshi's middle, matched by date | the same, by MLB games |
+  | Its number of games (`agpcmlb-mlb-seasongames-`) | KXMLBSEASONGAMES | Kalshi's middle, matched by number | any hour: Kalshi's bot has no game rule for it either |
+
+  - A bet Kalshi's event lacks (120 points, some players, the ends of months) goes by Polymarket's own price, below. So does one whose Kalshi book is wide or thin, inside that book.
+  - Whether a game is on comes from ESPN's scoreboard, the Kalshi bot's rule (`espn_live_verdict`): from its listed start until 15 minutes after it is first seen over. Without a scoreboard read in the last 50 minutes nothing of that league is quoted.
+  - Pools are split over all strikes and players of an event, not over those with one question: in sport the question is the player's name.
+- **To turn these kinds off**, sport too, and keep the rest: an empty file `kalshi_kinds_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
 
 What stays out has its rule in `polymarket_board.OUT`, and the page shows it: one person, company or office decides and Kalshi's bot leaves it alone too (a CEO out, other AI releases, guidance, spending and launches, a private company's books, pandemic), a price that moves by the second (coins, metals, oil and gas), or a kind that is off on Kalshi (gas and diesel, AI rankings, impeachment). A new kind of market is never taken by itself: it needs a line in `polymarket_own.py`.
 

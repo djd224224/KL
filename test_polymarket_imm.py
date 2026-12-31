@@ -166,6 +166,13 @@ class TestUniverse(unittest.TestCase):
         u = pm.build_universe(progs, cfg(daily_exclude_categories=()), self.NOW)
         self.assertEqual(len(u), 2)
 
+    def test_the_fair_test_has_the_season_long_sport_kalshis_bot_quotes(self):
+        season = self.prog("agpcmlb-mlb-seasongames-2027-12-31-gt1215")
+        season["category"] = spr = "SPR"
+        game = {**self.prog("tec-mlb-nlds-sd-mil-2026-10-09-w-sd"), "category": spr}
+        self.assertEqual(set(pm.build_universe([season, game], cfg(fair_gate=True), self.NOW)), {season["marketSlug"]})
+        self.assertEqual(pm.build_universe([season, game], cfg(), self.NOW), {})
+
     def test_live_excluded_and_window_filter(self):
         ev = (self.NOW + timedelta(hours=1)).isoformat()
         past = (self.NOW - timedelta(hours=1)).isoformat()
@@ -756,6 +763,18 @@ class TestFairRun(unittest.TestCase):
         bot.cycle()
         self.assertEqual(self.f.listed, ([DEM, kpi], 1))
         self.assertEqual((list(bot.selected), set(self.x.reads)), ([DEM], {DEM}))     # listing one does not read or quote it
+
+    def test_a_season_is_quoted_and_its_pool_split_over_the_event(self):
+        """In sport the question is the player's name, so it does not say who shares a pool."""
+        goals = [f"aachc-nhl-plrgoals40-2099-04-10-{x}" for x in ("artpan", "adrkem", "conmcd")]
+        points = "aachc-nhl-plrpts100-2099-04-10-artpan"
+        bot = self.bot([*goals, points, "tec-nhl-cup-2099-06-30-fla"], dict.fromkeys(goals, 0.41), question={s: s for s in goals})
+        for r in self.x.rows:
+            r["category"] = "SPR"
+        bot.cycle()
+        self.assertEqual(set(bot.selected), set(goals))
+        self.assertEqual({s: c.slices[0].group_n for s, c in bot.universe.items()}, {**dict.fromkeys(goals, 3), points: 1})
+        self.assertEqual(self.f.listed[1], 1)                       # the cup alone is left out
 
     def test_the_pool_is_split_over_the_markets_sharing_a_question(self):
         slugs = [FED + x for x in ("cut25", "cut50", "nochng")]
