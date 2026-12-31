@@ -843,18 +843,36 @@ class TestShardCash(unittest.TestCase):
         self.run_check(hours=5 / 60)
         self.assertEqual(self.sent[-1][0], "Kalshi shard 2 out of cash: $0.00")
 
-    def test_shard_zero_floor_is_1000_and_names_a_donor(self):
+    def test_shard_zero_floor_is_5000_and_names_a_donor(self):
+        """Jack 2026-12-31: "Yes", to $1,000 -> $5,000 on the main shard."""
         self.cash[3] = 1000.0
+        self.cash[0] = 5000.0                         # at the floor is not under it
         self.run_check()
-        self.cash[0] = 900.0
+        self.assertEqual(self.sent, [])
+        self.cash[0] = 4999.0
         self.run_check(hours=5 / 60)
         subj, body = self.sent[-1]
-        self.assertEqual(subj, "Kalshi shard 0 low on cash: $900.00 (floor $1,000)")
+        self.assertEqual(subj, "Kalshi shard 0 low on cash: $4,999.00 (floor $5,000)")
         self.assertIn("deposit to the account", body)
         self.assertIn("'source_exchange_shard': 3, 'destination_exchange_shard': 0", body)
-        self.cash[0] = 1300.0                         # >= 1.25 x $1,000
+        self.assertIn("back over $6,250", body)
+        self.cash[0] = 6200.0                         # over the floor, not yet clear of it
         self.run_check(hours=5 / 60)
-        self.assertEqual(self.sent[-1][0], "Kalshi shard 0 cash OK again: $1,300.00")
+        self.assertEqual(self.sent[-1][0], subj)
+        self.cash[0] = 6250.0                         # >= 1.25 x $5,000
+        self.run_check(hours=5 / 60)
+        self.assertEqual(self.sent[-1][0], "Kalshi shard 0 cash OK again: $6,250.00")
+
+    def test_the_mirror_keeps_its_own_floor_and_the_environment_wins(self):
+        """The mirror's account was planned with about $5k on shard 0, so the
+        main account's $5,000 would alert on it from its first day."""
+        env = {k: v for k, v in os.environ.items() if k != "IMM_SHARD_CASH_FLOORS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(ha.shard_floors(), {0: 5000.0})
+            with mock.patch.object(ha, "INSTANCE", "b"):
+                self.assertEqual(ha.shard_floors(), {0: 1000.0})
+        with mock.patch.dict(os.environ, {"IMM_SHARD_CASH_FLOORS": "0:2000,3:200"}):
+            self.assertEqual(ha.shard_floors(), {0: 2000.0, 3: 200.0})
 
     def test_a_retired_shard_stays_quiet_and_its_open_alert_closes_without_an_email(self):
         """Jack 2026-12-06 on shard 1 (combos, $0 since 11/14): "its retired."
