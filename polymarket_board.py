@@ -56,8 +56,8 @@ CATEGORIES = {"CUL": "Culture, other", "CLI": "Climate, other", "CRY": "Crypto, 
 _FAST = "its price moves by the second"
 OUT = {"kpic": "company numbers: not approved", "apdc": "one person knows first", "aaagaspc": "gas and diesel: decided against",
        **dict.fromkeys(("cpc", "cpceth", "cpcsol", "cpcxrp", "cpagsp", "cpausp", "cpngf", "cpwtif"), _FAST),
-       "tc": "no Kalshi market for that city", "windcli": "Kalshi has no market on a day's gusts",
-       "raincli": "not a day's rain", "snowcli": "Kalshi counts a trace of snow, Polymarket from 0.1 inch"}
+       "tc": "no price source for that city", "windcli": "no price source for that airport",
+       "raincli": "not a day's rain", "snowcli": "not a day's snow at an airport we model"}
 
 
 def listed(p: dict) -> bool:
@@ -242,7 +242,7 @@ def page(root: str, st: dict, picked: dict, now: float) -> dict:
         source = pf.covers(slug)
         if source and not m["why"]:
             return f"we have a price, but no quote worth {PAYS * 100:.0f}c a day fits it"
-        return "snowfall model: " + m["why"] if source == "ski" else m["why"] or "no match on Kalshi"
+        return {"ski": "snowfall model: ", "noaa": "forecast model: "}.get(source, "") + m["why"] or "no match on Kalshi"
     events: Dict[Tuple[str, str], dict] = {}
     for slug, m in markets.items():
         k = kind(slug, m["cat"])

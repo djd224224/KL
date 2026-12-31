@@ -16,7 +16,7 @@ The runs so far:
   opinion of its own. The credits came in well under the model, and the fills cost about as
   much as they paid. It ended without a clean stop: its last status still listed resting orders.
 - **The fair test (paper 2026-12-28/29, live from 2026-12-29).** Quotes only where something
-  outside Polymarket is watching the market: Kalshi's book, or the weather. See "The fair
+  outside Polymarket is watching the market: Kalshi's book, or a weather forecast. See "The fair
   test" and "Live" below.
 
 | File | What |
@@ -24,6 +24,7 @@ The runs so far:
 | `polymarket_us_client.py` | Signed REST client (Ed25519). Reads go to the signed host: the public gateway is Cloudflare-throttled (429 after ~5 requests). |
 | `polymarket_imm.py` | The bot: universe, scoring, selection, quoting, paper fills, risk, logs. |
 | `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
+| `polymarket_noaa.py` | Values for the daily weather Kalshi lists no same bet on (Des Moines, gusts, snow), from NOAA's hourly forecast. |
 | `polymarket_match.py` | Finds new events by itself: which Polymarket reward markets ask a question Kalshi lists too. |
 | `polymarket_board.py` | For the page: the reward markets the bot does not quote and why, the new ones and the coming ones. Places nothing. |
 | `polymarket_risk.py` | Kalshi's risk controls for the fair test: what a fill, a sweep, the tape or a loss stops, and for how long. |
@@ -32,7 +33,7 @@ The runs so far:
 | `polymarket_watch.py` | Every 5 minutes: one email when the live bot stops, hits a stop, passes a limit, or a stream is down 30 minutes. |
 | `polymarket_daily.py` | One email a day at 7:15am ET on how the live bot did yesterday. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
-| `test_polymarket_{imm,fair,match,board,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
+| `test_polymarket_{imm,fair,noaa,match,board,risk,live,feed,watch,daily,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
 | `restart_polymarket.ps1` | One restart of the live bot with its orders left resting. Says how long nobody watched them. |
@@ -152,10 +153,23 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - **Kalshi's price on ski** (added 2026-12-29). Where Kalshi asks the same resort for the same or an easier amount, its price is a limit on ours: a Polymarket bid never above what Kalshi's sellers ask for a snowfall at least as easy, an ask never below what its buyers bid for one at least as hard, with 10+ contracts there. It covers 6 of 17 resorts and the bot will not rank ski before it has read them.
 - **daily weather** (Jack 2026-12-30: "Quote daily weather too"): the day's highest or lowest temperature (`tc-temp-<city><high|low>-<date>-gte42lt43f` against `KXHIGH...` / `KXLOWT...`, 9 cities' highs and 3 cities' lows) and whether it rains (`raincli-rain-daily-<date>-<station>` against `KXRAIN`, 8 cities). Its pools pay only in the 6 hours before the day begins: 18:00 to midnight ET for New York, Miami, Philadelphia, Atlanta and all rain, an hour later for Chicago and Austin, three for Los Angeles, San Francisco and Seattle. It is quoted then and at no other time; a ranking runs when a window opens and when it ends, and everything is out when the day begins.
   - *The same bet, checked:* Polymarket pays on the weather service's daily climate report, Kalshi on The Weather Company's number for the same station. From 11/01 to 12/30 Kalshi's number was the report's on 528 of 528 city-days for temperature, and on 345 of 345 for rain (0.01 inch or more, a trace is no on both).
-  - *Left out:* a strike Kalshi does not have (its ranges often start one degree off), Des Moines (no Kalshi market), snow (Kalshi counts a trace, Polymarket starts at 0.1 inch) and wind (Kalshi asks for a week's sustained wind, Polymarket for a day's peak gust).
+  - *What Kalshi has no same bet for* (Jack 2026-12-30: "Build fairs for all of them") has a fair of our own. Each was scored on days it had not seen, by its mean squared miss x 10,000 a market (less is better):
+
+    | | Fair | Its score | To compare |
+    |---|---|---|---|
+    | A temperature range one degree off Kalshi's | a line through the six books of Kalshi's event (`_curve_fair`), 3c band | 940 (391 events, 11/01 to 12/29, 21:00 ET) | 926 = Kalshi's prices at its own ranges |
+    | Snow, 0.1 inch or more (`snowcli-snow-daily-`, 13 airports) | NOAA's hourly blend (`polymarket_noaa.py`), 4c band | 346 to 365 (2,155 airport-days since 10/2025) | 830 = the usual for the season |
+    | Peak gust (`windcli-wind-daily-`, LaGuardia, Midway, Seattle) | the same | 957 to 964 (808 days) | 1,351 |
+    | Des Moines's high | the same | 1,317 to 1,350 (270 days) | 2,092; on Kalshi's cities a model like it scored 1,206 and Kalshi's books 944 |
+
+    Des Moines is the weakest: ranges it called under 5% came true 9% of the time.
+  - *The line* needs all six books of the event 5c wide or less, levels under 10 contracts not counted, and middles that add up to 1 give or take 0.10. From 6c on it did worse than Kalshi's own prices. It is read with the order books of all six at every pass, and Kalshi's stream watches all six.
+  - *NOAA's child* (`polymarket_fair.py noaa`) runs every 20 minutes in the hours something pays, reads the newest run (40 to 80 minutes old when it is posted) at a few kB a station, and takes seconds. A fair older than 50 minutes is no fair, and a run older than 6 hours is no source. A snow bid never goes over what Kalshi sells a trace of snow for at that airport. Its files in the run's `fair\` folder: `noaa_in.json`, `noaa.json`, `noaa_places.json` (where each station stood in the file), `noaa.log`.
+  - **To turn these four off** and keep the bets Kalshi lists too: an empty file `weather_models_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
+  - *Left out:* rain in a city without a Kalshi market, rain and snow over more than one day, and airports without a model.
   - *Its limits:* 50 a side, no overnight size-up, 61 minutes out on the side of a fill, one dollar cap over the whole evening (`weather` in `group_caps`), each city's rain an event of its own.
   - `est_day` in `status.json` is what the evening's 6 hours pay, not 24 hours at that pace.
-  - **To turn it off:** an empty file `weather_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
+  - **To turn all daily weather off:** an empty file `weather_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 
 **New events, by themselves** (Jack 2026-12-30: "Add new events automatically that fit our quoting"; `polymarket_match.py`). The twins above are rules written by hand for one kind of event each. For every other reward market a child process (`polymarket_fair.py match`) looks every 2 hours, or 30 minutes after a new market shows up, whether Kalshi lists the same question. What fits is quoted at the next ranking, with the same sizes, 3c band, dollar caps and stops as the rest. All of this has to hold:
@@ -172,7 +186,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 - To keep one event out: the start its slugs share, in `market_stop.json` in the same folder (`{"tickers": {"oscw-2027-03-14-actor": {"until": "2027-03-15T00:00:00Z", "why": "..."}}}`; without an `until` it does nothing).
 
 **What the fair does:**
-- The book's middle must sit within 4c (ski) or 3c (twin) of the fair, or nobody quotes it.
+- The book's middle must sit within 4c (ski, NOAA) or 3c (twin) of the fair, or nobody quotes it.
 - A bid never sits above the fair and an ask never below it, state winners excepted (1c, above). A side may step one tick back to respect that; further back, it is left out.
 - October's last-trade anchor is off: the fair is the better outside opinion.
 

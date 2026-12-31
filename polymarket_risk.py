@@ -316,9 +316,10 @@ class Stops:
                 return "stopped by hand"
         if not ticker:
             return ""
-        e = self.tickers.get(now).get(ticker)
-        if e is not None and ends_at(e, None) > now:
-            return "stopped by hand on Kalshi"
+        for t in ticker.split(","):              # a fair off a whole event's books names them all
+            e = self.tickers.get(now).get(t)
+            if e is not None and ends_at(e, None) > now:
+                return "stopped by hand on Kalshi"
         event = pf.event_of(slug)
         for f, key in [(f, event.split("-")[0]) for f in self.series] + [(self.events, event)]:
             e = f.get(now).get(key)

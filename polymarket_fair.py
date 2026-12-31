@@ -15,10 +15,16 @@ Polymarket is watching it:
         never prices anything: a move there only brings the next pass forward
         (polymarket_feed.KalshiStream). Which markets are the same is written by hand below for the
         events of 2026-12-28; for every later one polymarket_match.py finds it, in a child
-        process (`polymarket_fair.py match`), and `use_pairs` takes its answer in.
+        process (`polymarket_fair.py match`), and `use_pairs` takes its answer in. Where Kalshi
+        cuts a day's temperature at other degrees, the fair is read off a line through the books
+        of its whole event (`_curve_fair`).
+  noaa  daily weather Kalshi lists no same bet on: Des Moines's high, the day's strongest gust, and
+        whether a day brings 0.1 inch of snow. polymarket_noaa.py's models of NOAA's hourly
+        forecast, in a child process, `polymarket_fair.py noaa`.
 
 Kalshi's books for six of the ski resorts are too wide for a fair, but we never bid more
-than Kalshi sells the same snow for, nor ask less than it buys it for (`snow_limits`).
+than Kalshi sells the same snow for, nor ask less than it buys it for (`snow_limits`). A
+day's snow gets no bid over Kalshi's ask on a trace of it (`snow_day_limits`).
 
 No fair, no quote. A fair also goes away on a clock: `standing_aside` (a data release from
 midnight ET of its day, a ski date's last days, an election's last week, a weather day that
@@ -40,6 +46,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+from statistics import NormalDist
 from typing import Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -71,6 +78,13 @@ JUMP = 0.03              # a Kalshi middle that moved this far from one read to 
 JUMP_S = 80.0            # ... or within this long, however many reads that is ...
 JUMP_PAUSE_S = 300.0     # ... leaves its event without a fair this long: news is still landing
 WEATHER_H = 7.0          # daily weather is priced from this long before its day: it pays for the last six
+CURVE_MAX_SPREAD = 0.05  # every book of a Kalshi event has to be this tight for a line through them:
+CURVE_SUM = 0.10         # ... from 6 cents on it was worse than Kalshi's own prices (11/01-12/29)
+CURVE_SD = 2.6           # degrees; how fast the line runs out beyond Kalshi's outermost strikes
+NOAA_BAND = 0.04
+NOAA_S = 20 * 60.0       # the noaa child starts this often; NOAA runs its model every hour
+NOAA_KILL_S = 10 * 60.0
+NOAA_MAX_AGE_S = 50 * 60.0
 ELECTION_LAST_DAYS = 6   # an election market leaves this many days before its vote, as on Kalshi
 LIMIT_S = 5 * 60.0       # Kalshi's snowfall books are read this often ...
 LIMIT_MAX_AGE_S = 15 * 60.0        # ... and hold our ski quotes back this long
@@ -88,13 +102,14 @@ TICKERS_A_READ = 100     # Kalshi markets in one read, for the pairs
 class Fair:
     p: float             # P(YES), dollars
     band: float          # how far the book's middle may sit from p
-    source: str          # "ski" | "twin"
+    source: str          # "ski" | "twin" | "noaa"
     event: str           # the resort-date, or Kalshi's event
     ts: float            # when the source read it
     slack: float = 0.0   # how far past p a side may sit: a bid above it, an ask below it
-    ticker: str = ""     # Kalshi's market ("" = none)
+    ticker: str = ""     # Kalshi's market ("" = none; all of its event's, comma by comma, with `mids`)
     max_bid: Optional[float] = None    # Kalshi sells the same thing here: never bid more
     min_ask: Optional[float] = None    # Kalshi buys it here: never ask less
+    mids: tuple = ()     # the middles of `ticker`'s books, when p is off the line through them
 
     def edge(self, side: str) -> float:
         """The furthest this side may sit, dollars."""
@@ -134,7 +149,7 @@ _GDP_RE = re.compile(r"^gdpc-us-saa-q[1-4]-(\d{4})-(\d\d)-(\d\d)-gt(.+)$")
 _US_DATA_RE = re.compile(r"^(rdc-usfed|cpic-us|gdpc-us|nfpc-us|urc-us)")      # with those found by polymarket_match.py
 # Daily temperature: city and high/low -> Kalshi's series, and the hours its standard time is behind
 # UTC. Kalshi's number was the NWS daily report's, which Polymarket pays on, on 528 of 528 city-days
-# (11/01-12/30). Des Moines has no market there; daily wind and snow ask another question.
+# (11/01-12/30).
 _TEMP_RE = re.compile(r"^tc-temp-([a-z]+)-(\d{4}-\d\d-\d\d)-(?:gte(\d+))?(?:lt(\d+))?f$")
 _TEMPS = {"nychigh": ("KXHIGHNY", 5), "phlhigh": ("KXHIGHPHIL", 5), "atlhigh": ("KXHIGHTATL", 5),
           "miahigh": ("KXHIGHMIA", 5), "mdwhigh": ("KXHIGHCHI", 6), "aushigh": ("KXHIGHAUS", 6),
@@ -145,14 +160,21 @@ _TEMPS = {"nychigh": ("KXHIGHNY", 5), "phlhigh": ("KXHIGHPHIL", 5), "atlhigh": (
 _RAIN_RE = re.compile(r"^raincli-rain-daily-(\d{4}-\d\d-\d\d)-([a-z]+)$")
 _RAINS = {"kdjt": "WPB", "klax": "LAX", "ksea": "SEA", "kaus": "AUS", "kdfw": "DAL", "ksfo": "SFO",
           "kmia": "MIA", "khou": "HOU"}
+# Daily weather Kalshi lists no same bet on: the airport, and the hours its standard time is behind UTC.
+_NOAA_TEMPS = {"dsmhigh": ("KDSM", 6)}
+_GUST_RE = re.compile(r"^windcli-wind-daily-([a-z]{4})-(\d{4}-\d\d-\d\d)-(?:lte(\d+)|gte(\d+)|(\d+)to(\d+))$")
+_GUSTS = {"klga": 5, "kmdw": 6, "ksea": 8}
+_SNOW_DAY_RE = re.compile(r"^snowcli-snow-daily-(\d{4}-\d\d-\d\d)-([a-z]{4})$")     # 0.1 inch or more
+_SNOW_DAYS = ("kbtv", "kbuf", "kcle", "kdca", "kdtw", "kmke", "kmsp", "knyc", "kord", "kphl", "kpit", "kslc", "ksyr")
 _JOBS_RE = re.compile(r"^nfpc-usnfp-sa-([a-z]+)-(\d{4})-(\d\d)-\d\d-gt(neg)?(\d+)(k?)$")
 
 
 @dataclass(frozen=True)
 class Twin:
-    event: str           # Kalshi's event ticker
-    how: str             # "name" | "strike" | "ticker" | "bucket"
+    event: str           # Kalshi's event ticker, or with "noaa" the start its slugs share
+    how: str             # "name" | "strike" | "ticker" | "bucket" | "noaa" (nothing on Kalshi)
     key: object          # None (use the title) | the strike | the market's ticker suffix | (from, to) degrees
+                         # | what polymarket_noaa.chance takes
 
 
 def _num(text: str) -> Optional[float]:
@@ -200,27 +222,40 @@ def siblings() -> Dict[str, str]:
 
 
 def twin_of(slug: str) -> Optional[Twin]:
-    """The Kalshi market asking the same question, or None."""
+    """What prices this market: the Kalshi market asking the same question, or NOAA; or None."""
     p = _PAIRS.get(slug)
     return Twin(p["event"], "ticker", p["ticker"][len(p["event"]) + 1:]) if p else _by_hand(slug)
 
 
 def weather(slug: str) -> Optional[Tuple[Twin, datetime]]:
-    """A daily temperature or rain market: Kalshi's, and when its day starts. Every market of
-    such an event answers, a strike Kalshi lacks too: it still takes its part of the pool."""
-    m, r = _TEMP_RE.match(slug), _RAIN_RE.match(slug)
-    if m and m[1] in _TEMPS and (m[3] or m[4]):
-        series, behind = _TEMPS[m[1]]
-        day, how, key = m[2], "bucket", tuple(int(x) if x else None for x in (m[3], m[4]))
-    elif r:
-        series, behind, day, how, key = "KXRAIN", 5, r[1], "ticker", _RAINS.get(r[2], r[2].upper())
+    """A daily temperature, rain, wind or snow market: what prices it, and when its day starts.
+    Every market of such an event answers, a rain city Kalshi lacks too: it still takes its part
+    of the pool."""
+    m, series = _TEMP_RE.match(slug), ""
+    if m and (m[3] or m[4]):
+        day, low, high = m[2], *(int(x) if x else None for x in (m[3], m[4]))
+        if m[1] in _TEMPS:
+            (series, behind), how, key = _TEMPS[m[1]], "bucket", (low, high)
+        elif m[1] in _NOAA_TEMPS:
+            station, behind = _NOAA_TEMPS[m[1]]
+            how, key = "noaa", (station, "high", low, high if low is not None else high - 1)
+        else:
+            return None
+    elif m := _RAIN_RE.match(slug):
+        series, behind, day, how, key = "KXRAIN", 5, m[1], "ticker", _RAINS.get(m[2], m[2].upper())
+    elif (m := _GUST_RE.match(slug)) and m[1] in _GUSTS:
+        low, high = (int(x) if x else None for x in (m[4] or m[5], m[3] or m[6]))
+        behind, day, how, key = _GUSTS[m[1]], m[2], "noaa", (m[1].upper(), "gust", low, high)
+    elif (m := _SNOW_DAY_RE.match(slug)) and m[2] in _SNOW_DAYS:       # midnight Eastern in every city, like rain
+        behind, day, how, key = 5, m[1], "noaa", (m[2].upper(), "snow", None, None)
     else:
         return None
     try:
         start = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(hours=behind)
     except ValueError:
         return None
-    return Twin(f"{series}-{start:%y%b%d}".upper(), how, key), start
+    event = f"{series}-{start:%y%b%d}".upper() if series else slug if key[1] == "snow" else slug.rsplit("-", 1)[0]
+    return Twin(event, how, key), start
 
 
 def weather_paying(slugs, now: datetime) -> frozenset:
@@ -264,10 +299,11 @@ def _by_hand(slug: str) -> Optional[Twin]:
 
 
 def covers(slug: str) -> Optional[str]:
-    """Which source could price this market: 'ski', 'twin' or None."""
+    """Which source could price this market: 'ski', 'twin', 'noaa' or None."""
     if _SKI_RE.match(slug):
         return "ski"
-    return "twin" if twin_of(slug) else None
+    tw = twin_of(slug)
+    return None if tw is None else "noaa" if tw.how == "noaa" else "twin"
 
 
 def family(slug: str) -> str:
@@ -427,10 +463,10 @@ def kalshi_mid(m: dict) -> Tuple[Optional[float], str]:
     return (bid + ask) / 2, ""
 
 
-def touch(yes: Dict[float, float], no: Dict[float, float]) -> dict:
+def touch(yes: Dict[float, float], no: Dict[float, float], least: float = 0.0) -> dict:
     """The best prices of a Kalshi order book (its YES and NO bids, {price: contracts}), as the
-    market list has them."""
-    y, n = max(yes, default=0.0), max(no, default=0.0)
+    market list has them; of the levels with at least `least` contracts."""
+    y, n = (max((p for p, q in side.items() if q >= least), default=0.0) for side in (yes, no))
     return {"yes_bid_dollars": y, "yes_ask_dollars": round(1 - n, 4) if n else 0.0,
             "yes_bid_size_fp": yes.get(y, 0.0), "yes_ask_size_fp": no.get(n, 0.0)}
 
@@ -467,6 +503,46 @@ def _twin_fair(slug: str, event: str, m: dict, now_ts: float) -> Tuple[Optional[
                 m.get("ticker") or ""), ""
 
 
+def _curve_fair(slug: str, event: str, markets: List[dict], now_ts: float) -> Tuple[Optional[Fair], str]:
+    """The fair of degrees Kalshi's event cuts elsewhere. The chance of "up to a degree" is known
+    at Kalshi's strikes, the sum of the middles below; between two of them it is a straight line
+    in normal scores, and beyond the last a normal tail. Twelve touches are seldom all 10 deep, so
+    `markets` come with those of the levels that are."""
+    rows = sorted(((b, m) for m in markets if (b := _bucket(m))), key=lambda x: (x[0][0] is not None, x[0][0] or 0))
+    tops = [b[1] - (i == 0) for i, (b, _) in enumerate(rows[:-1]) if b[1] is not None]
+    if len(tops) < 2 or len(rows) != len(markets) or [b[0] for b, _ in rows] != [None] + [t + 1 for t in tops] \
+            or rows[-1][0][1] is not None:
+        return None, f"no match in {event}"      # not a whole event, each degree in it once
+    mids = []
+    for _, m in rows:
+        bid, ask = _f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars")) or 1.0
+        if m.get("status") != "active":
+            return None, f"Kalshi: {m.get('status')}"
+        if ask - bid > CURVE_MAX_SPREAD + 1e-9:
+            return None, "Kalshi: wide book in its event"
+        mids.append((bid + ask) / 2)
+    if abs(sum(mids) - 1) > CURVE_SUM + 1e-9:
+        return None, "Kalshi: its event does not add up"
+    n, points, below = NormalDist(), [], 0.0
+    for top, mid in zip(tops, mids):
+        below += mid / sum(mids)
+        if 0.01 < below < 0.99:
+            points.append((top + 0.5, n.inv_cdf(below)))
+    if len(points) < 2:                          # where the day ends up is known, how it spreads inside is not
+        return None, "Kalshi: one range is all but certain"
+
+    def up_to(x: float) -> float:
+        i = next((i for i, p in enumerate(points) if x <= p[0]), len(points))
+        if i in (0, len(points)):
+            x0, z0 = points[0 if i == 0 else -1]
+            return n.cdf(z0 + (x - x0) / CURVE_SD)
+        (x0, z0), (x1, z1) = points[i - 1], points[i]
+        return n.cdf(z0 + (z1 - z0) * (x - x0) / (x1 - x0))
+    low, high = twin_of(slug).key                # "42 to 43" has 43 in it, "below 42" does not have 42
+    p = (1.0 if high is None else up_to(high + 0.5 - (low is None))) - (0.0 if low is None else up_to(low - 0.5))
+    return Fair(p, TWIN_BAND, "twin", event, now_ts, ticker=",".join(m["ticker"] for _, m in rows), mids=tuple(mids)), ""
+
+
 def known_fairs(tickers: Dict[str, str], now_ts: float,
                 get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
     """twin_fairs for markets whose Kalshi ticker is known (slug -> ticker), at the prices of
@@ -474,21 +550,24 @@ def known_fairs(tickers: Dict[str, str], now_ts: float,
     10 answers on busy markets, by 6 to 8 seconds as a rule and up to 24; the order books were
     Kalshi's stream in 1,739 of 1,740 (12/30). A failed read or a ticker missing from either
     leaves the slug in neither."""
-    names, rows = sorted(set(tickers.values())), {}
+    names, rows, books = sorted({t for some in tickers.values() for t in some.split(",")}), {}, {}
     for i in range(0, len(names), TICKERS_A_READ):
         some = names[i:i + TICKERS_A_READ]
         try:
             markets = get("/markets", {"tickers": ",".join(some), "limit": 1000}).get("markets") or []
-            books = get("/markets/orderbooks", {"tickers": some}).get("orderbooks") or []
+            books.update((b.get("ticker"), rest_book_levels(b))
+                         for b in get("/markets/orderbooks", {"tickers": some}).get("orderbooks") or [])
         except Exception:
             continue
-        tops = {b.get("ticker"): touch(*rest_book_levels(b)) for b in books}
-        rows.update({m["ticker"]: {**m, **tops[m["ticker"]]} for m in markets if m.get("ticker") in tops})
+        rows.update({m["ticker"]: m for m in markets if m.get("ticker") in books})
     fairs: Dict[str, Fair] = {}
     why: Dict[str, str] = {}
-    for slug, ticker in tickers.items():
-        if ticker in rows:
-            fair, reason = _twin_fair(slug, event_of(slug), rows[ticker], now_ts)
+    for slug, some in tickers.items():
+        legs = some.split(",")
+        if all(t in rows for t in legs):
+            ms = [{**rows[t], **touch(*books[t], TWIN_MIN_SIZE if len(legs) > 1 else 0.0)} for t in legs]
+            fair, reason = _curve_fair(slug, event_of(slug), ms, now_ts) if len(ms) > 1 \
+                else _twin_fair(slug, event_of(slug), ms[0], now_ts)
             if fair:
                 fairs[slug] = fair
             else:
@@ -499,8 +578,9 @@ def known_fairs(tickers: Dict[str, str], now_ts: float,
 def twin_fairs(titles: Dict[str, str], now_ts: float,
                get: Callable[[str, dict], dict]) -> Tuple[Dict[str, Fair], Dict[str, str]]:
     """(slug -> Fair, slug -> why there is none), one read per Kalshi event, per series in
-    _BY_SERIES, or per TICKERS_A_READ of the pairs (1,000 markets in 120 events). A slug whose
-    read failed is in neither, so its last fair lives on until it is too old."""
+    _BY_SERIES, or per TICKERS_A_READ of the pairs (1,000 markets in 120 events), and the order
+    books of the events that need a line. A slug whose read failed is in neither, so its last
+    fair lives on until it is too old."""
     reads: Dict[Tuple[str, str], List[Tuple[str, Twin]]] = {}
     twins = {slug: twin_of(slug) for slug in titles}
     paired = [(slug, tw) for slug, tw in sorted(twins.items()) if tw and slug in _PAIRS]
@@ -514,6 +594,7 @@ def twin_fairs(titles: Dict[str, str], now_ts: float,
             reads.setdefault(key, []).append((slug, tw))
     fairs: Dict[str, Fair] = {}
     why: Dict[str, str] = {}
+    lines: Dict[str, str] = {}
     for (by, name), members in sorted(reads.items()):
         try:
             markets = get("/markets", {by: name, "limit": 1000}).get("markets") or []
@@ -521,15 +602,16 @@ def twin_fairs(titles: Dict[str, str], now_ts: float,
             continue
         for slug, tw in members:
             m = find_twin(tw, titles[slug], markets)
-            if m is None:
-                why[slug] = f"no match in {tw.event}"
+            if m is None and tw.how == "bucket" and len(markets) > 1:
+                lines[slug] = ",".join(sorted(x["ticker"] for x in markets))
                 continue
-            fair, reason = _twin_fair(slug, event_of(slug), m, now_ts)
+            fair, reason = _twin_fair(slug, event_of(slug), m, now_ts) if m else (None, f"no match in {tw.event}")
             if fair:
                 fairs[slug] = fair
             else:
                 why[slug] = reason
-    return fairs, why
+    more, no = known_fairs(lines, now_ts, get) if lines else ({}, {})
+    return {**fairs, **more}, {**why, **no}
 
 
 # ---------------------------------------------------------------------------
@@ -584,6 +666,30 @@ def snow_limits(slugs, get: Callable[[str, dict], dict]) -> Dict[str, Tuple[Opti
             bids = [b[2] for b in near if b[1] >= x and b[2] is not None]
             if near:
                 out[slug] = (min(asks, default=None), max(bids, default=None))
+    return out
+
+
+def snow_day_limits(slugs, get: Callable[[str, dict], dict]) -> Dict[str, Tuple[Optional[float], None]]:
+    """slug -> (highest bid, None) for a day's snow. Kalshi pays on a trace at the same airport,
+    so 0.1 inch is worth no more than what it sells that for. It has no market for Burlington,
+    Buffalo and Syracuse."""
+    want: Dict[str, List[Tuple[str, str]]] = {}
+    for slug in slugs:
+        m = _SNOW_DAY_RE.match(slug)
+        if m:
+            event = f"KXSNOW-{date.fromisoformat(m[1]):%y%b%d}".upper()
+            want.setdefault(event, []).append((slug, f"{event}-{m[2][1:].upper()}"))
+    out: Dict[str, Tuple[Optional[float], None]] = {}
+    for event, members in sorted(want.items()):
+        try:
+            markets = get("/markets", {"event_ticker": event, "limit": 1000}).get("markets") or []
+        except Exception:                       # that day's limits age out
+            continue
+        rows = {m.get("ticker"): m for m in markets if m.get("status") == "active"}
+        for slug, ticker in members:
+            m = rows.get(ticker, {})
+            if 0 < _f(m.get("yes_ask_dollars")) < 1 and _f(m.get("yes_ask_size_fp")) >= TWIN_MIN_SIZE:
+                out[slug] = (_f(m["yes_ask_dollars"]), None)
     return out
 
 
@@ -703,10 +809,11 @@ class FairBook:
 
     def __init__(self, root: str, log: Callable[[str], None] = print,
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
-                 stops=None, off_file: str = "", weather_off_file: str = ""):
+                 stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
+        self.models_off_file = models_off_file         # ... and this one: of that, only the bets Kalshi has too
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -726,7 +833,7 @@ class FairBook:
         self._late = 0
         self._mids: Dict[str, List[Tuple[float, float]]] = {}      # slug -> Kalshi's last middles, and when
         self._jump: Dict[str, float] = {}                     # Kalshi event -> without a fair until
-        self._limits: Dict[str, Tuple[float, tuple]] = {}     # ski slug -> (when, snow_limits row)
+        self._limits: Dict[str, Tuple[float, tuple]] = {}     # slug -> (when, snow_limits or snow_day_limits row)
         self._limits_at = 0.0
         self._ski: Dict[str, Fair] = {}
         self._ski_out: Dict[str, str] = {}
@@ -734,6 +841,11 @@ class FairBook:
         self.changes = 0         # goes up when the set of markets with a fair may have changed: the bot re-ranks on it
         self._ski_proc = None
         self._ski_started = 0.0
+        self._noaa: Dict[str, Fair] = {}
+        self._noaa_out: Dict[str, str] = {}
+        self._noaa_mtime = 0.0
+        self._noaa_proc = None
+        self._noaa_started = 0.0
         self._offered: List[str] = []         # reward markets no rule covers, for the matcher
         self._looked = frozenset()            # those it has looked at, and when
         self._matched_at = 0.0
@@ -746,6 +858,7 @@ class FairBook:
         self._board_started = 0.0
         self.new_off = bool(off_file) and os.path.exists(off_file)
         self.weather_off = bool(weather_off_file) and os.path.exists(weather_off_file)
+        self.models_off = bool(models_off_file) and os.path.exists(models_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -813,22 +926,25 @@ class FairBook:
             p = max((x[0] for x in old), key=lambda x: abs(f.p - x), default=f.p)
             if abs(f.p - p) >= JUMP - 1e-9:
                 self._jump[f.event] = now + JUMP_PAUSE_S
-                self.log(f"JUMP {f.ticker or slug}: Kalshi's middle {p:.3f} -> {f.p:.3f}; "
+                self.log(f"JUMP {slug if f.mids else f.ticker or slug}: Kalshi's middle {p:.3f} -> {f.p:.3f}; "
                          f"{f.event} has no fair for {JUMP_PAUSE_S / 60:.0f} min")
                 old = []                         # one move, one pause
             self._mids[slug] = old + [(f.p, now)]
         self._twin = {**{s: f for s, f in self._twin.items() if s not in why}, **fairs}
 
     def refresh_limits(self) -> None:
-        """Kalshi's snowfall books, for the ski quotes they hold back."""
-        now = self._limits_at = time.time()
+        """Kalshi's snowfall books, for the ski and snow-day quotes they hold back."""
+        now, at = time.time(), datetime.now(timezone.utc)
+        self._limits_at = now
         rows = snow_limits([s for s in self.titles if covers(s) == "ski"], self._get())
+        if not (self.weather_off or self.models_off):
+            rows.update(snow_day_limits([s for s in self.titles if _SNOW_DAY_RE.match(s) and not standing_aside(s, at)], self._get()))
         self._limits = {**self._limits, **{s: (now, r) for s, r in rows.items()}}
 
     def refresh(self) -> None:
-        """Kalshi's side: the twins, and the ski limits when they are due."""
+        """Kalshi's side: the twins, and the snow limits when they are due."""
         for what, due, read in (("twin", True, self.refresh_twins),
-                                ("ski limit", time.time() - self._limits_at >= LIMIT_S, self.refresh_limits)):
+                                ("snow limit", time.time() - self._limits_at >= LIMIT_S, self.refresh_limits)):
             try:
                 if due:
                     read()
@@ -867,7 +983,8 @@ class FairBook:
             and not kalshi_closed(datetime.now(timezone.utc))
         twins = [s for s in quoted if on and covers(s) == "twin"]
         fairs = [f for f in map(self.get, twins) if f and f.ticker]
-        self.stream.watch([self._ticker[s] for s in twins if s in self._ticker], {f.ticker: f.p for f in fairs})
+        self.stream.watch([t for s in twins for t in self._ticker.get(s, "").split(",") if t],
+                          {t: p for f in fairs for t, p in zip(f.ticker.split(","), f.mids or (f.p,))})
 
     def tick(self, own: Callable[[], Dict[str, dict]] = dict, quoted=()) -> None:
         """Start whatever is due. `own` returns our resting orders by market for the ski child;
@@ -876,19 +993,19 @@ class FairBook:
         self._tick_twins(now, quoted)
         if self.stream:
             self._watch_stream(quoted)
-        off = bool(self.off_file) and os.path.exists(self.off_file)
-        if off != self.new_off:
-            self.new_off = off
-            self.changes += 1
-            self.log(f"new events are switched {'off' if off else 'on'}")
-        off = bool(self.weather_off_file) and os.path.exists(self.weather_off_file)
-        if off != self.weather_off:
-            self.weather_off = off
-            self.changes += 1
-            self.log(f"daily weather is switched {'off' if off else 'on'}")
+        for name, path, what in (("new_off", self.off_file, "new events are"),
+                                 ("weather_off", self.weather_off_file, "daily weather is"),
+                                 ("models_off", self.models_off_file, "our models of daily weather are")):
+            off = bool(path) and os.path.exists(path)
+            if off != getattr(self, name):
+                setattr(self, name, off)
+                self.changes += 1
+                self.log(f"{what} switched {'off' if off else 'on'}")
         self.load_pairs()
         self._tick_match(now)
         self._tick_board(now, quoted)
+        self.load_noaa()
+        self._tick_noaa(now)
         self.load_ski()
         if self._ski_proc is not None:
             code = self._ski_proc.poll()
@@ -971,6 +1088,28 @@ class FairBook:
         except OSError as e:                     # it is for the page only: the quotes go on
             self.log(f"board pass not started: {e}")
 
+    def _tick_noaa(self, now: float) -> None:
+        """The pass over NOAA's forecast, in the hours it prices something. It takes seconds, so it
+        waits for no other child."""
+        if self._noaa_proc is not None:
+            code = self._noaa_proc.poll()
+            if code is None:
+                if now - self._noaa_started > NOAA_KILL_S:
+                    self.log(f"noaa pass ran past {NOAA_KILL_S / 60:.0f} min: stopped")
+                    self._noaa_proc.kill()
+                return
+            if code:
+                self.log(f"noaa pass failed (exit {code}); see noaa.log")
+            self._noaa_proc = None
+        if self.weather_off or self.models_off or now - self._noaa_started < NOAA_S:
+            return
+        at = datetime.now(timezone.utc)
+        slugs = sorted(s for s in self.titles if covers(s) == "noaa" and not standing_aside(s, at))
+        if slugs:
+            self._noaa_started = now
+            write_json(os.path.join(self.root, "noaa_in.json"), {"slugs": slugs})
+            self._noaa_proc = self._child("noaa", 1)
+
     def load_pairs(self) -> None:
         """The matcher's last answer, when it is new."""
         path = os.path.join(self.root, "pairs.json")
@@ -1000,22 +1139,36 @@ class FairBook:
         if before != _PAIRS:
             self.changes += 1
 
-    def load_ski(self) -> None:
-        path = os.path.join(self.root, "ski.json")
+    def _said(self, source: str, band: float, last: float) -> Optional[Tuple[Dict[str, Fair], Dict[str, str], float]]:
+        """(fairs, reasons for the events without, the file's time) of a child's last pass; None
+        when that is the one we have."""
+        path = os.path.join(self.root, source + ".json")
         try:
             mtime = os.path.getmtime(path)
         except OSError:
-            return
-        if mtime == self._ski_mtime:
-            return
+            return None
+        if mtime == last:
+            return None
         obj = read_json(path)
         try:
             ts = datetime.fromisoformat(obj["generated_at"]).timestamp()
-            fairs = {s: Fair(float(m["p"]), SKI_BAND, "ski", m["event"], ts) for s, m in obj["markets"].items()}
+            fairs = {s: Fair(float(m["p"]), band, source, m["event"], ts) for s, m in obj["markets"].items()}
         except (KeyError, TypeError, ValueError, AttributeError):
-            return                               # half a file: the next tick reads it again
-        self._ski, self._ski_out, self._ski_mtime = fairs, dict(obj.get("out") or {}), mtime
-        self.changes += 1
+            return None                          # half a file: the next tick reads it again
+        return fairs, dict(obj.get("out") or {}), mtime
+
+    def load_ski(self) -> None:
+        said = self._said("ski", SKI_BAND, self._ski_mtime)
+        if said:
+            self._ski, self._ski_out, self._ski_mtime = said
+            self.changes += 1
+
+    def load_noaa(self) -> None:
+        said = self._said("noaa", NOAA_BAND, self._noaa_mtime)
+        if said:
+            was = {s: f.p for s, f in self._noaa.items()}
+            self._noaa, self._noaa_out, self._noaa_mtime = said
+            self.changes += was != {s: f.p for s, f in self._noaa.items()}       # most passes find no newer forecast
 
     def dump(self) -> dict:
         """What the next run needs to price the same markets at its first pass."""
@@ -1025,7 +1178,7 @@ class FairBook:
 
     def load(self, was: dict) -> None:
         """The last run's `dump`. Its times came with it, so everything ages as it would have."""
-        twin = {s: Fair(**f) for s, f in was["twin"].items()}
+        twin = {s: Fair(**{**f, "mids": tuple(f.get("mids") or ())}) for s, f in was["twin"].items()}
         mids = {s: [(float(p), float(t)) for p, t in rows] for s, rows in was["mids"].items()}
         limits = {s: (float(t), tuple(row)) for s, (t, row) in was["limits"].items()}
         self.set_markets(was["titles"])
@@ -1035,7 +1188,7 @@ class FairBook:
     def stop(self) -> None:
         if self.stream:
             self.stream.stop()
-        for proc in (self._ski_proc, self._match_proc, self._board_proc):
+        for proc in (self._ski_proc, self._match_proc, self._board_proc, self._noaa_proc):
             if proc is not None and proc.poll() is None:
                 proc.kill()
 
@@ -1053,13 +1206,14 @@ class FairBook:
         aside = standing_aside(slug, now)
         if aside:
             return None, aside
-        fair = (self._ski if source == "ski" else self._twin).get(slug)
+        fair = {"ski": self._ski, "noaa": self._noaa}.get(source, self._twin).get(slug)
+        if self.models_off and (source == "noaa" or (fair and fair.mids)):
+            return None, "our models of daily weather are switched off"
         if fair is None:
             if source == "twin":
                 return None, self._twin_why.get(slug, "Kalshi not read yet")
-            m = _SKI_RE.match(slug)
-            return None, self._ski_out.get(f"skistc-{m[1]}-{m[2]}", "no model value")
-        if now.timestamp() - fair.ts > (SKI_MAX_AGE_S if source == "ski" else TWIN_MAX_AGE_S):
+            return None, (self._ski_out if source == "ski" else self._noaa_out).get(event_of(slug), "no model value")
+        if now.timestamp() - fair.ts > {"ski": SKI_MAX_AGE_S, "noaa": NOAA_MAX_AGE_S}.get(source, TWIN_MAX_AGE_S):
             return None, f"{source} source is stale"
         if self._jump.get(fair.event, 0.0) > now.timestamp():
             return None, "Kalshi's price just jumped"
@@ -1098,9 +1252,9 @@ class FairBook:
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("what", choices=("ski", "match", "board"))
-    ap.add_argument("--dir", required=True, help="the bot's fair folder (ski_in.json in, ski.json out; "
-                                                 "match_in.json in, pairs.json out; board_in.json in, board.json out)")
+    ap.add_argument("what", choices=("ski", "match", "board", "noaa"))
+    ap.add_argument("--dir", required=True, help="the bot's fair folder (ski_in.json in, ski.json out; match_in.json in, "
+                                                 "pairs.json out; board_in.json in, board.json out; noaa_in.json in, noaa.json out)")
     args = ap.parse_args(argv)
     t0 = time.time()
     if args.what == "match":
@@ -1108,6 +1262,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.what == "board":
         import polymarket_board as pb
         said = pb.child(args.dir)
+    elif args.what == "noaa":
+        import polymarket_noaa as pn
+        said = pn.child(args.dir)
     else:
         said = "{} resort-dates with a fair, {} without".format(*ski_child(args.dir))
     print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {args.what}: {said}, "

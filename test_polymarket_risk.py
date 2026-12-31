@@ -239,6 +239,7 @@ class TestStops(unittest.TestCase):
         now = self.write("market_stop.json", {"tickers": {"KXPRESPARTY-2028-D": {"until": "2027-04-15T00:00:00Z"}}})
         self.assertEqual(self.s.why(DEM, "KXPRESPARTY-2028-D", now), "stopped by hand on Kalshi")
         self.assertEqual(self.s.why(REP, "KXPRESPARTY-2028-R", now), "")
+        self.assertEqual(self.s.why(REP, "KXPRESPARTY-2028-R,KXPRESPARTY-2028-D", now), "stopped by hand on Kalshi")   # a line through both
 
     def test_news_pauses(self):
         now = self.write("politics_news_out.json", {"series": {

@@ -1103,7 +1103,8 @@ class PolymarketIMM:
             os.path.join(self.dir, "fair"), log,
             stops=pr.Stops(os.path.join(cfg.status_root, cfg.name, "market_stop.json")),
             off_file=os.path.join(cfg.status_root, cfg.name, "new_events_off.txt"),
-            weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt")) if cfg.fair_gate else None)
+            weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt"),
+            models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt")) if cfg.fair_gate else None)
         self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0
@@ -2806,8 +2807,9 @@ def scan(cfg: Config, top: int = 25) -> None:
 
 
 def fair_scan(bot: PolymarketIMM, now: datetime, top: int) -> None:
-    """--fair-test --scan: what the test would quote now, on the newest ski pass on disk."""
+    """--fair-test --scan: what the test would quote now, on the newest ski and noaa passes on disk."""
     bot.fairs.load_ski()
+    bot.fairs.load_noaa()
     universe, chosen, summary = bot.compute_selection(now)
     print(f"{summary['universe']} markets in the covered families, fairs {bot.fairs.summary()}")
     print(f"{summary['books']} books, {summary['scored']} viable, {len(chosen)} chosen "
@@ -2849,6 +2851,7 @@ def _preflight(cfg: Config) -> int:
     bot = PolymarketIMM(cfg, live=True)
     if cfg.fair_gate:
         bot.fairs.load_ski()
+        bot.fairs.load_noaa()
     bals = bot.client.balances()
     bp = sum(float(b.get("buyingPower") or 0) for b in bals)
     print(f"buying power ${bp:.2f}; budget ${min(cfg.budget, bp):.2f} "

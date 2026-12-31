@@ -71,10 +71,12 @@ class Rules(unittest.TestCase):
 
     def test_weather_that_is_not_the_same_bet_on_both(self):
         why = pb.reasons(tempfile.gettempdir(), {})
-        for slug, word in (("tc-temp-dsmhigh-2099-01-01-gte40f", "no Kalshi market"), ("windcli-wind-daily-klga-2099-01-01-gte30", "gusts"),
-                           (RAIN, "not a day"), ("snowcli-snow-daily-2099-01-01-knyc", "trace")):
+        for slug, word in (("tc-temp-denhigh-2099-01-01-gte40f", "for that city"), ("windcli-wind-daily-kjfk-2099-01-01-gte30", "for that airport"),
+                           (RAIN, "not a day"), ("snowcli-snow-newyearseve-knyc", "not a day's snow")):
             self.assertIn(word, why(slug, "q"), slug)
-        self.assertEqual(why("raincli-rain-daily-2099-01-01-ksea", "q"), "")       # the bot's: it says why
+        for slug in ("raincli-rain-daily-2099-01-01-ksea", "tc-temp-dsmhigh-2099-01-01-gte40f", "windcli-wind-daily-klga-2099-01-01-gte30",
+                     "snowcli-snow-daily-2099-01-01-knyc"):
+            self.assertEqual(why(slug, "q"), "", slug)                             # the bot's: it says why
 
     def test_the_reason_nothing_is_quoted(self):
         root = tempfile.mkdtemp()

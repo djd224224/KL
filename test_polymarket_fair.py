@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from statistics import NormalDist
 from unittest import mock
 
 import polymarket_fair as pf
@@ -18,7 +19,8 @@ from polymarket_us_client import PolymarketUSError
 MON = datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc)      # a Monday evening in New York
 SKI = "skistc-vail-2027-01-15-100in"
 NYC, RAIN = "tc-temp-nychigh-2026-12-31-gte42lt43f", "raincli-rain-daily-2026-12-31-ksea"
-
+DSM, GUST, SNOW = "tc-temp-dsmhigh-2026-12-31-gte40lt41f", "windcli-wind-daily-klga-2026-12-31-20to24", "snowcli-snow-daily-2026-12-31-knyc"
+OVER = [f"tc-temp-nychigh-2026-12-31-{x}f" for x in ("lt43", "gte43lt44", "gte45lt46", "gte47lt48", "gte49lt50", "gte51")]
 
 ANN, BO, CY = (f"oscw-2027-03-14-{x}" for x in "abc")
 
@@ -41,6 +43,19 @@ def order_book(row):
     return {"ticker": row["ticker"], "orderbook_fp": {
         "yes_dollars": side(float(row["yes_bid_dollars"]), row["yes_bid_size_fp"]),
         "no_dollars": side(1 - float(row["yes_ask_dollars"]), row["yes_ask_size_fp"])}}
+
+
+def highs(mean=46.0, sd=3.0, spread=0.02, size=500):
+    """New York's six markets on Kalshi, up to 41 degrees, 42 to 43, ... 50 and up, on a normal day."""
+    n, name = NormalDist(mean, sd), "KXHIGHNY-26DEC31-"
+    rows, below = [], 0.0
+    for t, how in (("T42", {"strike_type": "less", "cap_strike": 42}),
+                   *((f"B{a}.5", {"strike_type": "between", "floor_strike": a, "cap_strike": a + 1}) for a in (42, 44, 46, 48)),
+                   ("T49", {"strike_type": "greater", "floor_strike": 49})):
+        upto = 1.0 if t == "T49" else n.cdf(how["cap_strike"] + (-0.5 if t == "T42" else 0.5))
+        mid, below = upto - below, upto
+        rows.append(kalshi(name + t, round(mid - spread / 2, 4), round(mid + spread / 2, 4), size, **how))
+    return rows
 
 
 class TestSlugs(unittest.TestCase):
@@ -72,18 +87,27 @@ class TestSlugs(unittest.TestCase):
             ("raincli-rain-daily-2026-12-31-ksea", "KXRAIN-26DEC31", "ticker", "SEA"),
             ("raincli-rain-daily-2026-12-31-kdfw", "KXRAIN-26DEC31", "ticker", "DAL"),
             ("raincli-rain-daily-2026-12-31-kord", "KXRAIN-26DEC31", "ticker", "KORD"),       # its pool counts it
+            # no such bet on Kalshi: the airport, what, and the first and last number that wins
+            (DSM, "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", 40, 41)),
+            ("tc-temp-dsmhigh-2026-12-31-lt40f", "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", None, 39)),
+            ("tc-temp-dsmhigh-2026-12-31-gte48f", "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", 48, None)),
+            (GUST, "windcli-wind-daily-klga-2026-12-31", "noaa", ("KLGA", "gust", 20, 24)),
+            ("windcli-wind-daily-kmdw-2026-12-31-lte14", "windcli-wind-daily-kmdw-2026-12-31", "noaa", ("KMDW", "gust", None, 14)),
+            ("windcli-wind-daily-ksea-2026-12-31-gte35", "windcli-wind-daily-ksea-2026-12-31", "noaa", ("KSEA", "gust", 35, None)),
+            (SNOW, SNOW, "noaa", ("KNYC", "snow", None, None)),                # each city's snow an event of its own
         ]:
             with self.subTest(slug):
                 tw = pf.twin_of(slug)
                 self.assertEqual((tw.event, tw.how), (event, how))
                 self.assertEqual(tw.key, key)
-                self.assertEqual(pf.covers(slug), "twin")
+                self.assertEqual(pf.covers(slug), "noaa" if how == "noaa" else "twin")
 
     def test_shapes_without_a_checked_twin_are_not_covered(self):
         for slug in ("rvcus-fedfnds-ondt-2027", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-ann-2026-gt2pt0",
                      "tc-temp-nychigh-2026-12-29-gt40", "tc-temp-nychigh-2026-12-29-f", "tc-temp-nychigh-2026-02-30-gte40f",
-                     "tc-temp-dsmhigh-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-klga-2026-12-31-gte30",
-                     "snowcli-snow-daily-2026-12-31-knyc", "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
+                     "tc-temp-dsmlow-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-kjfk-2026-12-31-gte30",
+                     "windcli-wind-daily-klga-2026-12-31-30", "snowcli-snow-daily-2026-12-31-kden", "snowcli-snow-newyearseve-knyc",
+                     "pvwc-uspp-nh-2028-01-22-dem-jonoss"):
             self.assertIsNone(pf.covers(slug), slug)
         self.assertEqual(pf.covers(SKI), "ski")
 
@@ -93,7 +117,7 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual(pf.family("ewc-usp-party-2028-11-07-dem"), "elections")
         self.assertEqual(pf.family("pvwc-usp-tx-2028-11-07-dem"), "states")
         self.assertEqual(pf.family("pvwc-uspp-sc-2028-01-22-dem-jonoss"), "elections")
-        self.assertEqual((pf.family(NYC), pf.family(RAIN)), ("weather", "weather"))
+        self.assertEqual({pf.family(s) for s in (NYC, RAIN, DSM, GUST, SNOW)}, {"weather"})
         self.assertEqual(pf.family("cbbc-duke-unc"), "other")
 
     def test_names(self):
@@ -116,8 +140,9 @@ class TestSlugs(unittest.TestCase):
                             ("ewc-usp-party-2028-11-07-dem", "Democratic Party")):
             self.assertEqual(pf.groups(slug, title), ["party:2028"])
         # one evening's forecasts, whatever the city and the kind
-        self.assertEqual([pf.groups(s) for s in (NYC, RAIN)], [["weather:2026-12-31"]] * 2)
-        self.assertEqual([pf.size_kind(s) for s in (NYC, RAIN)], [pf.size_kind("cbbc-duke-unc")] * 2)
+        some = (NYC, RAIN, DSM, GUST, SNOW)
+        self.assertEqual([pf.groups(s) for s in some], [["weather:2026-12-31"]] * 5)
+        self.assertEqual([pf.size_kind(s) for s in some], [pf.size_kind("cbbc-duke-unc")] * 5)
 
     def test_events_and_directions(self):
         self.assertEqual(pf.event_of(SKI), "skistc-vail-2027-01-15")
@@ -159,6 +184,8 @@ class TestClock(unittest.TestCase):
         la = "tc-temp-laxhigh-2026-12-31-gte70f"
         self.assertEqual((pf.weather(NYC)[1], pf.weather(la)[1], pf.weather("raincli-rain-daily-2026-12-31-klax")[1]),
                          (at(0, d=31), at(3, d=31), at(0, d=31)))                # rain: midnight Eastern in every city
+        self.assertEqual([pf.weather(s)[1] for s in (DSM, GUST, GUST.replace("klga", "ksea"), SNOW, SNOW.replace("knyc", "kmsp"))],
+                         [at(1, d=31), at(0, d=31), at(3, d=31), at(0, d=31), at(0, d=31)])                    # snow: too
         for slug, now, why in ((NYC, at(16, 59), "six hours before"), (NYC, at(17), None), (NYC, at(23, 59), None),
                                (NYC, at(0, d=31), "has begun"), (NYC, at(12, d=31), "has begun"),
                                (la, at(19, 59), "six hours before"), (la, at(20), None), (la, at(2, 30, 31), None),
@@ -338,6 +365,119 @@ class TestPairs(unittest.TestCase):
         self.assertEqual([len(c["tickers"].split(",")) for c in calls], [pf.TICKERS_A_READ, 1])
         self.assertEqual((len(fairs), fairs[slugs[1]].ticker, fairs[slugs[1]].event), (n - 2, "KXOSCARACTO-27-P1", "KXOSCARACTO-27"))
         self.assertEqual(why, {slugs[0]: "no match in KXOSCARACTO-27"})             # the last one's read failed: it says nothing
+
+
+class TestCurve(unittest.TestCase):
+    """A day's temperature Kalshi cuts at other degrees: read off a line through its whole event."""
+    TRUE = [NormalDist(46, 3).cdf(b) - NormalDist(46, 3).cdf(a) for a, b in ((-99, 42.5), (42.5, 44.5), (44.5, 46.5),
+                                                                              (46.5, 48.5), (48.5, 50.5), (50.5, 199))]
+
+    def fairs(self, rows, *slugs):
+        got = [pf._curve_fair(s, "E", rows, 5.0) for s in slugs or OVER]
+        return [f.p if f else why for f, why in got]
+
+    def test_one_degree_over(self):
+        ps = self.fairs(highs())
+        self.assertAlmostEqual(sum(ps), 1.0)
+        for p, true in zip(ps, self.TRUE):
+            self.assertAlmostEqual(p, true, delta=0.012)
+        f, _ = pf._curve_fair(OVER[1], "E", highs(), 5.0)
+        self.assertEqual((f.band, f.source, f.event, f.ts, len(f.mids)), (pf.TWIN_BAND, "twin", "E", 5.0, 6))
+        self.assertEqual(f.ticker.split(","), [m["ticker"] for m in highs()])      # by degree, its middles beside it
+        self.assertAlmostEqual(f.mids[1], (float(highs()[1]["yes_bid_dollars"]) + float(highs()[1]["yes_ask_dollars"])) / 2)
+
+    def test_at_kalshis_own_degrees_it_is_kalshis_price(self):
+        rows = highs()
+        mids = [(float(m["yes_bid_dollars"]) + float(m["yes_ask_dollars"])) / 2 for m in rows]
+        own = [NYC.replace("gte42lt43f", x) for x in ("lt42f", "gte42lt43f", "gte44lt45f", "gte46lt47f", "gte48lt49f", "gte50f")]
+        for p, mid in zip(self.fairs(rows, *own), mids):
+            self.assertAlmostEqual(p, mid / sum(mids))
+        self.assertEqual(self.fairs(rows[::-1]), self.fairs(rows))
+
+    def test_an_event_that_is_all_but_decided(self):
+        rows = [{**m, "yes_bid_dollars": "0.0000", "yes_ask_dollars": "0.0100"} for m in highs()]
+        rows[2].update(yes_bid_dollars="0.9900", yes_ask_dollars="1.0000")
+        self.assertEqual(set(self.fairs(rows)), {"Kalshi: one range is all but certain"})      # 44 or 45 it does not say
+        rows[1]["yes_ask_dollars"] = rows[3]["yes_ask_dollars"] = "0.0400"
+        ps = self.fairs(rows)
+        self.assertAlmostEqual(sum(ps), 1.0)
+        self.assertAlmostEqual(ps[1], ps[2], delta=0.05)
+
+    def test_when_there_is_no_line(self):
+        wide, off, shut = highs(), highs(), highs()
+        wide[3]["yes_ask_dollars"] = str(float(wide[3]["yes_bid_dollars"]) + 0.06)
+        for m in off:
+            m["yes_bid_dollars"], m["yes_ask_dollars"] = (str(float(m[k]) + 0.02) for k in ("yes_bid_dollars", "yes_ask_dollars"))
+        shut[0]["status"] = "closed"
+        for rows, word in ((wide, "wide"), (off, "add up"), (shut, "closed"), (highs()[1:], "no match"), (highs()[:-1], "no match"),
+                           (highs()[:2] + highs()[3:], "no match"), (highs() + [kalshi("KXHIGHNY-26DEC31-X", 0.1, 0.12)], "no match")):
+            self.assertIn(word, self.fairs(rows)[0])
+
+    def answers(self, rows, extra=None, fail=""):
+        """Kalshi with `rows`; `extra`: ticker -> levels its order book has besides."""
+        asked = []
+
+        def get(path, params):
+            asked.append((path.rsplit("/", 1)[1], params))
+            if fail and path.endswith(fail):
+                raise OSError("down")
+            if path == "/markets/orderbooks":
+                books = {m["ticker"]: order_book(m) for m in rows}
+                for t, levels in (extra or {}).items():
+                    books[t]["orderbook_fp"]["yes_dollars"] += levels
+                return {"orderbooks": [books[t] for t in params["tickers"]]}
+            return {"markets": rows}
+        return get, asked
+
+    def test_a_strike_kalshi_has_is_its_market_and_one_it_lacks_the_line(self):
+        get, asked = self.answers(highs())
+        fairs, why = pf.twin_fairs(dict.fromkeys([NYC] + OVER, ""), 5.0, get)
+        self.assertEqual((sorted(fairs), why), (sorted([NYC] + OVER), {}))
+        self.assertEqual((fairs[NYC].ticker, fairs[NYC].mids), ("KXHIGHNY-26DEC31-B42.5", ()))
+        self.assertEqual([f for f, _ in asked], ["markets", "markets", "orderbooks"])              # six lines, one read
+        self.assertEqual([round(fairs[s].p, 6) for s in OVER], [round(p, 6) for p in self.fairs(highs())])
+        again, _ = pf.known_fairs({s: f.ticker for s, f in fairs.items()}, 6.0, get)
+        self.assertEqual({s: round(f.p, 6) for s, f in again.items()}, {s: round(f.p, 6) for s, f in fairs.items()})
+
+    def test_a_level_under_ten_contracts_is_not_there(self):
+        rows = highs()
+        best = float(rows[2]["yes_bid_dollars"])
+        get, _ = self.answers(rows, {rows[2]["ticker"]: [[f"{best + 0.01:.4f}", "3.00"]]})
+        fairs, _ = pf.twin_fairs(dict.fromkeys(OVER, ""), 5.0, get)
+        self.assertEqual([round(fairs[s].p, 6) for s in OVER], [round(p, 6) for p in self.fairs(rows)])
+        rows[2]["yes_bid_size_fp"] = "9"                        # nothing deeper in the book but 5 at 1c
+        fairs, why = pf.twin_fairs(dict.fromkeys(OVER, ""), 5.0, get)
+        self.assertEqual((fairs, set(why.values())), ({}, {"Kalshi: wide book in its event"}))
+
+    def test_a_failed_read_or_a_missing_market_says_nothing(self):
+        for fail in ("orderbooks", "markets"):
+            get, _ = self.answers(highs(), fail=fail)
+            self.assertEqual(pf.twin_fairs(dict.fromkeys(OVER, ""), 5.0, get), ({}, {}), fail)
+        get, _ = self.answers(highs()[1:])
+        self.assertEqual(pf.known_fairs({OVER[1]: ",".join(m["ticker"] for m in highs()[1:]) + ",GONE"}, 5.0,
+                                        lambda path, params: get(path, {"tickers": [t for t in params["tickers"] if t != "GONE"]})
+                                        if path.endswith("orderbooks") else get(path, params)), ({}, {}))
+        self.assertIn("no match", pf.twin_fairs({OVER[1]: ""}, 5.0, self.answers([])[0])[1][OVER[1]])
+
+
+class TestSnowDayLimits(unittest.TestCase):
+    """0.1 inch of snow is worth no more than what Kalshi sells a trace of it for."""
+    def test_kalshis_price_on_a_trace_is_the_highest_bid(self):
+        asked, day = [], "KXSNOW-26DEC31-"
+        rows = [kalshi(day + "NYC", 0.30, 0.34), kalshi(day + "ORD", 0.30, 0.34, size=3), kalshi(day + "PHL", 0, 0),
+                kalshi(day + "MSP", 0.5, 0.6, status="closed")]
+
+        def get(path, params):
+            asked.append(params["event_ticker"])
+            return {"markets": rows}
+        at = lambda s: SNOW.replace("knyc", s)                  # noqa: E731
+        got = pf.snow_day_limits([at(s) for s in ("knyc", "kord", "kphl", "kmsp", "kbuf")] + [NYC, SKI], get)
+        self.assertEqual((got, asked), ({SNOW: (0.34, None)}, ["KXSNOW-26DEC31"]))
+
+    def test_a_failed_read_says_nothing(self):
+        def down(path, params):
+            raise OSError("down")
+        self.assertEqual(pf.snow_day_limits([SNOW], down), {})
 
 
 class TestSnowLimits(unittest.TestCase):
@@ -901,6 +1041,143 @@ class TestWeather(_Book):
         self.assertEqual((self.reads, self.book.why(NYC)), ([], self.aside))
 
 
+class TestOurModels(_Book):
+    """Daily weather Kalshi lists no same bet on: the line through its event, and NOAA's child."""
+    def setUp(self):
+        super().setUp()
+        self.off, self.no_weather = (os.path.join(self.root, f) for f in ("weather_models_off.txt", "weather_off.txt"))
+        self.markets = highs()
+
+        def get(path, params):
+            if path == "/markets/orderbooks":
+                return {"orderbooks": [order_book(m) for m in self.markets if m["ticker"] in params["tickers"]]}
+            if params.get("event_ticker", "").startswith("KXSNOW"):
+                return {"markets": [kalshi("KXSNOW-26DEC31-NYC", 0.30, 0.34)]}
+            return {"markets": self.markets}
+        self.get, self.spawn, self.aside = get, self.book._spawn, None
+        self.book = self.new()
+        p = mock.patch.object(pf, "standing_aside", lambda slug, now: self.aside)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def new(self):
+        return pf.FairBook(self.root, self.logs.append, kalshi=self.get, spawn=self.spawn,
+                           weather_off_file=self.no_weather, models_off_file=self.off)
+
+    def write(self, ps, age_s=0.0, out=None):
+        ts = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        path = os.path.join(self.root, "noaa.json")
+        pf.write_json(path, {"generated_at": ts.isoformat(), "out": out or {}, "run": "x",
+                             "markets": {s: {"p": p, "event": pf.event_of(s)} for s, p in ps.items()}})
+        self.at = getattr(self, "at", time.time()) + 5          # two passes never share a file time
+        os.utime(path, (self.at, self.at))
+
+    def test_the_line_is_read_again_from_its_six_books(self):
+        self.book.set_markets({OVER[1]: "", NYC: ""})
+        self.book.refresh_twins()
+        was = self.book.get(OVER[1])
+        self.assertEqual((was.source, len(was.mids)), ("twin", 6))
+        self.markets = highs(mean=46.5)
+        self.book.tick(dict, [OVER[1]])
+        self.assertLess(self.book.get(OVER[1]).p, was.p - 0.01)
+        again = self.new()
+        again.load(json.loads(json.dumps(self.book.dump())))
+        self.assertEqual((again._twin, again._ticker), (self.book._twin, self.book._ticker))
+
+    def test_the_stream_watches_all_six(self):
+        class Stream:
+            def watch(self, tickers, mids):
+                self.got = tickers, mids
+        self.book.set_markets({OVER[1]: "", NYC: ""})
+        self.book.refresh_twins()
+        self.book.stream = stream = Stream()
+        self.book._watch_stream([OVER[1], NYC, GUST])
+        f = self.book.get(OVER[1])
+        self.assertEqual(sorted(stream.got[0]), sorted([m["ticker"] for m in self.markets] + ["KXHIGHNY-26DEC31-B42.5"]))
+        self.assertEqual({t: round(p, 9) for t, p in stream.got[1].items()},
+                         {t: round(p, 9) for t, p in zip(f.ticker.split(","), f.mids)})
+
+    def test_a_jump_names_our_market(self):
+        self.book.set_markets({OVER[1]: ""})
+        self.book.refresh_twins()
+        self.markets = highs(mean=48)
+        self.book.refresh_twins()
+        self.assertTrue(self.logs[0].startswith(f"JUMP {OVER[1]}: "), self.logs)
+        self.assertIn("jumped", self.book.why(OVER[1]))
+
+    def test_the_switch_leaves_kalshis_own_bets(self):
+        self.book.set_markets(dict.fromkeys((OVER[1], NYC, GUST, SNOW), ""))
+        self.book.refresh()
+        self.write({GUST: 0.4, SNOW: 0.2})
+        self.book.load_noaa()
+        self.assertTrue(all(self.book.get(s) for s in (OVER[1], NYC, GUST, SNOW)))
+        open(self.off, "w").close()
+        self.book.tick()
+        self.assertEqual({s: self.book.why(s) for s in (OVER[1], GUST, SNOW)},
+                         dict.fromkeys((OVER[1], GUST, SNOW), "our models of daily weather are switched off"))
+        self.assertIsNotNone(self.book.get(NYC))
+        self.assertEqual((self.logs[-1], self.procs), ("our models of daily weather are switched off", []))
+        self.assertTrue(self.new().models_off)
+        os.remove(self.off)
+        self.book.tick()
+        self.assertTrue(all(self.book.get(s) for s in (OVER[1], NYC, GUST, SNOW)))
+        open(self.no_weather, "w").close()
+        self.book.tick()
+        self.assertEqual({self.book.why(s) for s in (OVER[1], NYC, GUST, SNOW)}, {"daily weather is switched off"})
+
+    def test_its_child_runs_in_the_hours_it_prices_something(self):
+        self.book.set_markets(dict.fromkeys((OVER[1], NYC, GUST, SNOW), ""))
+        self.aside = "pays only in the six hours before its day"
+        self.book.tick()
+        self.assertEqual(self.procs, [])
+        self.aside = None
+        self.book.tick()
+        self.assertEqual(self.args[0][0][1:], [os.path.join(pf.HERE, "polymarket_fair.py"), "noaa", "--dir", self.root])
+        with open(os.path.join(self.root, "noaa_in.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"slugs": [SNOW, GUST]})
+        self.book.tick()
+        self.procs[0].code = 0
+        self.book.tick()
+        self.assertEqual(len(self.procs), 1)                    # its 20 min are not up
+        self.book._noaa_started -= pf.NOAA_S
+        self.book.tick()
+        self.assertEqual((len(self.procs), self.logs), (2, []))
+        self.book._noaa_started -= pf.NOAA_KILL_S + 1
+        self.book.tick()
+        self.assertTrue(self.procs[1].killed)
+        self.book.tick()
+        self.assertEqual((len(self.procs), self.logs[-1]), (2, "noaa pass failed (exit -9); see noaa.log"))
+        self.book._noaa_started -= pf.NOAA_S
+        self.book.tick()
+        self.book.stop()
+        self.assertEqual((len(self.procs), self.procs[2].killed), (3, True))
+
+    def test_its_file(self):
+        burst = GUST.replace("20to24", "gte35")
+        self.book.set_markets(dict.fromkeys((GUST, burst, SNOW, DSM), ""))
+        self.assertEqual(self.book.why(GUST), "no model value")
+        self.write({GUST: 0.436, burst: 0.01}, out={SNOW: "no forecast for that airport"})
+        self.book.load_noaa()
+        f = self.book.get(GUST)
+        self.assertEqual((f.p, f.band, f.source, f.event, f.ticker, f.max_bid), (0.436, pf.NOAA_BAND, "noaa", pf.event_of(GUST), "", None))
+        self.assertEqual((self.book.why(SNOW), self.book.why(DSM)), ("no forecast for that airport", "no model value"))
+        self.assertEqual(self.book.changes, 1)
+        self.write({GUST: 0.436, burst: 0.01})
+        self.book.load_noaa()                                   # the same forecast again: nothing to rank for
+        self.assertEqual((self.book.changes, self.book.why(SNOW)), (1, "no model value"))
+        self.write({GUST: 0.45, burst: 0.01}, age_s=pf.NOAA_MAX_AGE_S + 5)
+        self.book.load_noaa()
+        self.assertEqual((self.book.changes, self.book.why(GUST)), (2, "noaa source is stale"))
+
+    def test_snow_bids_no_more_than_a_trace_costs(self):
+        self.book.set_markets({SNOW: ""})
+        self.write({SNOW: 0.5})
+        self.book.load_noaa()
+        self.book.refresh()
+        f = self.book.get(SNOW)
+        self.assertEqual((f.edge("bid"), f.edge("ask")), (0.34, 0.5))
+
+
 class TestNewEvents(_Book):
     """The bot's side of polymarket_match: its child process, its file and its switch."""
     def setUp(self):
@@ -1037,6 +1314,10 @@ class TestNewEvents(_Book):
     def test_the_two_children_the_command_line_knows(self):
         with mock.patch.object(pf.mm, "child", return_value="2 fit") as child, mock.patch("builtins.print"):
             self.assertEqual(pf.main(["match", "--dir", self.root]), 0)
+        child.assert_called_once_with(self.root)
+        import polymarket_noaa as pn
+        with mock.patch.object(pn, "child", return_value="37 markets") as child, mock.patch("builtins.print"):
+            self.assertEqual(pf.main(["noaa", "--dir", self.root]), 0)
         child.assert_called_once_with(self.root)
 
 
