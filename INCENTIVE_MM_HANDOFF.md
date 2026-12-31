@@ -12511,3 +12511,15 @@ Jack 2026-12-31: "Yes", to "Want me to build the fix that makes the anti-bait wa
 - **Logs.** `join wait floor <ticker> bid: held 1c, not lifted to the ladder's 2c` (or `held under 1c`) when it first acts on a side; the join wait's start line says which mode is on.
 - **Off:** `IMM_JOIN_WAIT_EDGE=off` (or `dry`: logged, rests as before) in the launcher + `restart_imm.ps1 -Task`.
 - **Tests:** test_incentive_mm `TestJoinWaitEdge1231` (which sides count, the ladder at and under its floor on both sides, the rung under 1c, the listed side's fallback, the log, and the quote loop end to end at 1c and under 1c, on / dry / off).
+
+## 2026-12-31: a listed cheap-side market is held at its series' $ cap instead of leaving the list (Jack: "Yes")
+
+Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-up past a cap takes the market off the list, which is how both Greece bids came off. With the fix, the market would keep its smaller bid, as long as that bid still earns enough."
+
+- **Before.** `cap_series` kept or dropped whole rungs. At 07:27 ET on 12/31 KXVOTEGREECE-27ND-38's $1 top-up went from $80 to $100 and -40's ordinary pick grew to $80, both past the $40 cap, so both came off with a $40 rung resting.
+- **Now (`fit_listed`, `rung_within`, `hold_row` in `cheap_scan.py`).** Only where the markets listed THIS program period ask for more than the cap together: each first keeps the dollars it already rests, where a rung that size still earns enough; one that needs more takes it from the room left, cheapest first; what is left goes to growth, those short of the $1.20 aim first. No market's growth takes another off.
+- **"Earns enough"** is the scan's own test for a listed market: $1.00 for the period with what is banked, or the day rate x EXIT_FRAC once Kalshi's $0.01 minimum covers the period. Nothing that fits does: off the list, as before, and its room is used.
+- **What does not change.** The caps. A series whose listed rungs fit its cap. A market new to the list, every market at a renewal included: still all or nothing, best reward per $ first, after the listed ones. A market already off (Greece) does not come back by this.
+- **Logs.** `series cap: <ticker> held at YES 2c x2000 ($40) ..., not YES 2c x4000 ($80) ...` or `... nothing that fits ... earns enough: OFF the list` in `run-logs/cheap-scan/scan.log`; the summary line counts `held at the series cap`.
+- **Checked on live books** (08:39 ET, copies of the live files, nothing written) with the two 2032 nominee caps cut to $300 and $200: the old code dropped KXPRESNOMR-32-JMCE and left $40 of the cap unused, the new one held it at $40. With the real caps no 2032 rung was held.
+- **Tests:** test_cheap_scan `TestSeriesCapFit`.

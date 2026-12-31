@@ -65,7 +65,9 @@ its outcome and numbers: until 12/31 it read 193 and named the 9 that paid.
 --cap-usd goes with it (Jack 2026-12-23, KXFRPRES1RDEPT1ST: approved at $630 if
 every rung fills, and a day later the same scan read $1,443): the scan lists the
 series' rungs up to that total, the ones listed this period first, then the most
-modelled reward per $ at risk. Approve again without it to lift the cap.
+modelled reward per $ at risk. A listed rung grows only into the room left (Jack
+2026-12-31, KXVOTEGREECE: a top-up past the cap took the market off the list).
+Approve again without it to lift the cap.
 --market-usd goes with it too (Jack 2026-12-26, KXCPI and KXRONI at $200 a
 market, "starting with their next reward programs"): a program that starts after
 the approval lists each market's best-paying rung up to that, in place of
@@ -725,11 +727,57 @@ def main(argv=None) -> int:
             pass
 
 
-def cap_series(rows, st) -> int:
+def rung_within(alt, usd, a, floor_on):
+    """The rung the scan's own rules give a listed market held to `usd` at risk (`alt`: what
+    scan() scored it on), or None when nothing there earns enough to stay on the list."""
+    fit = [c for c in alt["cands"] if c["risk"] <= usd + 1e-6]
+    pick = pick_rung(fit, alt["max_usd"], alt["frac"])
+    if pick is None or not floor_on:
+        return pick
+    if alt["rate"] is not None:
+        return pick if pick["usd_day"] >= alt["rate"] * EXIT_FRAC else None
+    if (alt["banked"] or 0.0) + pick["proj"] >= a.floor_aim:
+        return pick
+    return floor_rung(fit, alt["banked"], alt["hrs"], a.floor_aim, a.floor)[0]
+
+
+def fit_listed(mine, cap, alts, a, floor_on) -> dict:
+    """THE SERIES CAP for markets listed this period whose rungs together ask for more than
+    `cap` (`mine`: the best reward per $ first): {ticker: its rung, None = off the list}.
+      1. each keeps the dollars it already rests, where a rung that size still earns enough
+      2. one that needs more to earn enough takes it from the room left, the cheapest first
+      3. the room still left goes to growth: those short of the $1 floor's aim, then the rest
+    so no market's growth takes another off the list (Jack 2026-12-31)."""
+    out, left = {}, cap
+    for r in mine:
+        room = min(alts[r["ticker"]]["listed"], left)
+        c = r["pick"] if r["pick"]["risk"] <= room + 1e-6 else rung_within(alts[r["ticker"]], room, a, floor_on)
+        out[r["ticker"]] = c
+        left -= c["risk"] if c else 0.0
+    for r in sorted((r for r in mine if out[r["ticker"]] is None), key=lambda r: r["pick"]["risk"]):
+        c = out[r["ticker"]] = rung_within(alts[r["ticker"]], left, a, floor_on)
+        left -= c["risk"] if c else 0.0
+
+    def at_aim(r):
+        alt = alts[r["ticker"]]
+        return (not floor_on or alt["rate"] is not None
+                or (alt["banked"] or 0.0) + out[r["ticker"]]["proj"] >= a.floor_aim)
+    for r in sorted((r for r in mine if out[r["ticker"]]), key=at_aim):
+        c = out[r["ticker"]]
+        room = c["risk"] + left
+        new = r["pick"] if r["pick"]["risk"] <= room + 1e-6 else rung_within(alts[r["ticker"]], room, a, floor_on)
+        if new and new["usd_day"] > c["usd_day"]:
+            out[r["ticker"]] = new
+            left = room - new["risk"]
+    return out
+
+
+def cap_series(rows, st, alts=None, a=None, floor_on=True) -> int:
     """THE SERIES CAP (--approve KXFOO --cap-usd N): the series' LIST rows past N dollars at
     risk together read "over the series cap" instead. Kept first: a market already listed for
-    this program period (no hourly churn), then the most modelled reward per $ at risk. Returns
-    how many rows it took off."""
+    this program period (no hourly churn), then the most modelled reward per $ at risk. Where
+    the listed ones have outgrown N between them, each is held to what fits (fit_listed, on
+    `alts`: {ticker: what scan() scored it on}). Returns how many rows it took off."""
     n = 0
     for s, e in (st.get("approved") or {}).items():
         cap = e.get("cap_usd") if isinstance(e, dict) else None
@@ -737,14 +785,40 @@ def cap_series(rows, st) -> int:
             continue
         left = float(cap)
         mine = [r for r in rows if r["verdict"] == "LIST" and series_of(r["ticker"]) == s]
-        for r in sorted(mine, key=lambda r: (not r["same_period"],
-                                             -r["pick"]["usd_day"] / max(r["pick"]["risk"], 0.01))):
-            if r["pick"]["risk"] <= left + 1e-6:
-                left -= r["pick"]["risk"]
-            else:
+        mine.sort(key=lambda r: (not r["same_period"], -r["pick"]["usd_day"] / max(r["pick"]["risk"], 0.01)))
+        listed = [r for r in mine if r["same_period"]]
+        held = {}
+        if alts and sum(r["pick"]["risk"] for r in listed) > left + 1e-6:
+            held = fit_listed(listed, left, alts, a, floor_on)
+        for r in mine:
+            want = r["pick"]
+            pick = held.get(r["ticker"], want)
+            if pick is None or pick["risk"] > left + 1e-6:
                 r["verdict"] = "over the series cap"
                 n += 1
+                if r["same_period"]:
+                    log(f"series cap: {r['ticker']} wants {_rung_s(want)}, and nothing that fits {s}'s "
+                        f"${cap:,.0f} earns enough: OFF the list")
+                continue
+            left -= pick["risk"]
+            if pick is not want:
+                hold_row(r, alts[r["ticker"]], pick, s, cap)
     return n
+
+
+def hold_row(r, alt, pick, s, cap) -> None:
+    """One listed row held to `pick` by its series' cap: its rung, projection and notes."""
+    want = r["pick"]
+    total = (alt["banked"] or 0.0) + pick["proj"]
+    r["pick"], r["capped"] = pick, _rung_s(want)
+    if "proj_total" in r:
+        r["proj_total"] = round(total, 2)
+    if r.get("floor") and pick["risk"] > alt["base"]["risk"]:
+        r["floor"]["proj_after"] = round(total, 2)
+    else:
+        r.pop("floor", None)            # (no top-up left to note)
+    log(f"series cap: {r['ticker']} held at {_rung_s(pick)} ${pick['usd_day']:.2f}/day, not {_rung_s(want)} "
+        f"${want['usd_day']:.2f}/day ({s}'s ${cap:,.0f}); projects ${total:.2f} for the period")
 
 
 def market_usd(t, pr, st, now):
@@ -798,6 +872,8 @@ def scan(a) -> int:
                      "your orders there": 0, "floor top-up": 0, "floor drop": 0}
     floor_on = FLOOR_MODE != "off" and a.floor_max_usd > 0
     banked = period_banked() if floor_on and listed_now else {}
+    capped = {s for s, e in (st.get("approved") or {}).items() if isinstance(e, dict) and e.get("cap_usd")}
+    alts = {}                           # what THE SERIES CAP may hold a listed market to
     for t, (m, hz) in sorted(far.items()):
         ob = books.get(t)
         if not ob:
@@ -813,10 +889,13 @@ def scan(a) -> int:
         rate = day_rate(pr, now)            # (set: no top-up toward a dollar in this period)
         cap = a.floor_max_usd if floor_on and same and rate is None else None
         big = market_usd(t, pr, st, now)    # (the best rung up to it, not the 75% one)
-        res = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), big or a.max_usd, hrs, cap_usd=cap,
-                        step=imm.market_price_step(m), frac=1.0 if big else None,
+        most, frac = big or a.max_usd, 1.0 if big else None
+        fits = same and series_of(t) in capped              # (its smaller rungs too: fit_listed)
+        res = best_rung(t, pr, ob, own.get(t, []), own_exact.get(t, []), most, hrs,
+                        cap_usd=most if cap is None and fits else cap,
+                        step=imm.market_price_step(m), frac=frac,
                         ranges=imm.market_price_ranges(m))
-        pick, cur, cands = res if cap is not None else (res[0], res[1], [])
+        pick, cur, cands = res if len(res) == 3 else (*res, [])
         if t in listed_now:
             cur = 0.0                   # what the bot earns there now is this list's rung
         r = {"ticker": t, "event": m.get("event_ticker"), "sub": (m.get("yes_sub_title") or "")[:40],
@@ -846,10 +925,16 @@ def scan(a) -> int:
             r["verdict"] = "bot earns more"
         else:
             r["verdict"] = "LIST"
+            if fits:
+                e = listed_now[t]
+                alts[t] = {"cands": cands, "base": pick, "max_usd": most, "frac": frac, "hrs": hrs, "rate": rate,
+                           "banked": banked_for(banked, t, pr["start"]),
+                           "listed": float(e.get("size") or 0) * float(e.get("px") or 0) / 100.0}
             if cap is not None:
                 apply_floor(r, t, pick, cands, banked_for(banked, t, pr["start"]), hrs, a, why)
         rows.append(r)
-    why["over the series cap"] = cap_series(rows, st)
+    why["over the series cap"] = cap_series(rows, st, alts, a, floor_on)
+    why["held at the series cap"] = sum(1 for r in rows if r.get("capped"))
     take = [r for r in rows if r["verdict"] == "LIST"]
     kept = {t: e for t, e in listed_now.items() if t in unread and keep(t)
             and ts(e.get("stop") or "1970-01-01T00:00:00Z") > now and t not in {r["ticker"] for r in take}}

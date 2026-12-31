@@ -617,6 +617,116 @@ class TestDollarFloor(_TempPaths):
         self.assertIn("OFF the list", text)
 
 
+class TestSeriesCapFit(_TempPaths):
+    """Jack 2026-12-31: "Yes", to "should I fix the cap problem in the scanner? Today a top-up
+    past a cap takes the market off the list, which is how both Greece bids came off. With the
+    fix, the market would keep its smaller bid, as long as that bid still earns enough." """
+    HRS = 24.0                                  # (so a rung's $/day is what it projects)
+    A = SimpleNamespace(floor_aim=1.20, floor=1.00, floor_max_usd=200.0)
+    T38, T40 = "KXFOO-27-38", "KXFOO-27-40"
+
+    def _c(self, risk, usd_day):
+        return {"side": "yes", "px": 1, "size": int(risk * 100), "share": 0.1, "usd_day": usd_day,
+                "risk": float(risk), "proj": usd_day * self.HRS / 24.0}
+
+    def _market(self, t, ladder, listed, banked=0.0, rate=None, same=True):
+        """(row, alt) as scan() leaves them: `ladder` = {risk $: $/day}, `listed` = $ on the list now."""
+        cands = [self._c(k, v) for k, v in sorted(ladder.items())]
+        pick = cs.pick_rung(cands, 100.0)
+        r = {"ticker": t, "verdict": "LIST", "same_period": same, "pick": pick}
+        if same and rate is None:
+            cs.apply_floor(r, t, pick, cands, banked, self.HRS, self.A, {"floor top-up": 0, "floor drop": 0})
+        return r, {"cands": cands, "base": pick, "max_usd": 100.0, "frac": None, "hrs": self.HRS, "rate": rate,
+                   "banked": banked, "listed": float(listed)}
+
+    def _cap(self, cap, *markets):
+        rows = [r for r, _ in markets]
+        alts = {r["ticker"]: alt for r, alt in markets if r["same_period"]}
+        n = cs.cap_series(rows, {"approved": {"KXFOO": {"cap_usd": float(cap)}}}, alts, self.A, True)
+        on = {r["ticker"]: r["pick"]["risk"] for r in rows if r["verdict"] == "LIST"}
+        self.assertLessEqual(sum(on.values()), cap + 1e-6)
+        self.assertEqual(n, len(rows) - len(on))
+        return on
+
+    def test_a_top_up_past_the_cap_stops_at_it(self):
+        r, alt = self._market(self.T38, {20: 0.50, 40: 0.70, 80: 0.85, 100: 1.00}, listed=40, banked=0.35)
+        self.assertEqual(r["pick"]["risk"], 80.0)               # the top-up the cap has no room for
+        self.assertEqual(self._cap(40, (r, alt)), {self.T38: 40.0})
+        self.assertEqual(r["proj_total"], 1.05)                 # over $1, short of the $1.20 aim
+        self.assertIn("$80", r["capped"])
+        with open(os.path.join(self.dir, "scan.log"), encoding="utf-8") as fh:
+            self.assertIn(f"series cap: {self.T38} held at YES 1c x4000 ($40)", fh.read())
+
+    def test_an_ordinary_pick_past_the_cap_is_held_too(self):
+        r, alt = self._market(self.T40, {20: 1.30, 40: 2.00, 80: 3.50}, listed=20)
+        self.assertEqual((r["pick"]["risk"], r.get("floor")), (80.0, None))
+        self.assertEqual(self._cap(40, (r, alt)), {self.T40: 40.0})     # it grows into the room there is
+        self.assertNotIn("floor", r)
+
+    def test_one_markets_growth_never_takes_another_off(self):
+        big = self._market(self.T38, {20: 2.0, 40: 4.0, 80: 9.0}, listed=20)
+        small = self._market(self.T40, {20: 1.3}, listed=20)
+        self.assertEqual(big[0]["pick"]["risk"], 80.0)
+        self.assertEqual(self._cap(40, big, small), {self.T38: 20.0, self.T40: 20.0})
+        big = self._market(self.T38, {20: 2.0, 40: 4.0, 80: 9.0}, listed=20)
+        small = self._market(self.T40, {20: 1.3}, listed=20)
+        self.assertEqual(self._cap(60, big, small), {self.T38: 40.0, self.T40: 20.0})
+
+    def test_the_room_left_goes_first_to_a_market_short_of_the_dollar_aim(self):
+        rich = self._market(self.T38, {20: 2.0, 40: 4.0, 80: 9.0}, listed=20)
+        short = self._market(self.T40, {20: 1.05, 40: 1.25, 80: 1.26}, listed=20)
+        self.assertEqual(short[0]["pick"]["risk"], 40.0)
+        self.assertEqual(self._cap(60, rich, short), {self.T38: 20.0, self.T40: 40.0})
+
+    def test_a_rung_that_cannot_earn_enough_inside_the_cap_comes_off(self):
+        poor = self._market(self.T38, {20: 0.30, 40: 0.60, 80: 1.10, 100: 1.25}, listed=40)
+        good = self._market(self.T40, {20: 1.3, 40: 2.5}, listed=20)
+        self.assertEqual(poor[0]["pick"]["risk"], 100.0)
+        self.assertEqual(self._cap(60, poor, good), {self.T40: 40.0})   # ...and its room is used
+        self.assertEqual(poor[0]["verdict"], "over the series cap")
+        with open(os.path.join(self.dir, "scan.log"), encoding="utf-8") as fh:
+            self.assertIn("nothing that fits KXFOO's $60 earns enough: OFF the list", fh.read())
+
+    def test_a_market_that_needs_more_takes_it_from_the_room_left(self):
+        need = self._market(self.T38, {20: 0.60, 40: 1.05, 80: 1.30}, listed=20)
+        good = self._market(self.T40, {20: 1.3}, listed=20)
+        self.assertEqual(self._cap(60, need, good), {self.T38: 40.0, self.T40: 20.0})
+
+    def test_a_listed_market_that_fits_and_every_new_one_read_as_before(self):
+        # under the cap together: nothing is held, whatever each rests now
+        a = self._market(self.T38, {20: 2.0, 40: 4.0}, listed=20)
+        b = self._market(self.T40, {20: 1.3}, listed=20)
+        self.assertEqual(self._cap(60, a, b), {self.T38: 40.0, self.T40: 20.0})
+        self.assertNotIn("capped", a[0])
+        # a market new to the list is all or nothing, and comes after every listed one
+        new = self._market("KXFOO-27-41", {20: 5.0, 40: 15.0}, listed=0, same=False)
+        old = self._market(self.T40, {20: 1.3, 40: 2.5}, listed=20)
+        self.assertEqual(self._cap(60, new, old), {self.T40: 40.0})
+        self.assertEqual(new[0]["verdict"], "over the series cap")
+
+    def test_under_the_one_cent_minimum_the_day_rate_decides(self):
+        # (payout_floor's switch: a listed rung leaves under rate x EXIT_FRAC, no $1 to reach)
+        ladder = {20: 0.19, 40: 0.40, 80: 0.80}
+        self.assertEqual(self._cap(20, self._market(self.T38, ladder, listed=20, rate=0.20)), {self.T38: 20.0})
+        self.assertEqual(self._cap(20, self._market(self.T38, ladder, listed=20, rate=0.40)), {})
+
+    def test_an_hourly_scan_keeps_it_listed_and_then_holds_still(self):
+        """The whole run, --write: a rung listed before its series got a $40 cap."""
+        scan = TestMarketUsd._scan
+        me = SimpleNamespace(T=self.T38, OTHER="KXBAR-28-A", assertEqual=self.assertEqual, list_path=self.list_path)
+        now = datetime.now(timezone.utc)
+        start, end = now - timedelta(days=1), (now + timedelta(days=5)).replace(microsecond=0)
+        st = {"approved": {"KXFOO": {}, "KXBAR": {}}, "rejected": {}, "seen": {}}
+        first = scan(me, start, st, end=end)
+        self.assertGreater(first[self.T38]["risk_usd"], 40.0)
+        st["approved"]["KXFOO"] = {"cap_usd": 40.0}
+        held = scan(me, start, st, end=end)
+        self.assertLessEqual(held[self.T38]["risk_usd"], 40.0)
+        self.assertGreater(held[self.T38]["risk_usd"], 0.0)
+        self.assertEqual(held["KXBAR-28-A"], first["KXBAR-28-A"])        # no cap: untouched
+        self.assertEqual(scan(me, start, st, end=end), held)             # ...and the next hour moves nothing
+
+
 class TestHeldKeep(_TempPaths):
     """Jack 2026-11-10: "if i already have $100 of exposure, stop quoting that
     side. and try to unwind at breakeven or better" -- the bot unwinds only a
