@@ -24,6 +24,7 @@ OVER = [f"tc-temp-nychigh-2026-12-31-{x}f" for x in ("lt43", "gte43lt44", "gte45
 
 ANN, BO, CY = (f"oscw-2027-03-14-{x}" for x in "abc")
 GOALS, POINTS = "aachc-nhl-plrgoals40-2027-04-10-artpan", "aachc-nhl-plrpts100-2027-04-10-artpan"
+BTC, BTC_RANGE, SOL_RANGE = (f"cpc{x}-wk-2027-01-08-{y}" for x, y in (("-btc-above", "50000"), ("-btc-range", "50000"), ("sol-sol-range", "60")))
 OPENING, SEASON = "asscmlb-mlb-openingday-2027-08-31-mar31", "agpcmlb-mlb-seasongames-2027-12-31-gt1215"
 
 
@@ -92,6 +93,13 @@ class TestSlugs(unittest.TestCase):
             (GOALS, "KXNHLSEASONGOALS-27C40", "name", None),
             (OPENING, "KXMLBOPENINGDAY-27", "ticker", "27APR01"),
             (SEASON, "KXMLBSEASONGAMES-27", "strike", 1215.0),
+            (BTC, "KXBTCD-27JAN0817", "coin", ("above", 50000.0, 0.0101)),
+            (BTC_RANGE, "KXBTC-27JAN0817", "coin", ("range", 50000.0, 0.0101)),
+            ("cpc-btc-range-wk-2027-01-08-above-69000", "KXBTC-27JAN0817", "coin", None),       # its pool counts the ends
+            ("cpc-btc-range-wk-2027-01-08-below-30000", "KXBTC-27JAN0817", "coin", None),
+            ("cpcsol-sol-above-wk-2027-10-29-60", "KXSOLD-27OCT2917", "coin", ("above", 60.0, 0.00011)),
+            (SOL_RANGE, "KXSOLE-27JAN0817", "coin", ("range", 60.0, 0.0101)),
+            ("cpcxrp-xrp-above-wk-2027-01-08-0p75", "KXXRPD-27JAN0817", "coin", ("above", 0.75, 0.00011)),
             # no such bet on Kalshi: the airport, what, and the first and last number that wins
             (DSM, "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", 40, 41)),
             ("tc-temp-dsmhigh-2026-12-31-lt40f", "tc-temp-dsmhigh-2026-12-31", "noaa", ("KDSM", "high", None, 39)),
@@ -112,7 +120,9 @@ class TestSlugs(unittest.TestCase):
                      "tc-temp-nychigh-2026-12-29-gt40", "tc-temp-nychigh-2026-12-29-f", "tc-temp-nychigh-2026-02-30-gte40f",
                      "tc-temp-dsmlow-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-kjfk-2026-12-31-gte30",
                      "windcli-wind-daily-klga-2026-12-31-30", "snowcli-snow-daily-2026-12-31-kden", "snowcli-snow-newyearseve-knyc",
-                     "pvwc-uspp-nh-2028-01-22-dem-jonoss", "aachc-nhl-plrassists60-2027-04-10-conmcd", "tec-mlb-nlds-sd-mil-2026-10-09-w-sd"):
+                     "pvwc-uspp-nh-2028-01-22-dem-jonoss", "aachc-nhl-plrassists60-2027-04-10-conmcd", "tec-mlb-nlds-sd-mil-2026-10-09-w-sd",
+                     "cpceth-eth-above-wk-2027-01-08-1500", "cpcxrp-xrp-range-wk-2027-01-08-0p75", "cpc-btc-hit-h-w-2027-01-08-52500",
+                     "cpc-btc-updown-1d-2027-01-08-2200z", "cpc-btc-above-yr-2027-12-31-50000"):
             self.assertIsNone(pf.covers(slug), slug)
         self.assertEqual(pf.covers(SKI), "ski")
 
@@ -124,7 +134,8 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual(pf.family("pvwc-uspp-sc-2028-01-22-dem-jonoss"), "elections")
         self.assertEqual({pf.family(s) for s in (NYC, RAIN, DSM, GUST, SNOW)}, {"weather"})
         self.assertEqual({pf.family(s) for s in (GOALS, POINTS, OPENING, SEASON)}, {"sports"})
-        self.assertEqual(pf.family("cbbc-duke-unc"), "other")
+        self.assertEqual([(pf.family(s), pf.size_kind(s)) for s in (BTC, BTC_RANGE, SOL_RANGE)], [("crypto", "crypto")] * 3)
+        self.assertEqual({pf.family(s) for s in ("cbbc-duke-unc", "cpceth-eth-above-wk-2027-01-08-1500")}, {"other"})
 
     def test_names(self):
         self.assertEqual(pf.norm_name("Donald J. Trump"), pf.norm_name("Donald Trump"))
@@ -149,6 +160,8 @@ class TestSlugs(unittest.TestCase):
         some = (NYC, RAIN, DSM, GUST, SNOW)
         self.assertEqual([pf.groups(s) for s in some], [["weather:2026-12-31"]] * 5)
         self.assertEqual([pf.size_kind(s) for s in some], [pf.size_kind("cbbc-duke-unc")] * 5)
+        # the coins move together
+        self.assertEqual([pf.groups(s, "$50,000 or above") for s in (BTC, BTC_RANGE, SOL_RANGE)], [["coin:2027-01-08"]] * 3)
         # a player's season is one bet, so is the end of baseball's lockout
         self.assertEqual([pf.groups(s, "Artemi Panarin") for s in (GOALS, POINTS)], [["person:artemi panarin"]] * 2)
         self.assertEqual([pf.groups(s, "April 1") for s in (OPENING, SEASON)], [["release:mlb-2027"]] * 2)
@@ -163,6 +176,8 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual([pf.exclusive(s) for s in (SKI, "cpic-uscpi-dec-mom-2027-01-13-gt0pt2pct",
                                                     "rdc-usfed-fomc-2027-01-27-cut50", "ewc-usp-2028-11-07-jdvan",
                                                     "pvwc-usp-tx-2028-11-07-dem", NYC)], [False, False, True, True, True, True])
+        self.assertEqual([pf.event_of(s) for s in (BTC, BTC_RANGE, SOL_RANGE)], ["KXBTCD-27JAN0817", "KXBTC-27JAN0817", "KXSOLE-27JAN0817"])
+        self.assertEqual([pf.exclusive(s) for s in (BTC, BTC_RANGE, "cpc-btc-range-wk-2027-01-08-above-69000")], [False, True, True])
         self.assertEqual([pf.direction(s) for s in (SKI, "pvwc-usp-tx-2028-11-07-rep",
                                                     "ewc-usp-party-2028-11-07-dem")], [1, -1, 1])
 
@@ -211,6 +226,11 @@ class TestClock(unittest.TestCase):
             self.assertTrue(got is None if why is None else why in (got or ""), (slug, now, got))
         with mock.patch.object(pf, "kalshi_closed", lambda now: True):
             self.assertIn("closure", pf.standing_aside(la, at(22)))
+
+    def test_a_coin_leaves_twelve_hours_before_its_price(self):
+        at = lambda d, h, m=0: pf.standing_aside(BTC, datetime(2027, 1, d, h, m, tzinfo=pf.ET))      # noqa: E731
+        self.assertEqual([at(2, 0), at(8, 4, 59), at(8, 5), at(8, 17), at(9, 1)], [None, None] + ["its last 12 hours"] * 3)
+        self.assertEqual(at(7, 4), pf.CLOSED)                      # Kalshi's Thursday closure
 
     def test_the_days_whose_weather_pays_now(self):
         at = lambda h, m=0, d=30: datetime(2026, 12, d, h, m, tzinfo=pf.ET)      # noqa: E731
@@ -263,6 +283,34 @@ class TestTwins(unittest.TestCase):
         for ends, want in (("lt42f", low), ("gte50f", high), ("gte49f", None), ("lt43f", None), ("gte43lt44f", None)):
             tw = pf.twin_of("tc-temp-nychigh-2026-12-31-" + ends)
             self.assertIs(pf.find_twin(tw, "", ms), want, ends)
+
+    def test_a_coin_is_the_same_strike_or_both_ends_of_a_range(self):
+        strike = lambda kind, lo, hi=None: kalshi("KX", 0.3, 0.32, strike_type=kind, floor_strike=lo, cap_strike=hi)   # noqa: E731
+        for slug, title, m, same in (
+                (BTC, "$50,000 or above", strike("greater", 49999.99), True),
+                (BTC, "$50,000 or above", strike("greater", 50000), False),                 # strictly above is another bet
+                (BTC, "$50,000 or above", strike("greater", 49499.99), False),
+                (BTC, "$50,000 or above", strike("between", 49999.99, 50499.99), False),
+                (BTC, "$50,000 or above", strike("greater", None), False),
+                ("cpcsol-sol-above-wk-2027-01-08-60", "$60 or above", strike("greater", 59.9999), True),
+                ("cpcxrp-xrp-above-wk-2027-01-08-0p7", "$0.70 or above", strike("greater", 0.6999), True),
+                ("cpcxrp-xrp-above-wk-2027-01-08-0p75", "$0.75 or above", strike("greater", 0.7399), False),
+                (BTC_RANGE, "$50,000 to $50,499.99", strike("between", 50000, 50499.99), True),
+                (BTC_RANGE, "$50,000 to $50,999.99", strike("between", 50000, 50499.99), False),       # one of them is wider
+                (BTC_RANGE, "$50,000 to $50,499.99", strike("between", 49500, 49999.99), False),
+                (BTC_RANGE, "$50,000 to $50,499.99", strike("greater", 50000), False),
+                (BTC_RANGE, "", strike("between", 50000, 50499.99), False),
+                (SOL_RANGE, "$60 to $60.99", strike("between", 60, 60.9999), True),
+                ("cpc-btc-range-wk-2027-01-08-above-69000", "$69,000 or above", strike("greater", 68999.99), False)):
+            self.assertEqual(pf.find_twin(pf.twin_of(slug), title, [m]) is m, same, (slug, title, m))
+
+    def test_a_coin_stays_a_cent_inside_its_fair(self):
+        book = lambda bid, ask: lambda path, params: {"markets": [       # noqa: E731
+            kalshi("KXBTCD-27JAN0817-T49999.99", bid, ask, strike_type="greater", floor_strike=49999.99)]}
+        fair = pf.twin_fairs({BTC: "$50,000 or above"}, 1000.0, book(0.50, 0.51))[0][BTC]
+        self.assertEqual([round(fair.edge(side), 4) for side in ("bid", "ask")], [0.495, 0.515])
+        for bid, ask, why in ((0, 0.01, "one-sided"), (0.50, 0.54, "wide")):                # the temperatures' rule is not theirs
+            self.assertIn(why, pf.twin_fairs({BTC: ""}, 1000.0, book(bid, ask))[1][BTC])
 
     def test_rain_is_one_read_and_an_event_for_each_city(self):
         calls = []
@@ -1520,6 +1568,51 @@ class TestWeather(_Book):
         self.book.set_markets({NYC: ""})
         self.book.refresh_twins()
         self.assertEqual((self.reads, self.book.why(NYC)), ([], self.aside))
+
+
+class TestCoins(_Book):
+    """Their switch, and a fair that is not kept as long as the others."""
+    def setUp(self):
+        super().setUp()
+        self.reads, self.off_file = [], os.path.join(self.root, "crypto_off.txt")
+        self.markets = [kalshi("KXBTCD-27JAN0817-T49999.99", 0.50, 0.52, strike_type="greater", floor_strike=49999.99)]
+        self.book = pf.FairBook(self.root, self.logs.append, spawn=None, crypto_off_file=self.off_file,
+                                kalshi=lambda path, params: self.reads.append(params) or {"markets": self.markets})
+        self.aside = None
+        p = mock.patch.object(pf, "standing_aside", lambda slug, now: self.aside)
+        p.start()
+        self.addCleanup(p.stop)
+        self.book.set_markets({BTC: "$50,000 or above"})
+        self.book.refresh_twins()
+
+    def test_the_switch(self):
+        self.assertAlmostEqual(self.book.get(BTC).p, 0.51)
+        open(self.off_file, "w").close()
+        self.assertTrue(pf.FairBook(self.root, self.logs.append, crypto_off_file=self.off_file).crypto_off)
+        self.book.tick()
+        self.assertEqual((self.book.get(BTC), self.book.why(BTC)), (None, "coins are switched off"))
+        self.assertEqual((self.book.changes, self.logs), (1, ["coins are switched off"]))
+        n = len(self.reads)
+        self.book.refresh_twins()
+        self.assertEqual(len(self.reads), n)
+        os.remove(self.off_file)
+        self.book.tick()
+        self.book.refresh_twins()
+        self.assertAlmostEqual(self.book.get(BTC).p, 0.51)
+
+    def test_out_it_is_not_read(self):
+        self.reads.clear()
+        self.aside = "its last 12 hours"
+        self.book.refresh_twins()
+        self.assertEqual((self.reads, self.book.why(BTC)), ([], self.aside))
+
+    def test_it_does_not_wait_long_for_a_read_that_fails(self):
+        party, ts = "ewc-usp-party-2028-11-07-dem", self.book._twin[BTC].ts
+        self.book._twin[party] = pf.Fair(0.5, 0.03, "twin", "E", ts)
+        for later, coin, other in ((100, True, True), (130, False, True), (310, False, False)):
+            now = datetime.fromtimestamp(ts + later, timezone.utc)
+            self.assertEqual([self.book.get(s, now) is not None for s in (BTC, party)], [coin, other], later)
+        self.assertEqual(self.book.why(BTC, now), pf.STALE)
 
 
 class TestOurModels(_Book):

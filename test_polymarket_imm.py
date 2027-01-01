@@ -646,6 +646,9 @@ class TestFairQuotes(unittest.TestCase):
         self.assertEqual(at(0.425), {"bid": 4000, "ask": 4150})             # the ask the same way
         self.assertEqual(at(0.4275), {"bid": 4000})
         self.assertEqual(at(0.375), {})                                     # the 3c band has no slack
+        self.assertEqual(at(0.41, slack=-0.01), {"bid": 4000})              # below zero a side stays 1c inside it
+        self.assertEqual(at(0.409, slack=-0.01), {"bid": 3990})
+        self.assertEqual(at(0.405, slack=-0.01), {"ask": 4150})
 
     def test_octobers_bot_ignores_fairs(self):
         c = cfg(levels=((0, 50.0),))
@@ -915,6 +918,12 @@ class TestFairRun(unittest.TestCase):
         bot.cycle()
         self.assertEqual({s: x.times for s, x in bot.selected.items()}, {DEM: 3, WX: 1})
         self.assertEqual({o.remaining for o in bot.orders.values() if o.slug == WX}, {50.0})
+
+    def test_overnight_coins_keep_their_days_size(self):
+        coin = "cpc-btc-above-wk-2099-01-09-50000"
+        bot = self.night_bot([DEM, coin])
+        bot.cycle()
+        self.assertEqual({s: x.times for s, x in bot.selected.items()}, {DEM: 3, coin: 1})
 
     def own_bot(self, slugs, make=None, **kw):
         """The real FairBook, for markets on Polymarket's own price; Kalshi lists nothing."""
@@ -1236,7 +1245,7 @@ class TestFairTestProfile(unittest.TestCase):
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
         self.assertEqual((c.rest_share, c.levels, c.pos_cap), (1.0, ((0, 50.0),), 100.0))
-        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0})
+        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0})
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))

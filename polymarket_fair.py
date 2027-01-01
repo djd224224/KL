@@ -18,7 +18,8 @@ watching it, or where Kalshi's bot quotes without a fair too:
         events of 2026-12-28; for every later one polymarket_match.py finds it, in a child
         process (`polymarket_fair.py match`), and `use_pairs` takes its answer in. Where Kalshi
         cuts a day's temperature at other degrees, the fair is read off a line through the books
-        of its whole event (`_curve_fair`). Season-long sport: polymarket_sports.py.
+        of its whole event (`_curve_fair`). Season-long sport: polymarket_sports.py. Coins on
+        Friday at 5 PM: always 1c or more from Kalshi's middle, and out for the last 12 hours.
   noaa  daily weather Kalshi lists no same bet on: Des Moines's high, the day's strongest gust, and
         whether a day brings 0.1 inch of snow. polymarket_noaa.py's models of NOAA's hourly
         forecast, in a child process, `polymarket_fair.py noaa`.
@@ -33,7 +34,7 @@ day's snow gets no bid over Kalshi's ask on a trace of it (`snow_day_limits`).
 
 No fair, no quote. A fair also goes away on a clock: `standing_aside` (a data release from
 midnight ET of its day, a ski date's last days, an election's last week, a weather day that
-has begun, Kalshi's weekly closure; polymarket_own has its own clock), a game of the league being on
+has begun, a coin's last hours, Kalshi's weekly closure; polymarket_own has its own clock), a game of the league being on
 (polymarket_sports.Games), snow falling now, a Kalshi price
 that just jumped, a stop (polymarket_risk.Stops), or a source that stopped refreshing (`max_age`).
 
@@ -68,6 +69,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SKI_BAND = 0.04          # a book's middle further than this from the fair: nobody quotes it
 TWIN_BAND = 0.03
 STATE_SLACK = 0.01       # a state winner's quote may sit this far past its fair (0 = never past it)
+COIN_SLACK = -0.01       # ... and a coin's stays this far inside it: the coin moves between two reads
+COIN_LAST_H = 12.0       # coins are out this long before 5 PM ET of their Friday: a strike then swings on the minute
 SKI_S = 20 * 60.0        # the ski child starts this often ...
 SKI_KILL_S = 25 * 60.0   # ... and is stopped when it runs this long
 SKI_MAX_AGE_S = 50 * 60.0
@@ -82,6 +85,7 @@ EACH_PASS_OFF = "each_pass_off.txt"      # while this file is in the fair folder
 STREAM_OFF = "kalshi_stream_off.txt"     # ... and this one stops Kalshi's stream from calling a pass early
 LIST_LATE_S = 30.0       # Kalshi's market list is up to this far behind its order books
 TWIN_MAX_AGE_S = 5 * 60.0
+COIN_MAX_AGE_S = 2 * 60.0          # a coin does not wait that long for a Kalshi read that fails
 TWIN_MAX_SPREAD = 0.03   # Kalshi's book has to be this tight ...
 TWIN_MIN_SIZE = 10.0     # ... with this many contracts on each touch
 TEMP_MAX_SPREAD = 0.20   # a day's temperature goes by the middle of a book this wide too (`kalshi_mid`)
@@ -117,7 +121,7 @@ class Fair:
     source: str          # "ski" | "twin" | "noaa" | "book"
     event: str           # the resort-date, or Kalshi's event
     ts: float            # when the source read it
-    slack: float = 0.0   # how far past p a side may sit: a bid above it, an ask below it
+    slack: float = 0.0   # how far past p a side may sit: a bid above it, an ask below it (< 0: it stays that far away)
     ticker: str = ""     # Kalshi's market ("" = none; all of its event's, comma by comma, with `mids`)
     max_bid: Optional[float] = None    # Kalshi sells the same thing here: never bid more
     min_ask: Optional[float] = None    # Kalshi buys it here: never ask less
@@ -179,15 +183,22 @@ _GUST_RE = re.compile(r"^windcli-wind-daily-([a-z]{4})-(\d{4}-\d\d-\d\d)-(?:lte(
 _GUSTS = {"klga": 5, "kmdw": 6, "ksea": 8}
 _SNOW_DAY_RE = re.compile(r"^snowcli-snow-daily-(\d{4}-\d\d-\d\d)-([a-z]{4})$")     # 0.1 inch or more
 _SNOW_DAYS = ("kbtv", "kbuf", "kcle", "kdca", "kdtw", "kmke", "kmsp", "knyc", "kord", "kphl", "kpit", "kslc", "ksyr")
+# A coin's price on Friday at 5 PM ET: both sites pay on the average of the same index's last 60 seconds (rules
+# read 2026-12-31). Kalshi's series, and how far under a round strike it writes its own. Left out: Ether,
+# whose strikes Kalshi has elsewhere, XRP's ranges, which it cuts narrower, and what it lists nothing for.
+_COIN_RE = re.compile(r"^cpc(?:sol|xrp)?-(btc|sol|xrp)-(above|range)-wk-(\d{4}-\d\d-\d\d)-(?:(above|below)-)?(\d+)(?:p(\d+))?$")
+_COINS = {("btc", "above"): ("KXBTCD", 0.0101), ("btc", "range"): ("KXBTC", 0.0101), ("sol", "above"): ("KXSOLD", 0.00011),
+          ("sol", "range"): ("KXSOLE", 0.0101), ("xrp", "above"): ("KXXRPD", 0.00011)}
 _JOBS_RE = re.compile(r"^nfpc-usnfp-sa-([a-z]+)-(\d{4})-(\d\d)-\d\d-gt(neg)?(\d+)(k?)$")
 
 
 @dataclass(frozen=True)
 class Twin:
     event: str           # Kalshi's event ticker, or with "noaa" the start its slugs share
-    how: str             # "name" | "strike" | "ticker" | "bucket" | "noaa" (nothing on Kalshi)
+    how: str             # "name" | "strike" | "ticker" | "bucket" | "coin" | "noaa" (nothing on Kalshi)
     key: object          # None (use the title) | the strike | the market's ticker suffix | (from, to) degrees
-                         # | what polymarket_noaa.chance takes
+                         # | (above or range, its price, how far off Kalshi writes it), None past the last
+                         # strike | what polymarket_noaa.chance takes
 
 
 def _num(text: str) -> Optional[float]:
@@ -277,6 +288,17 @@ def weather_paying(slugs, now: datetime) -> frozenset:
     return frozenset(t for t in starts if timedelta(0) < t - now <= timedelta(hours=6))
 
 
+def _coin(slug: str) -> Optional[Twin]:
+    """A coin's price on Friday at 5 PM ET. Every market of such a ladder answers, those Kalshi
+    lacks too (the two ends, the strikes far out): each takes its part of the pool."""
+    m = _COIN_RE.match(slug)
+    if not m or (m[1], m[2]) not in _COINS:
+        return None
+    (series, off), (y, mon, d) = _COINS[m[1], m[2]], m[3].split("-")
+    return Twin(f"{series}-{y[2:]}{_MONTHS[int(mon) - 1]}{d}17", "coin",
+                None if m[4] else (m[2], float(f"{m[5]}.{m[6] or 0}"), off))
+
+
 def _by_hand(slug: str) -> Optional[Twin]:
     """Checked by hand on 2026-12-28: same source, same release or office, strictly 'above'
     on both sides. 2028 states on 12-29: Polymarket pays the statewide vote, Kalshi the most
@@ -311,7 +333,7 @@ def _by_hand(slug: str) -> Optional[Twin]:
     if b:
         return Twin(b.kalshi, b.how, b.key)
     w = weather(slug)
-    return w[0] if w else None
+    return w[0] if w else _coin(slug)
 
 
 def covers(slug: str) -> Optional[str]:
@@ -344,6 +366,8 @@ def family(slug: str) -> str:
         return "weather"
     if ps.bet(slug):
         return "sports"
+    if _coin(slug):
+        return "crypto"
     return "elections" if twin_of(slug) else _own(slug) or "other"
 
 
@@ -360,13 +384,13 @@ def _follows_twin(slug: str) -> bool:
 
 
 def size_kind(slug: str) -> str:
-    """Which of Config.sizes a market rests: a vote, an award, snow, or U.S. data (jobs, CPI, GDP
-    and the Fed; not the other central banks). '' = the size of everything else."""
+    """Which of Config.sizes a market rests: a vote, an award, snow, a coin, or U.S. data (jobs, CPI,
+    GDP and the Fed; not the other central banks). '' = the size of everything else."""
     if election(slug):
         return "election"
     if slug.startswith("tac-"):                  # Oscars, Globes, Critics Choice, Grammys: winners, nominees
         return "awards"
-    return "ski" if family(slug) == "ski" else "us_data" if _US_DATA_RE.match(slug) else ""
+    return family(slug) if family(slug) in ("ski", "crypto") else "us_data" if _US_DATA_RE.match(slug) else ""
 
 
 def event_of(slug: str) -> str:
@@ -390,6 +414,8 @@ def exclusive(slug: str) -> bool:
     if slug in _PAIRS:
         return _PAIRS[slug]["me"]
     tw = twin_of(slug)
+    if tw and tw.how == "coin":
+        return "-range-wk-" in slug
     return tw.how != "strike" and not ps.bet(slug) if tw else bool(_own(slug)) and po.exclusive(slug)
 
 
@@ -425,7 +451,8 @@ _REGION = {**dict.fromkeys(("killington", "loon", "mount-snow", "okemo", "stowe"
 def groups(slug: str, title: str = "") -> List[str]:
     """The bets this market shares with others, as 'kind:which' (Config.group_caps limits
     the dollars in each): one storm, one resort, one person, one data release, one
-    evening's forecasts, one national swing between the parties."""
+    evening's forecasts, one week of coins, which move together, one national swing between the
+    parties."""
     m = _SKI_RE.match(slug)
     if m:
         return [f"resort:{m[1]}", f"region:{_REGION.get(m[1], 'other')}"]
@@ -437,6 +464,8 @@ def groups(slug: str, title: str = "") -> List[str]:
         return [f"release:{d[1] if d else slug}"]
     if fam == "weather":
         return [f"weather:{_DATE_RE.search(slug)[1]}"]
+    if fam == "crypto":
+        return [f"coin:{_DATE_RE.search(slug)[1]}"]
     if fam == "states" or _PARTY_RE.match(slug):
         return ["party:2028"]            # both sides of it: Democratic up is Republican down
     if fam == "sports":                  # a player's goals and points; the end of the lockout
@@ -470,6 +499,9 @@ def standing_aside(slug: str, now: datetime) -> Optional[str]:
         return p.get("off") or mm.dark_now(p["dark"], today) or (CLOSED if kalshi_closed(now) else None)
     if b := ps.bet(slug):
         return ps.past(b, today) or (CLOSED if kalshi_closed(now) else None)
+    if _coin(slug):
+        end = datetime.fromisoformat(_DATE_RE.search(slug)[1] + "T17:00").replace(tzinfo=ET)
+        return f"its last {COIN_LAST_H:.0f} hours" if end - now <= timedelta(hours=COIN_LAST_H) else CLOSED if kalshi_closed(now) else None
     w = weather(slug)
     if w and now >= w[1]:
         return "its day has begun"
@@ -541,6 +573,17 @@ def _between(m: dict) -> tuple:
     return ask if 0 < ask < 1 else None, bid if 0 < bid < 1 else None, m.get("ticker") or ""
 
 
+def _same_coin(key: Optional[tuple], title: str, m: dict) -> bool:
+    """Kalshi writes "$50,000 or above" as above 49,999.99. A range is the same when both its ends
+    are; the upper one stands in Polymarket's title alone ("$50,000 to $50,499.99")."""
+    kind, x, off = key or ("", 0.0, 0.0)
+    low, high = m.get("floor_strike"), m.get("cap_strike")
+    if kind == "above":
+        return m.get("strike_type") == "greater" and low is not None and 0 < x - _f(low) <= off
+    return kind == "range" and m.get("strike_type") == "between" and None not in (low, high) \
+        and abs(_f(low) - x) < 1e-6 and abs(_f(high) - _f(title.rsplit("$", 1)[-1].replace(",", ""))) <= off
+
+
 def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
     """The one market in Kalshi's event that matches; two matches are no match."""
     if twin.how == "ticker":
@@ -550,6 +593,8 @@ def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
                 and abs(_f(m["floor_strike"]) - float(twin.key)) < 1e-6]
     elif twin.how == "bucket":
         hits = [m for m in markets if _bucket(m) == twin.key]
+    elif twin.how == "coin":
+        hits = [m for m in markets if _same_coin(twin.key, title, m)]
     else:
         want = norm_name(title)
         hits = [m for m in markets if want and norm_name(m.get("yes_sub_title") or "") == want]
@@ -562,7 +607,7 @@ def _twin_fair(slug: str, event: str, m: dict, now_ts: float, wide: bool = False
     if p is None:
         return None, reason
     bid, ask = _quote(m)
-    return Fair(p, TWIN_BAND, "twin", event, now_ts, STATE_SLACK if family(slug) == "states" else 0.0,
+    return Fair(p, TWIN_BAND, "twin", event, now_ts, {"states": STATE_SLACK, "crypto": COIN_SLACK}.get(family(slug), 0.0),
                 m.get("ticker") or "", width=round(ask - bid, 4)), ""
 
 
@@ -887,7 +932,7 @@ class FairBook:
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
-                 awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = ""):
+                 awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -898,6 +943,7 @@ class FairBook:
         self.awards_off_file = awards_off_file         # ... and this one: an award only where Kalshi's book is a fair
         self.calm_off_file = calm_off_file             # ... and this one: a price that stood still is not taken as it is
         self.wide_off_file = wide_off_file             # ... and this one: no temperature off a wide Kalshi book
+        self.crypto_off_file = crypto_off_file         # ... and this one: no coins
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -955,6 +1001,7 @@ class FairBook:
         self.awards_off = bool(awards_off_file) and os.path.exists(awards_off_file)
         self.calm_off = bool(calm_off_file) and os.path.exists(calm_off_file)
         self.wide_off = bool(wide_off_file) and os.path.exists(wide_off_file)
+        self.crypto_off = bool(crypto_off_file) and os.path.exists(crypto_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -983,6 +1030,7 @@ class FairBook:
         return [s for s in slugs if covers(s) == "twin"
                 and not (s in _PAIRS and (self.new_off or standing_aside(s, at)))
                 and not (weather(s) and (self.weather_off or standing_aside(s, at)))
+                and not (_coin(s) and (self.crypto_off or standing_aside(s, at)))
                 and not (ps.bet(s) and self._aside(s, "twin", at))]
 
     def refresh_twins(self) -> None:
@@ -1127,7 +1175,8 @@ class FairBook:
                                  ("kalshi_off", self.kalshi_off_file, "kinds quoted because Kalshi's bot does are"),
                                  ("awards_off", self.awards_off_file, "awards on Polymarket's own price are"),
                                  ("calm_off", self.calm_off_file, "taking a price that has stood still is"),
-                                 ("wide_off", self.wide_off_file, "temperatures off a wide Kalshi book are")):
+                                 ("wide_off", self.wide_off_file, "temperatures off a wide Kalshi book are"),
+                                 ("crypto_off", self.crypto_off_file, "coins are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
@@ -1340,6 +1389,8 @@ class FairBook:
             return "new events are switched off"
         if self.weather_off and weather(slug):
             return "daily weather is switched off"
+        if self.crypto_off and _coin(slug):
+            return "coins are switched off"
         sport = ps.bet(slug)
         if self.kalshi_off and (sport or (source == "book" and po.as_kalshi(slug))):
             return "kinds quoted because Kalshi's bot does are switched off"
@@ -1362,7 +1413,8 @@ class FairBook:
             if source == "twin":
                 return None, self._twin_why.get(slug, "Kalshi not read yet")
             return None, (self._ski_out if source == "ski" else self._noaa_out).get(event_of(slug), "no model value")
-        if now.timestamp() - fair.ts > {"ski": SKI_MAX_AGE_S, "noaa": NOAA_MAX_AGE_S}.get(source, TWIN_MAX_AGE_S):
+        twin_age = COIN_MAX_AGE_S if _coin(slug) else TWIN_MAX_AGE_S
+        if now.timestamp() - fair.ts > {"ski": SKI_MAX_AGE_S, "noaa": NOAA_MAX_AGE_S}.get(source, twin_age):
             return None, f"{source} source is stale"
         return fair, ""
 

@@ -335,7 +335,9 @@ class Config:
         c.levels, c.pos_cap = ((0, 50.0),), 100.0
         # Jack 2026-12-30: elections, then "Yes" to ski and U.S. data, then "Raise awards to 100
         # too"; pos_cap stays, so one full fill ends that side
-        c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0}
+        # 2026-12-31, "Crypto can have a fair value bot simjlar to the kalshi crypto bot": 100 is the
+        # size three weeks of Polymarket's own trades were replayed at
+        c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0}
         # Jack 2026-12-30: "Apply the kalshi overnight size up too": the launcher's
         # IMM_HOUR_SIZE_MULT_NEXT and incentive_mm.SAT_QUIET_HOUR_MULT
         c.night_hours, c.night_times = (0, 9), (3, 4)
@@ -1171,6 +1173,7 @@ class PolymarketIMM:
             models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt"),
             deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt"),
             wide_off_file=os.path.join(cfg.status_root, cfg.name, "weather_wide_off.txt"),
+            crypto_off_file=os.path.join(cfg.status_root, cfg.name, "crypto_off.txt"),
             book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
             kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt"),
             awards_off_file=os.path.join(cfg.status_root, cfg.name, "awards_own_off.txt"),
@@ -1677,10 +1680,11 @@ class PolymarketIMM:
         """Overnight: a second, third ... day's size where the limits have room for it, the best
         next dollar first. Every pick already has its first: no market pays for another's third.
         A bigger order has to fit the shared bets' limits when it fills whole. Not for weather:
-        its hours are the evening's, also where they run past midnight here."""
+        its hours are the evening's, also where they run past midnight here. Nor for coins, which
+        trade all night."""
         def step(sel: Selected) -> Optional[tuple]:
             times, slug = sel.times + 1, sel.cand.slug
-            if times > night or sel.reduce_only or pf.family(slug) == "weather":
+            if times > night or sel.reduce_only or pf.family(slug) in ("weather", "crypto"):
                 return None
             quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times, ranking=True)
             stake, more = Stake(0.0, *added_by_side(quotes, self._pos(slug))), rate - sel.est_rate_s
