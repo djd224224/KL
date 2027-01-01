@@ -1864,8 +1864,9 @@ def guard_checks(now=None) -> list:
             except OSError:
                 when = "the switch"
             out.append((INFO, "switch UNWIND_ONLY_WAVES",
-                        f"held wave markets only unwind (since 85a5d8e at the outside price, never past usual "
-                        f"+-5c, never leading); flat ones of a stamped wave quote (the waves listed before {when} "
+                        f"wave markets whose position cost over the bot's line ($250 since 01/01/27) only unwind "
+                        f"(at the outside price, never past usual +-5c, never leading); the others of a stamped "
+                        f"wave quote (the waves listed before {when} "
                         f"stay dark until a tune stamps them)"))
         else:
             out.append((FAIL, "switch UNWIND_ONLY_WAVES",
