@@ -388,6 +388,35 @@ class TestOrders(unittest.TestCase):
         self.assertEqual(len(cancel), 1)
         self.assertEqual(len(place), 1)
 
+    def test_an_old_order_the_pass_has_no_room_for_stays_up(self):
+        live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0), pm.LiveOrder("b", "m", "ask", 43 * C, 50.0, 1000.0)]
+        want = [pm.Quote("bid", 40 * C, 50.0), pm.Quote("ask", 43 * C, 50.0)]
+        old = 1000.0 + 880
+        for renew, gone in ((None, ["a", "b"]), ({"a", "b"}, ["a", "b"]), ({"b"}, ["b"]), (set(), [])):
+            cancel, place = pm.diff_orders(want, live, old, 900.0, 10.0, renew)
+            self.assertEqual(([o.order_id for o in cancel], len(place)), (gone, len(gone)), renew)
+
+    def test_an_old_order_at_an_unwanted_price_or_size_goes_whatever_the_room(self):
+        live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0), pm.LiveOrder("b", "m", "ask", 43 * C, 50.0, 1000.0)]
+        want = [pm.Quote("bid", 40 * C, 25.0), pm.Quote("ask", 42 * C, 50.0)]
+        cancel, place = pm.diff_orders(want, live, 1000.0 + 880, 900.0, 10.0, set())
+        self.assertEqual(([o.order_id for o in cancel], place), (["a", "b"], want))
+
+    def test_the_orders_nearest_their_end_are_renewed_first(self):
+        live = [pm.LiveOrder(f"o{i}", "m", "bid", 40 * C, 50.0, 1000.0 + i, life=0.6) for i in range(5)]
+        live.append(pm.LiveOrder("young", "m", "bid", 40 * C, 50.0, 1600.0, life=0.6))
+        now = 1000.0 + 600                                                   # 0.6 of its time is 516 s
+        self.assertEqual(pm.renew_first(live, now, 900.0, 10.0, 2), {"o0", "o1"})
+        self.assertEqual(pm.renew_first(live, now, 900.0, 10.0, 60), {f"o{i}" for i in range(5)})
+        self.assertEqual(pm.renew_first(live, now, 900.0, 10.0, 0), set())
+
+    def test_a_buffer_the_pass_has_no_room_for_stays_up(self):
+        wall = pm.LiveOrder("w", "m", "bid", 1 * C, 8000.0, 1000.0)
+        want = [pm.Quote("bid", 1 * C, 8000.0)]
+        for renew, gone in ((None, 1), ({"w"}, 1), (set(), 0)):
+            cancel, place = pm.diff_buffers(want, [wall], 1000.0 + 880, 900.0, 10.0, renew)
+            self.assertEqual((len(cancel), len(place)), (gone, gone), renew)
+
     def test_intents(self):
         self.assertEqual(pm.order_intent("bid", 0, 50), "ORDER_INTENT_BUY_LONG")
         self.assertEqual(pm.order_intent("bid", -50, 50), "ORDER_INTENT_SELL_SHORT")

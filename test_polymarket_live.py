@@ -844,6 +844,52 @@ class TestLimits(LiveCase):
         life = {o.life for o in bot.orders.values()}
         self.assertTrue(len(life) == 16 and pm.RENEW_FROM <= min(life) and max(life) <= 1.0, life)
 
+    def old(self, bot):
+        """Every order is due for renewal, and none has run out."""
+        for o in bot.orders.values():
+            o.placed_ts -= bot.cfg.order_ttl_s - 2 * bot.cfg.poll_s
+
+    def test_a_pass_renews_the_orders_it_can_place_and_the_rest_stay_up(self):
+        """Live 2027-01-01 12:21-12:35Z: after a slow pass hundreds of orders were due. All were cancelled,
+        60 a pass were placed, and two thirds of the resting orders were gone."""
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.assertEqual(len(bot.orders), 16)
+        self.old(bot)
+        was = set(bot.orders)
+        with mock.patch.object(pm, "PLACES", 6):
+            for renewed in (5, 10, 15, 16):                                  # one place in six is kept for a new price
+                bot.cycle()
+                self.assertEqual((len(bot.orders), len(was - set(bot.orders))), (16, renewed))
+        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(s, side) for s in STATES for side in ("bid", "ask")})
+
+    def test_the_file_that_turns_it_off(self):
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.old(bot)
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        open(os.path.join(bot.cfg.status_root, "fair-test", pm.RENEW_OFF), "w").close()
+        with mock.patch.object(pm, "PLACES", 6):
+            bot.cycle()
+        self.assertEqual(len(bot.orders), 6)                                 # as before: ten sides with nothing
+
+    def test_old_orders_leave_room_for_a_new_price(self):
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.old(bot)
+        for s in STATES[-3:]:                                                # the last three in the pass move two cents
+            self.x.books[s], self.f.p[s] = book(38, 40), 0.39
+        new = {("bid", 38 * C), ("ask", 40 * C)}
+        last = lambda: [(o.side, o.price) in new for o in bot.orders.values() if o.slug in STATES[-3:]]
+        with mock.patch.object(pm, "PLACES", 6):
+            bot.cycle()
+            self.assertEqual(last(), [True])                                 # none left at the old price, and one is up at the new
+            self.assertEqual(len([o for o in bot.orders.values() if o.slug in STATES[:5]]), 10)      # the old ones stayed up
+            for _ in range(3):
+                bot.cycle()
+        self.assertEqual(last(), [True] * 6)
+        self.assertEqual(len(bot.orders), 16)
+
     def test_an_event_has_a_limit_of_its_own(self):
         bot = self.bot([CUT, HOLD, HIKE], group_caps={"event": 65.0})
         bot.cycle()
