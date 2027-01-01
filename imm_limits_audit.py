@@ -1209,8 +1209,16 @@ def b_status_dir(a_dir: str) -> Optional[str]:
 def beside_book(status_dir: str) -> Dict[str, float]:
     """CAPS OVER BOTH ACCOUNTS: what the OTHER account's bot holds, {ticker: YES contracts}, as
     it published it to the bots' shared registry (mirror/registry.sqlite in A's folder; opened
-    read-only). {} = nothing to count: no registry, nothing published, or unreadable."""
+    read-only). {} = nothing to count: no registry, nothing published, or unreadable.
+    Once one bot is left: what still counts of the old account's book (imm_old_account)."""
     me = instance_of(status_dir)
+    try:
+        import imm_old_account
+        old = imm_old_account.counted(status_dir)[0]
+    except (ImportError, OSError, ValueError):
+        old = {}
+    if old:
+        return {t: q for t, (q, _mark) in old.items()}
     d = os.path.normpath(status_dir)
     shared = d[:-2] if me == "b" else d
     path = os.path.join(shared, "mirror", "registry.sqlite")

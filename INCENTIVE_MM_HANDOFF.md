@@ -12663,6 +12663,18 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off.** `IMM_CUTOFF_KALSHI_AGREES=0` (launcher env or user env; the digest reads the launcher's). Nothing to restart: the next digest build reads it.
 - **Tests:** test_imm_pickoff `TestBannerQuietWhenKalshisScheduleAgrees` (12).
 
+## 2027-01-01 — The old account's positions stay in the caps after the switch-over (Jack: "Yes", to "the old account's positions keep counting toward the limits until they settle")
+
+Inactive until the switch. `switch_accounts.py bots --do` saves the old bot's own book as
+`old_account_book.json` in the main folder; `imm_old_account.Reader`, a thread in the main bot,
+reads the old account every 5 minutes (GETs only, the `IMM_B_KALSHI_*` key) and lets a position go
+when two complete reads in a row agree. `_sib_book` returns what is left in place of a second bot's
+book, so every cap that counts both accounts counts it the same way; the limits audit reads it too.
+A failed or short read, or a key of any other account, lets nothing go. Never more than the old
+account still holds in the bot's direction: on 1/01, 2,514 of 2,522 markets (in the other 8
+hand trades there more than offset the bot). No file = nothing changes. Off: `IMM_SIB_POS_CAPS=off`. Tests:
+test_imm_old_account.
+
 ## 2027-01-01 — The toxic-fill pause and the book-move halving run on every unit, both A/Bs ended (Jack: "End the toxic fill pause AB and Book-move halving AB test and turn both on 100%")
 
 - **The change.** The code default of `IMM_TOX_PAUSE` and `IMM_TOX_HALVE` goes from `ab` (the coin flip) to `on`, for both bots (the launcher sets neither). Nothing else about either rule moves: after our maker fill on a side in AI & tech, Politics & approval or Weather & quakes that side is out from fill + 60 s to fill + 61 min; a side whose book moved over 5 min more than 0.5c toward it or 2c+ away rests half its non-pad size until 5 min after the move, in every family.

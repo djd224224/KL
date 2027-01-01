@@ -119,11 +119,14 @@ class TestSwitchRehearsal(unittest.TestCase):
         return got
 
     def test_the_main_bots_verdicts(self):
-        start = "SIGNS bbbbbbbb B\nADOPTED 10 10\n"
-        self.assertEqual(self._mainbot(0, start + "CYCLE 0 300\n"), ["OK", "OK", "OK"])
-        self.assertEqual(self._mainbot(None, start), ["OK", "OK", "NOTE"])                 # out of time: never OK
-        self.assertEqual(self._mainbot(1, start + "boom\n"), ["OK", "OK", "BLOCK"])
-        self.assertEqual(self._mainbot(0, start + "x ! cycle error #1\nCYCLE 0 3\n")[2], "BLOCK")
+        login = "SIGNS bbbbbbbb B\nADOPTED 10 10\n"
+        start = login + "[IMM] mirror: caps over both accounts: the old account holds 2,515 market(s), not read yet\n"
+        self.assertEqual(self._mainbot(0, start + "CYCLE 0 300\n"), ["OK"] * 4)
+        self.assertEqual(self._mainbot(None, start), ["OK", "OK", "OK", "NOTE"])           # out of time: never OK
+        self.assertEqual(self._mainbot(None, login), ["OK", "OK", "NOTE", "NOTE"])
+        self.assertEqual(self._mainbot(0, login + "CYCLE 0 300\n")[2], "BLOCK")            # it must count them
+        self.assertEqual(self._mainbot(1, start + "boom\n"), ["OK", "OK", "OK", "BLOCK"])
+        self.assertEqual(self._mainbot(0, start + "x ! cycle error #1\nCYCLE 0 3\n")[3], "BLOCK")
         self.assertEqual(self._mainbot(0, "SIGNS aaaaaaaa A\nADOPTED 9 10\nCYCLE 0 3\n")[:2], ["BLOCK", "BLOCK"])
 
     def test_the_banner_is_not_an_order(self):

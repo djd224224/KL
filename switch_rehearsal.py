@@ -429,8 +429,23 @@ def copies(out: str) -> Tuple[str, str, str]:
 def main_as_b(a: str) -> Dict[str, str]:
     """The main bot's settings after the last phase: it signs as B and runs on A's folder."""
     acct = b_account()
+    with open(a_key_file(), "rb") as f:
+        a_id = kalshi_key.named_id(f.read()) or ""
     return dict(IMM_KALSHI_API_KEY_ID=acct.key_id, IMM_KALSHI_PRIVATE_KEY_PATH=acct.key_path,
+                IMM_B_KALSHI_API_KEY_ID=a_id, IMM_B_KALSHI_PRIVATE_KEY_PATH=a_key_file(),
                 IMM_STATUS_DIR=a, IMM_SHARED_DIR=a)
+
+
+# What the main bot will count of the old account, by two real reads of it (GETs).
+OLD_CODE = """
+import imm_old_account as o, imm_account, os, sys
+r = o.Reader(os.environ["IMM_STATUS_DIR"], imm_account.resolve().key_id, lambda s: print(s, flush=True))
+n = len(r.book()[0])
+r.step()
+ok = r.step()
+book = r.book()[0]
+print("COUNTS", n, len(book), ok, round(sum(abs(q) * (mk if q > 0 else 100 - mk) / 100 for q, mk in book.values())), flush=True)
+"""
 
 
 # The bot itself, dry: no live run-logs file can be written and no email sent (the test suite's
@@ -468,6 +483,10 @@ def mainbot(out: str) -> List[Line]:
               f"signs {who.group(1)} on account {who.group(2)}" if who else last)]
     lines.append(("OK" if got and got.group(1) == got.group(2) else "BLOCK", "B's resting orders taken over",
                   f"{got.group(1)} of {got.group(2)}" if got else last))
+    old = re.search(r"caps over both accounts: the old account holds ([\d,]+) market", text)
+    lines.append(("OK" if old and old.group(1) != "0" else "NOTE" if rc is None and not cyc else "BLOCK",
+                  "the old account's positions in the caps", f"{old.group(1)} markets counted in the cycle" if old
+                  else "the cycle did not say it counts them"))
     if cyc:
         st, seen = ("OK" if cyc.group(1) == "0" else "BLOCK"), f"finished in {cyc.group(2)} s"
     elif rc is None:
@@ -498,6 +517,12 @@ def convert(out: str) -> List[Line]:
     lines.append(("OK" if now == (was_b, was_a) else "BLOCK", "switch_accounts.py bots",
                   f"{len(moved)} files changed places: the main folder holds {now[0]}, the other {now[1]}"))
     state("B's key on B's state in A's folder", "ACCEPTED")
+    rc, text = run_child(OLD_CODE, child_env(a, **env), 120)
+    m = re.search(r"COUNTS (\d+) (\d+) (\w+) (\d+)", text)
+    good = m and m.group(3) == "True" and 0 < int(m.group(2)) <= int(m.group(1)) <= 1.02 * int(m.group(2))
+    lines.append(("OK" if good else "BLOCK", "the old account's positions go on counting toward the caps",
+                  f"{int(m.group(1)):,} saved, {int(m.group(2)):,} still held by two reads of it, worth "
+                  f"${int(m.group(4)):,}" if m else (text.strip().splitlines() or ["?"])[-1][:160]))
     # the registry: B's orders still rest in it, so an unguarded start is refused until it goes
     reg = os.path.join(a, "mirror", "registry.sqlite")
     os.makedirs(os.path.dirname(reg), exist_ok=True)

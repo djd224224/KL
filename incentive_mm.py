@@ -138,6 +138,7 @@ from cryptography.hazmat.primitives import serialization
 import hurricane_fair
 import imm_account
 import imm_low_risk
+import imm_old_account
 import imm_sibling
 import imm_single_instance
 import payout_floor
@@ -21193,6 +21194,10 @@ MIRROR_COEXIST_OUT = os.environ.get("IMM_MIRROR_COEXIST_OUT", "1") == "1"
 # A mirror that has never seen the primary's book idles (unknown is not flat); the
 # primary, whose quoting must not hang on the mirror, goes on with its own book.
 # "off" = each account's caps on its own book, as before (the book is still published).
+# WHEN ONE BOT IS LEFT (Jack 2027-01-01: "Yes", to the old account's positions counting
+# until they settle): the same caps count the book the old account's bot left behind, from
+# the file switch_accounts.py saves at the switch, until each position is gone from that
+# account (imm_old_account.py). No such file = nothing changes. Same "off".
 SIB_POS_CAPS = os.environ.get("IMM_SIB_POS_CAPS", "on").strip().lower() != "off"
 SIB_POS_NOTE_SECS = 600.0
 SIB_POS_OLD_SECS = 900.0        # a book older than this is logged: its bot is not running
@@ -45775,6 +45780,7 @@ class IncentiveMarketMaker:
         self._sib_clash_checked = 0.0
         self._sib_beat_at = 0.0
         self._sib_notes: Dict[str, Tuple[float, int]] = {}
+        self._old_acct: Optional[imm_old_account.Reader] = None   # attach_old_account
         # ticker -> EMA of "snapshot would count" (both sides >= target).
         # Deliberately NOT persisted: warms up within ~an hour of cycles.
         self._coverage_ema: Dict[str, float] = {}
@@ -46672,6 +46678,26 @@ class IncentiveMarketMaker:
             f"{reg.sibling_live_rows()} sibling orders registered")
         return None
 
+    def attach_old_account(self) -> None:
+        """WHEN ONE BOT IS LEFT (SIB_POS_CAPS): start counting the book the old account's
+        bot left behind, if the switch saved one. Never stops a start: a saved book that
+        cannot be read is alerted, and this account's caps count its own book alone."""
+        if self._sib is not None or not SIB_POS_CAPS:
+            return
+        try:
+            r = imm_old_account.Reader(STATUS_DIR, KEY_ID, lambda s: log(f"{self.tag} {s}"))
+        except Exception as e:
+            why = (f"the old account's saved positions cannot be read ({e}): the position caps "
+                   f"count this account alone")
+            log(f"{self.tag} ! {why}")
+            self.alerter.alert("old_account_book", why, key="old_account_book")
+            return
+        if r.on:
+            self._old_acct = r
+            r.start()
+            log(f"{self.tag} caps also count the old account: {len(r.book()[0]):,} market(s) of "
+                f"its book until they settle ({imm_old_account.BOOK_FILE})")
+
     def _sib_account_probe(self, reg: "imm_sibling.Registry") -> Optional[str]:
         """Why this account is the sibling's, or None. The mirror's key is
         never the primary's or the fleet's (imm_account checks it too); Kalshi's
@@ -46844,10 +46870,15 @@ class IncentiveMarketMaker:
         """CAPS OVER BOTH ACCOUNTS, once a cycle: publish this account's own book with
         its marks, and return the other account's, {ticker: (YES contracts, mark)}. {} =
         nothing to count: no sibling, the switch off, its book flat, or (on the primary)
-        not published yet -- that last is logged."""
+        not published yet -- that last is logged. With no sibling, what is left of the old
+        account's book (attach_old_account)."""
         sib = self._sib
         if sib is None:
-            return {}
+            if self._old_acct is None:
+                return {}
+            book, at = self._old_acct.book()
+            self._sib_book_note("the old account", book, at, "read", "its last count stands")
+            return book
         sib.publish_positions({t: (p, self._corr_mark(t, managed.get(t)))
                                for t, p in self.pnl.pos.items() if abs(p) >= 1e-9})
         if not SIB_POS_CAPS:
@@ -46857,21 +46888,27 @@ class IncentiveMarketMaker:
             self._sib_note("pos_none", f"instance {SIBLING} has published no positions: this "
                            f"account's caps count its own book alone", every=3600)
             return {}
+        self._sib_book_note(f"instance {SIBLING}", book, at, "published",
+                            "its bot is not running, and what has settled since still counts")
+        return book
+
+    def _sib_book_note(self, who: str, book: Dict[str, Tuple[float, float]], at: float,
+                       verb: str, if_old: str) -> None:
+        """Every 10 minutes: what the other account's book did to the caps."""
         held = sum(1 for q, _m in book.values() if abs(q) >= 1e-9)
         age = time.time() - at
-        self._sib_note("pos", f"caps over both accounts: instance {SIBLING} holds {held:,} "
-                       f"market(s), published {age:,.0f}s ago; since the last line it cut the "
+        when = f"{verb} {age:,.0f}s ago" if at else f"not {verb} yet"
+        self._sib_note("pos", f"caps over both accounts: {who} holds {held:,} "
+                       f"market(s), {when}; since the last line it cut the "
                        f"room of {len(self._sib_cut_mkts)} market(s) and "
                        f"{len(self._sib_cut_evs)} event(s), and {len(self._sib_cut_keys)} group "
                        f"side(s) are at their cap only with both"
                        + (f" ({', '.join(sorted(self._sib_cut_keys)[:4])})"
                           if self._sib_cut_keys else "")
-                       + (f" -- ! its book is OLD: its bot is not running, and what has settled "
-                          f"since still counts" if age > SIB_POS_OLD_SECS else ""),
+                       + (f" -- ! its book is OLD: {if_old}" if age > SIB_POS_OLD_SECS else ""),
                        every=SIB_POS_NOTE_SECS)
         if self._sib_notes.get("pos", (0.0, 1))[1] == 0:      # the line went out: start over
             self._sib_cut_mkts = self._sib_cut_evs = frozenset()
-        return book
 
     def _sib_after_read(self, resting: List[dict], now_ts: float) -> bool:
         """THE MIRROR, after the cycle's resting read: this instance's rows
@@ -73999,6 +74036,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log(f"[IMM] {imm_proc_access.summary(imm_proc_access.open_chain())}")
             _BOT_MODULES_WRITE = True
             write_bot_modules()
+    bot.attach_old_account()                # the caps, once one bot is left (SIB_POS_CAPS)
     bot.run(once=args.once)
     return 0
 

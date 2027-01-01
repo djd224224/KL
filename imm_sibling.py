@@ -150,6 +150,7 @@ OWN_FILES: Tuple[str, ...] = (
     "imm_state.json", "imm_order_journal.jsonl", STATUS_FILE,
     "restart_handoff.json", "restart_handoff_request.json",
     "rain_directional_ledger.csv", "comp_hedge_jobs.json", "comp_lead_holds.json",
+    "old_account_book.json", "old_account_held.json",        # imm_old_account
     "config_gaps.json", "corr_groups.json", "limit_exemptions.json", "daily_series.json",
     "family_series_verdicts.json", "release_pause_map.json",
     "politics_news_fills.json", "book_lead_usual.json",

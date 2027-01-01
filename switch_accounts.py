@@ -4,7 +4,9 @@ building the portfolio email fix). When the main bot moves to the second account
 of files must move with it, or a report reads one account's record under the other's name:
 
     python switch_accounts.py bots          each bot's own account files: run-logs/incentive-mm
-                                            and run-logs/incentive-mm-b change places
+                                            and run-logs/incentive-mm-b change places, and the
+                                            old account's positions go on counting toward the
+                                            main bot's caps until they settle (imm_old_account)
     python switch_accounts.py email         the portfolio email's kept mornings: account A's
                                             and account B's change places
 
@@ -21,12 +23,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import imm_account
+import imm_old_account
 import imm_single_instance
 import imm_two_accounts as two
 
@@ -105,10 +109,51 @@ def state_key(folder: str) -> str:
         return ""
 
 
+def old_marks(a_dir: str) -> Dict[str, float]:
+    """The main bot's last marks, as it published them to the guard's file; {} unread."""
+    path = os.path.join(a_dir, "mirror", "registry.sqlite")
+    if not os.path.isfile(path):
+        return {}
+    db = None
+    try:
+        db = sqlite3.connect("file:" + path.replace(os.sep, "/") + "?mode=ro", uri=True, timeout=5.0)
+        row = db.execute("SELECT book FROM positions WHERE instance = 'a'").fetchone()
+        return {t: float(v[1]) for t, v in json.loads(row[0]).items()} if row else {}
+    except (sqlite3.Error, ValueError, TypeError, IndexError):
+        return {}
+    finally:
+        if db is not None:
+            db.close()
+
+
+def save_old_book(a_dir: str) -> int:
+    """The old account's own book, saved beside the main bot while its state is still there;
+    the markets in it. Marks: its last ones, else what each position cost."""
+    with open(os.path.join(a_dir, "imm_state.json"), encoding="utf-8") as f:
+        st = json.load(f)
+    key = str(st.get("account_key_id") or "")[:8].lower()
+    return imm_old_account.save_book(
+        a_dir, st.get("own_pos") or {}, {**(st.get("own_avg") or {}), **old_marks(a_dir)},
+        {key, *(two.OLD_ACCOUNT_KEYS if key in two.OLD_ACCOUNT_KEYS else ())})
+
+
 def move_bots(a_dir: str, b_dir: str, keep: str, now: Optional[datetime] = None) -> List[Pair]:
     """The bots step on two folders: account files change places, the guard's order list goes
-    to `keep`, and mirror_sibling.txt is set aside (or comes back, on the way back)."""
-    moved = exchange(bot_pairs(a_dir, b_dir, now), keep)
+    to `keep`, and mirror_sibling.txt is set aside (or comes back, on the way back). Leaving
+    the old account, its book is saved for the main bot's caps; on the way back that goes too."""
+    leaving, book = state_key(a_dir) in two.OLD_ACCOUNT_KEYS, os.path.join(a_dir, imm_old_account.BOOK_FILE)
+    if leaving:
+        save_old_book(a_dir)                     # first: nothing has moved if it fails
+    try:
+        moved = exchange(bot_pairs(a_dir, b_dir, now), keep)
+    except OSError:
+        if leaving:
+            os.remove(book)
+        raise
+    if not leaving:
+        for n in (imm_old_account.BOOK_FILE, imm_old_account.HELD_FILE):
+            if os.path.exists(os.path.join(a_dir, n)):
+                os.replace(os.path.join(a_dir, n), os.path.join(keep, n))
     for n in GUARD_LIST:
         p = os.path.join(a_dir, "mirror", n)
         if os.path.exists(p):
@@ -186,8 +231,12 @@ def step_bots(do: bool, a_dir: str = A_DIR, b_dir: str = B_DIR, main_key: Option
     finally:
         for lock in locks:
             lock.release()
-    ok = state_key(a_dir) == key
+    counts = len(imm_old_account.counted(a_dir)[0])
+    saved = os.path.isfile(os.path.join(a_dir, imm_old_account.BOOK_FILE))
+    ok = state_key(a_dir) == key and saved == (have in two.OLD_ACCOUNT_KEYS)
     say(f"bots: {'done' if ok else 'NOT RIGHT, check'}: the main folder holds {state_key(a_dir)}. Copies of it all: {keep}")
+    if counts:
+        say(f"bots: {counts:,} market(s) of the old account go on counting toward the caps until they settle")
     return 0 if ok else 1
 
 

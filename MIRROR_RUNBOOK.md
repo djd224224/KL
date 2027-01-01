@@ -383,10 +383,16 @@ letter stays with its account: after the move its first half says Account B. Eac
 names its account's keys from 2027-01-02, and one kept by the other account is never a day's start.
 `switch_rehearsal.py reports` builds the whole email as it will look, on copies.
 
-*What has to be built or decided first.*
-* **The position caps.** With the mirror taken out, the new bot counts its own book only, and the
-  old account's positions ($181k at cost on 1/01) drop out of every cap. Jack decides: keep
-  counting them until they settle (needs building), or start the caps fresh.
+*The position caps (built 2027-01-01; Jack: "Yes", to the old account's positions counting until
+they settle).* `switch_accounts.py bots --do` saves the old bot's book beside the main bot
+(`old_account_book.json`), and the new main bot counts it in the same caps as today (point 7 above).
+It reads the old account every 5 minutes, GETs only, with the `IMM_B_KALSHI_*` key, and lets a
+position go once two reads in a row say it is gone or smaller. Where hand trades there run against the bot's
+position, only what the account still holds the bot's way counts. If the reads fail, the last count
+stands. Log: `caps over both accounts: the old account holds N market(s)`, every 10 minutes. Off:
+`IMM_SIB_POS_CAPS=off`, restart. Keep a key on the old account until the log says `all settled`.
+
+*What is still open.*
 * **The risk daemon** keeps its own two key pairs (`RISK_DAEMON_A_*`, `RISK_DAEMON_B_*`) and one
   state file an account (`run-logs\risk\state_a.json`, `state_b.json`). Keys and files change
   places together, with the daemon stopped, or it reads the gap between the two accounts as a
@@ -428,7 +434,7 @@ names its account's keys from 2027-01-02, and one kept by the other account is n
    python C:\Users\jackd\Documents\KL\switch_accounts.py bots --do
    ```
    Each bot's own account files change places (the old account's record then sits where the reports
-   look for the second account), and the guard's order list and `mirror_sibling.txt` are set aside:
+   look for the second account), the old bot's book is saved for the position caps, and the guard's order list and `mirror_sibling.txt` are set aside:
    B's orders are still listed there, and the new bot refuses to start while they are.
    Stops, waves, fairs and history stay.
    ```powershell
@@ -436,7 +442,8 @@ names its account's keys from 2027-01-02, and one kept by the other account is n
    ```
    The portfolio email's kept mornings change places. This one can wait until after step 6.
 6. Enable and start `KL incentive_mm`. Its log must show B's key and `adopted N resting imm-
-   order(s)`, and the first cycle B's positions.
+   order(s)`, `caps also count the old account: N market(s)` (about 2,500), and the first cycle B's
+   positions.
 * *Way back* (any time before the old account's files are deleted): stop the bot, put the key pairs
   back (the first pair is not set today: remove it, with the value `$null`), run the two commands
   again, and enable both tasks. The rehearsal puts both folders back
