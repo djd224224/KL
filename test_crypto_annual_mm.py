@@ -770,6 +770,46 @@ class TestFixedProgramSizeAnnual(unittest.TestCase):
         self.assertEqual(size[(t, "bid")], [50])
         self.assertEqual(size[(t, "ask")], [200])
 
+    def test_reduce_only_is_900_while_a_program_is_live_and_360_otherwise(self):
+        # Jack 2027-01-01: "Raise to 900 each" (the monthly's line is 900 already)
+        class Two(self.Side):
+            program_event_risk = 1500.0
+            program_reduce_only = 900.0
+        t = [self.t[k] for k in sorted(self.t)]
+        spread = lambda n: {EV_MAXY: {x: n / 4 for x in t}}
+        bids = lambda s: [k for k in s if k[1] == "bid"]
+        asks = lambda s: [k for k in s if k[1] == "ask"]
+        for net, live, adds in ((400, True, True), (899, True, True), (900, True, False),
+                                (359, False, True), (360, False, False), (400, False, False)):
+            with self.subTest(net=net, live=live):
+                # 300 a market, so that only the event's own line can stop it
+                big = type("B", (Two,), {"market_cap": lambda s_, *a: 300.0})
+                for sign, adding, closing in ((1, bids, asks), (-1, asks, bids)):
+                    size, _b, _c = self._run(self.t.values() if live else [], cls=big,
+                                             positions=spread(sign * net), risk=1e6)
+                    self.assertEqual(bool(adding(size)), adds, (net, sign))
+                    self.assertTrue(closing(size))          # the way out always quotes
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self._run(self.t.values(), cls=Two)
+        import crypto_caps as cc
+        line = next(ln for ln in out.getvalue().splitlines() if "reward-time reduce-only" in ln)
+        self.assertIn("reward-time reduce-only 900, normal 360", line)
+        self.assertEqual(float(cc.REWARD_REDUCE.search(line).group(1)), 900.0)
+
+    def test_the_reward_time_reduce_only_is_the_yearlys_alone_and_off_by_default(self):
+        import crypto_caps as cc
+        self.assertEqual((ann.AnnualMarketMaker.program_reduce_only,
+                          ud.UpDownMarketMaker.program_reduce_only), (0, 0))
+        here = _ros.path.dirname(_ros.path.abspath(ann.__file__))
+        with open(_ros.path.join(here, "run_crypto_annual_mm.ps1"), encoding="utf-8-sig") as f:
+            src = f.read()
+        self.assertIn('$ProgramReduceOnly = "900"', src)
+        self.assertIn("set CAY_PROGRAM_REDUCE_ONLY=$ProgramReduceOnly&& ", src)     # inside the cmd line
+        self.assertEqual([cc.reward_risk(f, var="ProgramReduceOnly") for f in ("monthly", "annual")],
+                         [0.0, 900.0])
+        self.assertIn("reduce-only at 360 (900 while a reward program is live)", cc.limits_text())
+
     def test_reduce_only_stays_at_360(self):
         size, _b, _c = self._run(self.t.values(), positions={EV_MAXY: {self.t[120000]: 360}}, risk=1e6)
         self.assertFalse([k for k in size if k[1] == "bid"])

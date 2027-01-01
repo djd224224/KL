@@ -131,6 +131,13 @@ class TestCapReport(_Fleets):
                 self.log("monthly", "sol-min-2026-11-01.log", [monthly_head(ts(1), rs=900) + tag])
                 rep = self.report()
                 self.assertEqual(len([h for h in rep["hits"] if h["kind"] == "risk_short"]), hits)
+        for tag, hits in (("", 1), (" (reward-time reduce-only 900, normal 240)", 0)):
+            with self.subTest(tag=tag):
+                self.status("weekly", "SOL")
+                self.log("weekly", "sol-2026-11-01.log",
+                         [ud_head(ts(2), 300), ud_event(ts(2), 300, 0, 0, 1500) + tag])
+                rep = self.report()
+                self.assertEqual(len([h for h in rep["hits"] if h["kind"] == "reduce_only"]), hits)
         line = ud_event(ts(2), 0, 500, 0, 1500) + " (reward time; normal $180)"
         self.assertEqual(float(cc.UD_EVENT.match(line).group("cap")), 1500.0)
 
