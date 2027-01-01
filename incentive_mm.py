@@ -21080,6 +21080,14 @@ MIRROR_SKIP_REFRESHERS = imm_sibling.skipped_refreshers(INSTANCE)
 # the primary counts as running guarded while its heartbeat is this fresh;
 # with no fresh heartbeat it is down once its status file is this old
 MIRROR_FRESH_SECS = _env_float("IMM_MIRROR_FRESH_SECS", 180.0)
+# THE HEARTBEAT INSIDE THE CYCLE (Jack 2027-01-01: "build both fixes"). The guard's heartbeat
+# went out once, at the cycle's top. The primary's first cycle after a restart outlasts
+# MIRROR_FRESH_SECS, and its end moves the status file: for the seconds until the next top the
+# mirror read "running, no fresh guarded heartbeat" = unguarded, and pulled its whole book (11:56:52Z
+# and 12:57:02Z that day). So a cycle beats as it goes, at most every SIB_BEAT_SECS, from the book
+# reads and the write loops (_ws_cycle_tick: the bot's own progress, never a timer, so a hung bot
+# still goes stale), and once more right before the status file is written.
+SIB_BEAT_SECS = 30.0
 # how often this account's resting ids are checked against the sibling's
 MIRROR_CLASH_CHECK_SECS = _env_float("IMM_MIRROR_CLASH_CHECK_SECS", 60.0)
 # ONE LIVE BOT PER INSTANCE (Jack 2026-12-17, "Do this task here" on "IMM
@@ -45528,6 +45536,7 @@ class IncentiveMarketMaker:
         self._sib_clash: Optional[str] = None
         self._sib_state: Tuple[str, str] = ("", "")
         self._sib_clash_checked = 0.0
+        self._sib_beat_at = 0.0
         self._sib_notes: Dict[str, Tuple[float, int]] = {}
         # ticker -> EMA of "snapshot would count" (both sides >= target).
         # Deliberately NOT persisted: warms up within ~an hour of cycles.
@@ -46554,7 +46563,16 @@ class IncentiveMarketMaker:
                 sib.beat(guard=True, note="idle: the primary's positions are unknown")
                 return True
         sib.beat(guard=True)
+        self._sib_beat_at = time.time()
         return False
+
+    def _sib_beat(self, every: float = SIB_BEAT_SECS) -> None:
+        """THE HEARTBEAT INSIDE THE CYCLE: this bot runs, with the guard. Never on an
+        account clash, whose sibling must read it as unguarded."""
+        if self._sib is None or self._sib_clash or time.time() - self._sib_beat_at < every:
+            return
+        self._sib_beat_at = time.time()
+        self._sib.beat(guard=True, note="in the cycle")
 
     # CAPS OVER BOTH ACCOUNTS: what the other account's book cut, this note period
     _sib_cut_mkts: FrozenSet[str] = frozenset()
@@ -49721,7 +49739,9 @@ class IncentiveMarketMaker:
         """The feed's events INSIDE the cycle (WS_CHECK_IN_CYCLE): the stale-
         quote check and the sweep breaker, at most every WS_TICK_SECS, called
         from the book reads and the write loops. Never raises; never re-enters
-        itself (a live cancel inside it writes, and writes tick)."""
+        itself (a live cancel inside it writes, and writes tick). First the
+        mirror's heartbeat (THE HEARTBEAT INSIDE THE CYCLE)."""
+        self._sib_beat()
         if self._ws is None or not WS_CHECK_IN_CYCLE or self._ws_ticking:
             return
         now_ts = time.time()
@@ -68210,7 +68230,17 @@ class IncentiveMarketMaker:
         its cancel fails, in which case the replacement is not placed and the
         id goes to `failed_cancels`). Replacements the cycle caps defer: an
         order already identical to its replacement keeps resting until the
-        next cycle; any other is cancelled now, as before."""
+        next cycle; any other is cancelled now, as before.
+
+        THE ORDER CAP COUNTS WHAT STILL RESTS (Jack 2027-01-01: "build both
+        fixes"). The orders waiting to be replaced (`swap_up`) rest until
+        their swap, so they count against MAX_TOTAL_RESTING_ORDERS until then:
+        at the cap a new order waits for a slot, and a one-for-one swap goes
+        ahead. Left out, the identical renewals the cap then deferred kept
+        resting beside the new orders that had taken their slots (07:17:17 ET
+        that day: 22 rested under account B's cap of 20). Past the cap (a cap
+        lowered under a resting book) a swap does not go in either: its old
+        order is treated as any deferred one, so the book only comes down."""
         replaces = replaces or {}
         tiers: List[int] = []
         if PLACE_PRIORITY and len(to_place) > 1:
@@ -68248,6 +68278,11 @@ class IncentiveMarketMaker:
                 continue
             # pad orders don't count against the ladder caps (inside _count)
             total_resting += _count(o, 1)
+        # THE ORDER CAP COUNTS WHAT STILL RESTS: replaced only later in this loop
+        swap_up = {oid for oid in pending if oid in by_id and oid not in cancelled_ids
+                   and order_yes_book_cents(by_id[oid]) is not None}
+        capped: List[int] = []         # replacements the order cap held back
+        cap_alerted = False
         # Drop expired place-uncertainty cooldowns.
         for key, ts in list(self.state.place_uncertain.items()):
             if now_ts - ts > 2 * POLL_SECS:
@@ -68272,6 +68307,7 @@ class IncentiveMarketMaker:
                 # but an order this placement would have replaced still
                 # leaves the book
                 old_h = replaces.get(i)
+                swap_up.discard(old_h)
                 if old_h is not None:
                     pacer.wait()
                     if self.cancel_order(old_h, reason="sweep_breaker" if held_sweep
@@ -68290,6 +68326,7 @@ class IncentiveMarketMaker:
                 # shard -- the placement and any swap it carries wait, and
                 # the order it would replace keeps resting
                 old_x = replaces.get(i)
+                swap_up.discard(old_x)
                 if old_x is not None and old_x in by_id:
                     total_resting += _count(by_id[old_x], 1)
                 continue
@@ -68298,6 +68335,7 @@ class IncentiveMarketMaker:
                 # this costly for cash -- the placement and any swap it carries
                 # wait, and the order it would replace keeps resting
                 old_c = replaces.get(i)
+                swap_up.discard(old_c)
                 if old_c is not None and old_c in by_id:
                     total_resting += _count(by_id[old_c], 1)
                 continue
@@ -68313,13 +68351,18 @@ class IncentiveMarketMaker:
                     f"{len(to_place) - i} deferred to next cycle{_left}")
                 deferred_from = i
                 break
-            if total_resting >= MAX_TOTAL_RESTING_ORDERS:
-                self.alerter.alert("order_cap", f"global resting-order cap "
-                                   f"{MAX_TOTAL_RESTING_ORDERS} reached", key="order_cap",
-                                   urgent=False)
-                deferred_from = i
-                break
             old = replaces.get(i)
+            # (a swap's own old order leaves as it lands)
+            if total_resting + len(swap_up) - (old in swap_up) >= MAX_TOTAL_RESTING_ORDERS:
+                if not cap_alerted:
+                    cap_alerted = True
+                    self.alerter.alert("order_cap", f"global resting-order cap "
+                                       f"{MAX_TOTAL_RESTING_ORDERS} reached", key="order_cap",
+                                       urgent=False)
+                if old is not None:
+                    capped.append(i)
+                continue
+            swap_up.discard(old)
             if old is not None:
                 # the swap: the order this placement replaces leaves the book
                 # only now, one call before its successor lands
@@ -68481,12 +68524,13 @@ class IncentiveMarketMaker:
         if pacer.slept >= 1.0:
             log(f"{self.tag} placement pacing: {placed} placed at <= "
                 f"{PLACE_RATE_PER_SEC:g} writes/s ({pacer.slept:.0f}s paced)")
-        if deferred_from is not None and replaces:
+        if (deferred_from is not None or capped) and replaces:
             # replacements the caps pushed to the next cycle: a pure renewal
             # keeps its (identical) order resting meanwhile; any other swap
             # loses the old order now, as before
             kept = kept_up = 0
-            for j in range(deferred_from, len(to_place)):
+            for j in [*capped, *range(len(to_place) if deferred_from is None else deferred_from,
+                                      len(to_place))]:
                 old = replaces.get(j)
                 if old is None:
                     continue
@@ -68522,6 +68566,7 @@ class IncentiveMarketMaker:
     # ---- status / summary ----------------------------------------------------
 
     def write_status(self, now_utc: datetime) -> None:
+        self._sib_beat(every=0.0)      # never a fresh status file behind a stale heartbeat
         s = self.state
         cats: Dict[str, int] = {}
         for cat, _msg in self.alerter.today:
