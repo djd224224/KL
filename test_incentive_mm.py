@@ -59787,6 +59787,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             # (WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
             with mock.patch.object(imm, "UNWIND_WAVES_HELD", held_rule), \
                     mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", 1.0), \
+                    mock.patch.object(imm, "WAVE_UNWIND_MIN_USD", 0.0), \
                     mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
                     mock.patch.object(imm, "log", lambda *a: None):
                 bot.run_cycle()
@@ -59844,7 +59845,11 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         WAVE_UNWIND_MIN_CONTRACTS quotes exactly as it would with no switch at
         all (the usual caps included); from 300 it rests only the
         close for the whole position; a wave listed before the switch and a held
-        market outside the selection still close at any size"""
+        market outside the selection still close at any size. (Since 2027-01-01 the line
+        is the position's cost, the next test; this is IMM_WAVE_UNWIND_MIN_USD=0.)"""
+        p = mock.patch.object(imm, "WAVE_UNWIND_MIN_USD", 0.0)
+        p.start()
+        self.addCleanup(p.stop)
         self.assertEqual(imm.WAVE_UNWIND_MIN_CONTRACTS, 300.0)
         self.assertIn("WAVE_UNWIND_MIN_CONTRACTS", imm._CONFIG_CODE_KNOBS)
         sw = imm.UNWIND_WAVES_ONLY_FILE
@@ -59908,12 +59913,127 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertIn(self.T, managed)
         self.assertTrue(b._unwinds(self.T))
 
+    def test_what_a_wave_position_cost_and_the_line(self):
+        """Jack 2027-01-01: "instead of a contract threshold e.g. 300, make it a dollar
+        threshold of > $250" -- the cost is the cash tied up, and the line is past $250"""
+        self.assertEqual(imm.WAVE_UNWIND_MIN_USD, 250.0)
+        self.assertIn("WAVE_UNWIND_MIN_USD", imm._CONFIG_CODE_KNOBS)
+        usd, over = imm.wave_held_usd, imm.wave_over_unwind_line
+        self.assertEqual(usd(7000.0, 1.0), 70.0)                   # a long: what it paid
+        self.assertEqual(usd(-280.0, 5.0), 266.0)                  # a short: 95c a contract
+        self.assertEqual(usd(0.0, 5.0), 0.0)
+        # no average known (the state file saves a missing one as 0): no cost, 300 contracts
+        for avg in (None, 0.0, -1.0, 100.0):
+            self.assertIsNone(usd(500.0, avg), avg)
+            self.assertFalse(over(299.0, avg), avg)
+            self.assertTrue(over(300.0, avg), avg)
+            self.assertTrue(over(-300.0, avg), avg)
+        # more than $250, not $250
+        self.assertFalse(over(500.0, 50.0))
+        self.assertTrue(over(501.0, 50.0))
+        self.assertFalse(over(7000.0, 1.0))
+        self.assertFalse(over(-263.0, 5.0))                        # $249.85
+        self.assertTrue(over(-264.0, 5.0))                         # $250.80
+        self.assertEqual(imm.wave_unwind_line_words(), "$250")
+        with mock.patch.object(imm, "WAVE_UNWIND_MIN_USD", 0.0):   # the contract line for all
+            self.assertTrue(over(300.0, 1.0))
+            self.assertFalse(over(299.0, 90.0))
+            self.assertEqual(imm.wave_unwind_line_words(), "300 contracts")
+
+    def test_a_newer_waves_market_unwinds_only_past_250_dollars(self):
+        """...in the cycle: up to $250 at cost a newer wave's held market quotes exactly as
+        it would with no switch at all, whatever the contracts; past it only its close rests"""
+        # (the selection reserves 50c a held contract: room for 2,400 of them)
+        p = mock.patch.object(imm, "COLLATERAL_BUDGET", 300000.0)
+        p.start()
+        self.addCleanup(p.stop)
+        sw = imm.UNWIND_WAVES_ONLY_FILE
+        self.addCleanup(lambda: os.path.exists(sw) and os.remove(sw))
+        added = {"at": None}
+
+        def quotes(held, avg, newer=True):
+            _clean_persist()
+            entry = {"bid_max": 49, "ask_min": 51, "size": 200, "max_position": 20000}
+            if newer and added["at"]:
+                entry["wave_added"] = added["at"]
+            self._write({self.T: entry})
+            b = IncentiveMarketMaker(client=FakeClient(), live=False)
+            b.pnl.pos[self.T] = held
+            if avg is not None:
+                b.pnl.avg[self.T] = avg
+            b.client.positions[self.T] = held
+            with mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
+                    mock.patch.object(imm, "log", lambda *a: None):
+                b.run_cycle()
+                u = b._unwinds(self.T)
+            return u, sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                             for o in b.state.sim_orders.values() if o["ticker"] == self.T)
+
+        # (held, average): 568 @ 44c $249.92; 2,400 @ 10c $240; 500 @ 50c $250 on the line;
+        # short 446 @ 44c $249.76; short 2,000 @ 90c $200
+        under = ((568.0, 44.0), (2400.0, 10.0), (500.0, 50.0), (-446.0, 44.0), (-2000.0, 90.0))
+        normal = {x: quotes(*x)[1] for x in under}
+        for x, rest in normal.items():
+            self.assertEqual({s for s, _p, _n in rest}, {"bid", "ask"}, x)
+        open(sw, "w").close()
+        added["at"] = datetime.fromtimestamp(os.path.getmtime(sw) + 3600,
+                                             timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for x in under:
+            u, rest = quotes(*x)
+            self.assertFalse(u, x)
+            self.assertEqual(rest, normal[x], x)
+        # past $250, under 300 contracts too: only the close
+        for held, avg, side in ((569.0, 44.0, "ask"), (299.0, 90.0, "ask"),
+                                (-447.0, 44.0, "bid"), (-280.0, 5.0, "bid")):
+            u, rest = quotes(held, avg)
+            self.assertTrue(u, (held, avg))
+            self.assertLessEqual({s for s, _p, _n in rest}, {side}, (held, avg))
+        # a wave listed before the switch still only closes, at any cost
+        u, rest = quotes(40.0, 44.0, newer=False)
+        self.assertTrue(u)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 40.0)])
+
+    def test_the_skew_skip_follows_the_dollar_line(self):
+        """...and the same line decides the skew skip: a cheap long past 300 contracts that
+        cost $250 or less rests its bid as a flat one does, past $250 the knees pull it"""
+        p = mock.patch.object(imm, "COLLATERAL_BUDGET", 300000.0)
+        p.start()
+        self.addCleanup(p.stop)
+
+        def bids(held, avg):
+            _clean_persist()
+            self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200, "max_position": 20000}})
+            b = IncentiveMarketMaker(client=FakeClient(), live=False)
+            if held:
+                b.pnl.pos[self.T], b.pnl.avg[self.T] = held, avg
+                b.client.positions[self.T] = held
+            logs = []
+            with mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
+                    mock.patch.object(imm, "log", lambda *a: logs.append(" ".join(map(str, a)))):
+                b.run_cycle()
+            return (sum(o["remaining_count"] for o in b.state.sim_orders.values()
+                        if o["ticker"] == self.T and o["book_side"] == "bid"),
+                    [x for x in logs if "wave skew skip" in x])
+
+        flat, _n = bids(0.0, None)
+        self.assertGreater(flat, 0)
+        rest, notes = bids(2400.0, 10.0)                           # $240
+        self.assertEqual(rest, flat)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("holds 2400 ($240 at cost), under the unwind line ($250)", notes[0])
+        rest, notes = bids(2600.0, 10.0)                           # $260
+        self.assertEqual((rest, notes), (0, []))
+
     def test_a_wave_market_skips_the_skew_under_the_unwind_line(self):
         """Jack 2026-12-11: "let wave markets skip the skew below 300" -- a listed wave
         market holding under WAVE_UNWIND_MIN_CONTRACTS rests its adding side as a flat
         one does, past both skew knees (KXGOOD: 30 / 60); from 300 the skew pulls it
         again; IMM_WAVE_SKEW_SKIP=0 puts the knees back under 300 too. The entry's own
-        position cap still bounds the adding side."""
+        position cap still bounds the adding side. (On the contract line,
+        IMM_WAVE_UNWIND_MIN_USD=0; in dollars, the test before.)"""
+        p = mock.patch.object(imm, "WAVE_UNWIND_MIN_USD", 0.0)
+        p.start()
+        self.addCleanup(p.stop)
         self.assertTrue(imm.WAVE_SKEW_SKIP)
         self.assertIn("WAVE_SKEW_SKIP", imm._CONFIG_CODE_KNOBS)
         soft, hard = imm.skew_knees("KXGOOD", 1.0)
@@ -60651,7 +60771,11 @@ class TestPostVoteDeadBooks(unittest.TestCase):
     def test_wave_unwind_full_size_in_the_cycle(self):
         """The waves' unwind under UNWIND_ONLY_WAVES rests the full side when its order costs
         under 50c, the position when not; never under bot-wide UNWIND ONLY, nor with the
-        knob at 0"""
+        knob at 0. (On the contract line, IMM_WAVE_UNWIND_MIN_USD=0: the newer wave's 300
+        below; the dollar line's own case is the last one)"""
+        p = mock.patch.object(imm, "WAVE_UNWIND_MIN_USD", 0.0)
+        p.start()
+        self.addCleanup(p.stop)
         def run(pos, avg, book=None, knob=50.0, bot_wide=False, entry=None, usual=None):
             _clean_persist()
             self._write({self.T: entry or {"bid_max": 49, "ask_min": 51, "size": 200}})
@@ -60744,6 +60868,11 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                              [("bid", 20, 400.0)])
         self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0), ("bid", 49, 50.0)])
         self.assertEqual({s for s, _p, _n in run(40.0, 40.0, entry=newer)[0]}, {"bid", "ask"})
+        # on the dollar line (2027-01-01): 300 @ 40c cost $120 and quote as usual (long at
+        # its limit of 200: the ask alone, the side's own size); 630 @ 40c cost $252, unwound
+        with mock.patch.object(imm, "WAVE_UNWIND_MIN_USD", 250.0):
+            self.assertEqual(run(300.0, 40.0, entry=newer)[0], [("ask", 51, 200.0)])
+            self.assertEqual(run(630.0, 40.0, entry=newer)[0], [("ask", 51, 630.0)])
 
     def test_limit_exemptions_name_the_candidate_unwind_to_the_audit(self):
         """R-261226-02 (Jack 2026-12-27: "Do 1-5"): a held wave market the candidate unwind

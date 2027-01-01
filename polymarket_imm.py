@@ -67,7 +67,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import imm_single_instance
@@ -108,6 +108,7 @@ WAKE_MOVE = 0.02              # what ends the wait for the next pass: the middle
 WAKE_QTY = 20.0               # this many contracts traded, or a fill of ours
 LOOKUPS = 50                  # vanished orders looked up per pass: one fill can take the cash behind many
 PLACES = 60                   # orders placed per pass at most: one that places 400 looks at nothing for a minute
+NEW_KEPT = 6                  # one place in this many is kept for a new price: the others may renew an old order
 RENEW_FROM = 0.6              # an order is renewed between this share of its time and all of it: not all at once
 ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
 ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives 15 minutes)
@@ -116,6 +117,7 @@ NIGHT_OFF = "night_off.txt"   # this file in the test's folder: the day's sizes 
 LEAN_OFF = "party_lean_off.txt"         # ... and this one: both ways count together against the parties' limit
 EDGE_OFF = "better_side_off.txt"        # ... and this one: no quote where the book and the fair disagree
 BUFFER_OFF = "buffer_off.txt"           # ... and this one: no buffers, and those that rest are cancelled
+RENEW_OFF = "renew_all_off.txt"         # ... and this one: every order due is cancelled in the pass that finds it, as before 2027-01-01
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
 RELIST_S = 120.0              # an ended daily program: how often the list is asked whether it is back ...
@@ -988,10 +990,21 @@ class LiveOrder:
     life: float = 1.0      # the share of its time after which it is renewed
 
 
+def renew_first(orders: Iterable[LiveOrder], now_ts: float, ttl_s: float, poll_s: float, room: int) -> set:
+    """The ids of the `room` orders nearest their end, among those due to be renewed. A pass places
+    so many orders (PLACES) and used to cancel every order that was due: after one slow pass
+    hundreds were due at once, all were cancelled, 60 were placed, and the cancels made the next
+    pass slow too. Live 2027-01-01 12:21-12:35Z: two thirds of the resting orders were gone."""
+    due = sorted((o for o in orders if not stays_up(o, now_ts, ttl_s, poll_s)), key=lambda o: o.placed_ts)
+    return {o.order_id for o in due[:max(0, room)]}
+
+
 def diff_orders(desired: List[Quote], live: List[LiveOrder], now_ts: float,
-                ttl_s: float, poll_s: float) -> Tuple[List[LiveOrder], List[Quote]]:
+                ttl_s: float, poll_s: float, renew: Optional[set] = None) -> Tuple[List[LiveOrder], List[Quote]]:
     """(cancel, place). Keep a resting order at a wanted price unless it's
-    larger than wanted (inventory skew shrank it) or about to expire."""
+    larger than wanted (inventory skew shrank it) or about to expire. With `renew`, only the
+    orders it names are replaced for their age: another one stays up, at its wanted price,
+    until a pass has room to place its successor."""
     want = {(q.side, q.price): q for q in desired}
     kept = set()
     cancel = []
@@ -1000,7 +1013,7 @@ def diff_orders(desired: List[Quote], live: List[LiveOrder], now_ts: float,
         q = want.get(k)
         if (q is not None and k not in kept and o.remaining > 0
                 and o.remaining <= q.size * 1.05
-                and now_ts - o.placed_ts < o.life * (ttl_s - 3 * poll_s)):
+                and (stays_up(o, now_ts, ttl_s, poll_s) or (renew is not None and o.order_id not in renew))):
             kept.add(k)
         else:
             cancel.append(o)
@@ -1013,7 +1026,7 @@ def stays_up(o: LiveOrder, now_ts: float, ttl_s: float, poll_s: float) -> bool:
 
 
 def diff_buffers(desired: List[Quote], live: List[LiveOrder], now_ts: float,
-                 ttl_s: float, poll_s: float) -> Tuple[List[LiveOrder], List[Quote]]:
+                 ttl_s: float, poll_s: float, renew: Optional[set] = None) -> Tuple[List[LiveOrder], List[Quote]]:
     """(cancel, place). A buffer is an order like any other, there to be traded with (the exchange's
     rule 7.2(e) forbids orders meant to be cancelled before they fill): the price coming near it does
     not pull it. One that is no longer wanted runs out within its 15 minutes, and one that is too
@@ -1022,7 +1035,7 @@ def diff_buffers(desired: List[Quote], live: List[LiveOrder], now_ts: float,
     place: List[Quote] = []
     for q in desired:
         mine = [o for o in live if o.side == q.side]
-        fresh = [o for o in mine if stays_up(o, now_ts, ttl_s, poll_s)]
+        fresh = [o for o in mine if stays_up(o, now_ts, ttl_s, poll_s) or (renew is not None and o.order_id not in renew)]
         if sum(o.remaining for o in fresh) * BUFFER_PAD < q.size:
             cancel += mine
             place.append(q)
@@ -1263,6 +1276,7 @@ class PolymarketIMM:
         self.slug_accrued: Dict[str, float] = {}
         self.buffer_accrued = 0.0          # the part of the day's that only the buffers made possible
         self.buffers_on = cfg.buffer > 0
+        self._renew_log_ts = 0.0
         self._pnl_ts = 0.0
         self.fair_seen: Dict[str, float] = {}      # source -> sum of markets with a fair, per sample
         self.fair_samples = 0
@@ -2819,6 +2833,13 @@ class PolymarketIMM:
             self.cancel_held()
             self.use, self.group_use = self.measure()
         placed = 0
+        renew = None                             # which old orders this pass may replace: None = all of them
+        if self.booked and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, RENEW_OFF)):
+            renew = renew_first(self.orders.values(), now, self.cfg.order_ttl_s, self.cfg.poll_s, PLACES - PLACES // NEW_KEPT)
+            wait = sum(not stays_up(o, now, self.cfg.order_ttl_s, self.cfg.poll_s) for o in self.orders.values()) - len(renew)
+            if wait > 0 and now - self._renew_log_ts >= 60:
+                self._renew_log_ts = now
+                log(f"{wait} orders due for renewal stay up for a later pass: this one renews {len(renew)}")
         for slug, sel in list(self.selected.items()):
             stop = sel.cand.stop
             if stop is not None and now_dt >= stop:
@@ -2901,13 +2922,19 @@ class PolymarketIMM:
             live = [o for o in self.orders.values() if o.slug == slug]
             walls = [o for o in live if is_buffer(o.side, o.price, o.remaining)]
             wanted = [q for q in quotes if is_buffer(q.side, q.price, q.size)]
-            cancel, place = diff_orders([q for q in quotes if q not in wanted], [o for o in live if o not in walls],
-                                        now, self.cfg.order_ttl_s, self.cfg.poll_s)
-            if not self.buffers_on:
-                cancel += walls
-            elif wanted:                         # first: an order on a side that is short earns nothing
-                old, new = diff_buffers(wanted, walls, now, self.cfg.order_ttl_s, self.cfg.poll_s)
-                cancel, place = cancel + old, new + place
+
+            def diff(renew):
+                cancel, place = diff_orders([q for q in quotes if q not in wanted], [o for o in live if o not in walls],
+                                            now, self.cfg.order_ttl_s, self.cfg.poll_s, renew)
+                if not self.buffers_on:
+                    cancel += walls
+                elif wanted:                     # first: an order on a side that is short earns nothing
+                    old, new = diff_buffers(wanted, walls, now, self.cfg.order_ttl_s, self.cfg.poll_s, renew)
+                    cancel, place = cancel + old, new + place
+                return cancel, place
+            cancel, place = diff(renew)
+            if renew and placed + len(place) > PLACES:       # no room to place them all: what is only old stays up
+                cancel, place = diff(set())
             stuck = set()
             for o in cancel:
                 try:

@@ -244,6 +244,91 @@ class TestEvaluate(unittest.TestCase):
         b, _, _ = A.evaluate(T0, c, knobs(exempt_new=False), [order("KX-NEW", "bid", 5, 50)], {})
         self.assertEqual(rules(b), [("waves_unwind", "bid")])
 
+    def test_waves_switch_in_dollars(self):
+        """THE UNWIND LINE IN DOLLARS (Jack 2027-01-01: "instead of a contract threshold e.g.
+        300, make it a dollar threshold of > $250"): what the position cost decides"""
+        new = dict(FULL, size=9000, max_position=9000, wave_added=z(T0 - timedelta(days=5)))
+        c = cfg(waves={"KX-NEW": new},
+                switches={A.UNWIND_WAVES_ONLY_FILE: (T0 - timedelta(days=20)).timestamp()})
+
+        def brk(held, avg, side="bid", k=None):
+            cc = dict(c, own_avg={} if avg is None else {"KX-NEW": avg})
+            b, _, _ = A.evaluate(T0, cc, k or knobs(), [order("KX-NEW", side, 5 if side == "bid" else 95, 50)],
+                                 {"KX-NEW": held})
+            return b
+
+        self.assertEqual(brk(7000, 1.0), [])                       # 7,000 @ 1c is $70: quotes on
+        self.assertEqual(brk(500, 50.0), [])                       # $250 is on the line, not past it
+        b = brk(501, 50.0)
+        self.assertEqual(rules(b), [("waves_unwind", "bid")])
+        self.assertIn("held 501 that cost $250, over the $250 line", json.dumps(b))
+        self.assertEqual(rules(brk(-280, 5.0, "ask")), [("waves_unwind", "ask")])   # $266 under 300 ct
+        self.assertEqual(brk(-260, 5.0, "ask"), [])                # $247
+        # its cost not known, or saved as 0: the contract line
+        for avg in (None, 0.0):
+            self.assertEqual(rules(brk(300, avg)), [("waves_unwind", "bid")], avg)
+            self.assertEqual(brk(299, avg), [], avg)
+        # the bot from before the rule (or the knob at 0): the contract line, whatever it cost
+        old = knobs(wave_unwind_usd=0.0)
+        self.assertEqual(rules(brk(7000, 1.0, k=old)), [("waves_unwind", "bid")])
+        self.assertEqual(brk(-280, 5.0, "ask", k=old), [])
+        # imm_state.json unread: not judged
+        b, _, _ = A.evaluate(T0, dict(c, own_avg=None), knobs(), [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 7000})
+        self.assertEqual(b, [])
+
+    def test_the_dollar_line_is_the_running_bots(self):
+        f = A.wave_unwind_usd_knob
+        self.assertEqual(f({"WAVE_UNWIND_MIN_USD": "250.0"}, {})[0], 250.0)
+        self.assertEqual(f({"WAVE_UNWIND_MIN_USD": "400"}, {"IMM_WAVE_UNWIND_MIN_USD": "9"})[0], 400.0)
+        self.assertEqual(f({"MARKET_USD_CAP": "2500.0"}, {})[0], 0.0)      # a bot from before the rule
+        self.assertEqual(f({}, {})[0], 250.0)
+        self.assertEqual(f({}, {"IMM_WAVE_UNWIND_MIN_USD": "0"})[0], 0.0)
+
+    def test_the_averages_come_from_the_bots_state(self):
+        d = tempfile.mkdtemp(dir=_TMP)
+        p = os.path.join(d, A.BOT_STATE_FILE)
+        self.assertEqual(A.load_own_avg(p), {})                    # missing: no cost known
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"own_pos": {"KX-A": 7000}, "own_avg": {"KX-A": 1.0, "KX-B": None}}, fh)
+        self.assertEqual(A.load_own_avg(p), {"KX-A": 1.0})
+        now = T0
+        self.assertEqual(A.read_config(d, knobs(), now)["own_avg"], {"KX-A": 1.0})
+        self.assertEqual(A.read_config(d, knobs(wave_unwind_usd=0.0), now)["own_avg"], {})   # not read
+        for bad in ({"own_avg": [1]}, {"own_pos": {}}, {"own_avg": {"KX-A": "x"}}):
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(bad, fh)
+            self.assertIsNone(A.load_own_avg(p), bad)              # there and unreadable
+
+    def test_the_run_reads_the_dollar_line(self):
+        """a whole run: a 7,000 long at 1c that bids is no breach under the dollar line; the
+        same book under a bot from before the rule (its record has no such knob) is one"""
+        sd = tempfile.mkdtemp(dir=_TMP)
+        t = "KXDPRESPRIMARY-28DC-WMOO"
+        e = dict(FULL, size=9000, max_position=9000, wave_added=z(T0 - timedelta(days=5)))
+        with open(os.path.join(sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": AHEAD, "markets": {t: e}}, fh)
+        with open(os.path.join(sd, A.BOT_STATE_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"own_avg": {t: 1.0}}, fh)
+        sw = os.path.join(sd, A.UNWIND_WAVES_ONLY_FILE)
+        with open(sw, "w", encoding="utf-8"):
+            pass
+        old = (T0 - timedelta(days=20)).timestamp()
+        os.utime(sw, (old, old))
+        k = FakeKalshi([raw_order(t, "bid", "0.0100", 500)], [{"ticker": t, "position_fp": "7000.00"}])
+
+        def run(code):
+            with mock.patch.object(A, "bot_code_knobs", lambda meta: code):
+                A.run(A.build_parser().parse_args(["run", "--status-dir", sd]), get=k, now=T0,
+                      sender=lambda *a: 0)
+            with open(os.path.join(sd, "limits_audit", "audit_2026-12-04.jsonl"), encoding="utf-8") as fh:
+                return json.loads(fh.readlines()[-1])
+        r = run({"WAVE_UNWIND_MIN_USD": "250.0"})
+        self.assertEqual((r["ok"], r["by_rule"]), (True, {}), r)
+        self.assertEqual((r["wave_unwind"]["usd"], r["wave_unwind"]["cost"]), (250.0, 1))
+        r = run({"MARKET_USD_CAP": "2500.0"})
+        self.assertEqual(r["by_rule"], {"waves_unwind": 1}, r)
+        self.assertEqual((r["wave_unwind"]["usd"], r["wave_unwind"]["cost"]), (0.0, None))
+
     def test_candidate_unwind(self):
         """Jack 2026-12-26: "Yes", to "Should I teach the audit about the candidate buy-back,
         so it stops flagging these bids?" -- the 12/26 17:12Z email's own shape: DeSantis in
@@ -2271,6 +2356,7 @@ class TestBotSourceDrift(unittest.TestCase):
                   'UNWIND_WAVES_EXEMPT_NEW = os.environ.get("IMM_UNWIND_WAVES_EXEMPT_NEW", "1") != "0"',
                   'UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"',
                   'WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 300.0))',
+                  'WAVE_UNWIND_MIN_USD = max(0.0, _env_float("IMM_WAVE_UNWIND_MIN_USD", 250.0))',
                   'CHEAP_MODE = os.environ.get("IMM_CHEAP_SIDE", "on").strip().lower()',
                   'CHEAP_PX_MAX = max(1, _env_int("IMM_CHEAP_PX_MAX", 2))',
                   'CHEAP_PX_MIN = min(1.0, max(0.1, _env_float("IMM_CHEAP_PX_MIN", 0.1)))',
@@ -2289,7 +2375,8 @@ class TestBotSourceDrift(unittest.TestCase):
         self.assertEqual(set(A.KNOBS) - {"IMM_MARKET_STOP_FILE", "IMM_CRYPTO_EVENT_STOP_FILE"},
                          {"IMM_PVD", "IMM_PVD_SIZE", "IMM_PVD_MAX_POSITION", "IMM_PVD_ZERO_OFF",
                           "IMM_PVD_NO_LIMITS_OFF", "IMM_UNWIND_WAVES_EXEMPT_NEW", "IMM_UNWIND_WAVES_HELD",
-                          "IMM_WAVE_UNWIND_MIN_CONTRACTS", "IMM_CHEAP_SIDE", "IMM_CHEAP_PX_MAX",
+                          "IMM_WAVE_UNWIND_MIN_CONTRACTS", "IMM_WAVE_UNWIND_MIN_USD",
+                          "IMM_CHEAP_SIDE", "IMM_CHEAP_PX_MAX",
                           "IMM_CHEAP_PX_MIN", "IMM_CHEAP_MAX_SIZE", "IMM_CHEAP_MAX_USD",
                           "IMM_CA_CHEAP_TRIAL", "IMM_CA_TRIAL_MAX_USD",
                           "IMM_LS_TRIAL", "IMM_LS_TRIAL_MAX_USD",
@@ -2370,7 +2457,12 @@ class TestBotSourceDrift(unittest.TestCase):
                 'n = self.cancel_all_bot_orders()',
                 'self._unwind_only and not (self._unwind_waves and listed))',
                 'return wa is not None and float(wa) > float(self._unwind_waves_only_since or 0.0)',
-                'covered = UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS',
+                'covered = UNWIND_WAVES_HELD and wave_over_unwind_line(_p, self.pnl.avg.get(t))',
+                'if avg is None or not 0.0 < float(avg) < 100.0:',
+                'c = float(avg) if pos > 0 else 100.0 - float(avg)',
+                'return usd > WAVE_UNWIND_MIN_USD + 1e-9',
+                'return abs(float(pos)) >= WAVE_UNWIND_MIN_CONTRACTS',
+                '"WAVE_UNWIND_MIN_USD",',                  # the running bot's record carries it
                 # a list stop caps every listed market's cutoff, passed or not
                 '_pvd = (PVD_MARKETS.get((market or {}).get("ticker") or "")',
                 'cutoff = min(cutoff, _pvd["stop"])',

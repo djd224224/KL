@@ -15561,6 +15561,33 @@ def _cheap_unwind_market_px(p: float, rside: str, be: float, n: int, info: dict,
     return pm
 
 
+def wave_held_usd(pos: float, avg: Optional[float]) -> Optional[float]:
+    """$ a position cost: a long its contracts x its average price, a short its
+    contracts x (100 - the average YES price it sold at), the cash it ties up.
+    None when the average is not known (the state file saves a missing one as 0)."""
+    if avg is None or not 0.0 < float(avg) < 100.0:
+        return None
+    c = float(avg) if pos > 0 else 100.0 - float(avg)
+    return abs(float(pos)) * c / 100.0
+
+
+def wave_over_unwind_line(pos: float, avg: Optional[float]) -> bool:
+    """Is a wave market's position past THE WAVE UNWIND LINE: it cost more than
+    WAVE_UNWIND_MIN_USD (2027-01-01) -- or, with that at 0 or no average cost
+    known, it is WAVE_UNWIND_MIN_CONTRACTS or more? Past it the market rests
+    only its close (_waves_switch_covers); up to it, no skew (WAVE_SKEW_SKIP)."""
+    usd = wave_held_usd(pos, avg) if WAVE_UNWIND_MIN_USD > 0 else None
+    if usd is None:
+        return abs(float(pos)) >= WAVE_UNWIND_MIN_CONTRACTS
+    return usd > WAVE_UNWIND_MIN_USD + 1e-9
+
+
+def wave_unwind_line_words() -> str:
+    """THE WAVE UNWIND LINE in words, for the log: "$250"."""
+    return (f"${WAVE_UNWIND_MIN_USD:,.0f}" if WAVE_UNWIND_MIN_USD > 0
+            else f"{WAVE_UNWIND_MIN_CONTRACTS:g} contracts")
+
+
 def inventory_reserve_usd(ticker: str, pos: float, avg: Optional[float]) -> float:
     """The selection's inventory reserve for one of the bot's own positions:
     50c a contract, except a CHEAP-SIDE position -- its market on the cheap
@@ -21267,6 +21294,18 @@ UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"
 # (pvd_entry None), and the waves listed before the switch.
 # IMM_WAVE_UNWIND_MIN_CONTRACTS=1 = the 11/11 rule (any position unwinds).
 WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 300.0))
+# ...IN DOLLARS, NOT CONTRACTS (Jack 2027-01-01, on "Already long 300+, so only
+# selling: 143": "instead of a contract threshold e.g. 300, make it a dollar
+# threshold of > $250"): the line is what the position COST, over
+# WAVE_UNWIND_MIN_USD (wave_held_usd: a long its contracts x its average price, a
+# short its contracts x 100 - its average, the cash it ties up). 300 contracts of a
+# 1c name are $3 and 300 of a 40c name $120, so the contract line sent the cheap
+# names to their close first. Live at 12:31Z that day: 147 longs held 300+, 133 of
+# them for $250 or less ($9,242 in all), 14 for more ($10,084); a short costs ~95c a
+# contract, so 7 shorts of 263-299 contracts are over it now and 1 of 300+ is under.
+# A position with no average cost on the book is judged on the contract line above.
+# IMM_WAVE_UNWIND_MIN_USD=0 = the contract line for all.
+WAVE_UNWIND_MIN_USD = max(0.0, _env_float("IMM_WAVE_UNWIND_MIN_USD", 250.0))
 # ...AND UNDER THAT LINE NO SKEW (Jack 2026-12-11: "let wave markets skip the
 # skew below 300"). The inventory skew (skew_knees: past SKEW_SOFT x the family
 # multiplier the side that adds to the position is halved, past SKEW_HARD x it
@@ -21275,7 +21314,8 @@ WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS",
 # 12 markets the 300 line took off the unwind still rested only their close
 # (MT-KHAR at 129, AK-JVAN at 200 ...), and the wave's own sizes never moved the
 # knees (MT-KHAR's bid side lists 157,500). A live wave entry (wave_entry: not a
-# cheap-side book) holding under WAVE_UNWIND_MIN_CONTRACTS now skips both knees;
+# cheap-side book) holding under the unwind line (wave_over_unwind_line: dollars
+# since 2027-01-01) skips both knees;
 # everything else that bounds its adding side still does -- the entry's own
 # position cap (long to its bid size x k, short to its ask size x k), the side
 # size, the event room, the correlated groups, the name bid cap, the market $
@@ -23183,7 +23223,8 @@ _CONFIG_CODE_KNOBS = (
     "PVD_OFF_USUAL_MODE", "PVD_OFF_USUAL_C", "PVD_OFF_USUAL_FRAC", "PVD_OFF_USUAL_HOURS", "PVD_CLOSE_CLAMP_MODE", "PVD_ZERO_OFF", "PVD_CLOSE_CLAMP_C", "UNWIND_WAVES_EXEMPT_NEW",
     "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
     "UNWIND_WAVES_HELD",          # a newer wave's held markets unwind (2026-11-11)
-    "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 300 contracts held (100 2026-11-28, 300 2026-12-11)
+    "WAVE_UNWIND_MIN_USD",        # ...once the position cost more than $250 (2027-01-01)
+    "WAVE_UNWIND_MIN_CONTRACTS",  # ...or, with no cost known, from 300 contracts (2026-12-11)
     "WAVE_SKEW_SKIP",             # ...and no inventory skew under that line (2026-12-11)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
@@ -23202,6 +23243,7 @@ _CONFIG_CODE_KNOBS = (
     "NATNOM_LEVEL_MODE", "NATNOM_LEVEL_SLACK_C", "NATNOM_LEVEL_SLACK_FRAC",
     "NATNOM_LEVEL_HOURS", "NATNOM_LEVEL_SAMPLE_S", "NATNOM_LEVEL_MIN_HOURS",
     "NATNOM_LEVEL_MAX_AGE_H", "NATNOM_LEVEL_ASK",
+    "NATNOM_LEVEL_NAT_FLOOR",     # ...a bid's limit never under the national price (2027-01-01)
     # the candidate unwind: a person we are far net short (2026-12-23)
     "PERSON_UNWIND_MODE", "PERSON_UNWIND_FRAC",
     # the presidential state fair (2026-12-22)
@@ -42607,7 +42649,14 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 # name's national price (the national YES ask for a bid, its bid when it has no ask; the
 # national YES bid for an ask), times that national price now. So the level moves with the
 # candidate, and what it holds still is the state book's own drift.
-#   - A YES bid rests at most the level + the larger of 0.5c and 15% of it.
+#   - A YES bid rests at most the level + the larger of 0.5c and 15% of it -- and that
+#     limit is never under the national price itself (Jack 2027-01-01: "its ok to bid up to
+#     the national price though e.g. in your example we should be willing to bid up to 2.3
+#     even if the usual multiple is .72x"): a name usually bid at 0.72 of its national ask
+#     may go to that ask, and only past it does its own level hold it. The national ceiling
+#     (x1.6 / +3c) stays on top. This gives back part of what the cap was built for: the
+#     GA-AELS bid above rested AT the national ask (5.4c) and would rest there again.
+#     Asks are as they were. IMM_NATNOM_LEVEL_NAT_FLOOR=off = the level alone.
 #   - A YES ask rests at least the level - the same (the mirror; IMM_NATNOM_LEVEL_ASK=off
 #     leaves the asks alone). It holds an ask at its own usual level, not at cost: an ask
 #     following a book DOWN to its usual level is not stopped by it.
@@ -42647,7 +42696,8 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 # model. Defaults are the approved ones; a change is Jack's word.
 #
 # Knobs (restart): IMM_NATNOM_LEVEL = on / dry (log lines and the natnom_level sink, no
-# re-price) / off; IMM_NATNOM_LEVEL_ASK=off; IMM_NATNOM_LEVEL_SLACK_C (0.5),
+# re-price) / off; IMM_NATNOM_LEVEL_ASK=off; IMM_NATNOM_LEVEL_NAT_FLOOR=off (a bid's limit
+# may sit under the national price again); IMM_NATNOM_LEVEL_SLACK_C (0.5),
 # IMM_NATNOM_LEVEL_SLACK_FRAC (0.15), IMM_NATNOM_LEVEL_HOURS (24), IMM_NATNOM_LEVEL_SAMPLE_S
 # (1200), IMM_NATNOM_LEVEL_MIN_HOURS (3), IMM_NATNOM_LEVEL_MAX_AGE_H (168). Log lines:
 # `own-level cap <ticker> bid: 5.5c -> 4.4c -- at most 4.48c: its usual x0.722 of ...`.
@@ -42662,6 +42712,8 @@ NATNOM_LEVEL_MIN_HOURS = max(0.0, _env_float("IMM_NATNOM_LEVEL_MIN_HOURS", 3.0))
 NATNOM_LEVEL_MAX_AGE_H = max(NATNOM_LEVEL_HOURS,
                              _env_float("IMM_NATNOM_LEVEL_MAX_AGE_H", 168.0))
 NATNOM_LEVEL_ASK = os.environ.get("IMM_NATNOM_LEVEL_ASK", "on").strip().lower() != "off"
+NATNOM_LEVEL_NAT_FLOOR = os.environ.get("IMM_NATNOM_LEVEL_NAT_FLOOR",
+                                        "on").strip().lower() != "off"
 NATNOM_LEVEL_FILE = "natnom_level.json"          # in STATUS_DIR
 NATNOM_LEVEL_SAVE_S = 300.0
 
@@ -42736,6 +42788,16 @@ def natnom_level_bound(side: str, level: float, slack_c: Optional[float] = None,
     slack_frac = NATNOM_LEVEL_SLACK_FRAC if slack_frac is None else max(0.0, float(slack_frac))
     slack = max(slack_c, slack_frac * float(level))
     return round(float(level) + slack if side == "bid" else float(level) - slack, 4)
+
+
+def natnom_level_bid_bound(level: float, national: float) -> Tuple[float, bool]:
+    """(a bid's limit under THE OWN-LEVEL CAP, is it the national price?): its
+    own level + the slack, never under the `national` price the level is a
+    multiple of (NATNOM_LEVEL_NAT_FLOOR, 2027-01-01)."""
+    b = natnom_level_bound("bid", level)
+    if NATNOM_LEVEL_NAT_FLOOR and float(national) > b:
+        return round(float(national), 4), True
+    return b, False
 
 
 def natnom_level_rule() -> str:
@@ -58310,6 +58372,8 @@ class IncentiveMarketMaker:
         bid against the national YES ask, its bid when it has no ask; the ask
         against the national YES bid), x that national price now.
           * A YES bid rests at most its level + the slack (natnom_level_bound).
+            That limit is never under the national price (2027-01-01,
+            natnom_level_bid_bound).
             Short YES, the buy-back keeps its price up to the short and the
             bids past flat are re-priced (natnom_short_bids), as the ceiling.
           * A YES ask rests at least its level - the slack (NATNOM_LEVEL_ASK).
@@ -58341,7 +58405,11 @@ class IncentiveMarketMaker:
                     self._natnom_level_note(t, side, None)
                     continue
                 level = lv[0] * float(ref[2])
-                bound = natnom_level_bound(side, level)
+                at_nat = False
+                if side == "bid":
+                    bound, at_nat = natnom_level_bid_bound(level, float(ref[2]))
+                else:
+                    bound = natnom_level_bound(side, level)
                 before = natnom_best_px(out, side)
                 if side == "bid" and short_n:
                     new = natnom_short_bids(out, bound, short_n)[0]
@@ -58355,7 +58423,7 @@ class IncentiveMarketMaker:
                 self._natnom_level_note(t, side, {
                     "from": before, "to": natnom_best_px(new, side), "bound": bound,
                     "level": round(level, 4), "ratio": lv[0], "n": lv[1],
-                    "national": ref[1], "national_ref": float(ref[2]),
+                    "national": ref[1], "national_ref": float(ref[2]), "at_national": at_nat,
                     "short": short_n if side == "bid" else 0})
                 if NATNOM_LEVEL_MODE == "on":
                     out = new
@@ -58405,6 +58473,7 @@ class IncentiveMarketMaker:
             f"{held['national']} ({held['national_ref']:g}c) = "
             f"{round(float(held['level']), 2):g}c over {held['n']} sample(s), "
             f"{'+' if side == 'bid' else '-'} {natnom_level_rule()}"
+            + (", and never under the national price" if held.get("at_national") else "")
             + (f"; short {held['short']:,}: the buy-back keeps its price"
                if held.get("short") else ""))
         self._sink("natnom_level", {
@@ -58412,7 +58481,8 @@ class IncentiveMarketMaker:
             "side": side, "from": a, "to": b, "bound": round(float(held["bound"]), 2),
             "level": round(float(held["level"]), 2), "ratio": held["ratio"],
             "n": held["n"], "national": held["national"],
-            "national_ref": held["national_ref"], "short": int(held.get("short") or 0),
+            "national_ref": held["national_ref"], "at_national": bool(held.get("at_national")),
+            "short": int(held.get("short") or 0),
             "slack_c": NATNOM_LEVEL_SLACK_C, "slack_frac": NATNOM_LEVEL_SLACK_FRAC,
             "hours": NATNOM_LEVEL_HOURS})
 
@@ -60102,8 +60172,9 @@ class IncentiveMarketMaker:
         """Is `t` one of the waves UNWIND_WAVES_ONLY_FILE covers: a listed wave
         market (or a held one off the list, _wave_unwind) whose wave existed
         when the switch appeared -- or, since 2026-11-11 (UNWIND_WAVES_HELD),
-        a newer wave's market while the bot holds its own position there, of
-        WAVE_UNWIND_MIN_CONTRACTS+ since 2026-11-28 (300 since 2026-12-11)?"""
+        a newer wave's market while the bot holds its own position there past
+        the unwind line (wave_over_unwind_line: it cost over $250 since
+        2027-01-01; 300+ contracts before that)?"""
         self._limit_exempt(t, "waves_unwind", "bid", None)       # LIMIT EXEMPTIONS: judged anew
         if t in self._wave_unwind:
             return True
@@ -60112,12 +60183,12 @@ class IncentiveMarketMaker:
             return False
         if not self._wave_after_switch(e):
             return True
-        # HELD MARKETS ONLY: a newer wave's market unwinds while it holds 300+
-        # (WAVE_UNWIND_MIN_CONTRACTS), quotes while flat or under that
+        # HELD MARKETS ONLY: a newer wave's market unwinds while its position cost
+        # over WAVE_UNWIND_MIN_USD, quotes while flat or up to that
         # (THE CANDIDATE UNWIND: a long on a person we are far net short stays: its
         # close would add to the short, so it bids on like a flat market)
         _p = self.pnl.pos.get(t, 0.0)
-        covered = UNWIND_WAVES_HELD and abs(_p) >= WAVE_UNWIND_MIN_CONTRACTS
+        covered = UNWIND_WAVES_HELD and wave_over_unwind_line(_p, self.pnl.avg.get(t))
         # LIMIT EXEMPTIONS: a held market this leaves quoting is named to the limits audit
         exempt = "candidate unwind" if _p >= 1 and self._person_unwinding(t) else None
         if covered:
@@ -60189,9 +60260,11 @@ class IncentiveMarketMaker:
             return
         self._wave_skew_seen[t] = key
         if freed:
-            log(f"[IMM] wave skew skip: {t} holds {pos:g} (under "
-                f"{WAVE_UNWIND_MIN_CONTRACTS:g}): {'; '.join(freed)} (the skew's knees "
-                f"{soft:g} / {hard:g})")
+            usd = wave_held_usd(pos, self.pnl.avg.get(t))
+            log(f"[IMM] wave skew skip: {t} holds {pos:g}"
+                + ("" if usd is None else f" (${usd:,.0f} at cost)")
+                + f", under the unwind line ({wave_unwind_line_words()}): "
+                f"{'; '.join(freed)} (the skew's knees {soft:g} / {hard:g})")
 
     def _cheap_unwind_note(self, t: str, q: Optional["Quote"], info: dict) -> None:
         """Log THE $100 STOP (or THE AT-CAP UNWIND) on a cheap market when its
@@ -65894,7 +65967,7 @@ class IncentiveMarketMaker:
             sk_soft, sk_hard = skew_knees(meta.series, fam_m)
             # WAVE MARKETS SKIP THE SKEW UNDER THE UNWIND LINE (WAVE_SKEW_SKIP)
             if WAVE_SKEW_SKIP and pvd is not None and not ens_series(meta.series) \
-                    and abs(cap_pos) < WAVE_UNWIND_MIN_CONTRACTS:
+                    and not wave_over_unwind_line(cap_pos, self.pnl.avg.get(t)):
                 if not reduce_only:      # (an unwinding market rests no adding side anyway)
                     self._wave_skew_note(t, cap_pos, room_buy, room_sell, skew_b, skew_a,
                                          side_max_bid, side_max_ask, sk_soft, sk_hard)
@@ -66964,7 +67037,8 @@ class IncentiveMarketMaker:
             # (NATNOM_BID_CEIL_FRAC / NATNOM_BID_CEIL_C, 2026-12-16)
             mq = self._natnom_floor(t, meta, mq, now_ts, own_pos)
             # THE OWN-LEVEL CAP (NATNOM_LEVEL_MODE): on the same markets, a bid at
-            # most its own usual multiple of the national price plus the slack, an
+            # most its own usual multiple of the national price plus the slack
+            # (that limit never under the national price since 2027-01-01), an
             # ask at least its own less the slack -- only the national market moves
             # them further (2026-12-29)
             mq = self._natnom_level(t, meta, mq, now_ts, own_pos)
@@ -72728,6 +72802,8 @@ class IncentiveMarketMaker:
                f"median of what we rested over its last {NATNOM_LEVEL_HOURS:g} quoted hours, "
                f"sampled every {NATNOM_LEVEL_SAMPLE_S / 60.0:g} min, none older than "
                f"{NATNOM_LEVEL_MAX_AGE_H:g} h; none under {NATNOM_LEVEL_MIN_HOURS:g} h of samples)"
+               + (", that limit never under the national price (2027-01-01)" if NATNOM_LEVEL_NAT_FLOOR
+                  else " (IMM_NATNOM_LEVEL_NAT_FLOOR=off)")
                + (", a YES ask at least that far under its own" if NATNOM_LEVEL_ASK
                   else "; asks left alone (IMM_NATNOM_LEVEL_ASK=off)")
                + "; a short's buy-back keeps its price up to the short"
@@ -72780,8 +72856,12 @@ class IncentiveMarketMaker:
             + ("existing waves -- UNWIND_ONLY_WAVES covers the waves listed before the switch "
                "file appeared; a wave added after it quotes as usual"
                + ("; held markets only (2026-11-11): a newer wave's market unwinds "
-                  f"while the bot holds {WAVE_UNWIND_MIN_CONTRACTS:g}+ contracts there "
-                  "(2026-11-28; 300 since 2026-12-11), and quotes both sides while flat or under that"
+                  + (f"while its position there cost over {wave_unwind_line_words()} (2027-01-01; "
+                     f"{WAVE_UNWIND_MIN_CONTRACTS:g}+ contracts when its cost is not known), and "
+                     if WAVE_UNWIND_MIN_USD > 0 else
+                     f"while the bot holds {WAVE_UNWIND_MIN_CONTRACTS:g}+ contracts there "
+                     "(IMM_WAVE_UNWIND_MIN_USD=0), and ")
+                  + "quotes both sides while flat or under that"
                   + (", the inventory skew skipped (2026-12-11)" if WAVE_SKEW_SKIP
                      else ", the inventory skew applying (IMM_WAVE_SKEW_SKIP=0)")
                   if UNWIND_WAVES_HELD else

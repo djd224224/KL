@@ -23,8 +23,10 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
                 exempt while UNWIND_ONLY_EXCEPT_WAVES exists too; a cheap-side book is not.
   waves_unwind  STATUS_DIR/UNWIND_ONLY_WAVES exists: a live wave entry the switch covers
                 closes only. Covered: no wave_added, or one no later than the switch
-                file's mtime; a newer wave's market while |position| >= 300
-                (WAVE_UNWIND_MIN_CONTRACTS), but for the bids of a long on a person the
+                file's mtime; a newer wave's market while its position cost over $250
+                (WAVE_UNWIND_MIN_USD; THE UNWIND LINE IN DOLLARS below), or is 300+
+                contracts (WAVE_UNWIND_MIN_CONTRACTS) where its cost is not known or the
+                running bot has no $ line, but for the bids of a long on a person the
                 bot is buying back (THE CANDIDATE UNWIND below).
   past_stop     a list entry whose stop has passed: the stop is its cutoff, so closes only.
   skipped_entry a wave-list entry the bot cannot load (no stop anywhere, not an object,
@@ -56,6 +58,16 @@ the audit can't see those, so it allows the size wherever the switch covers a li
 (looser there, never a false alarm). The cost line comes from what the RUNNING bot has:
 its config_history row's code:WAVE_UNWIND_FULL_*_C, else the knob in incentive_mm.py's
 source (the launcher's IMM_ value, else its default), else 0 = the rule is not in the bot.
+
+THE UNWIND LINE IN DOLLARS (Jack 2027-01-01: "instead of a contract threshold e.g. 300,
+make it a dollar threshold of > $250"). The cost is the account's position x the bot's own
+average price (imm_state.json own_avg: a long x the average, a short x 100 - it), as the
+bot's wave_held_usd. The line is what the RUNNING bot has: its config_history row's
+code:WAVE_UNWIND_MIN_USD; a record without that name is a bot from before the rule (the
+contract line); with no record at all, the launcher's IMM_ value, else the default. With no
+imm_state.json no cost is known: the contract line. When it is there and can't be read, a
+newer wave's held market is not judged under waves_unwind that run (the row's
+wave_unwind.cost says "unread"): never a false alarm.
 
 THE CANDIDATE UNWIND (Jack 2026-12-26: "Yes", to "Should I teach the audit about the
 candidate buy-back, so it stops flagging these bids?"). While the bot buys back a person it
@@ -334,6 +346,7 @@ CHEAP_FILE = "cheap_side_books.json"         # incentive_mm.CHEAP_FILE
 CA_TRIAL_FILE = "ca_cheap_trial.json"        # incentive_mm.CA_TRIAL_FILE (the foot traffic trial)
 LS_TRIAL_FILE = "longshot_trial.json"        # incentive_mm.LS_TRIAL_FILE (the longshot trial)
 CORR_STATUS_FILE = "corr_groups.json"        # incentive_mm.CORR_STATUS_FILE (THE CANDIDATE UNWIND)
+BOT_STATE_FILE = "imm_state.json"            # own_avg: THE UNWIND LINE IN DOLLARS
 PERSON_UNWIND_MAX_S = 1800.0                 # (written every 5 min and on a change; pvd_wave_tune's bound)
 LIMIT_EXEMPT_FILE = "limit_exemptions.json"  # incentive_mm.LIMIT_EXEMPT_FILE (THE BOT'S OWN REASON)
 BOT_EXEMPT_MAX_S = 900.0                     # (written every 60 s while a row stands)
@@ -342,7 +355,7 @@ AUDIT_JUDGED = frozenset({"candidate unwind"})        # the reasons evaluate() t
 # the bot's functions a rule here restates -> their code's fingerprint (bot_code_print) when
 # the two were last read together
 BOT_RULE_CODE: Dict[str, Dict[str, str]] = {
-    "waves_unwind": {"_waves_switch_covers": "e743df89e0a8", "_wave_after_switch": "cdaa1a7fa672",
+    "waves_unwind": {"_waves_switch_covers": "e33ab4bc3a4a", "_wave_after_switch": "cdaa1a7fa672",
                      "_person_unwinding": "fd792410c2c3"},
 }
 # incentive_mm._CORR_PERSON: the series whose markets are one person's
@@ -417,6 +430,7 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_UNWIND_WAVES_EXEMPT_NEW": "1",      # UNWIND_WAVES_EXEMPT_NEW: != "0"
     "IMM_UNWIND_WAVES_HELD": "1",            # UNWIND_WAVES_HELD: != "0"
     "IMM_WAVE_UNWIND_MIN_CONTRACTS": "300",  # WAVE_UNWIND_MIN_CONTRACTS: max(1, x)
+    "IMM_WAVE_UNWIND_MIN_USD": "250.0",      # WAVE_UNWIND_MIN_USD: max(0, x); 0 = the contract line
     "IMM_CHEAP_SIDE": "on",                  # CHEAP_MODE: "off" ignores the file
     "IMM_CHEAP_PX_MAX": "2",                 # CHEAP_PX_MAX: max(1, x)
     "IMM_CHEAP_PX_MIN": "0.1",               # CHEAP_PX_MIN: min(1, max(0.1, x))
@@ -511,6 +525,7 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "exempt_new": (raw("IMM_UNWIND_WAVES_EXEMPT_NEW") or "") != "0",
         "waves_held": (raw("IMM_UNWIND_WAVES_HELD") or "") != "0",
         "wave_unwind_min": max(1.0, _f(raw("IMM_WAVE_UNWIND_MIN_CONTRACTS"), 300.0)),
+        "wave_unwind_usd": max(0.0, _f(raw("IMM_WAVE_UNWIND_MIN_USD"), 250.0)),
         "cheap_mode": (raw("IMM_CHEAP_SIDE") or "on").strip().lower(),
         "cheap_px_max": max(1, _i(raw("IMM_CHEAP_PX_MAX"), 2)),
         "cheap_px_min": min(1.0, max(0.1, _f(raw("IMM_CHEAP_PX_MIN"), 0.1))),
@@ -558,6 +573,20 @@ def parse_series_usd(v: Any) -> Dict[str, float]:
     except (ValueError, SyntaxError, TypeError, AttributeError):
         return {}
     return out
+
+
+def wave_unwind_usd_knob(code: Dict[str, str], record: Dict[str, str]) -> Tuple[float, str]:
+    """($, where from): THE UNWIND LINE IN DOLLARS as the running bot has it; 0 = the
+    contract line (the knob at 0, or a bot from before the rule)."""
+    if code:
+        v = code.get("WAVE_UNWIND_MIN_USD")
+        if v is None:
+            return 0.0, "the running bot's record has no WAVE_UNWIND_MIN_USD: the contract line"
+        return max(0.0, _f(v, 250.0)), f"the running bot's record: code:WAVE_UNWIND_MIN_USD={v}"
+    v = record.get("IMM_WAVE_UNWIND_MIN_USD")
+    d = float(KNOBS["IMM_WAVE_UNWIND_MIN_USD"] or 0)
+    return max(0.0, d if v is None else _f(v, d)), ("no code record: "
+                                                    + ("the default" if v is None else "the launcher's"))
 
 
 def usd_cap_knobs(code: Dict[str, str], record: Dict[str, str]) -> Dict[str, Any]:
@@ -1013,6 +1042,43 @@ def load_bot_exempt(path: str, now_ts: float) -> Dict[Tuple[str, str, str], dict
         return {}
 
 
+def load_own_avg(path: str) -> Optional[Dict[str, float]]:
+    """THE UNWIND LINE IN DOLLARS: {ticker: the bot's average YES price, cents} from
+    imm_state.json's own_avg; {} with no such file (no cost known: the contract line), None
+    when it is there and can't be read. Never raises."""
+    try:
+        doc = _load_json(path)
+        if doc is None:
+            return {}
+        return {str(t): float(v) for t, v in doc["own_avg"].items() if v is not None}
+    except (FileReadError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def wave_held_usd(pos: float, avg: Optional[float]) -> Optional[float]:
+    """incentive_mm.wave_held_usd: $ a position cost (a long x its average, a short x 100 -
+    it); None when the average is not known (the state file saves a missing one as 0)."""
+    if avg is None or not 0.0 < float(avg) < 100.0:
+        return None
+    c = float(avg) if pos > 0 else 100.0 - float(avg)
+    return abs(float(pos)) * c / 100.0
+
+
+def over_unwind_line(t: str, pos: float, k: Dict[str, Any],
+                     avgs: Optional[Dict[str, float]]) -> Tuple[bool, str]:
+    """(is a newer wave's position past THE WAVE UNWIND LINE, the words for a breach):
+    incentive_mm.wave_over_unwind_line. `avgs` None = imm_state.json unread: not judged."""
+    line = float(k.get("wave_unwind_usd") or 0.0)
+    if line > 0:
+        if avgs is None:
+            return False, ""
+        usd = wave_held_usd(pos, avgs.get(t))
+        if usd is not None:
+            return usd > line + 1e-9, (f" (held {abs(pos):g} that cost ${usd:,.0f}, over the "
+                                       f"${line:,.0f} line)")
+    return abs(pos) >= k["wave_unwind_min"], f" (held {abs(pos):g} >= {k['wave_unwind_min']:g})"
+
+
 def _cheap_key(e: Any) -> Optional[tuple]:
     return tuple(e.get(x) for x in CHEAP_KEYS) if isinstance(e, dict) else None
 
@@ -1116,6 +1182,8 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
     return {"switches": sw, "waves": waves, "skipped": skipped, "cheap": cheap,
             "cheap_bad": cheap_bad, "stops": stops, "crypto_stops": cstops,
             "person_unwind": load_person_unwind(os.path.join(sd, CORR_STATUS_FILE), now_ts),
+            "own_avg": (load_own_avg(os.path.join(sd, BOT_STATE_FILE))
+                        if k.get("wave_unwind_usd") else {}),
             "bot_exempt": load_bot_exempt(os.path.join(sd, LIMIT_EXEMPT_FILE), now_ts),
             "cheap_race": os.environ.get("IMM_LIMITS_AUDIT_CHEAP_RACE", "1").strip() != "0"}
 
@@ -1634,7 +1702,8 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
         # WAVES UNWIND ONLY (_waves_switch_covers)
         if uow and w_live:
             newer = k["exempt_new"] and w["wave_added"] is not None and w["wave_added"] > uow_since
-            covered = (not newer) or (k["waves_held"] and abs(pos) >= k["wave_unwind_min"])
+            over, over_why = over_unwind_line(t, pos, k, cfg.get("own_avg", {}))
+            covered = (not newer) or (k["waves_held"] and over)
             # THE CANDIDATE UNWIND: a newer wave's long on a person being bought back bids on
             # like a flat market; its asks still only close
             bids_on = newer and covered and pos >= 1 and person_key_of(t) in unwinding
@@ -1645,7 +1714,7 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
                 allow, allow_why = unwind_full_allow(w, k, pos, bids, asks, uo and not uo_except)
                 hit += closes_only("waves_unwind", t, bids, asks, pos, tol, band=band,
                                    sides=("ask",) if bids_on else ("bid", "ask"), why=(
-                    f" (held {abs(pos):g} >= {k['wave_unwind_min']:g})" if newer else
+                    over_why if newer else
                     " (its wave was listed before the switch)"), allow=allow, allow_why=allow_why)
         if t in cfg["skipped"] and t not in cheap:
             hit.append(_finding("skipped_entry", t, "*", allo, pos,
@@ -1998,10 +2067,12 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     code = bot_code_knobs(meta)
     k["unwind_full_c"], k["unwind_full_how"] = unwind_full_knob(code, record, read_bot_source())
     k.update(usd_cap_knobs(code, record))        # DOLLAR BASIS
+    k["wave_unwind_usd"], _line_how = wave_unwind_usd_knob(code, record)
     row: Dict[str, Any] = {"ts": iso_z(now_ts), "ok": False, "err": None,
                            "bot_config": (meta or {}).get("run_id"),
                            "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record},
                            "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]},
+                           "wave_unwind": {"usd": k["wave_unwind_usd"], "how": _line_how, "cost": None},
                            "person_unwind": [], "bot_exempt": [],
                            "usd_basis": {"on": bool(k["usd_basis"] and k["usd_cap"] > 0),
                                          "cap": k["usd_cap"], "series": len(k["usd_cap_series"])}}
@@ -2011,6 +2082,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     try:
         cfg = read_config(sd, k, now)
         row["person_unwind"] = sorted(cfg["person_unwind"])      # THE CANDIDATE UNWIND
+        if k["wave_unwind_usd"] > 0:
+            row["wave_unwind"]["cost"] = "unread" if cfg["own_avg"] is None else len(cfg["own_avg"])
         row["bot_exempt"] = [dict(r, ticker=t, rule=rule, side=side)       # THE BOT'S OWN REASON
                              for (t, rule, side), r in sorted(cfg["bot_exempt"].items())][:50]
         get = with_deadline(get or kalshi_getter(instance_of(sd)), args.deadline_secs)

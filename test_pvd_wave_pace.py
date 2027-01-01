@@ -1071,6 +1071,18 @@ class WhyDark(unittest.TestCase):
         self.assertEqual(pp.side_reason("T-1", "bid", dict(e, bid_size=0), self._ctx())[1], "off")
         self.assertEqual(pp.side_reason("T-1", "bid", e, self._ctx(pos={"T-1": 200}))[1], "held")
         self.assertIn("only the closing side", pp.side_reason("T-1", "bid", e, self._ctx(pos={"T-1": 200}))[0])
+        # THE WAVE UNWIND LINE IN DOLLARS (2027-01-01): known to have cost $250 or less, "held"
+        # does not explain its dark adding side; over it, or with no cost known, it does
+        u = dict(unwind_usd=250.0, sel={"T-1": "payout_floor"})
+        self.assertEqual(pp.side_reason("T-1", "bid", e, self._ctx(pos={"T-1": 7000}, avg={"T-1": 1.0}, **u))[1],
+                         "selection")
+        for pos, avg in ((7000, 5.0), (7000, None), (7000, 0.0), (1, 0.0)):
+            self.assertEqual(pp.side_reason("T-1", "bid", e, self._ctx(pos={"T-1": pos}, avg={"T-1": avg}, **u))[1],
+                             "held", (pos, avg))
+        self.assertIn("the closing order isn't resting",
+                      pp.side_reason("T-1", "ask", e, self._ctx(pos={"T-1": 7000}, avg={"T-1": 1.0}, **u))[0])
+        self.assertEqual(pp.side_reason("T-1", "ask", e, self._ctx(pos={"T-1": -280}, avg={"T-1": 5.0}, **u))[1],
+                         "held")
         self.assertEqual(pp.side_reason("T-1", "bid", e, self._ctx(sel={"T-1": "payout_floor"}))[1], "selection")
         self.assertEqual(pp.side_reason("T-1", "ask", e, self._ctx(log={("T-1", "ask"): "lone-ref guard: x"}))[1],
                          "log")
