@@ -21,6 +21,7 @@ import imm_two_accounts as two
 import send_portfolio_digest as pf
 
 pf._SERIES_CATS = {}
+REAL_BUILD_CLIENT = pf.build_client
 D1 = datetime(2027, 1, 2, 12, 0, 3, tzinfo=timezone.utc)      # 7am ET
 D2, D3 = D1 + timedelta(days=1), D1 + timedelta(days=2)
 DAY1, DAY2, DAY3 = "2027-01-02", "2027-01-03", "2027-01-04"
@@ -38,7 +39,7 @@ class Account:
         self.cash, self.px = cash, dict(px or {})
         self.positions = {t: list(v) for t, v in dict(positions).items()}   # ticker: [contracts, cost]
         self.fills, self.settlements, self.deposits, self.withdrawals = [], [], [], []
-        self.paths, self.fail = [], ()
+        self.paths, self.fail, self.keys = [], (), []
 
     def _value(self, t, q):
         return q * self.px[t] if q > 0 else -q * (1 - self.px[t])
@@ -72,7 +73,8 @@ class Account:
         self.paths.append(path)
         if path in self.fail:
             raise RuntimeError("HTTP 503")
-        return {"/portfolio/fills": {"fills": self.fills},
+        return {"/api_keys": {"api_keys": [{"api_key_id": k} for k in self.keys]},
+                "/portfolio/fills": {"fills": self.fills},
                 "/portfolio/deposits": {"deposits": self.deposits},
                 "/portfolio/withdrawals": {"withdrawals": self.withdrawals},
                 "/margin/balance": {}, "/margin/positions": {},
@@ -109,6 +111,8 @@ class Base(unittest.TestCase):
         self.a.deposits = [_move(900.0, D1 - timedelta(days=40))]
         self.b = Account(5000.0, {HAND: [-600, 549.0]}, {HAND: 0.1, BOT: 0.35})
         self.b.deposits = [_move(5500.0, D1 - timedelta(days=40))]
+        self.letters = ("A", "B")
+        self.a.keys, self.b.keys = ["aaaaaaaa-1", "a2a2a2a2-1"], ["bbbbbbbb-1"]
         reader = mock.Mock()
         reader.signed_client.side_effect = lambda: self.b
         self.reads_as = mock.Mock(return_value=reader)
@@ -118,6 +122,7 @@ class Base(unittest.TestCase):
                   mock.patch.object(pf, "HISTORY_CSV", os.path.join(self.data, "balance_history.csv")),
                   mock.patch.object(pf, "build_client", lambda: self.a),
                   mock.patch.object(two, "reads_as", self.reads_as),
+                  mock.patch.object(two, "letters", lambda: self.letters),
                   mock.patch.object(pf, "log", lambda *a: None),
                   mock.patch.dict(os.environ)):
             p.start()
@@ -396,6 +401,90 @@ class TestBCannotBeRead(Base):
         self.reads_as.assert_called_with("b")
         self.assertIn("/portfolio/withdrawals", self.b.paths)
         self.assertFalse([n for n in dir(self.b) if re.search("post|delete|create|order", n)])
+
+
+class TestWhoseMornings(TestOneAccount):
+    """The accounts change places (MIRROR_RUNBOOK, Phase 3): the day never runs from the
+    other account's morning, and nothing is written over it."""
+    test_off_or_never_run_is_the_same_email_and_reads_no_b = None
+
+    def run_day(self, now, argv=()):
+        real = datetime
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now if tz else real.now()
+        with mock.patch.object(pf, "datetime", Clock), \
+                mock.patch.object(pf, "DAY_BY_BOT_PATH", os.path.join(self.root, "day_by_bot.json")):
+            sent, _ = self._run(list(argv))
+        return sent[0][0], sent[0][1]                       # subject, text
+
+    def files(self):
+        out = {}
+        for n in sorted(x for x in os.listdir(self.data) if "switch" not in x):
+            with open(os.path.join(self.data, n), encoding="utf-8") as f:
+                out[n] = f.read()
+        return out
+
+    def swap(self):
+        """The two key pairs change places: each slot reads the other account now."""
+        self.a, self.b, self.letters = self.b, self.a, ("B", "A")
+
+    def row(self, text, letter):
+        return re.search(rf"(?m)^Account {letter} +(\S.*)$", text).group(1).split()
+
+    def test_each_morning_names_its_account(self):
+        self.state()
+        self.run_day(D1)
+        f = self.files()
+        self.assertEqual(json.loads(f[f"pf_snapshot_{DAY1}.json"])["account"], ["a2a2a2a2", "aaaaaaaa"])
+        self.assertEqual(json.loads(f[f"account_b_snapshot_{DAY1}.json"])["account"], ["bbbbbbbb"])
+
+    def test_keys_swapped_but_not_the_files_says_so_and_writes_nothing(self):
+        self.state()
+        self.run_day(D1)
+        was = self.files()
+        self.swap()
+        _subject, text = self.run_day(D2)
+        self.assertEqual(self.files(), was)
+        self.assertIn("run switch_accounts.py email --do", text)
+        for letter in "AB":
+            self.assertIn("tomorrow", " ".join(self.row(text, letter)))             # no day, never the gap
+
+    def test_keys_and_files_swapped_is_an_ordinary_day_for_both(self):
+        import switch_accounts as sw
+        self.state()
+        self.run_day(D1)
+        self.swap()
+        with mock.patch.object(two, "OLD_ACCOUNT_KEYS", ("aaaaaaaa", "a2a2a2a2")):
+            self.assertEqual(sw.step_email(True, self.data, os.path.join(self.root, "cache"), "B", D1 + timedelta(hours=3),
+                                           lambda _t: None), 0)
+        self.a.px[HAND] = 0.09                                                       # the new account: +$6
+        self.b.px["KXA-27-X"] = 0.6                                                  # the old one: +$10
+        _subject, text = self.run_day(D2)
+        self.assertNotIn("switch_accounts", text)
+        self.assertEqual((self.row(text, "B")[3], self.row(text, "A")[3]), ("+6.00", "+10.00"))
+        self.assertLess(text.index("Account B "), text.index("Account A "))          # the main one first
+        f = self.files()
+        self.assertEqual(json.loads(f[f"pf_snapshot_{DAY2}.json"])["account"], ["bbbbbbbb"])
+        self.assertIn(DAY1, f["balance_history.csv"])
+
+    def test_a_rotated_key_or_an_unread_list_is_no_reason_to_drop_a_day(self):
+        self.state()
+        self.run_day(D1)
+        self.a.keys = ["cccccccc-1"]
+        self.b.fail = ("/api_keys",)
+        self.a.px["KXA-27-X"] = 0.6
+        _subject, text = self.run_day(D2)
+        self.assertEqual(self.row(text, "A")[3], "+10.00")
+        self.assertNotIn("switch_accounts", text)
+
+    def test_the_main_half_signs_as_the_main_bots_account(self):
+        reader = mock.Mock()
+        with mock.patch.object(two, "reads_as", return_value=reader) as r:
+            self.assertIs(REAL_BUILD_CLIENT(), reader.signed_client.return_value)
+        r.assert_called_once_with("a")
 
 
 if __name__ == "__main__":

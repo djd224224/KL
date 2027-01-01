@@ -9,7 +9,7 @@ taking it, and says which ones would break.
     python switch_rehearsal.py cloud      the GitHub jobs: one secret, every job's key file
     python switch_rehearsal.py book       what would ride on A, and what would be cancelled
     python switch_rehearsal.py fleet      one dry cycle of each crypto bot, signing as B
-    python switch_rehearsal.py reports    which account each report reads after the last phase
+    python switch_rehearsal.py reports    the whole portfolio email after the last phase, built dry
     python switch_rehearsal.py convert    B's state in A's folder, on COPIES, and back again
     python switch_rehearsal.py mainbot    the main bot itself as B, on those copies: one dry cycle
     python switch_rehearsal.py all
@@ -37,22 +37,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import imm_account
 import imm_sibling
 import kalshi_key
+import switch_accounts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = r"C:\Users\jackd\Documents\KL"
 A_DIR = os.path.join(LIVE, "run-logs", "incentive-mm")
 B_DIR = A_DIR + "-b"
 Line = Tuple[str, str, str]                      # (OK | NOTE | TRAP | BLOCK, step, what was seen)
-# the crypto launchers' own key setting (MIRROR_RUNBOOK, Phase 2): a key file, for the bots only
-CRYPTO_KEY_VAR = "CRYPTO_KALSHI_PRIVATE_KEY_PATH"
-CRYPTO_LAUNCHERS = ("run_crypto_touch_mm.ps1", "run_crypto_annual_mm.ps1", "run_crypto_updown_mm.ps1")
+CRYPTO_KEY_VAR = "CRYPTO_KALSHI_PRIVATE_KEY_PATH"   # the crypto bots' own key file (crypto_touch_mm)
+CRYPTO_BOTS = ("crypto_touch_mm.py", "crypto_annual_mm.py", "crypto_updown_mm.py", "send_daily_digest.py")
 A_KEY_ID = "c2283936-0000"                       # the old account's signing key, by its prefix
-# A's files that describe ITS account's book: they leave with it, and B's take their place.
-# Everything else in A's folder (stops, waves, fairs, history) stays for the new main bot.
-ACCOUNT_FILES = ("imm_state.json", "imm_order_journal.jsonl", "restart_handoff.json",
-                 "rain_directional_ledger.csv", "comp_hedge_jobs.json", "comp_lead_holds.json",
-                 "politics_news_fills.json")
-ACCOUNT_DAY_SINKS = ("fills_", "settlements_")   # the day's: <prefix>YYYY-MM-DD.jsonl
 MIN_FREE_MB = 1536
 # A one-off cycle reads ~2,200 order books one by one (the live bot has them streamed), so it takes
 # far longer than a real start: 555 s on 2027-01-01.
@@ -123,7 +117,7 @@ def run_child(code: str, env: Dict[str, str], timeout: int = 240) -> Tuple[Optio
             p.wait()
             rc = None
         f.seek(0)
-        return rc, f.read().decode("utf-8", "replace")
+        return rc, f.read().decode("utf-8", "replace").replace("\r\n", "\n")
 
 
 def a_key_file() -> str:
@@ -134,12 +128,12 @@ def a_key_file() -> str:
 # ---------------------------------------------------------------- what is still missing
 
 def ready(_out: str = "", repo: Optional[str] = None, read_user: Optional[Callable[[str], Optional[str]]] = None) -> List[Line]:
-    """Is each corrected step possible today: the crypto launchers' own key setting, and the
-    key file it names (B's key with its id line)."""
-    lack = [n for n in CRYPTO_LAUNCHERS
-            if CRYPTO_KEY_VAR not in open(os.path.join(repo or HERE, n), encoding="utf-8-sig").read()]
-    lines: List[Line] = [("BLOCK" if lack else "OK", "crypto launchers can be given their own key file",
-                          f"not built: {', '.join(lack)} do not read {CRYPTO_KEY_VAR}" if lack else "all three")]
+    """Is each corrected step possible today: the crypto bots read their own key setting, and the
+    key file it names is B's key with its id line."""
+    lack = [n for n in CRYPTO_BOTS
+            if "build_bot_client()" not in open(os.path.join(repo or HERE, n), encoding="utf-8").read()]
+    lines: List[Line] = [("BLOCK" if lack else "OK", "the crypto bots and their email read their own key setting",
+                          f"not built in {', '.join(lack)}" if lack else CRYPTO_KEY_VAR)]
     path = (read_user or imm_account.user_env)(CRYPTO_KEY_VAR)
     named = None
     if path and os.path.isfile(path):
@@ -201,7 +195,27 @@ def keys(out: str) -> List[Line]:
         got = m.group(2) if m else "stop"
         seen = f"signs {m.group(1)} on account {m.group(2)}" if m else f"does not log in ({last})"
         st = ("TRAP" if trap else "OK") if got == want else ("NOTE" if trap else "BLOCK")
-        lines.append((st, f"crypto login: {name}", seen))
+        lines.append((st, f"old way, KALSHI_PRIVATE_KEY_PATH: {name}", seen))
+    # the crypto bots' own setting: B's key by its named id, and a refusal for anything else
+    bots = (("B's key, named", "", "B"), ("a key file without an id line", acct.key_path, "stop"),
+            ("a path with a typo", acct.key_path + ".missing", "stop"))
+    for name, path, want in bots:
+        code = ("import crypto_touch_mm as m, kalshi_key, os, base64\n"
+                "from cryptography.hazmat.primitives import serialization as s\n"
+                "blob = base64.b64decode(os.environ.pop('REHEARSAL_BLOB'))\n"
+                + ("" if path else "m.bot_key = lambda p: (kalshi_key.named_id(blob), "
+                                   "s.load_pem_private_key(blob, password=None))\n")
+                + f"c = m.build_bot_client(read_user=lambda n: {path or 'named'!r})\n"
+                  "print('SIGNS', str(c.key_id)[:8], _who(c))")
+        rc, text = run_child(code, child_env(out, KALSHI_PRIVATE_KEY_PATH=a_key_file(),
+                                             REHEARSAL_BLOB=named_blob(pem, acct.key_id)), 60)
+        m = re.search(r"SIGNS (\S+) (\S)", text)
+        said = re.search(r"start REFUSED: (.*)", text)
+        got = m.group(2) if m else "stop" if said else "?"
+        lines.append(("OK" if got == want else "BLOCK", f"the bots' own setting: {name}",
+                      f"signs {m.group(1)} on account {m.group(2)}" if m else
+                      f"refused ({re.sub(r'[A-Z]:[^ ]*', 'the path', said.group(1))[:110]})" if said
+                      else (text.strip().splitlines() or ["?"])[-1][:150]))
     return lines
 
 
@@ -287,7 +301,7 @@ def fleet(out: str) -> List[Line]:
     blob = named_blob(open(acct.key_path, "rb").read(), acct.key_id)
     lines: List[Line] = []
     for mod, argv in CRYPTO:
-        code = (f"import {mod} as m, crypto_touch_mm as t\nc = t.build_client()\n"
+        code = (f"import {mod} as m, crypto_touch_mm as t\nc = t.build_bot_client()\n"
                 f"print('SIGNS', str(c.key_id)[:8], _who(c), flush=True)\n"
                 f"import sys\nsys.exit(m.main({argv + ['--once']!r}))")
         t0 = time.time()
@@ -305,56 +319,83 @@ def fleet(out: str) -> List[Line]:
 
 # ---------------------------------------------------------------- the reports after the last phase
 
+EMAIL_CODE = """
+import imm_test_sandbox; imm_test_sandbox._install_guard()      # no live run-logs file, no email
+import os, sys
+import send_portfolio_digest as d, imm_two_accounts as two, crypto_touch_mm as m
+root = os.environ["REHEARSAL_ROOT"]
+d.DATA_DIR, d.LOG_DIR = os.path.join(root, "portfolio_daily"), os.path.join(root, "log")
+d.HISTORY_CSV = os.path.join(d.DATA_DIR, "balance_history.csv")
+d.IMM_STATUS_DIR = os.path.join(root, "incentive-mm")
+print("READS", _who(d.build_client()), _who(two.reads_as("b").signed_client()), two.letters()[0], flush=True)
+for slot in "ab":
+    print("CASH", slot, two.reads_as(slot).signed_client().get_balance().get("balance_dollars"), flush=True)
+print("EMAIL", d.main(["--dry-run", "--no-imm"]), flush=True)
+os._exit(0)
+"""
+
+
+def kept_copies(out: str) -> str:
+    """The newest mornings of both accounts in `out`. Where B has none before today yet, today's
+    stands in for yesterday's, so that there is a day to check."""
+    src, dst, today = os.path.join(LIVE, "portfolio_daily"), os.path.join(out, "portfolio_daily"), time.strftime("%Y-%m-%d")
+    os.makedirs(dst)
+    for n in ("balance_history.csv", "account_b_history.csv"):
+        shutil.copy2(os.path.join(src, n), os.path.join(dst, n))
+    for pre in ("pf_snapshot_", "account_b_snapshot_"):
+        files = sorted(glob.glob(os.path.join(src, pre + "????-??-??.json")))[-3:]
+        for p in files:
+            shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
+        if not [p for p in files if os.path.basename(p)[len(pre):-5] < today]:
+            day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+            with open(files[-1], encoding="utf-8") as f:
+                snap = json.load(f)
+            with open(os.path.join(dst, f"{pre}{day}.json"), "w", encoding="utf-8") as f:
+                json.dump({**snap, "date": day}, f)
+    return dst
+
+
 def reports(out: str) -> List[Line]:
-    """With the two key pairs swapped (the last phase), which account does each report's two
-    logins read? They must be one each."""
+    """After the last phase (key pairs swapped, both file steps run, on copies): the whole
+    portfolio email, built dry. Each half must be its own account, with a day that is a day."""
     acct = b_account()
     with open(a_key_file(), "rb") as f:
         a_id = kalshi_key.named_id(f.read()) or ""
+    a, b, _ = copies(out)
+    switch_accounts.move_bots(a, b, os.path.join(out, "keep-bots"))
+    switch_accounts.move_email(kept_copies(out), os.path.join(out, "no-cache"), os.path.join(out, "keep-email"))
     env = child_env(out, KALSHI_PRIVATE_KEY_PATH=a_key_file(), IMM_KALSHI_API_KEY_ID=acct.key_id,
                     IMM_KALSHI_PRIVATE_KEY_PATH=acct.key_path, IMM_B_KALSHI_API_KEY_ID=a_id,
-                    IMM_B_KALSHI_PRIVATE_KEY_PATH=a_key_file())
-    rc, text = run_child(
-        "import crypto_touch_mm as m, imm_two_accounts as two\n"
-        "print('READS', _who(m.build_client()), _who(two.reads_as('a').signed_client()), "
-        "_who(two.reads_as('b').signed_client()))", env, 90)
+                    IMM_B_KALSHI_PRIVATE_KEY_PATH=a_key_file(), REHEARSAL_ROOT=out)
+    rc, text = run_child(EMAIL_CODE, env, 420)
+    with open(os.path.join(out, "email.txt"), "w", encoding="utf-8") as f:
+        f.write(text)
+    last = (text.strip().splitlines() or ["?"])[-1][:200]
     m = re.search(r"READS (\S) (\S) (\S)", text)
-    if not m:
-        return [("BLOCK", "the reports' logins", (text.strip().splitlines() or ["?"])[-1][:160])]
-    crypto, first, second = m.groups()
-    return [("OK" if (first, second) == ("B", "A") else "BLOCK", "dashboard, review and limits audit",
-             f"first account {first}, second account {second}"),
-            ("OK" if {crypto, second} == {"A", "B"} else "BLOCK", "portfolio email",
-             f"its two parts read {crypto} and {second}" + (
-                 ": one account twice, the other not at all" if crypto == second else ""))]
+    lines = [("OK" if m and m.groups() == ("B", "A", "B") else "BLOCK", "every report's two logins",
+              f"first account {m.group(1)}, second account {m.group(2)}" if m else last)]
+    lines += email_lines(text, last)
+    return lines
 
 
-# ---------------------------------------------------------------- B becomes the main bot, on copies
-
-def swap_files(a_dir: str, b_dir: str, archive: str, day: str) -> Dict[str, List[str]]:
-    """The last phase's file step: A's account files go to `archive`, B's come in. Copies B's
-    (its folder stays whole for the way back). Returns what moved."""
-    names = list(ACCOUNT_FILES) + [f"{p}{day}.jsonl" for p in ACCOUNT_DAY_SINKS]
-    os.makedirs(archive, exist_ok=False)
-    out: Dict[str, List[str]] = {"archived": [], "brought": []}
-    for n in names:
-        if os.path.exists(os.path.join(a_dir, n)):
-            os.replace(os.path.join(a_dir, n), os.path.join(archive, n))
-            out["archived"].append(n)
-    for n in names:
-        if os.path.exists(os.path.join(b_dir, n)):
-            shutil.copy2(os.path.join(b_dir, n), os.path.join(a_dir, n))
-            out["brought"].append(n)
+def email_lines(text: str, last: str) -> List[Line]:
+    """The email's top table, read back: account B first, each row with its own account's cash,
+    and a day that is a number."""
+    cash = {k: float(v) for k, v in re.findall(r"CASH (\w) ([\d.]+)", text)}
+    rows = re.findall(r"(?m)^Account ([AB]) +\$([\d,.]+) +\$([\d,.]+) +\$([\d,.]+) +(\S.*?)  +\S+$", text)
+    if "EMAIL 0" not in text or len(rows) != 2:
+        return [("BLOCK", "the portfolio email after the switch", last)]
+    out: List[Line] = []
+    for (name, value, c, _p, day), want, slot in zip(rows, "BA", "ab"):
+        off = abs(float(c.replace(",", "")) - cash.get(slot, -1e9))
+        good = name == want and off < 250 and re.fullmatch(r"[+-][\d,.]+", day)
+        out.append(("OK" if good else "BLOCK", f"portfolio email, row {len(out) + 1}",
+                    f"account {name}, value ${value}, cash ${c}, day {day}"
+                    + ("" if off < 250 else f" (this login's cash is ${cash.get(slot, 0):,.2f})")))
     return out
 
 
-def undo_swap(a_dir: str, archive: str, brought: List[str]) -> None:
-    """The way back: what came from B leaves, A's files return as they were."""
-    for n in brought:
-        os.remove(os.path.join(a_dir, n))
-    for n in os.listdir(archive):
-        os.replace(os.path.join(archive, n), os.path.join(a_dir, n))
-
+# ---------------------------------------------------------------- B becomes the main bot, on copies
 
 def digest(folder: str) -> Dict[str, str]:
     import hashlib
@@ -374,10 +415,11 @@ print("STATE", "REFUSED" if b.state_account_mismatch() else "ACCEPTED",
 def copies(out: str) -> Tuple[str, str, str]:
     """Copies of both bots' inputs and account files in `out`: A's folder, B's, the day."""
     day = time.strftime("%Y-%m-%d")
+    names = list(imm_sibling.INPUT_FILES) + list(switch_accounts.ACCOUNT_FILES) + switch_accounts.day_names()
     a, b = os.path.join(out, "incentive-mm"), os.path.join(out, "incentive-mm-b")
     for src, dst in ((A_DIR, a), (B_DIR, b)):
         os.makedirs(dst)
-        for n in list(imm_sibling.INPUT_FILES) + list(ACCOUNT_FILES) + [f"{p}{day}.jsonl" for p in ACCOUNT_DAY_SINKS]:
+        for n in names + [switch_accounts.SIBLING_FILE]:
             if os.path.isfile(os.path.join(src, n)):
                 os.makedirs(os.path.dirname(os.path.join(dst, n)), exist_ok=True)
                 shutil.copy2(os.path.join(src, n), os.path.join(dst, n))
@@ -414,7 +456,7 @@ import os; os._exit(0)
 
 def mainbot(out: str) -> List[Line]:
     a, b, day = copies(out)
-    swap_files(a, b, os.path.join(out, "archive"), day)
+    switch_accounts.move_bots(a, b, os.path.join(out, "keep"))
     rc, text = run_child(MAIN_CODE, child_env(a, **main_as_b(a)), MAIN_SECS)
     with open(os.path.join(out, "mainbot.txt"), "w", encoding="utf-8") as f:
         f.write(text)
@@ -440,7 +482,7 @@ def mainbot(out: str) -> List[Line]:
 def convert(out: str) -> List[Line]:
     acct = b_account()
     a, b, day = copies(out)
-    before, lines = digest(a), []
+    before, lines = (digest(a), digest(b)), []
     env = main_as_b(a)
 
     def state(step: str, want: str) -> None:
@@ -450,12 +492,15 @@ def convert(out: str) -> List[Line]:
         lines.append(("OK" if got == want else "BLOCK", step, f"{got.lower()}, {m.group(2) if m else '?'} positions"
                       + ("" if m else ": " + (text.strip().splitlines() or ["?"])[-1][:160])))
     state("B's key on A's saved state (must be refused)", "REFUSED")
-    moved = swap_files(a, b, os.path.join(out, "archive"), day)
-    lines.append(("OK", "file step", f"{len(moved['archived'])} of A's files archived, {len(moved['brought'])} of B's brought in"))
+    was_a, was_b = switch_accounts.state_key(a), switch_accounts.state_key(b)
+    moved = switch_accounts.move_bots(a, b, os.path.join(out, "keep"))
+    now = switch_accounts.state_key(a), switch_accounts.state_key(b)
+    lines.append(("OK" if now == (was_b, was_a) else "BLOCK", "switch_accounts.py bots",
+                  f"{len(moved)} files changed places: the main folder holds {now[0]}, the other {now[1]}"))
     state("B's key on B's state in A's folder", "ACCEPTED")
     # the registry: B's orders still rest in it, so an unguarded start is refused until it goes
     reg = os.path.join(a, "mirror", "registry.sqlite")
-    os.makedirs(os.path.dirname(reg))
+    os.makedirs(os.path.dirname(reg), exist_ok=True)
     src = sqlite3.connect("file:" + os.path.join(A_DIR, "mirror", "registry.sqlite").replace("\\", "/") + "?mode=ro", uri=True)
     dst = sqlite3.connect(reg)
     src.backup(dst)
@@ -468,9 +513,10 @@ def convert(out: str) -> List[Line]:
         r.close()
     lines.append(("NOTE" if why else "OK", "the shared order list left in place",
                   "the new main bot refuses to start, so the step moves it aside first" if why else "start allowed"))
-    undo_swap(a, os.path.join(out, "archive"), moved["brought"])
-    same = {n: h for n, h in digest(a).items()} == before
-    lines.append(("OK" if same else "BLOCK", "the way back", "A's folder is byte for byte as it was" if same else "A's files differ"))
+    switch_accounts.move_bots(a, b, os.path.join(out, "keep-back"))
+    same = (digest(a), digest(b)) == before and not os.path.exists(reg)
+    lines.append(("OK" if same else "BLOCK", "the way back: the same command again",
+                  "both folders are byte for byte as they were" if same else "files differ"))
     return lines
 
 
@@ -488,7 +534,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     blocked = 0
     for name in todo:
-        if name in ("fleet", "convert", "mainbot") and free_mb() < MIN_FREE_MB:
+        if name in ("fleet", "convert", "mainbot", "reports") and free_mb() < MIN_FREE_MB:
             print(f"{name}: not run, {free_mb():,} MB free (needs {MIN_FREE_MB:,})")
             blocked += 1
             continue

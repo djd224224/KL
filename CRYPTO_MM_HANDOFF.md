@@ -328,6 +328,14 @@ Post-restart verify: `placed` lines on current events; real `cancelled <id>` lin
 no `already gone (404)` spam after the first TTL-refresh wave (~7 min in); stable
 `orders: N resting` (no cancel/re-place churn).
 
+## THE FLEETS' OWN KEY SETTING (2027-01-01)
+
+`CRYPTO_KALSHI_PRIVATE_KEY_PATH` (User), read from the registry at each start by
+`crypto_touch_mm.build_bot_client` (all three fleets and the crypto email). Unset = the old login.
+Set = the only key tried; a missing file, one without a `Kalshi-Key-Id:` line, or a key Kalshi
+refuses stops the start (`start REFUSED` in the log). It moves the fleets to the second account:
+MIRROR_RUNBOOK.md, Phase 2. Remove it + `restart_crypto_fleets.ps1` = the way back.
+
 ## INCIDENT 2026-09-30→10-01: shard 2 ran out of cash (all crypto fleets) + the guard
 
 **What happened.** The $3,000 moved to shard 2 on 9/1 was all in positions by

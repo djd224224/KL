@@ -62,28 +62,11 @@ class TestSwitchRehearsal(unittest.TestCase):
             self.assertIn("REHEARSAL: a write was attempted", text)
             self.assertNotIn("SENT", text)
 
-    def test_the_file_step_and_the_way_back(self):
-        a = self._write("a", imm_state__json="A", market_stop__json="stop", comp_hedge_jobs__json="A jobs",
-                        **{"fills_2027-01-01__jsonl": "A fills"})
-        b = self._write("b", imm_state__json="B", market_stop__json="copy")
-        was, arch = sr.digest(a), os.path.join(self.root, "arch")
-        moved = sr.swap_files(a, b, arch, "2027-01-01")
-        self.assertEqual(open(os.path.join(a, "imm_state.json")).read(), "B")
-        self.assertEqual(open(os.path.join(a, "market_stop.json")).read(), "stop")     # an input stays
-        self.assertFalse(os.path.exists(os.path.join(a, "comp_hedge_jobs.json")))      # A's book leaves
-        self.assertFalse(os.path.exists(os.path.join(a, "fills_2027-01-01.jsonl")))
-        self.assertEqual(moved["brought"], ["imm_state.json"])
-        with self.assertRaises(FileExistsError):                                       # never over an archive
-            sr.swap_files(a, b, arch, "2027-01-01")
-        sr.undo_swap(a, arch, moved["brought"])
-        self.assertEqual(sr.digest(a), was)
-        self.assertEqual(open(os.path.join(b, "imm_state.json")).read(), "B")
-
     def test_the_account_files_are_the_bots_own_never_an_input(self):
         import imm_sibling
-        for n in sr.ACCOUNT_FILES + sr.ACCOUNT_DAY_SINKS:
-            self.assertIn(n, imm_sibling.OWN_FILES)
+        for n in sr.switch_accounts.ACCOUNT_FILES + sr.switch_accounts.DAY_SINKS:
             self.assertNotIn(n, imm_sibling.INPUT_FILES)
+            self.assertIn(n, imm_sibling.OWN_FILES + ("status_incentive_mm.json",))
 
     def test_a_cloud_job_with_its_own_signer_or_a_strange_key_file_blocks(self):
         wf = self._write("wf", a__yml='echo "${{ secrets.KALSHI_PRIVATE_KEY }}" > Lisa_Kalshi.txt\npython good.py\n')
@@ -99,16 +82,28 @@ class TestSwitchRehearsal(unittest.TestCase):
     def test_every_real_cloud_job_passes(self):
         self.assertEqual(sr.cloud()[0][0], "OK", sr.cloud()[0])
 
-    def test_ready_wants_the_launcher_setting_and_a_file_that_names_bs_key(self):
-        repo = self._write("repo", **{n.replace(".", "__"): "param()" for n in sr.CRYPTO_LAUNCHERS})
+    def test_ready_wants_the_bots_own_setting_and_a_file_that_names_bs_key(self):
+        repo = self._write("repo", **{n.replace(".", "__"): "build_client()" for n in sr.CRYPTO_BOTS})
         user = {"IMM_B_KALSHI_API_KEY_ID": KB}
         self.assertEqual([x[0] for x in sr.ready("", repo, user.get)], ["BLOCK", "NOTE"])
-        for n in sr.CRYPTO_LAUNCHERS:
-            self._write("repo", **{n.replace(".", "__"): f"$k = '{sr.CRYPTO_KEY_VAR}'"})
-        k = self._write("k", named__txt=f"Kalshi-Key-Id: {KB}\n-----BEGIN PRIVATE KEY-----\n", bare__txt="-----BEGIN")
+        for n in sr.CRYPTO_BOTS:
+            self._write("repo", **{n.replace(".", "__"): "client = mm.build_bot_client()"})
+        k = self._write("k", named__txt=f"Kalshi-Key-Id: {KB}\n", bare__txt="a key with no id line")
         for f, want in (("named.txt", "OK"), ("bare.txt", "NOTE"), ("gone.txt", "NOTE")):
             user[sr.CRYPTO_KEY_VAR] = os.path.join(k, f)
             self.assertEqual([x[0] for x in sr.ready("", repo, user.get)], ["OK", want], f)
+        self.assertEqual(sr.ready("", None, user.get)[0][0], "OK")                # the real bots
+
+    def test_the_email_rows_are_read_back_against_each_accounts_own_cash(self):
+        row = "Account {}     $156,128.51    $152,714.57      $3,413.93 {:>14s}     +55,948.33\n"
+        rowa = "Account {}     $163,088.60     $29,176.65    $133,862.90 {:>14s}     +89,188.60\n"
+        cash = "CASH a 152714.57\nCASH b 29176.65\n"
+        ok = cash + row.format("B", "-0.07") + rowa.format("A", "+1,204.11") + "EMAIL 0\n"
+        self.assertEqual([x[0] for x in sr.email_lines(ok, "")], ["OK", "OK"])
+        for bad in (ok.replace("-0.07", "from tomorrow"), ok.replace("CASH a 152714.57", "CASH a 29176.65"),
+                    cash + rowa.format("A", "+1.00") + row.format("B", "+1.00") + "EMAIL 0\n",
+                    ok.replace("EMAIL 0", "EMAIL 1")):
+            self.assertIn("BLOCK", [x[0] for x in sr.email_lines(bad, "")])
 
     def test_a_child_past_its_time_keeps_what_it_said(self):
         rc, text = sr.run_child("import time\nprint('HALFWAY')\ntime.sleep(60)", sr.child_env(self.root), 8)
@@ -120,7 +115,7 @@ class TestSwitchRehearsal(unittest.TestCase):
                 mock.patch.object(sr, "main_as_b", return_value={}), \
                 mock.patch.object(sr, "run_child", return_value=(rc, text)):
             got = [x[0] for x in sr.mainbot(self.root)]
-        shutil.rmtree(os.path.join(self.root, "archive"))
+        shutil.rmtree(os.path.join(self.root, "keep"))
         return got
 
     def test_the_main_bots_verdicts(self):

@@ -1501,7 +1501,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                  f"(CUD_DISABLED_ASSET_CADENCES)")
 
     cfg = ASSETS[args.asset]
-    client = mm.build_client()
+    client = mm.build_bot_client()
 
     if args.discover:
         print(discover_report(client))

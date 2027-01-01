@@ -526,7 +526,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"test alert to {mm.ALERT_RECIPIENTS}: {'sent' if ok else 'FAILED'}")
         return 0 if ok else 1
 
-    client = mm.build_client()
+    client = mm.build_bot_client()
 
     if args.discover:
         print(discover_report(client))
