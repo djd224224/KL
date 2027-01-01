@@ -1672,8 +1672,8 @@ function renderSummary() {
   const a = AGG.tot, w = win(), na = w.pnl_na;
   const rew = a.rew, pnl = a.pnl, net = rew + pnl;
   // the same positions at the middle of the book (Jack 2027-01-01: "Do 2"); absent until the builder has every mark it needs
-  const mid = na || w.mid_gap == null ? "" : '<div class="s" id="sumMid" title="The same positions at the middle of the book instead of Kalshi\'s last trade. One small trade in a thin market moves the last trade with the book unmoved.">at the middle of the book ' +
-    fmtUSD(pnl + w.mid_gap, { sign: true }) + " · net " + fmtUSD(net + w.mid_gap, { sign: true }) + "</div>";
+  const mid = na || w.mid_gap == null ? "" : '<div class="s" id="sumMid" title="The same positions at the middle of the book instead of Kalshi\'s last trade. One small trade in a thin market moves the last trade with the book unmoved.">at the middle of the book <span class="nowrap">' +
+    fmtUSD(pnl + w.mid_gap, { sign: true }) + '</span> · <span class="nowrap">net ' + fmtUSD(net + w.mid_gap, { sign: true }) + "</span></div>";
   const hist = D.history || [];
   const last14 = hist.slice(-14);
   const yd = sameTimeYesterday(), sh = sameHour();
@@ -1690,7 +1690,7 @@ function renderSummary() {
     '<div class="sub">Modeled rewards plus mark-to-market trading P&amp;L</div></div>' +
     '<div class="split">' +
     '<div><div class="k"><i class="key" style="background:var(--s-rew)"></i>Modeled rewards</div><div class="v">' + fmtUSD(rew) + "</div>" + projLine(w, rew) + spark(last14.map((r) => r.rew), css("--s-rew"), true) + "</div>" +
-    '<div><div class="k"><i class="key" style="background:var(--s-trade)"></i>Trading P&amp;L</div><div class="v ' + (na ? "" : cls(pnl, 0.5)) + '">' + (na ? "n/a" : fmtUSD(pnl, { sign: true })) + '</div><div class="s">realized ' + fmtUSD(a.real, { sign: true }) + " · marks " + fmtUSD(a.du, { sign: true }) + "</div>" + mid + spark(last14.map((r) => r.pnl == null ? null : r.pnl), css("--s-trade"), true) + "</div>" +
+    '<div><div class="k"><i class="key" style="background:var(--s-trade)"></i>Trading P&amp;L</div><div class="v ' + (na ? "" : cls(pnl, 0.5)) + '">' + (na ? "n/a" : fmtUSD(pnl, { sign: true })) + '</div><div class="s"><span class="nowrap">realized ' + fmtUSD(a.real, { sign: true }) + '</span> · <span class="nowrap">marks ' + fmtUSD(a.du, { sign: true }) + "</span></div>" + mid + spark(last14.map((r) => r.pnl == null ? null : r.pnl), css("--s-trade"), true) + "</div>" +
     "</div>" + cmp;
   // tiles
   const days = winDays();
