@@ -540,5 +540,198 @@ class TestDigestShowsBothTimes(unittest.TestCase):
         self.assertNotIn("pick off", why)
 
 
+class TestBannerQuietWhenKalshisScheduleAgrees(unittest.TestCase):
+    """A LATE row leaves the banner only when the bot's stop is no later than
+    Kalshi's OWN schedule for the event (Jack 2026-12-31: "Yes", to keeping
+    the banner quiet when the bot's stop is before Kalshi's own close time).
+
+    The shape that asked for it: KXWATECHEMP-27FEB28, ticker Feb 28, our time
+    Mar 15 10:00 ET, Kalshi's milestone 09:00-10:00 ET and close 09:59 ET on
+    Mar 15. The shape it must never hide: an earnings call, whose market
+    closes about three months after the call, so "stop before the close" is
+    true of every late override there."""
+
+    JOBS = "KXSTATEJOBS-26OCT05"     # ticker Mon Oct 5, released Tue Oct 20
+    CCL = EARN + "CCL-26OCT05"       # ticker Mon Oct 5
+
+    class _Client:
+        def __init__(self, events, milestones, closes, fail=()):
+            self.events, self.milestones = events, milestones
+            self.closes, self.fail = closes, fail
+
+        def get(self, path, params=None):
+            for part in self.fail:
+                if part in path:
+                    raise RuntimeError("read failed")
+            if "incentive_programs" in path:
+                return {"incentive_programs": [{
+                    "incentive_type": "liquidity", "paid_out": False,
+                    "market_ticker": ev + "-M0",
+                    "start_date": "2026-10-01T00:00:00Z",
+                    "end_date": "2026-10-09T00:00:00Z",
+                    "period_reward": 6000000} for ev in self.events],
+                    "next_cursor": None}
+            if path == "/milestones":
+                ev = (params or {}).get("related_event_ticker")
+                return {"milestones": [m for m in self.milestones
+                                       if ev in m["primary_event_tickers"]]}
+            if path.startswith("/events/"):
+                ev = path.split("/")[-1]
+                return {"event": {"markets": [
+                    {"ticker": ev + "-M0", "status": "active",
+                     "close_time": zulu(c)} for c in self.closes.get(ev, [])]}}
+            return {}
+
+    def setUp(self):
+        import send_imm_digest as sd
+        self.sd = sd
+        self.old_meta, self.old_on = sd.OVERRIDE_META_PATH, sd.KALSHI_AGREES_QUIET
+        sd.OVERRIDE_META_PATH = os.path.join(
+            tempfile.mkdtemp(prefix="pick_quiet_"), "meta.json")
+        sd.KALSHI_AGREES_QUIET = True
+        self.now = datetime(2026, 10, 4, 11, 10, tzinfo=timezone.utc)
+
+    def tearDown(self):
+        self.sd.OVERRIDE_META_PATH = self.old_meta
+        self.sd.KALSHI_AGREES_QUIET = self.old_on
+        with open(imm.EVENT_OVERRIDES_FILE, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        imm._file_override_state["mtime"] = 0.0
+        imm.load_file_event_overrides()
+
+    def _run(self, ev, ours, start, end, closes, fail=(), sweep=True):
+        """(audit, row, banner) for one LATE override `ours` on `ev`, with
+        Kalshi's milestone start..end and its markets' close times."""
+        with open(imm.EVENT_OVERRIDES_FILE, "w", encoding="utf-8") as f:
+            json.dump({ev: ours.isoformat()}, f)
+        imm._file_override_state["mtime"] = 0.0
+        ms = []
+        if start is not None:
+            m = milestone(ev, start)
+            m["end_date"] = zulu(end)
+            ms = [m]
+        client = self._Client([ev], ms, {ev: closes}, fail)
+        kalshi = ({ev: start.astimezone(timezone.utc)}
+                  if (sweep and start is not None) else {})
+        a = self.sd.cutoff_audit(client, self.now, {ev + "-M0": 51},
+                                 kalshi=kalshi)
+        self.assertIsNone(a["error"])
+        row = {r["event"]: r for r in a["rows"]}[ev]
+        self.assertEqual(row["delta"] > 0, True)
+        return a, row, self.sd.cutoff_banner(a)
+
+    # --- the data-release shape: Kalshi's close is set for the event --------
+    def _release(self, **kw):
+        args = dict(ev=self.JOBS, ours=et(2026, 10, 20, 10),
+                    start=et(2026, 10, 20, 9), end=et(2026, 10, 20, 10),
+                    closes=[et(2026, 10, 20, 9, 59)])
+        args.update(kw)
+        return self._run(**args)
+
+    def test_a_stop_before_kalshis_own_close_is_not_shouted(self):
+        a, row, banner = self._release()
+        self.assertEqual(banner, "")
+        self.assertEqual(row["severity"], "agrees")
+        self.assertEqual(row["kalshi_safe_kind"], "close")
+        why, act = self.sd._cutoff_meaning(row)
+        self.assertIn("closes these markets Tue Oct 20 09:59 ET", why)
+        self.assertIn("the bot stops Oct 20 09:50 ET", why)
+        self.assertIn("ACTION: none", act)
+        # never dropped: the row is still in both detail tables, unmarked
+        text = "\n".join(self.sd._cutoff_audit_text(a))
+        self.assertIn("STATEJOBS-26OCT05", text)
+        self.assertNotIn("<== RISK", text)
+        html = self.sd._cutoff_audit_html(a)
+        self.assertIn("STATEJOBS-26OCT05", html)
+        self.assertNotIn("#c0392b", html)
+
+    def test_the_earliest_close_among_the_markets_is_the_one_that_counts(self):
+        _a, row, banner = self._release(
+            closes=[et(2026, 10, 20, 9, 59), et(2026, 10, 20, 9, 45)])
+        self.assertEqual(row["severity"], "risk")      # stop 09:50 > 09:45
+        self.assertIn("STATEJOBS-26OCT05", banner)
+
+    def test_a_stop_after_kalshis_close_is_still_shouted(self):
+        # our time an hour later than Kalshi's whole schedule
+        _a, row, banner = self._release(ours=et(2026, 10, 20, 11))
+        self.assertEqual(row["severity"], "risk")
+        self.assertIn("LIVE EXPOSURE", banner)
+
+    def test_the_switch_puts_the_row_back_in_the_banner(self):
+        self.sd.KALSHI_AGREES_QUIET = False
+        _a, row, banner = self._release()
+        self.assertEqual(row["severity"], "risk")
+        self.assertIn("51 contracts", banner)
+
+    def test_a_failed_read_shouts(self):
+        for part in ("/events/", "/milestones"):
+            _a, row, banner = self._release(fail=(part,))
+            self.assertEqual(row["severity"], "risk", part)
+            self.assertIn("LIVE EXPOSURE", banner, part)
+
+    def test_no_kalshi_start_shouts(self):
+        _a, row, banner = self._release(start=None, end=None)
+        self.assertEqual(row["severity"], "risk")
+        self.assertIn("LIVE EXPOSURE", banner)
+
+    def test_no_market_still_trading_shouts(self):
+        _a, row, banner = self._release(closes=[])
+        self.assertEqual(row["severity"], "risk")
+        self.assertIn("LIVE EXPOSURE", banner)
+
+    # --- the earnings shape: the close is months after the call -------------
+    def _call(self, ours, start):
+        return self._run(self.CCL, ours, start, start + timedelta(hours=2),
+                         closes=[et(2027, 1, 6, 10)])
+
+    def test_a_far_close_never_quiets_a_stop_after_kalshis_call(self):
+        # Kalshi has the call on the ticker's day; ours is a day later. The
+        # stop is three months before the close, and that must count for
+        # nothing: this is the row the banner exists for.
+        _a, row, banner = self._call(et(2026, 10, 6, 7), et(2026, 10, 5, 10))
+        self.assertEqual(row["severity"], "risk")
+        self.assertIn("Kalshi thinks the EARNINGSMENTIONCCL-26OCT05 call "
+                      "starts TOMORROW, Mon Oct 05 10:00 ET", banner)
+
+    def test_a_stop_inside_kalshis_call_on_our_own_day_is_still_shouted(self):
+        # same day as ours, but Kalshi's call starts at 08:00 and ours says
+        # 16:00: the bot would quote through Kalshi's call
+        _a, row, banner = self._call(et(2026, 10, 6, 16), et(2026, 10, 6, 8))
+        self.assertEqual(row["severity"], "risk")
+        self.assertIn("LIVE EXPOSURE", banner)
+
+    def test_a_stop_before_kalshis_own_call_is_not_shouted(self):
+        # the ticker is a day stale; Kalshi's milestone and ours are one time
+        a, row, banner = self._call(et(2026, 10, 6, 17), et(2026, 10, 6, 17))
+        self.assertEqual(banner, "")
+        self.assertEqual(row["severity"], "agrees")
+        self.assertEqual(row["kalshi_safe_kind"], "start")
+        why, _act = self.sd._cutoff_meaning(row)
+        self.assertIn("starts the event Tue Oct 06 17:00 ET", why)
+
+    def test_an_early_row_is_left_alone(self):
+        with open(imm.EVENT_OVERRIDES_FILE, "w", encoding="utf-8") as f:
+            json.dump({self.CCL: "2026-10-02T07:00:00-04:00"}, f)
+        imm._file_override_state["mtime"] = 0.0
+        client = self._Client([self.CCL], [], {})
+        a = self.sd.cutoff_audit(client, datetime(2026, 10, 1, 11, 10,
+                                                  tzinfo=timezone.utc), {},
+                                 kalshi={})
+        row = {r["event"]: r for r in a["rows"]}[self.CCL]
+        self.assertEqual(row["severity"], "info")
+
+    def test_the_last_safe_time(self):
+        f = self.sd._kalshi_last_safe
+        s, e = et(2026, 10, 20, 9), et(2026, 10, 20, 10)
+        self.assertEqual(f(s, e, et(2026, 10, 20, 9, 59)),
+                         (et(2026, 10, 20, 9, 59), "close"))
+        self.assertEqual(f(s, e, et(2026, 10, 20, 8)),          # before it
+                         (et(2026, 10, 20, 8), "close"))
+        self.assertEqual(f(s, e, et(2027, 1, 20, 10)), (s, "start"))
+        self.assertEqual(f(s, None, et(2026, 10, 20, 9, 59)), (s, "start"))
+        self.assertEqual(f(None, e, et(2026, 10, 20, 9, 59)), (None, ""))
+        self.assertEqual(f(s, e, None), (None, ""))
+
+
 if __name__ == "__main__":
     unittest.main()
