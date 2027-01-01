@@ -782,13 +782,18 @@ class TestFixedProgramSizeAnnual(unittest.TestCase):
         for net, live, adds in ((400, True, True), (899, True, True), (900, True, False),
                                 (359, False, True), (360, False, False), (400, False, False)):
             with self.subTest(net=net, live=live):
-                # 300 a market, so that only the event's own line can stop it
-                big = type("B", (Two,), {"market_cap": lambda s_, *a: 300.0})
+                # 300 a market and 2,000 an event, so that only the event's own line can stop it
+                big = type("B", (Two,), {"market_cap": lambda s_, *a: 300.0, "max_event": 2000.0})
                 for sign, adding, closing in ((1, bids, asks), (-1, asks, bids)):
                     size, _b, _c = self._run(self.t.values() if live else [], cls=big,
                                              positions=spread(sign * net), risk=1e6)
                     self.assertEqual(bool(adding(size)), adds, (net, sign))
                     self.assertTrue(closing(size))          # the way out always quotes
+        # with few strikes the event's contract cap (200 x 4 here) stops it before 900
+        few = type("F", (Two,), {"market_cap": lambda s_, *a: 300.0})
+        for net, adds in ((700, True), (800, False)):
+            size, _b, _c = self._run(self.t.values(), cls=few, positions=spread(net), risk=1e6)
+            self.assertEqual(bool(bids(size)), adds, net)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self._run(self.t.values(), cls=Two)
