@@ -105,6 +105,14 @@ class TestLauncherEnv(_Tmp):
             self.assertTrue(val is None or (val and "&" not in val and '"' not in val), (name, val))
 
 
+class TestLeadOptIns(unittest.TestCase):
+    def test_only_the_two_nhl_season_series_are_opted_in(self):
+        # Jack 2027-01-01: "Yes", to the two NHL season-stat series and no other
+        env = le.launcher_env(le.LAUNCHER_PATH, os.devnull)
+        self.assertEqual(env.get("IMM_LEAD_NEW_FAMILY_OK"), "KXNHLSEASONPPTS,KXNHLSEASONGOALS")
+        self.assertNotIn("IMM_LEAD_NEW_FAMILIES", env)
+
+
 class TestRunlogs(_Tmp):
     def test_a_copy_without_run_logs_reads_the_live_boxs(self):
         # a worktree has no run-logs: a check run from one must still see the live overrides
