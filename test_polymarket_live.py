@@ -431,7 +431,20 @@ class TestProgramEnds(LiveCase):
         if slug in bot.selected:
             bot.selected[slug].cand.slices[0].end = at
 
-    def test_its_quotes_go_at_once_and_the_programs_are_read_again(self):
+    def listed(self, slug):
+        """Polymarket lists it again: a new program, no end yet."""
+        for r in self.x.rows:
+            if r["marketSlug"] == slug:
+                r["timePeriods"][0].pop("end", None)
+
+    def ask(self, bot):
+        """The next pass asks, the one after it has the answer."""
+        bot._asked_ts = 0.0
+        bot.cycle()
+        bot._refresher.join(10)
+        bot.cycle()
+
+    def test_its_quotes_go_at_once_and_return_when_it_is_listed_again(self):
         bot = self.bot([DEM, REP])
         bot.cycle()
         self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
@@ -439,32 +452,84 @@ class TestProgramEnds(LiveCase):
         bot.cycle()
         self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
         self.ends(bot, DEM, datetime.now(timezone.utc))
+        bot.selected[DEM].times, ranked, paid = 3, bot.universe_ts, bot.slug_accrued[DEM]
         reads = mock.Mock(side_effect=self.x.incentives)
         with mock.patch.object(self.x, "incentives", reads):
-            paid = bot.slug_accrued[DEM]
             bot.cycle()
             self.assertEqual((self.sides(bot, DEM), self.sides(bot, REP), list(bot.selected)), (set(), {"bid", "ask"}, [REP]))
-            self.assertEqual(bot.slug_accrued[DEM], paid)
-            bot.cycle()
-            bot._refresher.join(10)
-            bot.cycle()
-            self.assertEqual((reads.call_count, list(bot.selected)), (1, [REP]))         # the feed still lists it: it stays out
+            self.assertEqual((bot.slug_accrued[DEM], bot._risk_status(time.time())["programs_awaited"]), (paid, 1))
+            bot.cycle()                                          # asked every two minutes, not every pass
+            self.assertEqual(reads.call_count, 0)
+            self.ask(bot)                                        # the list still shows the one that ended
+            self.assertEqual((reads.mock_calls, list(bot.selected), bot.universe_ts), ([mock.call(symbols=[DEM])], [REP], ranked))
 
-            for r in self.x.rows:                                                        # listed again
-                r["timePeriods"][0].pop("end", None)
-            bot._programs_ts = bot.universe_ts = 0.0
-            bot.cycle()
-            bot._refresher.join(10)
-            bot.cycle()
-            self.assertEqual(set(bot.selected), {DEM, REP})
+            self.listed(DEM)
+            self.ask(bot)
+            self.assertEqual(({s: sel.times for s, sel in bot.selected.items()}, self.sides(bot, DEM)), ({REP: 1, DEM: 3}, {"bid", "ask"}))
+            self.assertEqual((reads.call_count, bot._awaited), (2, {}))
+            bot._refresher.join(10)                              # and a ranking, without another read
+            self.assertEqual((set(bot._pending[1]), reads.call_count), ({DEM, REP}, 2))
+
+    def test_those_that_share_its_pool_are_asked_for_too(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        bot.cancel_market(REP, "test")
+        del bot.selected[REP]                                    # not quoted, and it ends with the other
+        for s in (DEM, REP):
+            self.ends(bot, s, datetime.now(timezone.utc))
+        bot.universe[REP].slices[0].end = datetime.now(timezone.utc)
+        bot.cycle()
+        self.assertEqual((bot._awaited, set(bot._ended), bot.universe), ({DEM: 1, REP: 1}, {DEM}, {}))
+        bot.universe[VAIL] = bot._ended[DEM].cand                # something else goes on
+        self.listed(DEM)
+        self.ask(bot)
+        self.assertEqual((list(bot.selected), bot._awaited), ([DEM], {REP: 1}))
+
+    def test_a_ranking_that_saw_it_first_is_not_overruled(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.ends(bot, DEM, datetime.now(timezone.utc))
+        bot.cycle()
+        cand = bot._ended[DEM].cand
+        bot.universe[DEM] = cand                                 # ranked since, and left out
+        bot.take_back({DEM: cand})
+        self.assertEqual((list(bot.selected), bot._ended, bot._awaited), ([REP], {}, {}))
+
+    def test_after_two_hours_the_half_hourly_read_is_enough(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.ends(bot, DEM, datetime.now(timezone.utc))
+        bot.cycle()
+        bot._await_until = bot._asked_ts = 0.0
+        bot.cycle()
+        self.assertEqual((bot._awaited, bot._ended, bot._refresher), ({}, {}, None))
+
+    def test_a_list_that_does_not_read_is_asked_again(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.ends(bot, DEM, datetime.now(timezone.utc))
+        bot.cycle()
+        self.listed(DEM)
+        with mock.patch.object(self.x, "incentives", side_effect=PolymarketUSError(503, "down", "GET", "x")):
+            self.ask(bot)
+        self.assertEqual((list(bot.selected), list(bot._awaited)), ([REP], [DEM]))
+        self.ask(bot)
+        self.assertEqual(set(bot.selected), {DEM, REP})
 
     def test_one_of_two_programs(self):
         bot = self.bot([DEM])
         bot.cycle()
-        sl = bot.selected[DEM].cand.slices
-        sl.append(pm.Slice(**{**vars(sl[0]), "program_id": "p2", "end": datetime.now(timezone.utc)}))
+        sl, tp = bot.selected[DEM].cand.slices, self.x.rows[0]["timePeriods"]
+        now = datetime.now(timezone.utc)
+        sl.append(pm.Slice(**{**vars(sl[0]), "program_id": "p2", "end": now}))
+        tp.append({**tp[0], "programId": "p2", "end": now.isoformat()})
         bot.cycle()
         self.assertEqual(([s.program_id for s in bot.selected[DEM].cand.slices], self.sides(bot, DEM)), ([sl[0].program_id], {"bid", "ask"}))
+        self.ask(bot)
+        self.assertEqual((bot._awaited, len(bot.selected[DEM].cand.slices)), ({DEM: 2}, 1))
+        tp[1].pop("end")
+        self.ask(bot)
+        self.assertEqual((bot._awaited, len(bot.selected[DEM].cand.slices), self.sides(bot, DEM)), ({}, 2, {"bid", "ask"}))
 
     def test_a_restart_keeps_the_end(self):
         bot = self.bot([DEM])
@@ -475,6 +540,22 @@ class TestProgramEnds(LiveCase):
         pm.pf.write_json(os.path.join(bot.dir, "resume.json"), row)
         again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
         self.assertEqual((again._resume(), again.selected[DEM].cand.slices[0].end), (True, end))
+
+    def test_a_restart_keeps_asking(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.ends(bot, DEM, datetime.now(timezone.utc))
+        bot.cycle()
+        row = bot._resume_row()
+        pm.pf.write_json(os.path.join(bot.dir, "resume.json"), row)
+        again = self.bot([DEM, REP], root=bot.cfg.status_root, x=self.x)
+        self.assertEqual((again._resume(), list(again.selected), again._awaited, list(again._ended)), (True, [REP], {DEM: 1}, [DEM]))
+        self.assertGreater(again._await_until, time.time() + 7000)
+        for k in ("left", "awaited"):                            # written by the version before
+            del row[k]
+        pm.pf.write_json(os.path.join(bot.dir, "resume.json"), row)
+        old = self.bot([DEM, REP], root=bot.cfg.status_root, x=self.x)
+        self.assertEqual((old._resume(), old._awaited, old._ended), (True, {}, {}))
 
 
 class TestRestart(LiveCase):

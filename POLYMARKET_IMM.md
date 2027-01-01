@@ -89,7 +89,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - Both sides must reach the target, and each side's size-adjusted price (where its walk lands) must be within maxSpread of the two prices' midpoint.
 - Otherwise nobody is paid for that second.
 
-**A daily program's end.** A program paid by the day carries an `end`, and the reward list can show it for a while after. From that moment the bot takes its orders out of the market (unless another program pays there) and reads the list again at once; before 2026-12-31 it stayed until the next half-hourly read.
+**A daily program's end.** A program paid by the day carries an `end`, and the reward list can show it for a while after. From that moment the bot takes its orders out of the market (unless another program pays there). On 2026-12-31 the same programs were listed again 16 to 54 minutes later, so it then asks the list every 2 minutes, for these markets alone (`symbols=`, 200 a request, about a second), and its quotes return as they were at the first pass after one is back; a ranking follows. After 2 hours the half-hourly read of the whole list is left to find them. `programs_awaited` in `status.json` is how many it waits for.
 
 **Pools.** `rewardPool` is per time period and **shared across the program's markets for an event**.
 - The bot splits it evenly over the event's markets in the program. By default it groups an event by the slug through its date (`event_key`); the fair test groups by the market's `question` text (`pool_key`), which is what October's payouts followed: markets sharing one question across deadlines shared one pool (3-37% of the split assumed), single-date questions paid 75-100% of it.

@@ -43,6 +43,7 @@ DEFAULT_CRED_PATH = os.path.join(os.path.expanduser("~"), ".polymarket_us",
 # sets this process's share.
 MIN_REQUEST_GAP_S = 1.0 / float(os.environ.get("POLYMARKET_US_MAX_RPS") or 15.0)
 INCENTIVES_PAGE_GAP_S = 0.22      # /v1/incentives: 5 requests/s
+INCENTIVES_SYMBOLS = 200          # markets asked for by name in one request
 READ_RETRY_DELAYS_S = (1.0, 3.0)
 
 
@@ -224,12 +225,23 @@ class PolymarketUSClient:
 
     def incentives(self, statuses: Iterable[str] = ("active",),
                    program_type: str = "liquidityProgram",
-                   keep: Optional[Callable[[dict], Any]] = None) -> List[dict]:
+                   keep: Optional[Callable[[dict], Any]] = None,
+                   symbols: Optional[List[str]] = None) -> List[dict]:
         """All pages of /v1/incentives (500 per page is the server's max), or
-        only the rows `keep` wants (all of them at once is 100+ MB).
+        only the rows `keep` wants (all of them at once is 100+ MB), or only
+        those of the markets in `symbols` (200 a request: about a second).
         Query params MUST be snake_case -- camelCase ones are silently ignored.
         The endpoint allows 5 requests/s, so pages are spaced out."""
         out: List[dict] = []
+        if symbols is not None:
+            for i in range(0, len(symbols), INCENTIVES_SYMBOLS):
+                if i:
+                    time.sleep(INCENTIVES_PAGE_GAP_S)
+                data = self._get("/v1/incentives", params={
+                    "statuses": list(statuses), "program_type": program_type, "page_size": 500,
+                    "symbols": symbols[i:i + INCENTIVES_SYMBOLS]})
+                out.extend(data.get("programs") or [])
+            return out
         token = None
         for page in range(400):
             if page:

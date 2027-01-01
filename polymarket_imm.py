@@ -115,6 +115,8 @@ NIGHT_OFF = "night_off.txt"   # this file in the test's folder: the day's sizes 
 LEAN_OFF = "party_lean_off.txt"         # ... and this one: both ways count together against the parties' limit
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
+RELIST_S = 120.0              # an ended daily program: how often the list is asked whether it is back ...
+RELIST_MAX_S = 2 * 3600.0     # ... and for how long; the half-hourly read of the whole list goes on
 BOOKS_S = 5.0                 # a resumed run waits this long at most for the stream's first books
 
 Level = Tuple[int, float]     # (price in pips, contracts)
@@ -701,6 +703,14 @@ class Candidate:
         return min(stops) if stops else None
 
 
+def daily_periods(prog: dict, now: datetime) -> Tuple[int, int]:
+    """(daily programs the list shows for this market, those of them that still pay)."""
+    ends = [parse_ts(tp.get("end")) for tp in prog.get("timePeriods") or []
+            if tp.get("period") in ("daily_event", "daily") and tp.get("status") == "active"
+            and tp.get("programType") == "liquidityProgram"]
+    return len(ends), sum(e is None or now < e for e in ends)
+
+
 def build_universe(programs: List[dict], cfg: Config, now: datetime,
                    group: Callable[[str], str] = event_key) -> Dict[str, Candidate]:
     inc = re.compile(cfg.include_programs) if cfg.include_programs else None
@@ -1154,6 +1164,12 @@ class PolymarketIMM:
         self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
         self._programs_ts = 0.0
+        # daily programs that ended and may be listed again (`drop_ended`)
+        self._awaited: Dict[str, int] = {}         # market -> the daily programs it had
+        self._ended: Dict[str, Selected] = {}       # our picks among them, as we quoted them
+        self._await_until = 0.0
+        self._asked_ts = 0.0
+        self._listed: Optional[Dict[str, Optional[Candidate]]] = None      # the worker's answer, for the loop
         self._row: Dict[str, List[float]] = {}     # market -> [row start, $ accrued, seconds]
         self._held_ts = 0.0
         self._state_ts = 0.0
@@ -1311,10 +1327,21 @@ class PolymarketIMM:
     def _resume_row(self) -> dict:
         """What the next run needs to go on with the same quotes at its first pass, where a
         ranking would take it about 100 seconds. state.json has what must not be lost."""
-        picks = [asdict(sel) for sel in self.selected.values()]
-        return {"ts": time.time(), "picks": json.loads(json.dumps(picks, default=lambda d: d.isoformat())),
+        picks, left = (json.loads(json.dumps([asdict(sel) for sel in d.values()], default=lambda d: d.isoformat()))
+                       for d in (self.selected, self._ended))
+        return {"ts": time.time(), "picks": picks, "left": left, "awaited": [self._awaited, self._await_until],
                 "cooldown": [[*key, until] for key, until in self.cooldown.items()], "lost": self.lost,
                 "fairs": self.fairs.dump(), **{k: getattr(self, k) for k in self.HISTORY}}
+
+    @staticmethod
+    def _picks(rows: List[dict]) -> Dict[str, Selected]:
+        picks = {}
+        for p in rows:
+            c = p["cand"]
+            slices = [Slice(**{**x, "stop": parse_ts(x["stop"]), "end": parse_ts(x.get("end"))}) for x in c["slices"]]
+            cand = Candidate(**{**c, "event_start": parse_ts(c["event_start"]), "slices": slices})
+            picks[cand.slug] = Selected(**{**p, "cand": cand, "info": MarketInfo(**p["info"])})
+        return picks
 
     def _resume(self) -> bool:
         """The last run's quotes, when its orders can still rest."""
@@ -1322,12 +1349,8 @@ class PolymarketIMM:
         if not row.get("picks") or time.time() - row.get("ts", 0) > self.cfg.order_ttl_s:
             return False
         try:
-            picks = {}
-            for p in row["picks"]:
-                c = p["cand"]
-                slices = [Slice(**{**x, "stop": parse_ts(x["stop"]), "end": parse_ts(x.get("end"))}) for x in c["slices"]]
-                cand = Candidate(**{**c, "event_start": parse_ts(c["event_start"]), "slices": slices})
-                picks[cand.slug] = Selected(**{**p, "cand": cand, "info": MarketInfo(**p["info"])})
+            picks, left = self._picks(row["picks"]), self._picks(row.get("left") or [])
+            awaited, until = row.get("awaited") or ({}, 0.0)
             cooldown = {(slug, side): until for slug, side, until in row["cooldown"]}
             history = [{s: [tuple(x) for x in rows] for s, rows in row[k].items()} for k in self.HISTORY]
             lost = [tuple(x) for x in row["lost"]]
@@ -1336,6 +1359,7 @@ class PolymarketIMM:
             log(f"resume.json not used: {e!r}")
             return False
         self.cooldown, self.lost = cooldown, lost
+        self._ended, self._awaited, self._await_until = left, dict(awaited), until
         for k, h in zip(self.HISTORY, history):
             setattr(self, k, h)
         self.selected, self.universe = picks, {s: sel.cand for s, sel in picks.items()}
@@ -1402,6 +1426,9 @@ class PolymarketIMM:
             self._programs_ts = time.time()
             self.fairs.board(board, sports)
             self.fairs.offer(p["marketSlug"] for p in self._programs if mm.wanted(p))
+        return self._sharing()
+
+    def _sharing(self) -> List[dict]:
         beside = pf.siblings()
         return [p for p in self._programs if p["marketSlug"] in beside or pf.covers(p["marketSlug"])]
 
@@ -1691,6 +1718,9 @@ class PolymarketIMM:
         if self._pending is not None:
             pending, self._pending = self._pending, None
             self.apply_selection(*pending)
+        if self._listed is not None:
+            listed, self._listed = self._listed, None
+            self.take_back(listed)
         if self._resumed:                        # first the quotes that are out, then the ranking
             self._resumed = False
             return
@@ -1699,8 +1729,10 @@ class PolymarketIMM:
         # so do the hours in which more may rest, and those of a day's weather, when they start and end
         changes = (self.fairs.changes if self.fairs else 0, self.cfg.night(now_dt),
                    pf.weather_paying(self.fairs.titles, now_dt) if self.fairs else frozenset())
-        if (now - self.universe_ts < self.cfg.universe_s and changes == self._ranked_on) or \
-                (self._refresher is not None and self._refresher.is_alive()):
+        if self._refresher is not None and self._refresher.is_alive():
+            return
+        if now - self.universe_ts < self.cfg.universe_s and changes == self._ranked_on:
+            self.ask_again(now)
             return
         self._ranked_on = changes
         if not self.universe:
@@ -1720,19 +1752,83 @@ class PolymarketIMM:
 
     def drop_ended(self, now_dt: datetime) -> None:
         """Out of what stopped paying: most daily programs ended together on 2026-12-31 at 7 PM ET,
-        the other makers left, and we stayed until the next half-hourly read. The programs are
-        read at once now, for one that was listed again."""
-        gone = 0
-        for slug, sel in list(self.selected.items()):
-            left = [s for s in sel.cand.slices if s.end is None or now_dt < s.end]
-            if len(left) < len(sel.cand.slices):
-                gone, sel.cand.slices = gone + 1, left
-                if not left:
+        the other makers left, and we stayed until the next half-hourly read. The same programs
+        were listed again 16 to 54 minutes later, so from here on the list is asked for these
+        markets alone, every RELIST_S (`ask_again`), and our quotes return as they were."""
+        gone = {slug: c for slug, c in self.universe.items()
+                if any(s.end is not None and now_dt >= s.end for s in c.slices)}
+        if not gone:
+            return
+        now, ours = time.time(), 0
+        for p in self._programs:                 # with the markets that split a pool with ours
+            had, pays = daily_periods(p, now_dt)
+            if pays < had:
+                self._awaited[p["marketSlug"]] = had
+        for slug, cand in gone.items():
+            self._awaited.setdefault(slug, sum(s.period in ("daily_event", "daily") for s in cand.slices))
+            cand.slices = [s for s in cand.slices if s.end is None or now_dt < s.end]
+            if not cand.slices:
+                del self.universe[slug]
+                if slug in self.selected:
                     self.cancel_market(slug, "its reward program ended")
-                    del self.selected[slug]
-        if gone:
-            log(f"reward programs ended in {gone} of our markets: reading the programs again")
-            self._programs_ts = self.universe_ts = 0.0
+                    self._ended[slug] = self.selected.pop(slug)
+                    ours += 1
+        self._await_until, self._asked_ts = now + RELIST_MAX_S, now
+        log(f"reward programs ended in {len(self._awaited)} markets, {ours} of ours left: "
+            f"asking every {RELIST_S / 60:.0f} min whether they are listed again")
+
+    def ask_again(self, now: float) -> None:
+        """Whether the programs that ended are back: seconds, where the whole list takes two
+        minutes. In the ranking's place, so never beside one."""
+        if not self._awaited or now - self._asked_ts < RELIST_S:
+            return
+        if now >= self._await_until:
+            log(f"{len(self._awaited)} ended reward programs not listed again in {RELIST_MAX_S / 3600:.0f} h: "
+                "left to the half-hourly read")
+            self._awaited, self._ended = {}, {}
+            return
+        self._asked_ts = now
+
+        def work():
+            try:
+                self._listed = self.listed_again(dict(self._awaited))
+            except Exception as e:      # asked again in RELIST_S
+                log(f"ended reward programs not read: {e!r}")
+        self._refresher = threading.Thread(target=work, name="pmimm-relist", daemon=True)
+        self._refresher.start()
+
+    def listed_again(self, awaited: Dict[str, int]) -> Dict[str, Optional[Candidate]]:
+        """Of the markets whose program ended, those that are paid again. None = not one to quote."""
+        now = datetime.now(timezone.utc)
+        rows = {p["marketSlug"]: p for p in self.client.incentives(symbols=sorted(awaited))
+                if daily_periods(p, now)[1] >= awaited.get(p.get("marketSlug"), 1 << 30)}
+        if not rows:
+            return {}
+        known = {p["marketSlug"]: p for p in self._programs}
+        self._programs = list({**known, **rows}.values())
+        cands = build_universe(self._sharing(), self.cfg, now, self.pool_key) if self.cfg.fair_gate else             build_universe(self._programs, self.cfg, now)
+        return {s: cands.get(s) if not self.cfg.fair_gate or pf.covers(s) else None for s in rows}
+
+    def take_back(self, listed: Dict[str, Optional[Candidate]]) -> None:
+        """Our quotes return to the markets that are paid again; then a ranking, for the others.
+        What a ranking has seen since keeps that ranking's answer."""
+        ours = new = 0
+        for slug, cand in listed.items():
+            self._awaited.pop(slug, None)
+            sel = self._ended.pop(slug, None)
+            if cand is None:
+                continue
+            if slug in self.selected:            # another program paid on
+                self.selected[slug].cand = cand
+            elif slug not in self.universe and sel:
+                sel.cand, self.selected[slug] = cand, sel
+                ours += 1
+            new += slug not in self.universe
+            self.universe[slug] = cand
+        if listed:
+            log(f"{len(listed)} ended reward programs are listed again, {ours} of ours: {len(self._awaited)} to go")
+        if new:
+            self.universe_ts = 0.0
 
     def budget_dollars(self, night: int = 1) -> float:
         if not self.live or self.booked:         # resting orders use no cash up: trim() watches what is left
@@ -2746,7 +2842,7 @@ class PolymarketIMM:
         return {"holds": [h for h in self.risk.holds if h["until"] > now],
                 "hold_counts": self.risk.counts, "unwind": self.risk.unwind,
                 "market_halts": {s: t for s, t in self.market_halt.items() if t > now},
-                "trouble": dict(self.trouble), "account": self.account,
+                "trouble": dict(self.trouble), "account": self.account, "programs_awaited": len(self._awaited),
                 "stream": self._stream_status(), "early": dict(self.early), "kept": self.kept,
                 "night": self.night,
                 "limits": {"budget": self.cfg.budget_at(self.night), "daily_loss": self.cfg.daily_loss,

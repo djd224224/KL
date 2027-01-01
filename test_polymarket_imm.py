@@ -699,8 +699,8 @@ class _Exchange:
         self.books, self.markets, self.fail = {}, {}, None
         self.reads = []
 
-    def incentives(self, keep=None):
-        return [r for r in self.rows if keep is None or keep(r)]
+    def incentives(self, keep=None, symbols=None):
+        return [r for r in self.rows if (keep is None or keep(r)) and (symbols is None or r["marketSlug"] in symbols)]
 
     def market(self, slug):
         return self.markets.get(slug) or {
@@ -1240,6 +1240,16 @@ class TestIncentivePages(unittest.TestCase):
         with mock.patch.object(PolymarketUSClient, "_get", side_effect=lambda *a, **k: pages.pop(0)),                 mock.patch("time.sleep"):
             rows = c.incentives(keep=lambda p: p["marketSlug"] == "a")
         self.assertEqual(rows, [{"marketSlug": "a"}] * 2)
+
+    def test_markets_are_asked_for_by_name_200_at_a_time(self):
+        c = PolymarketUSClient.__new__(PolymarketUSClient)
+        get = mock.Mock(side_effect=lambda path, params: {"programs": [{"marketSlug": s} for s in params["symbols"]]})
+        with mock.patch.object(PolymarketUSClient, "_get", get), mock.patch("time.sleep"):
+            rows = c.incentives(symbols=[str(i) for i in range(401)])
+            self.assertEqual(c.incentives(symbols=[]), [])
+        self.assertEqual([len(k.kwargs["params"]["symbols"]) for k in get.mock_calls], [200, 200, 1])
+        self.assertEqual([r["marketSlug"] for r in rows], [str(i) for i in range(401)])
+        self.assertEqual(get.mock_calls[0].kwargs["params"]["statuses"], ["active"])
 
 
 class TestClientSigning(unittest.TestCase):
