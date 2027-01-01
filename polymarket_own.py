@@ -88,6 +88,13 @@ _KALSHI = (
     (re.compile(r"^kpic-(?!ant-|oai-)[a-z]+-((q\d|fy\d\d)(eps|rev|dcrev)|gta6units)-"), "companies",
      "KXAVGOEPS, KXAVGOREV, KXNVDADCREV, KXGTA6UNITS", True),
 )
+# Markets of an event Kalshi prices too, which Kalshi itself does not list, quoted on their own price
+# on Jack's word: slug -> the day the answer is due (their names carry none). Out ELECTION_LAST_DAYS before.
+# - Whether the candidate the DSA endorses is the 2028 Democratic nominee (Jack 2027-01-01: "Add DSA
+#   endorsed candidate"), an event of one market with a pool of its own. An organisation decides whom it
+#   endorses, which fails the first test above. Its convention is due in August 2027, the day not set on
+#   2027-01-01; its committee may endorse before that, on no schedule (press, September 2026).
+BY_WORD = {"enwc-uspres-nom-dem-2028-dsa-dsaend": date(2027, 8, 1)}
 # who runs in 2028: "quote the No side" (Jack 2026-10-11, of KXPRESRUN-28)
 _ASKS_ONLY = re.compile(r"^cranc-uspres28-\d\d-\d\d-20\d\d-")
 _WHO_RE = re.compile(r"^(.+?) Announce(?:s a Presidential Run|d Out)\b")
@@ -117,7 +124,10 @@ def asks_only(slug: str) -> bool:
 
 
 def day_of(slug: str) -> Optional[date]:
-    """The day in a slug: '-2027-01-11', '-12-31-2027-', the end of the year in 'apdc-trumpadmin-2026-'."""
+    """The day in a slug: '-2027-01-11', '-12-31-2027-', the end of the year in 'apdc-trumpadmin-2026-';
+    the day written for it in BY_WORD."""
+    if slug in BY_WORD:
+        return BY_WORD[slug]
     iso, us, year = _DATE_RE.search(slug), _US_DATE_RE.search(slug), _YEAR_RE.search(slug)
     try:
         if iso:
@@ -244,6 +254,8 @@ class OwnBook:
                 if today >= day.replace(day=min(day.day, HOMES_LAST_DAY)) else None
         if today >= day:
             return "its date is today or has passed"
+        if slug in BY_WORD:
+            return "its answer is due this week" if (day - today).days <= ELECTION_LAST_DAYS else None
         if kind == "rotc":
             return "its score is read within a week" if (day - today).days <= FILM_LAST_DAYS else self._film_out(slug, now.timestamp())
         if (as_kalshi(slug) or ("", False))[1]:

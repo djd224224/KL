@@ -64,6 +64,15 @@ def highs(mean=46.0, sd=3.0, spread=0.02, size=500):
 
 
 class TestSlugs(unittest.TestCase):
+    def test_a_market_added_on_jacks_word_goes_by_its_own_price(self):
+        """Jack 2027-01-01: "Add DSA endorsed candidate". Kalshi's nominee event has no such market, and
+        matching it there by name left it without a price."""
+        dsa = "enwc-uspres-nom-dem-2028-dsa-dsaend"
+        self.assertEqual((pf.twin_of(dsa), pf.covers(dsa), pf.family(dsa), pf.size_kind(dsa)), (None, "book", "elections", "election"))
+        self.assertEqual((pf.event_of(dsa), pf.exclusive(dsa), pf._ruled(dsa)), ("enwc-uspres-nom-dem-2028-dsa", True, True))
+        self.assertEqual(pf.groups(dsa, "DSA-Endorsed Candidate"), ["person:dsa endorsed candidate"])
+        self.assertEqual(pf.covers("enwc-uspres-nom-dem-2028-jonoss"), "twin")       # the names Kalshi lists stay on its price
+
     def test_every_twin_shape(self):
         for slug, event, how, key in [
             ("enwc-uspres-nom-dem-2028-jonoss", "KXPRESNOMD-28", "name", None),

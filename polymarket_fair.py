@@ -312,6 +312,8 @@ def _by_hand(slug: str) -> Optional[Twin]:
     """Checked by hand on 2026-12-28: same source, same release or office, strictly 'above'
     on both sides. 2028 states on 12-29: Polymarket pays the statewide vote, Kalshi the most
     electoral votes in the state, Maine's and Nebraska's districts included."""
+    if slug in po.BY_WORD:                       # Kalshi's event has no such market: Polymarket's own price
+        return None
     for rx, event in _BY_NAME:
         if rx.match(slug):
             return Twin(event, "name", None)
@@ -347,7 +349,7 @@ def _by_hand(slug: str) -> Optional[Twin]:
 
 def _ruled(slug: str) -> bool:
     """A kind with a rule of its own, which polymarket_match leaves alone."""
-    return bool(_SKI_RE.match(slug) or py.bet(slug) or ph.bet(slug) or _by_hand(slug))
+    return bool(_SKI_RE.match(slug) or py.bet(slug) or ph.bet(slug) or _by_hand(slug) or slug in po.BY_WORD)
 
 
 def covers(slug: str) -> Optional[str]:

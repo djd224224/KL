@@ -117,6 +117,13 @@ class TestClock(unittest.TestCase):
         self.assertTrue(self.own.aside(HORMUZ, datetime(2027, 1, 9, 0, 0, tzinfo=timezone.utc)))
         self.assertFalse(self.own.aside(HORMUZ, datetime(2027, 1, 8, 23, 59, tzinfo=timezone.utc)))
 
+    def test_a_market_added_on_jacks_word_leaves_a_week_before_its_day(self):
+        """Jack 2027-01-01: "Add DSA endorsed candidate". Its name has no date: the day is written in BY_WORD."""
+        dsa = "enwc-uspres-nom-dem-2028-dsa-dsaend"
+        self.assertEqual((po.family(dsa), po.day_of(dsa) == po.BY_WORD[dsa]), ("elections", True))
+        self.assertEqual([self.out(dsa, *at) for at in ((2027, 1, 1), (2027, 7, 25, 12), (2027, 7, 26), (2027, 8, 2))], [False, False, True, True])
+        self.assertEqual(self.out("enwc-uspres-nom-dem-2028-jonoss", 2027, 1, 1), True)          # any other name without a date stays out
+
     def test_home_values_leave_when_zillows_report_may_come(self):
         self.assertEqual([self.out(HOME, *at) for at in ((2026, 12, 20), (2027, 1, 4, 23, 59), (2027, 1, 5), (2027, 1, 16), (2027, 2, 1))], [False, False, True, True, True])
 
