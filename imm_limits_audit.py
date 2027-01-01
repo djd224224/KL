@@ -268,6 +268,16 @@ gap, no start rows mean the task started no run (the scheduler, or IgnoreNew whi
 on); a start with no end means the run hung or was killed (the task's 10-minute limit). The
 record never raises and never changes the exit code.
 
+THE TWO ACCOUNTS (Jack 2027-01-01: "Build both"). `run` audits account A, then account B:
+the same rules on the second bot's own folder (STATUS_DIR plus "-b"), config record and key,
+written to that folder's limits_audit, its alerts marked [ACCOUNT B]; the exit code is the
+worse of the two. B is audited once its bot has saved an imm_state.json; IMM_REPORT_B=0
+turns it off. And one more rule on each account, both_accounts: a listed side resting past
+what its position cap (or a cheap book's size) leaves beside the OTHER account's position,
+read from the bots' shared registry (the bot's CAPS OVER BOTH ACCOUNTS; off with the bot's
+own IMM_SIB_POS_CAPS=off; never a closing order). The event, group and family caps over both
+accounts are not audited here: the bot's own log line counts what they cut.
+
 RETENTION (Jack 2026-12-06: "Yes, add the 60-day retention prune"). After every run --
 a failed one too -- and once a UTC day, the day files more than --keep-days old go
 (default 60; env IMM_LIMITS_AUDIT_KEEP_DAYS; 0 keeps everything; any other value under 7
@@ -298,11 +308,13 @@ import json
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
 import tokenize
 import traceback
+import urllib.parse
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -436,6 +448,7 @@ RULE_TEXT = {
     "side_off": "its wave entry sizes this side 0 (OFF): closes only",
     "position_cap": "resting + held past the wave entry's position cap",
     "cheap_book": "past its cheap-side book's side, price or size",
+    "both_accounts": "resting past what its position cap leaves beside the other account's position",
 }
 
 
@@ -1108,6 +1121,59 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
 
 
 # ---------------------------------------------------------------------------------------
+# THE TWO ACCOUNTS (Jack 2027-01-01: "Build both")
+# ---------------------------------------------------------------------------------------
+
+def instance_of(status_dir: str) -> str:
+    """"b" for the second account's folder (incentive-mm-b), else "a"."""
+    return "b" if os.path.basename(os.path.normpath(status_dir)).endswith("-b") else "a"
+
+
+def b_status_dir(a_dir: str) -> Optional[str]:
+    """ACCOUNT B's folder beside A's, once its bot has saved a state there; None without one,
+    or with IMM_REPORT_B=0."""
+    if os.environ.get("IMM_REPORT_B", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    d = os.path.normpath(a_dir) + "-b"
+    return d if os.path.isfile(os.path.join(d, "imm_state.json")) else None
+
+
+def beside_book(status_dir: str) -> Dict[str, float]:
+    """CAPS OVER BOTH ACCOUNTS: what the OTHER account's bot holds, {ticker: YES contracts}, as
+    it published it to the bots' shared registry (mirror/registry.sqlite in A's folder; opened
+    read-only). {} = nothing to count: no registry, nothing published, or unreadable."""
+    me = instance_of(status_dir)
+    d = os.path.normpath(status_dir)
+    shared = d[:-2] if me == "b" else d
+    path = os.path.join(shared, "mirror", "registry.sqlite")
+    if not os.path.isfile(path):
+        return {}
+    out: Dict[str, float] = {}
+    try:
+        db = sqlite3.connect("file:" + urllib.parse.quote(path.replace(os.sep, "/")) + "?mode=ro", uri=True,
+                             timeout=5.0)
+        try:
+            for (js,) in db.execute("SELECT book FROM positions WHERE instance != ?", (me,)):
+                for t, v in json.loads(js).items():
+                    out[t] = out.get(t, 0.0) + float(v[0])
+        finally:
+            db.close()
+    except (sqlite3.Error, ValueError, TypeError, IndexError, AttributeError):
+        return {}
+    return out
+
+
+def past_both(cap: float, held: float, n: float, beside: float, band: float, tol: float) -> Optional[float]:
+    """CAPS OVER BOTH ACCOUNTS, one side: the contracts it may rest (incentive_mm's room:
+    imm_sibling.room_beside) when `n` resting is past it, else None. `held` / `beside` = what
+    this account / the other holds in the direction the side adds to."""
+    if beside <= 0:
+        return None
+    room = max(0.0, min(cap - held, max(cap - held - beside, -held, 0.0)))
+    return room if n > room * (1.0 + band) + tol else None
+
+
+# ---------------------------------------------------------------------------------------
 # Kalshi: the IMM's resting orders and the account's positions (read-only)
 # ---------------------------------------------------------------------------------------
 
@@ -1118,9 +1184,14 @@ class KalshiReadFailed(RuntimeError):
     pass
 
 
-def kalshi_getter() -> Getter:
-    """kalshi_reads' signed GET (the IMM's key, paced); a failure raises."""
-    import kalshi_reads
+def kalshi_getter(instance: str = "a") -> Getter:
+    """kalshi_reads' signed GET (the IMM's key, paced); a failure raises. Account B's pass
+    reads with B's own key, in a second copy of the reader (imm_two_accounts.reads_as)."""
+    if instance != "a":
+        import imm_two_accounts
+        kalshi_reads = imm_two_accounts.reads_as(instance)
+    else:
+        import kalshi_reads
 
     def get(path: str, params: Dict[str, Any]) -> Any:
         return kalshi_reads.kalshi_get(path, params, prefer="signed")
@@ -1490,7 +1561,8 @@ def bot_exempt_split(breaches: List[dict], exempt: Dict[Tuple[str, str, str], di
 
 def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List[dict],
              positions: Dict[str, float], tol: float = 1.0,
-             write_grace: float = 0.0) -> Tuple[List[dict], List[dict], dict]:
+             write_grace: float = 0.0,
+             beside: Optional[Dict[str, float]] = None) -> Tuple[List[dict], List[dict], dict]:
     """(breaches, warnings, coverage) for one snapshot. Pure: no I/O. `write_grace` > 0
     turns WRITE RACE on (run() passes --write-grace-secs)."""
     now_ts = now.timestamp()
@@ -1536,6 +1608,8 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
     warns: List[dict] = []
     checked = unchecked = 0
     unchecked_n = 0.0
+    beside = beside or {}                    # CAPS OVER BOTH ACCOUNTS: the other bot's book
+    both_seen = 0
     for t, sides in sorted(by_t.items()):
         bids, asks = sides["bid"], sides["ask"]
         pos = float(positions.get(t, 0.0))
@@ -1601,6 +1675,16 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
                 if not os_ or side in w["off"]:
                     continue                 # (an OFF side: side_off judged it)
                 n = sum(o["n"] for o in os_)
+                # CAPS OVER BOTH ACCOUNTS: what the other account holds uses up this side's room
+                sib = float(beside.get(t, 0.0)) * (1.0 if side == "bid" else -1.0)
+                both_seen += sib > 0
+                room = past_both(cap, held, n, sib, band(os_), tol)
+                if room is not None and not list_timing_explains(w, os_, now_ts):
+                    hit.append(_finding("both_accounts", t, side, os_, pos,
+                                        f"{RULE_TEXT['both_accounts']}: {n:g} resting > {room:g} left of its "
+                                        f"{cap:g} cap with {held:g} held here and {sib:g} on the other account "
+                                        f"({_orders_brief(os_)})", cap=round(cap, 4),
+                                        post=round(held + sib + n, 4), beside=round(sib, 4)))
                 post = held + n
                 b = band(os_)
                 allowed = cap + max(0.0, cap - held) * b
@@ -1678,6 +1762,14 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
                                     f"{RULE_TEXT['cheap_book']}: its {c['side'].upper()} rung may "
                                     f"cost {px_rule}; resting {_orders_brief(bad_px)}"))
             n = sum(o["n"] for o in os_)
+            sib = float(beside.get(t, 0.0)) * (1.0 if own == "bid" else -1.0)
+            both_seen += bool(os_) and sib > 0
+            room = past_both(float(c["size"]), held, n, sib, band(os_), tol) if os_ else None
+            if room is not None:             # CAPS OVER BOTH ACCOUNTS
+                hit.append(_finding("both_accounts", t, own + "_size", os_, pos,
+                                    f"{RULE_TEXT['both_accounts']}: {n:g} resting > {room:g} left of its size "
+                                    f"{c['size']} with {held:g} held here and {sib:g} on the other account",
+                                    cap=float(c["size"]), post=round(held + sib + n, 4), beside=round(sib, 4)))
             if os_:
                 # contracts: held + resting <= size; up inside its cent it keeps the entry's
                 # dollars too: (held + resting) x price <= size x px
@@ -1705,6 +1797,8 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
     cover = {"tickers": len(by_t), "listed": checked, "plain_path": unchecked,
              "plain_path_contracts": round(unchecked_n, 2),
              "orders": len(orders), "person_unwind_long": unwind_longs}
+    if beside:
+        cover["both_accounts"] = {"held_by_other": len(beside), "sides_checked": both_seen}
     return breaches, warns, cover
 
 
@@ -1874,12 +1968,27 @@ def send_alert(text: str, subject: str, body: str, do_text: bool) -> int:
     return rc or p.returncode
 
 
+def sender_for(instance: str, sender: Callable[[str, str, str, bool], int]
+               ) -> Callable[[str, str, str, bool], int]:
+    """ACCOUNT B's alerts say so; account A's are as they were."""
+    if instance == "a":
+        return sender
+
+    def send(text: str, subject: str, body: str, do_text: bool) -> int:
+        tag = f"ACCOUNT {instance.upper()}"
+        return sender(f"{tag}: {text}", f"{subject[:130]} [{tag}]",
+                      f"{tag} (the second account).\n\n"
+                      + body.replace("run-logs/incentive-mm/", f"run-logs/incentive-mm-{instance}/"), do_text)
+    return send
+
+
 def run(args: argparse.Namespace, get: Optional[Getter] = None,
         now: Optional[datetime] = None,
         sender: Callable[[str, str, str, bool], int] = send_alert) -> int:
     now = now or utc_now()
     now_ts = now.timestamp()
     sd = args.status_dir
+    sender = sender_for(instance_of(sd), sender)
     od = args.out_dir or os.path.join(sd, "limits_audit")
     state_path = os.path.join(od, "state.json")
     state = load_state(state_path)
@@ -1904,7 +2013,7 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         row["person_unwind"] = sorted(cfg["person_unwind"])      # THE CANDIDATE UNWIND
         row["bot_exempt"] = [dict(r, ticker=t, rule=rule, side=side)       # THE BOT'S OWN REASON
                              for (t, rule, side), r in sorted(cfg["bot_exempt"].items())][:50]
-        get = with_deadline(get or kalshi_getter(), args.deadline_secs)
+        get = with_deadline(get or kalshi_getter(instance_of(sd)), args.deadline_secs)
         orders, t1, unparsed = read_orders(get)
         positions, t2 = read_positions(get)
         truncated = t1 or t2
@@ -1912,8 +2021,9 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         paused, paused_note = (read_exchange_paused(get) if args.closure_check
                                else (None, "off (--closure-check 0)"))
         stage = "check"
+        beside = beside_book(sd) if record.get("IMM_SIB_POS_CAPS", "on").strip().lower() != "off" else {}
         breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol,
-                                          write_grace=args.write_grace_secs)
+                                          write_grace=args.write_grace_secs, beside=beside)
         breaches, exempt = bot_exempt_split(breaches, cfg["bot_exempt"])
         breaches, closed = closure_split(breaches, paused)
         warns = closed + exempt + warns
@@ -2061,7 +2171,7 @@ def record_crash(args: argparse.Namespace, e: BaseException) -> int:
         state = load_state(os.path.join(od, "state.json"))
         row: Dict[str, Any] = {"ts": iso_z(now.timestamp()), "ok": False, "err": None}
         return _fail_run(args, od, state, now, row, f"crash: {type(e).__name__}: {str(e)[:300]}",
-                         send_alert)
+                         sender_for(instance_of(args.status_dir), send_alert))
     except Exception:  # noqa: BLE001 -- the task's exit code and its log carry it
         traceback.print_exc()
         return 4
@@ -2349,6 +2459,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return status(args)
     if args.cmd == "prune":
         return prune_cmd(args)
+    rc = run_one(args)
+    # ACCOUNT B (Jack 2027-01-01: "Build both"): the same audit of the second account's bot,
+    # on its own folder, config and key, after account A's is written
+    b_dir = b_status_dir(args.status_dir) if instance_of(args.status_dir) == "a" else None
+    if b_dir:
+        print("account B:")
+        rc = max(rc, run_one(argparse.Namespace(**{
+            **vars(args), "status_dir": b_dir,
+            "out_dir": os.path.join(args.out_dir, "b") if args.out_dir else None})))
+    return rc
+
+
+def run_one(args: argparse.Namespace) -> int:
+    """One account's audit, its run record and its prune: run()'s exit code."""
     od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
     t0 = time.monotonic()
     run_record(od, "start")        # THE RUN RECORD: the run's first act

@@ -1098,7 +1098,7 @@ class IndependenceTests(unittest.TestCase):
             return fh.read()
 
     def test_it_imports_no_bot_module(self):
-        allowed = {"argparse", "heapq", "json", "math", "os", "re", "sys", "time", "collections", "datetime",
+        allowed = {"argparse", "heapq", "importlib", "json", "math", "os", "re", "sys", "time", "collections", "datetime",
                    "typing", "zoneinfo", "winreg", "psutil", "kalshi_reads",
                    "subprocess", "alert_html"}       # the emails: send_alert_email.py, the page
         mods = set()

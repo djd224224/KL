@@ -4943,6 +4943,20 @@ def corr_side_rooms(ticker: str, mark_c: float, stress: Dict[str, dict],
     return buy, sell
 
 
+def corr_side_rooms_both(ticker: str, mark_c: float, stress: Dict[str, dict],
+                         both: Optional[Dict[str, dict]],
+                         buy_cost_c: Optional[float] = None,
+                         sell_cost_c: Optional[float] = None) -> Tuple[float, float]:
+    """corr_side_rooms on this account's own stress and, where the other account's
+    book is known (`both`: the two books added up), on that too: the smaller room a
+    side (CAPS OVER BOTH ACCOUNTS: it only ever shrinks)."""
+    b, s = corr_side_rooms(ticker, mark_c, stress, buy_cost_c, sell_cost_c)
+    if both is None:
+        return b, s
+    b2, s2 = corr_side_rooms(ticker, mark_c, both, buy_cost_c, sell_cost_c)
+    return min(b, b2), min(s, s2)
+
+
 def corr_price_trim(quotes: List["Quote"], ticker: str, mark_c: float,
                     stress: Dict[str, dict], own_pos: float) -> List["Quote"]:
     """The quotes with each ADDING side cut to the room its groups leave at the price it
@@ -14720,6 +14734,38 @@ def ens_no_loss_quotes(quotes: List["Quote"], pos: float,
     return out
 
 
+def event_fill_cap_side(event_ticker: str, net: float) -> int:
+    """+1 / -1 when a filled net of `net` is at one of the event's FILL caps long /
+    short (the TRUMPSAY group's, monthly rain's, the day series'), else 0: the three
+    tests the cycle makes on this account's own net."""
+    if twk_say_series(series_of(event_ticker)):
+        cap = twk_say_fill_cap(event_ticker)
+        if net >= cap:
+            return 1
+        if net <= -cap:
+            return -1
+    return rain_monthly_cap_side(event_ticker, net) or wx_day_cap_side(event_ticker, net)
+
+
+def event_rooms_beside(event_ticker: str, buy: float, sell: float, net: float,
+                       sib_net: float) -> Tuple[float, float]:
+    """CAPS OVER BOTH ACCOUNTS: an event's (buy, sell) room beside the other account's
+    net `sib_net` there; `net` is this account's own. What the other holds uses up the
+    side that adds to it, a fill cap the two reach together darkens that side, and
+    neither ever goes under what closes our own net."""
+    if abs(sib_net) < 1e-9:
+        return buy, sell
+    full = event_fill_cap_side(event_ticker, net + sib_net)
+    close_b, close_s = max(0.0, -net), max(0.0, net)
+    b = imm_sibling.room_beside(buy, sib_net, close_b)
+    s = imm_sibling.room_beside(sell, -sib_net, close_s)
+    if sib_net > 0 and full > 0:
+        b = min(b, close_b)
+    if sib_net < 0 and full < 0:
+        s = min(s, close_s)
+    return b, s
+
+
 def ens_cap_pos(series: str, coexist: bool, own_pos: float, acct_pos: float) -> float:
     """The position a market's caps, skew and unwind judge: the ACCOUNT's in an
     election night session (Jack 2026-11-04: "account for the manual trades,
@@ -21063,6 +21109,26 @@ def other_live_runs(orders: Iterable[dict], run_id: str, since_ts: float,
 # ride. The primary is unchanged. IMM_MIRROR_COEXIST_OUT=0 (in the mirror's
 # mirror_env.txt) quotes them on the mirror too.
 MIRROR_COEXIST_OUT = os.environ.get("IMM_MIRROR_COEXIST_OUT", "1") == "1"
+# CAPS OVER BOTH ACCOUNTS (Jack 2027-01-01: "Build both", of "position caps that
+# count both accounts"). Each bot saw only its own account, so the second one could
+# rebuild the positions the first already holds. Now each publishes its OWN book
+# (bot fills, never a hand position) to the shared registry, and what the other
+# holds uses up this one's room in the market position cap, the event cap and its
+# fill caps, the correlated groups (person, party, underlying, weather), the cheap
+# books' size and $100 stop, and the quake ask cap. ONE RULE (imm_sibling.room_beside):
+# the other account only ever shrinks a room -- what it holds the other way gives
+# none back, and a close of our own position is never held back by it.
+# NOT covered (they cap resting dollars, a day's losses or a day's takes, not a
+# position): the name bid cap, the market $ cap, the loss halts, the rain take's 24 h
+# cap; nor the skew, or the 1c / 99c pads, which no position room binds today either.
+# Both bots may rest up to the same room at once: a fill on one is seen by the other
+# at its next cycle. With no sibling (IMM_SIBLING unset) nothing changes.
+# A mirror that has never seen the primary's book idles (unknown is not flat); the
+# primary, whose quoting must not hang on the mirror, goes on with its own book.
+# "off" = each account's caps on its own book, as before (the book is still published).
+SIB_POS_CAPS = os.environ.get("IMM_SIB_POS_CAPS", "on").strip().lower() != "off"
+SIB_POS_NOTE_SECS = 600.0
+SIB_POS_OLD_SECS = 900.0        # a book older than this is logged: its bot is not running
 
 
 def mirror_coexist_out(series: str, event_ticker: str,
@@ -46418,8 +46484,77 @@ class IncentiveMarketMaker:
                                f"cancelled {n}; idle", every=60)
                 sib.beat(guard=True, note="idle: the primary is unguarded")
                 return True
+            if SIB_POS_CAPS and sib.sibling_positions()[0] is None:
+                # CAPS OVER BOTH ACCOUNTS: unknown is not flat
+                n = self.cancel_all_bot_orders()
+                self._sib_note("no_book", f"the primary has not published its positions yet: "
+                               f"cancelled {n}; idle until it does (IMM_SIB_POS_CAPS)", every=60)
+                sib.beat(guard=True, note="idle: the primary's positions are unknown")
+                return True
         sib.beat(guard=True)
         return False
+
+    # CAPS OVER BOTH ACCOUNTS: what the other account's book cut, this note period
+    _sib_cut_mkts: FrozenSet[str] = frozenset()
+    _sib_cut_evs: FrozenSet[str] = frozenset()
+    _sib_cut_keys: FrozenSet[str] = frozenset()
+
+    def _sib_group_stress(self, sib_pos: Dict[str, Tuple[float, float]],
+                          managed: Dict[str, "MarketMeta"], own: Dict[str, dict]
+                          ) -> Optional[Dict[str, dict]]:
+        """CAPS OVER BOTH ACCOUNTS: the group stress of the two books added up; None with
+        nothing to add. A failure here keeps this account's own group caps (`own`) as
+        they are, and is logged every 10 minutes while it lasts."""
+        self._sib_cut_keys = frozenset()
+        if not sib_pos:
+            return None
+        try:
+            both = dict(self.pnl.pos)
+            for t, (p, _mk) in sib_pos.items():
+                both[t] = both.get(t, 0.0) + p
+            out = corr_group_stress(both, lambda _t: self._corr_mark(
+                _t, managed.get(_t), sib_pos.get(_t, (0.0, None))[1]))
+            self._sib_cut_keys = frozenset(
+                f"{k} {corr_dir_label(k, d)}" for k, g in out.items()
+                for d in corr_blocked_dirs(k, g) if d not in corr_blocked_dirs(k, own.get(k)))
+            return out
+        except Exception as e:
+            self._sib_note("groups", f"! the group caps over both accounts failed ({e!r}): this "
+                           f"account's own group caps alone", every=SIB_POS_NOTE_SECS)
+            return None
+
+    def _sib_book(self, managed: Dict[str, "MarketMeta"]) -> Dict[str, Tuple[float, float]]:
+        """CAPS OVER BOTH ACCOUNTS, once a cycle: publish this account's own book with
+        its marks, and return the other account's, {ticker: (YES contracts, mark)}. {} =
+        nothing to count: no sibling, the switch off, its book flat, or (on the primary)
+        not published yet -- that last is logged."""
+        sib = self._sib
+        if sib is None:
+            return {}
+        sib.publish_positions({t: (p, self._corr_mark(t, managed.get(t)))
+                               for t, p in self.pnl.pos.items() if abs(p) >= 1e-9})
+        if not SIB_POS_CAPS:
+            return {}
+        book, at = sib.sibling_positions()
+        if book is None:
+            self._sib_note("pos_none", f"instance {SIBLING} has published no positions: this "
+                           f"account's caps count its own book alone", every=3600)
+            return {}
+        held = sum(1 for q, _m in book.values() if abs(q) >= 1e-9)
+        age = time.time() - at
+        self._sib_note("pos", f"caps over both accounts: instance {SIBLING} holds {held:,} "
+                       f"market(s), published {age:,.0f}s ago; since the last line it cut the "
+                       f"room of {len(self._sib_cut_mkts)} market(s) and "
+                       f"{len(self._sib_cut_evs)} event(s), and {len(self._sib_cut_keys)} group "
+                       f"side(s) are at their cap only with both"
+                       + (f" ({', '.join(sorted(self._sib_cut_keys)[:4])})"
+                          if self._sib_cut_keys else "")
+                       + (f" -- ! its book is OLD: its bot is not running, and what has settled "
+                          f"since still counts" if age > SIB_POS_OLD_SECS else ""),
+                       every=SIB_POS_NOTE_SECS)
+        if self._sib_notes.get("pos", (0.0, 1))[1] == 0:      # the line went out: start over
+            self._sib_cut_mkts = self._sib_cut_evs = frozenset()
+        return book
 
     def _sib_after_read(self, resting: List[dict], now_ts: float) -> bool:
         """THE MIRROR, after the cycle's resting read: this instance's rows
@@ -46621,10 +46756,12 @@ class IncentiveMarketMaker:
                 self._book_buf = []
                 log(f"{self.tag} ! book-depth log muted for the rest of this run")
 
-    def _corr_mark(self, t: str, meta: Optional["MarketMeta"] = None) -> float:
+    def _corr_mark(self, t: str, meta: Optional["MarketMeta"] = None,
+                   beside: Optional[float] = None) -> float:
         """A market's YES mark for the group stress (CORRELATED EXPOSURE
         GROUPS): the last cycle's mid, else its meta's, else its held mark,
-        else the bot's own cost, else 50."""
+        else the bot's own cost, else the other account's published mark
+        (`beside`), else 50."""
         m = self.state.prev_mid.get(t)
         if m is None and meta is not None:
             m = meta.mid_cents
@@ -46632,6 +46769,8 @@ class IncentiveMarketMaker:
             m = getattr(self.state, "last_mark", {}).get(t)
         if m is None:
             m = self.pnl.avg.get(t)
+        if m is None:
+            m = beside
         return 50.0 if m is None else float(m)
 
     def _corr_note(self, stress: Dict[str, dict], now_ts: float) -> None:
@@ -63476,6 +63615,22 @@ class IncentiveMarketMaker:
                     _wx_day_cap_on.pop(e, None)
                     log(f"{self.tag} {_wname} directional cap: {e} net {n:+,.0f}, back under "
                         f"{wx_fill_cap_of(e):,.0f} -- both sides rest again")
+        # CAPS OVER BOTH ACCOUNTS: what the other account holds in an event uses up
+        # this one's room there (event_rooms_beside)
+        sib_pos = self._sib_book(managed)
+        sib_event: Dict[str, float] = {}
+        for t, (p, _mk) in sib_pos.items():
+            if (PVD_MARKETS.get(t) or {}).get("trial"):
+                continue                   # its own book, as above
+            ev = _ev_of.get(t) or self._event_of(t)
+            if ev in managed_events:
+                sib_event[ev] = sib_event.get(ev, 0.0) + p
+        for ev, p in sib_event.items():
+            _was = (event_room_buy[ev], event_room_sell[ev])
+            event_room_buy[ev], event_room_sell[ev] = event_rooms_beside(
+                ev, *_was, event_net[ev], p)
+            if _was != (event_room_buy[ev], event_room_sell[ev]):
+                self._sib_cut_evs |= {ev}
         # A series' own side cut (SIDE_MULT_SERIES under 1) cuts that side's
         # event room by the same factor, as the quote loop cuts its position
         # room (side_cut_room): on a wide event the per-market share binds
@@ -63514,6 +63669,7 @@ class IncentiveMarketMaker:
         # the bot's own book at the last marks; the quote loop holds back the
         # side that adds to a group at its cap (corr_side_rooms)
         corr_stress: Optional[Dict[str, dict]] = None
+        corr_both: Optional[Dict[str, dict]] = None      # CAPS OVER BOTH ACCOUNTS
         if CORR_GROUPS_MODE in ("on", "dry") and not self._corr_marks_ready:
             if not getattr(self, "_corr_wait_logged", False):
                 self._corr_wait_logged = True
@@ -63531,6 +63687,8 @@ class IncentiveMarketMaker:
                     self._corr_err_logged = True
                     log(f"{self.tag} ! corr groups failed ({e!r}); no group gate "
                         f"this cycle (logged once)")
+            if corr_stress is not None:
+                corr_both = self._sib_group_stress(sib_pos, managed, corr_stress)
             if not fast_only:
                 self._corr_cut = {}
 
@@ -65701,6 +65859,15 @@ class IncentiveMarketMaker:
                 share_buy = max(share_buy, -own_pos)
             elif reduce_only and own_pos >= 1:
                 share_sell = max(share_sell, own_pos)
+            # CAPS OVER BOTH ACCOUNTS: what the other account holds here uses up the
+            # side that adds to it
+            _sq = sib_pos[t][0] if t in sib_pos else 0.0
+            if _sq:
+                _was = (pos_room_buy, pos_room_sell)
+                pos_room_buy = imm_sibling.room_beside(pos_room_buy, _sq, max(0.0, -own_pos))
+                pos_room_sell = imm_sibling.room_beside(pos_room_sell, -_sq, max(0.0, own_pos))
+                if _was != (pos_room_buy, pos_room_sell):
+                    self._sib_cut_mkts |= {t}
             room_buy = min(pos_room_buy, share_buy, side_max_bid)
             room_sell = min(pos_room_sell, share_sell, side_max_ask)
             fam_m = applied_mention_mult(meta.series) * home_far_mult(t)
@@ -65734,8 +65901,8 @@ class IncentiveMarketMaker:
             # is under the strike's move (CORR_UND_COST_ROOM), at the reference
             # here and at the rungs' own price below (corr_price_trim).
             if corr_stress is not None and not reduce_only:
-                _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress,
-                                           *corr_order_costs(own_pos, ref_bid_px, ref_ask_px))
+                _cb, _cs = corr_side_rooms_both(t, self._corr_mark(t, meta), corr_stress, corr_both,
+                                                *corr_order_costs(own_pos, ref_bid_px, ref_ask_px))
                 if own_pos <= -1:
                     _cb = max(_cb, -own_pos)
                 elif own_pos >= 1:
@@ -65755,7 +65922,8 @@ class IncentiveMarketMaker:
                 # unless its one order costs under WAVE_UNWIND_FULL_COST_C
                 _uf_room = abs(own_pos) >= 1 and self._wave_unwind_full_ok(t)
                 if _uf_room and corr_stress is not None and CORR_GROUPS_MODE == "on":
-                    _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress)
+                    _cb, _cs = corr_side_rooms_both(t, self._corr_mark(t, meta), corr_stress,
+                                                    corr_both)
                     room_buy = min(room_buy, max(_cb, -own_pos))
                     room_sell = min(room_sell, max(_cs, own_pos))
                 if own_pos > 0:
@@ -65772,7 +65940,9 @@ class IncentiveMarketMaker:
                 room_sell = 0.0             # THE CANDIDATE UNWIND: a long's close too
             # far-strike ask (QUAKE_ASK_STRIKES): QUAKE_ASK_MAX_CONTRACTS at
             # most, less the short its fills already sold
-            quake_ask_room = int(max(0.0, QUAKE_ASK_MAX_CONTRACTS - max(0.0, -cap_pos)))
+            # (... and less the other account's, CAPS OVER BOTH ACCOUNTS)
+            quake_ask_room = int(max(0.0, QUAKE_ASK_MAX_CONTRACTS - max(0.0, -cap_pos)
+                                     - max(0.0, -_sq)))
             if quake_ask_strike(t):
                 room_sell = min(room_sell, float(quake_ask_room))
 
@@ -66305,6 +66475,8 @@ class IncentiveMarketMaker:
             if (CORR_UND_COST_ROOM and mq and corr_stress is not None and not reduce_only
                     and CORR_GROUPS_MODE == "on" and corr_und_series(meta.series)):
                 mq = corr_price_trim(mq, t, self._corr_mark(t, meta), corr_stress, own_pos)
+                if corr_both is not None:
+                    mq = corr_price_trim(mq, t, self._corr_mark(t, meta), corr_both, own_pos)
             # FULL-EARN SIZE (PVD_FULL_EARN_MODE): a listed market's side
             # rests no more than it takes to earn PVD_FULL_EARN_KEEP of its
             # side share on the book as it stands, never under the target;
@@ -66458,6 +66630,12 @@ class IncentiveMarketMaker:
                 _cs = cheap["cheap"]["side"]
                 _cavg = self.pnl.avg.get(t)
                 _cexp = cheap_exposure(_cs, cap_pos, _cavg, cheap["cheap"]["px"])
+                # CAPS OVER BOTH ACCOUNTS: what the other account holds on the cheap side
+                # counts in the rung's size and the $100 stop (it stands aside; the unwinds
+                # below stay on our own position)
+                _csib = max(0.0, _sq) if _cs == "yes" else min(0.0, _sq)
+                _cfull = bool(_csib) and CHEAP_STOP_USD > 0 and _cexp + cheap_exposure(
+                    _cs, _csib, None, cheap["cheap"]["px"]) >= CHEAP_STOP_USD - 0.005
                 _cstop = CHEAP_STOP_USD > 0 and _cexp >= CHEAP_STOP_USD - 0.005
                 _ccap = cheap_cap_unwinds(_cs, cheap.get("size"), cap_pos,
                                           t in self.state.cheap_cap_unwind)
@@ -66481,7 +66659,9 @@ class IncentiveMarketMaker:
                 _cnear = None
                 if not (_cstop or _ccap):
                     try:
-                        _rung = _csq(cap_pos)
+                        _rung = ((None, {"why": f"the two accounts hold ${CHEAP_STOP_USD:,.0f}+ "
+                                                f"of this side together"})
+                                 if _cfull else _csq(cap_pos + _csib))
                     except Exception as e:  # never costs the cycle: nothing rests
                         _rung = (None, {"why": f"failed ({e!r})"})
                     # where THE LEAD TEST rests it (THE CHEAP JOIN WAIT reads it next cycle)

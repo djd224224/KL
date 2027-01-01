@@ -127,9 +127,24 @@ bots. The four parsers the memo uses -- cand_key_of, corr_groups, corr_group_str
 corr_cap -- are copied below and test_risk_daemon compares them with the bot's on the
 same tickers. The one KL import is kalshi_reads, lazily, and only with the daemon's key.
 
-ACCOUNT B (Jack's personal account, the mirror) is not read: the daemon would touch only
-bot-owned orders there, B's limits are still PROPOSED, and it needs a key on B (memo
-sections 5 and 9). THE TASK: "KL risk-daemon", register_risk_daemon.ps1 (Jack's yes 12/09): at
+ACCOUNT B (the second account; Jack 2027-01-01: "Build both", two-account reporting). The IMM is
+moving there, and A's old positions stay until they settle, so each limit is judged on A as
+before, on B, and on the two added up, and the WORST is its value ("of": a / b / both; "b": B's
+own read). Adding B can only make a limit read higher, never lower: B's cash does not dilute A's
+resting ratio, and a gain or a short on one account does not hide the other's loss or bids.
+    1  the larger of A's drop, B's and the sum (a transfer between them nets to nothing)
+    2  the worse of the two accounts' own ratios
+    3  the two accounts' maker fills in one window
+    4  each bot's own heartbeat and orders (B's key is "b")
+    5, 6  the two books added up, per name and per event, against the same lines
+    7  the group stress of the two bots' books added up, where B holds anything in the group
+    8  A's reads (one exchange)
+No line was added or moved for B: its own numbers are still PROPOSED (memo section 5). Without
+its key B is read from its bot's files: 3 to 7 count it, and 1 and 2 say "no_key" beside it. A B
+that cannot be read never costs A's read; it counts toward the BLIND email. Its key:
+RISK_DAEMON_B_KALSHI_API_KEY_ID / RISK_DAEMON_B_KALSHI_PRIVATE_KEY_PATH, used for reads only, like
+A's. B is read once run-logs/incentive-mm-b has an imm_state.json; off = RISK_DAEMON_B=0 (process
+or user env). Its state: run-logs/risk/state_b.json. THE TASK: "KL risk-daemon", register_risk_daemon.ps1 (Jack's yes 12/09): at
 logon + a 15-minute watchdog, pythonw --quiet. NOT IN THIS BUILD: the outside heartbeat ping.
 The 04:30 review reads the log (section 6e). The daemon's files: the line file, its state and
 email_last.html (the last email's page), all in run-logs/risk.
@@ -140,6 +155,7 @@ line logs the process's working set when psutil is importable (the memo's cap: 1
 """
 import argparse
 import heapq
+import importlib.util
 import json
 import math
 import os
@@ -180,6 +196,11 @@ CLOSURE_GRACE_S = 600.0                  # trading off this soon after a publish
 # the daemon's own Kalshi key on account A: env var NAMES only (memo section 9, ask 1)
 KEY_ID_ENV = "RISK_DAEMON_A_KALSHI_API_KEY_ID"
 KEY_PATH_ENV = "RISK_DAEMON_A_KALSHI_PRIVATE_KEY_PATH"
+# ACCOUNT B (docstring): its bot's folder is A's plus "-b"; its own key for the daemon
+ACCOUNT_B = "b"
+B_OFF_ENV = "RISK_DAEMON_B"              # "0" = the daemon as it was with one account
+KEY_ENVS = {ACCOUNT: (KEY_ID_ENV, KEY_PATH_ENV),
+            ACCOUNT_B: ("RISK_DAEMON_B_KALSHI_API_KEY_ID", "RISK_DAEMON_B_KALSHI_PRIVATE_KEY_PATH")}
 # a key id equal to one of these (or to imm_state.json's account_key_id) is a bot's key:
 # the daemon refuses it, so revoking a bot key never blinds the guard
 BOT_KEY_ID_ENVS = ("IMM_KALSHI_API_KEY_ID", "IMM_B_KALSHI_API_KEY_ID", "KALSHI_API_KEY_ID")
@@ -287,6 +308,7 @@ HEARTBEAT_FILE = "status_incentive_mm.json"
 BOT_CORR_FILE = "corr_groups.json"
 BOT_CORR_FRESH_S = 900.0          # the bot writes it every 300 s
 STATE_FILE = "state_a.json"
+STATE_FILE_B = "state_b.json"
 SEEK_SLACK = 256 * 1024
 MARK_KEEP_S = 3 * 86400.0
 
@@ -1039,22 +1061,23 @@ def user_env(name: str) -> Optional[str]:
 
 
 def key_config(environ=None, read_user: Optional[Callable[[str], Optional[str]]] = None,
-               bot_key_ids: Tuple[str, ...] = ()) -> Dict[str, Any]:
-    """The daemon's own key: {"status": none | half | no_file | not_dedicated | ok, ...}.
-    Only "ok" reads Kalshi. The key id is returned for make_getter, never logged."""
+               bot_key_ids: Tuple[str, ...] = (), account: str = ACCOUNT) -> Dict[str, Any]:
+    """The daemon's own key on `account`: {"status": none | half | no_file | not_dedicated | ok,
+    ...}. Only "ok" reads Kalshi. The key id is returned for make_getter, never logged."""
+    id_env, path_env = KEY_ENVS[account]
     env = os.environ if environ is None else environ
     read_user = user_env if read_user is None else read_user
     found: Dict[str, str] = {}
-    for name in (KEY_ID_ENV, KEY_PATH_ENV):
+    for name in (id_env, path_env):
         v = (env.get(name) or "").strip() or (read_user(name) or "").strip()
         if v:
             found[name] = v
     if not found:
-        return {"status": "none", "detail": f"{KEY_ID_ENV} and {KEY_PATH_ENV} are unset"}
+        return {"status": "none", "detail": f"{id_env} and {path_env} are unset"}
     if len(found) == 1:
-        miss = KEY_PATH_ENV if KEY_ID_ENV in found else KEY_ID_ENV
+        miss = path_env if id_env in found else id_env
         return {"status": "half", "detail": f"{miss} is unset: set both or neither"}
-    kid, path = found[KEY_ID_ENV], found[KEY_PATH_ENV]
+    kid, path = found[id_env], found[path_env]
     bots = set(b for b in bot_key_ids if b)
     for name in BOT_KEY_ID_ENVS:
         v = (env.get(name) or "").strip() or (read_user(name) or "").strip()
@@ -1063,7 +1086,7 @@ def key_config(environ=None, read_user: Optional[Callable[[str], Optional[str]]]
     if kid in bots:
         return {"status": "not_dedicated", "detail": "the key id is a bot's: the daemon needs its own"}
     if not os.path.isfile(path):
-        return {"status": "no_file", "detail": f"{KEY_PATH_ENV} names no file"}
+        return {"status": "no_file", "detail": f"{path_env} names no file"}
     return {"status": "ok", "detail": "the daemon's own key", "key_id": kid, "path": path}
 
 
@@ -1088,6 +1111,42 @@ def make_getter(cfg: Dict[str, Any]) -> Optional[Getter]:
     def get(path: str, params: Dict[str, Any]) -> Any:
         return kalshi_reads.kalshi_get(path, dict(params or {}), prefer="signed")
     return get
+
+
+def make_getter_b(cfg: Dict[str, Any]) -> Optional[Getter]:
+    """ACCOUNT B's getter: a second copy of kalshi_reads (it takes one account, at import) on
+    the daemon's key for B, or None without one. The process env is put back as it was, and
+    the copy is refused unless it took B's key."""
+    if cfg.get("status") != "ok":
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    want = {"IMM_KALSHI_API_KEY_ID": cfg["key_id"], "IMM_KALSHI_PRIVATE_KEY_PATH": cfg["path"]}
+    was = {n: os.environ.get(n) for n in (*want, "IMM_INSTANCE")}
+    try:
+        os.environ.pop("IMM_INSTANCE", None)
+        os.environ.update(want)
+        spec = importlib.util.spec_from_file_location("kalshi_reads_risk_b", os.path.join(here, "kalshi_reads.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        for n, v in was.items():
+            if v is None:
+                os.environ.pop(n, None)
+            else:
+                os.environ[n] = v
+    if mod.KEY_ID != cfg["key_id"] or \
+            os.path.normcase(mod.IMM_ACCOUNT.key_path or "") != os.path.normcase(cfg["path"]):
+        raise RuntimeError("the second reader did not take the daemon's key on B; refusing to read")
+
+    def get(path: str, params: Dict[str, Any]) -> Any:
+        return mod.kalshi_get(path, dict(params or {}), prefer="signed")
+    return get
+
+
+def _num(d: Optional[Dict[str, Any]], t: str) -> float:
+    """d[t] as a number, 0 when it is missing or is not one."""
+    v = _fnum((d or {}).get(t))
+    return 0.0 if v is None else v
 
 
 def _fnum(v: Any) -> Optional[float]:
@@ -1400,20 +1459,29 @@ class Daemon:
     def __init__(self, imm_dir: str = IMM_DIR, risk_dir: str = RISK_DIR,
                  getter: Optional[Getter] = None, key_status: str = "none",
                  clock: Callable[[], float] = time.time, sleep=time.sleep,
-                 sender: Optional[Callable[[str, str, Optional[str]], Tuple[int, str]]] = None):
+                 sender: Optional[Callable[[str, str, Optional[str]], Tuple[int, str]]] = None,
+                 other: Optional["Daemon"] = None, account: str = ACCOUNT):
         self.imm_dir, self.risk_dir = imm_dir, risk_dir
+        self.account, self.other = account, other            # ACCOUNT B: read beside A's
         self.get, self.key_status = getter, key_status
         self.clock, self.sleep = clock, sleep
         self.sender = sender or (lambda subj, body, html: send_email(subj, body, html, self.risk_dir))
         self.keys = make_keys()
+        if other is not None:
+            other.share_keys(self.keys)
         self.state = self._load_state()
         self.book = Book.from_state(self.state.get("book") or {}, self.keys)
         self.orders_tail = SinkTail(imm_dir, "orders", COLD_WINDOW_S, iso_ts=True)
         self.fills_tail = SinkTail(imm_dir, "fills", COLD_WINDOW_S, iso_ts=False)
 
+    def share_keys(self, keys) -> None:
+        """ACCOUNT B's book on A's key map, so the two books add up key by key."""
+        self.keys = keys
+        self.book = Book.from_state(self.book.to_state(), keys)
+
     # -- state --
     def _state_path(self) -> str:
-        return os.path.join(self.risk_dir, STATE_FILE)
+        return os.path.join(self.risk_dir, STATE_FILE if self.account == ACCOUNT else STATE_FILE_B)
 
     def _load_state(self) -> dict:
         try:
@@ -1433,6 +1501,8 @@ class Daemon:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self.state, fh, separators=(",", ":"))
         os.replace(tmp, p)
+        if self.other is not None:
+            self.other.save_state()
 
     def write_line(self, line: dict) -> str:
         os.makedirs(self.risk_dir, exist_ok=True)
@@ -1443,13 +1513,9 @@ class Daemon:
         return p
 
     # -- the read --
-    def read(self) -> dict:
-        t_start = time.monotonic()
-        now = self.clock()
+    def gather(self, now: float) -> Dict[str, Any]:
+        """Steps 1-3 of a read, one account's: its sinks, its bot's files, its Kalshi reads."""
         st = self.state
-        if load_wx_series(self.imm_dir):
-            self.keys.cache.clear()  # type: ignore[attr-defined]
-            self.book = Book.from_state(self.book.to_state(), self.keys)
         # 1. the sinks
         sink_err = None
         kinds: Dict[str, int] = defaultdict(int)
@@ -1502,12 +1568,37 @@ class Daemon:
             imm_st = {"error": f"{type(e).__name__}: {e}"[:160]}
         # 3. Kalshi
         k = read_kalshi(self.get, now) if self.get else None
-        if self.get:
+        if self.get and self.account == ACCOUNT:
             self._read_schedule(now)
         fails = [t for t in st.get("kalshi_fail_ts") or [] if t >= now - 600]
         if k:
             fails += [now] * len(k["errors"])
         st["kalshi_fail_ts"] = fails
+        return {"sink_err": sink_err, "o_info": o_info, "f_info": f_info, "kinds": kinds, "marks": marks,
+                "hb": hb, "bot_corr": bot_corr, "imm_st": imm_st, "k": k}
+
+    def _gather_other(self, now: float) -> Optional[Dict[str, Any]]:
+        """ACCOUNT B's gather, or {"error": why}; None with no B. It never costs A's read."""
+        if self.other is None:
+            return None
+        try:
+            return self.other.gather(now)
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+    def read(self) -> dict:
+        t_start = time.monotonic()
+        now = self.clock()
+        if load_wx_series(self.imm_dir):
+            self.keys.cache.clear()  # type: ignore[attr-defined]
+            self.book = Book.from_state(self.book.to_state(), self.keys)
+            if self.other is not None:
+                self.other.share_keys(self.keys)
+        st = self.state
+        g = self.gather(now)
+        sink_err, o_info, f_info, kinds = g["sink_err"], g["o_info"], g["f_info"], g["kinds"]
+        marks, hb, bot_corr, imm_st, k = g["marks"], g["hb"], g["bot_corr"], g["imm_st"], g["k"]
+        o = self._gather_other(now)
         # 4. the limits
         lim: Dict[str, dict] = {}
         lim["1_account_drop"] = self._m1(k, now, imm_st)
@@ -1519,7 +1610,13 @@ class Daemon:
         lim["6_event_resting"] = self._keyed("6_event_resting", "event", k, sink_err)
         lim["7_group_stress"] = self._m7(k, imm_st, bot_corr, marks)
         lim["8_venue"] = self._m8(k, now)
-        would = self._confirm(lim, now)
+        b_line = None
+        if o is not None:
+            try:
+                b_line = self._both(lim, g, o, now)
+            except Exception as e:  # noqa: BLE001 -- A's limits stand as read
+                b_line = {"error": f"{type(e).__name__}: {e}"[:200], "blind": True}
+        would = self._confirm(lim, now, b_blind=bool(b_line and b_line.get("blind")))
         rss = _rss_mb()
         bt = self.book.totals()
         line = {
@@ -1540,7 +1637,198 @@ class Daemon:
             "kalshi": None if k is None else {"errors": k["errors"], "latency_ms": k["latency_ms"]},
             "read_s": round(time.monotonic() - t_start, 3), "rss_mb": rss,
         }
+        if b_line is not None:
+            line["b"] = b_line
         return line
+
+    # -- ACCOUNT B: each limit on A, on B and on the two added up; the worst is its value --
+    def _both(self, lim: Dict[str, dict], g: dict, o: dict, now: float) -> dict:
+        """Raise `lim` (A's, as read) to the worst of A, B and both, in place, and return the
+        line's "b". Nothing here lowers a value, clears a state or drops a key of A's."""
+        b = self.other
+        if "error" in o:
+            return {"key": b.key_status, "error": o["error"], "blind": True}
+        ok, oimm, oerr = o["k"], o["imm_st"], o["sink_err"]
+        k_orders = (ok or {}).get("orders") or {}
+        ob = Book(self.keys)                     # B's orders: Kalshi's whole list, else its sink
+        if "ok" in k_orders and not k_orders["ok"]["truncated"]:
+            for i, x in enumerate(k_orders["ok"]["orders"]):
+                ob.place(x["id"] or f"k{i}", x["ticker"], x["event"], x["side"], x["yes_c"], x["n"], math.inf)
+            osrc = "kalshi_account"
+        else:
+            osrc = "imm_sink"
+            for oid, x in b.book.orders.items():
+                ob.place(oid, *x[:5], math.inf)
+        opos = oimm.get("own_pos") if isinstance(oimm.get("own_pos"), dict) else {}
+        out: Dict[str, Any] = {"key": b.key_status, "book": {**ob.totals(), "src": osrc, "error": oerr},
+                               "heartbeat": o["hb"], "positions": len(opos),
+                               "kalshi": None if ok is None else {"errors": ok["errors"]}}
+        blind: List[str] = []
+        L = LIMITS
+        # 1: the larger of A's drop, B's and the two together
+        m, x = lim["1_account_drop"], b._m1(ok, now, oimm)
+        m["b"] = {kk: x.get(kk) for kk in ("state", "value", "account_usd", "why") if x.get(kk) is not None}
+        if x["state"] == "blind":
+            blind.append("1")
+        elif x["value"] is not None and m.get("value") is not None:
+            reads = {"a": m["value"], "b": x["value"], "both": round(m["value"] + x["value"], 2)}
+            m["reads"] = reads
+            m["of"] = max(reads, key=lambda r: reads[r])
+            m["value"] = reads[m["of"]]
+            m["state"] = level_of(m["value"], m["warn"], m["trip"])
+        # 2: the worse of the two accounts' own ratios (B's cash never dilutes A's)
+        m, x = lim["2_resting_ratio"], b._m2(ok)
+        m["b"] = {kk: x.get(kk) for kk in ("state", "value", "resting_usd", "account_usd", "why")
+                  if x.get(kk) is not None}
+        if x["state"] == "blind":
+            blind.append("2")
+        elif x["value"] is not None and m.get("value") is not None:
+            m["of"] = "b" if x["value"] > m["value"] else "a"
+            if m["of"] == "b":
+                m.update({kk: x[kk] for kk in ("value", "state", "resting_usd", "account_usd", "orders")})
+        # 3: both accounts' fills in one window
+        m, x = lim["3_fill_burst_5m"], b._m3(ok, now, oerr)
+        m["b"] = {"state": x["state"], "value": x["value"]}
+        if x["state"] == "blind":
+            blind.append("3")
+        elif m.get("value") is not None:
+            vals = [m["value"], x["value"]]
+            for name in ("sink_fills", "kalshi_fills"):
+                mine = self.state.get(name) or []
+                theirs = b.state.get(name) or b.state.get("sink_fills") or []
+                vals.append(burst(mine + theirs, now, L["3_fill_burst_5m"]["window_s"], BURST_LOOKBACK_S)[0])
+            m["of"] = "both" if max(vals) > m["value"] else "a"
+            m["value"] = max(vals)
+            m["state"] = level_of(m["value"], m["warn"], m["trip"])
+        # 4: each bot's own heartbeat; A's key stays "*"
+        m, x = lim["4_dead_bot"], b._m4(ok, o["hb"], oerr)
+        m["b"] = {kk: x.get(kk) for kk in ("state", "value", "orders_resting", "why") if x.get(kk) is not None}
+        if x["state"] == "blind" and ob.orders:
+            blind.append("4")
+        if x["state"] == "trip":
+            m["_trip_keys"] = (["*"] if m["state"] == "trip" else []) + ["b"]
+            m["_warn_keys"] = []
+            m["state"] = "trip"
+        # 5 and 6: the two books added up, per name and per event
+        if oerr is not None and osrc == "imm_sink":
+            blind.append("5, 6")
+        else:
+            pos_a, _src = self._positions_for_net(g["k"], g["imm_st"])
+            pos_b, _src = self._positions_for_net(ok, oimm)
+            pos = None
+            if pos_a is not None or pos_b is not None:
+                pos = {t: _num(pos_a, t) + _num(pos_b, t) for t in {**(pos_a or {}), **(pos_b or {})}}
+            for name, measure, net in (("5_name_bids", "name", True), ("6_event_resting", "event", False)):
+                self._raise_keyed(name, lim[name], measure, ob, g, pos if net else None, pos_b if net else None)
+        # 7: the two bots' books added up, where B holds anything in the group
+        if not isinstance(oimm.get("own_pos"), dict):
+            blind.append("7")
+        elif opos:
+            self._raise_groups(lim["7_group_stress"], g, o, opos)
+        if blind:
+            out.update({"blind": True, "why": "limit(s) " + ", ".join(blind) + " could not be read on account B"})
+        return out
+
+    def _a_books(self, g: dict) -> List["Book"]:
+        """A's resting book as limits 5 and 6 read it: the sink's, and Kalshi's whole list."""
+        out = [self.book] if g["sink_err"] is None else []
+        od = (g["k"] or {}).get("orders") or {}
+        if "ok" in od and not od["ok"]["truncated"]:
+            kb = Book(self.keys)
+            for i, x in enumerate(od["ok"]["orders"]):
+                kb.place(x["id"] or f"k{i}", x["ticker"], x["event"], x["side"], x["yes_c"], x["n"], math.inf)
+            out.append(kb)
+        return out
+
+    def _raise_keyed(self, name: str, m: dict, measure: str, ob: "Book", g: dict,
+                     pos: Optional[Dict[str, float]], pos_b: Optional[Dict[str, float]]) -> None:
+        """Limit 5 or 6 with B's orders added: each key at the most it reads on A alone, on B
+        alone or on the two together (a short on one account never nets away the other's bids)."""
+        def sums(books: List["Book"], p) -> Dict[str, float]:
+            if measure == "name" and p is not None:
+                return name_bids_past_flat([(x[0], x[2], x[3], x[4]) for bk in books
+                                            for x in bk.orders.values()], p)
+            tot: Dict[str, float] = defaultdict(float)
+            for bk in books:
+                for kk, v in bk.sums[measure].items():
+                    tot[kk] += v
+            return dict(tot)
+        b_only = sums([ob], pos_b)
+        m["b"] = {"top": _top(b_only, 3)}
+        if m.get("state") == "blind" or not ob.orders:
+            return
+        vals = dict(b_only)
+        for bk in self._a_books(g):
+            for kk, v in sums([bk, ob], pos).items():
+                vals[kk] = max(vals.get(kk, 0.0), v)
+        L = LIMITS[name]
+        over = {r[0]: (r[1], r[2]) for r in m.get("over") or []}
+        trips, warns = set(m.get("_trip_keys") or []), set(m.get("_warn_keys") or [])
+        raised = []
+        for kk in b_only:                        # only a key B adds to can have risen
+            v = round(vals[kk], 2)
+            if v <= over.get(kk, (0.0, ""))[0]:
+                continue
+            lv = level_of(v, *lines_for(L, kk))
+            if lv == "trip":
+                trips.add(kk)
+                warns.discard(kk)
+            elif lv == "warn" and kk not in trips:
+                warns.add(kk)
+            if lv != "ok":
+                over[kk] = (v, lv)
+            if v > float(m.get("value") or 0.0):
+                m["value"], m["key"] = v, kk
+            raised.append([kk, v, round(b_only[kk], 2)])
+        m["both"] = sorted(raised, key=lambda r: -r[1])[:3]      # [key, both accounts' $, B's $]
+        m["over"] = [[kk, v, lv] for kk, (v, lv) in sorted(over.items(), key=lambda x: -x[1][0])[:10]]
+        m["_trip_keys"], m["_warn_keys"] = sorted(trips), sorted(warns)
+        m["state"] = "trip" if trips else ("warn" if warns else m["state"])
+
+    def _raise_groups(self, m: dict, g: dict, o: dict, opos: Dict[str, float]) -> None:
+        """Limit 7 with B's bot's book added (never its hand positions), at the daemon's marks."""
+        pos_a, _src = self._positions_for_net(g["k"], g["imm_st"])
+        avg = {**(o["imm_st"].get("own_avg") or {}), **(g["imm_st"].get("own_avg") or {})}
+        marks = {**o["marks"], **g["marks"]}
+
+        def mark(t: str) -> float:
+            if t in marks:
+                return float(marks[t][0])
+            a = _fnum(avg.get(t))
+            return 50.0 if a is None else a
+        only = {t: _num(opos, t) for t in opos if _num(opos, t)}
+        both = {t: _num(pos_a, t) + _num(opos, t) for t in {**(pos_a or {}), **only}}
+        sb, s2 = corr_group_stress(only, mark), corr_group_stress(both, mark)
+        m["b"] = {"groups": len(sb)}
+        if m.get("state") == "blind":
+            return
+        L = LIMITS["7_group_stress"]
+        was = {r["group"]: r["loss"] for r in m.get("top") or []}
+        trips, warns = set(m.get("_trip_keys") or []), set(m.get("_warn_keys") or [])
+        rows = []
+        for grp in sb:                           # only a group B holds something in
+            cap = corr_cap(grp)
+            if cap <= 0:
+                continue
+            x = max((sb[grp], s2.get(grp) or sb[grp]), key=lambda q: -min(q["up"], q["down"], 0.0))
+            v = max(0.0, -min(x["up"], x["down"], 0.0))
+            d = corr_dir_label(grp, 1 if x["up"] < x["down"] else -1)
+            rows.append([grp, round(v, 2), round(v / cap, 3)])
+            if v <= float(was.get(grp) or 0.0):
+                continue
+            lv = level_of(v, L["warn_x_cap"] * cap, L["trip_x_cap"] * cap)
+            if lv == "trip":
+                trips.add(grp)
+                warns.discard(grp)
+            elif lv == "warn" and grp not in trips:
+                warns.add(grp)
+            if lv != "ok":
+                m.setdefault("_dirs", {})[grp] = d
+            if v / cap > float(m.get("x_cap") or 0.0):
+                m.update({"value": round(v, 2), "key": grp, "cap": cap, "x_cap": round(v / cap, 3), "of": "both"})
+        m["both"] = sorted(rows, key=lambda r: -r[2])[:3]        # [group, both accounts' loss, x its cap]
+        m["_trip_keys"], m["_warn_keys"] = sorted(trips), sorted(warns)
+        m["state"] = "trip" if trips else ("warn" if warns else m["state"])
 
     # -- limit 1 --
     def _m1(self, k, now, imm_st) -> dict:
@@ -1853,12 +2141,12 @@ class Daemon:
         return {**out, "value": "trading", "state": "ok"}
 
     # -- the two-read confirmation, the WARN and TRIP emails --
-    def _confirm(self, lim: Dict[str, dict], now: float) -> List[str]:
+    def _confirm(self, lim: Dict[str, dict], now: float, b_blind: bool = False) -> List[str]:
         st = self.state.setdefault("limits", {})
         self.state.pop("held", None)          # the 12/09-12/11 holds: no cancel, nothing to hold
         et_day = datetime.fromtimestamp(now, ET).date().isoformat()
         would: List[str] = []
-        any_blind = False
+        any_blind = b_blind                   # ACCOUNT B unread counts as a blind read
         for name, m in lim.items():
             ls = st.setdefault(name, {})
             trip_keys = m.pop("_trip_keys", None)
@@ -1994,6 +2282,10 @@ class Daemon:
 
     def _action(self, name: str, key: str, m: dict, d: Optional[str]) -> str:
         """The TRIP email's subject: what crossed which line. A warning, never an order."""
+        if name == "4_dead_bot" and key == ACCOUNT_B:
+            m = m.get("b") or {}
+            return (f"{TRIP_EMAIL}: ACCOUNT B's IMM heartbeat is {float(m.get('value') or 0) / 60.0:.1f} min "
+                    f"old with {m.get('orders_resting')} of its orders resting")
         if name == "4_dead_bot":
             return (f"{TRIP_EMAIL}: the IMM's heartbeat is {float(m.get('value') or 0) / 60.0:.1f} min old "
                     f"with {m.get('orders_resting')} of its orders (client_order_id {IMM_CLIENT_PREFIX}) resting")
@@ -2023,8 +2315,26 @@ def _usd(v) -> str:
         return "n/a"
 
 
+_OF = {"b": " (account B)", "both": " (accounts A and B together)"}
+
+
 def read_str(name: str, m: dict) -> str:
-    """A limit's read as Jack reads it."""
+    """A limit's read as Jack reads it, naming the account when it is not A's alone."""
+    b = m.get("b") or {}
+    if name.startswith("4_") and b.get("state") == "trip":
+        out = (f"account B's heartbeat {float(b.get('value') or 0) / 60.0:.1f} min old, "
+               f"{b.get('orders_resting')} IMM orders resting")
+        a_old = isinstance(m.get("value"), (int, float)) and m["value"] > LIMITS["4_dead_bot"]["trip"] \
+            and (m.get("orders_resting") or 0) > 0
+        return out + ("; account A's " + _read_str(name, m) if a_old else "")
+    both = [r for r in m.get("both") or [] if r[0] == m.get("key")]
+    tail = _OF.get(m.get("of"), "")
+    if name.startswith(("5_", "6_")) and both:
+        tail = f" (accounts A and B together; {_usd(both[0][2])} of {both[0][0]} is B's)"
+    return _read_str(name, m) + tail
+
+
+def _read_str(name: str, m: dict) -> str:
     v = m.get("value")
     if not isinstance(v, (int, float)) or isinstance(v, bool):
         return "n/a" if v is None else str(v)
@@ -2082,9 +2392,10 @@ def email_items(line: dict) -> List[dict]:
     for w in line.get("would") or []:
         w = str(w)
         if w.startswith("RISK DAEMON BLIND"):
-            err = line.get("error")
+            err, b = line.get("error"), line.get("b") or {}
+            why = f"account B: {b.get('error') or b.get('why')}" if b.get("blind") else "a limit read blind"
             out.append({"at": t, "kind": "BLIND", "limit": "-", "what": w,
-                        "read": f"the read failed: {err}" if err else "a limit read blind",
+                        "read": f"the read failed: {err}" if err else why,
                         "lines": "3 reads in a row"})
             continue
         name, _, txt = w.partition(": ")
@@ -2218,6 +2529,14 @@ def summary(line: dict) -> str:
         out.append(f"  {name:<16} {m.get('state'):<13} {vs}{extra}"
                    + (f"  -> would: {m['would']}" if m.get("would") else ""))
     out.append("  would: " + ("; ".join(line["would"]) if line["would"] else "nothing"))
+    b_ = line.get("b")
+    if b_:
+        bk = b_.get("book") or {}
+        out.append(f"  account B (key: {b_.get('key')}): " + (
+            f"UNREAD: {b_['error']}" if b_.get("error") else
+            f"{bk.get('orders')} orders, ${float(bk.get('resting_usd') or 0):,.0f} resting ({bk.get('src')}); "
+            f"{b_.get('positions')} bot positions; heartbeat {(b_.get('heartbeat') or {}).get('age_s')} s old"
+            + (f"; BLIND: {b_.get('why')}" if b_.get("blind") else "")))
     if line.get("email"):
         out.append(f"  email: {line['email']}")
     return "\n".join(out)
@@ -2231,10 +2550,32 @@ def _bot_key_ids(imm_dir: str) -> Tuple[str, ...]:
     return (str(kid),) if kid else ()
 
 
+def b_dir_of(imm_dir: str) -> Optional[str]:
+    """ACCOUNT B's bot folder beside A's, once its bot has saved a state there; None without
+    one, or with RISK_DAEMON_B=0."""
+    v = os.environ.get(B_OFF_ENV)
+    v = user_env(B_OFF_ENV) if v is None else v
+    if str(v or "").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    d = os.path.normpath(imm_dir) + "-b"
+    return d if os.path.isfile(os.path.join(d, "imm_state.json")) else None
+
+
 def build(imm_dir: str, risk_dir: str) -> Daemon:
     cfg = key_config(bot_key_ids=_bot_key_ids(imm_dir))
     getter = make_getter(cfg) if cfg["status"] == "ok" else None
-    return Daemon(imm_dir, risk_dir, getter=getter, key_status=cfg["status"])
+    other = None
+    b_dir = b_dir_of(imm_dir)
+    if b_dir:
+        status, get_b = "none", None
+        try:
+            cb = key_config(bot_key_ids=_bot_key_ids(imm_dir) + _bot_key_ids(b_dir), account=ACCOUNT_B)
+            status = cb["status"]
+            get_b = make_getter_b(cb)
+        except Exception as e:  # noqa: BLE001 -- B's key never stops A's daemon
+            status = f"refused: {type(e).__name__}: {e}"[:160]
+        other = Daemon(b_dir, risk_dir, getter=get_b, key_status=status, account=ACCOUNT_B)
+    return Daemon(imm_dir, risk_dir, getter=getter, key_status=cfg["status"], other=other)
 
 
 def run_once(d: Daemon) -> dict:
