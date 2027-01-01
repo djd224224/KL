@@ -3213,14 +3213,15 @@ function renderQuoting() {
   // decisions
   const dm = D.decisions || {};
   const agg = {};
+  let nSel = 0;             // chosen to quote: not a reason for not quoting
   for (const f in dm) {
     if (Q && !matchQ(f)) continue;
-    for (const d in dm[f]) { const a = agg[d] || (agg[d] = { d, n: 0, est: 0, fams: {} }); a.n += dm[f][d][0]; a.est += dm[f][d][1]; a.fams[f] = (a.fams[f] || 0) + dm[f][d][0]; }
+    for (const d in dm[f]) { if (d === "selected") { nSel += dm[f][d][0]; continue; } const a = agg[d] || (agg[d] = { d, n: 0, est: 0, fams: {} }); a.n += dm[f][d][0]; a.est += dm[f][d][1]; a.fams[f] = (a.fams[f] || 0) + dm[f][d][0]; }
   }
   const drows = Object.values(agg).map((a) => Object.assign(a, { top: Object.entries(a.fams).sort((x, y) => y[1] - x[1]).slice(0, 3).map((x) => x[0] + " " + x[1]).join(", ") }));
-  $("decNote").textContent = D.snapshot_ts ? "bot's last hourly scoring, " + tET(D.snapshot_ts) : "";
+  $("decNote").textContent = D.snapshot_ts ? "bot's last hourly scoring, " + tET(D.snapshot_ts) + "; " + fmtNum(nSel) + " others were chosen to quote" : "";
   table($("decTable"), [
-    { k: "d", label: "Decision", fmt: (r) => '<span class="' + (r.d === "selected" ? "" : "ink2") + '">' + esc(r.d.replace(/_/g, " ")) + "</span>" },
+    { k: "d", label: "Reason", fmt: (r) => '<span class="ink2">' + esc(r.d.replace(/_/g, " ")) + "</span>" },
     { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) },
     { k: "est", label: "Modeled $/day", num: true, title: "what the bot's estimator gave these candidates", fmt: (r) => fmtUSD(r.est) },
     { k: "top", label: "Mostly", fmt: (r) => '<span class="small ink2">' + esc(r.top) + "</span>", nosort: true },

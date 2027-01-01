@@ -714,6 +714,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
     ask_min_fair_by_cadence = ASK_MIN_FAIR_BY_CADENCE
     max_event_risk_by_cadence = MAX_EVENT_RISK_BY_CADENCE
     reduce_only_by_cadence = REDUCE_ONLY_BY_CADENCE
+    # ... and the contracts net at which an event only reduces while a reward program on
+    # it is live, in place of the table's (crypto_annual_mm sets it). 0 = off.
+    program_reduce_only = 0.0
     skew_backoff_cadences = SKEW_BACKOFF_CADENCES
     # The fleet-wide risk gate (crypto_risk): this fleet's name in the
     # published exposure (crypto_annual_mm overrides it).
@@ -785,7 +788,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 parts.append(f"skew +-{mx:g}c full at {full:g} net"
                              + (" with back-off" if c in self.skew_backoff_cadences else ""))
             if c in self.reduce_only_by_cadence:
-                parts.append(f"reduce-only at +-{self.reduce_only_by_cadence[c]:g} net")
+                parts.append(f"reduce-only at +-{self.reduce_only_by_cadence[c]:g} net"
+                             + (f" ({self.program_reduce_only:g} while a reward program is live)"
+                                if self.program_reduce_only > 0 else ""))
             parts.append(f"stand-down {MIN_SECS_LEFT.get(c, 900) / 3600:g}h before the print")
             if parts:
                 rules.append(f"{c}: " + ", ".join(parts))
@@ -1006,6 +1011,14 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
 
     def program_events(self) -> List[str]:
         return [v.ticker for v in self.u.events]
+
+    def event_reduce_only(self, normal: float, tickers, now_ts: float) -> float:
+        """Contracts net at which the event only reduces now: program_reduce_only while
+        a program is live on any of `tickers` (its quotable markets), else `normal`."""
+        if self.program_reduce_only > 0 and any(
+                mm.in_program(self.state.program_windows, t, now_ts) for t in tickers):
+            return self.program_reduce_only
+        return normal
 
     def program_event_cap(self, v: EventView, now_ts: float) -> float:
         """max_event, or program_side x the markets it can quote there."""
@@ -1243,7 +1256,8 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             normal_risk = self.max_event_risk_by_cadence.get(v.cadence, float("inf"))
             # its own limit while a reward program is live on the event (the annual bot)
             risk_cap = self.event_risk_limit(normal_risk, [t for _m, t, _s, _f in band], now_ts)
-            reduce_at = self.reduce_only_by_cadence.get(v.cadence, float("inf"))
+            normal_reduce = self.reduce_only_by_cadence.get(v.cadence, float("inf"))
+            reduce_at = self.event_reduce_only(normal_reduce, [t for _m, t, _s, _f in band], now_ts)
             backoff = skew
             if skew_cfg and v.cadence in self.skew_backoff_cadences:
                 # unclamped: the discouraged side only ever GAINS edge
@@ -1266,6 +1280,8 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 + (f", risk short/long ${risk_short:.0f}/${risk_long:.0f} cap ${risk_cap:g}"
                    if risk_cap != float("inf") else "")
                 + (f" (reward time; normal ${normal_risk:g})" if risk_cap != normal_risk else "")
+                + (f" (reward-time reduce-only {reduce_at:g}, normal {normal_reduce:g})"
+                   if reduce_at != normal_reduce else "")      # crypto_caps reads this
                 + (f" [{'; '.join(ev_notes)}]" if ev_notes else ""))
             if n_levels <= 0:
                 # tenor switched off for this asset: no book reads, nothing

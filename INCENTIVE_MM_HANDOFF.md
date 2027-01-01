@@ -12646,6 +12646,14 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off:** `IMM_POWER_FAIR_SIZE_MULT=1`, `IMM_HIT_MONTHLY_SIZE_MULT=1`, `IMM_RATES_SIZE_MULT=1.5`, `IMM_NEAR_YEARLY_CT=0`: launcher env + `restart_imm.ps1 -Task`. `IMM_POWER_FAIR_MAX_POSITION=150` alone = power as it shipped.
 - **Tests:** test_incentive_mm `test_x3_family_size`, `test_power_joins_by_its_gate_alone_and_does_not_lead`, `test_the_near_yearlies_rest_a_flat_200`, TestHitFamily.
 
+## 2027-01-01 — The dashboard's "not quoted" table names the bar and leaves out what was chosen to quote (Jack: "why payout floor still? I thought that ended. What does "selected" reason mean to not quote something", then "Yes")
+
+- **What was wrong.** "Why candidates are not quoted" counted every decision of the bot's hourly scoring, so its biggest row was `selected`: the markets it chose TO quote. And `payout floor` read as Kalshi's old $1 minimum, which ended 00:00 ET 1/01; those rows are the bot's own bars for a market it does not hold yet.
+- **Now** (`imm_dashboard.entry_bar_labels`, `_decision_mix`): `selected` is out of the table and its count is in the note beside the title. `payout floor` is one row per bar, read off the scoring row itself (`payout_bar_half`, `floor_bar`, `qdays`): "below our $0.10 a day bar", "below our old $1.10 a period bar (test half, to Jan 15)", and "below Kalshi's $1 payout minimum" for a period that began before the $0.01 rule. From 1/15 the test half reads as the day bar.
+- **The bar itself** went from $0.20 to $0.10 a day at 20:48Z the same day (Jack: "Set bar to .1, not .2"): `payout_floor_switch.json`, no restart. The code default is still $0.20, so any later `payout_floor.py set` has to pass `--bar 0.1`.
+- **Only the page.** The snapshot files, the review and imm_why keep the bot's own `payout_floor` label. No bot restart; the serve task is restarted for the template.
+- **Tests:** test_imm_dashboard `test_a_market_held_at_the_entry_bar_says_which_bar`, `test_the_not_quoted_table_leaves_out_what_was_chosen_to_quote`.
+
 ## 2026-12-31 — The digest's override banner stays quiet when the bot's stop is no later than Kalshi's own schedule (Jack: "Yes", to keeping it quiet when the stop is before Kalshi's own close time)
 
 - **What fired.** KXWATECHEMP-27FEB28 was in the red banner from 12/31 and would have been for 74 mornings: the ticker says Feb 28 and our time is Mar 15 10:00 ET (the BLS state release), so the cutoff audit reads it +15d LATE. Kalshi's own schedule says Mar 15 too: its milestone runs 09:00-10:00 ET and its markets close 09:59 ET. The bot stops 09:50 ET. Only the ticker's date is off.

@@ -349,7 +349,7 @@ def _by_hand(slug: str) -> Optional[Twin]:
 
 def _ruled(slug: str) -> bool:
     """A kind with a rule of its own, which polymarket_match leaves alone."""
-    return bool(_SKI_RE.match(slug) or py.bet(slug) or ph.bet(slug) or _by_hand(slug) or slug in po.BY_WORD)
+    return bool(_SKI_RE.match(slug) or py.bet(slug) or ph.bet(slug) or _by_hand(slug) or slug in po.BY_WORD or slug in po.NAMED)
 
 
 def covers(slug: str) -> Optional[str]:
@@ -361,7 +361,7 @@ def covers(slug: str) -> Optional[str]:
         return "yield"
     tw = twin_of(slug)
     if tw is None:
-        return "book" if slug not in _SIBLINGS and po.family(slug) else None
+        return "book" if (slug not in _SIBLINGS or slug in po.NAMED) and po.family(slug) else None
     return "noaa" if tw.how == "noaa" else "twin"
 
 
@@ -415,6 +415,17 @@ def size_kind(slug: str) -> str:
     if slug.startswith("tac-"):                  # Oscars, Globes, Critics Choice, Grammys: winners, nominees
         return "awards"
     return family(slug) if family(slug) in ("ski", "crypto") else "us_data" if _US_DATA_RE.match(slug) else ""
+
+
+def size_name(slug: str) -> str:
+    """A finer name than `size_kind` for Config.sizes alone (the price band goes by `size_kind`): an
+    election polymarket_match paired with Kalshi's (governors, Senate, mayors, abroad), a central
+    bank that is not the Fed, season-long sport. '' = no size of its own."""
+    if ps.bet(slug):
+        return "sports"
+    if slug.startswith("rdc-"):
+        return "" if _US_DATA_RE.match(slug) else "central_bank"
+    return "election_other" if slug in _PAIRS and _PAIRS[slug].get("cat") == "Elections" and family(slug) == "auto" else ""
 
 
 def event_of(slug: str) -> str:

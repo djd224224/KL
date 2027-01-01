@@ -160,6 +160,10 @@ PROGRAM_SIDE_CONTRACTS = _env_i("CAY_PROGRAM_SIDE_CONTRACTS", 0)
 # of MAX_EVENT_RISK_DOLLARS (crypto_touch_mm.PROGRAM_EVENT_RISK_DOLLARS, this fleet's
 # own value). 0 (the code default) = off; the launcher sets 1500.
 PROGRAM_EVENT_RISK_DOLLARS = _env_f("CAY_PROGRAM_EVENT_RISK", 0.0)
+# ... and the contracts net at which an event only reduces then, in place of
+# REDUCE_ONLY_AT_CONTRACTS (Jack 2027-01-01: "Raise to 900 each", the monthly's 900).
+# 0 (the code default) = off; the launcher sets 900.
+PROGRAM_REDUCE_ONLY_CONTRACTS = _env_f("CAY_PROGRAM_REDUCE_ONLY", 0.0)
 
 # Year-scale markets move slowly; 60s keeps 8 bots light on the shared API.
 POLL_SECS = _env_i("CAY_POLL_SECS", 60)
@@ -311,6 +315,7 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
     reduce_only_by_cadence = {"annual": REDUCE_ONLY_AT_CONTRACTS}
     program_side = PROGRAM_SIDE_CONTRACTS
     program_event_risk = PROGRAM_EVENT_RISK_DOLLARS
+    program_reduce_only = PROGRAM_REDUCE_ONLY_CONTRACTS
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool):
         super().__init__(cfg, client, live, cadences=("annual",))
@@ -500,6 +505,7 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
             "session_hi": self.a.session_hi,
             "session_lo": self.a.session_lo,
             "skip_counts": dict(self.a.skip_counts),
+            "program_reduce_only": self.program_reduce_only,
         })
         return extra
 

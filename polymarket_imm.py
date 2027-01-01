@@ -109,6 +109,7 @@ WAKE_MOVE = 0.02              # what ends the wait for the next pass: the middle
 WAKE_QTY = 20.0               # this many contracts traded, or a fill of ours
 LOOKUPS = 50                  # vanished orders looked up per pass: one fill can take the cash behind many
 PLACES = 60                   # orders placed per pass at most: one that places 400 looks at nothing for a minute
+PLACES_TOGETHER = 400         # ... where they go out, and the old ones come back, 20 a request: 40 requests, 3 seconds
 NEW_KEPT = 6                  # one place in this many is kept for a new price: the others may renew an old order
 RENEW_FROM = 0.6              # an order is renewed between this share of its time and all of it: not all at once
 ORDER_DONE = ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED")
@@ -123,6 +124,8 @@ BAND_OFF = "election_band_off.txt"      # ... and this one: a vote is quoted onl
 BATCH_OFF = "batch_off.txt"             # ... and this one: every order is sent in a request of its own, as before 2027-01-01
 UP_OFF = "size_up_off.txt"              # ... and this one: no vote rests more than its day's size because Kalshi's bot quotes it too
 UP_STATES_OFF = "states_up_off.txt"     # ... and this one: a state winner rests more only by that rule, as before 2027-01-01 15:00 ET
+CANCEL_OFF = "cancel_batch_off.txt"     # ... and this one: a cancel is a request of its own and a pass renews 50, as before 2027-01-01 16:00 ET
+SIZES_OFF = "named_sizes_off.txt"       # ... and this one: no size by pf.size_name, only by kind, as before 2027-01-01 16:00 ET
 UP_STAYS = 1.15               # a vote that rests more keeps doing so while Polymarket pays this much of what Kalshi does
 PRIORITY_OFF = "priority_off.txt"       # ... and this one, read when the bot starts: it keeps the priority its task gave it
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
@@ -368,6 +371,9 @@ class Config:
         # 2026-12-31, "Crypto can have a fair value bot simjlar to the kalshi crypto bot": 100 is the
         # size three weeks of Polymarket's own trades were replayed at
         c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0}
+        # Jack 2027-01-01: "Raise other elections to 150 a side. Central banks to 100, season long
+        # sports to 100." (pf.size_name: these hold on Polymarket's own price too, `levels_own`)
+        c.sizes.update({"election_other": 150.0, "central_bank": 100.0, "sports": 100.0})
         # Jack 2027-01-01: "bots price band should be extended for elections, just like kalshi", whose
         # election waves quote from 1c to 99c. 50 of the 65 markets in the 2028 pools traded under 5c
         # the same day, of the running mates priced under 1c: "Ok to be under 1c". Both sites quote
@@ -408,8 +414,19 @@ class Config:
         """Where a market's middle must be for it to be quoted."""
         return self.bands.get(pf.size_kind(slug), self.mid_band) if self.bands else self.mid_band
 
+    def _named(self, slug: str) -> Optional[float]:
+        name = pf.size_name(slug) if self.sizes else ""
+        if not name or name not in self.sizes or os.path.exists(os.path.join(self.status_root, self.name, SIZES_OFF)):
+            return None
+        return self.sizes[name]
+
     def levels_for(self, slug: str) -> Tuple[Tuple[int, float], ...]:
-        size = self.sizes.get(pf.size_kind(slug)) if self.sizes else None
+        size = self._named(slug) or (self.sizes.get(pf.size_kind(slug)) if self.sizes else None)
+        return ((0, size),) if size else self.levels
+
+    def levels_own(self, slug: str) -> Tuple[Tuple[int, float], ...]:
+        """On Polymarket's own price: the plain size, but for a kind Jack sized by name."""
+        size = self._named(slug)
         return ((0, size),) if size else self.levels
 
     def night(self, now: Optional[datetime] = None) -> int:
@@ -917,7 +934,8 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     for side, ext, opp in (("bid", ext_bids, ba), ("ask", ext_offers, bb)):
         if side in halted_sides:
             continue
-        room, mult = side_room(side, pos, cfg.pos_cap * times)
+        # a size above the cap brings its cap along: one full fill still ends that side (150 a side, 2027-01-01)
+        room, mult = side_room(side, pos, max(cfg.pos_cap, max((s for _, s in levels), default=0.0)) * times)
         mult *= times
         # the long-shot side's worst case is the far boundary: half size (STRATEGY.md 4.4)
         if (side == "ask" and mid <= 0.20) or (side == "bid" and mid >= 0.80):
@@ -1344,6 +1362,8 @@ class PolymarketIMM:
         self._refused = 0                          # orders refused in a row
         self._place_off = 0.0
         self._queue: List[Tuple[str, Quote]] = []  # orders of this pass that go out together (`place_many`)
+        self._cancels: List[LiveOrder] = []        # ... and the ones they replace, cancelled together first (`cancel_many`)
+        self._slow = False                         # the exchange asked for fewer requests in this pass: it renews nothing more
         self._ids_ts = 0.0
         self._paid_ts = 0.0
         self._account_ts = 0.0
@@ -1686,7 +1706,7 @@ class PolymarketIMM:
             fair = self.fairs.lately(cand.slug, young=True) if ranking else self.fairs.get(cand.slug)
             if fair and fair.source in ("book", "yield"):
                 if not (self.cfg.up_states and times >= self.cfg.up > 1 and pf.family(cand.slug) == "states"):
-                    levels, times = self.cfg.levels, 1
+                    levels, times = self.cfg.levels_own(cand.slug), 1
                 if settled and fair.source == "book" and bids and offers:
                     fair = replace(fair, p=book_mark(bids, offers) / PIPS)
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
@@ -2790,14 +2810,67 @@ class PolymarketIMM:
                               "price": q.price / PIPS, "qty": q.size, "tif": body["tif"],
                               "intent": body["intent"], "executions": resp.get("executions")})
 
+    def cancel_many(self) -> set:
+        """Sends the cancels a pass has queued, up to the exchange's number in one request, before
+        the orders that replace them (Jack 2027-01-01: "Renewal fix"). At one cancel a request a
+        pass renewed 50 orders; with 1,600 resting on a 15-minute life that kept up only while a
+        pass took under 22 seconds, and on 2027-01-01 20:10-20:20Z, when two new stream
+        connections made passes of 60 to 100 seconds, 336 ran out unrenewed. The exchange's answer
+        does not say which orders it cancelled (an id it does not know it passes over), so each
+        one sent counts as gone, as a single cancel answered 404 did. A request refused whole
+        says nothing about which order was wrong: each goes again on its own, as the orders of
+        `place_many` do. One that fails for the exchange's own reasons (no answer, 5xx, 429)
+        leaves its orders resting; returns their (slug, side), which get no successor in this pass.
+
+        The number a pass may renew (PLACES_TOGETHER less one place in NEW_KEPT, 334) is sized on
+        that day: 1,600 orders, due after 672 seconds on average, are 143 a minute, and passes
+        ran up to 100 seconds, so 240 are wanted. Once the exchange asks for fewer requests the
+        pass renews nothing more (`_slow`): a cancel that got through has no successor until the
+        next one."""
+        cancels, self._cancels = self._cancels, []
+        stuck = set()
+        for i in range(0, len(cancels), polymarket_us_client.CREATE_BATCH):
+            rows, at = cancels[i:i + polymarket_us_client.CREATE_BATCH], time.time()
+            if self.live:
+                try:
+                    self.client.cancel_orders([(o.order_id, o.slug) for o in rows])
+                except PolymarketUSError as e:
+                    if e.status == 503:
+                        raise
+                    if e.status not in (0, 429) and e.status < 500:      # one of them is wrong: each on its own
+                        log(f"{len(rows)} cancels sent together were refused ({e.status} {e.body[:120]}): one by one")
+                        for o in rows:
+                            try:
+                                self.cancel(o, "requote")
+                            except PolymarketUSError as e1:
+                                if e1.status == 503:
+                                    raise
+                                stuck.add((o.slug, o.side))
+                                self.trouble["cancels refused"] += 1
+                                log(f"cancel failed {o.slug} {o.side}: {e1.status} {e1.body[:120]}")
+                        continue
+                    stuck.update((o.slug, o.side) for o in rows)      # still there: the next pass knows
+                    self._slow = self._slow or e.status == 429
+                    self.trouble["cancels refused"] += len(rows)
+                    log(f"{len(rows)} cancels sent together failed: {e.status} {e.body[:120]}")
+                    continue
+                self._left(rows, at)
+            for o in rows:
+                self.orders.pop(o.order_id, None)
+                self._sink("orders", {"op": "cancel", "id": o.order_id, "slug": o.slug, "side": o.side,
+                                      "price": o.price / PIPS, "reason": "requote", "with": len(rows)})
+        return stuck
+
     def place_many(self) -> None:
         """Sends the orders a pass has queued, up to the exchange's number in one request (Jack
         2027-01-01, of "placing orders in batches of 20": "do it"). Its answer is one id an order,
         in the order sent; what the exchange makes of each comes later, as after a single
         create, and an order it then refuses is found the same way (`_vanished`). A request
         refused whole says nothing about which order was wrong: each goes again on its own. One
-        that may have arrived without an answer leaves every order in it to be looked for."""
-        queue, self._queue = self._queue, []
+        that may have arrived without an answer leaves every order in it to be looked for.
+        The cancels queued with them go first (`cancel_many`)."""
+        stuck = self.cancel_many()
+        queue, self._queue = [(slug, q) for slug, q in self._queue if (slug, q.side) not in stuck], []
         if queue and time.time() < self._place_off:
             return
         for i in range(0, len(queue), polymarket_us_client.CREATE_BATCH):
@@ -2810,6 +2883,7 @@ class PolymarketIMM:
                 ids = self.client.create_orders(bodies)
             except PolymarketUSError as e:
                 if e.status == 429:              # not taken: the next pass places them
+                    self._slow = True
                     log(f"{len(rows)} orders not placed: the exchange asks for fewer requests")
                 elif e.status == 0 or e.status >= 500:       # they may have been placed all the same
                     log(f"no answer to {len(rows)} orders sent together: {e.status} {e.body[:160]}")
@@ -2983,11 +3057,13 @@ class PolymarketIMM:
             self.watch_risk()
             self.cancel_held()
             self.use, self.group_use = self.measure()
-        placed, self._queue = 0, []
+        placed, self._queue, self._cancels, self._slow = 0, [], [], False
         together = self.booked and self.tif == "gtd" and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, BATCH_OFF))
+        swift = together and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, CANCEL_OFF))
+        most = PLACES_TOGETHER if swift else PLACES
         renew = None                             # which old orders this pass may replace: None = all of them
         if self.booked and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, RENEW_OFF)):
-            renew = renew_first(self.orders.values(), now, self.cfg.order_ttl_s, self.cfg.poll_s, PLACES - PLACES // NEW_KEPT)
+            renew = renew_first(self.orders.values(), now, self.cfg.order_ttl_s, self.cfg.poll_s, most - most // NEW_KEPT)
             wait = sum(not stays_up(o, now, self.cfg.order_ttl_s, self.cfg.poll_s) for o in self.orders.values()) - len(renew)
             if wait > 0 and now - self._renew_log_ts >= 60:
                 self._renew_log_ts = now
@@ -3085,10 +3161,15 @@ class PolymarketIMM:
                     cancel, place = cancel + old, new + place
                 return cancel, place
             cancel, place = diff(renew)
-            if renew and placed + len(place) > PLACES:       # no room to place them all: what is only old stays up
+            if self._slow:
+                placed = max(placed, most)
+            if renew and placed + len(place) > most:         # no room to place them all: what is only old stays up
                 cancel, place = diff(set())
             stuck = set()
             for o in cancel:
+                if swift:                        # with the others of this pass, before what replaces them
+                    self._cancels.append(o)
+                    continue
                 try:
                     self.cancel(o, "requote")
                 except PolymarketUSError as e:
@@ -3098,16 +3179,17 @@ class PolymarketIMM:
                     self.trouble["cancels refused"] += 1
                     log(f"cancel failed {slug} {o.side}: {e.status} {e.body[:120]}")
             for q in place:
-                if q.side not in stuck and (placed < PLACES or not self.booked):    # the rest at the next pass
+                if q.side not in stuck and (placed < most or not self.booked):      # the rest at the next pass
                     placed += 1
                     if together:
                         self._queue.append((slug, q))
                     else:
                         self.place(slug, q, ahead_of(q.side, q.price, ext_b, ext_o))
-            if len(self._queue) >= polymarket_us_client.CREATE_BATCH:
+            if max(len(self._queue), len(self._cancels)) >= polymarket_us_client.CREATE_BATCH:
                 self.place_many()
             # what is still queued goes out within this pass: it counts as resting, as an order just sent did
-            resting = [o for o in self.orders.values() if o.slug == slug] + [
+            leaving = {o.order_id for o in self._cancels}
+            resting = [o for o in self.orders.values() if o.slug == slug and o.order_id not in leaving] + [
                 LiveOrder("", slug, q.side, q.price, q.size, now) for s, q in self._queue if s == slug]
             if resting:
                 # accrue on what's actually resting, re-estimated against this book

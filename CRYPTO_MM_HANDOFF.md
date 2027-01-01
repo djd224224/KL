@@ -146,9 +146,12 @@ nothing changes. `$ProgramSide = "200"` in run_crypto_touch_mm.ps1 and run_crypt
   back at once: nothing is sold to get under it, the adding side just rests nothing until it is.
   A program list that was never read = the normal limit. The head line says `reward-time risk
   limit $1500, normal $450` (monthly) / `cap $1500 (reward time; normal $180)` (yearly).
-- **Nothing else moved:** skew, reduce-only at 900 / 360 contracts net, the momentum stand-down and
-  the fleet risk gate ($500 / $1,200 / $2,000) cut the 200 wherever they bind. On the yearly,
-  reduce-only stops a side after about two 200s have filled on it. This is NOT the old x2.5
+- **Yearly reduce-only: 900 contracts net while a reward program on the event is live, 360
+  otherwise** (Jack, later again: "Raise to 900 each"; the monthly's line is 900 at all times). At
+  360 a side stopped after about two 200s had filled on it. `$ProgramReduceOnly = "900"` in
+  run_crypto_annual_mm.ps1 (CAY_PROGRAM_REDUCE_ONLY; code default 0 = off).
+- **Nothing else moved:** skew, the momentum stand-down and the fleet risk gate ($500 / $1,200 /
+  $2,000) cut the 200 wherever they bind. This is NOT the old x2.5
   (`$ProgramMult`, still "1"), which scaled those limits too and is what hurt on 12/04.
 - **Contract caps rise only to carry it:** yearly 120 -> 200 a market; an event to 200 x its program
   markets where that is more than 1,500 / 600.
@@ -162,7 +165,8 @@ nothing changes. `$ProgramSide = "200"` in run_crypto_touch_mm.ps1 and run_crypt
   and $440 at the old sizes. The gate counts what has FILLED, so one fast sweep can pass its $1,200.
 - Every cycle's lines carry `program size 200`; the status file `program_side_contracts`; the caps
   email lets a market hold the program size.
-- Off: `$ProgramSide = "0"` (the size) or `$ProgramRisk = "0"` (the $1,500) in that launcher, then
+- Off: `$ProgramSide = "0"` (the size), `$ProgramRisk = "0"` (the $1,500) or, yearly,
+  `$ProgramReduceOnly = "0"` (the 900) in that launcher, then
   `restart_crypto_fleets.ps1 -Fleet touch|annual`.
 - Tests: TestFixedProgramSize, TestFairShareContracts, TestFixedProgramSizeAnnual.
 
