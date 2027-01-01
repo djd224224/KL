@@ -334,6 +334,10 @@ def blocks(f: dict, k: Optional[dict] = None, wrote: Optional[dict] = None, sile
                  f"{money(st.get('est_rate_day'))} a day. {dollars(use.get('budget'))} held and resting of a {dollars(lim.get('budget'))} cap, "
                  f"{dollars(sum(h[0] for h in held))} of it held; {dollars(acct.get('buying_power'))} free to trade. "
                  f"Today so far: trading {money(st.get('day_pnl'), True)}; the stop is at {dollars(lim.get('daily_loss'))} lost.")]
+        buf = st.get("buffers") or {}
+        if buf.get("sides"):
+            out.append(("p", f"Buffers at 1c and 99c bring {many(buf['sides'], 'side')} of {many(len(buf['markets']), 'market')} to the size that "
+                             f"pays: {dollars(buf['usd'])} of a {dollars(buf['max_usd'])} cap, {money(buf['est_today'])} of today's modeled rewards."))
     if held:
         out.append(("table", (["Held", "Contracts", "Paid", "Now", "Open P&L", "Can lose"], [
             [names.get(s) or p.get("title") or s, f"{p['pos']:g}", f"{p['avg'] * 100:.3g}c", f"{m * 100:.3g}c",

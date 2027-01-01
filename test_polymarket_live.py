@@ -961,6 +961,160 @@ class TestLimits(LiveCase):
         self.assertEqual(self.x.open, {})
 
 
+class TestBuffers(LiveCase):
+    """Jack 2027-01-01: "Yes add buffer only when necessary and when payoff justifies it and when the
+    top of the book is 9c or more from 1/99"."""
+
+    def short(self, slugs=(VAIL,), target=7500, pool=100.0, buffer=300.0, **kw):
+        """Books with 900 contracts a side at 40c and 42c, short of the target."""
+        x = Exchange(list(slugs))
+        for r in x.rows:
+            r["timePeriods"][0].update(targetSize=target, rewardPool=pool)
+        for s in slugs:
+            x.books[s] = sided([40], [42])
+        return self.bot(list(slugs), x=x, buffer=buffer, **kw)
+
+    def walls(self, bot, slug=VAIL):
+        return sorted((o.side, o.price // C, o.remaining) for o in bot.orders.values()
+                      if o.slug == slug and pm.is_buffer(o.side, o.price, o.remaining))
+
+    def real(self, bot, slug=VAIL):
+        return sorted((o.side, o.price // C, o.remaining) for o in bot.orders.values()
+                      if o.slug == slug and not pm.is_buffer(o.side, o.price, o.remaining))
+
+    BOTH = [("ask", 99, 7300.0), ("bid", 1, 7300.0)]               # 7,500 less the 900 and our 50, and a tenth more
+    REAL = [("ask", 42, 50.0), ("bid", 40, 50.0)]
+
+    def test_a_short_side_is_filled_up_first_and_then_quoted(self):
+        bot = self.short()
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot)), (self.BOTH, self.REAL))
+        self.assertEqual([b["quantity"] for b in self.x.bodies][:2], [7300, 7300])
+        self.assertGreater(bot.selected[VAIL].est_rate_s, 0)
+        sent = len(self.x.bodies)
+        bot.cycle()
+        self.assertEqual((len(self.x.bodies), self.x.cancelled), (sent, []))
+        bot.write_status()
+        with open(os.path.join(bot.dir, "status.json"), encoding="utf-8") as f:
+            b = json.load(f)["buffers"]
+        self.assertEqual((b["on"], b["usd"], b["max_usd"], b["sides"], b["markets"]), (True, 146.0, 300.0, 2, [VAIL]))
+        self.assertGreater(bot.buffer_accrued, 0)
+        self.assertAlmostEqual(bot.buffer_accrued, bot.accrued_day)          # all of it: neither side would pay
+
+    def test_without_money_for_it_nothing_changes(self):
+        bot = self.short(buffer=0.0)
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot), bot._buffer_status()), ([], [], None))
+
+    def test_only_when_necessary(self):
+        bot = self.short(target=950)                                         # our 50 complete it
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot)), ([], self.REAL))
+        bot = self.short(target=951)
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot)), ([("ask", 99, 500.0), ("bid", 1, 500.0)], self.REAL))
+        bot = self.short()
+        self.x.books[VAIL]["bids"][0]["qty"] = "8000"                        # one side only
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot)), (self.BOTH[:1], self.REAL))
+
+    def test_only_when_it_pays(self):
+        """7,300 contracts are $73, lost on 1.2% of days: 88c a day, and the pay must be three times that."""
+        need = pm.BUFFER_EDGE * pm.BUFFER_CHANCE["ski"] * 73
+        share = 50 / 950 / 2                                                 # of the pool, on one side
+        for pool, want in ((need / share * 0.97, []), (need / share * 1.03, self.BOTH)):
+            bot = self.short(pool=pool)
+            bot.cycle()
+            self.assertEqual(self.walls(bot), want, pool)
+
+    def test_only_nine_cents_or_more_from_the_wall(self):
+        for bid, ask, want in ((10, 12, ["ask", "bid"]), (9, 11, ["ask"]), (88, 90, ["ask", "bid"]), (89, 91, ["bid"])):
+            bot = self.short(pool=1000.0)
+            self.x.books[VAIL], self.f.p[VAIL] = sided([bid], [ask]), (bid + ask) / 200
+            bot.cycle()
+            self.assertEqual([w[0] for w in self.walls(bot)], want, bid)
+            self.assertEqual([r[0] for r in self.real(bot)], want, bid)
+
+    def test_not_for_kinds_that_jump_or_programs_with_a_maximum_spread(self):
+        for kind in ("weather", "crypto", "other"):
+            bot = self.short()
+            with mock.patch.object(pm.pf, "family", return_value=kind):
+                bot.cycle()
+            self.assertEqual((self.walls(bot), self.real(bot)), ([], []), kind)
+        bot = self.short()
+        self.x.rows[0]["timePeriods"][0]["maxSpread"] = 500
+        bot.cycle()
+        self.assertEqual(self.walls(bot), [])
+
+    def test_the_cap_goes_to_the_best_first(self):
+        bot = self.short((VAIL, VAIL2, VAIL3), buffer=150.0)
+        self.x.rows[1]["timePeriods"][0]["rewardPool"] = 200.0
+        bot.cycle()
+        self.assertEqual([s for s in (VAIL, VAIL2, VAIL3) if self.walls(bot, s)], [VAIL2])
+        self.assertEqual([self.real(bot, s) for s in (VAIL, VAIL3)], [[], []])
+        bot.selected[VAIL] = pm.replace(bot.selected[VAIL2], cand=pm.replace(bot.selected[VAIL2].cand, slug=VAIL))
+        self.assertAlmostEqual(bot._buffer_room(VAIL), 150.0 - 146.0)        # what rests elsewhere counts
+
+    def test_a_price_that_comes_near_does_not_pull_it(self):
+        """The exchange's rule 7.2(e): no order with the intent to cancel it before it fills."""
+        bot = self.short(pool=1000.0)
+        self.x.books[VAIL], self.f.p[VAIL] = sided([10], [12]), 0.11
+        bot.cycle()
+        self.x.books[VAIL], self.f.p[VAIL] = sided([9], [11]), 0.10
+        bot.cycle()
+        self.assertEqual((self.walls(bot), [r[0] for r in self.real(bot)]), (self.BOTH, ["ask"]))
+        for o in bot.orders.values():                                        # it is not renewed there
+            o.placed_ts -= bot.cfg.order_ttl_s - 2 * bot.cfg.poll_s
+        bodies = len(self.x.bodies)
+        bot.cycle()
+        new = [float(b["price"]["value"]) for b in self.x.bodies[bodies:] if b["quantity"] >= pm.BUFFER_MIN]
+        self.assertEqual(new, [0.99])
+
+    def test_a_sweep_pulls_the_quote_and_leaves_the_buffer(self):
+        bot = self.short()
+        bot.cycle()
+        bot.risk.on_fill(VAIL, "bid", 50.0, 40 * C, True, time.time())
+        bot.cancel_held()
+        self.assertEqual((self.walls(bot), [r[0] for r in self.real(bot)]), (self.BOTH, ["ask"]))
+        bot.halt_market(VAIL, 600, "test")
+        self.assertEqual((self.walls(bot), self.real(bot)), (self.BOTH, []))
+
+    def test_the_off_switch_takes_them_down(self):
+        bot = self.short()
+        bot.cycle()
+        open(os.path.join(bot.cfg.status_root, bot.cfg.name, pm.BUFFER_OFF), "w").close()
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot), bot._buffer_status()["on"]), ([], [], False))
+
+    def test_one_that_was_hit(self):
+        bot = self.short()
+        bot.cycle()
+        oid = next(i for i, o in self.x.open.items() if o["quantity"] == 7300 and o["side"] == "ORDER_SIDE_BUY")
+        with mock.patch.object(self.x, "resting", lambda slug, side: self.x.open[oid]):
+            self.x.fill(VAIL, "bid", 30)
+        bot.cycle()
+        p = bot.ledger[VAIL]
+        self.assertEqual((p.pos, p.avg), (30.0, 1.0 * C))
+        self.assertIn(("bid", 1, 7270.0), self.walls(bot))                   # still enough: it stays
+        self.assertEqual([r for r in self.real(bot) if r[0] == "ask"], [("ask", 42, 50.0)])
+
+    def test_the_best_price_is_what_closes(self):
+        quotes = [pm.Quote("ask", 99 * C, 7300.0), pm.Quote("ask", 42 * C, 50.0)]
+        bids, asks = pm.added_by_side(quotes, 50.0)
+        self.assertEqual((bids, round(asks, 2)), (0.0, 73.0))                # the 42c closes, the 99c adds
+        self.assertEqual(pm.closing_only(quotes, 80.0), [pm.Quote("ask", 42 * C, 50.0)])
+
+    def test_a_restart_knows_them_again(self):
+        bot = self.short()
+        bot.cycle()
+        left = set(self.x.open)
+        pm.pf.write_json(os.path.join(bot.dir, "resume.json"), bot._resume_row())
+        again = self.bot([VAIL], root=bot.cfg.status_root, x=self.x, buffer=300.0)
+        self.assertTrue(again._resume() and again.selected[VAIL].buffer)
+        again.cycle()
+        self.assertEqual((set(self.x.open), self.walls(again), self.real(again)), (left, self.BOTH, self.REAL))
+
+
 class TestRiskHooks(LiveCase):
     def test_a_sweep_pulls_the_event_at_once(self):
         bot = self.bot([VAIL, VAIL2])

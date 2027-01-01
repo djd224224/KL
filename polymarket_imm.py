@@ -115,11 +115,24 @@ STUCK_S = 600.0               # no new pass for this long: the process ends and 
 NIGHT_OFF = "night_off.txt"   # this file in the test's folder: the day's sizes at every hour
 LEAN_OFF = "party_lean_off.txt"         # ... and this one: both ways count together against the parties' limit
 EDGE_OFF = "better_side_off.txt"        # ... and this one: no quote where the book and the fair disagree
+BUFFER_OFF = "buffer_off.txt"           # ... and this one: no buffers, and those that rest are cancelled
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
 RELIST_S = 120.0              # an ended daily program: how often the list is asked whether it is back ...
 RELIST_MAX_S = 2 * 3600.0     # ... and for how long; the half-hourly read of the whole list goes on
 BOOKS_S = 5.0                 # a resumed run waits this long at most for the stream's first books
+# Buffers (Jack 2027-01-01: "add buffer only when necessary and when payoff justifies it and when the
+# top of the book is 9c or more from 1/99"): contracts at 1c or 99c that bring a side to its target size
+WALL = PIPS // 100            # where a bid buffer rests; an ask buffer as far under $1
+BUFFER_ROOM = 9 * WALL        # our order at the top is at least this far from it
+BUFFER_MIN = 500.0            # contracts; no other order of ours is as big, which is how one is told apart
+BUFFER_PAD = 1.1              # rests this much more than is missing: other orders come and go
+BUFFER_EDGE = 3.0             # what it adds to the pay, against the chance of losing its whole cost
+# kind -> the chance a day that a side 9c or more away trades at 1c (99c) 15 minutes later, on
+# Polymarket's own trades, 2026-12-12 to 12-31, rounded up. Kinds that are not here get no buffer:
+# daily weather (15%) and coins jump there, and the others had too few days to tell
+BUFFER_CHANCE = {"ski": 0.012, "ships": 0.018, "macro": 0.014, "elections": 0.013, "companies": 0.013,
+                 "states": 0.005, "politicians": 0.006, "shows": 0.019, "sports": 0.005}
 
 Level = Tuple[int, float]     # (price in pips, contracts)
 
@@ -272,6 +285,7 @@ class Config:
     night_budget: float = 0.0      # `budget` in those hours, when it is larger
     edge_max: float = 0.0          # a middle past the fair's band by now, up to this far from it: the better side only
     fair_max_back: int = 1         # ticks behind the touch a side may go to stay on its side of the fair
+    buffer: float = 0.0            # $ all buffers together may cost; 0 = none
     group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet (pf.groups), by kind or for one: "region:colorado"
     rest_share: float = 1.0        # what a resting dollar counts against group_caps; a held one counts in full
     book_threads: int = 1          # book reads in flight while quoting
@@ -328,7 +342,7 @@ class Config:
     @classmethod
     def fair_test(cls) -> "Config":
         """The fair test's profile: small size, wide breadth, fair values only. Its dollars
-        (budget, night_budget, paper_cash, daily_loss, family_loss, group_caps, rest_share) and
+        (budget, night_budget, paper_cash, daily_loss, family_loss, group_caps, rest_share, buffer) and
         its pass bar are in test.json, next to its logs: this repo is public. Without the file,
         October's budget applies."""
         c = cls.from_env()
@@ -351,7 +365,7 @@ class Config:
         c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
-            if k in ("budget", "night_budget", "paper_cash", "daily_loss", "family_loss", "rest_share"):
+            if k in ("budget", "night_budget", "paper_cash", "daily_loss", "family_loss", "rest_share", "buffer"):
                 setattr(c, k, float(v))
             elif k == "group_caps":
                 c.group_caps = {str(g): float(x) for g, x in v.items()}
@@ -781,6 +795,19 @@ class Quote:
     size: float
 
 
+def is_buffer(side: str, price: int, size: float) -> bool:
+    return size >= BUFFER_MIN and price == (WALL if side == "bid" else PIPS - WALL)
+
+
+def buffer_for(top: Quote, missing: float) -> Optional[Quote]:
+    """The buffer that brings the side of `top`, our order there, to its target size, or None
+    where that order is too near 1c or 99c."""
+    wall = WALL if top.side == "bid" else PIPS - WALL
+    if abs(top.price - wall) < BUFFER_ROOM:
+        return None
+    return Quote(top.side, wall, max(BUFFER_MIN, 100.0 * math.ceil(missing * BUFFER_PAD / 100)))
+
+
 def quantize(size: float, min_qty: float) -> float:
     if min_qty <= 0:
         return size
@@ -820,7 +847,7 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
                  levels: Tuple[Tuple[int, float], ...], target: float, pos: float,
                  cfg: Config, halted_sides: frozenset = frozenset(),
                  fair: Optional[pf.Fair] = None, half_sides: frozenset = frozenset(),
-                 times: int = 1, edge_max: float = 0.0) -> List[Quote]:
+                 times: int = 1, edge_max: float = 0.0, short: Optional[list] = None) -> List[Quote]:
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
     cfg.fair_gate, only around a fair the book agrees with, neither side past
@@ -828,7 +855,9 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     that trades at the better price: asks over the fair, bids under it. Further apart one of the
     two is likelier wrong than cheap, and Polymarket's own slow price is no second opinion. It is
     a bet one way, so it keeps the day's size overnight.
-    half_sides rest half size. `times` is the overnight step, on the sizes and on the position cap."""
+    half_sides rest half size. `times` is the overnight step, on the sizes and on the position cap.
+    `short` is given the sides left out only because they hold too few contracts: (our orders, how
+    many are missing with them)."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
@@ -880,8 +909,11 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
                 break
             side_q.append(Quote(side, px, sz))
         # a side that can't reach target even with us pays nobody (STRATEGY.md 4.3)
-        if sum(q for _, q in ext) + sum(q.size for q in side_q) >= target:
+        missing = target - sum(q for _, q in ext) - sum(q.size for q in side_q)
+        if missing <= 0:
             out.extend(side_q)
+        elif side_q and short is not None:
+            short.append((side_q, missing))
     return out
 
 
@@ -893,12 +925,17 @@ def reserve_dollars(quotes: List[Quote]) -> float:
     return max(bid, ask)
 
 
+def buffer_dollars(quotes: List[Quote]) -> float:
+    """What the buffers among them cost if they fill: 1c a contract, on either side."""
+    return sum(q.size for q in quotes if is_buffer(q.side, q.price, q.size)) * WALL / PIPS
+
+
 def added_by_side(quotes: List[Quote], pos: float) -> Tuple[float, float]:
     """What the bids, and what the asks, put at risk beyond closing `pos`."""
     out = []
     for side, closing in (("bid", max(0.0, -pos)), ("ask", max(0.0, pos))):
         cost = 0.0
-        for q in quotes:
+        for q in sorted(quotes, key=lambda q: -q.price if side == "bid" else q.price):      # the best price fills first
             if q.side == side:
                 new = max(0.0, q.size - closing)
                 closing = max(0.0, closing - q.size)
@@ -932,7 +969,7 @@ def closing_only(quotes: List[Quote], pos: float) -> List[Quote]:
     """The part of the quotes that works `pos` off."""
     side, left, out = ("ask" if pos > 0 else "bid"), abs(pos), []
     for q in quotes:
-        if q.side == side and left > 1e-9:
+        if q.side == side and left > 1e-9 and not is_buffer(q.side, q.price, q.size):
             out.append(Quote(side, q.price, min(q.size, left)))
             left -= q.size
     return out
@@ -967,6 +1004,23 @@ def diff_orders(desired: List[Quote], live: List[LiveOrder], now_ts: float,
         else:
             cancel.append(o)
     return cancel, [q for k, q in want.items() if k not in kept]
+
+
+def diff_buffers(desired: List[Quote], live: List[LiveOrder], now_ts: float,
+                 ttl_s: float, poll_s: float) -> Tuple[List[LiveOrder], List[Quote]]:
+    """(cancel, place). A buffer is an order like any other, there to be traded with (the exchange's
+    rule 7.2(e) forbids orders meant to be cancelled before they fill): the price coming near it does
+    not pull it. One that is no longer wanted runs out within its 15 minutes, and one that is too
+    small or about to run out is replaced."""
+    cancel: List[LiveOrder] = []
+    place: List[Quote] = []
+    for q in desired:
+        mine = [o for o in live if o.side == q.side]
+        fresh = [o for o in mine if now_ts - o.placed_ts < o.life * (ttl_s - 3 * poll_s)]
+        if sum(o.remaining for o in fresh) * BUFFER_PAD < q.size:
+            cancel += mine
+            place.append(q)
+    return cancel, place
 
 
 def ahead_of(side: str, px: int, ext_bids: List[Level], ext_offers: List[Level]) -> float:
@@ -1116,6 +1170,7 @@ class Selected:
     reserve: float = 0.0
     reduce_only: bool = False      # held, but over a limit: only the side that closes it
     times: int = 1                 # its size overnight, in day sizes: what the limits had room for
+    buffer: bool = False           # the ranking gave it room for a buffer
 
 
 class PolymarketIMM:
@@ -1198,6 +1253,8 @@ class PolymarketIMM:
         self.fam_accrued: Dict[str, float] = {}
         self.fam_open: Dict[str, float] = {}       # each family's P&L at the day's start
         self.slug_accrued: Dict[str, float] = {}
+        self.buffer_accrued = 0.0          # the part of the day's that only the buffers made possible
+        self.buffers_on = cfg.buffer > 0
         self._pnl_ts = 0.0
         self.fair_seen: Dict[str, float] = {}      # source -> sum of markets with a fair, per sample
         self.fair_samples = 0
@@ -1288,7 +1345,7 @@ class PolymarketIMM:
     def halt_market(self, slug: str, secs: float, reason: str) -> None:
         now = time.time()
         self.market_halt[slug] = max(self.market_halt.get(slug, 0), now + secs)
-        self.cancel_market(slug, reason)
+        self.cancel_market(slug, reason, buffers=False)
         try:
             tmp = self.halts_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1316,7 +1373,7 @@ class PolymarketIMM:
     # ------------------------------------------------- state across restarts
 
     DAY_FIELDS = ("day", "accrued", "accrued_day", "up_s", "day_fills", "day_halted", "fam_accrued",
-                  "fam_open", "fair_seen", "fair_samples", "slug_accrued")
+                  "fam_open", "fair_seen", "fair_samples", "slug_accrued", "buffer_accrued")
 
     def _keep_state(self) -> None:
         if self.cfg.keep_state and time.time() - self._state_ts >= 60:
@@ -1545,15 +1602,17 @@ class PolymarketIMM:
             return {slug: r for slug, r in ex.map(one, slugs) if r is not None}
 
     def evaluate(self, cand: Candidate, info: MarketInfo, md: dict, at: Optional[float] = None,
-                 times: int = 1, ranking: bool = False, settled: bool = False) -> Tuple[List[Quote], float, ShareEst]:
+                 times: int = 1, ranking: bool = False, settled: bool = False,
+                 buffer: float = 0.0) -> Tuple[List[Quote], float, ShareEst]:
         """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
         the share estimate. A `ranking` goes by the last fair where it is missing for the moment.
         On Polymarket's own price a market rests the plain size, day and night. `settled` = as if
-        that price were already where the book stands."""
+        that price were already where the book stands. `buffer` = the $ a buffer here may cost."""
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
         fair, levels = None, self.cfg.levels_for(cand.slug)
+        short: List[Tuple[List[Quote], float]] = []
         if self.cfg.fair_gate:
             fair = self.fairs.lately(cand.slug, young=True) if ranking else self.fairs.get(cand.slug)
             if fair and fair.source == "book":
@@ -1562,16 +1621,58 @@ class PolymarketIMM:
                     fair = replace(fair, p=book_mark(bids, offers) / PIPS)
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
-                              fair, self.half.get(cand.slug, frozenset()), times, self.edge_max)
-        qb = {q.price: q.size for q in quotes if q.side == "bid"}
-        qa = {q.price: q.size for q in quotes if q.side == "ask"}
-        rate = 0.0
-        est = estimate_share(bids, offers, qb, qa, main.target, main.df, info.tick, main.max_spread)
-        for s in cand.slices:
-            e = est if s is main else estimate_share(bids, offers, qb, qa, s.target, s.df,
-                                                     info.tick, s.max_spread)
-            rate += s.rate_s * e.mean
+                              fair, self.half.get(cand.slug, frozenset()), times, self.edge_max, short)
+
+        def worth(quotes: List[Quote]) -> Tuple[float, ShareEst]:
+            qb = {q.price: q.size for q in quotes if q.side == "bid"}
+            qa = {q.price: q.size for q in quotes if q.side == "ask"}
+            rate = 0.0
+            est = estimate_share(bids, offers, qb, qa, main.target, main.df, info.tick, main.max_spread)
+            for s in cand.slices:
+                e = est if s is main else estimate_share(bids, offers, qb, qa, s.target, s.df,
+                                                         info.tick, s.max_spread)
+                rate += s.rate_s * e.mean
+            return rate, est
+
+        rate, est = worth(quotes)
+        chance = BUFFER_CHANCE.get(pf.family(cand.slug)) if short and buffer > 0 and main.max_spread is None else None
+        for side_q, missing in short if chance else ():
+            wall = buffer_for(side_q[0], missing)
+            if wall is None or buffer_dollars([wall]) > buffer:
+                continue
+            more, cost = quotes + side_q + [wall], buffer_dollars([wall])
+            rate_2, est_2 = worth(more)
+            if (rate_2 - rate) * cand.pay_s >= BUFFER_EDGE * chance * cost:
+                quotes, rate, est, buffer = more, rate_2, est_2, buffer - cost
         return quotes, rate, est
+
+    def _pick_buffers(self, pool: Dict[str, Candidate], books: Dict[str, Tuple[MarketInfo, dict]],
+                      at: Optional[float]) -> set:
+        """The markets that may have a buffer until the next ranking: the most pay for its cost
+        first, up to cfg.buffer together."""
+        if not self.buffers_on:
+            return set()
+        rows = []
+        for slug, (info, md) in books.items():
+            if md.get("state") in (None, "MARKET_STATE_OPEN"):
+                quotes, rate, _ = self.evaluate(pool[slug], info, md, at, ranking=True, buffer=self.cfg.buffer)
+                cost = buffer_dollars(quotes)
+                if cost:
+                    plain = self.evaluate(pool[slug], info, md, at, ranking=True)[1]
+                    rows.append(((rate - plain) * pool[slug].pay_s / cost, slug, cost))
+        picked, left = set(), self.cfg.buffer
+        for _, slug, cost in sorted(rows, reverse=True):
+            if cost <= left:
+                picked.add(slug)
+                left -= cost
+        return picked
+
+    def _buffer_room(self, slug: str) -> float:
+        """The $ a buffer here may cost now: what the others leave of the whole."""
+        if not (self.buffers_on and self.selected[slug].buffer):
+            return 0.0
+        return self.cfg.buffer - buffer_dollars([Quote(o.side, o.price, o.remaining)
+                                                 for o in self.orders.values() if o.slug != slug])
 
     def _to_follow(self, cands: List[Candidate]) -> Dict[str, Candidate]:
         """Of the markets on Polymarket's own price, whose books this ranking reads: all worth
@@ -1607,7 +1708,7 @@ class PolymarketIMM:
         pool = {**{c.slug: c for c in ranked[:self.cfg.candidate_books]}, **follow}
         pool.update({s: universe[s] for s in keep | held if s in universe})
         books = self.fetch_books(list(pool))
-        scored = []
+        scored, buffers = [], self._pick_buffers(pool, books, at)
         for slug, (info, md) in books.items():
             cand = pool[slug]
             if md.get("state") not in (None, "MARKET_STATE_OPEN"):
@@ -1619,7 +1720,8 @@ class PolymarketIMM:
             if self._off_anchor(real_mark(b_, o_, self.cfg.min_join), book_mark(b_, o_), last_) or \
                     self.market_halt.get(slug, 0) > time.time():
                 continue
-            quotes, rate, est = self.evaluate(cand, info, md, at, ranking=True)
+            quotes, rate, est = self.evaluate(cand, info, md, at, ranking=True,
+                                              buffer=self.cfg.buffer if slug in buffers else 0.0)
             horizon = 86400.0 if cand.stop is None else (cand.stop - now).total_seconds()
             of_day = min(horizon, 86400.0)
             pays = bool(quotes) and rate * of_day >= self.cfg.min_period_income
@@ -1664,13 +1766,14 @@ class PolymarketIMM:
             if full or per_cluster[cluster] >= self.cfg.max_per_event or used + reserve > fill * budget or \
                     (self.cfg.max_per_program and per_program[program] >= self.cfg.max_per_program):
                 if self.risk and cand.slug in held:      # no room to add, but it is still worked off
-                    chosen[cand.slug] = Selected(cand, info, rate, 0.0, reduce_only=True)
+                    chosen[cand.slug] = Selected(cand, info, rate, 0.0, reduce_only=True)      # and no buffer
                 elif self.risk and len(skipped) < SKIPPED_KEPT:
                     skipped.append({"slug": cand.slug, "est_day": round(rate * cand.pay_s, 2), "reserve": round(reserve, 2),
                                     "why": full[0] if full else "budget" if used + reserve > fill * budget else "event"})
                 continue
             per_group.update(adds)
-            chosen[cand.slug], stakes[cand.slug] = Selected(cand, info, rate, reserve), stake
+            chosen[cand.slug] = Selected(cand, info, rate, reserve, buffer=cand.slug in buffers)
+            stakes[cand.slug] = stake
             per_cluster[cluster] += 1
             per_program[program] += 1
             used += reserve
@@ -1696,7 +1799,8 @@ class PolymarketIMM:
             times, slug = sel.times + 1, sel.cand.slug
             if times > night or sel.reduce_only or pf.family(slug) in ("weather", "crypto"):
                 return None
-            quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times, ranking=True)
+            quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, times, ranking=True,
+                                            buffer=self.cfg.buffer if sel.buffer else 0.0)
             stake, more = Stake(0.0, *added_by_side(quotes, self._pos(slug))), rate - sel.est_rate_s
             return (-more / max(stake.resting - sel.reserve, 1.0), slug, times, rate, stake) if more > 0 else None
 
@@ -1901,6 +2005,7 @@ class PolymarketIMM:
         """What each market can lose, and what counts against each limit."""
         self.lean, edge = (not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, f)) for f in (LEAN_OFF, EDGE_OFF))
         self.edge_max = self.cfg.edge_max if edge else 0.0
+        self.buffers_on = self.cfg.buffer > 0 and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, BUFFER_OFF))
         resting: Dict[str, List[Quote]] = {}
         for o in list(self.orders.values()):
             resting.setdefault(o.slug, []).append(Quote(o.side, o.price, o.remaining))
@@ -1988,7 +2093,8 @@ class PolymarketIMM:
         if n == self._holds_n:
             return
         self._holds_n = n
-        hit = [o for o in list(self.orders.values()) if o.side in self._halted_sides(o.slug)]
+        hit = [o for o in list(self.orders.values())
+               if not is_buffer(o.side, o.price, o.remaining) and o.side in self._halted_sides(o.slug)]
         if not hit:
             return
         if self.live:
@@ -2355,7 +2461,7 @@ class PolymarketIMM:
                 self._sink("daily", self.day_row())
                 self.accrued_day, self.up_s, self.day_fills, self.day_halted = 0.0, 0.0, 0, False
                 self.fam_accrued, self.fam_open = {}, self.family_pnl()
-                self.slug_accrued = {}
+                self.slug_accrued, self.buffer_accrued = {}, 0.0
                 self.fair_seen, self.fair_samples = {}, 0
                 self.trouble.clear()
                 self.halted_until = 0.0          # a new day only: a restart comes past here too
@@ -2392,6 +2498,8 @@ class PolymarketIMM:
                "trading_pnl": None if pnl is None else round(pnl, 4), "fills": self.day_fills,
                "up_share": round(self.up_s / secs, 4), "halted": self.day_halted,
                "rewards_by_family": {f: round(v, 4) for f, v in sorted(self.fam_accrued.items())}}
+        if self.cfg.buffer:
+            row["buffer_rewards"] = round(self.buffer_accrued, 4)
         if self.booked or not self.live:
             row["pnl_by_family"] = {f: round(v - self.fam_open.get(f, 0.0), 4)
                                     for f, v in sorted(self.family_pnl().items())}
@@ -2542,8 +2650,9 @@ class PolymarketIMM:
         self._sink("orders", {"op": "cancel", "id": o.order_id, "slug": o.slug, "side": o.side,
                               "price": o.price / PIPS, "reason": reason})
 
-    def cancel_market(self, slug: str, reason: str) -> None:
-        for o in [o for o in self.orders.values() if o.slug == slug]:
+    def cancel_market(self, slug: str, reason: str, buffers: bool = True) -> None:
+        for o in [o for o in self.orders.values() if o.slug == slug
+                  and (buffers or not is_buffer(o.side, o.price, o.remaining))]:
             try:
                 self.cancel(o, reason)
             except PolymarketUSError as e:
@@ -2749,13 +2858,24 @@ class PolymarketIMM:
                 self.half[slug] = self.risk.halved(slug, self.mid_hist.get(slug, []), now)
                 self.cancel_held()
             times = min(sel.times, self.night)
-            quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times)
+            buffer = self._buffer_room(slug)
+            quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times, buffer=buffer)
             if times > 1 and not self._fits(slug, quotes, whole=True):       # the day's size may still fit
-                quotes, rate, est = self.evaluate(sel.cand, sel.info, md)
+                quotes, rate, est = self.evaluate(sel.cand, sel.info, md, buffer=buffer)
+            if buffer > 0 and buffer_dollars(quotes) and not self._fits(slug, quotes):       # or what needs no buffer
+                quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times)
             if self.risk:
                 quotes = self.trim(slug, sel, quotes, unwind)
             live = [o for o in self.orders.values() if o.slug == slug]
-            cancel, place = diff_orders(quotes, live, now, self.cfg.order_ttl_s, self.cfg.poll_s)
+            walls = [o for o in live if is_buffer(o.side, o.price, o.remaining)]
+            wanted = [q for q in quotes if is_buffer(q.side, q.price, q.size)]
+            cancel, place = diff_orders([q for q in quotes if q not in wanted], [o for o in live if o not in walls],
+                                        now, self.cfg.order_ttl_s, self.cfg.poll_s)
+            if not self.buffers_on:
+                cancel += walls
+            elif wanted:                         # first: an order on a side that is short earns nothing
+                old, new = diff_buffers(wanted, walls, now, self.cfg.order_ttl_s, self.cfg.poll_s)
+                cancel, place = cancel + old, new + place
             stuck = set()
             for o in cancel:
                 try:
@@ -2783,6 +2903,11 @@ class PolymarketIMM:
                 fam = pf.family(slug)
                 self.fam_accrued[fam] = self.fam_accrued.get(fam, 0.0) + rate * dt
                 self.slug_accrued[slug] = self.slug_accrued.get(slug, 0.0) + rate * dt
+                with_wall = {o.side for o in resting if is_buffer(o.side, o.price, o.remaining)}
+                if with_wall:                    # without it that side would pay nothing
+                    self.buffer_accrued += dt * (rate - sum(
+                        s.rate_s * estimate_share(ext_b, ext_o, {} if "bid" in with_wall else rb, {} if "ask" in with_wall else ra,
+                                                  s.target, s.df, sel.info.tick, s.max_spread).mean for s in sel.cand.slices))
             else:
                 rate = 0.0
             self.est_rates[slug] = rate
@@ -2874,13 +2999,20 @@ class PolymarketIMM:
                 "market_halts": {s: t for s, t in self.market_halt.items() if t > now},
                 "trouble": dict(self.trouble), "account": self.account, "programs_awaited": len(self._awaited),
                 "stream": self._stream_status(), "early": dict(self.early), "kept": self.kept,
-                "night": self.night,
+                "night": self.night, "buffers": self._buffer_status(),
                 "limits": {"budget": self.cfg.budget_at(self.night), "daily_loss": self.cfg.daily_loss,
                            "family_loss": self.cfg.family_loss, "group_caps": self.cfg.group_caps,
                            "rest_share": self.cfg.rest_share},
                 "use": {g: round(v, 2) for g, v in self.group_use.items() if v > 0.005},
                 "unwind_only": os.path.exists(os.path.join(self.dir, "UNWIND_ONLY")),
                 "halt_file": any(os.path.exists(os.path.join(d, "HALT")) for d in (self.cfg.status_root, self.dir))}
+
+    def _buffer_status(self) -> Optional[dict]:
+        rows = [o for o in self.orders.values() if is_buffer(o.side, o.price, o.remaining)]
+        return {"on": self.buffers_on, "usd": round(buffer_dollars([Quote(o.side, o.price, o.remaining) for o in rows]), 2),
+                "max_usd": self.cfg.buffer, "sides": len(rows), "markets": sorted({o.slug for o in rows}),
+                "picked": sum(sel.buffer for sel in self.selected.values()),
+                "est_today": round(self.buffer_accrued, 4)} if self.cfg.buffer else None
 
     def _stream_status(self) -> Optional[dict]:
         kalshi = self.fairs.stream
