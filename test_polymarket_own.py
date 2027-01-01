@@ -117,6 +117,13 @@ class TestClock(unittest.TestCase):
         self.assertTrue(self.own.aside(HORMUZ, datetime(2027, 1, 9, 0, 0, tzinfo=timezone.utc)))
         self.assertFalse(self.own.aside(HORMUZ, datetime(2027, 1, 8, 23, 59, tzinfo=timezone.utc)))
 
+    def test_a_market_added_on_jacks_word_leaves_a_week_before_its_day(self):
+        """Jack 2027-01-01: "Add DSA endorsed candidate". Its name has no date: the day is written in BY_WORD."""
+        dsa = "enwc-uspres-nom-dem-2028-dsa-dsaend"
+        self.assertEqual((po.family(dsa), po.day_of(dsa) == po.BY_WORD[dsa]), ("elections", True))
+        self.assertEqual([self.out(dsa, *at) for at in ((2027, 1, 1), (2027, 7, 25, 12), (2027, 7, 26), (2027, 8, 2))], [False, False, True, True])
+        self.assertEqual(self.out("enwc-uspres-nom-dem-2028-jonoss", 2027, 1, 1), True)          # any other name without a date stays out
+
     def test_home_values_leave_when_zillows_report_may_come(self):
         self.assertEqual([self.out(HOME, *at) for at in ((2026, 12, 20), (2027, 1, 4, 23, 59), (2027, 1, 5), (2027, 1, 16), (2027, 2, 1))], [False, False, True, True, True])
 
@@ -155,17 +162,19 @@ class TestClock(unittest.TestCase):
         self.assertFalse(self.out(HORMUZ, 2026, 12, 31, 4))
 
     def test_the_nights_of_kalshis_pilot(self):
-        for slug in (SEC, GPT, EPS, BOND):
+        for slug in (GPT, EPS, BOND):
             self.assertEqual([self.out(slug, *at) for at in ((2027, 1, 5, 23, 59), (2027, 1, 6, 0, 0), (2027, 1, 6, 6, 59), (2027, 1, 6, 7, 0))], [True, False, False, True], slug)
         self.assertIn("midnight to 7am", self.own.aside(EPS, et(2027, 1, 6, 12)))
         self.assertEqual([self.out(EPS, *at) for at in ((2027, 1, 31, 3), (2027, 2, 1, 0), (2027, 2, 1, 3))], [False, True, True])
         self.assertIn("pilot, which is over", self.own.aside(EPS, et(2027, 2, 1, 3)))
         self.assertIn("today", self.own.aside(EPS, et(2027, 2, 24, 3)))                       # the day itself comes first
 
-    def test_any_hour_where_kalshi_has_any_hour(self):
-        for slug, last in ((LIST28, (2027, 12, 30)), (RUBIO, (2027, 3, 30)), (SONG, (2027, 2, 13))):
-            self.assertEqual([self.out(slug, *last, h) for h in (3, 12, 23)], [False] * 3, slug)
-            self.assertTrue(self.out(slug, last[0], last[1], last[2] + 1), slug)
+    def test_what_one_person_settles_is_never_quoted(self):
+        """Jack 2027-01-01: "Don't quote single person markets eg "newsom will announce a presidential run""."""
+        for slug in (LIST28, RUBIO, SONG, "sbhscd-biggame-setlist-2027-02-14-x", SEC, STAFF):
+            self.assertEqual([self.own.aside(slug, et(2027, 1, 6, h)) for h in (3, 12, 23)], ["one person settles it"] * 3, slug)
+        for slug in (FILM, HORMUZ, "enwc-uspres-nom-dem-2028-dsa-dsaend"):
+            self.assertFalse(self.out(slug, 2026, 12, 30, 12), slug)
 
     def test_a_film_leaves_a_week_before_its_score_is_read(self):
         self.assertEqual([self.out(FILM, 2027, 1, d, 12) for d in (3, 4, 10)], [False, True, True])

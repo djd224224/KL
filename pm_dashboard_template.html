@@ -535,7 +535,7 @@ function renderRisk() {
   const today = (D.days.find((d) => d.d === D.today) || {}).fam || {};
   $("meters").innerHTML = !LIM.budget ? '<div class="muted">This run\'s status has no limits in it.</div>' :
     meter("Loss today", -num(B.day_pnl), LIM.daily_loss, money(B.day_pnl) + ' <span class="muted">' + (LIM.daily_loss ? "of " + fmtUSD(-LIM.daily_loss, { dp: 0 }) : "no daily stop") + "</span>") +
-    Object.keys(today).map((f) => meter("Loss today: " + esc(famName(f)), -num(today[f][1]), LIM.family_loss, money(today[f][1]) + ' <span class="muted">of ' + fmtUSD(-LIM.family_loss, { dp: 0 }) + "</span>")).join("") +
+    Object.keys(today).map((f) => meter("Loss today: " + esc(famName(f)), -num(today[f][1]), LIM.family_loss, money(today[f][1]) + ' <span class="muted">' + (LIM.family_loss ? "of " + fmtUSD(-LIM.family_loss, { dp: 0 }) : "no stop") + "</span>")).join("") +
     meter("Held and resting", num(USE.budget), LIM.budget, fmtUSD(USE.budget, { dp: 0 }) + ' <span class="muted">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>");
   const side = (r) => r.side === "bid" ? "bids" : r.side === "ask" ? "asks" : r.side || "both";
   table($("haltTable"), [{ k: "key", label: "What", sort: (r) => keyName(r.key), fmt: (r) => esc(keyName(r.key)) }, { k: "side", label: "Side", fmt: (r) => esc(side(r)) }, { k: "why", label: "Why" },
