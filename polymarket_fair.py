@@ -10,7 +10,8 @@ watching it, or where Kalshi's bot quotes without a fair too:
         that was wrong all along. Too slow for the quote loop: a child process writes it,
         `polymarket_fair.py ski`.
   twin  the same question listed on Kalshi: the middle of Kalshi's book, while that book is
-        tight and has size on both sides. Read on a thread: the order books of what the bot
+        tight and has size on both sides (a day's temperature: a wide one's too, `kalshi_mid`).
+        Read on a thread: the order books of what the bot
         quotes at every pass, the rest from Kalshi's market list every TWIN_S. Kalshi's stream
         never prices anything: a move there only brings the next pass forward
         (polymarket_feed.KalshiStream). Which markets are the same is written by hand below for the
@@ -83,9 +84,10 @@ LIST_LATE_S = 30.0       # Kalshi's market list is up to this far behind its ord
 TWIN_MAX_AGE_S = 5 * 60.0
 TWIN_MAX_SPREAD = 0.03   # Kalshi's book has to be this tight ...
 TWIN_MIN_SIZE = 10.0     # ... with this many contracts on each touch
+TEMP_MAX_SPREAD = 0.20   # a day's temperature goes by the middle of a book this wide too (`kalshi_mid`)
 LATELY_S = 30 * 60.0     # a ranking still goes by a fair that went missing this long ago at most ...
 CLOSURE_S = 135 * 60.0   # ... and, around Kalshi's weekly closure, by one from before it
-JUMP = 0.03              # a Kalshi middle that moved this far from one read to the next ...
+JUMP = 0.03              # a Kalshi middle that moved this far, and half its book's width, from one read to the next ...
 JUMP_S = 80.0            # ... or within this long, however many reads that is ...
 JUMP_PAUSE_S = 300.0     # ... leaves its event without a fair this long: news is still landing
 WEATHER_H = 7.0          # daily weather is priced from this long before its day: it pays for the last six
@@ -120,6 +122,7 @@ class Fair:
     max_bid: Optional[float] = None    # Kalshi sells the same thing here: never bid more
     min_ask: Optional[float] = None    # Kalshi buys it here: never ask less
     mids: tuple = ()     # the middles of `ticker`'s books, when p is off the line through them
+    width: float = 0.0   # Kalshi's ask less its bid, the widest of several
 
     def edge(self, side: str) -> float:
         """The furthest this side may sit, dollars."""
@@ -491,16 +494,27 @@ def _f(x) -> float:
         return 0.0
 
 
-def kalshi_mid(m: dict) -> Tuple[Optional[float], str]:
-    """(the middle of a Kalshi market's book, '') or (None, why it can't be used)."""
+def _quote(m: dict) -> Tuple[float, float]:
+    """A Kalshi market's bid and ask; 0 and 1 where there is none."""
+    return _f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars")) or 1.0
+
+
+def kalshi_mid(m: dict, wide: bool = False) -> Tuple[Optional[float], str]:
+    """(the middle of a Kalshi market's book, '') or (None, why it can't be used).
+    `wide`: a day's temperature. At every width up to TEMP_MAX_SPREAD the middle of its evening
+    book missed by less than the Kalshi weather bot's model did (May to November) and than NOAA's
+    blend (November and December, lows too), and no mix with either was reliably better. A range
+    nobody bids for, offered at a few cents, came true less than 1 time in 150."""
     if m.get("status") != "active":
         return None, f"Kalshi: {m.get('status')}"
-    bid, ask = _f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars"))
-    if not (0 < bid < ask < 1):
+    bid, ask = _quote(m)
+    both = 0 < bid and ask < 1
+    if bid >= ask or not (both or (wide and ask - bid <= TWIN_MAX_SPREAD + 1e-9)):
         return None, ONE_SIDED
-    if ask - bid > TWIN_MAX_SPREAD + 1e-9:
+    if ask - bid > (TEMP_MAX_SPREAD if wide else TWIN_MAX_SPREAD) + 1e-9:
         return None, WIDE
-    if min(_f(m.get("yes_bid_size_fp")), _f(m.get("yes_ask_size_fp"))) < TWIN_MIN_SIZE:
+    sizes = [_f(m.get(f"yes_{side}_size_fp")) for side, px in (("bid", bid), ("ask", ask)) if 0 < px < 1]
+    if min(sizes) < TWIN_MIN_SIZE:
         return None, THIN
     return (bid + ask) / 2, ""
 
@@ -542,33 +556,36 @@ def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
     return hits[0] if len(hits) == 1 else None
 
 
-def _twin_fair(slug: str, event: str, m: dict, now_ts: float) -> Tuple[Optional[Fair], str]:
+def _twin_fair(slug: str, event: str, m: dict, now_ts: float, wide: bool = False) -> Tuple[Optional[Fair], str]:
     """(the fair Kalshi's market `m` gives, '') or (None, why it gives none)."""
-    p, reason = kalshi_mid(m)
+    p, reason = kalshi_mid(m, wide and bool(_TEMP_RE.match(slug)))
     if p is None:
         return None, reason
+    bid, ask = _quote(m)
     return Fair(p, TWIN_BAND, "twin", event, now_ts, STATE_SLACK if family(slug) == "states" else 0.0,
-                m.get("ticker") or ""), ""
+                m.get("ticker") or "", width=round(ask - bid, 4)), ""
 
 
-def _curve_fair(slug: str, event: str, markets: List[dict], now_ts: float) -> Tuple[Optional[Fair], str]:
+def _curve_fair(slug: str, event: str, markets: List[dict], now_ts: float, wide: bool = False) -> Tuple[Optional[Fair], str]:
     """The fair of degrees Kalshi's event cuts elsewhere. The chance of "up to a degree" is known
     at Kalshi's strikes, the sum of the middles below; between two of them it is a straight line
     in normal scores, and beyond the last a normal tail. Twelve touches are seldom all 10 deep, so
-    `markets` come with those of the levels that are."""
+    `markets` come with those of the levels that are. `wide`: off books to TEMP_MAX_SPREAD too;
+    there the line missed by a third less than NOAA's blend did at the same degrees."""
     rows = sorted(((b, m) for m in markets if (b := _bucket(m))), key=lambda x: (x[0][0] is not None, x[0][0] or 0))
     tops = [b[1] - (i == 0) for i, (b, _) in enumerate(rows[:-1]) if b[1] is not None]
     if len(tops) < 2 or len(rows) != len(markets) or [b[0] for b, _ in rows] != [None] + [t + 1 for t in tops] \
             or rows[-1][0][1] is not None:
         return None, f"no match in {event}"      # not a whole event, each degree in it once
-    mids = []
+    mids, width = [], 0.0
     for _, m in rows:
-        bid, ask = _f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars")) or 1.0
+        bid, ask = _quote(m)
         if m.get("status") != "active":
             return None, f"Kalshi: {m.get('status')}"
-        if ask - bid > CURVE_MAX_SPREAD + 1e-9:
+        if ask - bid > (TEMP_MAX_SPREAD if wide else CURVE_MAX_SPREAD) + 1e-9:
             return None, "Kalshi: wide book in its event"
         mids.append((bid + ask) / 2)
+        width = max(width, ask - bid)
     if abs(sum(mids) - 1) > CURVE_SUM + 1e-9:
         return None, "Kalshi: its event does not add up"
     n, points, below = NormalDist(), [], 0.0
@@ -588,11 +605,12 @@ def _curve_fair(slug: str, event: str, markets: List[dict], now_ts: float) -> Tu
         return n.cdf(z0 + (z1 - z0) * (x - x0) / (x1 - x0))
     low, high = twin_of(slug).key                # "42 to 43" has 43 in it, "below 42" does not have 42
     p = (1.0 if high is None else up_to(high + 0.5 - (low is None))) - (0.0 if low is None else up_to(low - 0.5))
-    return Fair(p, TWIN_BAND, "twin", event, now_ts, ticker=",".join(m["ticker"] for _, m in rows), mids=tuple(mids)), ""
+    return Fair(p, TWIN_BAND, "twin", event, now_ts, ticker=",".join(m["ticker"] for _, m in rows), mids=tuple(mids),
+                width=round(width, 4)), ""
 
 
 def known_fairs(tickers: Dict[str, str], now_ts: float, get: Callable[[str, dict], dict], deeper: bool = True,
-                near: Optional[Dict[str, tuple]] = None) -> Tuple[Dict[str, Fair], Dict[str, str]]:
+                near: Optional[Dict[str, tuple]] = None, wide: bool = True) -> Tuple[Dict[str, Fair], Dict[str, str]]:
     """twin_fairs for markets whose Kalshi ticker is known (slug -> ticker), at the prices of
     their order books. The market list only says which are open: its prices were old in 4 to 5 of
     10 answers on busy markets, by 6 to 8 seconds as a rule and up to 24; the order books were
@@ -600,7 +618,7 @@ def known_fairs(tickers: Dict[str, str], now_ts: float, get: Callable[[str, dict
     leaves the slug in neither. A temperature is priced, like the line, from the best levels with
     TWIN_MIN_SIZE contracts (`deeper`): 48,841 evening books whose touch held less scored 0.986 of
     a calibrated price's expected miss that way, those with a full touch 0.962 (5/08-12/30).
-    `near` is filled with `_between` of the single books that give no fair."""
+    `wide`: it may be a wide book's (`kalshi_mid`). `near` is filled with `_between` of the single books that give no fair."""
     names, rows, books = sorted({t for some in tickers.values() for t in some.split(",")}), {}, {}
     for i in range(0, len(names), TICKERS_A_READ):
         some = names[i:i + TICKERS_A_READ]
@@ -618,8 +636,8 @@ def known_fairs(tickers: Dict[str, str], now_ts: float, get: Callable[[str, dict
         if all(t in rows for t in legs):
             least = TWIN_MIN_SIZE if len(legs) > 1 or (deeper and _TEMP_RE.match(slug)) else 0.0
             ms = [{**rows[t], **touch(*books[t], least)} for t in legs]
-            fair, reason = _curve_fair(slug, event_of(slug), ms, now_ts) if len(ms) > 1 \
-                else _twin_fair(slug, event_of(slug), ms[0], now_ts)
+            fair, reason = _curve_fair(slug, event_of(slug), ms, now_ts, wide) if len(ms) > 1 \
+                else _twin_fair(slug, event_of(slug), ms[0], now_ts, wide)
             if fair:
                 fairs[slug] = fair
             else:
@@ -630,10 +648,10 @@ def known_fairs(tickers: Dict[str, str], now_ts: float, get: Callable[[str, dict
 
 
 def twin_fairs(titles: Dict[str, str], now_ts: float, get: Callable[[str, dict], dict], deeper: bool = True,
-               near: Optional[Dict[str, tuple]] = None) -> Tuple[Dict[str, Fair], Dict[str, str]]:
+               near: Optional[Dict[str, tuple]] = None, wide: bool = True) -> Tuple[Dict[str, Fair], Dict[str, str]]:
     """(slug -> Fair, slug -> why there is none), one read per Kalshi event, per series in
     _BY_SERIES, or per TICKERS_A_READ of the pairs (1,000 markets in 120 events), and the order
-    books of the events that need a line and of temperatures with a thin touch. A slug whose read
+    books of the events that need a line and of temperatures whose touch is no fair. A slug whose read
     failed is in neither, so its last fair lives on until it is too old."""
     reads: Dict[Tuple[str, str], List[Tuple[str, Twin]]] = {}
     twins = {slug: twin_of(slug) for slug in titles}
@@ -662,13 +680,13 @@ def twin_fairs(titles: Dict[str, str], now_ts: float, get: Callable[[str, dict],
             fair, reason = _twin_fair(slug, event_of(slug), m, now_ts) if m else (None, NO_MATCH + tw.event)
             if fair:
                 fairs[slug] = fair
-            elif deeper and reason == THIN and _TEMP_RE.match(slug):
+            elif _TEMP_RE.match(slug) and ((deeper and reason == THIN) or (wide and reason in (ONE_SIDED, WIDE))):
                 in_books[slug] = m["ticker"]
             else:
                 why[slug] = reason
                 if near is not None and reason in (ONE_SIDED, WIDE, THIN):
                     near[slug] = _between(m)
-    more, no = known_fairs(in_books, now_ts, get, deeper) if in_books else ({}, {})
+    more, no = known_fairs(in_books, now_ts, get, deeper, wide=wide) if in_books else ({}, {})
     return {**fairs, **more}, {**why, **no}
 
 
@@ -869,7 +887,7 @@ class FairBook:
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
-                 awards_off_file: str = "", calm_off_file: str = ""):
+                 awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -879,6 +897,7 @@ class FairBook:
         self.kalshi_off_file = kalshi_off_file         # ... and this one: no kind that is in only because Kalshi's bot quotes it
         self.awards_off_file = awards_off_file         # ... and this one: an award only where Kalshi's book is a fair
         self.calm_off_file = calm_off_file             # ... and this one: a price that stood still is not taken as it is
+        self.wide_off_file = wide_off_file             # ... and this one: no temperature off a wide Kalshi book
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -902,7 +921,7 @@ class FairBook:
         self._ticker: Dict[str, str] = {}                     # slug -> Kalshi's market, from the last full read
         self._quoted_at = 0.0    # the last read at a pass, and how many passes went on without theirs
         self._late = 0
-        self._mids: Dict[str, List[Tuple[float, float]]] = {}      # slug -> Kalshi's last middles, and when
+        self._mids: Dict[str, List[Tuple[float, float, float]]] = {}      # slug -> Kalshi's last middles, when, and its book's width
         self._jump: Dict[str, float] = {}                     # Kalshi event -> without a fair until
         self._limits: Dict[str, Tuple[float, tuple]] = {}     # slug -> (when, snow_limits or snow_day_limits row)
         self._limits_at = 0.0
@@ -935,6 +954,7 @@ class FairBook:
         self.kalshi_off = bool(kalshi_off_file) and os.path.exists(kalshi_off_file)
         self.awards_off = bool(awards_off_file) and os.path.exists(awards_off_file)
         self.calm_off = bool(calm_off_file) and os.path.exists(calm_off_file)
+        self.wide_off = bool(wide_off_file) and os.path.exists(wide_off_file)
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -971,7 +991,8 @@ class FairBook:
             now, titles, near = time.time(), self.titles, {}
             leagues = self._leagues()
             out = {x for x in leagues if self.games.out(x, now)}
-            fairs, why = twin_fairs({s: titles[s] for s in self._to_read(titles)}, now, self._get(), not self.deeper_off, near)
+            fairs, why = twin_fairs({s: titles[s] for s in self._to_read(titles)}, now, self._get(), not self.deeper_off, near,
+                                    not self.wide_off)
             self._ticker.update({s: t for s, t in [*((s, f.ticker) for s, f in fairs.items()), *((s, x[2]) for s, x in near.items())] if t})
             self._take(fairs, why, now, near, full=True)
             self.changes += bool(self._unread & leagues - out)        # a league is back and has prices: rank again
@@ -981,7 +1002,8 @@ class FairBook:
     def refresh_quoted(self, slugs) -> None:
         """The markets we quote alone, a list and their order books."""
         now, near = time.time(), {}
-        fairs, why = known_fairs({s: self._ticker[s] for s in slugs if s in self._ticker}, now, self._get(), not self.deeper_off, near)
+        fairs, why = known_fairs({s: self._ticker[s] for s in slugs if s in self._ticker}, now, self._get(), not self.deeper_off, near,
+                                 not self.wide_off)
         self._take(fairs, why, now, near)
         if fairs or why:
             self._quoted_at = now
@@ -1005,17 +1027,19 @@ class FairBook:
 
     def _price(self, fairs: Dict[str, Fair], why: Dict[str, str], now: float) -> None:
         """A read's fairs in, those it has a reason against out. Reads come 5 to 80 seconds
-        apart, so a middle is held against every one of the last JUMP_S, not the last alone."""
+        apart, so a middle is held against every one of the last JUMP_S, not the last alone. One
+        that never left a wide book's bid and ask is no news."""
         for slug, f in fairs.items():
             old = self._mids.get(slug, [])
             old = [x for x in old[:-1] if now - x[1] <= JUMP_S] + [x for x in old[-1:] if now - x[1] <= TWIN_MAX_AGE_S]
-            p = max((x[0] for x in old), key=lambda x: abs(f.p - x), default=f.p)
-            if abs(f.p - p) >= JUMP - 1e-9:
+            p = max((x[0] for x in old if abs(f.p - x[0]) >= max(JUMP, x[2] / 2, f.width / 2) - 1e-9),
+                    key=lambda x: abs(f.p - x), default=None)
+            if p is not None:
                 self._jump[f.event] = now + JUMP_PAUSE_S
                 self.log(f"JUMP {slug if f.mids else f.ticker or slug}: Kalshi's middle {p:.3f} -> {f.p:.3f}; "
                          f"{f.event} has no fair for {JUMP_PAUSE_S / 60:.0f} min")
                 old = []                         # one move, one pause
-            self._mids[slug] = old + [(f.p, now)]
+            self._mids[slug] = old + [(f.p, now, f.width)]
         self._twin = {**{s: f for s, f in self._twin.items() if s not in why}, **fairs}
         self._had = {**{s: f for s, f in self._had.items() if now - f.ts <= LATELY_S + CLOSURE_S}, **fairs}
 
@@ -1102,7 +1126,8 @@ class FairBook:
                                  ("book_off", self.book_off_file, "markets on Polymarket's own price are"),
                                  ("kalshi_off", self.kalshi_off_file, "kinds quoted because Kalshi's bot does are"),
                                  ("awards_off", self.awards_off_file, "awards on Polymarket's own price are"),
-                                 ("calm_off", self.calm_off_file, "taking a price that has stood still is")):
+                                 ("calm_off", self.calm_off_file, "taking a price that has stood still is"),
+                                 ("wide_off", self.wide_off_file, "temperatures off a wide Kalshi book are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
@@ -1288,7 +1313,7 @@ class FairBook:
     def load(self, was: dict) -> None:
         """The last run's `dump`. Its times came with it, so everything ages as it would have."""
         twin, had = ({s: Fair(**{**f, "mids": tuple(f.get("mids") or ())}) for s, f in was.get(k, {}).items()} for k in ("twin", "had"))
-        mids = {s: [(float(p), float(t)) for p, t in rows] for s, rows in was["mids"].items()}
+        mids = {s: [(float(p), float(t), float(w[0]) if w else 0.0) for p, t, *w in rows] for s, rows in was["mids"].items()}
         limits = {s: (float(t), tuple(row)) for s, (t, row) in was["limits"].items()}
         own = po.OwnBook()
         own.load(was.get("own") or {})

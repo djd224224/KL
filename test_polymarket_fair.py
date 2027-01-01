@@ -230,6 +230,16 @@ class TestTwins(unittest.TestCase):
             self.assertIsNone(p)
             self.assertIn(why, reason)
 
+    def test_a_temperatures_book_may_be_wide_or_have_no_bid(self):
+        for bid, ask, p in ((0.16, 0.22, 0.19), (0.30, 0.50, 0.40), (0, 0.01, 0.005), (0, 0.03, 0.015), (0.98, 1, 0.99), (0.98, 0, 0.99),
+                            (0.40, 0.42, 0.41)):
+            self.assertAlmostEqual(pf.kalshi_mid(kalshi("A", bid, ask), True)[0], p)
+        for m, why in [(kalshi("A", 0.30, 0.51), "wide"), (kalshi("A", 0, 0.04), "one-sided"), (kalshi("A", 0.96, 1), "one-sided"),
+                       (kalshi("A", 0, 1), "one-sided"), (kalshi("A", 0, 0), "one-sided"), (kalshi("A", 0.3, 0.3), "one-sided"),
+                       (kalshi("A", 0.40, 0.46, size=3), "thin"), (kalshi("A", 0, 0.01, size=3), "thin"),
+                       (kalshi("A", 0.40, 0.46, status="closed"), "closed")]:
+            self.assertEqual((pf.kalshi_mid(m, True)[0], why in pf.kalshi_mid(m, True)[1]), (None, True), m)
+
     def test_two_matches_are_no_match(self):
         tw = pf.Twin("KXPRESNOMR-28", "name", None)
         trump = kalshi("KXPRESNOMR-28-DJT", 0.05, 0.06, yes_sub_title="Donald J. Trump")
@@ -423,6 +433,13 @@ class TestCurve(unittest.TestCase):
     def test_when_there_is_no_line(self):
         wide, off, shut = highs(), highs(), highs()
         wide[3]["yes_ask_dollars"] = str(float(wide[3]["yes_bid_dollars"]) + 0.06)
+        self.assertEqual(pf._curve_fair(OVER[3], "E", wide, 5.0, True)[0].width, 0.06)        # a temperature's may be, to 20
+        for m in (wide[3], wide[2]):
+            m["yes_ask_dollars"] = str(float(m["yes_bid_dollars"]) + 0.19)
+        self.assertEqual({pf._curve_fair(s, "E", wide, 5.0, True)[1] for s in OVER}, {"Kalshi: its event does not add up"})
+        for m in (wide[3], wide[2]):
+            m["yes_bid_dollars"] = str(float(m["yes_ask_dollars"]) - 0.21)
+        self.assertEqual(pf._curve_fair(OVER[3], "E", wide, 5.0, True)[1], "Kalshi: wide book in its event")
         for m in off:
             m["yes_bid_dollars"], m["yes_ask_dollars"] = (str(float(m[k]) + 0.02) for k in ("yes_bid_dollars", "yes_ask_dollars"))
         shut[0]["status"] = "closed"
@@ -471,13 +488,16 @@ class TestCurve(unittest.TestCase):
         bid, ask = (float(rows[1][k]) for k in ("yes_bid_dollars", "yes_ask_dollars"))
         self.assertEqual(rows[1]["ticker"], "KXHIGHNY-26DEC31-B42.5")
         rows[1]["yes_bid_size_fp"] = "9"                        # its bid; the ask holds 500
-        for below, p, no in ((0.01, (bid - 0.01 + ask) / 2, None), (0.02, None, "Kalshi: wide book")):
+        for below, p, no in ((0.01, (bid - 0.01 + ask) / 2, None), (0.03, (bid - 0.03 + ask) / 2, None)):
             get, asked = self.answers(rows, {rows[1]["ticker"]: [[f"{bid - below:.4f}", "10.00"]]})
             fairs, why = pf.twin_fairs({NYC: ""}, 5.0, get)
             self.assertEqual([f for f, _ in asked], ["markets", "markets", "orderbooks"])
             self.assertEqual((why.get(NYC), NYC in fairs), (no, p is not None))
             again, _ = pf.known_fairs({NYC: rows[1]["ticker"]}, 5.0, get)                 # what a pass reads
             self.assertEqual(again, fairs)
+            if below == 0.03:                                   # and that is a wide book, which has its own switch
+                self.assertEqual(pf.twin_fairs({NYC: ""}, 5.0, get, wide=False), ({}, {NYC: pf.WIDE}))
+                self.assertEqual(pf.known_fairs({NYC: rows[1]["ticker"]}, 5.0, get, wide=False), ({}, {NYC: pf.WIDE}))
             if p:
                 self.assertAlmostEqual(fairs[NYC].p, p)
                 self.assertEqual((fairs[NYC].ticker, fairs[NYC].mids, fairs[NYC].band), (rows[1]["ticker"], (), pf.TWIN_BAND))
@@ -485,6 +505,23 @@ class TestCurve(unittest.TestCase):
             self.assertEqual(pf.twin_fairs({NYC: ""}, 5.0, get, False), ({}, {NYC: pf.THIN}))
             self.assertEqual(len(asked), 1)
             self.assertEqual(pf.known_fairs({NYC: rows[1]["ticker"]}, 5.0, get, False), ({}, {NYC: pf.THIN}))
+
+    def test_a_temperature_in_a_wide_or_one_sided_book(self):
+        rows = highs()
+        out = NYC.replace("gte42lt43f", "gte50f")               # Kalshi sells it at 1c and nobody bids
+        rows[1].update(yes_bid_dollars="0.0900", yes_ask_dollars="0.1500")
+        rows[5].update(yes_bid_dollars="0.0000", yes_ask_dollars="0.0100")
+        get, asked = self.answers(rows)
+        fairs, why = pf.twin_fairs({NYC: "", out: ""}, 5.0, get)
+        self.assertEqual(([f for f, _ in asked], why), (["markets", "markets", "orderbooks"], {}))
+        self.assertEqual([(round(fairs[s].p, 4), fairs[s].width, fairs[s].band) for s in (NYC, out)],
+                         [(0.12, 0.06, pf.TWIN_BAND), (0.005, 0.01, pf.TWIN_BAND)])
+        self.assertEqual(pf.known_fairs({s: f.ticker for s, f in fairs.items()}, 5.0, get)[0], fairs)
+        asked.clear()
+        self.assertEqual(pf.twin_fairs({NYC: "", out: ""}, 5.0, get, wide=False), ({}, {NYC: pf.WIDE, out: pf.ONE_SIDED}))
+        self.assertEqual(len(asked), 1)
+        wet = kalshi("KXRAIN-26DEC31-SEA", 0.40, 0.46)          # rain as before
+        self.assertEqual(pf.twin_fairs({RAIN: ""}, 5.0, self.answers([wet])[0]), ({}, {RAIN: pf.WIDE}))
 
     def test_a_full_touch_is_the_price_as_before_and_rain_stays_at_the_touch(self):
         get, asked = self.answers(highs())
@@ -722,7 +759,7 @@ class TestEachPass(_Book):
         self.book._twin_at -= pf.TWIN_S
         self.tick(self.DEM)                                     # and is read in full right after
         self.assertEqual(self.prices(), [0.565, 0.445])
-        self.assertEqual([round(p, 4) for p, _ in self.book._mids[self.DEM]], [0.555, 0.565])
+        self.assertEqual([round(p, 4) for p, _, _ in self.book._mids[self.DEM]], [0.555, 0.565])
         now.update(yes_bid_dollars="0.50", yes_ask_dollars="0.60")
         self.book._twin_at -= pf.TWIN_S
         self.tick(self.DEM)
@@ -903,7 +940,7 @@ class TestFairBook(_Book):
         self.book.refresh_twins()
         self.markets[:] = [kalshi("KXPRESPARTY-2028-D", 0.57, 0.58)]
         self.book.refresh_twins()
-        self.book._mids[dem] = [(0.30, self.book._mids[dem][-1][1] - pf.TWIN_MAX_AGE_S - 1)]
+        self.book._mids[dem] = [(0.30, self.book._mids[dem][-1][1] - pf.TWIN_MAX_AGE_S - 1, 0.01)]
         self.book.refresh_twins()
         self.assertEqual(self.book._jump, {})
 
@@ -912,8 +949,8 @@ class TestFairBook(_Book):
 
         def jumps(*reads):
             self.book._mids, self.book._jump, self.logs[:] = {}, {}, []
-            for t, p in reads:
-                self.book._take({slug: pf.Fair(p, 0.03, "twin", "E", t, 0.0, "T")}, {}, t, {})
+            for t, p, *width in reads:
+                self.book._take({slug: pf.Fair(p, 0.03, "twin", "E", t, 0.0, "T", width=sum(width))}, {}, t, {})
             return len(self.logs), self.book._jump.get("E")
         self.assertEqual(jumps((1000, 0.50), (1020, 0.51), (1040, 0.52), (1060, 0.53)), (1, 1060 + pf.JUMP_PAUSE_S))
         self.assertEqual(jumps((1000, 0.50), (1020, 0.52), (1040, 0.51), (1060, 0.52)), (0, None))
@@ -924,6 +961,10 @@ class TestFairBook(_Book):
         # where it lands is the new start: one pause, one line
         self.assertEqual(jumps((1000, 0.50), (1020, 0.54), (1040, 0.54), (1060, 0.55)), (1, 1020 + pf.JUMP_PAUSE_S))
         self.assertEqual(jumps((1000, 0.50), (1020, 0.54), (1040, 0.51)), (2, 1040 + pf.JUMP_PAUSE_S))
+        # 41/50, then 49/50: still inside the book there was, also two reads on; 51/52 is not
+        self.assertEqual(jumps((1000, 0.455, 0.09), (1020, 0.495, 0.01), (1040, 0.495, 0.01)), (0, None))
+        self.assertEqual(jumps((1000, 0.455, 0.09), (1020, 0.515, 0.01)), (1, 1020 + pf.JUMP_PAUSE_S))
+        self.assertEqual(jumps((1000, 0.495, 0.01), (1020, 0.455, 0.09), (1040, 0.44, 0.02)), (1, 1040 + pf.JUMP_PAUSE_S))
 
     def test_a_stop_takes_the_fair_away(self):
         class Stops:
@@ -1485,8 +1526,8 @@ class TestOurModels(_Book):
     """Daily weather Kalshi lists no same bet on: the line through its event, and NOAA's child."""
     def setUp(self):
         super().setUp()
-        self.off, self.no_weather, self.no_deeper = (os.path.join(self.root, f) for f in (
-            "weather_models_off.txt", "weather_off.txt", "weather_deeper_off.txt"))
+        self.off, self.no_weather, self.no_deeper, self.no_wide = (os.path.join(self.root, f) for f in (
+            "weather_models_off.txt", "weather_off.txt", "weather_deeper_off.txt", "weather_wide_off.txt"))
         self.markets = highs()
 
         def get(path, params):
@@ -1503,7 +1544,8 @@ class TestOurModels(_Book):
 
     def new(self):
         return pf.FairBook(self.root, self.logs.append, kalshi=self.get, spawn=self.spawn,
-                           weather_off_file=self.no_weather, models_off_file=self.off, deeper_off_file=self.no_deeper)
+                           weather_off_file=self.no_weather, models_off_file=self.off, deeper_off_file=self.no_deeper,
+                           wide_off_file=self.no_wide)
 
     def write(self, ps, age_s=0.0, out=None):
         ts = datetime.now(timezone.utc) - timedelta(seconds=age_s)
@@ -1523,7 +1565,10 @@ class TestOurModels(_Book):
         self.assertLess(self.book.get(OVER[1]).p, was.p - 0.01)
         again = self.new()
         again.load(json.loads(json.dumps(self.book.dump())))
-        self.assertEqual((again._twin, again._ticker), (self.book._twin, self.book._ticker))
+        self.assertEqual((again._twin, again._ticker, again._mids), (self.book._twin, self.book._ticker, self.book._mids))
+        before = {**self.book.dump(), "mids": {NYC: [[0.12, 1000.0]]}}                    # as the version before wrote them
+        again.load(json.loads(json.dumps(before)))
+        self.assertEqual(again._mids, {NYC: [(0.12, 1000.0, 0.0)]})
 
     def test_the_stream_watches_all_six(self):
         class Stream:
@@ -1591,6 +1636,23 @@ class TestOurModels(_Book):
         self.book.tick()
         self.book.tick(dict, [NYC])
         self.assertTrue(self.book.get(NYC))
+
+    def test_the_switch_for_a_wide_book(self):
+        for i in (1, 2):
+            self.markets[i]["yes_ask_dollars"] = f"{float(self.markets[i]['yes_bid_dollars']) + 0.06:.4f}"
+        self.book.set_markets({NYC: "", OVER[1]: ""})
+        self.book.refresh_twins()
+        self.assertEqual([self.book.get(s).width for s in (NYC, OVER[1])], [0.06, 0.06])
+        open(self.no_wide, "w").close()
+        self.assertTrue(self.new().wide_off)
+        self.book.tick(dict, [NYC, OVER[1]])
+        self.assertEqual(self.logs[-1], "temperatures off a wide Kalshi book are switched off")
+        self.book.tick(dict, [NYC, OVER[1]])
+        self.assertEqual([self.book.why(s) for s in (NYC, OVER[1])], [pf.WIDE, "Kalshi: wide book in its event"])
+        os.remove(self.no_wide)
+        self.book.tick()
+        self.book.tick(dict, [NYC, OVER[1]])
+        self.assertTrue(self.book.get(NYC) and self.book.get(OVER[1]))
 
     def test_its_child_runs_in_the_hours_it_prices_something(self):
         self.book.set_markets(dict.fromkeys((OVER[1], NYC, GUST, SNOW), ""))

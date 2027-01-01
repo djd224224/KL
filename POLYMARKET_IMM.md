@@ -165,6 +165,16 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
     | a thin one, read deeper | 48,841 | 0.986 (0.000 to 0.048 more, by day) | 1.2c away, over 3c in 7.7% |
 
     Levels of 5, 20 or 50 contracts scored the same (0.985 to 0.990), and so did 15 other cities (0.943 against 0.951). The lows have 40 evenings of last summer in other cities (108 books, 0.825 against 0.827), so theirs is a thin check. Rain has no such archive and stays at the best price. **To turn it off:** an empty file `weather_deeper_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
+  - *A temperature in a wide or one-sided Kalshi book* (Jack 2026-12-31: "we should have a temperature fair just like how kalshi weather bot has one, so the 24 wouldn't stay out") has a fair too: Kalshi's middle, up to 20c between its bid and ask, and where one side is missing, if the other is within 3c of the end (a range sold at 1c that nobody bids on is worth 0.5c). The Kalshi weather bot's own model was tried for the job, and lost to that middle at nearly every width. The nine cities' highs of May to November on 1,516 evenings, mean squared miss x 10,000 a market (less is better):
+
+    | Kalshi's book | Markets | Kalshi's middle | The weather bot's model | That model held inside Kalshi's bid and ask |
+    |---|---|---|---|---|
+    | 4 to 5c wide | 1,127 | 1,645 | 1,796 | 1,647 |
+    | 6 to 8c | 521 | 1,822 | 1,844 | 1,809 (too close to call) |
+    | 9 to 12c | 110 | 1,783 | 1,887 | 1,801 |
+    | 13 to 20c | 25 | 1,818 | 2,072 | 1,843 |
+
+    NOAA's blend did worse still on 527 events of November and December, the lows among them (4 to 5c: 2,196 against 1,495). A middle that only moves inside the book it came from is no jump. Rain stays at 3c. **To turn it off:** an empty file `weather_wide_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
   - *What Kalshi has no same bet for* (Jack 2026-12-30: "Build fairs for all of them") has a fair of our own. Each was scored on days it had not seen, by its mean squared miss x 10,000 a market (less is better):
 
     | | Fair | Its score | To compare |
@@ -175,7 +185,7 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
     | Des Moines's high | the same | 1,317 to 1,350 (270 days) | 2,092; on Kalshi's cities a model like it scored 1,206 and Kalshi's books 944 |
 
     Des Moines is the weakest: ranges it called under 5% came true 9% of the time.
-  - *The line* needs all six books of the event 5c wide or less, levels under 10 contracts not counted, and middles that add up to 1 give or take 0.10. From 6c on it did worse than Kalshi's own prices. It is read with the order books of all six at every pass, and Kalshi's stream watches all six.
+  - *The line* needs all six books of the event 20c wide or less (5c with `weather_wide_off.txt`), levels under 10 contracts not counted, and middles that add up to 1 give or take 0.10. Where a book is over 5c it scored 1,000 to 1,016, and NOAA's blend 1,447 to 1,471 on the same ranges. It is read with the order books of all six at every pass, and Kalshi's stream watches all six.
   - *NOAA's child* (`polymarket_fair.py noaa`) runs every 20 minutes in the hours something pays, reads the newest run (40 to 80 minutes old when it is posted) at a few kB a station, and takes seconds. A fair older than 50 minutes is no fair, and a run older than 6 hours is no source. A snow bid never goes over what Kalshi sells a trace of snow for at that airport. Its files in the run's `fair\` folder: `noaa_in.json`, `noaa.json`, `noaa_places.json` (where each station stood in the file), `noaa.log`.
   - **To turn these four off** and keep the bets Kalshi lists too: an empty file `weather_models_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
   - *Left out:* rain in a city without a Kalshi market, rain and snow over more than one day, and airports without a model.

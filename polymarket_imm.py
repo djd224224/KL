@@ -1157,6 +1157,7 @@ class PolymarketIMM:
             weather_off_file=os.path.join(cfg.status_root, cfg.name, "weather_off.txt"),
             models_off_file=os.path.join(cfg.status_root, cfg.name, "weather_models_off.txt"),
             deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt"),
+            wide_off_file=os.path.join(cfg.status_root, cfg.name, "weather_wide_off.txt"),
             book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
             kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt"),
             awards_off_file=os.path.join(cfg.status_root, cfg.name, "awards_own_off.txt"),
