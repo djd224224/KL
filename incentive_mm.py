@@ -2649,6 +2649,9 @@ def hour_size_mult(series: str, now_utc: datetime) -> float:
         return 1.0
     if globals().get("home_x1", lambda s, t: False)(series, now_utc.timestamp()):
         return 1.0
+    # the NEAR yearlies at their flat 200 (NEAR_YEARLY_CT, 2027-01-01)
+    if globals().get("NEAR_YEARLY_CT", 0) > 0 and series in globals()["NEAR_YEARLY_SERIES"]:
+        return 1.0
     # a named event in its weekday 1x hours (NAMED_EVENT_DAY_SIZE, 2026-11-30)
     if globals().get("named_event_day_mult", lambda s, n=None: None)(series, now_utc) is not None:
         return 1.0
@@ -19003,7 +19006,10 @@ def politics_window_start(event_ticker: str, td: datetime,
 # holds ~17% of the scored book, so x1.5 size is ~x1.39 reward on the
 # modelled share. Safe-join placement and the 07:30 ET event-day cutoff are
 # unchanged. IMM_RATES_SIZE_MULT=1.0 reverts (env => task-level restart).
-RATES_SIZE_MULT = _env_float("IMM_RATES_SIZE_MULT", 1.5)
+# x3 SINCE 2027-01-01 (Jack: "2x the base price of power, oil, treasury"): the
+# x1.5 doubled, 20 -> 60 at the launcher geometry, caps 450 a market (600 on a
+# Saturday) / 3,000 net an event. IMM_RATES_SIZE_MULT=1.5 puts the old size back.
+RATES_SIZE_MULT = _env_float("IMM_RATES_SIZE_MULT", 3.0)
 for _s in os.environ.get("IMM_RATES_SERIES", _DEFAULT_RATES_SERIES).split(","):
     if _s.strip():
         SERIES_OVERRIDES[_s.strip()] = SeriesOverride(
@@ -22925,7 +22931,8 @@ _CONFIG_CODE_KNOBS = (
     "ERCOT_FAIR_MAX_POSITION", "ERCOT_FAIR_STOP_HOUR_CT",
     # monthly power prices (2027-01-01); model knobs in power_fair.py
     "POWER_FAIR_ENABLE", "POWER_FAIR_TOL_CENTS", "POWER_FAIR_TTL_MIN", "POWER_FAIR_CAP",
-    "POWER_FAIR_MAX_POSITION", "POWER_FAIR_STOP_DAYS", "POWER_FAIR_PJM_STOP_DAYS",
+    "POWER_FAIR_MAX_POSITION", "POWER_FAIR_SIZE_MULT", "HIT_MONTHLY_SIZE_MULT",
+    "NEAR_YEARLY_CT", "POWER_FAIR_STOP_DAYS", "POWER_FAIR_PJM_STOP_DAYS",
     # the hurricane base rates (2027-01-01); the rates are hurricane_fair.py's
     "HURRICANE_FAIR_ENABLE", "HURRICANE_FAIR_LEAD",
     # the Rotten Tomatoes gate (2026-10-12); model knobs in rt_fair.py
@@ -29120,8 +29127,12 @@ def ercot_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # Seven strikes, $203 a day a series. power_fair.py holds the model, its
 # sources and its score, and writes POWER_FAIR_FILE from the bot's own thread
 # "power-fair". It is a BAND, not a price (the market forecasts ERCOT and PJM
-# better than it does): the fair-file contract at POWER_FAIR_TOL_CENTS, x1,
-# POWER_FAIR_MAX_POSITION a market, no lead (NEW_FAMILY_PATHS). Two thirds of
+# better than it does): the fair-file contract at POWER_FAIR_TOL_CENTS,
+# POWER_FAIR_SIZE_MULT on the family wire (x2 the same day, Jack: "2x the base
+# price of power, oil, treasury": 20 -> 40, caps 300 a market, 400 on a Saturday,
+# 2,000 net an event), no lead (NEW_FAMILY_PATHS). IMM_POWER_FAIR_SIZE_MULT=1
+# puts the base back; a POWER_FAIR_MAX_POSITION above 0 is a flat cap a market
+# instead, at x1 (the 150 it shipped with). Two thirds of
 # a month's answer is known by its 20th and the whole of it by its last day,
 # so each series is out POWER_FAIR_STOP_DAYS before its close, and PJM, whose
 # month-to-date we cannot read, POWER_FAIR_PJM_STOP_DAYS before. The makers'
@@ -29136,7 +29147,8 @@ POWER_FAIR_TOL_CENTS = _env_int("IMM_POWER_FAIR_TOL_CENTS", 12)
 POWER_FAIR_TTL_MIN = _env_int("IMM_POWER_FAIR_TTL_MIN", 120)
 POWER_FAIR_REFRESH_SECS = _env_int("IMM_POWER_FAIR_REFRESH_SECS", 900)
 POWER_FAIR_CAP = os.environ.get("IMM_POWER_FAIR_CAP", "1") == "1"
-POWER_FAIR_MAX_POSITION = _env_float("IMM_POWER_FAIR_MAX_POSITION", 150)
+POWER_FAIR_SIZE_MULT = _env_float("IMM_POWER_FAIR_SIZE_MULT", 2.0)
+POWER_FAIR_MAX_POSITION = _env_float("IMM_POWER_FAIR_MAX_POSITION", 0)
 POWER_FAIR_STOP_DAYS = _env_float("IMM_POWER_FAIR_STOP_DAYS", 3.0)
 POWER_FAIR_PJM_STOP_DAYS = _env_float("IMM_POWER_FAIR_PJM_STOP_DAYS", 7.0)
 POWER_FAIR_FILE = os.environ.get(
@@ -29146,7 +29158,8 @@ _power_fair_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
 if POWER_FAIR_ENABLE:
     for _s in sorted(POWER_FAIR_SERIES):
         SERIES_OVERRIDES[_s] = replace(
-            SERIES_OVERRIDES.get(_s) or SeriesOverride(), max_position=POWER_FAIR_MAX_POSITION)
+            SERIES_OVERRIDES.get(_s) or SeriesOverride(), size_mult=POWER_FAIR_SIZE_MULT,
+            max_position=POWER_FAIR_MAX_POSITION if POWER_FAIR_MAX_POSITION > 0 else None)
         register_close_cutoff_days(
             POWER_FAIR_PJM_STOP_DAYS if _s in POWER_FAIR_PJM_SERIES else POWER_FAIR_STOP_DAYS, _s)
 
@@ -31100,6 +31113,20 @@ def crypto_open_series(series: str) -> bool:
             and not any(series.startswith(p) for p in SERIES_BLOCKLIST_PREFIXES))
 
 
+# THE NEAR YEARLIES AT 200 (Jack 2027-01-01: "200 on crypto"): KXNEARMAXY / KXNEARMINY are the
+# crypto one-touch markets no fleet bot trades. One order of NEAR_YEARLY_CT a side, x1 at every hour
+# (hour_size_mult), and the same number the most a market may hold, so a side rests more only to
+# close a position; the price band, event cap, fair and gates are as they were. The fleets' own 200 is PROGRAM_SIDE_CONTRACTS
+# in crypto_touch_mm / crypto_annual_mm. IMM_NEAR_YEARLY_CT=0 = the base ladder.
+NEAR_YEARLY_SERIES = frozenset(("KXNEARMAXY", "KXNEARMINY"))
+NEAR_YEARLY_CT = max(0, _env_int("IMM_NEAR_YEARLY_CT", 200))
+if NEAR_YEARLY_CT > 0:
+    for _s in sorted(NEAR_YEARLY_SERIES):
+        SERIES_OVERRIDES[_s] = replace(
+            SERIES_OVERRIDES.get(_s) or SeriesOverride(),
+            levels=[(0, NEAR_YEARLY_CT)], max_position=float(NEAR_YEARLY_CT))
+
+
 def _crypto_open_enroll(series_set) -> List[str]:
     """Merge Crypto-category series in; returns the family members new to it.
     Members take the family's overrides (a hand-tuned one wins)."""
@@ -32424,12 +32451,15 @@ def index_touch_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 # A new series joins on its name (KX...HIT) once hit_fair reads a market of it (a feed it
 # knows, either shape): HIT_FAMILY_SERIES. Each family series takes the 1-99c band (the
 # gate owns the prices) and its cutoff HIT_CUTOFF_FROM_CLOSE_MIN before its close (the
-# touch tickers carry their listing date, not their deadline). Normal sizes, the normal caps.
+# touch tickers carry their listing date, not their deadline). Normal sizes, the normal caps --
+# x HIT_MONTHLY_SIZE_MULT on the five oil monthlies, caps with them (Jack 2027-01-01: "2x the base
+# price of power, oil, treasury"; IMM_HIT_MONTHLY_SIZE_MULT=1 = the base).
 # Off: IMM_HIT_FAMILY=0 (env = task restart).
 HIT_FAMILY = os.environ.get("IMM_HIT_FAMILY", "1") == "1"
 HIT_MONTHLY = os.environ.get("IMM_HIT_MONTHLY", "1") == "1"
 HIT_MONTHLY_SERIES = frozenset(("KXWTIHIGHM", "KXWTILOWM", "KXBRENTHIGHM", "KXBRENTLOWM",
                                 "KXBRENTMON"))        # hit_fair.MONTHLY_SERIES
+HIT_MONTHLY_SIZE_MULT = _env_float("IMM_HIT_MONTHLY_SIZE_MULT", 2.0)
 HIT_DEFAULT_SERIES = frozenset(("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
                                 "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT")) \
     | (HIT_MONTHLY_SERIES if HIT_MONTHLY else frozenset())
@@ -32453,6 +32483,8 @@ def _hit_override(prior: Optional["SeriesOverride"]) -> "SeriesOverride":
 if HIT_FAMILY:
     for _s in HIT_DEFAULT_SERIES:
         SERIES_OVERRIDES[_s] = _hit_override(SERIES_OVERRIDES.get(_s))
+        if HIT_MONTHLY and _s in HIT_MONTHLY_SERIES:
+            SERIES_OVERRIDES[_s] = replace(SERIES_OVERRIDES[_s], size_mult=HIT_MONTHLY_SIZE_MULT)
 
 
 def hit_series(series: str) -> bool:
@@ -73303,7 +73335,8 @@ class IncentiveMarketMaker:
                 f"market, out by {ERCOT_FAIR_STOP_HOUR_CT:02d}:00 CT on the demand day "
                 f"(the ticker's day before), sooner at ercot_fair's own window")
         if POWER_FAIR_ENABLE:
-            log(f"monthly power (2027-01-01): x1, max {POWER_FAIR_MAX_POSITION:g} per "
+            log(f"monthly power (2027-01-01): x{applied_mention_mult('KXPJMWESTM'):g}, max "
+                f"{series_max_position('KXPJMWESTM'):g} per "
                 f"market, no lead, out {POWER_FAIR_STOP_DAYS:g} days before the month ends "
                 f"(PJM {POWER_FAIR_PJM_STOP_DAYS:g})")
         if SIDE_MULT_SERIES:

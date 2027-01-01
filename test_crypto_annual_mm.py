@@ -675,6 +675,100 @@ def _other_bot(folder, asset, pnl, at, name):
         _rjson.dump({"market": name, "risk": block}, f)
 
 
+class _ProgramClient(_BookByTicker):
+    """...with GET /incentive_programs, by event."""
+
+    def __init__(self, live=(), **kw):
+        super().__init__({}, **kw)
+        self.live, self.program_reads = set(live), []
+
+    def get(self, path, params=None):
+        assert path == "/incentive_programs", path
+        ev = params["event_ticker"]
+        self.program_reads.append(ev)
+        day = timedelta(days=1)
+        iso = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"incentive_programs": [
+            {"market_ticker": t, "incentive_type": "liquidity",
+             "start_date": iso(NOW - day), "end_date": iso(NOW + day)}
+            for t in sorted(self.live) if t.rsplit("-", 1)[0] == ev]}
+
+
+class TestFixedProgramSizeAnnual(unittest.TestCase):
+    """One 200-lot a side on a market while its reward program is live (Jack 2027-01-01
+    "200 on crypto"); the $180 an event and direction stays and is shared."""
+
+    class Side(ann.AnnualMarketMaker):
+        program_side = 200
+
+    PROBS = {110000: 0.55, 120000: 0.50, 130000: 0.45, 140000: 0.42}
+
+    def _run(self, live, positions=None, risk=180.0, probs=None, cls=None):
+        probs = probs or self.PROBS
+        mkts = [touch_mkt(k) for k in sorted(probs)]
+        c = _ProgramClient(live, markets_by_series={"KXBTCMAXY": mkts}, positions=positions or {})
+        b = (cls or self.Side)(BTC, c, live=False)
+        b.max_event_risk_by_cadence = {"annual": risk}
+        with priced(), mock.patch.object(mm, "touch_prob",
+                                         side_effect=lambda s, k, sg, t, d="max": probs[k]):
+            b.run_cycle()
+        size = {}
+        for o in b.state.sim_orders.values():
+            size.setdefault((o["ticker"], o["book_side"]), []).append(o["remaining_count"])
+        return size, b, c
+
+    def setUp(self):
+        self.t = {k: f"{EV_MAXY}-{k}" for k in self.PROBS}
+
+    def test_200_a_side_where_the_dollars_allow(self):
+        size, b, c = self._run(self.t.values(), risk=1e6)
+        self.assertEqual(size, {(t, s): [200] for t in self.t.values() for s in ("bid", "ask")})
+        self.assertEqual(c.program_reads, [EV_MAXY])
+        self.assertEqual(b.program_event_cap(b.u.events[0], NOW.timestamp()), 800.0)
+
+    def test_the_180_holds_and_every_strike_keeps_quoting(self):
+        size, _b, _c = self._run(self.t.values())
+        self.assertEqual(len(size), 8)
+        self.assertGreater(min(sum(v) for v in size.values()), 9)       # never under the old ladder
+        f = {self.t[k]: p for k, p in self.PROBS.items()}
+        self.assertLessEqual(sum(sum(v) * f[t] for (t, s), v in size.items() if s == "bid"), 180)
+        self.assertLessEqual(sum(sum(v) * (1 - f[t]) for (t, s), v in size.items() if s == "ask"), 180)
+
+    def test_only_a_market_with_a_live_program(self):
+        on = self.t[120000]
+        size, _b, _c = self._run([on], risk=1e6)
+        for (t, _s), v in size.items():
+            self.assertEqual(v, [200] if t == on else [3, 3, 3], t)
+        size, b, _c = self._run([])
+        self.assertTrue(all(v == [3, 3, 3] for v in size.values()))
+        self.assertEqual(b.program_event_cap(b.u.events[0], NOW.timestamp()), 600.0)
+
+    def test_200_is_the_most_a_market_holds(self):
+        t = self.t[120000]
+        size, _b, _c = self._run(self.t.values(), positions={EV_MAXY: {t: 150}}, risk=1e6)
+        self.assertEqual(size[(t, "bid")], [50])
+        self.assertEqual(size[(t, "ask")], [200])
+
+    def test_reduce_only_stays_at_360(self):
+        size, _b, _c = self._run(self.t.values(), positions={EV_MAXY: {self.t[120000]: 360}}, risk=1e6)
+        self.assertFalse([k for k in size if k[1] == "bid"])
+
+    def test_off_reads_no_programs_and_the_updown_fleet_never_does(self):
+        size, _b, c = self._run(self.t.values(), cls=ann.AnnualMarketMaker)
+        self.assertEqual(c.program_reads, [])
+        self.assertTrue(all(v == [3, 3, 3] for v in size.values()))
+        self.assertEqual(ud.UpDownMarketMaker.program_side, 0)
+        self.assertEqual(ud.UpDownMarketMaker.program_size_mult, 1.0)
+
+    def test_three_events_are_each_read(self):
+        c = _ProgramClient((), markets_by_series=three_series_markets())
+        b = self.Side(BTC, c, live=False)
+        with priced():
+            b.run_cycle()
+            b.run_cycle()                    # not due again
+        self.assertEqual(sorted(c.program_reads), sorted([EV_MAXY, EV_MINY, EV_Y]))
+
+
 class TestRiskGateAnnual(unittest.TestCase):
     """The fleet-wide risk gate in the annual bot, and its coin net counted
     by direction (Jack 2026-11-30)."""
