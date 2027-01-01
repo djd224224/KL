@@ -149,6 +149,42 @@ class ScorecardTests(Base):
         self.assertEqual(sc["credits"]["age_days"], 7)
         self.assertAlmostEqual(sc["credits"]["last7_credited"], 5.0)
 
+    def _summary(self, mids):
+        days = [{"d": (DAY - timedelta(days=i)).isoformat(), "rew": 0.0, "pnl": p, "pnl_mid": m}
+                for i, (p, m) in enumerate(zip((-20.0, -60.0, -20.0), mids))]
+        self.write("dashboard/imm_dashboard_summary.json", json.dumps({
+            "generated": 1.0, "generated_et": "x", "days": days,
+            "windows": {"today": {"rew": 5, "pnl": -1, "pnl_mid": None if mids[0] is None else 2.5, "fills": 1}}}))
+
+    def test_the_day_at_the_middle_of_the_book(self):
+        """Jack 2027-01-01: "Do 2". The last trade stays the basis."""
+        self._summary((30.0, -55.0, -20.0))
+        sc = rv.sec_scorecard(DAY)
+        self.assertEqual((sc["day_totals"]["pnl"], sc["mid_gap"], sc["7d"]["mid_gap_mean"]), (-20.0, 50.0, 18.33))
+        out = []
+        rv._ev_scorecard({"day": DAY.isoformat(), "scorecard": sc}, out.append)
+        page = "\n".join(out)
+        self.assertIn("| Net | +$30.00 | +$26.67 |", page)
+        self.assertIn("| Trading at the middle of the book | +$30.00 | -$15.00 |", page)
+        self.assertIn("| Net at the middle of the book | +$80.00 | +$45.00 |", page)
+        self.assertIn("trading -$1.00 (+$2.50 at the middle of the book), fills 1", page)
+        row = next(x for x in out if x.startswith(f"| {DAY.isoformat()} |"))
+        self.assertTrue(row.endswith(" +$80.00 |"), row)
+        # a past day whose marks are not read yet: that day n/a, no 7-day figure
+        self._summary((30.0, None, -20.0))
+        sc = rv.sec_scorecard(DAY)
+        self.assertNotIn("mid_gap_mean", sc["7d"])
+        out = []
+        rv._ev_scorecard({"day": DAY.isoformat(), "scorecard": sc}, out.append)
+        self.assertIn("| Net at the middle of the book | +$80.00 | n/a |", "\n".join(out))
+        self.assertTrue(next(x for x in out if x.startswith(f"| {(DAY - timedelta(days=1)).isoformat()} |"))
+                        .endswith(" n/a |"))
+        # none at all: the tables as they were
+        self._summary((None, None, None))
+        out = []
+        rv._ev_scorecard({"day": DAY.isoformat(), "scorecard": rv.sec_scorecard(DAY)}, out.append)
+        self.assertNotIn("middle", "\n".join(out))
+
     def test_paid_against_estimated_names_the_series_far_apart(self):
         ser = {"KXLOW": (900.0, 1000.0), "KXHIGH": (90.0, 6.0), "KXNEAR": (980.0, 1000.0),
                "KXSMALL": (1.0, 15.0), "KXBIG": (1030.0, 1000.0)}

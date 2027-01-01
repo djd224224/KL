@@ -752,7 +752,7 @@ body.phone section.fold .shead .note, body.phone section.fold .shead .right { di
       <div><div class="sub-h">How the numbers are built</div>
         <p class="explain"><b>Account</b> is the 7am portfolio email's read of the whole Kalshi account (every bot and hand trade), made live each build: account value = cash + Kalshi's valuation of the open positions + the perpetuals account + the numbered subaccounts (API-only, so the Kalshi app shows the account less them); total profit = account value less every deposit, plus every withdrawal. <b>Account value by shard</b>: Kalshi holds cash per exchange shard (0 default, 1 combos, 2 crypto &amp; commodities, 3 tennis, baseball, basketball), and each shard's open positions are its markets' at Kalshi's valuation; the shards add up to the main account, the perps make the Kalshi app's figure, and the subaccounts the account value. <b>Net by bot</b> splits the change since the newest 7am snapshot as the email does: each event's trading at Kalshi's last trade goes to the bot that holds it (the IMM when this page's book has it, else crypto by asset, weather for the temperature dailies, else other), plus each bot's own cash lines: reward credits to the IMM, perps to crypto, subaccount 1 (NFL sniper) to other and 2 (hourly temps) to weather. <i>Kalshi</i> is the gap between Kalshi's valuation and the rows', no bot's. So the IMM line is cash and last trades, not this page's modeled rewards and mid marks. The email columns are each morning's email, 7am to 7am. <b>By event</b> opens crypto, weather or other (click its row, or the switch) into the events behind its trading line, each the email's row for it, with the bot's own lines (perps, subaccounts) and <i>the rest</i> (events past the top 20, a day's smaller events past its 30 kept) closing each column to the bot's line; days the email kept through 12/11 were rebuilt from the cash chart's cached replay of the day and the 7am snapshots, and their gap to the email's line is in the rest.</p>
         <p class="explain"><b>Modeled rewards</b> integrate the bot's own reward estimate (est_frac × pool $/day) over every gap between full cycles, capped at 15 minutes, from the cycle logs. It is a model and sits before Kalshi's <span class="floorw">$1-per-market-per-period floor</span>; credits land 1–2 days after a period ends and show up in the history as <i>credited</i>.</p>
-        <p class="explain"><b>Trading P&amp;L</b> is mark-to-market on the bot's own book: realized in the window (closing fills and settlements) plus the change in open positions valued at Kalshi's last trade, as the portfolio email and Kalshi value them (a market that never traded at the bot's own mark), from the 5-minute position snapshots<span id="basisFrom"></span>. Before that the snapshots carried the bot's mark alone, the mid (the last trade when a book is empty or 50¢+ wide), so earlier days stay on it; a window that spans the change leaves the change of basis out of its P&amp;L. Mark-outs stay on the bot's mark. Exits the bot does not book itself are valued at Kalshi's actual settlement: scalar settlements (sports ladders and escalators, which the bot logs as "manual offsets") and positions that leave its book with no record. Only an exit Kalshi has not settled counts as a transfer at its last mark. Audited 9/29 against a replay of Kalshi's own fills and settlement results: equal to the cent for 9/16, 9/22, 9/27, 9/28, 9/29 and the 7-day window.</p>
+        <p class="explain"><b>Trading P&amp;L</b> is mark-to-market on the bot's own book: realized in the window (closing fills and settlements) plus the change in open positions valued at Kalshi's last trade, as the portfolio email and Kalshi value them (a market that never traded at the bot's own mark), from the 5-minute position snapshots<span id="basisFrom"></span>. Before that the snapshots carried the bot's mark alone, the mid (the last trade when a book is empty or 50¢+ wide), so earlier days stay on it; a window that spans the change leaves the change of basis out of its P&amp;L. Mark-outs stay on the bot's mark. <i>At the middle of the book</i> (under the trading total, and two History columns) values the same positions at the bot's own mark instead: the mid, or the last trade kept inside a one-sided or very wide book. One small trade in a thin market moves the last trade with the book unmoved, so the two can differ by hundreds of dollars on a day. A position the bot dropped on a bad read and later booked back returns at the mark it left at, so only what the price did since counts. Exits the bot does not book itself are valued at Kalshi's actual settlement: scalar settlements (sports ladders and escalators, which the bot logs as "manual offsets") and positions that leave its book with no record. Only an exit Kalshi has not settled counts as a transfer at its last mark. Audited 9/29 against a replay of Kalshi's own fills and settlement results: equal to the cent for 9/16, 9/22, 9/27, 9/28, 9/29 and the 7-day window.</p>
         <p class="explain"><b>Net</b> is the two added together. Days are ET calendar days; the bot's own halt counter rolls at 5am CT and is shown under Risk. Kalshi fees are not deducted; the IMM digest's fee total runs $0–0.60 a day.</p>
         <p class="explain"><b>P&amp;L explain</b> (Drivers). Trading P&amp;L splits exactly into three parts. <i>Carry: marks</i> is the position held at the window's start, re-marked from its start mark to its end mark (or to its last mark before it left the book). <i>Carry: settled</i> is that start position in a market Kalshi settled during the window, from its start mark to the settlement. <i>New fills</i> is the rest: the window's own fills, marked to the window's end or to the settlement.</p>
         <p class="explain"><b>Mark-outs</b> cover maker fills only (no pads, no taker fills). They are per contract and signed for our side. <i>At fill</i> is the edge: the fill price against the mid of the external book the bot read the cycle before the fill (none on a book 50¢+ wide). <i>5m</i>, <i>30m</i> and <i>4h</i> use the first 5-minute position snapshot at least that long after the fill; a mark must land within 5 minutes for 5m and within 15 minutes otherwise, so a fill that closed the position has none. <i>To date</i> uses Kalshi's settlement, else the bot's mark while it holds the market, else the external mid it quotes against, else Kalshi's touch under the bot's mark rule. <i>Coverage</i> is rewards ÷ what the new fills lost: under 1× the pool does not pay for the flow.</p>
@@ -1185,7 +1185,7 @@ function win() {
   if (isDay(W)) {
     const iso = W.slice(2), d = D.days[iso];
     const live = d.e >= D.generated - 1;
-    return { label: day(iso), start: d.s, end: d.e, pnl_na: !d.ok, day: iso,
+    return { label: day(iso), start: d.s, end: d.e, pnl_na: !d.ok, mid_gap: d.mid_gap, day: iso,
       desc: (live ? "since 00:00 ET " : "full ET day ") + day(iso) };
   }
   return D.windows[W];
@@ -1671,6 +1671,9 @@ function restartGaps() {
 function renderSummary() {
   const a = AGG.tot, w = win(), na = w.pnl_na;
   const rew = a.rew, pnl = a.pnl, net = rew + pnl;
+  // the same positions at the middle of the book (Jack 2027-01-01: "Do 2"); absent until the builder has every mark it needs
+  const mid = na || w.mid_gap == null ? "" : '<div class="s" id="sumMid" title="The same positions at the middle of the book instead of Kalshi\'s last trade. One small trade in a thin market moves the last trade with the book unmoved.">at the middle of the book ' +
+    fmtUSD(pnl + w.mid_gap, { sign: true }) + " · net " + fmtUSD(net + w.mid_gap, { sign: true }) + "</div>";
   const hist = D.history || [];
   const last14 = hist.slice(-14);
   const yd = sameTimeYesterday(), sh = sameHour();
@@ -1687,7 +1690,7 @@ function renderSummary() {
     '<div class="sub">Modeled rewards plus mark-to-market trading P&amp;L</div></div>' +
     '<div class="split">' +
     '<div><div class="k"><i class="key" style="background:var(--s-rew)"></i>Modeled rewards</div><div class="v">' + fmtUSD(rew) + "</div>" + projLine(w, rew) + spark(last14.map((r) => r.rew), css("--s-rew"), true) + "</div>" +
-    '<div><div class="k"><i class="key" style="background:var(--s-trade)"></i>Trading P&amp;L</div><div class="v ' + (na ? "" : cls(pnl, 0.5)) + '">' + (na ? "n/a" : fmtUSD(pnl, { sign: true })) + '</div><div class="s">realized ' + fmtUSD(a.real, { sign: true }) + " · marks " + fmtUSD(a.du, { sign: true }) + "</div>" + spark(last14.map((r) => r.pnl == null ? null : r.pnl), css("--s-trade"), true) + "</div>" +
+    '<div><div class="k"><i class="key" style="background:var(--s-trade)"></i>Trading P&amp;L</div><div class="v ' + (na ? "" : cls(pnl, 0.5)) + '">' + (na ? "n/a" : fmtUSD(pnl, { sign: true })) + '</div><div class="s">realized ' + fmtUSD(a.real, { sign: true }) + " · marks " + fmtUSD(a.du, { sign: true }) + "</div>" + mid + spark(last14.map((r) => r.pnl == null ? null : r.pnl), css("--s-trade"), true) + "</div>" +
     "</div>" + cmp;
   // tiles
   const days = winDays();
@@ -3944,9 +3947,10 @@ function renderHistory() {
       { name: "Net", value: r.net != null ? fmtUSD(r.net, { sign: true }) : "n/a", color: css("--s-net"), line: true },
       { name: "Modeled rewards", value: fmtUSD(r.rew), color: css("--s-rew") },
       { name: "Trading P&L", value: r.pnl != null ? fmtUSD(r.pnl, { sign: true }) : "n/a", color: css("--s-trade") },
+    ].concat(r.net_mid == null ? [] : [{ name: "Net at the middle", value: fmtUSD(r.net_mid, { sign: true }), color: css("--s-net"), line: true }], [
       { name: "Credited that day", value: r.cred != null ? fmtUSD(r.cred) : "not in ledger yet", color: css("--s-cred") },
       { name: "Fills", value: fmtNum(r.fills) },
-    ],
+    ]),
   }));
   $("histLegend1").innerHTML = '<span><i class="key" style="background:var(--div-pos)"></i>Positive</span><span><i class="key" style="background:var(--div-neg)"></i>Negative</span>';
   columns($("histNet"), rows.filter((r) => r.v != null), { height: 220, label: "Net per day", onClick: openDay });
@@ -3959,6 +3963,10 @@ function renderHistory() {
   const sum = (k, arr) => arr.reduce((s, r) => s + num(r[k]), 0);
   $("histNote").textContent = "Trading P&L from " + (withP[0] ? day(withP[0].d) : "—") + " (the position-snapshot log starts then). Credits land 1–2 days after the liquidity that earned them, per program period, so a day's credit pays for earlier days. Ledger through " + (D.ledger_max || "—") + ".";
   const t7 = hs.slice(-7);
+  // at the middle of the book: n/a for a day whose marks the builder has not read yet
+  const midCell = (k) => (r) => r[k] != null ? money(r[k]) : '<span class="muted">n/a</span>';
+  const midSum = (k) => t7.every((r) => r[k] != null) ? money(sum(k, t7)) : '<span class="muted">n/a</span>';
+  const MIDT = "with positions at the middle of the book instead of Kalshi's last trade";
   table($("histTable"), [
     { k: "d", label: "Day", fmt: (r) => '<a href="#' + r.d + '" class="dayln">' + esc(day(r.d)) + "</a>" },
     { k: "rew", label: "Modeled rewards", num: true, fmt: (r) => fmtUSD(r.rew) },
@@ -3966,9 +3974,11 @@ function renderHistory() {
     { k: "real", label: "Realized", num: true, fmt: (r) => r.real != null ? money(r.real) : '<span class="muted">n/a</span>' },
     { k: "pnl", label: "Trading P&L", num: true, fmt: (r) => r.pnl != null ? money(r.pnl) : '<span class="muted">n/a</span>' },
     { k: "net", label: "Net", num: true, fmt: (r) => r.net != null ? "<b>" + money(r.net) + "</b>" : '<span class="muted">n/a</span>' },
+    { k: "pnl_mid", label: "Trading, middle", num: true, title: "trading P&L " + MIDT, fmt: midCell("pnl_mid") },
+    { k: "net_mid", label: "Net, middle", num: true, title: "net " + MIDT, fmt: midCell("net_mid") },
     { k: "fills", label: "Fills", num: true, fmt: (r) => fmtNum(r.fills) },
     { k: "cts", label: "Contracts", num: true, fmt: (r) => fmtNum(r.cts) },
-  ], hs.slice().reverse(), { limit: 31, rowAttr: (r, i) => ' class="click' + (r.d === selDay ? " sel" : "") + '" data-i="' + i + '"', onRow: openDay, totalRow: { d: "Last 7 days", rew: fmtUSD(sum("rew", t7)), cred: fmtUSD(sum("cred", t7)), real: money(sum("real", t7.filter((r) => r.real != null))), pnl: money(sum("pnl", t7.filter((r) => r.pnl != null))), net: "<b>" + money(sum("net", t7.filter((r) => r.net != null))) + "</b>", fills: fmtNum(sum("fills", t7)), cts: fmtNum(sum("cts", t7)) } });
+  ], hs.slice().reverse(), { limit: 31, rowAttr: (r, i) => ' class="click' + (r.d === selDay ? " sel" : "") + '" data-i="' + i + '"', onRow: openDay, totalRow: { d: "Last 7 days", rew: fmtUSD(sum("rew", t7)), cred: fmtUSD(sum("cred", t7)), real: money(sum("real", t7.filter((r) => r.real != null))), pnl: money(sum("pnl", t7.filter((r) => r.pnl != null))), net: "<b>" + money(sum("net", t7.filter((r) => r.net != null))) + "</b>", pnl_mid: midSum("pnl_mid"), net_mid: midSum("net_mid"), fills: fmtNum(sum("fills", t7)), cts: fmtNum(sum("cts", t7)) } });
 }
 
 /* ======================= account (every bot) ======================= */

@@ -6,6 +6,8 @@ book as offset by hand, the account still held them, and the event's fifteen mar
 "manual" until someone looked. No network: the client is a stub, and every position here is made up."""
 import imm_test_sandbox  # never the live run-logs, however the tests run: BEFORE any KL import
 imm_test_sandbox.install()
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -16,7 +18,9 @@ from unittest import mock
 
 import incentive_mm as imm
 imm_test_sandbox.install(imm)
+import imm_dashboard
 
+BOT_LOG = imm.log                          # the tests put their own in its place
 A, B, C = "KXDPRESPRIMARY-28ZZ-AAA", "KXDPRESPRIMARY-28ZZ-BBB", "KXDPRESPRIMARY-28ZZ-CCC"
 
 
@@ -229,6 +233,29 @@ class TakeBack(_Base):
         self.assertLess(abs(2000.0 - mm.pnl.pos[A]), imm.MANUAL_STANDOFF_CONTRACTS)   # standoff clears
         self.run_it({A: 2000.0}, self.NOW + 3600)                   # once
         self.assertEqual((mm.pnl.pos[A], len(self.saves)), (2000.0, 1))
+
+    def test_the_dashboard_reads_the_bots_own_line(self):
+        """Jack 2027-01-01: "Do 2" -- the page books the return from this line (read_take_backs)."""
+        mm = self.mm
+        mm._offset_drops = {A: {"pos": -15.5, "avg": 7.0, "ts": self.DROP},
+                            B: {"pos": 2000.0, "avg": 20.25, "ts": self.DROP},
+                            C: {"pos": 30.0, "avg": 5.0, "ts": self.DROP}}
+        mm.pnl.on_fill(A, "yes", "buy", 120.0, 9.0)
+        mm.client.account = {A: 104.5, B: 2000.0, C: 30.0}
+        mm.client.changed = {A: self.DROP - 21, B: self.DROP - 86400, C: self.DROP + 3600}     # C: a hand's trade
+        self.run_it(dict(mm.client.account))
+        self.assertEqual(len(self.logged("own-book take-back")), 3)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for line in self.logs:
+                BOT_LOG(line)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bot.log")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(out.getvalue())
+            rows, _end = imm_dashboard.read_take_backs(path)
+        self.assertEqual(sorted((r["t"], r["pos"], r["avg"]) for r in rows), [(A, -15.5, 7.0), (B, 2000.0, 20.25)])
+        self.assertLess(abs(rows[0]["ts"] - time.time()), 60)
 
     def test_a_short_comes_back_short(self):
         mm = self.mm

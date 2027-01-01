@@ -1576,6 +1576,10 @@ def dashboard_windows(summary: dict, now_ts: float, days: int = DAILY_TABLE_DAYS
       week   its 7-days card: 00:00 ET six days ago through its last build
       daily  [(date, raw, reward, contracts)], newest first: each of the
              last `days` complete ET days as its day card shows it
+      daily_mid  {date: RAW with positions at the middle of the book instead
+             of Kalshi's last trade}, and "mid" in day / week (the summary's
+             pnl_mid; Jack 2027-01-01: "Do 2"). None or no entry where the
+             dashboard has not got every mark it needs
 
     A window counts only when the build that cut it ran today (ET): an older
     build's "yesterday" is a different day. RAW is None where the dashboard
@@ -1590,16 +1594,17 @@ def dashboard_windows(summary: dict, now_ts: float, days: int = DAILY_TABLE_DAYS
         w = wins.get(key)
         start = et_midnight_ts(first_day)
         if not w or abs(_f(w.get("start")) - start) > 1:
-            return {"raw": None, "reward": None, "events": None, "since": start}
+            return {"raw": None, "mid": None, "reward": None, "events": None, "since": start}
         na = bool(w.get("pnl_na"))
         return {"raw": None if na else _f(w.get("pnl")), "reward": _f(w.get("rew")),
+                "mid": None if na or w.get("pnl_mid") is None else _f(w["pnl_mid"]),
                 "events": None if na else {ev: _f(v[1]) for ev, v in (w.get("e") or {}).items()},
                 "since": start, "until": _f(w.get("end"))}
 
     day = window("yesterday", today - timedelta(days=1))
     week = window("7d", today - timedelta(days=6))
     first = today - timedelta(days=days)
-    daily = []
+    daily, daily_mid = [], {}
     for r in summary.get("days") or []:
         try:
             d = datetime.strptime(str(r.get("d")), "%Y-%m-%d").date()
@@ -1608,6 +1613,8 @@ def dashboard_windows(summary: dict, now_ts: float, days: int = DAILY_TABLE_DAYS
         if first <= d < today and not r.get("live"):
             daily.append((d, None if r.get("pnl") is None else _f(r.get("pnl")),
                           _f(r.get("rew")), _f(r.get("cts"))))
+            if r.get("pnl_mid") is not None:
+                daily_mid[d] = _f(r["pnl_mid"])
     daily.sort(key=lambda x: x[0], reverse=True)
     if not gen:
         note = ("DASHBOARD SUMMARY MISSING ({}) -- yesterday, 7 days and the daily "
@@ -1618,7 +1625,8 @@ def dashboard_windows(summary: dict, now_ts: float, days: int = DAILY_TABLE_DAYS
         note = "dashboard last built {} ({:.0f} min ago)".format(built, (now_ts - gen) / 60.0)
     else:
         note = ""
-    return {"day": day, "week": week, "daily": daily, "built": built, "note": note}
+    return {"day": day, "week": week, "daily": daily, "daily_mid": daily_mid,
+            "built": built, "note": note}
 
 
 def lifetime_raw(state: dict, mids: dict):
@@ -1678,6 +1686,17 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
         r, x = w[k]["reward"], w[k]["raw"]
         return (x + r) if (r is not None and x is not None) else None
 
+    # NET with positions at the middle of the book, a column beside NET when the
+    # dashboard has any of it. The lifetime row is at the middle already.
+    day_mid = dw["daily_mid"]
+    show_mid = bool(day_mid) or any(w[k]["mid"] is not None for k in ("day", "week"))
+
+    def mid_net(k):
+        if k == "life":
+            return net_of(k)
+        r, x = w[k]["reward"], w[k]["mid"]
+        return (x + r) if (r is not None and x is not None) else None
+
     def money(v, dash="n/a"):
         return "{:+,.2f}".format(v) if v is not None else dash
 
@@ -1688,10 +1707,16 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
     if PROFIT_LABEL:
         win_note += (" for its own book, rewards as modelled, not as paid. The "
                      "account's profit is Total profit, at the top of this email")
+    if show_mid:
+        win_note += (". NET and RAW value open positions at Kalshi's last trade, as Kalshi "
+                     "does; NET AT MID at the middle of the book, which one small trade in a "
+                     "thin market does not move (lifetime is at the middle in both)")
     # TOTAL only over the days with a RAW, so the row adds up
     tot_days = [r for r in dw["daily"] if r[1] is not None]
     t_raw = sum(r[1] for r in tot_days)
     t_rew = sum(r[2] for r in tot_days)
+    t_mid = (sum(day_mid[r[0]] for r in tot_days) + t_rew
+             if tot_days and all(r[0] in day_mid for r in tot_days) else None)
     tot_note = ("TOTAL = the {} of {} days with a RAW; the dashboard's position "
                 "log starts 2026-09-06".format(len(tot_days), len(dw["daily"]))
                 if len(tot_days) < len(dw["daily"]) else "")
@@ -1704,26 +1729,28 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
         L.append("")
     L.append("P&L  (RAW = trading P&L, marked to market; NET = RAW + modeled rewards)")
     L.append("{:10s} {:>11s} {:>11s} {:>11s}".format(
-        "WINDOW", "RAW$", "REWARD$", "NET$"))
+        "WINDOW", "RAW$", "REWARD$", "NET$") + (" {:>12s}".format("NET AT MID$") if show_mid else ""))
     for key, lbl in (("day", "yesterday"), ("week", "7 days"),
                      ("life", "lifetime")):
         L.append("{:10s} {:>11s} {:>11s} {:>11s}".format(
             lbl, money(w[key]["raw"]), money(w[key]["reward"]),
-            money(net_of(key))))
+            money(net_of(key))) + (" {:>12s}".format(money(mid_net(key))) if show_mid else ""))
     L.append("  (" + win_note + ")")
     if dw["note"]:
         L.append("  !! " + dw["note"])
     L.append("")
     L.append("DAILY P&L — the last {} days, as on the dashboard".format(DAILY_TABLE_DAYS))
     L.append("{:12s} {:>11s} {:>11s} {:>11s} {:>10s}".format(
-        "DATE", "RAW$", "REWARD$", "NET$", "CONTRACTS"))
+        "DATE", "RAW$", "REWARD$", "NET$", "CONTRACTS") + (" {:>12s}".format("NET AT MID$") if show_mid else ""))
     for day, raw, reward, contracts in dw["daily"]:          # newest first
         net = (raw + reward) if (raw is not None and reward is not None) else None
         L.append("{:12s} {:>11s} {:>11s} {:>11s} {:>10,.0f}".format(
-            day.isoformat(), money(raw), money(reward), money(net), contracts))
+            day.isoformat(), money(raw), money(reward), money(net), contracts)
+            + (" {:>12s}".format(money(day_mid[day] + reward if day in day_mid else None)) if show_mid else ""))
     if dw["daily"]:
         L.append("{:12s} {:>11s} {:>11s} {:>11s}".format(
-            "TOTAL", money(t_raw), money(t_rew), money(t_raw + t_rew)))
+            "TOTAL", money(t_raw), money(t_rew), money(t_raw + t_rew))
+            + (" {:>10s} {:>12s}".format("", money(t_mid)) if show_mid else ""))
     else:
         L.append("  (no days: " + (dw["note"] or "the dashboard summary has none") + ")")
     if tot_note:
@@ -1769,18 +1796,20 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
     h.append('<table style="border-collapse:collapse;margin:10px 0">')
     h.append('<tr style="background:#f0f0f0;font-weight:600">'
              '<td style="{0}">WINDOW</td><td style="{1}">RAW (trading)</td>'
-             '<td style="{1}">REWARD</td><td style="{1}">NET</td></tr>'
-             .format(TDL, TD))
+             '<td style="{1}">REWARD</td><td style="{1}">NET</td>{2}</tr>'
+             .format(TDL, TD, '<td style="{}">NET AT MID</td>'.format(TD) if show_mid else ""))
     for i, (key, lbl) in enumerate((("day", "Yesterday"), ("week", "7 days"),
                                     ("life", "Lifetime, by the bot's own counters"
                                      if PROFIT_LABEL else "Lifetime"))):
         bg = "#fafafa" if i % 2 else "#fff"
-        x, n = w[key]["raw"], net_of(key)
+        x, n, m = w[key]["raw"], net_of(key), mid_net(key)
         h.append('<tr style="background:{0}"><td style="{1}">{2}</td>'
                  '<td style="{3}">{4}</td><td style="{3}">{5}</td>'
-                 '<td style="{3};font-weight:700">{6}</td></tr>'.format(
+                 '<td style="{3};font-weight:700">{6}</td>{7}</tr>'.format(
                      bg, TDL, lbl, TD, _pnl_span(x) if x is not None else "n/a",
-                     money(w[key]["reward"]), _pnl_span(n) if n is not None else "n/a"))
+                     money(w[key]["reward"]), _pnl_span(n) if n is not None else "n/a",
+                     '<td style="{}">{}</td>'.format(TD, _pnl_span(m) if m is not None else "n/a")
+                     if show_mid else ""))
     h.append("</table>")
     h.append('<div style="color:#888;font-size:12px;margin:-6px 0 6px">{}.</div>'
              .format(win_note))
@@ -1794,22 +1823,27 @@ def build_digest(now_utc: datetime, record_risk: bool = False):
     h.append('<table border="1" bordercolor="#dddddd" cellpadding="5" cellspacing="0" '
              'style="border-collapse:collapse">')
     h.append('<tr bgcolor="#f0f0f0" align="right"><th align="left">DATE</th><th>RAW$</th>'
-             '<th>REWARD$</th><th>NET$</th><th>CONTRACTS</th></tr>')
+             '<th>REWARD$</th><th>NET$</th>' + ('<th>NET AT MID$</th>' if show_mid else '')
+             + '<th>CONTRACTS</th></tr>')
     for i, (day, raw, reward, contracts) in enumerate(dw["daily"]):
         if i == DAILY_TABLE_KEEP:
             h.append(OLDER_DAYS[0])
         net = (raw + reward) if (raw is not None and reward is not None) else None
         h.append('<tr align="right"><td align="left">{}</td><td>{}</td><td>{}</td>'
-                 '<td><b>{}</b></td><td>{:,.0f}</td></tr>'.format(
+                 '<td><b>{}</b></td>{}<td>{:,.0f}</td></tr>'.format(
                      day, _pnl_span(raw) if raw is not None else "n/a",
                      money(reward),
-                     _pnl_span(net) if net is not None else "n/a", contracts))
+                     _pnl_span(net) if net is not None else "n/a",
+                     '<td>{}</td>'.format(_pnl_span(day_mid[day] + reward) if day in day_mid else "n/a")
+                     if show_mid else "", contracts))
     if len(dw["daily"]) > DAILY_TABLE_KEEP:
         h.append(OLDER_DAYS[1])
     if dw["daily"]:
         h.append('<tr bgcolor="#f0f0f0" align="right"><td align="left"><b>TOTAL</b></td>'
-                 '<td><b>{}</b></td><td><b>{}</b></td><td><b>{}</b></td><td></td></tr>'.format(
-                     _pnl_span(t_raw), money(t_rew), _pnl_span(t_raw + t_rew)))
+                 '<td><b>{}</b></td><td><b>{}</b></td><td><b>{}</b></td>{}<td></td></tr>'.format(
+                     _pnl_span(t_raw), money(t_rew), _pnl_span(t_raw + t_rew),
+                     '<td><b>{}</b></td>'.format(_pnl_span(t_mid) if t_mid is not None else "n/a")
+                     if show_mid else ""))
     h.append("</table>")
     if not dw["daily"]:
         h.append('<div style="color:#c0392b;font-size:12px">No days: {}.</div>'.format(

@@ -2152,6 +2152,274 @@ class BuilderIntegrationTests(unittest.TestCase):
         self.assertEqual(mk["KXS-1"]["settled"], "settled scalar 12.0c")
 
 
+class BookedBackTests(unittest.TestCase):
+    """Jack 2027-01-01: "Do 2" -- a position the bot dropped on a bad read and
+    booked back is not a loss of the day it returned, and the day's P&L is
+    given at the middle of the book beside the last trade's."""
+
+    NOW = _ts("2027-01-01T20:00:00Z")
+    LINE = ("2027-01-01 11:53:31Z [IMM] own-book take-back: KXR-1 own {} -> {} (account {}); the +100.00 @ 24.00c "
+            "dropped 01-01 02:31Z as offset by hand never left the account (Kalshi's position is unchanged since "
+            "before it), realized {}\n")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._old = (dash.STATUS_DIR, dash.DASH_DIR, dash.CACHE_DIR)
+        dash.STATUS_DIR = self.dir
+        dash.DASH_DIR = os.path.join(self.dir, "dashboard")
+        dash.CACHE_DIR = os.path.join(dash.DASH_DIR, "cache")
+        # the PC's own tasks and the bot's dark list are not this class's, and slow on a busy PC
+        for obj, name, val in ((dash, "task_states", lambda run=None: {}),
+                               (dash.Builder, "_dark", lambda _self: (None, "not read"))):
+            p = mock.patch.object(obj, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        for d, stamps in (("2026-12-31", ("05:03:00", "12:03:00", "23:58:00")),
+                          ("2027-01-01", ("00:03:00", "02:28:00", "02:31:00", "02:33:00", "05:03:00", "11:48:00",
+                                          "11:53:10", "11:55:00", "19:58:00"))):
+            self.write_cycles(d, stamps)
+        # KXA: 10 @ 40 throughout. KXR: 100 @ 24, off the book 02:31Z to 11:53Z 1/01, which are two
+        # ET days. Each snapshot: (bot's mark, last trade)
+        self.a = [("2026-12-31", "05:03", 50, 55), ("2026-12-31", "23:58", 50, 58), ("2027-01-01", "00:03", 50, 58),
+                  ("2027-01-01", "02:28", 50, 59), ("2027-01-01", "02:33", 50, 59), ("2027-01-01", "05:03", 50, 60),
+                  ("2027-01-01", "11:48", 51, 60), ("2027-01-01", "11:53", 51, 65), ("2027-01-01", "19:58", 52, 65)]
+        self.r = [("2026-12-31", "05:03", 21, 19), ("2026-12-31", "23:58", 21, 19), ("2027-01-01", "00:03", 20, 18),
+                  ("2027-01-01", "02:28", 20, 18), ("2027-01-01", "11:53", 20, 18), ("2027-01-01", "19:58", 21, 16)]
+        self.write_marks({s[:2]: (100, 24) for s in self.r})
+        self._jsonl("settlements_2027-01-01.jsonl", [self.drop()])
+        self.write_log(self.LINE.format("+0.00 @ 0.00c", "+100.00 @ 24.00c", "+100.00", "+0.00"))
+        with open(os.path.join(self.dir, "imm_state.json"), "w", encoding="utf-8") as f:
+            json.dump({"selected_tickers": ["KXA-1"], "own_pos": {"KXA-1": 10, "KXR-1": 100},
+                       "own_avg": {"KXA-1": 40, "KXR-1": 24}}, f)
+        with open(os.path.join(self.dir, "status_incentive_mm.json"), "w", encoding="utf-8") as f:
+            json.dump({"updated_at": "2027-01-01T19:59:00Z", "mode": "LIVE"}, f)
+
+    def tearDown(self):
+        dash.STATUS_DIR, dash.DASH_DIR, dash.CACHE_DIR = self._old
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    _jsonl = BuilderIntegrationTests._jsonl
+
+    def write_cycles(self, d, stamps):
+        with open(os.path.join(self.dir, f"cycle_log_{d}.csv"), "w", encoding="utf-8", newline="") as f:
+            f.write(",".join(dash._CYCLE_FIELDS) + "\n")
+            for ts in stamps:
+                f.write(",".join(str(x) for x in CycleParseTests._row(
+                    f"{d}T{ts}Z", "KXA-1", 0.1, 864, 10, 10, 50, 52)) + "\n")
+
+    @staticmethod
+    def drop(ticker="KXR-1", pos=100, avg=24):
+        return {"ts": "2027-01-01T02:31:30+00:00", "ticker": ticker, "event_ticker": "KXR", "result": "manual_offset",
+                "settle_price_cents": None, "own_pos_at_settle": pos, "own_avg_cents": avg,
+                "market_realized_dollars": 0.0}
+
+    def write_marks(self, lots):
+        """`lots`: {(day, hh:mm): (pos, avg)} of KXR-1; its marks are self.r's, or the nearest before."""
+        rows = {}
+        for d, hm, mk, last in self.a:
+            rows.setdefault(d, []).append((hm, "KXA-1", 10, 40, mk, last))
+        for (d, hm), (pos, avg) in lots.items():
+            mk, last = [s[2:] for s in self.r if s[:2] <= (d, hm)][-1]
+            rows.setdefault(d, []).append((hm, "KXR-1", pos, avg, mk, last))
+        for d, rr in rows.items():
+            self._jsonl(f"marks_{d}.jsonl", [
+                {"ts": f"{d}T{hm}:30+00:00", "ticker": t, "series": t[:3], "event_ticker": t[:3], "pos": pos,
+                 "avg_cents": avg, "mark_cents": mk, "last_cents": last, "realized_dollars": 0.0}
+                for hm, t, pos, avg, mk, last in sorted(rr)])
+            end = min(self.NOW, _ts(f"{d}T00:00:00Z") + 86400)         # when the bot wrote its last row
+            os.utime(os.path.join(self.dir, f"marks_{d}.jsonl"), (end, end))
+
+    def write_log(self, text):
+        p = os.path.join(self.dir, "incentive-mm-20261230-000000.log")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("2027-01-01 11:53:00Z [IMM] cycle 9\n" + text + "2027-01-01 11:55:00Z [IMM] cycle 10\n")
+        os.utime(p, (self.NOW, self.NOW))
+
+    def build(self, **kw):
+        b = dash.Builder(self.NOW, api=False, api_force=False)
+        return b, b.build()
+
+    def day(self, m, iso, t="KXR-1"):
+        row = m["days"][iso]["m"].get(t)
+        return row[m["day_fields"].index("pnl")] if row else 0.0
+
+    def hist(self, m, iso):
+        return {r["d"]: r for r in m["history"]}[iso]
+
+    # the lot itself: 19 -> 18 on 12/31, 18 -> 16 on 1/01; its cost (24) is neither day's business
+    def assert_the_lot_reads_right(self, m):
+        self.assertAlmostEqual(self.day(m, "2026-12-31"), -1.0, places=6)
+        self.assertAlmostEqual(self.day(m, "2027-01-01"), -2.0, places=6)
+        self.assertAlmostEqual(m["markets"]["KXR-1"]["w"]["today"]["pnl"], -2.0, places=6)
+        self.assertFalse(m["markets"]["KXR-1"]["w"]["today"].get("settled"))
+
+    def test_a_lot_booked_back_costs_only_what_the_price_did(self):
+        b, m = self.build()
+        self.assert_the_lot_reads_right(m)
+        out, back = [e for e in b.exits if e["t"] == "KXR-1"]
+        self.assertEqual((out["kind"], back["kind"], out["pos"], back["pos"]), ("offset", "return", 100, -100))
+        self.assertEqual(out["ts"], _ts("2027-01-01T02:31:00Z") - 0.5)
+        self.assertEqual((back["ts"], out["back"]), (_ts("2027-01-01T11:53:10Z") - 0.5,) * 2)
+        self.assertAlmostEqual(out["amount"] + back["amount"], 0.0, places=9)
+        self.assertEqual((out["label"], back["label"]), ("off the book until Jan 01 06:53 ET", "back on the book"))
+        # the day's own total and the curve say the same as the market rows
+        self.assertAlmostEqual(self.hist(m, "2027-01-01")["pnl"], -2.0 + 0.5, places=2)
+        self.assertAlmostEqual(m["curves"]["today"][-1][2], -1.5, places=2)
+
+    def test_the_old_way_with_the_switch_off(self):
+        with mock.patch.dict(os.environ, {"IMM_DASH_RETURNS": "0"}):
+            b, m = self.build()
+        self.assertEqual([e["kind"] for e in b.exits], ["offset"])
+        self.assertAlmostEqual(self.day(m, "2027-01-01"), 100 * (16 - 24) / 100, places=6)
+        self.assertFalse(os.path.exists(os.path.join(dash.CACHE_DIR, "take_backs.json")))
+
+    def test_without_the_bots_line_the_same_lot_back_unfilled_is_the_return(self):
+        os.remove(os.path.join(self.dir, "incentive-mm-20261230-000000.log"))
+        b, m = self.build()
+        self.assert_the_lot_reads_right(m)
+        self.assertEqual([e["kind"] for e in b.exits], ["offset", "return"])
+
+    def test_the_same_lot_bought_again_is_not_a_return(self):
+        os.remove(os.path.join(self.dir, "incentive-mm-20261230-000000.log"))
+        self._jsonl("fills_2027-01-01.jsonl", [
+            {"ts": _ts("2027-01-01T11:50:00Z"), "fill_id": "f1", "ticker": "KXR-1", "event_ticker": "KXR",
+             "side": "yes", "action": "buy", "count": 100, "yes_price_cents": 24, "is_taker": False,
+             "our_book_side": "bid", "is_pad": False, "pos_before": 0, "pos_after": 100}])
+        b, m = self.build()
+        self.assertEqual([e["kind"] for e in b.exits], ["offset"])
+        self.assertAlmostEqual(self.day(m, "2027-01-01"), 100 * (16 - 24) / 100, places=6)     # bought at 24, now 16
+
+    def test_a_lot_booked_back_onto_a_position_sold_since(self):
+        # sold 40 @ 20 while the lot was away: the return closes them (-$1.60) and leaves 60 @ 24
+        lots = {s[:2]: (100, 24) for s in self.r[:4]}
+        lots.update({("2027-01-01", "05:03"): (-40, 20), ("2027-01-01", "11:48"): (-40, 20),
+                     ("2027-01-01", "11:53"): (60, 24), ("2027-01-01", "19:58"): (60, 24)})
+        self.write_marks(lots)
+        self._jsonl("realized_2027-01-01.jsonl", [
+            {"ts": "2027-01-01T11:54:10+00:00", "ticker": "KXR-1", "event_ticker": "KXR",
+             "realized_delta_dollars": -1.6}])
+        self.write_log(self.LINE.format("-40.00 @ 20.00c", "+60.00 @ 24.00c", "+60.00", "-1.60"))
+        _b, m = self.build()
+        # net 60 held all day by the account, 18 -> 16
+        self.assertAlmostEqual(self.day(m, "2027-01-01"), 60 * (16 - 18) / 100, places=6)
+
+    def test_a_return_outlives_the_record_of_its_drop(self):
+        self.build()
+        with open(os.path.join(dash.CACHE_DIR, "take_backs.json"), encoding="utf-8") as f:
+            kept = json.load(f)
+        self.assertEqual([r["lot"] for r in kept["rows"]], [[100.0, 24.0, 18.0, 20.0]])
+        os.remove(os.path.join(self.dir, "settlements_2027-01-01.jsonl"))
+        os.remove(os.path.join(self.dir, "marks_2026-12-31.jsonl"))
+        self.a = self.a[5:]
+        self.write_marks({s[:2]: (100, 24) for s in self.r[4:]})
+        b, m = self.build()
+        self.assertEqual([(e["kind"], e["pos"]) for e in b.exits if e["t"] == "KXR-1"], [("return", -100.0)])
+        self.assertAlmostEqual(m["markets"]["KXR-1"]["w"]["today"]["pnl"], -2.0, places=6)
+
+    def test_kalshis_later_settlement_counts_once(self):
+        self.write_marks({s[:2]: (100, 24) for s in self.r[:-1]})            # settled NO before 19:58
+        self._jsonl("settlements_2027-01-01.jsonl", [
+            self.drop(), {"ts": "2027-01-01T19:00:00+00:00", "ticker": "KXR-1", "event_ticker": "KXR", "result": "no",
+                          "settle_price_cents": 0.0, "own_pos_at_settle": 100, "own_avg_cents": 24,
+                          "market_realized_dollars": -24.0}])
+        self._jsonl("realized_2027-01-01.jsonl", [
+            {"ts": "2027-01-01T19:00:00+00:00", "ticker": "KXR-1", "event_ticker": "KXR",
+             "realized_delta_dollars": -24.0}])
+        b = dash.Builder(self.NOW, api=True, api_force=False)
+        b.load()
+        asked = []
+        b.market_lookup = lambda tickers: asked.extend(tickers) or {
+            "KXR-1": {"ticker": "KXR-1", "status": "finalized", "result": "no",
+                      "settlement_ts": "2027-01-01T18:59:00Z"}}
+        b.build_exits()
+        self.assertEqual(asked, [])                                          # the account never lost it
+        mk, _e = b.window_markets(b.windows["today"]["start"], b.windows["today"]["end"])
+        self.assertAlmostEqual(mk["KXR-1"]["pnl"], 100 * (0 - 18) / 100, places=6)
+        self.assertEqual(mk["KXR-1"]["settled"], "settled NO")
+
+    def test_the_bots_log_is_read_on_and_only_for_a_drop_with_no_return(self):
+        p = os.path.join(self.dir, "x.log")
+        good = self.LINE.format("+0.00 @ 0.00c", "+100.00 @ 24.00c", "+100.00", "+0.00").encode()
+        other = (b"2027-01-01 11:53:31Z [IMM] own-book take-back: KXQ-1 the +7.00 @ 5.00c dropped 01-01 02:31Z is NOT "
+                 b"taken back: the account's position changed after the drop\n"
+                 b"2027-01-01 11:53:31Z [IMM] own-book take-back: KXQ-1: read failed ('503'); again in 5 min\n")
+        short = good.replace(b"KXR-1", b"KXS-1").replace(b"the +100.00 @ 24.00c", b"the -15.50 @ 7.25c")
+        whole = other * 3 + good + other * 3 + short
+        with open(p, "wb") as f:
+            f.write(whole + good[:60])                                       # the last line still being written
+        want = [{"ts": _ts("2027-01-01T11:53:31Z"), "t": "KXR-1", "pos": 100.0, "avg": 24.0},
+                {"ts": _ts("2027-01-01T11:53:31Z"), "t": "KXS-1", "pos": -15.5, "avg": 7.25}]
+        for chunk in (dash.TAKE_BACK_CHUNK, 500):                            # a chunk may cut a line in two
+            with mock.patch.object(dash, "TAKE_BACK_CHUNK", chunk):
+                self.assertEqual(dash.read_take_backs(p), (want, len(whole)))
+        with open(p, "ab") as f:
+            f.write(good[60:])
+        self.assertEqual(dash.read_take_backs(p, len(whole)), (want[:1], len(whole) + len(good)))
+        self.assertEqual(dash.read_take_backs(p, 10 ** 9)[0], want + want[:1])      # a new file under the name
+        # with every drop's return found, the next build opens no log
+        self.build()
+        with mock.patch.object(dash, "read_take_backs", side_effect=AssertionError("read again")):
+            _b, m = self.build()
+        self.assert_the_lot_reads_right(m)
+
+    # ---- the middle of the book ---------------------------------------------------
+    def test_the_days_pnl_at_the_middle_of_the_book(self):
+        b, m = self.build()
+        # 1/01: KXR 20 -> 21 on 100, KXA 50 -> 52 on 10, against 18 -> 16 and 60 -> 65 at the last trade
+        d, h = m["days"]["2027-01-01"], self.hist(m, "2027-01-01")
+        self.assertAlmostEqual(h["pnl"], -2.0 + 0.5, places=2)
+        self.assertAlmostEqual(h["pnl_mid"], 1.0 + 0.2, places=2)
+        self.assertAlmostEqual(h["net_mid"] - h["net"], 2.7, places=2)
+        self.assertAlmostEqual(d["mid_gap"], 2.7, places=2)
+        self.assertAlmostEqual(m["windows"]["today"]["mid_gap"], 2.7, places=2)
+        # 12/31: the lot went 21 -> 20, KXA stood still at 50 (its last trade 55 -> 60)
+        h = self.hist(m, "2026-12-31")
+        self.assertAlmostEqual(h["pnl"], -1.0 + 0.5, places=2)
+        self.assertAlmostEqual(h["pnl_mid"], -1.0, places=2)
+        s = dash.summary_of(m)
+        self.assertAlmostEqual(s["windows"]["today"]["pnl_mid"], 1.2, places=2)
+        self.assertEqual({r["d"]: r["pnl_mid"] for r in s["days"]}["2026-12-31"], -1.0)
+
+    def test_the_middle_off(self):
+        with mock.patch.dict(os.environ, {"IMM_DASH_MID": "0"}):
+            _b, m = self.build()
+        self.assertIsNone(m["windows"]["today"]["mid_gap"])
+        self.assertNotIn("pnl_mid", self.hist(m, "2027-01-01"))
+        self.assertIsNone(dash.summary_of(m)["windows"]["today"]["pnl_mid"])
+        self.assert_the_lot_reads_right(m)
+
+    def test_one_read_of_a_past_file_gives_what_the_whole_parse_gives(self):
+        for d in ("2026-12-31", "2027-01-01"):
+            path = os.path.join(self.dir, f"marks_{d}.jsonl")
+            val = dash.parse_marks_file(path, keep_hours=False)
+            got = dash.mid_rows(path, [g[:6] for g in val["gone"]])
+            self.assertEqual((got["dmid"], got["gone"]), (val["dmid"], val["gone"]), d)
+        self.assertEqual([g[6] for g in val["gone"]], [20.0])
+
+    def test_past_files_fill_in_one_a_build_newest_first(self):
+        self.write_cycles("2026-12-30", ("05:00:00",))
+        self.a.insert(0, ("2026-12-30", "05:03", 50, 54))
+        self.r.insert(0, ("2026-12-30", "05:03", 21, 20))
+        self.write_marks({s[:2]: (100, 24) for s in self.r})
+        whole = dash.parse_marks_file
+
+        def before_this_change(*a, **k):
+            val = dict(whole(*a, **k))
+            val.pop("dmid")
+            return dict(val, gone=[g[:6] for g in val["gone"]], came=[c[:2] for c in val["came"]])
+        with mock.patch.object(dash, "parse_marks_file", before_this_change):
+            _b, m = self.build()
+        self.assertNotIn("pnl_mid", self.hist(m, "2027-01-01"))
+        have = []
+        for _ in range(2):
+            _b, m = self.build()
+            have.append([r["d"] for r in m["history"] if r.get("pnl_mid") is not None])
+            self.assert_the_lot_reads_right(m)
+        self.assertEqual(have, [["2026-12-31", "2027-01-01"], ["2026-12-30", "2026-12-31", "2027-01-01"]])
+        self.assertAlmostEqual(self.hist(m, "2026-12-30")["pnl_mid"], 0.0, places=2)
+        self.assertIsNotNone(m["windows"]["today"]["mid_gap"])
+
+
 class ShortWindowTests(unittest.TestCase):
     """The Movers' 15 min / 30 min / 1 hour / 3 hours: between two 5-minute
     position snapshots, with the rewards of the cycles in between."""

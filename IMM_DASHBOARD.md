@@ -31,6 +31,7 @@ every 10 minutes by the `KL imm dashboard` task.
 | Projected full day (Today only; replaced the "now $X/day run-rate" line 2026-10-02) | modeled rewards so far + the bot's last full cycle carried to 00:00 ET: each market keeps its share of its pool (`est_frac x pool_per_day`), rescaled every ET hour to the size the bot quotes then (`share_at`: k f / (1 + (k-1) f), k = `incentive_mm.hour_size_mult` then / now; it put 10/2's 10:00 ET drop from x2 to x1 at $751/day against $788 logged), until the market's cutoff or program end. n/a when no cycle in 15 min. A model: before the $1 floor; new markets and competition changes are not in it | `cycle_log_*.csv`, the decision snapshot, the bot's size schedule |
 | Trading P&L | mark-to-market on the bot's own book: realized in the window + change in unrealized between the 5-minute position snapshots at the window's edges + exits the bot does not book (below). Open positions are valued at Kalshi's last trade (`last_cents`, as the portfolio email; a market that never traded at the bot's own mark) from the first snapshot that carries it (2026-11-10; Kalshi's own `portfolio_value` is the positions at their last trade, which the portfolio email reproduces to the cent), at the bot's mark (`mark_cents`) before (the rows the reverted 10/29 deploy wrote 02:18-02:31Z 10/30 included: `LAST_TRADE_FROM`); a window that spans that snapshot leaves the change of basis out (`rebase_in`). Mark-outs stay on `mark_cents` | `realized_*`, `marks_*`, `settlements_*`, Kalshi market results |
 | Net | modeled rewards + trading P&L | |
+| Trading and net at the middle of the book (Jack 2027-01-01: "Do 2") | the same P&L with open positions at the bot's own mark (`mark_cents`: the mid, or the last trade kept inside a one-sided or very wide book) instead of Kalshi's last trade. Shown under the trading total and as two History columns; `mid_gap` on a window or a day is the dollars between the two (`Builder.mid_gap`), `pnl_mid` in the summary file. The last trade stays the basis everywhere else. 2026-12-31: trading -$883.45 at the last trade, +$63.35 at the middle. n/a on a window that reaches a day whose marks file was cached before these totals were kept: one such file is read again per build, the newest first | `marks_*` |
 | Credited | Kalshi credits by credit date (IMM-attributable when the calibration has it) | `reward_credits.csv` |
 
 **Exits the bot does not book** are valued at Kalshi's actual settlement:
@@ -44,7 +45,19 @@ zeroed by its startup reconcile; ledger short +$62.38). Since 2026-09-29 the
 bot books both itself (scalar at `settlement_value`, void at cost; the
 reconcile settles instead of zeroing), so new exits of either kind should not
 appear. Only an exit Kalshi has not settled counts as a transfer at the last
-mark. Results are cached in `cache/exit_results.json`. Days are **ET calendar
+mark. Results are cached in `cache/exit_results.json`.
+
+**A position the bot dropped on a bad read and booked back** (since 2027-01-01;
+Jack: "Do 2"). The drop is an exit at its last mark. Until this change the
+return had no entry, so everything the lot had lost or made since it was bought
+read as a loss or a gain of the day it came back: -$155.73 over five markets on
+2027-01-01. The return is now booked as the drop's mirror (`build_exits`), so
+only what the price did in between counts. It is found by the bot's own log line
+("own-book take-back", kept in `cache/take_backs.json`; the log is read only
+while a drop from the last 8 days has no return), or by the same position at the
+same cost coming back with no fill. Kalshi is never asked about either half.
+
+Days are **ET calendar
 days**; the bot's own halt counter rolls at 5am CT and is shown under Risk
 next to the daily-loss meter.
 
@@ -395,7 +408,9 @@ signed in as Jack).
 `IMM_DASH_DIR`, `IMM_DASH_HISTORY_DAYS` (30), `IMM_DASH_API_TTL_MIN` (60),
 `IMM_DASH_PROGRAMS_TTL_MIN` (30), `IMM_DASH_PROMISING_EST` (3.0),
 `IMM_DASH_PROMISING_LEFT` (500), `IMM_DASH_EXTRA_PER_EVENT` (3),
-`IMM_DASH_EXTRA_MAX_BOOKS` (120), `IMM_DASH_TITLE_BUDGET` (80).
+`IMM_DASH_EXTRA_MAX_BOOKS` (120), `IMM_DASH_TITLE_BUDGET` (80),
+`IMM_DASH_MID` (1; 0 leaves out the figures at the middle of the book),
+`IMM_DASH_RETURNS` (1; 0 books a returned position the old way).
 
 ## Guarantees
 

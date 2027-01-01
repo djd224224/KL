@@ -648,7 +648,7 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 
 ## 3. Judgment rules (Jack's, from the memory notes; they override instinct)
 
-- **MTM including unsettled, marked at the last trade** (dashboard convention since 11/09). Never settled-only.
+- **MTM including unsettled, marked at the last trade** (dashboard convention since 11/09). Never settled-only. Section 1 also gives the day at the middle of the book (Jack 2027-01-01: "Do 2"). The last trade stays the basis. When the two disagree by more than the finding is worth, say so: one small trade in a thin market moves the last trade with the book unmoved.
 - **A model is not a measurement.** Label it, and prefer re-deriving from source data over a constant.
 - **Build the rule as stated.** When Jack states a mechanism, propose that mechanism armed with a kill switch, and put your objections in "what this does not fix". Don't substitute a nicer proxy shipped observe-only.
 - **Sweep the class:** after one instance, audit the whole input space and report "audited N, found K".

@@ -2601,6 +2601,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
           f'<span style="font-size:16px;color:{MUTED}"> net</span></div>')
         a(f'<div style="font-size:14px;color:{MUTED}">Rewards {_num(d.get("rew"))} &middot; Trading {_num(d.get("pnl"))}'
           f' &middot; 7-day avg {_num(w7.get("mean"))}/day</div>')
+        if sc.get("mid_gap") is not None:     # Jack 2027-01-01: "Do 2"; the last trade stays the basis
+            a(f'<div style="font-size:13px;color:{MUTED}">At the middle of the book instead of the last trade: '
+              f'trading {_num(rv._f(d.get("pnl")) + sc["mid_gap"])} &middot; net {_num(rv._f(d.get("net")) + sc["mid_gap"])}</div>')
     if fallback_reason:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
@@ -2808,6 +2811,9 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
     if d:
         L.append(f"Net {money(d.get('net'))} (rewards {money(d.get('rew'))}, trading {money(d.get('pnl'))}); "
                  f"7-day avg {money(w7.get('mean'))}/day.")
+        if sc.get("mid_gap") is not None:
+            L.append(f"At the middle of the book instead of the last trade: trading "
+                     f"{money(rv._f(d.get('pnl')) + sc['mid_gap'])}, net {money(rv._f(d.get('net')) + sc['mid_gap'])}.")
     if fallback_reason:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
         L += waitlist_text(ctx)

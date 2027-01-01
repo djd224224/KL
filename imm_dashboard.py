@@ -31,7 +31,12 @@ WHAT EACH HEADLINE NUMBER IS (the page repeats these next to the numbers):
                     "manual_offset" before 2026-09-29 and positions that leave
                     its book with no record, valued at Kalshi's settlement price;
                     only an exit Kalshi has not settled is a transfer out at
-                    its last mark. Audited 2026-09-29 against a replay of
+                    its last mark. A lot the bot dropped on a bad read and
+                    booked back is a transfer out and the same one back in,
+                    both at the mark it left at (TAKE_BACK_DAYS). Open
+                    positions are valued at Kalshi's last trade; the same
+                    P&L at the middle of the book is shown beside it
+                    (mid_gap). Audited 2026-09-29 against a replay of
                     Kalshi's own fills and settlement results: equal to the
                     cent on 9/16, 9/22, 9/27, 9/28, 9/29 and the 7-day window.
   Net               modeled rewards + trading P&L.
@@ -246,6 +251,28 @@ DAY_FIELDS = ("rew", "pnl", "real", "du", "xfer", "fills", "cts", "usd", "mk", "
 FX_KEYS = ("fe", "fe_cts", "m5", "m5_cts", "m4", "m4_cts", "mt", "mt_cts")
 VANISH_REAPPEAR_SECS = 6 * 3600   # a position back within this long was only a blip
 EXIT_RESULTS_TTL = 3600           # re-ask Kalshi about an unsettled exit hourly
+# A LOT THE BOT BOOKED BACK (Jack 2027-01-01: "Do 2"). A bad positions read can
+# drop a lot from the bot's book (a "manual_offset" row), and the bot books it
+# back once Kalshi shows it never left (incentive_mm._take_back, 876c0c1). The
+# drop is an exit at its last mark; with no entry for the return, all the lot
+# had lost (or made) since it was bought read as a loss (or a gain) of the day
+# it came back: -$141.78 on one market on 2027-01-01. The return is booked as
+# the drop's mirror, so only what the price did in between is left
+# (Builder.build_exits). Off: IMM_DASH_RETURNS=0.
+TAKE_BACK_DAYS = 8                # the bot's POS_TAKEBACK_DAYS (7) and a day
+TAKE_BACK_CHUNK = 8_000_000       # bytes of the bot's log read at a time
+TAKE_BACK_KEY = b"own-book take-back: "
+TAKE_BACK_RX = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)Z \[[^\]]*\] own-book take-back: (\S+) own .*?; "
+                          r"the ([+-][\d.]+) @ ([\d.]+)c dropped ")
+LOT_TOL = 0.02                    # contracts: the log prints a lot to 0.01
+# THE MIDDLE BESIDE THE LAST TRADE (Jack 2027-01-01: "Do 2"). A position is
+# valued at Kalshi's last trade, as Kalshi values the account; one small trade
+# in a thin market moves that by hundreds of dollars with the book unmoved. The
+# day's P&L is shown at the bot's own marks too (the middle of the book, or the
+# last trade kept inside a one-sided or very wide one). Off: IMM_DASH_MID=0.
+# A completed marks file cached before those totals were kept is read once
+# more for them (mid_rows), the newest first, this many a build.
+MID_FILES_PER_BUILD = 1
 
 # Guards that mean "something went wrong / risk stood us down" rather than a
 # structural reason (band, cutoff, qualify). Names from IMM_LOGGING.md.
@@ -1820,6 +1847,51 @@ def _marks_rows(r, max_ts, snaps, mids, on_last) -> bool:
     return True
 
 
+def mid_on() -> bool:
+    return os.environ.get("IMM_DASH_MID", "1").strip() != "0"
+
+
+def _mid_less_val(book, mids) -> float:
+    """$ the positions of one snapshot are worth at the bot's own marks, less
+    their worth as valued (the last trade). One with no price counts at cost."""
+    d = 0.0
+    for t, (pos, avg, val) in book.items():
+        mk = mids.get(t)
+        if mk != val:
+            d += pos * ((mk if mk is not None else avg) - (val if val is not None else avg)) / 100.0
+    return round(d, 4)
+
+
+def _mid_or_cost(mids, t, avg):
+    mk = mids.get(t)
+    return avg if mk is None else mk
+
+
+def mid_rows(path: str, gone) -> dict:
+    """{"dmid", "gone"} as parse_marks_file returns them, for a completed file
+    cached without them: one pass that holds a dozen snapshots at a time (a
+    whole read takes over a gigabyte). `gone`: the file's cached rows."""
+    want = {(g[0], g[4]) for g in gone}
+    snaps, mids, on_last = defaultdict(dict), defaultdict(dict), set()
+    dmid, left = defaultdict(float), {}
+
+    def close(ts):
+        book, mk = snaps.pop(ts), mids.pop(ts)
+        on_last.discard(ts)
+        dmid[ts] += _mid_less_val(book, mk)
+        for t in book:
+            if (t, ts) in want:
+                left[(t, ts)] = _mid_or_cost(mk, t, book[t][1])
+    for r in iter_jsonl(path):
+        _marks_rows(r, None, snaps, mids, on_last)
+        if len(snaps) > 12:
+            close(min(snaps))
+    for ts in sorted(snaps):
+        close(ts)
+    return {"dmid": sorted(dmid.items()),
+            "gone": [tuple(g[:6]) + (left.get((g[0], g[4])),) for g in gone]}
+
+
 def _read_marks_live(path: str, max_ts, live, whole: bool):
     """parse_marks_file's rows for a plain file, read on from the state the
     last call saved in `live` (a LiveCheckpoints): (snaps, mids, on_last).
@@ -1863,8 +1935,9 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
                  snapshot at or after each hour boundary (keep_hours only)
          last    (snap_ts, {ticker: (pos, avg, mark)}) -- the newest snapshot
          first   the oldest snapshot, same shape (the file-boundary diff)
-         gone    [(ticker, pos, avg, mark, last_seen_ts, first_missing_ts)]
-         came    [(ticker, first_seen_ts)] between consecutive snapshots
+         gone    [(ticker, pos, avg, mark, last_seen_ts, first_missing_ts,
+                 the bot's own mark or the cost)]
+         came    [(ticker, first_seen_ts, pos, avg)] between consecutive snapshots
          edges   {et_midnight_ts: (snap_ts, book)} -- first snapshot of each ET day
          fine    [(snap_ts, book)] every snapshot at or after fine_from, oldest
                  first (the Movers' short windows)
@@ -1873,6 +1946,7 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
          lastkey (first snapshot valued at the last trade?, newest one?,
                  the first snapshot's rebase)
          last_mids {ticker: the bot's own mark} of the newest snapshot
+         dmid    [(snap_ts, $ at the bot's own marks less $ as valued)]
     A position is valued at Kalshi's last trade when its row carries one
     (last_cents, at or after LAST_TRADE_FROM), as the portfolio email and
     Kalshi's own portfolio_value value it, else at
@@ -1944,10 +2018,10 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
         pa, pb = snaps[a], snaps[b]
         for t, (p, avg, mk) in pa.items():
             if t not in pb:
-                gone.append((t, p, avg, mk, a, b))
-        for t in pb:
+                gone.append((t, p, avg, mk, a, b, _mid_or_cost(mids[a], t, avg)))
+        for t, (p, avg, _mk) in pb.items():
             if t not in pa:
-                came.append((t, b))
+                came.append((t, b, p, avg))
     if queries:
         # per ticker: sorted [(ts, mark)] only for tickers queried
         want = defaultdict(list)
@@ -1967,7 +2041,8 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
     return {"totals": totals, "hours": hours if keep_hours else {}, "last": last,
             "first": first, "gone": gone, "came": came, "edges": edges, "fine": fine,
             "switch": switch, "lastkey": lastkey,
-            "last_mids": dict(mids[order[-1]]) if order else {}}
+            "last_mids": dict(mids[order[-1]]) if order else {},
+            "dmid": [(ts, _mid_less_val(snaps[ts], mids[ts])) for ts in order]}
 
 
 # ----------------------------------------------------------------------------
@@ -2088,6 +2163,50 @@ def load_settlements(first_day: str):
                             "real": _f(r.get("market_realized_dollars"))})
     out.sort(key=lambda x: x["ts"])
     return out
+
+
+def returns_on() -> bool:
+    return os.environ.get("IMM_DASH_RETURNS", "1").strip() != "0"
+
+
+def read_take_backs(path: str, offset: int = 0):
+    """([{"ts", "t", "pos", "avg"}] of each dropped lot the bot's log books
+    back after byte `offset`, the offset read to: the end of the last whole
+    line)."""
+    rows = []
+    with open(path, "rb") as f:
+        if offset > os.fstat(f.fileno()).st_size:
+            offset = 0                    # another file under the same name
+        while True:
+            f.seek(offset)
+            buf = f.read(TAKE_BACK_CHUNK)
+            end = buf.rfind(b"\n") + 1
+            if not end:
+                return rows, offset
+            i = buf.find(TAKE_BACK_KEY, 0, end)
+            while i >= 0:
+                b = buf.find(b"\n", i)
+                m = TAKE_BACK_RX.match(buf[buf.rfind(b"\n", 0, i) + 1:b].decode("utf-8", "replace"))
+                if m:                     # not the lines that say a lot was NOT taken back
+                    rows.append({"ts": datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
+                                 .replace(tzinfo=timezone.utc).timestamp(),
+                                 "t": m[2], "pos": float(m[3]), "avg": float(m[4])})
+                i = buf.find(TAKE_BACK_KEY, b, end)
+            offset += end
+
+
+def pair_take_backs(settlements, rows) -> None:
+    """Each booked-back lot to the newest drop of it before that time: the
+    drop's settlement row gets "back", the lot's row."""
+    drops = [s_ for s_ in settlements if s_["result"] == "manual_offset"]
+    for s_ in drops:
+        s_.pop("back", None)
+    for r in sorted(rows, key=lambda r: r["ts"]):
+        for s_ in reversed(drops):
+            if (s_["t"] == r["t"] and s_["ts"] < r["ts"] and "back" not in s_
+                    and abs(s_["pos"] - r["pos"]) <= LOT_TOL):
+                s_["back"] = r
+                break
 
 
 def load_toxic(first_day: str):
@@ -2944,6 +3063,7 @@ class Builder:
         self.warnings = []
         self.timing = {}
         self.exits = []
+        self.take_backs, self.take_back_logs = [], {}      # lots the bot booked back (_load_take_backs)
         self.market_lookup = None     # tests inject {ticker: market} lookups
         self.event_lookup = None      # ... and an event -> {mutually_exclusive, markets} one
         self.series_list = None       # ... and Kalshi's series records (() -> [record])
@@ -3070,6 +3190,7 @@ class Builder:
         self.fills = load_fills(self.first_day)
         self.realized = load_realized(self.first_day)
         self.settlements = load_settlements(self.first_day)
+        self._load_take_backs()
         self._retime_realized()
         self.toxic = load_toxic(datetime.fromtimestamp(self.now - 3 * 86400, timezone.utc)
                                 .strftime("%Y-%m-%d"))
@@ -3085,6 +3206,55 @@ class Builder:
         self.credit_rows, self.calib = load_credits()
         self.env = launcher_env()
         self._t("misc", t0)
+
+    def _load_take_backs(self):
+        """self.take_backs: every dropped lot the bot booked back
+        (read_take_backs), from CACHE_DIR/take_backs.json and, while a drop
+        the bot could still book back stands without its return, from what its
+        logs have added since the last build; each goes to its drop
+        (pair_take_backs)."""
+        self.take_backs, self.take_back_logs = [], {}
+        if not returns_on():
+            return
+        c = load_json(os.path.join(CACHE_DIR, "take_backs.json"), {})
+        first = _utc_day_start(self.first_day)
+        self.take_backs = [r for r in c.get("rows") or [] if r["ts"] >= first]
+        self.take_back_logs = dict(c.get("logs") or {})
+        pair_take_backs(self.settlements, self.take_backs)
+        waiting = [s_["ts"] for s_ in self.settlements
+                   if s_["result"] == "manual_offset" and "back" not in s_
+                   and s_["ts"] >= self.now - TAKE_BACK_DAYS * 86400]
+        if not waiting:
+            return
+        have = {(r["ts"], r["t"]) for r in self.take_backs}
+        logs = {}
+        for p in sorted(glob.glob(os.path.join(STATUS_DIR, "incentive-mm-*.log"))):
+            name = os.path.basename(p)
+            try:
+                if os.stat(p).st_mtime < min(waiting):
+                    continue
+                rows, logs[name] = read_take_backs(p, int(self.take_back_logs.get(name) or 0))
+            except OSError as e:
+                log(f"! {name}: booked-back lots not read ({e!r})")
+                logs[name] = self.take_back_logs.get(name) or 0
+                continue
+            new = [r for r in rows if (r["ts"], r["t"]) not in have]
+            self.take_backs += new
+            if new:
+                log(f"{name}: {len(new)} dropped lot(s) the bot booked back")
+        self.take_back_logs = logs
+        pair_take_backs(self.settlements, self.take_backs)
+        self._save_take_backs()
+
+    def _save_take_backs(self):
+        path = os.path.join(CACHE_DIR, "take_backs.json")
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"logs": self.take_back_logs, "rows": self.take_backs}, fh)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log(f"! booked-back lots not saved ({e!r})")
 
     def _load_marks(self):
         cache = FileCache("marks")
@@ -3121,13 +3291,19 @@ class Builder:
         # the first snapshot valued at Kalshi's last trade (parse_marks_file):
         # (ts, rebase), and the newest snapshot's own marks (the mark-outs)
         self.switch, self.last_mids = None, {}
+        self.mid_diff = {}               # {ts: $ at the bot's own marks less $ as valued}
         prev_on_last = None              # the previous file's newest snapshot was?
-        prev_last = None
+        prev_last = prev_mids = None
         files = day_files("marks", "jsonl", self.first_day)
         live_path = files[-1][1] if files else None
         keep_names = set()
         live = LiveCheckpoints("marks_live")
         growing = set()
+        # completed files cached before the totals at the bot's own marks were
+        # kept (mid_rows): the newest of them, MID_FILES_PER_BUILD a build
+        owed = [path for _d, path in reversed(files)
+                if "dmid" not in (cache.get(path) or {"dmid": 0})] if mid_on() else []
+        fill_mid = set(owed[:MID_FILES_PER_BUILD])
         for day, path in files:
             keep_names.add(os.path.basename(path))
             dt_day = _utc_day_start(day)
@@ -3185,6 +3361,12 @@ class Builder:
                     + (f" ({len(q)} mark-out queries)" if q else ""))
             else:
                 trim = {}
+                if path in fill_mid:
+                    t1 = time.time()
+                    trim.update(mid_rows(path, val.get("gone") or []))
+                    val = dict(val, **trim)
+                    log(f"read {os.path.basename(path)} for its totals at the middle of the book in "
+                        f"{time.time() - t1:.0f}s ({len(owed) - len(fill_mid)} file(s) left)")
                 if not keep_hours and val.get("hours"):
                     trim["hours"] = {}
                 if not want_fine and val.get("fine"):
@@ -3194,6 +3376,7 @@ class Builder:
             if want_fine:
                 self.fine_snaps.extend(s for s in val.get("fine") or () if s[0] >= fine_from)
             self.snap_totals.extend(val["totals"])
+            self.mid_diff.update(val.get("dmid") or ())
             if keep_hours:
                 self.hour_snaps.update(val["hours"])
             for m_ts, snap in (val.get("edges") or {}).items():
@@ -3205,10 +3388,11 @@ class Builder:
                 pa, pb = prev_last[1], first[1]
                 for t, (p_, a_, mk_) in pa.items():
                     if t not in pb:
-                        self.gone.append((t, p_, a_, mk_, prev_last[0], first[0]))
-                for t in pb:
+                        self.gone.append((t, p_, a_, mk_, prev_last[0], first[0],
+                                          None if prev_mids is None else _mid_or_cost(prev_mids, t, a_)))
+                for t, (p_, a_, _mk) in pb.items():
                     if t not in pa:
-                        self.came.append((t, first[0]))
+                        self.came.append((t, first[0], p_, a_))
             lk = val.get("lastkey")      # absent from files cached before 10/30
             if self.switch is None:
                 if val.get("switch"):
@@ -3220,7 +3404,7 @@ class Builder:
             elif val["last"][0]:
                 prev_on_last = False
             if val["last"][0]:
-                prev_last = val["last"]
+                prev_last, prev_mids = val["last"], val.get("last_mids")
             if path == live_path or val["last"][0] > self.last_snap[0]:
                 if val["last"][0] >= self.last_snap[0]:
                     self.last_snap = val["last"]
@@ -3277,7 +3461,8 @@ class Builder:
         A fill-driven row moves to its booking time less FILL_BOOK_LAG (a
         fast-lane booking stays after the previous full cycle's snapshot); a
         settlement-driven row, booked mid-cycle, moves to just before its
-        cycle's start."""
+        cycle's start, as does the row of a dropped lot booked back onto a
+        position the bot had traded since (_load_take_backs)."""
         self._cycle_sorted = sorted(set(self.cycles))
         fills_b = defaultdict(list)
         for f in self.fills:
@@ -3285,6 +3470,8 @@ class Builder:
         setl_b = defaultdict(list)
         for s_ in self.settlements:
             setl_b[s_["t"]].append(s_["ts"])
+        for r in self.take_backs:
+            setl_b[r["t"]].append(r["ts"])
         for d in (fills_b, setl_b):
             for v in d.values():
                 v.sort()
@@ -3327,7 +3514,15 @@ class Builder:
         market Kalshi has settled (yes / no / scalar at settlement_value; a
         void refunds cost) is booked as realized at that price; anything else
         is a transfer out at the last mark (no P&L from the last mark on).
-        Without the API the transfer rule applies and the exit is flagged."""
+        Without the API the transfer rule applies and the exit is flagged.
+
+        A lot that came back (TAKE_BACK_DAYS above) is never resolved: it is a
+        transfer out at its last mark and, when it returned, the same transfer
+        the other way ("return": the lot with its sign turned, same average
+        and mark), so the two cancel and what is left is the price's move in
+        between. The return is the bot's own line for the lot; without one,
+        the same lot at the same average in the ticker's next snapshot, with
+        no fill of it since. Both entries carry "back", the return's time."""
         fills_by = defaultdict(list)
         for f in self.fills:
             fills_by[f["t"]].append(f)
@@ -3335,8 +3530,8 @@ class Builder:
         for s_ in self.settlements:
             setl_by[s_["t"]].append(s_)
         came_by = defaultdict(list)
-        for t, ts in self.came:
-            came_by[t].append(ts)
+        for c in sorted(self.came, key=lambda c: c[1]):
+            came_by[c[0]].append(c)
         gone_by = defaultdict(list)
         for g in self.gone:
             gone_by[g[0]].append(g)
@@ -3346,28 +3541,72 @@ class Builder:
             if s_["result"] != "manual_offset":
                 continue
             g = [x for x in gone_by.get(s_["t"], []) if x[4] <= s_["ts"] + 60 and x[5] >= s_["ts"] - 3600]
+            back = s_.get("back")
             if g:
                 g = max(g, key=lambda x: x[4])
                 pos, avg, mk = g[1], g[2], g[3]
             else:
                 pos, avg, mk = s_["pos"], s_["avg"], None
+                if back:             # traded in the cycle that dropped it: no such row
+                    mk = back["lot"][2] if "lot" in back else self._mark_before(s_["t"], s_["ts"], pos)
+            mk = mk if mk is not None else avg
+            mid = (g[6] if len(g) > 6 else None) if g else mk
             c0 = self._cycle_start(s_["ts"])
-            exits.append({"ts": (c0 - 0.5) if c0 is not None else s_["ts"], "t": s_["t"],
-                          "pos": pos, "avg": avg,
-                          "mark": mk if mk is not None else avg, "kind": "offset"})
+            e = {"ts": (c0 - 0.5) if c0 is not None else s_["ts"], "t": s_["t"],
+                 "pos": pos, "avg": avg, "mark": mk, "mid": mid, "kind": "offset"}
+            if back:
+                e["back"] = self._back_ts(back)
+                if back.get("lot") != [pos, avg, mk, mid]:
+                    back["lot"] = [pos, avg, mk, mid]
+                    self._save_take_backs()
+            exits.append(e)
         # (2) vanished positions
-        for (t, pos, avg, mk, last_ts, gone_ts) in self.gone:
+        for g in self.gone:
+            t, pos, avg, mk, last_ts, gone_ts = g[:6]
             if any(last_ts - 3600 <= x["ts"] <= gone_ts + VANISH_REAPPEAR_SECS for x in setl_by.get(t, [])):
                 continue                                  # a settlement / offset row covers it
             before = [f for f in fills_by.get(t, []) if f["ts"] <= gone_ts + 60]
             if before and abs(before[-1]["pos1"]) < 0.05:
                 continue                                  # closed by a fill
-            if any(gone_ts <= c <= gone_ts + VANISH_REAPPEAR_SECS for c in came_by.get(t, [])):
+            if any(gone_ts <= c[1] <= gone_ts + VANISH_REAPPEAR_SECS for c in came_by.get(t, [])):
                 continue                                  # a blip: back within hours
             exits.append({"ts": gone_ts - 0.001, "t": t, "pos": pos, "avg": avg,
-                          "mark": mk if mk is not None else avg, "kind": "vanish"})
+                          "mark": mk if mk is not None else avg, "kind": "vanish",
+                          "mid": g[6] if len(g) > 6 else None})
+        # the returns
+        if returns_on():
+            for e in exits:
+                if "back" in e:
+                    continue
+                c = next((c for c in came_by.get(e["t"], []) if c[1] > e["ts"]), None)
+                if (c and len(c) > 3 and abs(c[2] - e["pos"]) <= LOT_TOL and abs(c[3] - e["avg"]) <= 0.01
+                        and not any(e["ts"] <= f["ts"] < c[1] for f in fills_by.get(e["t"], []))):
+                    e["back"] = c[1] - 0.5
+        exits += [dict(e, ts=e["back"], pos=-e["pos"], kind="return") for e in exits if "back" in e]
+        # a return whose drop is older than the files read
+        known = {id(s_.get("back")) for s_ in self.settlements}
+        for r in self.take_backs:
+            if "lot" in r and id(r) not in known:
+                pos, avg, mk, mid = r["lot"]
+                exits.append({"ts": self._back_ts(r), "t": r["t"], "pos": -pos, "avg": avg, "mark": mk,
+                              "mid": mid, "kind": "return", "back": self._back_ts(r)})
         self.exits = sorted(exits, key=lambda e: e["ts"])
         self._resolve_exits()
+
+    def _back_ts(self, r) -> float:
+        """A booked-back lot's time: just before the snapshot of its cycle."""
+        c1 = self._cycle_start(r["ts"])
+        return (c1 - 0.5) if c1 is not None else r["ts"]
+
+    def _mark_before(self, t: str, ts: float, pos: float):
+        """The mark of the newest kept snapshot before `ts` that holds `pos`
+        of `t`, or None."""
+        kept = [s for s in [*self.hour_snaps.values(), *self.fine_snaps] if s[0] < ts]
+        for _ts, book in sorted(kept, key=lambda s: -s[0]):
+            r = book.get(t)
+            if r and abs(r[0] - pos) <= LOT_TOL:
+                return r[2]
+        return None
 
     def _resolve_exits(self):
         """Kalshi's market record for each exit (result, settlement value and
@@ -3375,9 +3614,9 @@ class Builder:
         forever, unsettled ones re-read hourly. Then value each exit."""
         path = os.path.join(CACHE_DIR, "exit_results.json")
         cache = load_json(path, {})
-        want = sorted({e["t"] for e in self.exits
-                       if e["t"] not in cache or (not cache[e["t"]].get("final")
-                                                  and self.now - cache[e["t"]].get("at", 0) > EXIT_RESULTS_TTL)})
+        want = sorted({e["t"] for e in self.exits if "back" not in e
+                       and (e["t"] not in cache or (not cache[e["t"]].get("final")
+                                                    and self.now - cache[e["t"]].get("at", 0) > EXIT_RESULTS_TTL))})
         if want and self.api:
             try:
                 got = (self.market_lookup or _kalshi_markets)(want)
@@ -3399,6 +3638,12 @@ class Builder:
                 log(f"! exit results read failed ({e!r}); unresolved exits count as transfers")
         n_set = n_xfer = n_unres = 0
         for e in self.exits:
+            if "back" in e:                              # the account never lost it
+                e["amount"] = e["pos"] * (e["mark"] - e["avg"]) / 100.0
+                e["realized"] = False
+                e["label"] = ("back on the book" if e["kind"] == "return" else
+                              f"off the book until {datetime.fromtimestamp(e['back'], ET):%b %d %H:%M} ET")
+                continue
             c = cache.get(e["t"])
             px = None
             if c and c.get("final"):
@@ -3427,9 +3672,11 @@ class Builder:
                     n_unres += 1
                 n_xfer += 1
         if self.exits:
-            log(f"exits: {len(self.exits)} ({sum(1 for e in self.exits if e['kind'] == 'vanish')} vanished), "
+            n_back = sum(1 for e in self.exits if e["kind"] == "return")
+            log(f"exits: {len(self.exits) - n_back} ({sum(1 for e in self.exits if e['kind'] == 'vanish')} vanished), "
                 f"{n_set} valued at Kalshi's settlement, {n_xfer} as transfers at the last mark"
-                + (f", {n_unres} unresolved" if n_unres else ""))
+                + (f", {n_unres} unresolved" if n_unres else "")
+                + (f", {n_back} back on the book since" if n_back else ""))
 
     def exits_in(self, a: float, b: float):
         return [e for e in self.exits if a <= e["ts"] < b]
@@ -3691,6 +3938,22 @@ class Builder:
         sw = getattr(self, "switch", None)
         return sw[1] if sw and e0 < sw[0] <= e1 else {}
 
+    def mid_gap(self, e0: float, e1: float):
+        """$ to add to the trading P&L from snapshot e0 to snapshot e1 to have
+        it at the bot's own marks (the middle of the book) rather than at
+        Kalshi's last trade; None when a mark it needs is not on file."""
+        d0, d1 = self.mid_diff.get(e0), self.mid_diff.get(e1)
+        if d0 is None or d1 is None or not mid_on():
+            return None
+        gap = d1 - d0 + sum(r for r, _g in self.rebase_in(e0, e1).values())
+        for e in self.exits_in(e0, e1):
+            if e["realized"]:
+                continue                     # out at Kalshi's settlement either way
+            if e["mid"] is None:
+                return None
+            gap += e["pos"] * (e["mid"] - e["mark"]) / 100.0
+        return round(gap, 2)
+
     def total_u_at(self, t: float):
         """(snap_ts, total unrealized) of the first snapshot at/after t."""
         if not self.snap_totals:
@@ -3818,8 +4081,9 @@ class Builder:
                 mm["_sv"] = e["settle_px"]
             else:
                 mm["xfer"] += e["amount"]            # out at its last mark
-                mm["_xm"] = e["mark"]
-            mm["settled"] = e["label"]
+                mm["_xm"] = e["mark"] if e["kind"] != "return" else None
+            if "back" not in e:
+                mm["settled"] = e["label"]
         mkh = getattr(self, "markouts_h", None) or {}
         nowv = getattr(self, "now_values", None) or {}
         for f in self.fills:
@@ -4022,7 +4286,8 @@ class Builder:
                            (round(v["pos1"], 2) if "pos1" in v else None),
                            v.get("mk0"), v.get("mk1"), v["settled"] or 0,
                            round(v["cr"], 4), round(v["cs"], 4), fx_array(v)]
-            out[iso] = {"s": a, "e": b, "ok": bool(ok), "e0": e0, "e1": e1, "m": rows}
+            out[iso] = {"s": a, "e": b, "ok": bool(ok), "e0": e0, "e1": e1, "m": rows,
+                        "mid_gap": self.mid_gap(e0, e1) if ok else None}
             if not detail:
                 continue
             out[iso]["c"] = (self.curve(a, b, DAY_CURVE_STEP) if ok else
@@ -4475,6 +4740,10 @@ class Builder:
                     row["pnl"] = round(pnl, 2)
                     row["real"] = round(real, 2)
                     row["net"] = round(rew + pnl, 2)     # from the unrounded parts
+                    gap = self.mid_gap(u0[0], u1[0])
+                    if gap is not None:
+                        row["pnl_mid"] = round(pnl + gap, 2)
+                        row["net_mid"] = round(rew + pnl + gap, 2)
             day_fills = [f for f in self.fills if a <= f["ts"] < b]
             row["fills"] = len(day_fills)
             row["cts"] = round(sum(f["n"] for f in day_fills), 1)
@@ -4803,7 +5072,8 @@ class Builder:
         model = {
             "generated": self.now,
             "generated_et": datetime.fromtimestamp(self.now, ET).strftime("%a %b %d, %I:%M %p ET").replace(" 0", " "),
-            "windows": {k: dict(w, pnl_na=not wins[k][1][2])
+            "windows": {k: dict(w, pnl_na=not wins[k][1][2],
+                                mid_gap=self.mid_gap(*wins[k][1][:2]) if wins[k][1][2] else None)
                         for k, w in (list(self.windows.items()) + list(short_meta.items())
                                      + ([("all", inc_meta)] if inc_meta else []))},
             "inc": inc_page,
@@ -5574,7 +5844,11 @@ def summary_of(model: dict) -> dict:
                the 7 days; pnl_na = the position log does not cover it
       days     each ET day as its day card shows it (click the day on the
                page); pnl None where "ok" is false, live = the day was still
-               running at this build"""
+               running at this build
+    pnl_mid is the trading P&L with positions at the middle of the book
+    instead of Kalshi's last trade (Builder.mid_gap); None when not on file."""
+    def at_mid(pnl, w):
+        return None if w.get("mid_gap") is None else round(pnl + w["mid_gap"], 2)
     wins = {}
     for key in SUMMARY_WINDOWS:
         w = (model.get("windows") or {}).get(key)
@@ -5593,7 +5867,8 @@ def summary_of(model: dict) -> dict:
                 e[0] += _f(o.get("rew"))
                 e[1] += _f(o.get("pnl"))
         out = {"start": w.get("start"), "end": w.get("end"), "desc": w.get("desc"),
-               "pnl_na": bool(w.get("pnl_na")), **{k: round(v, 2) for k, v in tot.items()}}
+               "pnl_na": bool(w.get("pnl_na")), **{k: round(v, 2) for k, v in tot.items()},
+               "pnl_mid": at_mid(tot["pnl"], w)}
         if key in SUMMARY_EVENT_WINDOWS:
             out["e"] = {ev: [round(a, 4), round(b, 4)] for ev, (a, b) in sorted(evs.items())}
         wins[key] = out
@@ -5610,6 +5885,7 @@ def summary_of(model: dict) -> dict:
         ok = bool(dd.get("ok"))
         days.append({"d": iso, "ok": ok, "live": _f(dd.get("e")) >= gen - 1,
                      "rew": round(tot["rew"], 2), "pnl": round(tot["pnl"], 2) if ok else None,
+                     "pnl_mid": at_mid(tot["pnl"], dd) if ok else None,
                      "fills": int(tot["fills"]), "cts": round(tot["cts"], 1)})
     return {"generated": model.get("generated"), "generated_et": model.get("generated_et"),
             "windows": wins, "days": days}

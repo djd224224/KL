@@ -615,12 +615,22 @@ def sec_scorecard(day: date) -> dict:
             worst = min(sel, key=lambda x: totals[x]["net"])
             st["worst_day"] = worst
         out[label] = st
-    out["recent"] = [{"d": x, "rew": round(totals[x]["rew"], 2), "pnl": round(totals[x]["pnl"], 2),
-                      "net": round(totals[x]["net"], 2), "fills": int(totals[x].get("fills", 0)),
-                      "cts": round(totals[x].get("cts", 0.0)), "rest": round(totals[x].get("rest", 0.0))}
-                     for x in days[-14:]]
     # the dashboard's own numbers for the day (the page and the 7:00 email use these)
     summ = _load_json(os.path.join(DASH_DIR, "imm_dashboard_summary.json"), {}) or {}
+    # $ each day's trading P&L moves by with positions at the middle of the book instead of Kalshi's
+    # last trade (imm_dashboard.Builder.mid_gap; Jack 2027-01-01: "Do 2"). The last trade stays the basis.
+    gap = {r.get("d"): round(_f(r["pnl_mid"]) - _f(r["pnl"]), 2) for r in summ.get("days") or []
+           if r.get("pnl_mid") is not None and r.get("pnl") is not None}
+    out["mid_gap"] = gap.get(iso)
+    for k in (7, 30):
+        sel = days[-k:]
+        if sel and all(x in gap for x in sel):
+            out[f"{k}d"]["mid_gap_mean"] = round(sum(gap[x] for x in sel) / len(sel), 2)
+    out["recent"] = [{"d": x, "rew": round(totals[x]["rew"], 2), "pnl": round(totals[x]["pnl"], 2),
+                      "net": round(totals[x]["net"], 2), "mid_gap": gap.get(x),
+                      "fills": int(totals[x].get("fills", 0)),
+                      "cts": round(totals[x].get("cts", 0.0)), "rest": round(totals[x].get("rest", 0.0))}
+                     for x in days[-14:]]
     row = next((r for r in summ.get("days") or [] if r.get("d") == iso), None)
     if row and d:
         out["dash_check"] = {"dash_rew": row.get("rew"), "dash_pnl": row.get("pnl"),
@@ -630,7 +640,8 @@ def sec_scorecard(day: date) -> dict:
     out["dash_generated"] = summ.get("generated")
     tw = (summ.get("windows") or {}).get("today") or {}
     if tw:
-        out["today_so_far"] = {"rew": tw.get("rew"), "pnl": tw.get("pnl"), "fills": tw.get("fills"),
+        out["today_so_far"] = {"rew": tw.get("rew"), "pnl": tw.get("pnl"), "pnl_mid": tw.get("pnl_mid"),
+                               "fills": tw.get("fills"),
                                "as_of": summ.get("generated_et")}
     st = _load_json(os.path.join(STATUS_DIR, "status_incentive_mm.json"), {}) or {}
     if st:
@@ -16337,6 +16348,11 @@ def _ev_head(ev: dict, a) -> None:
             f"{k}: {v}" for k, v in ev["errors"].items()))
 
 
+def at_mid(v, gap) -> str:
+    """A P&L figure moved to the middle of the book by `gap`, or n/a."""
+    return "n/a" if v is None or gap is None else usd(_f(v) + gap)
+
+
 def _ev_scorecard(ev: dict, a) -> None:
     # 1 scorecard
     sc = ev.get("scorecard") or {}
@@ -16349,6 +16365,10 @@ def _ev_scorecard(ev: dict, a) -> None:
         a(f"| Rewards [MOD] | {usd(dt.get('rew'))} | {usd(w7.get('rew_mean'))} | {usd(w30.get('rew_mean'))} | {usd(wi.get('rew_mean'))} |")
         a(f"| Trading MTM [M] | {usd(dt.get('pnl'))} | {usd(w7.get('pnl_mean'))} | {usd(w30.get('pnl_mean'))} | {usd(wi.get('pnl_mean'))} |")
         a(f"| Net | {usd(dt.get('net'))} | {usd(w7.get('mean'))} | {usd(w30.get('mean'))} | {usd(wi.get('mean'))} |")
+        if sc.get("mid_gap") is not None:
+            for what, k, wk in (("Trading", "pnl", "pnl_mean"), ("Net", "net", "mean")):
+                a(f"| {what} at the middle of the book | {at_mid(dt.get(k), sc['mid_gap'])} | "
+                  f"{at_mid(w7.get(wk), w7.get('mid_gap_mean'))} | {at_mid(w30.get(wk), w30.get('mid_gap_mean'))} | |")
         a(f"| Avg $ resting | {usd0(dt.get('rest'), False)} | {usd0(w7.get('rest_mean'), False)} | {usd0(w30.get('rest_mean'), False)} | {usd0(wi.get('rest_mean'), False)} |")
         a(f"| Fills / contracts | {int(_f(dt.get('fills')))} / {_f(dt.get('cts')):,.0f} | | | |")
         a(f"| Markets with rewards / filled | {dt.get('markets_rew')} / {dt.get('markets_filled')} of {dt.get('markets')} | | | |")
@@ -16369,11 +16389,15 @@ def _ev_scorecard(ev: dict, a) -> None:
         a(f"- Dashboard check: summary rew {chk['dash_rew']} / pnl {chk['dash_pnl']} vs archive "
           f"{chk['archive_rew']} / {chk['archive_pnl']} -> {'OK' if ok else 'MISMATCH'}")
     if sc.get("recent"):
-        a("\nLast 14 days (net = rewards + trading):")
-        a("| Day | Rewards | Trading | Net | Fills | Contracts | $ resting |")
-        a("|---|---:|---:|---:|---:|---:|---:|")
+        mid = any(r.get("mid_gap") is not None for r in sc["recent"])
+        a("\nLast 14 days (net = rewards + trading):" + (
+            " The last column has open positions at the middle of the book instead of Kalshi's last trade, "
+            "which one small trade in a thin market moves." if mid else ""))
+        a("| Day | Rewards | Trading | Net | Fills | Contracts | $ resting |" + (" Net at the middle |" if mid else ""))
+        a("|---|---:|---:|---:|---:|---:|---:|" + ("---:|" if mid else ""))
         for r in sc["recent"]:
-            a(f"| {r['d']} | {usd(r['rew'])} | {usd(r['pnl'])} | {usd(r['net'])} | {r['fills']} | {r['cts']:,} | {usd0(r['rest'], False)} |")
+            a(f"| {r['d']} | {usd(r['rew'])} | {usd(r['pnl'])} | {usd(r['net'])} | {r['fills']} | {r['cts']:,} | {usd0(r['rest'], False)} |"
+              + (f" {at_mid(r['net'], r.get('mid_gap'))} |" if mid else ""))
     now = sc.get("now") or {}
     if now:
         a(f"\nNow (status {now.get('updated_at')}): {now.get('markets_line')}; inventory "
@@ -16382,7 +16406,9 @@ def _ev_scorecard(ev: dict, a) -> None:
           f"halted_until {now.get('halted_until')}")
     if sc.get("today_so_far"):
         t = sc["today_so_far"]
-        a(f"Today so far ({t.get('as_of')}): rewards {usd(t.get('rew'))}, trading {usd(t.get('pnl'))}, fills {t.get('fills')}")
+        a(f"Today so far ({t.get('as_of')}): rewards {usd(t.get('rew'))}, trading {usd(t.get('pnl'))}"
+          + (f" ({usd(t['pnl_mid'])} at the middle of the book)" if t.get("pnl_mid") is not None else "")
+          + f", fills {t.get('fills')}")
     cal = sc.get("calibration") or {}
     cr = sc.get("credits") or {}
     if cal or cr:

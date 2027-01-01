@@ -211,6 +211,19 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(page, sr.render_html(sr.load_ctx(DAY)))
         self.assertNothingLost(page)
 
+    def test_the_day_at_the_middle_of_the_book_under_the_headline(self):
+        # Jack 2027-01-01: "Do 2"; a day the dashboard has no middle for reads as before
+        self._review(kb=1)
+        ctx = sr.load_ctx(DAY)
+        for page in (sr.render_html(ctx), sr.render_text(ctx)):
+            self.assertNotIn("middle of the book", page)
+        ctx["ev"]["scorecard"]["mid_gap"] = 75.0
+        self.assertIn("At the middle of the book instead of the last trade: trading +$60, net +$115.",
+                      sr.render_text(ctx))
+        line = sr.render_html(ctx).split("At the middle of the book instead of the last trade: ")[1].split("</div>")[0]
+        self.assertIn("+$60</span> &middot; net ", line)
+        self.assertIn("+$115</span>", line)
+
     def test_the_budget_counts_bytes_not_characters(self):
         self._review(kb=3, char="→")                   # an arrow: 1 character, 3 bytes
         ctx = sr.load_ctx(DAY)

@@ -301,6 +301,65 @@ class DashboardWindowsTests(_DigestTest):
                      "_calibration_caveat_text", "_calibration_caveat_html"):
             stubs[stub].assert_not_called()
 
+    def _digest(self, summary):
+        from unittest import mock
+        sd = self.sd
+        stubs = {"build_client": mock.Mock(return_value=object()),
+                 "load_dashboard_summary": mock.Mock(return_value=summary),
+                 "load_json": mock.Mock(return_value={}),
+                 "current_mids": mock.Mock(return_value=({}, {})),
+                 "event_rows": mock.Mock(return_value=([], {}, {})),
+                 "risk_section": mock.Mock(return_value=(sd.risk._empty_evidence(self.now, self.now), [])),
+                 "capacity_note": mock.Mock(return_value=""),
+                 "cutoff_audit": mock.Mock(return_value={}),
+                 "cutoff_banner": mock.Mock(return_value=""),
+                 "health_line": mock.Mock(return_value="")}
+        with mock.patch.multiple(sd, **stubs), \
+                mock.patch.object(sd.imm_pickoff, "scan", return_value={"kalshi": {}, "rows": []}), \
+                mock.patch.object(sd.imm_pickoff, "text_lines", return_value=[]), \
+                mock.patch.object(sd.imm_pickoff, "html_block", return_value=""), \
+                mock.patch.object(sd.imm_pickoff, "error_text", return_value=""):
+            return sd.build_digest(datetime.fromtimestamp(self.now, timezone.utc))[:2]
+
+    def test_net_at_the_middle_of_the_book_beside_net(self):
+        # Jack 2027-01-01: "Do 2"
+        import re
+        import send_portfolio_digest as pf
+        text, html = self._digest(self.summary)
+        self.assertNotIn("AT MID", text + html)                     # the dashboard has none yet: as before
+        s = json.loads(json.dumps(self.summary))
+        s["windows"]["yesterday"]["pnl_mid"] = 102.52
+        s["windows"]["7d"]["pnl_mid"] = None
+        for r in s["days"][-4:]:                                    # Sep 29 .. Oct 2
+            r["pnl_mid"] = r["pnl"] + 0.5
+        dw = self.sd.dashboard_windows(s, self.now)
+        self.assertEqual((dw["day"]["mid"], dw["week"]["mid"]), (102.52, None))
+        self.assertEqual({d.isoformat(): v for d, v in dw["daily_mid"].items()},
+                         {"2026-10-01": -0.5, "2026-09-30": -29.5, "2026-09-29": -28.5})
+        self.assertEqual(dw["daily"][0][1:], (-1.0, 1.0, 10.0))     # RAW is the last trade's still
+        text, html = self._digest(s)
+        row = "{:10s} {:>11s} {:>11s} {:>11s} {:>12s}"
+        self.assertIn(row.format("yesterday", "-317.39", "+897.48", "+580.09", "+1,000.00"), text)
+        self.assertIn(row.format("7 days", "-1,574.46", "+3,940.24", "+2,365.78", "n/a"), text)
+        self.assertIn("NET AT MID at the middle of the book", text)
+        lines = {ln[:10]: ln.split() for ln in text.splitlines() if ln[:5] in ("2026-", "TOTAL")}
+        self.assertEqual(lines["2026-10-01"][1:], ["-1.00", "+1.00", "+0.00", "10", "+0.50"])
+        self.assertEqual(lines["2026-09-28"][-1], "n/a")
+        self.assertEqual(lines["TOTAL     "][-1], "n/a")             # not every day has it
+        # every row of each table has the header's cells, in the email's short copy too
+        for page in (html, pf.cut_older_days(html)):
+            for table in re.findall(r"<table.*?</table>", page, re.S):
+                if "AT MID" not in table:
+                    continue
+                n = [len(re.findall(r"<t[dh][ >]", tr)) for tr in re.findall(r"<tr.*?</tr>", table, re.S)
+                     if "earlier days" not in tr]
+                self.assertEqual(set(n), {n[0]})
+        for r in s["days"]:
+            r["pnl_mid"] = None if r["pnl"] is None else r["pnl"] + 1.0
+        text, _html = self._digest(s)
+        total = next(ln for ln in text.splitlines() if ln.startswith("TOTAL "))
+        self.assertEqual(total.split()[-1], "+26.00")                # rewards = -RAW in this fixture, +$1 a day
+
     def test_the_7am_run_keeps_the_days_risk_counts_and_a_blind_day_none(self):
         # Jack 2026-11-01: "Add vs-usual too" -- the usual is the median of
         # the days the 7:00 runs kept
