@@ -128,6 +128,7 @@ BUFFER_ROOM = 9 * WALL        # our order at the top is at least this far from i
 BUFFER_MIN = 500.0            # contracts; no other order of ours is as big, which is how one is told apart
 BUFFER_PAD = 1.1              # rests this much more than is missing: other orders come and go
 BUFFER_EDGE = 3.0             # what it adds to the pay, against the chance of losing its whole cost
+BUFFER_STAYS = 1.5            # a market without one has to pay this much better to take the place of one that rests
 # kind -> the chance a day that a side 9c or more away trades at 1c (99c) 15 minutes later, on
 # Polymarket's own trades, 2026-12-12 to 12-31, rounded up. Kinds that are not here get no buffer:
 # daily weather (15%) and coins jump there, and the others had too few days to tell
@@ -1006,6 +1007,11 @@ def diff_orders(desired: List[Quote], live: List[LiveOrder], now_ts: float,
     return cancel, [q for k, q in want.items() if k not in kept]
 
 
+def stays_up(o: LiveOrder, now_ts: float, ttl_s: float, poll_s: float) -> bool:
+    """Not about to run out."""
+    return now_ts - o.placed_ts < o.life * (ttl_s - 3 * poll_s)
+
+
 def diff_buffers(desired: List[Quote], live: List[LiveOrder], now_ts: float,
                  ttl_s: float, poll_s: float) -> Tuple[List[LiveOrder], List[Quote]]:
     """(cancel, place). A buffer is an order like any other, there to be traded with (the exchange's
@@ -1016,7 +1022,7 @@ def diff_buffers(desired: List[Quote], live: List[LiveOrder], now_ts: float,
     place: List[Quote] = []
     for q in desired:
         mine = [o for o in live if o.side == q.side]
-        fresh = [o for o in mine if now_ts - o.placed_ts < o.life * (ttl_s - 3 * poll_s)]
+        fresh = [o for o in mine if stays_up(o, now_ts, ttl_s, poll_s)]
         if sum(o.remaining for o in fresh) * BUFFER_PAD < q.size:
             cancel += mine
             place.append(q)
@@ -1603,11 +1609,14 @@ class PolymarketIMM:
 
     def evaluate(self, cand: Candidate, info: MarketInfo, md: dict, at: Optional[float] = None,
                  times: int = 1, ranking: bool = False, settled: bool = False,
-                 buffer: float = 0.0) -> Tuple[List[Quote], float, ShareEst]:
+                 buffer: float = 0.0, rests: Optional[Dict[str, Tuple[float, bool]]] = None
+                 ) -> Tuple[List[Quote], float, ShareEst]:
         """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
         the share estimate. A `ranking` goes by the last fair where it is missing for the moment.
         On Polymarket's own price a market rests the plain size, day and night. `settled` = as if
-        that price were already where the book stands. `buffer` = the $ a buffer here may cost."""
+        that price were already where the book stands. `buffer` = the $ all buffers here may cost;
+        `rests` = by side what rests of them now, and whether it stays for a while yet: where it is
+        enough, the side is quoted as long as it stays, for its money is spent either way."""
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
@@ -1635,31 +1644,42 @@ class PolymarketIMM:
             return rate, est
 
         rate, est = worth(quotes)
-        chance = BUFFER_CHANCE.get(pf.family(cand.slug)) if short and buffer > 0 and main.max_spread is None else None
+        rests = rests or {}
+        chance = BUFFER_CHANCE.get(pf.family(cand.slug)) if short and (buffer > 0 or rests) and main.max_spread is None else None
+        spent = sum(size for size, _ in rests.values()) * WALL / PIPS
         for side_q, missing in short if chance else ():
             wall = buffer_for(side_q[0], missing)
-            if wall is None or buffer_dollars([wall]) > buffer:
+            if wall is None:
                 continue
-            more, cost = quotes + side_q + [wall], buffer_dollars([wall])
+            size, stays = rests.get(wall.side, (0.0, False))
+            if stays and size * BUFFER_PAD >= wall.size:
+                quotes = quotes + side_q + [replace(wall, size=size)]
+                rate, est = worth(quotes)
+                continue
+            cost, spent_2 = buffer_dollars([wall]), spent + (wall.size - size) * WALL / PIPS
+            if spent_2 > buffer + 1e-9:
+                continue
+            more = quotes + side_q + [wall]
             rate_2, est_2 = worth(more)
             if (rate_2 - rate) * cand.pay_s >= BUFFER_EDGE * chance * cost:
-                quotes, rate, est, buffer = more, rate_2, est_2, buffer - cost
+                quotes, rate, est, spent = more, rate_2, est_2, spent_2
         return quotes, rate, est
 
     def _pick_buffers(self, pool: Dict[str, Candidate], books: Dict[str, Tuple[MarketInfo, dict]],
                       at: Optional[float]) -> set:
         """The markets that may have a buffer until the next ranking: the most pay for its cost
-        first, up to cfg.buffer together."""
+        first, up to cfg.buffer together. One that rests keeps its place against a little more."""
         if not self.buffers_on:
             return set()
-        rows = []
+        rows, there = [], {o.slug for o in list(self.orders.values()) if is_buffer(o.side, o.price, o.remaining)}
         for slug, (info, md) in books.items():
             if md.get("state") in (None, "MARKET_STATE_OPEN"):
                 quotes, rate, _ = self.evaluate(pool[slug], info, md, at, ranking=True, buffer=self.cfg.buffer)
                 cost = buffer_dollars(quotes)
                 if cost:
                     plain = self.evaluate(pool[slug], info, md, at, ranking=True)[1]
-                    rows.append(((rate - plain) * pool[slug].pay_s / cost, slug, cost))
+                    stays = BUFFER_STAYS if slug in there else 1.0
+                    rows.append(((rate - plain) * pool[slug].pay_s / cost * stays, slug, cost))
         picked, left = set(), self.cfg.buffer
         for _, slug, cost in sorted(rows, reverse=True):
             if cost <= left:
@@ -1668,11 +1688,20 @@ class PolymarketIMM:
         return picked
 
     def _buffer_room(self, slug: str) -> float:
-        """The $ a buffer here may cost now: what the others leave of the whole."""
+        """The $ all buffers here may cost now: what the other markets' leave of the whole."""
         if not (self.buffers_on and self.selected[slug].buffer):
             return 0.0
         return self.cfg.buffer - buffer_dollars([Quote(o.side, o.price, o.remaining)
                                                  for o in self.orders.values() if o.slug != slug])
+
+    def _buffers_there(self, slug: str, now: float) -> Dict[str, Tuple[float, bool]]:
+        """By side: the contracts of our buffers that rest here, and whether they stay for a while yet."""
+        out: Dict[str, Tuple[float, bool]] = {}
+        for o in self.orders.values() if self.buffers_on else ():
+            if o.slug == slug and is_buffer(o.side, o.price, o.remaining):
+                size, stays = out.get(o.side, (0.0, True))
+                out[o.side] = size + o.remaining, stays and stays_up(o, now, self.cfg.order_ttl_s, self.cfg.poll_s)
+        return out
 
     def _to_follow(self, cands: List[Candidate]) -> Dict[str, Candidate]:
         """Of the markets on Polymarket's own price, whose books this ranking reads: all worth
@@ -2858,11 +2887,11 @@ class PolymarketIMM:
                 self.half[slug] = self.risk.halved(slug, self.mid_hist.get(slug, []), now)
                 self.cancel_held()
             times = min(sel.times, self.night)
-            buffer = self._buffer_room(slug)
-            quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times, buffer=buffer)
+            buffer, rests = self._buffer_room(slug), self._buffers_there(slug, now)
+            quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times, buffer=buffer, rests=rests)
             if times > 1 and not self._fits(slug, quotes, whole=True):       # the day's size may still fit
-                quotes, rate, est = self.evaluate(sel.cand, sel.info, md, buffer=buffer)
-            if buffer > 0 and buffer_dollars(quotes) and not self._fits(slug, quotes):       # or what needs no buffer
+                quotes, rate, est = self.evaluate(sel.cand, sel.info, md, buffer=buffer, rests=rests)
+            if buffer_dollars(quotes) and not self._fits(slug, quotes):       # or what needs no buffer
                 quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times)
             if self.risk:
                 quotes = self.trim(slug, sel, quotes, unwind)

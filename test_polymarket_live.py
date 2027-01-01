@@ -1055,6 +1055,44 @@ class TestBuffers(LiveCase):
         bot.selected[VAIL] = pm.replace(bot.selected[VAIL2], cand=pm.replace(bot.selected[VAIL2].cand, slug=VAIL))
         self.assertAlmostEqual(bot._buffer_room(VAIL), 150.0 - 146.0)        # what rests elsewhere counts
 
+    def test_one_that_rests_keeps_its_quote(self):
+        """2027-01-01: others' buffers took the room of one that was already there, and our order beside it
+        came and went every half a minute."""
+        bot = self.short((VAIL, VAIL2))
+        bot.cycle()
+        bot.cfg.buffer = 200.0                                               # less than the 292 that rest
+        for s in (VAIL, VAIL2):
+            bot.selected[s].buffer = s == VAIL                               # the next ranking wants only one
+        sent = len(self.x.bodies)
+        bot.cycle()
+        self.assertEqual((len(self.x.bodies), self.x.cancelled), (sent, []))
+        self.assertEqual([self.real(bot, s) for s in (VAIL, VAIL2)], [self.REAL, self.REAL])
+        for o in bot.orders.values():                                        # at their end that counts again
+            o.placed_ts -= bot.cfg.order_ttl_s - 2 * bot.cfg.poll_s
+        bot.cycle()
+        self.assertEqual(self.real(bot, VAIL2), [])
+
+    def test_the_cap_counts_the_other_side_of_the_same_market(self):
+        bot = self.short(buffer=150.0, pool=1000.0)
+        bot.cycle()
+        self.x.books[VAIL]["offers"][0]["qty"] = "8000"                      # no longer needed, and it stays
+        self.x.books[VAIL]["bids"][0]["qty"] = "100"                         # needs 8,100 now: 73 + 81 is too much
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot)), (self.BOTH, self.REAL[:1]))
+        bot.cfg.buffer = 154.0
+        bot.cycle()
+        self.assertEqual((self.walls(bot), self.real(bot)), ([self.BOTH[0], ("bid", 1, 8100.0)], self.REAL))
+
+    def test_a_little_more_pay_elsewhere_does_not_move_it(self):
+        for pool, want in ((140.0, {VAIL}), (160.0, {VAIL2})):
+            bot = self.short((VAIL, VAIL2), buffer=150.0)
+            self.x.rows[1]["timePeriods"][0]["rewardPool"] = 90.0
+            bot.cycle()
+            self.assertEqual([bool(self.walls(bot, s)) for s in (VAIL, VAIL2)], [True, False])
+            self.x.rows[1]["timePeriods"][0]["rewardPool"] = pool
+            chosen = bot.compute_selection(datetime.now(timezone.utc))[1]
+            self.assertEqual({s for s, sel in chosen.items() if sel.buffer}, want)
+
     def test_a_price_that_comes_near_does_not_pull_it(self):
         """The exchange's rule 7.2(e): no order with the intent to cancel it before it fills."""
         bot = self.short(pool=1000.0)
