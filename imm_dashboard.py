@@ -2768,6 +2768,167 @@ def cash_extras(pf: dict, now: float) -> dict:
 
 
 # ----------------------------------------------------------------------------
+# Account B (Jack 2027-01-01: "Build both": "Two-account reporting")
+# ----------------------------------------------------------------------------
+# The IMM is moving from account A to account B. This page stays account A's; B
+# gets one compact section in the Health tab: its bot's own files, and three
+# reads of its account with its own key. They run on a thread beside the build
+# and are waited for at most B_WAIT_SECS, so B can neither fail nor hold A's
+# page. With IMM_REPORT_B=0, or before B's bot has saved a state, the page is the
+# one it was: no "acct_b" in the data and nothing where B_MARK stands.
+B_MARK = "    <!--__ACCOUNT_B__-->\n"     # its place in the template
+B_WAIT_SECS = 5.0
+B_STALE_SECS = 600                   # no status for this long = not running (it writes one a cycle)
+B_LOG_TAIL = 512 * 1024              # of the bot's log: over half an hour; the caps line comes every 10 minutes
+B_CAPS_LINE = "caps over both accounts"
+
+
+def b_dir():
+    """The folder B's bot writes beside A's, or None with one account to report."""
+    try:
+        import imm_two_accounts as two
+        return two.sibling_dir(STATUS_DIR) if "b" in two.accounts(a_dir=STATUS_DIR) else None
+    except Exception as e:      # noqa: BLE001
+        log(f"! account B left off the page: {e!r}")
+        return None
+
+
+def b_account(client) -> dict:
+    """B's account now, three GETs: {"cash", "positions" (Kalshi's valuation, $),
+    "held" {ticker: contracts}, "orders" [orders, contracts, $ at their limits,
+    the largest, how many are not the bot's]}."""
+    def pages(path, key, **params):
+        out, cursor = [], None
+        for _ in range(20):
+            r = client.get(path, params=dict(params, limit=1000, **({"cursor": cursor} if cursor else {})))
+            out += r.get(key) or []
+            cursor = r.get("cursor")
+            if not cursor:
+                return out
+        raise RuntimeError(f"{path}: over 20 pages")
+
+    bal = client.get("/portfolio/balance")
+    held = {r["ticker"]: _f(r.get("position_fp")) for r in
+            pages("/portfolio/positions", "market_positions", count_filter="position")}
+    n = ct = usd = big = hand = 0
+    for o in pages("/portfolio/orders", "orders", status="resting"):
+        q = _f(o.get("remaining_count_fp"))
+        px = _f(o.get("yes_price_dollars"))
+        n, ct, big = n + 1, ct + q, max(big, q)
+        usd += q * (px if o.get("book_side") == "bid" else 1.0 - px)
+        hand += not str(o.get("client_order_id") or "").startswith("imm-")
+    return {"cash": _f(bal.get("balance_dollars")), "positions": _f(bal.get("portfolio_value")) / 100.0,
+            "held": {t: q for t, q in held.items() if abs(q) > 1e-9},
+            "orders": [n, round(ct, 2), round(usd, 2), big, hand]}
+
+
+class BRead:
+    """b_account on a thread of its own, started before the rest of the build:
+    reads_as() sets IMM_INSTANCE for a moment while it loads, so nothing else may
+    be importing the bot then."""
+
+    def __init__(self):
+        import imm_two_accounts as two
+        self.client = two.reads_as("b").signed_client()
+        self.val = self.err = None
+        self.thread = threading.Thread(target=self._run, name="account-b-read", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self.val = b_account(self.client)
+        except BaseException as e:      # noqa: BLE001  raised where the page takes it
+            self.err = e
+
+    def result(self):
+        self.thread.join(B_WAIT_SECS)
+        if self.err is not None:
+            raise self.err
+        if self.val is None:
+            raise TimeoutError(f"still reading after the build and {B_WAIT_SECS:.0f}s more")
+        return self.val
+
+
+def b_fills(folder: str, since: float):
+    """[fills, contracts] of B's bot since `since`, from its fills sink."""
+    seen, ct = set(), 0.0
+    for day in sorted({datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+                       for t in (since, since + 43200, since + 86400)}):
+        try:
+            with open(os.path.join(folder, f"fills_{day}.jsonl"), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:            # the line being written
+                        continue
+                    if _f(r.get("ts")) >= since and r.get("fill_id") not in seen:
+                        seen.add(r.get("fill_id"))
+                        ct += _f(r.get("count"))
+        except FileNotFoundError:
+            continue
+    return [len(seen), round(ct, 2)]
+
+
+def b_caps_line(folder: str):
+    """The bot's newest "caps over both accounts" line, without its name; None
+    when the end of its newest log has none."""
+    logs = sorted(glob.glob(os.path.join(folder, "incentive-mm-*.log")))
+    if not logs:
+        return None
+    with open(logs[-1], "rb") as f:
+        f.seek(max(0, os.path.getsize(logs[-1]) - B_LOG_TAIL))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    hit = next((ln for ln in reversed(lines) if B_CAPS_LINE in ln), None)
+    return None if hit is None else re.sub(r"\[IMM[^\]]*\] ", "", hit)[:400]
+
+
+def account_b_html(b: dict) -> str:
+    """The Account B section, drawn here rather than by the page's script: an
+    open page takes a new build by reloading."""
+    e = _html.escape
+
+    def usd(v, signed=False, dp=2):
+        return "n/a" if v is None else f"{'-' if v < 0 else '+' if signed else ''}${abs(v):,.{dp}f}"
+
+    def at(ts):
+        return "never" if not ts else f"{datetime.fromtimestamp(ts, ET):%b %d %H:%M} ET"
+
+    def card(k, v, s, c=""):
+        return (f'<div class="card stat"><div class="k">{e(k)}</div><div class="v {c}">{e(v)}</div>'
+                f'<div class="s">{e(s)}</div></div>')
+
+    def sign(v):
+        return "up" if (v or 0) > 0.005 else "down" if (v or 0) < -0.005 else ""
+
+    bot, k = b.get("bot") or {}, b.get("kalshi")
+    cards = [card("Bot", bot.get("state") or "unknown",
+                  f"{bot.get('mode') or '?'}, last cycle {at(bot.get('cycle'))}",
+                  "" if bot.get("state") == "running" else "down")]
+    if k:
+        n_hand = len(k["held"]) - k["bot_held"]
+        n, ct, rest, big, hand = k["orders"]
+        cards += [
+            card("Account value", usd(k["cash"] + k["positions"], dp=0), "cash + positions at Kalshi's valuation"),
+            card("Cash", usd(k["cash"], dp=0), f"open positions {usd(k['positions'])}"),
+            card("Positions", f"{len(k['held']):,}", f"{k['bot_held']:,} the bot's, {n_hand:,} by hand"),
+            card("Orders resting", f"{n:,}", f"{usd(rest)}, {ct:,.0f} contracts, largest {big:,.0f}"
+                 + (f"; {hand:,} not the bot's" if hand else ""))]
+    n, ct = bot.get("fills") or (None, None)
+    cards += [
+        card("Fills, bot's day", "n/a" if n is None else f"{n:,}", "" if n is None else f"{ct:,.0f} contracts"),
+        card("P&L, bot's day", usd(bot.get("pnl"), True),
+             f"realized {usd(bot.get('realized'), True)}; open positions {usd(bot.get('unrealized'), True)}",
+             sign(bot.get("pnl"))),
+        card("Est. rewards, bot's day", usd(bot.get("rew")), bot.get("line") or "nothing quoted")]
+    note = (f"read {at(b.get('at'))}" if k else "account not read") + "; the bot's day starts 5am CT"
+    if b.get("err"):
+        note += f"; account read failed: {b['err'][:160]}"
+    return (f'    <div class="sub-h" id="acctB">Account B<span class="note">{e(note)}</span></div>\n'
+            f'    <div class="statgrid">{"".join(cards)}</div>\n'
+            + (f'    <p class="explain">{e(b["caps"])}</p>\n' if b.get("caps") else ""))
+
+
+# ----------------------------------------------------------------------------
 # The model
 # ----------------------------------------------------------------------------
 
@@ -2797,6 +2958,8 @@ class Builder:
         self.api_later = []           # [(name, fn)]: stale API reads to refresh after the page
         self._fam_memo = None         # (inputs, {series: (family, group)}): Builder.fam
         self.acct_read = None         # the AccountRead this build started, if any
+        self.b_dir = None             # B's bot folder, with two accounts to report (b_dir)
+        self.b_read = None            # its BRead, or why it did not start
 
     def _t(self, name, t0):
         self.timing[name] = round(time.time() - t0, 2)
@@ -4322,12 +4485,26 @@ class Builder:
     def build(self):
         """The page model. An API build whose account read is due starts it
         first, on its own thread (AccountRead), and _account takes it."""
+        self.b_dir = b_dir()
+        self.b_read = self._start_b_read()       # before any other thread (BRead)
         self.acct_read = self._start_account_read()
         try:
             return self._build()
         finally:
             if self.acct_read is not None:
                 self.acct_read.release()
+
+    def _start_b_read(self):
+        """A BRead when this build will read account B, else None."""
+        if not (self.b_dir and self.api and _api_due("account_b", ACCOUNT_TTL_MIN, self.api_force)):
+            return None
+        t0 = time.time()
+        try:
+            return BRead()
+        except Exception as e:      # noqa: BLE001  _account_b says why
+            return e
+        finally:
+            self._t("account_b_start", t0)
 
     def _start_account_read(self):
         """An AccountRead when this build will read the account (an API build
@@ -4689,6 +4866,14 @@ class Builder:
         t0 = time.time()
         model["dark"], model["dark_err"] = self._dark()
         self._t("dark", t0)
+        if self.b_dir:
+            t0 = time.time()
+            try:
+                model["acct_b"] = self._account_b()
+            except Exception as e:      # noqa: BLE001  never A's page
+                log(f"! account B: {e!r}")
+                model["acct_b"] = {"err": f"{type(e).__name__}: {e}"}
+            self._t("account_b", t0)
         # positions are valued at Kalshi's last trade from this snapshot on
         # (parse_marks_file), at the bot's own marks before it
         model["last_from"] = round(self.switch[0]) if self.switch else None
@@ -4795,6 +4980,42 @@ class Builder:
             val = dict(val)
             self.cash_live = val.pop("cash")
         out.update(live=val, at=at or None, err=err)
+        return out
+
+    def _account_b(self):
+        """D.acct_b, the Health tab's Account B section: "bot" from its own
+        files, "kalshi" = b_account (cached ACCOUNT_TTL_MIN; a failed read
+        serves the last one with "err"), "caps" its newest line on the caps
+        over both accounts."""
+        d = self.b_dir
+        st = load_json(os.path.join(d, "imm_state.json"), {}) or {}
+        stat = load_json(os.path.join(d, "status_incentive_mm.json"), {}) or {}
+        cycle = iso_ts(stat.get("updated_at"))
+        halt = os.path.exists(os.path.join(d, "HALT")) or _f(stat.get("halted_until")) > self.now
+        since = bot_roll_start(self.now)
+        fresh = cycle is not None and cycle >= since      # its day's figures are this day's
+        out = {"bot": {"state": ("not running" if not cycle or self.now - cycle > B_STALE_SECS else
+                                 "halted" if halt else "running"),
+                       "mode": stat.get("mode"), "cycle": cycle, "line": stat.get("markets_line"),
+                       "fills": b_fills(d, since),
+                       "pnl": _f(stat.get("pnl_today")) if fresh else None,
+                       "realized": _f(stat.get("realized_today")) if fresh else None,
+                       "unrealized": _f(stat.get("unrealized_mtm")) if fresh else None,
+                       "rew": _f(stat.get("reward_est_today")) if fresh else None},
+               "kalshi": None, "at": None, "err": None, "caps": b_caps_line(d)}
+        if not self.api:
+            out["err"] = "a --no-api build"
+            return out
+
+        def read():
+            if not isinstance(self.b_read, BRead):
+                raise self.b_read or RuntimeError("not read in this build")
+            return self.b_read.result()
+
+        val, at, out["err"] = _api_cached("account_b", ACCOUNT_TTL_MIN, self.api_force, read)
+        if val:
+            own = st.get("own_pos") or {}
+            out.update(at=at, kalshi=dict(val, bot_held=sum(1 for t in val["held"] if abs(_f(own.get(t))) > 1e-9)))
         return out
 
     def _cash(self, model):
@@ -5407,7 +5628,14 @@ def render(model: dict) -> str:
     blob = json.dumps(model, separators=(",", ":"), default=str)
     # a JSON string inside <script> must not be able to close the tag
     blob = blob.replace("</", "<\\/").replace("<!--", "<\\!--")
-    return tpl.replace("/*__IMM_DATA__*/null", blob)
+    b = model.get("acct_b")
+    try:
+        part = account_b_html(b) if b else ""
+    except Exception as e:      # noqa: BLE001  never A's page
+        log(f"! account B's section not drawn: {e!r}")
+        part = ('    <div class="sub-h" id="acctB">Account B<span class="note">this section could not be '
+                'drawn; the build log says why</span></div>\n')
+    return tpl.replace(B_MARK, part).replace("/*__IMM_DATA__*/null", blob)
 
 
 LOG_MAX_BYTES = 2_000_000

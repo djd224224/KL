@@ -1572,6 +1572,7 @@ class CollectAndSendTests(Base):
         files = sorted(os.listdir(sd))
         self.assertNotIn("99.md", files)                       # the older run's file is gone
         want = {"index.md", "head.md"} | {rv.section_key(n) + ".md" for n, _f in rv.EV_SECTIONS}
+        want.remove("6g.md")                                   # account B: no part without its state
         self.assertEqual(set(files), want)
         for f in want - {"index.md"}:                          # the same render as the pack
             with open(os.path.join(sd, f), encoding="utf-8") as fh:
