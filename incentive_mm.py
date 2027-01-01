@@ -5964,7 +5964,8 @@ TOXIC_EXEMPT_WORDS = tuple(w.strip().upper() for w in os.environ.get(
 # the toxic-pause A/B's families (TOX_PAUSE_FAMILIES) while that A/B runs as
 # a coin flip (IMM_TOX_PAUSE=ab, no tox_pause_off.txt): a halt there would
 # land inside one arm's windows and not the other's (PREREGISTRATION_TOX_AB.md);
-# those families keep the cents rule alone until it ends. The halving A/B
+# those families kept the cents rule alone until it ended, 2027-01-01 (the
+# default is "on" since): the cash test covers them too. The halving A/B
 # spans every family and is not skipped: the rule applies to both of its arms
 # alike. IMM_TOXIC_PICKOFF_USD=0 turns the cash test off (the cents rule as
 # before).
@@ -6097,6 +6098,13 @@ def toxic_exempt(series: str) -> bool:
             or p5_exempt("toxic", series))
 
 
+# TOXIC-FILL RULES, ON FOR EVERY UNIT SINCE 2027-01-01 (Jack: "End the toxic
+# fill pause AB and Book-move halving AB test and turn both on 100%"). They ran
+# as two coin-flip A/Bs from 12/15; the last score, through 12/31 UTC, no
+# verdict: pausing every fill +$14.05/day at 4 h (90% CI -$2.70 to +$33.16),
+# halving every move +$26.18 (-$38.64 to +$94.31). There are no controls now,
+# so nothing scores them any more; every unit still writes its lines. What
+# follows is the test as it was built; its coin flip is mode "ab".
 # TOXIC-FILL LIVE A/Bs (Jack 2026-12-15: "Yes, build it", on the test plan of
 # the 12/14-15 toxic-fill study; the rule is PREREGISTRATION_TOX_AB.md). Two
 # coin-flip tests on the live book. Each unit draws its own arm, and the
@@ -6127,14 +6135,16 @@ def toxic_exempt(series: str) -> bool:
 # Every unit writes a line when it opens and when it closes to
 # tox_ab_<UTC date>.jsonl, and every start writes a "boot" line (an episode
 # open at a restart ends there; open pause windows are saved and ride it).
-# imm_tox_ab_report.py scores them. Modes: off / ab (the coin flip,
-# TOX_AB_FRAC treated) / on (every unit treated, no controls).
+# imm_tox_ab_report.py scored them. Modes: off / ab (the coin flip,
+# TOX_AB_FRAC treated) / on (every unit treated, no controls; the default).
+# A control window saved by a run in "ab" is not turned into a pause: it runs
+# out (an hour at most), and the next fill on its side pauses.
 # BACK OUT, either test, no restart: put tox_pause_off.txt / tox_halve_off.txt
 # in STATUS_DIR (read within OFF_FILE_TTL_S; every open unit closes, reason
 # "off"); or IMM_TOX_PAUSE=off / IMM_TOX_HALVE=off in the launcher, then
 # restart_imm.ps1 -Task.
 def _tox_mode(name: str) -> str:
-    v = os.environ.get(name, "ab").strip().lower()
+    v = os.environ.get(name, "on").strip().lower()
     return v if v in ("off", "ab", "on") else "off"
 
 

@@ -311,6 +311,45 @@ class TestCache(_Dir):
             self.assertEqual(rep._cache_load(self.d), {})
 
 
+class TestEnded(_Dir):
+    """Jack 2027-01-01: "End the toxic fill pause AB and Book-move halving AB test and turn both on
+    100%": the coin flip's last day is scored, nothing after it, and no report shows a test."""
+    def test_the_last_coin_flip_day(self):
+        self.assertEqual(rep.ENDED, date(2027, 1, 1))
+
+    def test_a_score_stops_at_the_last_coin_flip_day_and_gives_no_verdict(self):
+        make_fixture(self.d)
+        now = T0 + 9 * 86400
+        with mock.patch.object(rep, "ENDED", DAY):
+            on, later = (rep.build(self.d, rep.START, DAY + timedelta(days=n), now_ts=now) for n in (0, 5))
+            self.assertEqual([on[t]["verdict"] for t in rep.TESTS], ["ENDED", "ENDED"])
+            self.assertEqual([later[t]["n_days"] for t in rep.TESTS], [1, 1])
+            self.assertEqual(later["pause"]["eff"], on["pause"]["eff"])
+            before = rep.build(self.d, rep.START, DAY - timedelta(days=1), now_ts=now)
+        self.assertEqual(rep.build(self.d, rep.START, DAY, now_ts=now)["pause"]["verdict"], "RUNNING")
+        self.assertIsNone(before["pause"]["first"])
+
+    def test_the_report_says_who_ended_it(self):
+        make_fixture(self.d)
+        with mock.patch.object(rep, "ENDED", DAY), mock.patch("sys.stdout"):
+            self.assertEqual(rep.main(["--dir", self.d, "--until", (DAY + timedelta(days=3)).isoformat()]), 0)
+        md = next(n for n in os.listdir(self.d) if n.startswith("tox_ab_report_") and n.endswith(".md"))
+        with open(os.path.join(self.d, md), encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("Jack ended it 2027-01-01", txt)
+        self.assertIn("tox_pause_off.txt", txt)
+        self.assertNotIn("{t}", txt)
+
+    def test_no_review_row_and_no_card_from_that_day(self):
+        make_fixture(self.d)
+        with mock.patch.object(rep, "ENDED", DAY + timedelta(days=1)):
+            self.assertEqual(len(rep.review_rows(self.d, DAY)), 2)
+            self.assertEqual(rep.review_rows(self.d, DAY + timedelta(days=1)), [])
+            self.assertEqual(len(lt.tox_cards(self.d, TestCard.NOW)), 2)
+            with mock.patch.object(lt.tox_ab, "build", side_effect=AssertionError("scored")):
+                self.assertEqual(lt.tox_cards(self.d, TestCard.NOW + timedelta(days=1)), [])
+
+
 class TestReviewAndReport(_Dir):
     def test_review_rows(self):
         make_fixture(self.d)

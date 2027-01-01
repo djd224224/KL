@@ -12601,3 +12601,13 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Fails loud.** No milestone for the event, a failed read, no market still trading, or the switch off: the row stays `risk` and the banner fires as before. Two reads a row (`imm_pickoff.kalshi_window_for`, `kalshi_close_for`), only for rows that would otherwise be in the banner.
 - **Off.** `IMM_CUTOFF_KALSHI_AGREES=0` (launcher env or user env; the digest reads the launcher's). Nothing to restart: the next digest build reads it.
 - **Tests:** test_imm_pickoff `TestBannerQuietWhenKalshisScheduleAgrees` (12).
+
+## 2027-01-01 — The toxic-fill pause and the book-move halving run on every unit, both A/Bs ended (Jack: "End the toxic fill pause AB and Book-move halving AB test and turn both on 100%")
+
+- **The change.** The code default of `IMM_TOX_PAUSE` and `IMM_TOX_HALVE` goes from `ab` (the coin flip) to `on`, for both bots (the launcher sets neither). Nothing else about either rule moves: after our maker fill on a side in AI & tech, Politics & approval or Weather & quakes that side is out from fill + 60 s to fill + 61 min; a side whose book moved over 5 min more than 0.5c toward it or 2c+ away rests half its non-pad size until 5 min after the move, in every family.
+- **No verdict was reached.** The last score, through 12/31 UTC (17 days), net of the modelled reward given up: pausing every fill +$14.05 a day at 4 h (90% -$2.70 to +$33.16), halving every move +$26.18 (-$38.64 to +$94.31). Neither range clears $0. The table is in PREREGISTRATION_TOX_AB.md under Amendments.
+- **No controls from now on**, so neither effect can be measured again. `imm_tox_ab_report.py` scores through 2027-01-01 UTC at most (`ENDED`, verdict ENDED); the morning review's 1c rows and the digest's two cards stop there. The `tox_ab` lines go on, `mode: "on"`.
+- **Goes with it:** the cash halt on one large pick-off (`IMM_TOXIC_PICKOFF_USD`), left out of the three pause families while the coin flip ran, covers them again. That was its rule since 12/17.
+- **At the switch:** a control window saved by the old run pulls nothing and runs out within the hour; the next fill on that side pauses.
+- **Off, no restart:** `tox_pause_off.txt` / `tox_halve_off.txt` in `run-logs/incentive-mm` (account B's bot copies it from there). Or `IMM_TOX_PAUSE=off` / `IMM_TOX_HALVE=off` in the launcher + `restart_imm.ps1 -Task`; `=ab` brings the coin flip back.
+- **Tests:** test_imm_tox_ab `TestOnForEveryUnit` (5), test_imm_tox_ab_report `TestEnded` (4).

@@ -8,6 +8,10 @@
          opens an episode; a coin flip on (market, side, start) rests half its
          non-pad size until 5 min after the move ends, or logs it.
 
+Both run on every unit since 2027-01-01 (Jack: "End the toxic fill pause AB and
+Book-move halving AB test and turn both on 100%"); the coin flip's own tests stay,
+for mode "ab".
+
 A fake client, temp folders only (imm_test_sandbox).
 Run: python -m unittest test_imm_tox_ab"""
 import imm_test_sandbox  # never the live run-logs, however the tests run
@@ -97,8 +101,10 @@ class _Base(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestKnobs(unittest.TestCase):
-    def test_both_tests_run_by_default_as_planned(self):
-        self.assertEqual((imm.TOX_PAUSE, imm.TOX_HALVE, imm.TOX_AB_FRAC), ("ab", "ab", 0.5))
+    def test_both_rules_run_on_every_unit_by_default_with_the_planned_numbers(self):
+        """Jack 2027-01-01: "End the toxic fill pause AB and Book-move halving AB test and
+        turn both on 100%"."""
+        self.assertEqual((imm.TOX_PAUSE, imm.TOX_HALVE, imm.TOX_AB_FRAC), ("on", "on", 0.5))
         self.assertEqual(imm.TOX_PAUSE_FAMILIES,
                          ("AI & tech", "Politics & approval", "Weather & quakes"))
         self.assertEqual((imm.TOX_PAUSE_DELAY_S, imm.TOX_PAUSE_SECS), (60.0, 3600.0))
@@ -114,7 +120,7 @@ class TestKnobs(unittest.TestCase):
                 self.assertEqual(imm._tox_mode("IMM_TOX_X"), want)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("IMM_TOX_X", None)
-            self.assertEqual(imm._tox_mode("IMM_TOX_X"), "ab")
+            self.assertEqual(imm._tox_mode("IMM_TOX_X"), "on")
 
     def test_the_config_hash_records_every_knob(self):
         for k in ("TOX_PAUSE", "TOX_HALVE", "TOX_AB_FRAC", "TOX_PAUSE_FAMILIES",
@@ -540,6 +546,82 @@ class TestScorerAgrees(unittest.TestCase):
                 self.assertEqual(rep.draw_of(k, salt), imm.tox_ab_draw(k, salt)[1])
         self.assertEqual(rep.HALVE_FACTOR, imm.TOX_HALVE_FACTOR)
         self.assertEqual(rep.POST_S, 1800.0)
+
+
+# ---------------------------------------------------------------------------
+# both rules on every unit (Jack 2027-01-01)
+# ---------------------------------------------------------------------------
+
+class TestOnForEveryUnit(_Base):
+    """Jack 2027-01-01: "End the toxic fill pause AB and Book-move halving AB test and turn both on
+    100%": mode "on", at the coin flip's own 0.5, so only the mode can treat every unit."""
+    def setUp(self):
+        super().setUp()
+        for name in ("TOX_PAUSE", "TOX_HALVE"):
+            p = mock.patch.object(imm, name, "on")
+            p.start()
+            self.addCleanup(p.stop)
+
+    def control_tid(self, side="bid"):
+        """A trade id the coin flip would have left alone."""
+        return next(f"c{i}" for i in range(1000) if not imm.tox_ab_draw(f"{T}|{side}|c{i}", SALT_P)[0])
+
+    def fill(self, ts, tid, t=T, side="bid"):
+        self.bot._tox_pending.append((ts, t, side, tid, 10.0, 40.0, imm.series_family(imm.series_of(t))))
+
+    def test_a_fill_the_coin_left_alone_pauses_its_side(self):
+        self.fill(self.now, self.control_tid())
+        qs = [Quote(T, "bid", 40, 100), Quote(T, "ask", 45, 100)]
+        self.assertEqual(self.bot._tox_pause_step(qs, self.now + 61), [qs[1]])
+        r = self.tox("open", "pause")[0]
+        self.assertEqual((r["arm"], r["mode"], r["u"]), ("pause", "on", None))
+
+    def test_every_fill_pauses(self):
+        for i in range(40):
+            self.fill(self.now, f"t{i}", t=f"KXOPENAIVSPEND-26DEC31-T{i}")
+        self.bot._tox_pause_step([], self.now + 1)
+        self.assertEqual([r["arm"] for r in self.tox("open", "pause")], ["pause"] * 40)
+
+    def test_a_move_the_coin_left_alone_rests_half(self):
+        # a start second the coin would have left alone, so "ab" would cut nothing here
+        t0 = next(float(s) for s in range(int(self.now), int(self.now) + 1000)
+                  if not imm.tox_ab_draw(f"{T}|bid|{s + 300}", SALT_H)[0])
+        for dt in range(0, 300, 30):
+            self.bot._tox_observe(T, 42, 44, t0 + dt)
+        self.bot._tox_observe(T, 41, 43, t0 + 300)
+        out = self.bot._tox_halve_step([Quote(T, "bid", 40, 1000), Quote(T, "ask", 45, 600)], t0 + 300)
+        self.assertEqual([(q.book_side, q.count) for q in out], [("bid", 500), ("ask", 600)])
+        r = self.tox("open", "halve")[0]
+        self.assertEqual((r["arm"], r["mode"], r["u"]), ("halve", "on", None))
+        self.assertFalse(imm.tox_ab_draw(r["hkey"], SALT_H)[0])
+
+    def test_a_control_window_saved_by_the_test_runs_out_and_the_next_fill_pauses(self):
+        tid = self.control_tid()
+        with mock.patch.object(imm, "TOX_PAUSE", "ab"):
+            self.fill(self.now, tid)
+            self.bot._tox_pause_step([], self.now + 1)
+        self.assertTrue(self.bot._save_persist())
+        bot = self.bot = IncentiveMarketMaker(Client(), live=True)
+        bot._sink = lambda name, rec: self.lines.append((name, dict(rec)))
+        q = [Quote(T, "bid", 40, 100)]
+        self.assertEqual(bot.state.tox_pause_win[f"{T}|bid"]["arm"], "control")
+        self.assertEqual(bot._tox_pause_step(q, self.now + 1800), q)
+        self.assertEqual(bot._tox_pause_step(q, self.now + 3661), q)
+        self.assertEqual(bot.state.tox_pause_win, {})                     # an hour at most
+        self.fill(self.now + 3700, tid)
+        self.assertEqual(bot._tox_pause_step(q, self.now + 3761), [])
+
+    def test_the_off_files_still_stop_both(self):
+        for name in (imm.TOX_PAUSE_OFF_NAME, imm.TOX_HALVE_OFF_NAME):
+            open(_off(name), "w").close()
+        imm._off_files.clear()
+        self.fill(self.now, "x")
+        q = [Quote(T, "bid", 40, 1000)]
+        self.assertEqual(self.bot._tox_pause_step(q, self.now + 61), q)
+        for dt in range(0, 300, 30):
+            self.bot._tox_observe(T, 42, 44, self.now + dt)
+        self.bot._tox_observe(T, 41, 43, self.now + 300)
+        self.assertEqual(self.bot._tox_halve_step(q, self.now + 300), q)
 
 
 # ---------------------------------------------------------------------------
