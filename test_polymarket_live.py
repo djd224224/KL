@@ -401,6 +401,17 @@ class TestRaise(LiveCase):
         bot = self.raised(0.001, quoted=())
         self.assertEqual(self.sizes(bot, self.PA), [50.0, 50.0])
 
+    def test_the_2028_nominee_and_winner_count_while_no_program_pays_them(self):
+        """Jack 2027-01-01: "i quote these normally but there aren't any rewards right now. So that
+        should still count"."""
+        bot = self.bot([self.PA, self.TX], up=5)
+        tickers = {self.PA: "KXPRESNOMD-28-GN", self.TX: "KXVPRESNOMD-28-GN"}      # a nominee; a running mate is not named
+        self.f.get = lambda slug, now=None: replace(base.fair(self.f.p[slug]), ticker=tickers[slug])
+        with mock.patch.object(pm.pr, "kalshi_pay", return_value=({"KXPRESSTATE-OH-28-D"}, {})):      # Kalshi's bot rests on neither
+            bot.cycle()
+        self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([250.0, 250.0], [50.0, 50.0]))
+        self.assertEqual(pm.pr.KALSHI_NO_PROGRAM, {"KXPRESNOMD-28", "KXPRESNOMR-28", "KXPRESPERSON-28", "KXPRESPARTY-2028"})
+
     def test_the_file_that_turns_it_off(self):
         bot = self.raised(0.001, off=True)
         self.assertEqual((self.sizes(bot, self.PA), self.read.call_count), ([50.0, 50.0], 0))

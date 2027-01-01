@@ -161,6 +161,81 @@ class TestBooks(FeedCase):
         self.assertNotIn(HEADER, "".join(self.logged))
 
 
+class TestLanes(FeedCase):
+    """Jack 2027-01-01: "Remove market limit". A connection takes 10 subscriptions of 100 markets."""
+    MANY = [f"m{i:04d}" for i in range(3500)]
+
+    def test_past_a_thousand_markets_the_books_come_over_a_second_connection(self):
+        f = self.feed([], [])
+        f.set_markets(self.MANY[:1250])
+        self.assertEqual(len(f.lanes), 2)
+        for lane in f.lanes:
+            self.play(lane.stream)
+        self.assertEqual([[len(x) for x in self.asked(s)] for s in self.socks], [[100] * 10, [100, 100, 50]])
+        self.assertIs(f.lane(self.MANY[0]), f.markets)
+        self.assertIs(f.lane(self.MANY[1249]), f.lanes[1].stream)
+        self.assertEqual(f.status()["markets"]["connections"], 2)
+
+    def test_what_a_ranking_adds_goes_where_a_subscription_is_left(self):
+        base, seen = self.MANY[:900], []
+        f = self.feed([lambda: f.set_markets(base + [A]), lambda: f.set_markets(base + [A, B]), lambda: seen.append(len(f.lanes))], [])
+        f.set_markets(base)
+        self.play(f.markets)
+        self.assertEqual([len(x) for x in self.asked(self.socks[0])], [100] * 9 + [1])       # the tenth took A
+        self.assertEqual(seen, [2])                                       # and B opened a connection of its own,
+        self.play(f.lanes[1].stream)
+        self.assertEqual(self.asked(self.socks[1]), [[B]])                # so the 900 kept theirs
+
+    def test_with_none_left_the_smallest_connects_again(self):
+        base = self.MANY[:5]
+        used = lambda lane: setattr(lane, "subs", F.SUBS_MAX)
+        f = self.feed([lambda: used(f.lanes[0]), lambda: f.set_markets(base + [A])],
+                      [lambda: used(f.lanes[1]), lambda: f.set_markets(base + [A, B])], [])
+        f.set_markets(base)
+        self.play(f.markets)
+        f.markets.conn = object()                                         # still connected, all ten used
+        self.assertEqual(len(f.lanes), 2)
+        with self.assertRaisesRegex(F.WSClosed, "no subscription left"):
+            f.lanes[1].stream._session()
+        self.assertEqual(len(f.lanes), 2)                                 # one spare, not one a ranking
+        self.play(f.lanes[1].stream)
+        self.assertEqual([self.asked(s) for s in self.socks], [[base], [[A]], [[A, B]]])
+
+    def test_a_book_is_served_by_its_own_connection(self):
+        seen, last = [], self.MANY[1000]
+        f = self.feed([{"marketData": md(last)}, lambda: seen.append((f.book(last), f.book(self.MANY[0]), f.alive()))])
+        f.set_markets(self.MANY[:1001])
+        self.play(f.lanes[1].stream)
+        self.assertEqual((seen[0][0]["marketSlug"], seen[0][1:]), (last, (None, False)))
+        self.assertIsNone(f.book(last))                                   # its connection is gone
+
+    def test_a_connection_with_nothing_to_carry_is_closed(self):
+        f = self.feed([{"marketData": md(self.MANY[1000])}])
+        f.set_markets(self.MANY[:1001])
+        spare = f.lanes[1]
+        self.play(spare.stream)
+        f.set_markets(self.MANY[:10])
+        self.assertEqual((len(f.lanes), spare.closed, spare.stream._end, self.MANY[1000] in f.books), (1, True, True, False))
+        self.assertIs(f.lanes[0].stream, f.markets)
+
+    def test_what_three_connections_cannot_carry_is_read_from_rest(self):
+        f = self.feed()
+        f.set_markets(self.MANY)
+        f.set_markets(self.MANY)
+        self.assertEqual(([len(lane.want) for lane in f.lanes], len(self.logged)), ([1000] * 3, 1))
+        self.assertIn("500 markets fit on no stream connection", self.logged[0])
+        self.assertIsNone(f.book(self.MANY[-1]))
+
+    def test_a_market_back_on_the_list_stays_where_it_is_subscribed(self):
+        base = self.MANY[:900]
+        f = self.feed([lambda: f.set_markets(base), lambda: f.set_markets(base + [A]), lambda: f.set_markets(base + [A, B])])
+        f.set_markets(base + [A])
+        self.play(f.markets)
+        self.assertEqual([len(x) for x in self.asked(self.socks[0])], [100] * 9 + [1])       # A once, B never here
+        self.assertIs(f.lane(A), f.markets)
+        self.assertIsNot(f.lane(B), f.markets)
+
+
 class TestWake(FeedCase):
     def test_our_fills_wake_the_bot_and_nothing_else_does(self):
         f = self.feed([execution("NEW"), execution("CANCELED"), lambda: self.assertFalse(f.woke.is_set()),
@@ -316,6 +391,9 @@ class _Stream:
 
     def alive(self):
         return self.up
+
+    def lane(self, slug):
+        return self
 
     def nudge(self, why):
         self.why = why

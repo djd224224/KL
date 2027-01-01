@@ -15,6 +15,12 @@ while its connection is alive. Anything else is None, and the caller reads REST.
 places or cancels an order. Only the stream's own thread touches its socket: one TLS connection
 does not take a read and a write from two threads at once.
 
+A connection takes 10 subscriptions of 100 markets, and the 11th ends it ("max subscriptions per
+connection reached": six times 2027-01-01, each at the 11th, and again at the 11th on a connection
+opened to count them). So the books come over as many connections as the markets need, plus one
+that takes what a ranking adds: a `Lane` each (Jack 2027-01-01: "Remove market limit"). Two ran
+beside the bot's own that day and it lost nothing.
+
 KalshiStream watches Kalshi's books for the markets priced from them (Jack 2026-12-30: "Why not do
 kalshi live stream ?"). It is an alarm, never a price: a move there brings the next pass forward,
 and that pass reads the order books itself. While it is down the bot still reads them every pass.
@@ -23,7 +29,7 @@ import json
 import ssl
 import threading
 import time
-from typing import Callable, Dict, Iterable, Optional, Set
+from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from kalshi_ws import KalshiFeed, WSClosed, WSConnection, WSError
 from polymarket_fair import TWIN_MIN_SIZE
@@ -31,6 +37,9 @@ from polymarket_fair import TWIN_MIN_SIZE
 URL = "wss://api.polymarket.us"
 MARKETS, PRIVATE = "/v1/ws/markets", "/v1/ws/private"
 CHUNK = 100              # markets per subscription (their limit)
+SUBS_MAX = 10            # subscriptions a connection takes (measured; see above)
+LANE_MAX = CHUNK * SUBS_MAX
+LANES_MAX = 3            # connections for books at once: this many ran side by side 2027-01-01, more is untried
 LEFT_MAX = 100           # markets we no longer quote, before a new connection drops them
 TURN_S = 1.0             # how long a quiet socket keeps the thread from its other work
 PING_S = 10.0
@@ -48,8 +57,10 @@ class Stream(threading.Thread):
     `on_message(dict)`."""
 
     def __init__(self, path: str, sign: Callable[[str, str], Dict[str, str]], log: Callable[[str], None],
-                 on_open: Callable, on_turn: Callable, on_message: Callable[[dict], None], connect: Callable):
-        super().__init__(name="pmimm" + path.replace("/", "-"), daemon=True)
+                 on_open: Callable, on_turn: Callable, on_message: Callable[[dict], None], connect: Callable,
+                 label: str = ""):
+        self.label = label or path               # in the log: the path, and which connection of several
+        super().__init__(name="pmimm" + self.label.replace("/", "-"), daemon=True)
         self.path, self.sign, self.log, self.connect = path, sign, log, connect
         self.on_open, self.on_turn, self.on_message = on_open, on_turn, on_message
         self.conn = None
@@ -75,7 +86,7 @@ class Stream(threading.Thread):
                 self._session()
             except Exception as e:                   # the socket, the handshake, or a message we cannot take
                 if self.down_since is None or not self.drops:
-                    self.log(f"stream {self.path} dropped: {e!r}"[:300])
+                    self.log(f"stream {self.label} dropped: {e!r}"[:300])
                 if self.down_since is None:
                     self.down_since, wait = time.time(), RETRY_S[0]
                 self.drops += 1
@@ -102,7 +113,7 @@ class Stream(threading.Thread):
                 if self.down_since is not None and now - opened >= STEADY_S:
                     self.down_since = None
                     if self.drops:
-                        self.log(f"stream {self.path} is back")
+                        self.log(f"stream {self.label} is back")
                 if now - pinged >= PING_S:
                     pinged = now
                     conn.ping()
@@ -120,72 +131,171 @@ class Stream(threading.Thread):
             conn.close()
 
 
+class Lane:
+    """One /v1/ws/markets connection and the markets it carries. The bot's thread gives it `want`,
+    a new set each time; everything else is its own thread's."""
+
+    def __init__(self, feed: "PolymarketFeed", n: int):
+        self.feed, self.closed = feed, False
+        self.want: Set[str] = set()
+        self.asked: Set[str] = set()             # on this connection
+        self.got: Set[str] = set()               # the books it has put in feed.books
+        self.subs = 0                            # subscriptions used on this connection
+        self.stream = Stream(MARKETS, feed.sign, feed.log, self._open, self._subscribe, self._on_book, feed.connect,
+                             label=MARKETS if n == 1 else f"{MARKETS}#{n}")
+
+    def free(self, more: int) -> bool:
+        """Whether `more` new markets and one further fit without a new connection. One that is
+        not connected asks for all its markets at once when it is."""
+        waiting = len(self.want - self.asked) + more + 1
+        return self.stream.conn is None or self.subs + -(-waiting // CHUNK) <= SUBS_MAX
+
+    def _open(self, conn) -> None:
+        for slug in self.got:                    # nothing from before the break is served
+            self.feed.books.pop(slug, None)
+        self.asked, self.got, self.subs = set(), set(), 0
+
+    def _subscribe(self, conn) -> None:
+        """Ask for what is new: naming a market twice refuses the whole request, and there is
+        no way to drop one, so a new connection does that. It also does when the subscriptions
+        are used up: it then asks for every market in full requests."""
+        want = self.want
+        if len(self.asked - want) > LEFT_MAX:
+            raise WSClosed("too many markets we no longer quote")
+        rows = sorted(want - self.asked)
+        if self.subs and self.subs + -(-len(rows) // CHUNK) > SUBS_MAX:
+            raise WSClosed("no subscription left on this connection")
+        rows = rows[:CHUNK * (SUBS_MAX - self.subs)]
+        for slug in rows:                        # whatever another connection left of it
+            if slug not in self.got:
+                self.feed.books.pop(slug, None)
+        for i in range(0, len(rows), CHUNK):
+            self.feed._n += 1
+            self.subs += 1
+            conn.send_json({"subscribe": {"requestId": f"books-{self.feed._n}",
+                                          "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                                          "marketSlugs": rows[i:i + CHUNK]}})
+        self.asked.update(rows)
+
+    def _on_book(self, msg: dict) -> None:
+        md = msg.get("marketData") or {}
+        slug = md.get("marketSlug")
+        if not slug or self.closed:
+            return
+        self.got.add(slug)
+        self.feed.books[slug] = md
+        why = self.feed.look(slug, md)
+        if why:
+            self.feed.nudge(why)
+
+
 class PolymarketFeed:
-    """`look(slug, book)` runs on the stream's thread at every change and says why the bot should
-    not wait for its next pass, or ''. `woke` is set then, and at a fill; `why` is the reason."""
+    """`look(slug, book)` runs on a stream's thread at every change and says why the bot should
+    not wait for its next pass, or ''. `woke` is set then, and at a fill; `why` is the reason.
+    `markets` is the first connection for books, which is never closed; `lanes` has them all."""
 
     def __init__(self, sign: Callable[[str, str], Dict[str, str]], look: Callable[[str, dict], str],
                  log: Callable[[str], None], connect: Callable = WSConnection):
-        self.look = look
+        self.look, self.sign, self.log, self.connect = look, sign, log, connect
         self.woke = threading.Event()
         self.why = ""
         self.books: Dict[str, dict] = {}
         self.want: Set[str] = set()
-        self._asked: Set[str] = set()            # on this connection
-        self._n = 0
-        self.markets = Stream(MARKETS, sign, log, self._open_markets, self._subscribe, self._on_book, connect)
+        self._n = self._opened = self._gone = self._out = 0
+        self._started = False
+        self._lane: Dict[str, Lane] = {}         # market -> the connection that carries it
+        self.lanes: List[Lane] = []
+        self.markets = self._new_lane().stream
         self.fills = Stream(PRIVATE, sign, log, self._open_fills, lambda conn: None, self._on_execution, connect)
 
+    def _new_lane(self) -> Lane:
+        self._opened += 1
+        lane = Lane(self, self._opened)
+        self.lanes.append(lane)
+        if self._started:
+            lane.stream.start()
+        return lane
+
     def start(self) -> None:
-        self.markets.start()
+        self._started = True
+        for lane in self.lanes:
+            lane.stream.start()
         self.fills.start()
 
     def stop(self) -> None:
-        self.markets.stop()
+        for lane in self.lanes:
+            lane.stream.stop()
         self.fills.stop()
 
     def set_markets(self, slugs: Iterable[str]) -> None:
-        self.want = set(slugs)                   # asked for on the stream's next turn
+        """What to carry, asked for on each connection's next turn. A market stays on its
+        connection. A new one goes where it costs no new connection: where it is still subscribed,
+        else the first with a subscription left; with none left, a further connection while there
+        is only what the markets need (so one takes what the rankings add), else the smallest,
+        which connects again for it. What LANES_MAX connections cannot carry is read from REST."""
+        self.want = want = set(slugs)
+        for slug in [s for s in self._lane if s not in want]:
+            del self._lane[slug]
+        for lane in self.lanes:
+            if not lane.want <= want:
+                lane.want = lane.want & want
+        adds: Dict[Lane, Set[str]] = {}
+        out = 0
+        for slug in sorted(want - self._lane.keys()):
+            lane = self._pick(slug, adds)
+            if lane is None:
+                out += 1
+                continue
+            adds.setdefault(lane, set()).add(slug)
+            self._lane[slug] = lane
+        for lane, new in adds.items():
+            lane.want = lane.want | new
+        if out and not self._out:
+            self.log(f"{out} markets fit on no stream connection ({LANES_MAX} of {LANE_MAX}): their books come from REST")
+        self._out = out
+        for lane in [x for x in self.lanes[1:] if not x.want]:      # the first stays: `markets`
+            lane.closed = True
+            lane.stream.stop()
+            self.lanes.remove(lane)
+            self._gone += lane.stream.drops
+            for slug in lane.got:
+                self.books.pop(slug, None)
+
+    def _pick(self, slug: str, adds: Dict[Lane, Set[str]]) -> Optional[Lane]:
+        more = {lane: len(adds.get(lane, ())) for lane in self.lanes}
+        room = [lane for lane in self.lanes if len(lane.want) + more[lane] < LANE_MAX]
+        for lane in room:
+            if slug in lane.asked:
+                return lane
+        for lane in room:
+            if lane.free(more[lane]):
+                return lane
+        if len(self.lanes) < min(-(-len(self.want) // LANE_MAX) + 1, LANES_MAX):
+            return self._new_lane()
+        return min(room, key=lambda lane: len(lane.want) + more[lane]) if room else None
+
+    def lane(self, slug: str) -> Stream:
+        """The connection that carries this market's book."""
+        return self._lane.get(slug, self.lanes[0]).stream
+
+    def alive(self) -> bool:
+        """Whether every book comes from a stream now."""
+        return all(lane.stream.alive() for lane in self.lanes)
 
     def book(self, slug: str) -> Optional[dict]:
         """The book now, in REST's shape, or None: read REST."""
-        return self.books.get(slug) if self.markets.alive() else None
+        return self.books.get(slug) if self.lane(slug).alive() else None
 
     def nudge(self, why: str) -> None:
         self.why = why
         self.woke.set()
 
     def status(self) -> dict:
-        return {name: {"down_since": s.down_since, "drops": s.drops}
-                for name, s in (("markets", self.markets), ("fills", self.fills))}
-
-    def _open_markets(self, conn) -> None:
-        self.books.clear()                       # nothing from before the break is served
-        self._asked = set()
-
-    def _subscribe(self, conn) -> None:
-        """Ask for what is new: naming a market twice refuses the whole request, and there is
-        no way to drop one, so a new connection does that."""
-        want = self.want
-        if len(self._asked - want) > LEFT_MAX:
-            raise WSClosed("too many markets we no longer quote")
-        rows = sorted(want - self._asked)
-        for i in range(0, len(rows), CHUNK):
-            self._n += 1
-            conn.send_json({"subscribe": {"requestId": f"books-{self._n}",
-                                          "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
-                                          "marketSlugs": rows[i:i + CHUNK]}})
-        self._asked.update(rows)
-
-    def _on_book(self, msg: dict) -> None:
-        md = msg.get("marketData") or {}
-        slug = md.get("marketSlug")
-        if not slug:
-            return
-        self.books[slug] = md
-        why = self.look(slug, md)
-        if why:
-            self.nudge(why)
+        """`markets` is down while one of its connections is, since the first of them went."""
+        down = [lane.stream.down_since for lane in self.lanes if lane.stream.down_since is not None]
+        return {"markets": {"down_since": min(down) if down else None, "connections": len(self.lanes),
+                            "drops": self._gone + sum(lane.stream.drops for lane in self.lanes)},
+                "fills": {"down_since": self.fills.down_since, "drops": self.fills.drops}}
 
     def _open_fills(self, conn) -> None:
         conn.send_json({"subscribe": {"requestId": "orders", "subscriptionType": "SUBSCRIPTION_TYPE_ORDER"}})

@@ -299,6 +299,10 @@ class _File:
 
 KALSHI_PAY_DAYS = 7           # whole days of the Kalshi dashboard's archive that `kalshi_pay` reads
 KALSHI_PAY_STALE_DAYS = 2     # its newest day is older than this: nothing is compared
+# Kalshi events that count as quoted by Kalshi's bot though it rests nothing there now. Jack
+# 2027-01-01, of "the 2028 nominee, winner": "i quote these normally but there aren't any rewards
+# right now. So that should still count". With no rewards there, Kalshi's pay for the dollar is 0
+KALSHI_NO_PROGRAM = frozenset({"KXPRESNOMD-28", "KXPRESNOMR-28", "KXPRESPERSON-28", "KXPRESPARTY-2028"})
 
 
 def kalshi_pay(today: date, kalshi_dir: Optional[str] = None, days: int = KALSHI_PAY_DAYS) -> Tuple[Set[str], Dict[str, float]]:

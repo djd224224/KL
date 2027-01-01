@@ -1318,7 +1318,7 @@ class TestFairTestProfile(unittest.TestCase):
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))
-        self.assertEqual((c.max_markets, c.max_per_event, c.edge_max), (900, 900, 0.10))          # only the dollars
+        self.assertEqual((c.max_markets, c.max_per_event, c.edge_max), (pm.NO_LIMIT, pm.NO_LIMIT, 0.10))          # only the dollars
         self.assertEqual((c.day_of_programs, c.standdown_min, c.sizes.get(pf.size_kind(WX))), ("^weather_daily_", 0.0, None))
 
     def test_the_kalshi_bots_overnight_step(self):

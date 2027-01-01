@@ -90,6 +90,7 @@ MARK_WIDE = 1000              # pips (10c): a book wider than this has no middle
 PENDING_GRACE_S = 5.0         # a fresh order may not show in /orders/open yet
 # The fair test, live and paper
 UNREAD_MAX = 3                # passes a market's orders rest without a readable book
+NO_LIMIT = 10 ** 6             # max_markets / max_per_event with no limit
 RANK_FILL = 0.98              # a ranking fills this much of a limit: prices move before the next one
 SKIPPED_KEPT = 40             # markets a full limit kept out, written with each ranking
 FOLLOW_BOOKS = 200            # markets on Polymarket's own price a ranking reads beside those worth following
@@ -377,7 +378,9 @@ class Config:
         # Jack 2026-12-30: "Quote daily weather too". It pays until its day starts, and no game is
         # among them: no stand-down before that
         c.day_of_programs, c.standdown_min = "^weather_daily_", 0.0
-        c.max_markets = c.max_per_event = 900        # the dollars do the limiting
+        # Jack 2027-01-01: "Remove market limit" (it was 900, 600 and 300 before). The dollars do
+        # the limiting, and polymarket_feed carries any number of books
+        c.max_markets = c.max_per_event = NO_LIMIT
         # Jack 2026-12-31: "when price disagrees in general, still quote the more advantageous side"
         c.edge_max = 0.10
         # Jack 2027-01-01: "remove 10c a day min" (it was 0.10: the $1 floor is on a day's TOTAL).
@@ -1617,10 +1620,11 @@ class PolymarketIMM:
         rest = self.rest_book(slug)
         shown = book_time(rest) or 0.0
         if shown > at + CLOCK_S and time.time() - shown >= STREAM_LATE_S:
-            if self.feed.markets.down_since is None:
+            stream = self.feed.lane(slug)
+            if stream.down_since is None:
                 self.changed.pop(slug, None)     # one new connection for it, not one a pass
                 log(f"the stream lacks a change of {slug} from {time.time() - shown:.0f} s ago: connecting again")
-                self.feed.markets.again()
+                stream.again()
         elif time.time() - known >= REST_OLD_S:
             self.changed[slug] = shown
         return rest if shown > at else md
@@ -1901,7 +1905,8 @@ class PolymarketIMM:
         """At every hour: cfg.up times its size for a vote Kalshi's bot quotes too, where the
         bigger quote earns more here for every $1,000 resting than Kalshi's bot earns in that
         vote (Jack 2027-01-01: "Raise to 500 a side only elections markets that I quote on kalshi
-        but Polymarket has better ROI"). Both are estimates (`pr.kalshi_pay`). Only off Kalshi's own
+        but Polymarket has better ROI"). Both are estimates (`pr.kalshi_pay`). The 2028 nominee and
+        winner count as quoted there while no program pays them (`pr.KALSHI_NO_PROGRAM`). Only off Kalshi's own
         book: a vote on Polymarket's price rests the plain size. Its position limit grows with
         it, and the shared bets (person, event, party) count its dollars at one part in cfg.up: they
         fill at the same number of orders as before, each cfg.up times the money. The limit on all
@@ -1912,9 +1917,13 @@ class PolymarketIMM:
         rows = []
         for slug, sel in chosen.items() if quoted else ():
             fair = self.fairs.lately(slug) if pf.election(slug) and not sel.reduce_only else None
-            if not fair or fair.source != "twin" or fair.ticker not in quoted:
+            if not fair or fair.source != "twin" or not fair.ticker:
                 continue
-            theirs = per_1k.get(fair.ticker.rsplit("-", 1)[0])
+            event = fair.ticker.rsplit("-", 1)[0]
+            named = event in pr.KALSHI_NO_PROGRAM        # quoted there whenever it pays: it counts (Jack)
+            if fair.ticker not in quoted and not named:
+                continue
+            theirs = per_1k.get(event, 0.0 if named else None)
             quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, self.cfg.up, ranking=True,
                                             buffer=self.cfg.buffer if sel.buffer else 0.0)
             rests = sum(q.size * (q.price if q.side == "bid" else PIPS - q.price) for q in quotes) / PIPS
@@ -2882,7 +2891,7 @@ class PolymarketIMM:
                     raise                        # maintenance: run() clears the orders once
                 log(f"book {slug}: {e.status}")
                 return slug, None
-        if self.cfg.book_threads <= 1 or (self.feed and self.feed.markets.alive()):
+        if self.cfg.book_threads <= 1 or (self.feed and self.feed.alive()):
             yield from map(one, slugs)
             return
         ex = ThreadPoolExecutor(max_workers=self.cfg.book_threads)
@@ -3238,7 +3247,8 @@ class PolymarketIMM:
     def run(self, once: bool = False) -> None:
         log(f"start: {'LIVE' if self.live else 'paper'}, levels {self.cfg.levels}, "
             f"by kind {self.cfg.sizes or 'the same'}, "
-            f"max {self.cfg.max_markets} mkts, budget ${self.cfg.budget:.0f}, "
+            f"{'no market limit' if self.cfg.max_markets >= NO_LIMIT else f'max {self.cfg.max_markets} mkts'}, "
+            f"budget ${self.cfg.budget:.0f}, "
             f"periods {','.join(self.cfg.periods)}")
         ask = os.path.join(self.dir, RESTART)
         if self.live and not once and self._may_keep():
