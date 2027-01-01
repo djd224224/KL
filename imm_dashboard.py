@@ -436,24 +436,26 @@ def entry_bar_labels(rows) -> dict:
     one faced (Jack 2027-01-01: "why payout floor still? I thought that ended"). Since
     Kalshi's minimum went to $0.01 those are the bot's OWN bars for a new market: a rate
     a day, or, for the fixed half of the events compared with it, the old bar a period.
-    Read off the scoring rows themselves, so the page says what the bot did."""
+    Read off the scoring rows themselves, so the page says what the bot did: a row of that
+    half is on the day bar once its own `floor_bar` is the rate x its days left (the test
+    over, or ended early: Jack 2027-01-01, "set the test half to .1 too")."""
     day, period, old = {}, {}, {}
-    until = None
+    until = rate_now = None
     try:
         import payout_floor as pf
         pf.load(STATUS_DIR)
         sw = pf.current()
         until = sw.effective + timedelta(days=sw.split_days) if sw and sw.split_days > 0 else None
+        rate_now = sw.bar if sw else None
     except Exception as e:                      # noqa: BLE001
         log(f"payout floor not read ({type(e).__name__}: {e})")
     for r in rows:
         if r.get("decision") != "payout_floor":
             continue
         t, half, bar, q = r.get("ticker") or "", r.get("payout_bar_half"), _f(r.get("floor_bar")), _f(r.get("qdays"))
-        ts = str(r.get("ts") or "")
         if half is None:
             old[t] = bar
-        elif half == "new" or (until is not None and ts >= until.isoformat()):
+        elif half == "new" or (rate_now is not None and abs(bar - max(rate_now * q, 0.01)) < 0.005):
             day[t] = bar / q if q > 0 else 0.0
         else:
             period[t] = bar
