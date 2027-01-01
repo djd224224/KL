@@ -246,6 +246,49 @@ class TestCycleHooks(MirrorBase):
         self.assertFalse(self.bot._sib_gate(self.now))
         self.assertIn("a", self.other.beats())
 
+    # THE HEARTBEAT INSIDE THE CYCLE (Jack 2027-01-01: "build both fixes"): A's first cycle
+    # after a restart outlasted the 180 s, and B pulled its book twice that morning
+    def _aged(self, secs=400.0):
+        """The primary's last beat is its cycle's top, `secs` ago."""
+        reg = self.bot._sib
+        real, reg.clock = reg.clock, lambda: time.time() - secs
+        self.assertFalse(self.bot._sib_gate(time.time() - secs))
+        reg.clock = real
+        self.bot._sib_beat_at = time.time() - secs
+
+    def _state(self):
+        return sib.primary_state(self.other, self.dir)[0]
+
+    def test_a_long_cycle_beats_as_it_goes(self):
+        self._aged()
+        self.assertEqual(self._state(), "down")
+        self.bot._ws_cycle_tick()                      # a book read, or a write
+        self.assertEqual(self._state(), "guarded")
+        with mock.patch.object(self.bot._sib, "beat") as beat:
+            self.bot._ws_cycle_tick()
+        beat.assert_not_called()                       # at most one every SIB_BEAT_SECS
+
+    def test_the_status_file_never_moves_ahead_of_the_heartbeat(self):
+        self._aged()
+        with mock.patch.object(imm, "STATUS_DIR", self.dir):
+            self.bot.write_status(imm.datetime.now(imm.timezone.utc))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, sib.STATUS_FILE)))
+        self.assertEqual(self._state(), "guarded")
+
+    def test_a_clash_never_beats(self):
+        self._aged()
+        self.bot._sib_clash = "one account"
+        with mock.patch.object(imm, "STATUS_DIR", self.dir):
+            self.bot._ws_cycle_tick()
+            self.bot.write_status(imm.datetime.now(imm.timezone.utc))
+        self.assertEqual(self._state(), "unguarded")   # running, and not to be quoted beside
+
+    def test_no_second_account_no_heartbeat(self):
+        reg, self.bot._sib = self.bot._sib, None
+        self.bot._ws_cycle_tick()
+        self.bot._sib = reg
+        self.assertNotIn("a", self.other.beats())
+
 
 class TestMirrorInstance(unittest.TestCase):
     """The mirror (INSTANCE b): the primary's HALT, the inputs, the primary's

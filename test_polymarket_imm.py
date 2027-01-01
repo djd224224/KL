@@ -1049,12 +1049,13 @@ class TestFairRun(unittest.TestCase):
         for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt")):
             self.assertEqual(getattr(fairs, part + "_off_file"), os.path.join(c.status_root, c.name, name))
 
-    def test_who_runs_in_2028_rests_only_an_ask(self):
-        run, by = "cranc-uspres28-12-31-2098-marrub", "cranc-uspres28-marrub-2099-03-31"
-        bot = self.own_bot([run, by])
-        self.followed(bot, run, by)
+    def test_who_runs_in_2028_is_not_quoted(self):
+        """Jack 2027-01-01: "Don't quote single person markets eg "newsom will announce a presidential run""."""
+        run, by, ship = "cranc-uspres28-12-31-2098-marrub", "cranc-uspres28-marrub-2099-03-31", "stsc-suez-week-2099-01-10-gt40"
+        bot = self.own_bot([run, by, ship])
+        self.followed(bot, run, by, ship)
         bot.cycle()
-        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(run, "ask"), (by, "bid"), (by, "ask")})
+        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(ship, "bid"), (ship, "ask")})
 
     def test_a_night_market_is_read_before_its_hours_and_rests_in_them(self):
         eps, wide = "kpic-nvda-q4eps-2099-02-24-above-2pt1", "kpic-nvda-q4eps-2099-02-24-above-2pt5"

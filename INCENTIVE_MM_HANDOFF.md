@@ -12572,6 +12572,15 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off.** Southwest alone: `IMM_FAR_TRIAL_STOPS=KXDASH-27MAYORDERS=2027-02-08` in the launcher, or `KXLUV-` in `IMM_BLOCKLIST`, + `restart_imm.ps1 -Task`; market_stop.json without a restart. The whole trial: as in the entry above.
 - **Tests:** test_incentive_mm `test_the_far_trial_lifts_southwests_cut_for_its_seats_event_alone`, `test_lake_mead_and_the_scores_lead_only_by_opt_in`; test_imm_feed_audit.
 
+## 2027-01-01 — The two NHL season-stat series take book leads again (Jack: "Yes", to opting in just the two NHL series)
+
+- **What.** `IMM_LEAD_NEW_FAMILY_OK=KXNHLSEASONPPTS,KXNHLSEASONGOALS` in the launcher. They led until the 12/16 opt-in rule stopped every enroller-only series. The book lead's own tests are unchanged (a wide, quiet book, a decision far enough off), so only part of their markets lead at a time.
+- **Why these.** Their leads to 12/16: 20 fills, +$50 at marks, $121 of rewards modelled while leading (a ceiling on what the lead added), net +$170. A small sample, picked for being the best of the list.
+- **Why not the others on the leads email's opt-in line.** None of the 13 new ones had a lead fill; book leads as a whole are +$238 on $739 of modelled rewards, and without their three best series about -$252. Lake Mead and the test scores stay "no lead".
+- **Out** if their lead fills since 1/01 turn negative in total (the leads email's record, by series).
+- **Off.** Drop the setting from `$ProbeEnv`, then `restart_imm.ps1 -Task`.
+- **Tests:** test_imm_launcher_env `TestLeadOptIns`.
+
 ## 2027-01-01 — Position caps count both accounts, and the reports read both (Jack: "Build both", of two-account reporting plus combined position caps; "test stays at 5 contracts")
 
 - **Why.** The IMM is moving to account B. Each bot saw only its own account, so B could have rebuilt A's book on top of A's.
@@ -12582,6 +12591,15 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **With no sibling** nothing changes. Off: `IMM_SIB_POS_CAPS=off` + restart.
 - **The reports.** `imm_two_accounts.py` names the accounts and gives a reader signed by each one's own key. Risk daemon: every limit on A, on B and on both, the worst is its value, no line added or moved; B's own key for it is `RISK_DAEMON_B_KALSHI_API_KEY_ID` / `_PRIVATE_KEY_PATH`, and without it B is read from its bot's files. Limits audit: a second pass over B, and the rule `both_accounts` on each account. Portfolio digest: a table of A, B and both, then B's bot and hand positions; its mornings are `portfolio_daily/account_b_*` (ignored by git), and the subject, chart, movers and unpaid rewards stay A's. Dashboard: an Account B block in the Health tab. Morning review: section 6g and its flags (an order over B's cap, down, halted, a trade between the accounts). Off: `IMM_REPORT_B=0`; `RISK_DAEMON_B=0`.
 - **Tests:** test_imm_two_accounts, test_imm_report_accounts, test_risk_daemon_b, test_imm_limits_audit_b, test_imm_b_digest, test_imm_b_dashboard, test_imm_b_review.
+
+## 2027-01-01 — The order cap counts what still rests, and the mirror's heartbeat beats inside the cycle (Jack: "build both fixes, then restart B's test")
+
+- **The order cap.** 07:17:17 ET: account B's bot, at its cap of 20 (`IMM_MAX_TOTAL_RESTING`), left two identical renewals resting and placed two new orders, so 22 rested for 12 s and the test's watcher halted it. `place_with_caps` left every order waiting for its swap out of the count, and the cap then deferred those swaps. A random mix of the same pieces reached 30.
+- **The rule now** (`swap_up`). An order counts until its swap. At the cap a new order waits for a slot and a one-for-one swap goes ahead (before, the cap ended the placements, swaps included). Past the cap (one lowered under a resting book) a swap does not go in: a re-priced order is cancelled, an identical one rests on to its expiry.
+- **The heartbeat.** The guard's heartbeat went out once, at the cycle's top. A's first cycle after a restart outlasts the 180 s (`MIRROR_FRESH_SECS`), and its end moves the status file, so B read "running, unguarded", pulled its book and sent an alert (11:56:52Z, 12:57:02Z). Now a cycle beats as it goes (`_sib_beat`: at most every 30 s, from the book reads and the write loops) and right before the status file is written. It is the bot's own progress, never a timer, so a hung bot still goes stale; an account clash still never beats.
+- **What it does not fix.** A stretch over 180 s with no book read and no write (a slow universe refresh) still reads "down" for a moment: B quotes on through that, as it does when A is really down.
+- **Account A** is far from its cap (about 3,100 orders under 12,000), so the cap change does not touch it. No switch: both are corrections of the rule as written.
+- **Tests:** test_imm_order_cap_count; test_imm_mirror `TestCycleHooks`.
 
 ## 2027-01-01 — A position is dropped only on a second read, and a dropped one is taken back (Jack: "Yes", to requiring the flat read twice before dropping a position and taking a dropped one back when the account shows it again)
 
@@ -12624,3 +12642,13 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Fails loud.** No milestone for the event, a failed read, no market still trading, or the switch off: the row stays `risk` and the banner fires as before. Two reads a row (`imm_pickoff.kalshi_window_for`, `kalshi_close_for`), only for rows that would otherwise be in the banner.
 - **Off.** `IMM_CUTOFF_KALSHI_AGREES=0` (launcher env or user env; the digest reads the launcher's). Nothing to restart: the next digest build reads it.
 - **Tests:** test_imm_pickoff `TestBannerQuietWhenKalshisScheduleAgrees` (12).
+
+## 2027-01-01 — The toxic-fill pause and the book-move halving run on every unit, both A/Bs ended (Jack: "End the toxic fill pause AB and Book-move halving AB test and turn both on 100%")
+
+- **The change.** The code default of `IMM_TOX_PAUSE` and `IMM_TOX_HALVE` goes from `ab` (the coin flip) to `on`, for both bots (the launcher sets neither). Nothing else about either rule moves: after our maker fill on a side in AI & tech, Politics & approval or Weather & quakes that side is out from fill + 60 s to fill + 61 min; a side whose book moved over 5 min more than 0.5c toward it or 2c+ away rests half its non-pad size until 5 min after the move, in every family.
+- **No verdict was reached.** The last score, through 12/31 UTC (17 days), net of the modelled reward given up: pausing every fill +$14.05 a day at 4 h (90% -$2.70 to +$33.16), halving every move +$26.18 (-$38.64 to +$94.31). Neither range clears $0. The table is in PREREGISTRATION_TOX_AB.md under Amendments.
+- **No controls from now on**, so neither effect can be measured again. `imm_tox_ab_report.py` scores through 2027-01-01 UTC at most (`ENDED`, verdict ENDED); the morning review's 1c rows and the digest's two cards stop there. The `tox_ab` lines go on, `mode: "on"`.
+- **Goes with it:** the cash halt on one large pick-off (`IMM_TOXIC_PICKOFF_USD`), left out of the three pause families while the coin flip ran, covers them again. That was its rule since 12/17.
+- **At the switch:** a control window saved by the old run pulls nothing and runs out within the hour; the next fill on that side pauses.
+- **Off, no restart:** `tox_pause_off.txt` / `tox_halve_off.txt` in `run-logs/incentive-mm` (account B's bot copies it from there). Or `IMM_TOX_PAUSE=off` / `IMM_TOX_HALVE=off` in the launcher + `restart_imm.ps1 -Task`; `=ab` brings the coin flip back.
+- **Tests:** test_imm_tox_ab `TestOnForEveryUnit` (5), test_imm_tox_ab_report `TestEnded` (4).

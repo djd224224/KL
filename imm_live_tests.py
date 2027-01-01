@@ -19,7 +19,10 @@ yesterday:
                      brings them back) (P2, 2026-12-03): a new family the
                      family watch called QUOTE, quoted at x1 on its own loss
                      budget, read at day 14 (imm_quote_trials.card).
-  toxic-fill A/Bs    IMM_TOX_PAUSE / IMM_TOX_HALVE=ab (Jack 2026-12-15: "Yes,
+  toxic-fill A/Bs    ENDED 2027-01-01 (Jack: "End the toxic fill pause AB and
+                     Book-move halving AB test and turn both on 100%"): no card
+                     from that day on. As it ran:
+                     IMM_TOX_PAUSE / IMM_TOX_HALVE=ab (Jack 2026-12-15: "Yes,
                      build it"): a coin flip pauses the hit side for an hour
                      after a fill (3 families), and halves a side whose book
                      moved. imm_tox_ab_report.build scores both by UTC day, as
@@ -249,11 +252,14 @@ def tox_card(s: dict):
 
 
 def tox_cards(status_dir: str, now_utc: datetime, sc=None) -> list:
-    """The toxic-fill A/Bs' cards, scored through yesterday (UTC). A cheap
+    """The toxic-fill A/Bs' cards, scored through yesterday (UTC); none once
+    that is the day both ended (tox_ab.ENDED). A cheap
     check first (the tox_ab file names alone): with no file in TOX_QUIET_DAYS
     nothing is scored. Scored days are cached once final (imm_tox_ab_report),
     so a morning reads only the newest day's logs. `sc` (tests): build's."""
     until = now_utc.date() - timedelta(days=1)
+    if until >= tox_ab.ENDED:
+        return []
     if sc is None:
         if not tox_ab.shows(status_dir, until, TOX_QUIET_DAYS):
             return []

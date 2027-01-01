@@ -225,4 +225,25 @@ Power (the study's model, the replay's effect taken as true), the chance of GO:
 
 ## Amendments
 
-(none)
+- **2027-01-01, BOTH TESTS ENDED BY JACK BEFORE THEIR READ DAYS** ("End the toxic fill pause AB and
+  Book-move halving AB test and turn both on 100%"). The code default of `IMM_TOX_PAUSE` and
+  `IMM_TOX_HALVE` is `on`: every fill in the three families pauses its side, every move halves its
+  side, on both accounts, and there are no controls from then on. The rules themselves (families,
+  windows, move bars, the half) are unchanged.
+  - **No verdict was reached.** The last score, through 12/31 UTC (day 17 of 28 and 17 of 42;
+    treated against control, net of the modelled reward given up):
+
+    | | Pause | Halving |
+    |---|---|---|
+    | Units treated / control | 662 / 720 | 106,395 / 106,023 |
+    | Every unit treated, a day at 4 h | +$14.05 (90% -$2.70 to +$33.16) | +$26.18 (90% -$38.64 to +$94.31) |
+    | Every unit treated, a day at 30 min | -$1.93 | +$2.91 |
+    | The same at 4 h without the 5 largest events each way | -$0.93 | +$10.59 |
+    | Reward given up against the model (stop above 1.25x) | 0.90x | 1.15x |
+
+  - 2027-01-01 UTC is the last day with a coin flip and a part day: `imm_tox_ab_report.py` scores
+    through it at most (`ENDED`), verdict ENDED. The review's 1c rows and the digest's cards stop there.
+  - A control window open at the switch ran out by itself (an hour at most). Lines after the switch
+    carry `mode: "on"` and `u: null`; they are not a comparison of anything.
+  - The cash pick-off halt (`IMM_TOXIC_PICKOFF_USD`), left out of the three pause families while the
+    coin flip ran, covers them again.
