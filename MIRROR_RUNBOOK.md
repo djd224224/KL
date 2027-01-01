@@ -11,7 +11,7 @@ Two copies of `incentive_mm.py` run on this box:
 
 | | A, the primary | B, the mirror |
 |---|---|---|
-| account | today's (key `c3204983...`) | the second account (`IMM_B_KALSHI_*`) |
+| account | today's (label `c3204983...`, signs with `c2283936...` since 12/07) | the second account (`IMM_B_KALSHI_*`) |
 | task | `KL incentive_mm` | `KL incentive_mm b` |
 | status dir | `run-logs\incentive-mm` | `run-logs\incentive-mm-b` |
 | command | `incentive_mm.py --live` | `incentive_mm.py --live --instance b` |
@@ -112,8 +112,9 @@ says `b` and A has been restarted.
    [Environment]::SetEnvironmentVariable('IMM_B_KALSHI_PRIVATE_KEY_PATH', 'C:\Users\jackd\.kalshi\imm_b.pem', 'User')
    ```
 3. **API tier.** A runs `KALSHI_RATE_LIMIT_MS=25` (40 calls a second) with up
-   to 1,500 placements per cycle. The new account's tier is unknown until
-   Kalshi says, so B's probe below runs at 100 ms (the code's default).
+   to 1,500 placements per cycle. B is on the Advanced tier since 2027-01-01, with
+   the same read and write limits as A. The probe below still runs at 100 ms (the
+   code's default); full size needs A's 25.
 4. **Cash, per shard.** Cash is held per exchange shard. Resting orders
    reserve nothing; an order only has to be fundable when it is placed, and a
    refusal pauses new orders on that shard for 5 minutes. On 12/05, the old
@@ -129,10 +130,8 @@ says `b` and A has been restarted.
    committed. The box had 452 to 1,087 MB free on 12/05 (Chrome 3.1 GB, Claude
    2.3 GB). B should need about as much as A (assumed, not measured). Free
    about 1.5 GB first, or both bots slow down (see the 11/27 RAM-thrash note).
-6. **Reports cover A only.** The digests, the daily review, the dashboards and
-   the Pocket pages read A's account and dir. B's numbers are in
-   `run-logs\incentive-mm-b` (`status_incentive_mm.json` and its daily log).
-   Add a B section before B goes past the probe (Phase 1 below).
+6. **Reports read both accounts** since 2027-01-01 (point 8 above). The Pocket
+   pages still read A only.
 
 ## Go-live
 
@@ -304,59 +303,131 @@ quotes the fleet's series, B can never take the fleet's orders.
 ## The whole fleet: phases
 
 **Phase 1: the mirror (now until B runs at full size).**
-Go-live as above. Add B to the portfolio digest, the IMM digest and the daily
-review. Measure per program: is A plus B paid more than A was alone, and does
+Go-live as above (the 5-contract test has run since 2027-01-01; the reports have
+B's part). Measure per program: is A plus B paid more than A was alone, and does
 Kalshi pay both accounts? That answer decides whether the mirror stays at full
 size.
 
-**Phase 2: move the other bots to the new account.**
-CORRECTED 2027-01-01: steps 1 and 2 were written before the 12/07 key rotation
-and must be rewritten and rehearsed before the switch. Since then the key id
-travels with the key (`kalshi_key.py`: a `Kalshi-Key-Id: <id>` line above the PEM
-block), `c3204983` is revoked, and it stays only as A's account label, which
-`imm_state.json`'s owner check compares.
-1. Pin A to the old account first. Set `IMM_KALSHI_API_KEY_ID` and
-   `IMM_KALSHI_PRIVATE_KEY_PATH` (User) to the OLD key, restart A, and check
-   that its log still shows `c3204983`. From then on A no longer follows
-   `KALSHI_API_KEY_ID`.
-2. Point the fleet at the new account: set the User variables
-   `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` (neither is set today),
-   then restart each crypto task and check the key prefix in each bot's log.
-   Cancel the fleet's resting orders on the old account; its positions ride.
-3. Cloud workflows: 15 of them sign with a Kalshi key, all from ONE repo secret,
-   `KALSHI_PRIVATE_KEY`. Jack replaces its value with two parts, in this order:
-   the line `Kalshi-Key-Id: <the new key's id>`, then the whole private key block.
-   That moves every cloud bot at its next run, and no workflow needs an edit: the
-   id line wins over the hard-coded id and over the `KALSHI_API_KEY_ID` and
-   `KALSHI_API_KEY` secrets (proven by the 12/07 rotation). Only Jack enters it.
-4. Reports. The IMM's reports reach Kalshi through `incentive_mm.py` or
-   `kalshi_reads.py`, which resolve A's account through `imm_account.py`, so
-   A's pin keeps them on the old account. The fleet's key is set nowhere today
-   (every fleet bot falls back to the hard-coded `c3204983` default and
-   `Lisa_Kalshi.txt`). Before the flip, check which key each other report
-   signs with (the portfolio digest, the crypto digest, the Kalshi daily
-   recap). Until the old account is flat, P&L must include both accounts:
-   it is mark-to-market, including unsettled positions.
-5. After this, the fleet's orders are foreign orders on B's account. B stands
-   off those events, and A follows through the footprint. The ownership rules
-   are unchanged.
+**Before each phase: rehearse it** (Jack 2027-01-01: "Yes", to correcting these steps and
+rehearsing them with nothing moved). `switch_rehearsal.py` runs the steps below on the live
+setup without taking them: GETs only, its own temp folder, no key printed. A `BLOCK` line is
+a step that cannot be taken yet; a `TRAP` is a way these steps warn against, seen to fail.
+It cannot rehearse stopping and starting the real tasks, a live order, or the risk daemon's
+part: those were checked in the code only. Needs 1.5 GB of memory free, about 15 minutes (the main bot's dry cycle is 10 of them).
+```powershell
+python C:\Users\jackd\Documents\KL\switch_rehearsal.py all
+```
 
-**Phase 3: the old account stops trading (B becomes the primary).**
-Stop both bots, cancel the old account's IMM orders while still signing as
-the old key (`--cancel-all`), and archive A's `imm_state.json`,
-`imm_order_journal.jsonl` and `restart_handoff.json` (they describe the old
-account's book). Then move B's state into A's dir, so every tool that reads
-`run-logs\incentive-mm` keeps working, point A at the new key, delete
-`mirror_sibling.txt`, and disable or unregister B's tasks. The bot enforces
-the key match: it refuses to trade a state file that belongs to another key.
-Write out and dry-run the exact commands when the date is set. Decide then
-which coexist events still apply: the hand positions stay on the old account.
+**Phase 2: move the other bots to the new account.** Rewritten 2027-01-01; the 12/05 steps
+were written before the key rotation, and rehearsing them broke four ways (the traps).
 
-**Phase 4: clean-up.**
-Rotate the old account's key (the live key in the public repo, e95615f, is
-still open). Keep one key on the old account for reads until its last
-position settles. Remove B's tasks and the guard's files, and drop the
-hard-coded `c3204983` defaults.
+*The traps.*
+* **Never set `KALSHI_API_KEY_ID` to a key on B.** B's own bot reads it as "the fleet's key",
+  finds it in its own account, and refuses its next start. It would run on until the next
+  hourly code restart and then stay down. A second key on B changes nothing: the bot checks
+  the account's whole key list. The id goes in the key FILE instead.
+* **B's key file has no id line.** As it is, a crypto bot sends the old id with the new key, and
+  Kalshi answers 401.
+* **A wrong path is silent.** A crypto bot that cannot find its key file loads A's from Downloads
+  and trades on the old account, with nothing in its log.
+* **Never move `KALSHI_PRIVATE_KEY_PATH` (User).** It is set today (to A's file), and the
+  portfolio email's account A part, the trade and settlement downloads and the combo logger
+  sign with it too: they would show B's numbers under A's name.
+
+*What has to be built first.* The three crypto launchers read `CRYPTO_KALSHI_PRIVATE_KEY_PATH`
+(User), hand that file to their bot alone, log which account it signs on, and refuse to start
+when the file is missing or names no id. The crypto digest reads the same setting. Until then
+`ready` prints BLOCK.
+
+*The crypto bots (31), about 10 minutes.*
+1. Make B's key file with its id line, beside the other key files. The command prints nothing of the key:
+   ```powershell
+   $d = "$env:USERPROFILE\Downloads"; Set-Content -Path "$d\Jack_Kalshi_crypto.txt" -Encoding Ascii -Value (@("Kalshi-Key-Id: " + [Environment]::GetEnvironmentVariable('IMM_B_KALSHI_API_KEY_ID','User')) + (Get-Content "$d\Jack_Kalshi_2.txt"))
+   ```
+2. Name it, and rehearse: `ready`, `keys` and `fleet` must show no BLOCK.
+   ```powershell
+   [Environment]::SetEnvironmentVariable('CRYPTO_KALSHI_PRIVATE_KEY_PATH', "$env:USERPROFILE\Downloads\Jack_Kalshi_crypto.txt", 'User')
+   ```
+3. Restart the fleets with their own script. Stopping and starting the tasks is NOT enough: a
+   new launcher adopts the bot that is still up, and it goes on trading on A.
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\jackd\Documents\KL\restart_crypto_fleets.ps1
+   ```
+   The script kills the bots, so their orders on A stay until they expire, 10 minutes at most.
+   Nothing can cross meanwhile: both sets of orders are post-only.
+4. Check: each bot's log names B; after 10 minutes `switch_rehearsal.py book` shows no `cmm`,
+   `cay` or `cud` order on A; B's bot stands off the crypto events, and A's follows through the
+   shared stand-off list. The old crypto positions ride ($291 at cost on 1/01).
+   The fleet's cash is on shard 2.
+* *Way back:* remove the setting (value `$null`) and run the restart script again.
+
+*The cloud jobs (15, one secret).* No workflow needs an edit, and the old
+`KALSHI_API_KEY_ID` and `KALSHI_API_KEY` secrets can stay: the id line wins.
+1. Pick a moment when `switch_rehearsal.py book` shows no weather order resting on A: the weather
+   bots cancel on the account they sign on, so an order left on A rests until its market closes.
+2. Jack replaces the value of the GitHub secret `KALSHI_PRIVATE_KEY` with the whole text of
+   `Jack_Kalshi_crypto.txt` from step 1 (the `Kalshi-Key-Id:` line, then the key block). Every
+   cloud job moves at its next run. Only Jack enters it.
+3. Check the next high temperature run: success, and its orders on B.
+* *Way back:* Jack pastes the whole text of `Lisa_Kalshi.txt` into the same secret.
+
+**Phase 3: B becomes the main bot, and the old account stops trading.** B must be at full
+size first (go-live step 7), so that A can stop with nothing lost in quoting. Do it just after
+the 5 a.m. CT roll, when the day's files are nearly empty.
+
+*What has to be built or decided first.*
+* **The portfolio email.** After step 5 its two parts would both read the old account (`reports`
+  prints BLOCK). It has to log in as `imm_two_accounts` does, and its history files have to
+  change places with B's, or the first day's P&L is the difference between the two accounts.
+* **The position caps.** With the mirror taken out, the new bot counts its own book only, and the
+  old account's positions ($181k at cost on 1/01) drop out of every cap. Jack decides: keep
+  counting them until they settle (needs building), or start the caps fresh.
+* **The risk daemon** keeps its own two key pairs (`RISK_DAEMON_A_*`, `RISK_DAEMON_B_*`) and one
+  state file an account (`run-logs\risk\state_a.json`, `state_b.json`). Keys and files change
+  places together, with the daemon stopped, or it reads the gap between the two accounts as a
+  loss. Written from its code, not rehearsed.
+
+*The steps.*
+1. Stop A for good, with B still quoting. **Not with A's HALT: that stops both bots.**
+   ```powershell
+   Disable-ScheduledTask -TaskName 'KL incentive_mm'
+   ```
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\jackd\Documents\KL\restart_imm.ps1 -Instance a -Task
+   ```
+   Name the instance: without `-Instance a` the script restarts B as well, and B must go on
+   quoting here. With its task Disabled the script stops the bot and cannot start it again: it ends with
+   `THE BOT IS DOWN`, which is what this step wants. B goes on quoting: about 3 minutes later,
+   once A's last heartbeat is old, it counts A as down. The health alert will email that A is
+   down: expected here.
+2. Cancel what A left resting, signing as the old account (3,289 orders on 1/01):
+   ```powershell
+   python C:\Users\jackd\Documents\KL\incentive_mm.py --cancel-all
+   ```
+   `switch_rehearsal.py book` must then show no `imm` order on A.
+3. Hand B's orders over the same way: Disable `KL incentive_mm b` and `KL imm health-alert b`, then
+   `restart_imm.ps1 -Instance b -Task`. B's orders go on resting and wait in
+   `restart_handoff.json`. **From here the new bot has 20 minutes** (past that it cancels them
+   and starts afresh, which is safe but costs quoting time).
+4. Move the files: `switch_rehearsal.swap_files` archives A's seven account files and the day's fills
+   and settlements, and copies B's in. Stops, waves, fairs and history stay. Move
+   `mirror\registry.sqlite` and `mirror_sibling.txt` aside too: B's orders are still listed
+   there, and the new bot refuses to start while they are.
+5. Swap the two key pairs (User), so that the main bot signs as B and every report's second
+   account becomes the old one: `IMM_KALSHI_API_KEY_ID` / `_PRIVATE_KEY_PATH` = B's id and file;
+   `IMM_B_KALSHI_API_KEY_ID` / `_PRIVATE_KEY_PATH` = the old account's id (`c2283936...`) and
+   `Lisa_Kalshi.txt`.
+6. Enable and start `KL incentive_mm`. Its log must show B's key and `adopted N resting imm-
+   order(s)`, and the first cycle B's positions.
+* *Way back* (any time before the old account's files are deleted): stop the bot, `undo_swap`, the
+  key pairs as they were, `mirror_sibling.txt` and the registry back, enable both tasks.
+  The rehearsal puts A's folder back byte for byte.
+
+Decide then which coexist events still apply: the hand positions stay on the old account.
+
+**Phase 4: clean-up.** Keep one key on the old account for reads until its last position
+settles. Remove B's tasks and the guard's files, and drop the hard-coded `c3204983` defaults.
+(The key that was in the public repo was revoked on 12/08.)
 
 ## What is left open
 
@@ -366,6 +437,5 @@ hard-coded `c3204983` defaults.
   the few minutes before the standoff starts. The registry holds the bots'
   orders only, not foreign ones.
 * **Kalshi's view of two related accounts** in the same pools (prerequisite 1).
-* **B is in no report yet** (prerequisite 6).
 * **One box.** Both bots run on this box, so a box outage stops both. The
   mirror adds no redundancy.
