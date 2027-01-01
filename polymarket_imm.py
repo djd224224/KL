@@ -118,6 +118,8 @@ LEAN_OFF = "party_lean_off.txt"         # ... and this one: both ways count toge
 EDGE_OFF = "better_side_off.txt"        # ... and this one: no quote where the book and the fair disagree
 BUFFER_OFF = "buffer_off.txt"           # ... and this one: no buffers, and those that rest are cancelled
 RENEW_OFF = "renew_all_off.txt"         # ... and this one: every order due is cancelled in the pass that finds it, as before 2027-01-01
+BAND_OFF = "election_band_off.txt"      # ... and this one: a vote is quoted only with its middle from 5c to 95c, as before 2027-01-01
+PRIORITY_OFF = "priority_off.txt"       # ... and this one, read when the bot starts: it keeps the priority its task gave it
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
 RELIST_S = 120.0              # an ended daily program: how often the list is asked whether it is back ...
@@ -241,6 +243,7 @@ class Config:
     pos_cap: float = 100.0         # |net contracts| per market
     min_period_income: float = 1.50  # expected $ per market per period (payout floor is $1)
     mid_band: Tuple[float, float] = (0.05, 0.95)
+    bands: Dict[str, Tuple[float, float]] = field(default_factory=dict)   # the same by pf.size_kind; not there = mid_band
     min_join: float = 10.0         # contracts an external level needs before we join it
     max_join_ticks: int = 3        # skip a side whose first real level is further behind the touch
     standdown_min: float = 15.0    # stop quoting a game this long before it starts
@@ -266,7 +269,7 @@ class Config:
     accum_max: float = 75.0
     accum_window_s: float = 3600.0
     accum_halt_s: float = 3600.0
-    daily_loss: float = 50.0       # equity drop from the ET-day anchor that halts the day
+    daily_loss: float = 50.0       # equity drop from the ET-day anchor that halts the day; 0 = no such stop
     max_errors: int = 4            # consecutive failed cycles before cancel-all
     paper_cash: float = 1000.0
     include_programs: str = ""     # regex on programId; empty = all
@@ -356,6 +359,9 @@ class Config:
         # 2026-12-31, "Crypto can have a fair value bot simjlar to the kalshi crypto bot": 100 is the
         # size three weeks of Polymarket's own trades were replayed at
         c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0}
+        # Jack 2027-01-01: "bots price band should be extended for elections, just like kalshi", whose
+        # election waves quote from 1c to 99c. 50 of the 65 markets in the 2028 pools traded under 5c
+        c.bands = {"election": (0.01, 0.99)}
         # Jack 2026-12-30: "Apply the kalshi overnight size up too": the launcher's
         # IMM_HOUR_SIZE_MULT_NEXT and incentive_mm.SAT_QUIET_HOUR_MULT
         c.night_hours, c.night_times = (0, 9), (3, 4)
@@ -373,6 +379,10 @@ class Config:
             elif k == "group_caps":
                 c.group_caps = {str(g): float(x) for g, x in v.items()}
         return c
+
+    def band_for(self, slug: str) -> Tuple[float, float]:
+        """Where a market's middle must be for it to be quoted."""
+        return self.bands.get(pf.size_kind(slug), self.mid_band) if self.bands else self.mid_band
 
     def levels_for(self, slug: str) -> Tuple[Tuple[int, float], ...]:
         size = self.sizes.get(pf.size_kind(slug)) if self.sizes else None
@@ -850,7 +860,8 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
                  levels: Tuple[Tuple[int, float], ...], target: float, pos: float,
                  cfg: Config, halted_sides: frozenset = frozenset(),
                  fair: Optional[pf.Fair] = None, half_sides: frozenset = frozenset(),
-                 times: int = 1, edge_max: float = 0.0, short: Optional[list] = None) -> List[Quote]:
+                 times: int = 1, edge_max: float = 0.0, short: Optional[list] = None,
+                 band: Optional[Tuple[float, float]] = None) -> List[Quote]:
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
     cfg.fair_gate, only around a fair the book agrees with, neither side past
@@ -860,14 +871,15 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     a bet one way, so it keeps the day's size overnight.
     half_sides rest half size. `times` is the overnight step, on the sizes and on the position cap.
     `short` is given the sides left out only because they hold too few contracts: (our orders, how
-    many are missing with them)."""
+    many are missing with them). `band` is where the middle must be; None = cfg.mid_band."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
     if bb >= ba:
         return []
     mid = (bb + ba) / 2 / PIPS
-    if not (cfg.mid_band[0] <= mid <= cfg.mid_band[1]):
+    lo, hi = band or cfg.mid_band
+    if not (lo <= mid <= hi):
         return []
     if cfg.fair_gate:
         if fair is None:
@@ -1276,6 +1288,7 @@ class PolymarketIMM:
         self.slug_accrued: Dict[str, float] = {}
         self.buffer_accrued = 0.0          # the part of the day's that only the buffers made possible
         self.buffers_on = cfg.buffer > 0
+        self.wide_band = not os.path.exists(os.path.join(cfg.status_root, cfg.name, BAND_OFF))   # a kind's own band (Config.bands) applies
         self._renew_log_ts = 0.0
         self._pnl_ts = 0.0
         self.fair_seen: Dict[str, float] = {}      # source -> sum of markets with a fair, per sample
@@ -1481,7 +1494,7 @@ class PolymarketIMM:
                 setattr(self, k, state[k])
         if self.day != self._et_day():           # midnight passed while down: that day still gets its row
             self.equity_anchor = state.get("equity_anchor")
-        elif self.day_halted:                    # a restart does not end the day's loss stop
+        elif self.day_halted and self.cfg.daily_loss > 0:       # a restart does not end the day's loss stop; taking the stop away does
             self.halted_until = pr.day_end(time.time())
         if self.booked or not self.live:
             self.ledger.update({s: Position(*v) for s, v in (state.get("positions") or {}).items()})
@@ -1647,7 +1660,8 @@ class PolymarketIMM:
                     fair = replace(fair, p=book_mark(bids, offers) / PIPS)
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
-                              fair, self.half.get(cand.slug, frozenset()), times, self.edge_max, short)
+                              fair, self.half.get(cand.slug, frozenset()), times, self.edge_max, short,
+                              self.cfg.band_for(cand.slug) if self.wide_band else None)
 
         def worth(quotes: List[Quote]) -> Tuple[float, ShareEst]:
             qb = {q.price: q.size for q in quotes if q.side == "bid"}
@@ -2052,6 +2066,7 @@ class PolymarketIMM:
         self.lean, edge = (not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, f)) for f in (LEAN_OFF, EDGE_OFF))
         self.edge_max = self.cfg.edge_max if edge else 0.0
         self.buffers_on = self.cfg.buffer > 0 and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, BUFFER_OFF))
+        self.wide_band = not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, BAND_OFF))
         resting: Dict[str, List[Quote]] = {}
         for o in list(self.orders.values()):
             resting.setdefault(o.slug, []).append(Quote(o.side, o.price, o.remaining))
@@ -2812,7 +2827,7 @@ class PolymarketIMM:
         self.mark_held()
         self.update_equity()
         pnl = self.day_pnl()
-        if pnl is not None and pnl <= -self.cfg.daily_loss and not self.halted_until:
+        if self.cfg.daily_loss > 0 and pnl is not None and pnl <= -self.cfg.daily_loss and not self.halted_until:
             nxt = (datetime.now(ET) + timedelta(days=1)).replace(hour=0, minute=0, second=0)
             self.halted_until = nxt.timestamp()
             self.day_halted = True
@@ -3337,6 +3352,51 @@ def earnings(days: int) -> None:
 FAIR_TEST_RPS = 15
 
 
+def normal_priority() -> str:
+    """Raises this process to normal where its task started it below: CPU class, memory and
+    I/O priority (Task Scheduler gives below normal, 2 of 5, and low). Never lowers one, never
+    raises an error. Says what it changed, '' for nothing. The Kalshi bot does the same
+    (incentive_mm._normal_priority). Live 2027-01-01: with tests and restarts running on the box a
+    pass took 29 to 137 seconds against 12 to 16, and orders ran out before they were renewed."""
+    if sys.platform != "win32":
+        return ""
+    did = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        H = wintypes.HANDLE
+        k32, nt = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+        k32.GetCurrentProcess.restype = H
+        k32.GetPriorityClass.argtypes = [H]
+        k32.GetPriorityClass.restype = wintypes.DWORD
+        k32.SetPriorityClass.argtypes = [H, wintypes.DWORD]
+        k32.SetPriorityClass.restype = wintypes.BOOL
+        for f in (k32.GetProcessInformation, k32.SetProcessInformation):
+            f.argtypes = [H, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            f.restype = wintypes.BOOL
+        nt.NtQueryInformationProcess.argtypes = [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p]
+        nt.NtQueryInformationProcess.restype = ctypes.c_long
+        nt.NtSetInformationProcess.argtypes = [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG]
+        nt.NtSetInformationProcess.restype = ctypes.c_long
+        me = k32.GetCurrentProcess()
+        pc = int(k32.GetPriorityClass(me))
+        if pc in (0x40, 0x4000) and k32.SetPriorityClass(me, 0x20):      # idle, below normal -> normal
+            did.append(f"CPU {'idle' if pc == 0x40 else 'below normal'} -> normal")
+        v = wintypes.ULONG(0)
+        if k32.GetProcessInformation(me, 0, ctypes.byref(v), 4) and v.value < 5:      # ProcessMemoryPriority, 5 = normal
+            was, v = int(v.value), wintypes.ULONG(5)
+            if k32.SetProcessInformation(me, 0, ctypes.byref(v), 4):
+                did.append(f"memory {was} -> 5")
+        v = wintypes.ULONG(9)
+        if nt.NtQueryInformationProcess(me, 33, ctypes.byref(v), 4, None) == 0 and v.value < 2:   # ProcessIoPriority, 2 = normal
+            was, v = int(v.value), wintypes.ULONG(2)
+            if nt.NtSetInformationProcess(me, 33, ctypes.byref(v), 4) == 0:
+                did.append(f"I/O {was} -> 2")
+    except Exception:
+        pass
+    return ", ".join(did)
+
+
 def run_fair_test(cfg: Config, live: bool, once: bool) -> int:
     """The long run behind --fair-test: one process at a time, its log in its own folder."""
     global LOG_DIR
@@ -3350,6 +3410,10 @@ def run_fair_test(cfg: Config, live: bool, once: bool) -> int:
         print(f"already running: {holder}")
         return 0
     LOG_DIR = root
+    if live and not once and not os.path.exists(os.path.join(cfg.status_root, cfg.name, PRIORITY_OFF)):
+        raised = normal_priority()
+        if raised:
+            log(f"priority raised to normal: {raised}")
     bot = None
     try:
         bot = PolymarketIMM(cfg, live=live)

@@ -333,7 +333,8 @@ def blocks(f: dict, k: Optional[dict] = None, wrote: Optional[dict] = None, sile
         out += [("h", "Now"), ("p", f"{many(len(quoted), 'market')} quoted with {many(len(st.get('orders') or []), 'order')}, modeled at "
                  f"{money(st.get('est_rate_day'))} a day. {dollars(use.get('budget'))} held and resting of a {dollars(lim.get('budget'))} cap, "
                  f"{dollars(sum(h[0] for h in held))} of it held; {dollars(acct.get('buying_power'))} free to trade. "
-                 f"Today so far: trading {money(st.get('day_pnl'), True)}; the stop is at {dollars(lim.get('daily_loss'))} lost.")]
+                 f"Today so far: trading {money(st.get('day_pnl'), True)}; "
+                 + (f"the stop is at {dollars(lim.get('daily_loss'))} lost." if lim.get("daily_loss") else "no daily loss stop is set."))]
         buf = st.get("buffers") or {}
         if buf.get("sides"):
             out.append(("p", f"Buffers at 1c and 99c bring {many(buf['sides'], 'side')} of {many(len(buf['markets']), 'market')} to the size that "
