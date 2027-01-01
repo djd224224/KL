@@ -94,8 +94,14 @@ _KALSHI = (
 #   endorsed candidate"), an event of one market with a pool of its own. An organisation decides whom it
 #   endorses, which fails the first test above. Its convention is due in August 2027, the day not set on
 #   2027-01-01; its committee may endorse before that, on no schedule (press, September 2026).
+#   Polymarket's rules count any endorsement the national DSA announces by 31 May 2028, its first or
+#   not, so the market lives on after the convention: it stays out from then until a new day is written.
 BY_WORD = {"enwc-uspres-nom-dem-2028-dsa-dsaend": date(2027, 8, 1)}
-# who runs in 2028: "quote the No side" (Jack 2026-10-11, of KXPRESRUN-28)
+# Never quoted, at any hour: one person settles it, when they choose (Jack 2027-01-01: "Don't quote
+# single person markets eg "newsom will announce a presidential run""). Who announces a run, who leaves
+# a job, the song a performer opens with. They keep their family, names and limits for what is held.
+ONE_PERSON = re.compile(r"^(cranc|apdc)-|^sbhscd-biggame-(firstsong|setlist)-")
+# who runs in 2028: "quote the No side" (Jack 2026-10-11, of KXPRESRUN-28), until ONE_PERSON took them out
 _ASKS_ONLY = re.compile(r"^cranc-uspres28-\d\d-\d\d-20\d\d-")
 _WHO_RE = re.compile(r"^(.+?) Announce(?:s a Presidential Run|d Out)\b")
 _ALIAS = {"AOC": "Alexandria Ocasio-Cortez"}
@@ -238,6 +244,8 @@ class OwnBook:
         """The clock's reasons not to quote. No weekly closure: Kalshi's books have no part in these."""
         here, kind = now.astimezone(ET), slug.split("-")[0]
         today, day, year = here.date(), day_of(slug), _YEAR_RE.search(slug)
+        if ONE_PERSON.match(slug):
+            return "one person settles it"
         if kind == "trc":                        # NASA posts every month: by December the year's rank shows
             return None if year and today < date(int(year[1]), 12, 1) else "its year is all but over"
         if kind == "gfrc":                       # the count of the year before comes out in spring

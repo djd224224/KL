@@ -1308,12 +1308,18 @@ class TestOwnPrice(_Book):
                                             (self.EPS, "", "companies", ["release:nvda-2027-02-24"]), (self.FILM, "75 or more", "shows", [])):
             self.assertEqual((pf.covers(slug), pf.family(slug), pf.groups(slug, title)), ("book", family, groups), slug)
 
-    def test_who_runs_in_2028_is_only_sold(self):
+    NO_ONE = mock.patch.object(pf.po, "ONE_PERSON", pf.re.compile(r"^$"))       # as it was before 2027-01-01
+
+    def test_who_runs_in_2028_has_no_price(self):
+        """Jack 2027-01-01: "Don't quote single person markets eg "newsom will announce a presidential run""."""
         self.book.set_markets({self.LIST28: "Marco Rubio", self.RUBIO: "Marco Rubio"})
         for slug, max_bid in ((self.LIST28, 0.0), (self.RUBIO, None)):
             self.saw(slug, 0, 30)
-            f = self.book.get(slug, self.at(30))
-            self.assertEqual((round(f.p, 4), f.max_bid, f.min_ask), (0.415, max_bid, None), slug)
+            now = self.at(30)
+            self.assertEqual((self.book.get(slug, now), self.book.follows(slug, now), self.book.why(slug, now)), (None, False, "one person settles it"), slug)
+            with self.NO_ONE:                    # until then: the list of who announces was only sold
+                f = self.book.get(slug, now)
+                self.assertEqual((round(f.p, 4), f.max_bid, f.min_ask), (0.415, max_bid, None), slug)
 
     def test_a_night_market_is_followed_from_an_hour_before(self):
         self.book.set_markets({self.EPS: ""})
@@ -1345,7 +1351,7 @@ class TestOwnPrice(_Book):
         self.saw(self.SHIP, 0, 30)
         self.saw(self.RUBIO, 0, 30)
         off, now = "kinds quoted because Kalshi's bot does are switched off", self.at(30)
-        with mock.patch.object(self.book, "refresh_twins"):
+        with mock.patch.object(self.book, "refresh_twins"), self.NO_ONE:        # the kind stands in for any of them
             open(self.book.kalshi_off_file, "w").close()
             self.book.tick()
             self.assertEqual((self.book.get(self.RUBIO, now), self.book.follows(self.RUBIO, now), self.book.why(self.RUBIO, now)), (None, False, off))
