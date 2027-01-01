@@ -401,6 +401,43 @@ class TestRaise(LiveCase):
         bot = self.raised(0.001, quoted=())
         self.assertEqual(self.sizes(bot, self.PA), [50.0, 50.0])
 
+    def test_every_state_winner_rests_five_times_whoever_quotes_it(self):
+        """Jack 2027-01-01: "raise state winners to 500"."""
+        bot = self.raised(1e9, quoted=(), up_states=True)          # Kalshi's bot in neither, and Kalshi pays more
+        self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([250.0, 250.0], [250.0, 250.0]))
+        self.assertEqual((bot.selected[self.PA].up, bot.selected[self.TX].up, bot._part(self.TX)), (5, 5, 0.2))
+        self.assertTrue(pm.Config.fair_test().up_states)
+
+    def test_a_state_winner_on_polymarkets_own_price_too(self):
+        bot = self.bot([self.PA, self.TX], up=5, up_states=True)
+        self.f.get = lambda slug, now=None: replace(base.fair(self.f.p[slug]), source="book", ticker="")
+        with mock.patch.object(pm.pr, "kalshi_pay", return_value=(set(), {})):
+            bot.cycle()
+        self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([250.0, 250.0], [250.0, 250.0]))
+
+    def test_no_other_vote_is_raised_with_them(self):
+        nom = "enwc-uspres-nom-dem-2028-gavnew"                    # a vote, but no state winner: the first rule decides
+        bot = self.bot([self.PA, nom], up=5, up_states=True)
+        tickers = {self.PA: self.TICKER, nom: "KXSENATEPAD-28-GN"}
+        self.f.get = lambda slug, now=None: replace(base.fair(self.f.p[slug]), ticker=tickers[slug])
+        with mock.patch.object(pm.pr, "kalshi_pay", return_value=(set(), {})):
+            bot.cycle()
+        self.assertEqual((self.sizes(bot, self.PA), bot.selected[nom].up), ([250.0, 250.0], 1))
+
+    def test_the_file_that_leaves_state_winners_to_the_first_rule(self):
+        bot = self.bot([self.PA, self.TX], up=5, up_states=True)
+        tickers = {self.PA: self.TICKER, self.TX: "KXPRESSTATE-TX-28-D"}
+        self.f.get = lambda slug, now=None: replace(base.fair(self.f.p[slug]), ticker=tickers[slug])
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        open(os.path.join(bot.cfg.status_root, "fair-test", pm.UP_STATES_OFF), "w").close()
+        with mock.patch.object(pm.pr, "kalshi_pay", return_value=({self.TICKER}, {"KXPRESSTATE-PA-28": 0.001, "KXPRESSTATE-TX-28": 0.001})):
+            bot.cycle()
+        self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([250.0, 250.0], [50.0, 50.0]))
+
+    def test_the_first_file_turns_state_winners_off_too(self):
+        bot = self.raised(0.001, off=True, up_states=True)
+        self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([50.0, 50.0], [50.0, 50.0]))
+
     def test_the_2028_nominee_and_winner_count_while_no_program_pays_them(self):
         """Jack 2027-01-01: "i quote these normally but there aren't any rewards right now. So that
         should still count"."""
