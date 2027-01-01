@@ -12572,6 +12572,15 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off.** Southwest alone: `IMM_FAR_TRIAL_STOPS=KXDASH-27MAYORDERS=2027-02-08` in the launcher, or `KXLUV-` in `IMM_BLOCKLIST`, + `restart_imm.ps1 -Task`; market_stop.json without a restart. The whole trial: as in the entry above.
 - **Tests:** test_incentive_mm `test_the_far_trial_lifts_southwests_cut_for_its_seats_event_alone`, `test_lake_mead_and_the_scores_lead_only_by_opt_in`; test_imm_feed_audit.
 
+## 2027-01-01 — The two NHL season-stat series take book leads again (Jack: "Yes", to opting in just the two NHL series)
+
+- **What.** `IMM_LEAD_NEW_FAMILY_OK=KXNHLSEASONPPTS,KXNHLSEASONGOALS` in the launcher. They led until the 12/16 opt-in rule stopped every enroller-only series. The book lead's own tests are unchanged (a wide, quiet book, a decision far enough off), so only part of their markets lead at a time.
+- **Why these.** Their leads to 12/16: 20 fills, +$50 at marks, $121 of rewards modelled while leading (a ceiling on what the lead added), net +$170. A small sample, picked for being the best of the list.
+- **Why not the others on the leads email's opt-in line.** None of the 13 new ones had a lead fill; book leads as a whole are +$238 on $739 of modelled rewards, and without their three best series about -$252. Lake Mead and the test scores stay "no lead".
+- **Out** if their lead fills since 1/01 turn negative in total (the leads email's record, by series).
+- **Off.** Drop the setting from `$ProbeEnv`, then `restart_imm.ps1 -Task`.
+- **Tests:** test_imm_launcher_env `TestLeadOptIns`.
+
 ## 2027-01-01 — Position caps count both accounts, and the reports read both (Jack: "Build both", of two-account reporting plus combined position caps; "test stays at 5 contracts")
 
 - **Why.** The IMM is moving to account B. Each bot saw only its own account, so B could have rebuilt A's book on top of A's.
