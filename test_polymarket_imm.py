@@ -991,6 +991,26 @@ class TestFairRun(unittest.TestCase):
             bot.book_fill(dem, "bid", 5.0, 40 * C, "test 2")      # the trade made Kalshi's book too thin a moment ago
         self.assertEqual([(r["fair"], r["fair_from"]) for r in self.rows(bot, "fills") if r["slug"] == dem][1:], [(0.4, "twin")])
 
+    def test_a_yield_rests_fifty_a_side_day_and_night(self):
+        y10, dem = "tenyc-10yr-day-01-09-2099-gte5pt00", "ussewc-mn-2099-11-02-dem"
+        bot = self.own_bot([y10, dem], self.night_bot, sizes={"us_data": 100.0, "election": 100.0}, edge_max=0.10)
+        self.followed(bot, dem)
+        p = 0.43
+        bot.fairs.yields = mock.Mock(price=lambda slug, now, steady=False: (p, now.timestamp(), ""))
+        rests = lambda: {(o.side, o.price, o.remaining) for o in bot.orders.values() if o.slug == y10}  # noqa: E731
+        bot.cycle()
+        self.assertEqual((bot.selected[y10].times, rests()), (1, {("bid", 40 * C, 50.0), ("ask", 43 * C, 50.0)}))
+        self.assertEqual(tuple(bot._market_status(y10, 0)[k] for k in ("fair", "source", "family")), (0.43, "yield", "yields"))
+        for p, want in ((0.47, {("bid", 40 * C, 50.0)}), (0.55, set()), (0.34, {("ask", 42 * C, 50.0)})):         # the book: 40 / 42
+            bot.cycle()
+            self.assertEqual(rests(), want, p)
+
+    def test_the_switches_of_the_fairs(self):
+        c = cfg(status_root=tempfile.mkdtemp(), name="fair-test", fair_gate=True)
+        fairs = pm.PolymarketIMM(c, live=False, client=_Exchange([DEM], None)).fairs
+        for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt")):
+            self.assertEqual(getattr(fairs, part + "_off_file"), os.path.join(c.status_root, c.name, name))
+
     def test_who_runs_in_2028_rests_only_an_ask(self):
         run, by = "cranc-uspres28-12-31-2098-marrub", "cranc-uspres28-marrub-2099-03-31"
         bot = self.own_bot([run, by])

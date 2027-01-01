@@ -23,20 +23,25 @@ watching it, or where Kalshi's bot quotes without a fair too:
   noaa  daily weather Kalshi lists no same bet on: Des Moines's high, the day's strongest gust, and
         whether a day brings 0.1 inch of snow. polymarket_noaa.py's models of NOAA's hourly
         forecast, in a child process, `polymarket_fair.py noaa`.
+  yield Treasury yields: does one reach a level in a month or a year, and where is it on a Friday.
+        polymarket_yields.py's formula on the live yield the Kalshi bot writes down.
   book  Polymarket's own middle, followed slowly: for the kinds of polymarket_own.py, for a ski
         market the model has no number for, for season-long sport Kalshi lacks, and between
         Kalshi's prices where its book on a vote, a central bank, an award or a season gives no
-        fair (`FairBook._own_fair`).
+        fair (`FairBook._own_fair`). Home values: within 15c of polymarket_homes.py's model, whose
+        numbers a child process makes, `polymarket_fair.py homes`.
 
 Kalshi's books for six of the ski resorts are too wide for a fair, but we never bid more
 than Kalshi sells the same snow for, nor ask less than it buys it for (`snow_limits`). A
-day's snow gets no bid over Kalshi's ask on a trace of it (`snow_day_limits`).
+day's snow gets no bid over Kalshi's ask on a trace of it (`snow_day_limits`), and a month's
+yields are held to Kalshi's ladder the same way (`polymarket_yields.ladder_limits`).
 
 No fair, no quote. A fair also goes away on a clock: `standing_aside` (a data release from
 midnight ET of its day, a ski date's last days, an election's last week, a weather day that
-has begun, a coin's last hours, Kalshi's weekly closure; polymarket_own has its own clock), a game of the league being on
-(polymarket_sports.Games), snow falling now, a Kalshi price
-that just jumped, a stop (polymarket_risk.Stops), or a source that stopped refreshing (`max_age`).
+has begun, a coin's last hours, a yield's last day, Kalshi's weekly closure; polymarket_own
+has its own clock), a game of the league being on (polymarket_sports.Games), snow falling now, data
+coming out or a yield at the strike (polymarket_yields.Yields), a Kalshi price that just jumped, a
+stop (polymarket_risk.Stops), or a source that stopped refreshing (`max_age`).
 
 The bot asks one question, FairBook.get(slug); FairBook.why(slug) says what is missing.
 """
@@ -57,9 +62,11 @@ from statistics import NormalDist
 from typing import Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+import polymarket_homes as ph
 import polymarket_match as mm
 import polymarket_own as po
 import polymarket_sports as ps
+import polymarket_yields as py
 from kalshi_ws import rest_book_levels
 from replace_retry import replace_retry
 
@@ -102,8 +109,10 @@ NOAA_BAND = 0.04
 NOAA_S = 20 * 60.0       # the noaa child starts this often; NOAA runs its model every hour
 NOAA_KILL_S = 10 * 60.0
 NOAA_MAX_AGE_S = 50 * 60.0
-LIMIT_S = 5 * 60.0       # Kalshi's snowfall books are read this often ...
-LIMIT_MAX_AGE_S = 15 * 60.0        # ... and hold our ski quotes back this long
+LIMIT_S = 5 * 60.0       # Kalshi's snowfall and yield books are read this often ...
+LIMIT_MAX_AGE_S = 15 * 60.0        # ... and hold our quotes back this long
+HOMES_S = 3600.0         # the homes child starts this often at most, and only when Zillow has posted a new file
+HOMES_KILL_S = 20 * 60.0
 MATCH_S = 2 * 3600.0     # new events are looked for this often ...
 MATCH_NEW_S = 30 * 60.0  # ... and at the earliest this long after the last start, when a market is new
 MATCH_KILL_S = 30 * 60.0
@@ -118,7 +127,7 @@ TICKERS_A_READ = 100     # Kalshi markets in one read, for the pairs
 class Fair:
     p: float             # P(YES), dollars
     band: float          # how far the book's middle may sit from p
-    source: str          # "ski" | "twin" | "noaa" | "book"
+    source: str          # "ski" | "twin" | "noaa" | "yield" | "book"
     event: str           # the resort-date, or Kalshi's event
     ts: float            # when the source read it
     slack: float = 0.0   # how far past p a side may sit: a bid above it, an ask below it (< 0: it stays that far away)
@@ -228,7 +237,7 @@ _SIBLINGS: Dict[str, str] = {}     # slug -> question of the same events' market
 def use_pairs(pairs: Dict[str, dict], others: Dict[str, str]) -> None:
     """Take polymarket_match's markets in, beside the rules below. A rule written by hand wins."""
     global _PAIRS, _SIBLINGS
-    _PAIRS, _SIBLINGS = {s: p for s, p in pairs.items() if not (_SKI_RE.match(s) or _by_hand(s))}, dict(others)
+    _PAIRS, _SIBLINGS = {s: p for s, p in pairs.items() if not _ruled(s)}, dict(others)
 
 
 def load_pairs(root: str) -> dict:
@@ -336,11 +345,18 @@ def _by_hand(slug: str) -> Optional[Twin]:
     return w[0] if w else _coin(slug)
 
 
+def _ruled(slug: str) -> bool:
+    """A kind with a rule of its own, which polymarket_match leaves alone."""
+    return bool(_SKI_RE.match(slug) or py.bet(slug) or ph.bet(slug) or _by_hand(slug))
+
+
 def covers(slug: str) -> Optional[str]:
-    """Which source could price this market: 'ski', 'twin', 'noaa', 'book' (Polymarket's own price
-    is all there is) or None."""
+    """Which source could price this market: 'ski', 'twin', 'noaa', 'yield', 'book' (Polymarket's own
+    price is all there is) or None."""
     if _SKI_RE.match(slug):
         return "ski"
+    if py.bet(slug):
+        return "yield"
     tw = twin_of(slug)
     if tw is None:
         return "book" if slug not in _SIBLINGS and po.family(slug) else None
@@ -368,6 +384,8 @@ def family(slug: str) -> str:
         return "sports"
     if _coin(slug):
         return "crypto"
+    if py.bet(slug):
+        return "yields"
     return "elections" if twin_of(slug) else _own(slug) or "other"
 
 
@@ -405,6 +423,8 @@ def event_of(slug: str) -> str:
         return f"{tw.event}-{tw.key}"
     if b := ps.bet(slug):
         return b.event
+    if py.bet(slug):
+        return py.event_of(slug)
     return tw.event if tw else po.event_of(slug) if _own(slug) else slug
 
 
@@ -429,6 +449,8 @@ def direction(slug: str) -> int:
     m = _FOMC_RE.match(slug)
     if m:
         return {"c": -1, "h": 1, "n": 0}[m[3][0]]
+    if py.bet(slug):
+        return py.direction(slug)
     return po.direction(slug) if _own(slug) else 1
 
 
@@ -451,8 +473,8 @@ _REGION = {**dict.fromkeys(("killington", "loon", "mount-snow", "okemo", "stowe"
 def groups(slug: str, title: str = "") -> List[str]:
     """The bets this market shares with others, as 'kind:which' (Config.group_caps limits
     the dollars in each): one storm, one resort, one person, one data release, one
-    evening's forecasts, one week of coins, which move together, one national swing between the
-    parties."""
+    evening's forecasts, one week of coins, which move together, all Treasury yields, one national
+    swing between the parties."""
     m = _SKI_RE.match(slug)
     if m:
         return [f"resort:{m[1]}", f"region:{_REGION.get(m[1], 'other')}"]
@@ -466,6 +488,8 @@ def groups(slug: str, title: str = "") -> List[str]:
         return [f"weather:{_DATE_RE.search(slug)[1]}"]
     if fam == "crypto":
         return [f"coin:{_DATE_RE.search(slug)[1]}"]
+    if fam == "yields":
+        return ["release:yields"]
     if fam == "states" or _PARTY_RE.match(slug):
         return ["party:2028"]            # both sides of it: Democratic up is Republican down
     if fam == "sports":                  # a player's goals and points; the end of the lockout
@@ -499,6 +523,8 @@ def standing_aside(slug: str, now: datetime) -> Optional[str]:
         return p.get("off") or mm.dark_now(p["dark"], today) or (CLOSED if kalshi_closed(now) else None)
     if b := ps.bet(slug):
         return ps.past(b, today) or (CLOSED if kalshi_closed(now) else None)
+    if b := py.bet(slug):                        # no weekly closure: Kalshi's books are not its fair
+        return py.aside(b, now)
     if _coin(slug):
         end = datetime.fromisoformat(_DATE_RE.search(slug)[1] + "T17:00").replace(tzinfo=ET)
         return f"its last {COIN_LAST_H:.0f} hours" if end - now <= timedelta(hours=COIN_LAST_H) else CLOSED if kalshi_closed(now) else None
@@ -932,7 +958,8 @@ class FairBook:
                  kalshi: Optional[Callable[[str, dict], dict]] = None, spawn: Callable = subprocess.Popen,
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
-                 awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = ""):
+                 awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = "",
+                 yields_off_file: str = "", homes_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -944,6 +971,8 @@ class FairBook:
         self.calm_off_file = calm_off_file             # ... and this one: a price that stood still is not taken as it is
         self.wide_off_file = wide_off_file             # ... and this one: no temperature off a wide Kalshi book
         self.crypto_off_file = crypto_off_file         # ... and this one: no coins
+        self.yields_off_file = yields_off_file         # ... and this one: no Treasury yields
+        self.homes_off_file = homes_off_file           # ... and this one: no home values
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -954,6 +983,10 @@ class FairBook:
         self._twin_why: Dict[str, str] = {}
         self._near: Dict[str, tuple] = {}                     # slug -> (when, `_between`) where Kalshi's book is no fair
         self.own = po.OwnBook()  # Polymarket's own prices
+        self.yields = py.Yields()
+        self.homes = ph.Homes()  # the check on home values
+        self._homes_proc = None
+        self._homes_started = 0.0
         self.games = ps.Games(log=log)
         self._playing: Dict[str, Optional[str]] = {}          # league -> why it was out at the last tick
         self._unread: set = set()                             # the leagues that were out at the last full read of Kalshi
@@ -969,7 +1002,7 @@ class FairBook:
         self._late = 0
         self._mids: Dict[str, List[Tuple[float, float, float]]] = {}      # slug -> Kalshi's last middles, when, and its book's width
         self._jump: Dict[str, float] = {}                     # Kalshi event -> without a fair until
-        self._limits: Dict[str, Tuple[float, tuple]] = {}     # slug -> (when, snow_limits or snow_day_limits row)
+        self._limits: Dict[str, Tuple[float, tuple]] = {}     # slug -> (when, (highest bid, lowest ask))
         self._limits_at = 0.0
         self._ski: Dict[str, Fair] = {}
         self._ski_out: Dict[str, str] = {}
@@ -1002,6 +1035,9 @@ class FairBook:
         self.calm_off = bool(calm_off_file) and os.path.exists(calm_off_file)
         self.wide_off = bool(wide_off_file) and os.path.exists(wide_off_file)
         self.crypto_off = bool(crypto_off_file) and os.path.exists(crypto_off_file)
+        self.yields_off = bool(yields_off_file) and os.path.exists(yields_off_file)
+        self.homes_off = bool(homes_off_file) and os.path.exists(homes_off_file)
+        self._load_kalshi_files()
         self.load_pairs()
 
     # ------------------------------------------------------------- refresh
@@ -1013,7 +1049,7 @@ class FairBook:
 
     def offer(self, slugs) -> None:
         """Reward markets without a hand-written rule: what the next match pass looks at."""
-        self._offered = sorted(s for s in slugs if not (_SKI_RE.match(s) or _by_hand(s)))
+        self._offered = sorted(s for s in slugs if not _ruled(s))
 
     def board(self, rows: List[dict], sports: int) -> None:
         """The reward list as just read, its rows outside sport: what the next board pass looks at."""
@@ -1092,18 +1128,20 @@ class FairBook:
         self._had = {**{s: f for s, f in self._had.items() if now - f.ts <= LATELY_S + CLOSURE_S}, **fairs}
 
     def refresh_limits(self) -> None:
-        """Kalshi's snowfall books, for the ski and snow-day quotes they hold back."""
-        now, at = time.time(), datetime.now(timezone.utc)
-        self._limits_at = now
+        """Kalshi's snowfall and yield books, for the quotes they hold back."""
+        now = self._limits_at = time.time()
+        at = datetime.fromtimestamp(now, timezone.utc)
         rows = snow_limits([s for s in self.titles if covers(s) == "ski"], self._get())
         if not (self.weather_off or self.models_off):
             rows.update(snow_day_limits([s for s in self.titles if _SNOW_DAY_RE.match(s) and not standing_aside(s, at)], self._get()))
+        if not self.yields_off:
+            rows.update(py.ladder_limits([s for s in self.titles if py.bet(s) and not standing_aside(s, at)], self._get(), TWIN_MIN_SIZE))
         self._limits = {**self._limits, **{s: (now, r) for s, r in rows.items()}}
 
     def refresh(self) -> None:
-        """Kalshi's side: the twins, and the snow limits when they are due."""
+        """Kalshi's side: the twins, and the limits its other books set when they are due."""
         for what, due, read in (("twin", True, self.refresh_twins),
-                                ("snow limit", time.time() - self._limits_at >= LIMIT_S, self.refresh_limits)):
+                                ("limit", time.time() - self._limits_at >= LIMIT_S, self.refresh_limits)):
             try:
                 if due:
                     read()
@@ -1176,18 +1214,21 @@ class FairBook:
                                  ("awards_off", self.awards_off_file, "awards on Polymarket's own price are"),
                                  ("calm_off", self.calm_off_file, "taking a price that has stood still is"),
                                  ("wide_off", self.wide_off_file, "temperatures off a wide Kalshi book are"),
-                                 ("crypto_off", self.crypto_off_file, "coins are")):
+                                 ("crypto_off", self.crypto_off_file, "coins are"),
+                                 ("yields_off", self.yields_off_file, "Treasury yields are"),
+                                 ("homes_off", self.homes_off_file, "home values are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
                 self.changes += 1
                 self.log(f"{what} switched {'off' if off else 'on'}")
-        self.own.read_reviews(os.path.join(mm.kalshi_dir(), "rt_fair.json"))
+        self._load_kalshi_files()
         self.load_pairs()
         self._tick_match(now)
         self._tick_board(now, quoted)
         self.load_noaa()
         self._tick_noaa(now)
+        self._tick_homes(now)
         self.load_ski()
         if self._ski_proc is not None:
             code = self._ski_proc.poll()
@@ -1292,6 +1333,32 @@ class FairBook:
             write_json(os.path.join(self.root, "noaa_in.json"), {"slugs": slugs})
             self._noaa_proc = self._child("noaa", 1)
 
+    def _tick_homes(self, now: float) -> None:
+        """The reading of Zillow's files, once after each new one."""
+        if self._homes_proc is not None:
+            code = self._homes_proc.poll()
+            if code is None:
+                if now - self._homes_started > HOMES_KILL_S:
+                    self.log(f"homes pass ran past {HOMES_KILL_S / 60:.0f} min: stopped")
+                    self._homes_proc.kill()
+                return
+            if code:
+                self.log(f"homes pass failed (exit {code}); see homes.log")
+            self._homes_proc = None
+        if self.homes_off or not self.homes.due() or now - self._homes_started < HOMES_S:
+            return
+        at = datetime.fromtimestamp(now, timezone.utc)
+        if any(ph.bet(s) and not self.own.aside(s, at) for s in self.titles):
+            self._homes_started = now
+            self._homes_proc = self._child("homes", 1)
+
+    def _load_kalshi_files(self) -> None:
+        """What the Kalshi bot has written down since the last look: reviews, yields, Zillow's files."""
+        folder = mm.kalshi_dir()
+        self.own.read_reviews(os.path.join(folder, "rt_fair.json"))
+        self.yields.read(folder)
+        self.changes += self.homes.read(self.root, folder)
+
     def load_pairs(self) -> None:
         """The matcher's last answer, when it is new."""
         path = os.path.join(self.root, "pairs.json")
@@ -1375,7 +1442,7 @@ class FairBook:
     def stop(self) -> None:
         if self.stream:
             self.stream.stop()
-        for proc in (self._ski_proc, self._match_proc, self._board_proc, self._noaa_proc):
+        for proc in (self._ski_proc, self._match_proc, self._board_proc, self._noaa_proc, self._homes_proc):
             if proc is not None and proc.poll() is None:
                 proc.kill()
 
@@ -1391,6 +1458,10 @@ class FairBook:
             return "daily weather is switched off"
         if self.crypto_off and _coin(slug):
             return "coins are switched off"
+        if self.yields_off and source == "yield":
+            return "Treasury yields are switched off"
+        if self.homes_off and ph.bet(slug):
+            return "home values are switched off"
         sport = ps.bet(slug)
         if self.kalshi_off and (sport or (source == "book" and po.as_kalshi(slug))):
             return "kinds quoted because Kalshi's bot does are switched off"
@@ -1402,10 +1473,13 @@ class FairBook:
         """`_aside` now: a look at its book says nothing about whether it will pay."""
         return self._aside(slug, covers(slug), datetime.now(timezone.utc))
 
-    def _outside(self, slug: str, source: str, now: datetime) -> Tuple[Optional[Fair], str]:
+    def _outside(self, slug: str, source: str, now: datetime, steady: bool = False) -> Tuple[Optional[Fair], str]:
         """What the model or Kalshi's book says."""
         if source == "book":
-            return None, ""
+            return None, self.homes.out(slug, now.timestamp()) if ph.bet(slug) else ""
+        if source == "yield":
+            p, ts, why = self.yields.price(slug, now, steady)
+            return Fair(p, py.YIELD_BAND, "yield", event_of(slug), ts) if p is not None else None, why
         fair = {"ski": self._ski, "noaa": self._noaa}.get(source, self._twin).get(slug)
         if self.models_off and (source == "noaa" or (fair and fair.mids)):
             return None, "our models of daily weather are switched off"
@@ -1422,10 +1496,10 @@ class FairBook:
         """Whether Polymarket's own price may serve where `_outside` has none, for `reason`: the
         limits Kalshi sets it and Kalshi's ticker (`_between`), or None. A Kalshi book that was a
         fair within LATELY_S may have gone wide on news; a running mate is one person's choice.
-        A sport bet Kalshi's event lacks has no limits."""
+        A sport bet Kalshi's event lacks has no limits. A home value has those of its model."""
         at = now.timestamp()
         if source == "book":
-            return None, None, ""
+            return None if reason else self.homes.limits(slug) if ph.bet(slug) else (None, None, "")
         if source == "ski":
             why = self._ski_out.get(event_of(slug))
             return (None, None, "") if why and why not in SKI_HOLDS and at - self._ski_mtime <= SKI_MAX_AGE_S else None
@@ -1451,13 +1525,14 @@ class FairBook:
         max_bid = 0.0 if po.asks_only(slug) else near[0]
         return Fair(p, po.BOOK_BAND, "book", event_of(slug), ts, ticker=near[2], max_bid=max_bid, min_ask=near[1]), ""
 
-    def _look(self, slug: str, now: Optional[datetime] = None, young: bool = False) -> Tuple[Optional[Fair], str]:
+    def _look(self, slug: str, now: Optional[datetime] = None, young: bool = False,
+              steady: bool = False) -> Tuple[Optional[Fair], str]:
         now = now or datetime.now(timezone.utc)
         source = covers(slug)
         aside = self._aside(slug, source, now)
         if aside:
             return None, aside
-        fair, reason = self._outside(slug, source, now)
+        fair, reason = self._outside(slug, source, now, steady)
         if fair is None:
             fair, reason = self._own_fair(slug, source, reason, now, young)
         if fair is None:
@@ -1498,10 +1573,11 @@ class FairBook:
 
     def lately(self, slug: str, now: Optional[datetime] = None, young: bool = False) -> Optional[Fair]:
         """What a ranking goes by, whose picks stand for half an hour: the fair or, where only
-        Kalshi's book has none for the moment, the last one. A quote takes `get`. `young`: also
-        Polymarket's own price where it is followed too short a time to quote."""
+        Kalshi's book has none for the moment, the last one; a yield's without the holds that are
+        over in minutes. A quote takes `get`. `young`: also Polymarket's own price where it is
+        followed too short a time to quote."""
         now = now or datetime.now(timezone.utc)
-        fair, why = self._look(slug, now, young)
+        fair, why = self._look(slug, now, young, steady=True)
         old = self._had.get(slug)
         if fair or not old or why not in (CLOSED, JUMPED, STALE, self._twin_why.get(slug)):
             return fair
@@ -1532,9 +1608,10 @@ class FairBook:
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("what", choices=("ski", "match", "board", "noaa"))
+    ap.add_argument("what", choices=("ski", "match", "board", "noaa", "homes"))
     ap.add_argument("--dir", required=True, help="the bot's fair folder (ski_in.json in, ski.json out; match_in.json in, "
-                                                 "pairs.json out; board_in.json in, board.json out; noaa_in.json in, noaa.json out)")
+                                                 "pairs.json out; board_in.json in, board.json out; noaa_in.json in, noaa.json out; "
+                                                 "homes.json out)")
     args = ap.parse_args(argv)
     t0 = time.time()
     if args.what == "match":
@@ -1545,6 +1622,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.what == "noaa":
         import polymarket_noaa as pn
         said = pn.child(args.dir)
+    elif args.what == "homes":
+        said = ph.child(args.dir)
     else:
         said = "{} resort-dates with a fair, {} without".format(*ski_child(args.dir))
     print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {args.what}: {said}, "

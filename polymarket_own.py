@@ -13,6 +13,10 @@ A kind that fails a test there is quoted all the same where Jack has let Kalshi'
 so it is here (Jack 2026-12-31: "Quote families if it's quoted on kalshi eg rotten tomatoes"):
 `_KALSHI` names those kinds, each with Kalshi's series and that bot's hours for it.
 
+Home values (Jack 2027-01-01: "Do both Zillow and treasury") are quoted there with a check, the Kalshi
+bot's model, and so they are here (polymarket_homes.py): out from the 5th of the month their file is due
+in, for Zillow's own report may name the numbers from then on.
+
 The price is the slow middle (`OwnBook`): the market's own middle, followed over a day. A book
 that jumps leaves it behind, and a quote needs the two within BOOK_BAND, so whoever knew first
 does not find us at the new price. polymarket_fair also takes it for a ski market whose model
@@ -55,6 +59,7 @@ BOOK_STILL = 0.01        # a middle that stays this close to where it was ...
 BOOK_STILL_S = 2 * 3600.0          # ... for this long has settled there
 DULL_S = 2 * 3600.0      # a market where a ranking found nothing to rest is read again after this
 ELECTION_LAST_DAYS = 6   # an election market leaves this many days before its vote, as on Kalshi
+HOMES_LAST_DAY = 5       # home values: out from this day of the month their file is due in
 STRAIT_LAST_DAYS = 1     # ships are counted live: out for the last two days, as Jack ruled on Kalshi (2026-11-08)
 NIGHT_END_H = 7          # Kalshi's nights pilot: from midnight ET until then ...
 NIGHTS_UNTIL = date(2027, 2, 1)    # ... and until this day. IMM_ASTEST_MLB_UNTIL in the Kalshi launcher: move both
@@ -68,6 +73,7 @@ _FAMILIES = (
     (re.compile(r"^(rdc|cbpac|rvcus|rvcusd|unmbc)-"), "macro"),
     (re.compile(r"^(enwc|ewc|usgubewc|ussewc|usmayewc|mlaec|paccc)-(?!.*-vp-)"), "elections"),     # one person picks a running mate
     (re.compile(r"^(gfrc|trc)-|^lawec-anyst-vaxmandban-"), "other"),
+    (re.compile(r"^hpizlw-[a-z]+zhvi-"), "homes"),
 )
 # (kind, family, the series Kalshi's bot quotes, only in its nights)
 _KALSHI = (
@@ -150,9 +156,11 @@ def direction(slug: str) -> int:
 
 
 def groups(slug: str) -> List[str]:
-    """What moves with it across events: every bet on one strait, or on one company's report. The
-    rest is in polymarket_fair.groups."""
+    """What moves with it across events: every bet on one strait, on one company's report or on one
+    month of Zillow's. The rest is in polymarket_fair.groups."""
     m = _STRAIT_RE.match(slug)
+    if slug.startswith("hpizlw-"):
+        return [f"release:zillow-{day_of(slug)}"]
     if slug.startswith("kpic-"):
         return [f"release:{slug.split('-')[1]}-{day_of(slug)}"]
     return [f"region:{m[1]}"] if m else []
@@ -231,6 +239,9 @@ class OwnBook:
         if kind == "stsc":                       # PortWatch's day is UTC's
             return "ships are counted live, its last two days" \
                 if now.astimezone(timezone.utc).date() >= day - timedelta(days=STRAIT_LAST_DAYS) else None
+        if kind == "hpizlw":
+            return "Zillow's own report may name it from now on" \
+                if today >= day.replace(day=min(day.day, HOMES_LAST_DAY)) else None
         if today >= day:
             return "its date is today or has passed"
         if kind == "rotc":
