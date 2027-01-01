@@ -127,7 +127,7 @@ class TestSlugs(unittest.TestCase):
                 self.assertEqual(pf.covers(slug), "noaa" if how == "noaa" else "twin")
 
     def test_shapes_without_a_checked_twin_are_not_covered(self):
-        for slug in ("kpic-tsla-dlvs-2026-q4-gt400k", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-ann-2026-gt2pt0",
+        for slug in ("kpic-tsla-dlvs-2026-q4-gt400k", "pvwc-usp-tx-2032-11-02-dem", "gdpc-us-qoq-2026-gt2pt0",
                      "tc-temp-nychigh-2026-12-29-gt40", "tc-temp-nychigh-2026-12-29-f", "tc-temp-nychigh-2026-02-30-gte40f",
                      "tc-temp-dsmlow-2026-12-29-gte40f", "raincli-rain-lax-2026-12-gte1in", "windcli-wind-daily-kjfk-2026-12-31-gte30",
                      "windcli-wind-daily-klga-2026-12-31-30", "snowcli-snow-daily-2026-12-31-kden", "snowcli-snow-newyearseve-knyc",
@@ -1346,6 +1346,43 @@ class TestOwnPrice(_Book):
             os.remove(self.book.book_off_file)
             self.book.tick()
             self.assertEqual((self.book.get(self.SHIP, now).source, self.book.changes), ("book", changes + 1))
+
+    def test_a_published_figure_goes_by_polymarkets_own_price_at_the_plain_size(self):
+        """Jack 2027-01-01, of "the two bird-flu markets and the government-statistics markets at 50 a side": "Yes"."""
+        flu, debt, eggs = "aidcus-hpai-iowa-commercial-2099-02-28", "tpdoc-usdebt-hi-2099-12-31-gte44t", "eggpc-useggs-dec-2099-01-13-gt2pt35"
+        c = pm.Config.fair_test()
+        for slug in (flu, debt, eggs, "gdpc-cagdp-nov-mom-2099-01-29-gt0pt1pct", "cusdc-ustariff-fy2099-gte250b"):
+            self.assertEqual((pf.covers(slug), pf.family(slug), pf.size_kind(slug), pf.size_name(slug), pf.election(slug)), ("book", "figures", "", "", False), slug)
+            self.assertEqual((c.levels_for(slug), c.levels_own(slug)), (c.levels, c.levels), slug)
+        self.assertEqual(pf.groups(flu), ["release:aidcus-hpai-iowa-commercial"])
+        self.assertEqual(pf.groups(eggs), pf.groups("eggpc-useggs-dec-2099-01-13-gt2pt45"))
+        self.assertIsNone(pm.BUFFER_CHANCE.get(pf.family(flu)))                  # no wall: nothing measured says how often one is hit
+        # Kalshi's own releases keep their kind, and a figure Kalshi lists one day is priced there
+        self.assertEqual([pf.family(s) for s in ("gdpc-us-saa-q4-2099-01-28-gt2pt0", "cpic-uscpi-dec-yoy-2099-01-13-gt2pt5pct")], ["macro", "macro"])
+        pf.use_pairs({eggs: pair("KXPRESPARTY-2028-D", cat="Economics", bets=[], dark=[])}, {})
+        self.assertEqual((pf.covers(eggs), pf.family(eggs)), ("twin", "auto"))
+        pf.use_pairs({}, {})
+        self.book.set_markets({flu: ""})
+        self.saw(flu, 0, 30)
+        f = self.book.get(flu, self.at(30))
+        self.assertEqual((f.source, round(f.p, 4)), ("book", 0.415))
+
+    def test_the_file_that_takes_published_figures_out(self):
+        flu = "aidcus-hpai-iowa-commercial-2099-02-28"
+        self.book.figures_off_file = os.path.join(self.root, "figures_off.txt")
+        self.book.set_markets({flu: "", self.SHIP: ""})
+        self.saw(flu, 0, 30)
+        self.saw(self.SHIP, 0, 30)
+        off, now = "published figures are switched off", self.at(30)
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.figures_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((self.book.get(flu, now), self.book.why(flu, now)), (None, off))
+            self.assertEqual(self.book.get(self.SHIP, now).source, "book")       # the rest of the own-price markets stays
+            self.assertIn("published figures on Polymarket's own price are switched off", self.logs)
+            os.remove(self.book.figures_off_file)
+            self.book.tick()
+            self.assertEqual(self.book.get(flu, now).source, "book")
 
     # Kalshi's bot quotes these kinds, so this one does (Jack 2026-12-31)
     LIST28, RUBIO, FILM = "cranc-uspres28-12-31-2027-marrub", "cranc-uspres28-marrub-2027-03-31", "rotc-t-artifi-2027-01-20-gte75"

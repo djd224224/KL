@@ -376,6 +376,8 @@ def family(slug: str) -> str:
         return "ski"
     if slug in _PAIRS:
         return "auto"
+    if po.figure(slug):                          # Canada's GDP is no U.S. release, and rests no buffer
+        return "figures"
     if re.match(r"^(rdc|cpic|gdpc|nfpc)-", slug):
         return "macro"
     if _STATE_RE.match(slug):
@@ -976,7 +978,8 @@ class FairBook:
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
                  awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = "",
-                 yields_off_file: str = "", homes_off_file: str = "", vp_off_file: str = ""):
+                 yields_off_file: str = "", homes_off_file: str = "", vp_off_file: str = "",
+                 figures_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -991,6 +994,7 @@ class FairBook:
         self.yields_off_file = yields_off_file         # ... and this one: no Treasury yields
         self.homes_off_file = homes_off_file           # ... and this one: no home values
         self.vp_off_file = vp_off_file                 # ... and this one: a running mate only where Kalshi's book is a fair
+        self.figures_off_file = figures_off_file       # ... and this one: no published figure on Polymarket's own price
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -1056,6 +1060,7 @@ class FairBook:
         self.crypto_off = bool(crypto_off_file) and os.path.exists(crypto_off_file)
         self.yields_off = bool(yields_off_file) and os.path.exists(yields_off_file)
         self.homes_off = bool(homes_off_file) and os.path.exists(homes_off_file)
+        self.figures_off = bool(figures_off_file) and os.path.exists(figures_off_file)
         self._load_kalshi_files()
         self.load_pairs()
 
@@ -1236,7 +1241,8 @@ class FairBook:
                                  ("wide_off", self.wide_off_file, "temperatures off a wide Kalshi book are"),
                                  ("crypto_off", self.crypto_off_file, "coins are"),
                                  ("yields_off", self.yields_off_file, "Treasury yields are"),
-                                 ("homes_off", self.homes_off_file, "home values are")):
+                                 ("homes_off", self.homes_off_file, "home values are"),
+                                 ("figures_off", self.figures_off_file, "published figures on Polymarket's own price are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
@@ -1482,6 +1488,8 @@ class FairBook:
             return "Treasury yields are switched off"
         if self.homes_off and ph.bet(slug):
             return "home values are switched off"
+        if self.figures_off and source == "book" and po.figure(slug):
+            return "published figures are switched off"
         sport = ps.bet(slug)
         if self.kalshi_off and (sport or (source == "book" and po.as_kalshi(slug))):
             return "kinds quoted because Kalshi's bot does are switched off"

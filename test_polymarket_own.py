@@ -18,6 +18,8 @@ BIRTHS, HOT, UNIONS, VAX = "gfrc-us-2026-gt1pt6", "trc-hottest-2027-1st", "unmbc
 FILM, SONG, BOND = "rotc-t-artifi-2027-01-11-gte75", "sbhscd-biggame-firstsong-2027-02-14-x", "fcrcjb-nextbondgirl-2027-12-31-x"
 LIST28, RUBIO = "cranc-uspres28-12-31-2027-marrub", "cranc-uspres28-marrub-2027-03-31"
 SEC, STAFF, GPT = "apdc-seaduf-sectrans-2027-03-31", "apdc-trumpadmin-2026-kashpatel", "aimc-openai-gpt-7-2027-03-31"
+FLU, EGGS, CAGDP = "aidcus-hpai-iowa-commercial-2027-01-31", "eggpc-useggs-dec-2027-01-13-gt2pt35", "gdpc-cagdp-nov-mom-2027-01-29-gt0pt1pct"
+JOBS_JP, DEBT, TARIFF = "urc-jpunemp-december-2027-01-29-gt2pt5pct", "tpdoc-usdebt-hi-2027-12-31-gte44t", "cusdc-ustariff-fy2027-gte250b"
 EPS, REV, GTA = "kpic-nvda-q4eps-2027-02-24-above-2pt1", "kpic-nvda-q4rev-2027-02-24-above-80b", "kpic-ttwo-gta6units-2027-03-31-gte100m"
 
 
@@ -125,6 +127,76 @@ class TestClock(unittest.TestCase):
         self.assertEqual([self.out(gov, *at) for at in ((2027, 1, 1, 16), (2027, 1, 15, 12), (2027, 3, 12, 23, 59), (2027, 3, 13, 0, 0), (2027, 3, 19, 12), (2027, 3, 21))],
                          [False, False, False, True, True, True])
         self.assertIn("this week", self.own.aside(gov, et(2027, 3, 13, 9)))
+
+    def test_which_markets_are_published_figures(self):
+        """Jack 2027-01-01, of "the two bird-flu markets and the government-statistics markets at 50 a side": "Yes"."""
+        for slug, how, day in ((FLU, "period", date(2027, 1, 31)), (EGGS, "release", date(2027, 1, 13)), (CAGDP, "release", date(2027, 1, 29)),
+                               (JOBS_JP, "release", date(2027, 1, 29)), (DEBT, "period", date(2027, 12, 31)), (TARIFF, "period", date(2027, 9, 30)),
+                               ("snapc-ussnap-40m-2027-12-31-gte40m", "period", date(2027, 12, 31)), ("dccc-measles-us-2027-12-31-gt5000", "period", date(2027, 12, 31)),
+                               ("rncpc-usrentcpi-fall-2027-yes", "period", date(2027, 12, 31)), ("rxcpc-usrxcpi-fall-2027-yes", "period", date(2027, 12, 31)),
+                               ("gbapc-usbeef-lw-yr-2026-12-31-lte6pt60", "period", date(2026, 12, 31)), ("unrtc-usunemp-sa-hi-yr-2026-12-31-gte4pt6", "period", date(2026, 12, 31)),
+                               ("hucmc-uscompl-2026-gte1pt30m", "period", date(2026, 12, 31)), ("gdpc-us-ann-2026-gt2pt6", "period", date(2026, 12, 31))):
+            self.assertEqual((po.figure(slug), po.family(slug), po.day_of(slug), bool(po.ONE_PERSON.match(slug))), (how, "figures", day, False), slug)
+        # Kalshi lists these too, and the rest has no rule here
+        for slug in ("gdpc-us-saa-q4-2027-01-28-gt2pt0", "urc-usunemp-sa-december-2027-01-08-gt4pt0pct", "urc-mxunemp-december-2027-01-21-gt2pt5pct",
+                     "cpic-us-yoy-dec-2027-01-13-gt2pt9", "eggpc-uk-dec-2027-01-13-gt2", "aidcus-measles-iowa-2027-01-31", BOC, HORMUZ, FILM):
+            self.assertEqual((po.figure(slug), po.family(slug) == "figures"), (None, False), slug)
+
+    def test_a_figures_strikes_are_one_bet(self):
+        self.assertEqual(po.groups(EGGS), po.groups("eggpc-useggs-dec-2027-01-13-gt2pt45"))
+        self.assertEqual(po.groups(FLU), po.groups("aidcus-hpai-iowa-commercial-2027-02-28"))             # one outbreak settles both deadlines
+        self.assertEqual(po.groups(FLU), ["release:aidcus-hpai-iowa-commercial"])
+        self.assertNotEqual(po.groups(EGGS), po.groups("eggpc-useggs-jan-2027-02-10-gt2pt35"))
+        self.assertNotEqual(po.groups(DEBT), po.groups(TARIFF))
+        self.assertEqual([po.exclusive(s) for s in (JOBS_JP, EGGS, FLU, DEBT)], [True, False, False, False])       # above, below or the same
+        for slug, want in ((JOBS_JP, 1), ("urc-jpunemp-december-2027-01-29-lt2pt5pct", -1), ("urc-jpunemp-december-2027-01-29-eq2pt5pct", 0), (EGGS, 1),
+                           (DEBT, 1), ("gbapc-usbeef-lw-yr-2026-12-31-lte6pt60", -1), ("rncpc-usrentcpi-fall-2027-yes", 1)):
+            self.assertEqual(po.direction(slug), want, slug)
+
+    def test_a_figure_leaves_the_day_before_it_is_published(self):
+        # Tokyo publishes at 08:30 its time: 18:30 ET the evening before
+        for slug, day in ((EGGS, 13), (CAGDP, 29), (JOBS_JP, 29)):
+            self.assertEqual([self.out(slug, *at) for at in ((2027, 1, 1), (2027, 1, day - 2, 23, 59), (2027, 1, day - 1, 0, 0), (2027, 1, day, 8), (2027, 2, 5))],
+                             [False, False, True, True, True], slug)
+        self.assertIn("published within a day", self.own.aside(EGGS, et(2027, 1, 12, 9)))
+
+    def test_a_figure_that_counts_a_period_leaves_when_the_period_ends(self):
+        for slug, last in ((FLU, (2027, 1, 31)), (TARIFF, (2027, 9, 30)), (DEBT, (2027, 12, 31))):
+            y, m, d = last
+            self.assertEqual([self.out(slug, *at) for at in ((2027, 1, 1), (y, m, d - 1, 23, 59), (y, m, d, 0, 0), (2028, 2, 1))], [False, False, True, True], slug)
+            self.assertIsNone(self.own.aside(slug, et(2027, 1, 5)), slug)
+        # the day the period ends comes before the release rule below
+        self.assertIn("one report settles it", self.own.aside("rncpc-usrentcpi-fall-2027-yes", et(2028, 1, 3)))
+        # what 2026 came to is one report away: these stay out
+        for slug in ("gbapc-usbeef-hi-yr-2026-12-31-gte7pt00", "unrtc-usunemp-sa-lw-yr-2026-12-31-lte3pt8", "hucmc-uscompl-2026-gte1pt30m", "gdpc-us-ann-2026-gt2pt6"):
+            self.assertIn("one report settles it", self.own.aside(slug, et(2027, 1, 1, 12)), slug)
+
+    def test_a_figure_a_us_release_moves_is_out_on_that_releases_day(self):
+        rents, drugs, jobless, gdp = "rncpc-usrentcpi-fall-2027-yes", "rxcpc-usrxcpi-fall-2027-yes", "unrtc-usunemp-sa-hi-yr-2027-12-31-gte4pt6", "gdpc-us-ann-2027-gt2pt2"
+        for slug in (rents, drugs, jobless, gdp, "gbapc-usbeef-hi-yr-2027-12-31-gte7pt00"):
+            self.assertIn("is not known", self.own.aside(slug, et(2027, 1, 5)), slug)
+        listed = ["cpic-uscpi-dec-yoy-2027-01-13-gt2pt5pct", "cpic-uscpicore-jan-mom-2027-02-10-gt0pt2pct", "eggpc-useggs-dec-2027-01-13-gt2pt35",
+                  "nfpc-usnfp-sa-december-2027-01-08-gt50k", "urc-usunemp-sa-january-2027-02-05-gt4pt0pct", "gdpc-us-saa-q4-2027-01-28-gt2pt0",
+                  "gdpc-cagdp-nov-mom-2027-01-29-gt0pt1pct", "urc-jpunemp-december-2027-01-29-gt2pt5pct", "urc-mxunemp-december-2027-01-21-gt2pt5pct", BOC]
+        self.own.learn(listed, date(2027, 1, 5))
+        self.assertEqual(self.own.prints, {"CPI": ["2027-01-13", "2027-02-10"], "jobs report": ["2027-01-08", "2027-02-05"], "GDP": ["2027-01-28"]})
+        self.assertEqual([self.out(rents, 2027, 1, d) for d in (12, 13, 14)], [False, True, False])
+        self.assertEqual([self.out(drugs, 2027, 2, d) for d in (9, 10, 11)], [False, True, False])
+        self.assertEqual([self.out(jobless, 2027, 1, d) for d in (7, 8, 9, 13)], [False, True, False, False])
+        self.assertEqual([self.out(gdp, 2027, 1, d) for d in (13, 27, 28, 29)], [False, False, True, False])
+        self.assertIn("CPI is out today", self.own.aside(rents, et(2027, 1, 13, 7)))
+        # no U.S. release has a day for these: they go by the end of their period alone
+        self.assertEqual([self.out(s, 2027, 1, 13) for s in (FLU, DEBT, TARIFF, "snapc-ussnap-40m-2027-12-31-gte40m", "dccc-measles-us-2027-12-31-gt5000")], [False] * 5)
+        # a day stays known until it is over; with none to come the figure waits for the next listing
+        self.own.learn([BOC], date(2027, 2, 10))
+        self.assertEqual((self.own.prints, self.out(rents, 2027, 2, 10)), ({"CPI": ["2027-02-10"]}, True))
+        self.own.learn([BOC], date(2027, 2, 11))
+        self.assertEqual(self.own.prints, {})
+        self.assertIn("next U.S. CPI is not known", self.own.aside(rents, et(2027, 2, 11)))
+        again = po.OwnBook()
+        self.own.learn(listed, date(2027, 1, 5))
+        again.load(json.loads(json.dumps(self.own.dump())))
+        self.assertEqual(again.prints, self.own.prints)
 
     def test_a_market_added_on_jacks_word_leaves_a_week_before_its_day(self):
         """Jack 2027-01-01: "Add DSA endorsed candidate". Its name has no date: the day is written in BY_WORD."""
