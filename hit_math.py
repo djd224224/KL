@@ -59,6 +59,36 @@ def one_touch(x: float, V: float, m: float = 0.0) -> float:
     return float(min(1.0, max(0.0, t1 + t2)))
 
 
+_GL_X, _GL_W = np.polynomial.legendre.leggauss(64)
+
+
+def one_touch_step(x: float, V1: float, m1: float, c: float, V2: float, m2: float) -> float:
+    """P(X reaches x above its start) when X is a Brownian motion over variance V1 (drift m1),
+    then steps by a KNOWN c at once, then runs on over V2 (drift m2): an index that rolls into
+    the next futures contract on a date known in advance (c = log(next / current), negative in
+    backwardation). Exact: the first leg's touch, plus the density of ending the leg at y
+    untouched, n((y - m1)/s1)/s1 x (1 - e^(-2 x (x - y) / V1)), times the second leg's touch
+    from y + c. Gauss-Legendre, split at y = x - c (from where the step itself touches)."""
+    if x <= 0.0:
+        return 1.0
+    if V1 <= 0.0:
+        return one_touch(x - c, V2, m2)
+    s1 = math.sqrt(V1)
+    tot = one_touch(x, V1, m1)
+    lo, hi = min(m1 - 8.0 * s1, x - 1e-12), x
+    cuts = [lo, hi] if not lo < x - c < hi else [lo, x - c, hi]
+    k = 1.0 / (s1 * math.sqrt(2.0 * math.pi))
+    for a, b in zip(cuts, cuts[1:]):
+        h, mid = (b - a) / 2.0, (a + b) / 2.0
+        for u, w in zip(_GL_X, _GL_W):
+            y = mid + h * float(u)
+            z = (y - m1) / s1
+            f = k * math.exp(-0.5 * z * z) * -math.expm1(-2.0 * x * (x - y) / V1)
+            if f > 1e-14:
+                tot += h * float(w) * f * one_touch(x - y - c, V2, m2)
+    return float(min(1.0, max(0.0, tot)))
+
+
 def race_first_inf(a: float, b: float, nu: float) -> float:
     """Infinite-horizon P(hit -a before +b) for a BM with drift nu per unit variance."""
     if a <= 0.0:

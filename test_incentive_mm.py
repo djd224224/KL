@@ -48784,6 +48784,23 @@ class TestHitFamily(unittest.TestCase):
             ov = imm.SERIES_OVERRIDES[s_]
             self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min,
                               ov.safe_join, ov.size_mult), (1, 99, 60, False, None), s_)
+        # the WTI / Brent monthlies (Jack 2027-01-01), and their own switch; natural gas's twins
+        # stay frozen, and oil's other shapes outside
+        import hit_fair
+        self.assertEqual(set(hit_fair.MONTHLY_SERIES), set(imm.HIT_MONTHLY_SERIES))
+        for s_ in sorted(imm.HIT_MONTHLY_SERIES):
+            t = f"{s_}-31JAN68-T86"
+            self.assertTrue(imm.hit_series(s_), s_)
+            self.assertEqual(imm.fair_gate_of(s_), "hit family", s_)
+            self.assertEqual(IncentiveMarketMaker.admission_paths(t), [self.PATH], s_)
+            self.assertTrue(A(t), s_)
+            ov = imm.SERIES_OVERRIDES[s_]
+            self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min),
+                             (1, 99, 60), s_)
+        self.assertIn("HIT_MONTHLY", imm._CONFIG_CODE_KNOBS)
+        for s_ in ("KXNATGASHIGHM", "KXNATGASLOWM", "KXWTIHIGHY", "KXBRENTD", "KXWTIMAXM"):
+            self.assertFalse(imm.hit_series(s_), s_)
+            self.assertFalse(A(f"{s_}-31JAN68-T86"), s_)
         # the scan's own live-feed exclusions stay (KXGOLD..., the 15-minute series)
         for s_ in ("KXGOLD15M", "KXGOLD", "KXGOLDHITX", "KXHITLIST", "XKXGOLDHIT"):
             self.assertFalse(imm.hit_series(s_), s_)

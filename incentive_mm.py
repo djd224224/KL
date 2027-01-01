@@ -22818,6 +22818,7 @@ _CONFIG_CODE_KNOBS = (
     "INDEX_TOUCH_TTL_SECS", "INDEX_TOUCH_REFRESH_SECS",    # S&P / Nasdaq high-low (2026-12-02)
     "INDEX_TOUCH_LEAD",           # ...leading off the touch fair (2026-12-03)
     "HIT_FAMILY", "HIT_TTL_SECS", "HIT_REFRESH_SECS",      # Pyth hit family (2026-12-14)
+    "HIT_MONTHLY",                # ...and the WTI / Brent monthlies (2027-01-01)
     "HIT_CUTOFF_FROM_CLOSE_MIN",
     "FEAR_FAMILY", "FEAR_RECORD", "FEAR_TTL_SECS",         # KXFEAR (2026-12-15)
     "FEAR_REFRESH_SECS", "FEAR_TOL_CENTS", "FEAR_CUTOFF_DAYS",
@@ -32277,15 +32278,27 @@ def index_touch_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 #     pad a year out", IMM_HIT_FAR_DAYS); a tail's ask (fair < 15c) at least twice the fair. Applied last
 #     to every rung through the index touch gate's own caps (itc_caps): no join-ahead, no
 #     lead, inside the caps on every path that adds a rung.
+# THE OIL MONTHLIES (Jack 2027-01-01: "ensure upcoming crypto, treasury, commodities, power,
+# hurricane markets will quote. build fairs where necessary"): KXWTIHIGHM / KXWTILOWM /
+# KXBRENTHIGHM / KXBRENTLOWM (how high / low in the month, 8 strikes each) and KXBRENTMON (where
+# Brent closes the month, 20 strikes), programs from 1/02, $1,200 a day together. hit_fair.py
+# prices them on the same feeds, with what only they need: the futures contract the Pyth index
+# rolls into on known days (Brent's January roll is ~2% down), and the whole month's high / low,
+# because Kalshi leaves a touched strike open to the month's end. Off: IMM_HIT_MONTHLY=0.
 # A new series joins on its name (KX...HIT) once hit_fair reads a market of it (a feed it
 # knows, either shape): HIT_FAMILY_SERIES. Each family series takes the 1-99c band (the
 # gate owns the prices) and its cutoff HIT_CUTOFF_FROM_CLOSE_MIN before its close (the
 # touch tickers carry their listing date, not their deadline). Normal sizes, the normal caps.
 # Off: IMM_HIT_FAMILY=0 (env = task restart).
 HIT_FAMILY = os.environ.get("IMM_HIT_FAMILY", "1") == "1"
+HIT_MONTHLY = os.environ.get("IMM_HIT_MONTHLY", "1") == "1"
+HIT_MONTHLY_SERIES = frozenset(("KXWTIHIGHM", "KXWTILOWM", "KXBRENTHIGHM", "KXBRENTLOWM",
+                                "KXBRENTMON"))        # hit_fair.MONTHLY_SERIES
 HIT_DEFAULT_SERIES = frozenset(("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
-                                "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT"))
-_HIT_SERIES_RE = re.compile(r"KX[A-Z0-9]*HIT")
+                                "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT")) \
+    | (HIT_MONTHLY_SERIES if HIT_MONTHLY else frozenset())
+_HIT_SERIES_RE = re.compile(r"KX[A-Z0-9]*HIT"
+                            + (r"|KX(?:WTI|BRENT)(?:HIGHM|LOWM)|KXBRENTMON" if HIT_MONTHLY else ""))
 HIT_TTL_SECS = _env_int("IMM_HIT_TTL_SECS", 60)
 HIT_REFRESH_SECS = _env_int("IMM_HIT_REFRESH_SECS", 20)
 HIT_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_HIT_CUTOFF_FROM_CLOSE_MIN", 60)
