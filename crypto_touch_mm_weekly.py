@@ -258,6 +258,7 @@ class WeeklyTouchMarketMaker(mm.MonthlyTouchMarketMaker):
     program_size_mult = 1.0
     program_top_rung = False                # nor its top rung (2026-12-02)
     program_side = 0                        # nor the fixed 200 (2027-01-01)
+    program_event_risk = 0.0                # nor the reward-time $ limit
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  pinned_event: Optional[str] = None):

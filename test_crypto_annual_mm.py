@@ -10,6 +10,7 @@ import imm_test_sandbox  # never the live run-logs, however the tests run (revie
 imm_test_sandbox.install()
 
 import contextlib
+import io
 import math
 import random
 import unittest
@@ -733,6 +734,26 @@ class TestFixedProgramSizeAnnual(unittest.TestCase):
         f = {self.t[k]: p for k, p in self.PROBS.items()}
         self.assertLessEqual(sum(sum(v) * f[t] for (t, s), v in size.items() if s == "bid"), 180)
         self.assertLessEqual(sum(sum(v) * (1 - f[t]) for (t, s), v in size.items() if s == "ask"), 180)
+
+    def test_the_reward_time_limit_holds_only_while_a_program_is_live(self):
+        # Jack 2027-01-01: "raise monthly and yearly to 1.5k each. there should be
+        # different limits when there are incentive rewards vs normal"
+        class Two(self.Side):
+            program_event_risk = 1500.0
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            size, b, _c = self._run(self.t.values(), cls=Two)
+        self.assertEqual(size, {(t, s): [200] for t in self.t.values() for s in ("bid", "ask")})
+        self.assertIn("cap $1500 (reward time; normal $180)", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            size, b, _c = self._run([], cls=Two)
+        self.assertEqual(size, self._run([])[0])
+        self.assertIn("cap $180", out.getvalue())
+        self.assertNotIn("reward time;", out.getvalue())
+        held = {EV_MAXY: {self.t[120000]: -350}}          # $175 at risk short
+        size, _b, _c = self._run([], cls=Two, positions=held, probs={120000: .5, 130000: .45})
+        self.assertLessEqual(sum(sum(v) * .5 for (t, s), v in size.items() if s == "ask"), 6)
 
     def test_only_a_market_with_a_live_program(self):
         on = self.t[120000]

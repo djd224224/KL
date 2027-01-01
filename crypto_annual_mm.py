@@ -152,10 +152,14 @@ REDUCE_ONLY_AT_CONTRACTS = _env_f("CAY_REDUCE_ONLY_AT", 360.0)
 # program is live (Jack 2027-01-01: "200 on crypto"): the monthly fleet's
 # crypto_touch_mm.PROGRAM_SIDE_CONTRACTS, this fleet's own value. The contract caps
 # rise only to carry it (200 a market, 200 x the event's program markets an event);
-# the $180 an event and direction, the skew, reduce-only and the risk gate do not,
-# and the $180 is shared over the strikes. 0 (the code default) = off; the launcher
+# the skew, reduce-only and the risk gate do not, and the $ at risk an event and
+# direction is shared over the strikes. 0 (the code default) = off; the launcher
 # sets 200.
 PROGRAM_SIDE_CONTRACTS = _env_i("CAY_PROGRAM_SIDE_CONTRACTS", 0)
+# The $ at risk an event and direction while a program on the event is live, in place
+# of MAX_EVENT_RISK_DOLLARS (crypto_touch_mm.PROGRAM_EVENT_RISK_DOLLARS, this fleet's
+# own value). 0 (the code default) = off; the launcher sets 1500.
+PROGRAM_EVENT_RISK_DOLLARS = _env_f("CAY_PROGRAM_EVENT_RISK", 0.0)
 
 # Year-scale markets move slowly; 60s keeps 8 bots light on the shared API.
 POLL_SECS = _env_i("CAY_POLL_SECS", 60)
@@ -306,6 +310,7 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
     skew_backoff_cadences = ("annual",)
     reduce_only_by_cadence = {"annual": REDUCE_ONLY_AT_CONTRACTS}
     program_side = PROGRAM_SIDE_CONTRACTS
+    program_event_risk = PROGRAM_EVENT_RISK_DOLLARS
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool):
         super().__init__(cfg, client, live, cadences=("annual",))

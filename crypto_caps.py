@@ -54,6 +54,9 @@ STRIKE = re.compile(
     TS + r"\s+(?P<t>KX\S+) (?:strike=(?P<k1>[^:\s]+):?|K=(?P<k2>\S+)) fair=\d+c ext \S+ "
     r"pos=(?P<pos>" + NUM + r") ")
 PROGRAM_SIZE = re.compile(r"[\[ ]program size (\d+)")
+# the monthly head line while a reward program is live (crypto_touch_mm
+# .event_risk_limit, 2027-01-01); the yearly event line states its limit itself
+REWARD_RISK = re.compile(r"reward-time risk limit \$([\d.e+]+)")
 BACKSTOP = re.compile(TS + r" \[[^\]]+\] ! (?P<which>side|level) cap: NOT placing (?P<what>.*)")
 FIRST_TS = re.compile(rb"(?:^|\n)(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ) ")
 
@@ -181,8 +184,10 @@ def scan_bot(fleet, files, cutoff, limits):
                     heads.append(ts)
                     track("event", ev, ts, net, limits.get("event"))
                     track("reduce_only", ev, ts, net, limits["reduce_only"].get("*"))
-                    track("risk_short", ev, ts, float(m.group("rs")), limits.get("risk"))
-                    track("risk_long", ev, ts, float(m.group("rl")), limits.get("risk"))
+                    rr = REWARD_RISK.search(line)
+                    cap = float(rr.group(1)) if rr else limits.get("risk")
+                    track("risk_short", ev, ts, float(m.group("rs")), cap)
+                    track("risk_long", ev, ts, float(m.group("rl")), cap)
                     continue
             else:
                 m = UD_HEAD.match(line)
@@ -358,6 +363,19 @@ def near_text(item):
     return f"{d['bot']} {d['cap']}: peak {d['value']} ({100 * item['ratio']:.0f}%)"
 
 
+def reward_risk(fleet, root=None):
+    """The $-at-risk limit `fleet`'s launcher sets for reward time, 0 if none (this
+    process has no launcher env, so the class would read 0)."""
+    name = {"monthly": "run_crypto_touch_mm.ps1", "annual": "run_crypto_annual_mm.ps1"}.get(fleet)
+    try:
+        with open(os.path.join(root or os.path.dirname(os.path.abspath(__file__)), name),
+                  encoding="utf-8-sig") as f:
+            m = re.search(r'^\$ProgramRisk = "([\d.]+)"', f.read(), re.M)
+        return float(m.group(1)) if m else 0.0
+    except (OSError, TypeError, ValueError):
+        return 0.0
+
+
 def limits_text(specs=None):
     """The live limits per fleet, one line."""
     parts = []
@@ -369,7 +387,9 @@ def limits_text(specs=None):
         if lim.get("asset"):
             bits.append(f"{lim['asset']:,.0f}/asset")
         if risk:
-            bits.append(f"${risk:,.0f} at risk per side")
+            rr = reward_risk(fleet) if specs is None else 0
+            bits.append(f"${risk:,.0f} at risk per side"
+                        + (f" (${rr:,.0f} while a reward program is live)" if rr else ""))
         if ro:
             bits.append(f"reduce-only at {ro:,.0f}")
         parts.append(f"{fleet} " + ", ".join(bits))
