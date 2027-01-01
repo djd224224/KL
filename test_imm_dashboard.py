@@ -3320,6 +3320,13 @@ class TestTheFloorTheSameHourAndThe90DayBar(unittest.TestCase):
         self.assertEqual(dash.Builder._decision_mix(B()),
                          {"Fam": {day: [3, 0.15], old: [1, 0.05], "selected": [1, 0.05],
                                   "below Kalshi's $1 payout minimum": [1, 0.05]}})
+        # ended early (Jack 2027-01-01: "set the test half to .1 too"): a row scored before it
+        # still reads as the bar it faced, one scored after as the day bar
+        with open(os.path.join(d, pf.FILE), "w", encoding="utf-8") as f:
+            json.dump({"effective_at": "2027-01-01T05:00:00Z", "new_bar_per_day": 0.1, "split_days": 0}, f)
+        self.assertEqual(dash.entry_bar_labels([row("KXA-4", "today", 1.1, 6.38), row("KXA-5", "today", 0.63, 6.34),
+                                                row("KXA-6", "today", 0.01, 0.05), row("KXA-7", "new", 0.63, 6.34)]),
+                         {"KXA-4": "below our old $1.10 a period bar", "KXA-5": day, "KXA-6": day, "KXA-7": day})
 
     def test_the_not_quoted_table_leaves_out_what_was_chosen_to_quote(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(dash.__file__)),

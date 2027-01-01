@@ -1307,6 +1307,7 @@ class PolymarketIMM:
             crypto_off_file=os.path.join(cfg.status_root, cfg.name, "crypto_off.txt"),
             yields_off_file=os.path.join(cfg.status_root, cfg.name, "treasury_off.txt"),
             homes_off_file=os.path.join(cfg.status_root, cfg.name, "zillow_off.txt"),
+            figures_off_file=os.path.join(cfg.status_root, cfg.name, "figures_off.txt"),
             book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
             kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt"),
             awards_off_file=os.path.join(cfg.status_root, cfg.name, "awards_own_off.txt"),

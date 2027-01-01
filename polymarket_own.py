@@ -108,6 +108,29 @@ BY_WORD = {"enwc-uspres-nom-dem-2028-dsa-dsaend": date(2027, 8, 1)}
 #   exchange gives it (2027-01-15, left from when it asked about 2026-12-31). A new stopgap moves
 #   the day: write it here.
 NAMED = {"gsc-usfedgvmt-by-2026-12-31-2027-03-20": date(2027, 3, 19)}
+# Figures a government agency publishes, and one outbreak it confirms, that Kalshi has no market
+# for: on their own price at the plain size (Jack 2027-01-01, of "the two bird-flu markets and the
+# government-statistics markets at 50 a side": "Yes"). Nobody decides them. (kinds, its clock):
+# - "release": one number, published on the day in its name (eggs with the CPI, Canada's monthly
+#   GDP, Japan's unemployment). Out from the day before: Tokyo's morning is the evening before, ET.
+# - "period": it counts what happens up to a day (the day in its name, else the end of its fiscal
+#   or calendar year). Out from that day: one report is left, and it settles it. Until then the
+#   reports in between (a month's customs receipts, a week's measles count, a day's debt, a flock
+#   confirmed) land on no clock this bot keeps: the slow middle, the jump rule and the sweep
+#   holds are what stand between such a number and our quote. The exception is a figure one of the
+#   U.S. releases moves (`_MOVED_BY`): that release's markets are on the reward list with their day
+#   in the name (`_PRINTS`), and the figure is out on that day, and while no coming day is known.
+# A kind is named here by its agency's figure, not by its first word alone: `gdpc-us-saa-` and
+# `urc-usunemp-sa-<month>-` are Kalshi's too and stay priced there.
+_FIGURES = (
+    (re.compile(r"^(eggpc-useggs|gdpc-cagdp|urc-jpunemp)-"), "release"),
+    (re.compile(r"^(aidcus-hpai|tpdoc-usdebt|snapc-ussnap|dccc-measles-us|cusdc-ustariff|rncpc-usrentcpi|rxcpc-usrxcpi|"
+                r"gbapc-usbeef|unrtc-usunemp|hucmc-uscompl|gdpc-us-ann)-"), "period"),
+)
+_FISCAL_RE = re.compile(r"-fy(20\d\d)(?:-|$)")
+_PRINTS = ((re.compile(r"^(cpic-us|eggpc-useggs)"), "CPI"), (re.compile(r"^(nfpc-us|urc-usunemp)"), "jobs report"),
+           (re.compile(r"^gdpc-us-saa-"), "GDP"))
+_MOVED_BY = {"rncpc": "CPI", "rxcpc": "CPI", "gbapc": "CPI", "unrtc": "jobs report", "gdpc": "GDP"}      # by a figure's first word
 # Never quoted, at any hour: one person settles it, when they choose (Jack 2027-01-01: "Don't quote
 # single person markets eg "newsom will announce a presidential run""). Who announces a run, who leaves
 # a job, the song a performer opens with. They keep their family, names and limits for what is held.
@@ -123,12 +146,19 @@ _YEAR_RE = re.compile(r"-(20\d\d)-")
 _BANK_RE = re.compile(r"^rdc-([a-z]+)-(?:fomc-)?(\d{4}-\d\d-\d\d)-")
 _STRAIT_RE = re.compile(r"^stsc-(bab-el-mandeb|[a-z]+)-")
 _ONE_WINNER = ("rdc-", "enwc-", "ewc-", "usgubewc-", "ussewc-", "usmayewc-", "mlaec-", "paccc-", "trc-",
-               "sbhscd-biggame-firstsong-", "fcrcjb-")
+               "sbhscd-biggame-firstsong-", "fcrcjb-", "urc-jpunemp-")      # Japan's rate: above, below or the same
 
 
 def family(slug: str) -> str:
     """The family of a market of these kinds, or ''."""
-    return "other" if slug in NAMED else next((row[1] for row in _FAMILIES + _KALSHI if row[0].match(slug)), "")
+    if slug in NAMED or figure(slug):
+        return "other" if slug in NAMED else "figures"
+    return next((row[1] for row in _FAMILIES + _KALSHI if row[0].match(slug)), "")
+
+
+def figure(slug: str) -> Optional[str]:
+    """How the clock of a published figure runs ('release' or 'period'), or None: not one of `_FIGURES`."""
+    return next((how for rx, how in _FIGURES if rx.match(slug)), None)
 
 
 def as_kalshi(slug: str) -> Optional[Tuple[str, bool]]:
@@ -153,6 +183,9 @@ def day_of(slug: str) -> Optional[date]:
             return date(int(us[3]), int(us[1]), int(us[2]))
     except ValueError:
         return None
+    if figure(slug) == "period":                 # a fiscal year ends with September
+        fy = _FISCAL_RE.search(slug)
+        return date(int(fy[1]), 9, 30) if fy else date(int(year[1]), 12, 31) if year else None
     return date(int(year[1]), 12, 31) if year and slug.startswith("apdc-") else None
 
 
@@ -176,9 +209,10 @@ def exclusive(slug: str) -> bool:
 def direction(slug: str) -> int:
     """polymarket_fair.direction: up is more ships, higher rates, a Democrat."""
     last = slug.rsplit("-", 1)[-1]
-    if last == "nochng":
+    if last == "nochng" or (figure(slug) and last.startswith("eq")):         # the same as last month is neither
         return 0
-    down = last == "rep" or last.startswith(("cut", "lte", "eq0")) or slug.startswith("cbpac-cut-") or "-clsd-" in slug
+    down = last == "rep" or last.startswith(("cut", "lte", "eq0")) or slug.startswith("cbpac-cut-") or "-clsd-" in slug \
+        or bool(figure(slug) and re.match(r"lt\d", last))
     return -1 if down else 1
 
 
@@ -186,6 +220,8 @@ def groups(slug: str) -> List[str]:
     """What moves with it across events: every bet on one strait, on one company's report or on one
     month of Zillow's. The rest is in polymarket_fair.groups."""
     m = _STRAIT_RE.match(slug)
+    if figure(slug):                             # one figure's strikes, and the two deadlines of one outbreak
+        return [f"release:{event_of(slug)}"]
     if slug.startswith("hpizlw-"):
         return [f"release:zillow-{day_of(slug)}"]
     if slug.startswith("kpic-"):
@@ -205,6 +241,7 @@ class OwnBook:
         self.rows: Dict[str, list] = {}
         self.dull: Dict[str, float] = {}         # slug -> when a ranking found nothing to rest there
         self.decisions: Dict[str, List[str]] = {}          # central bank -> its decision days, from the reward list
+        self.prints: Dict[str, List[str]] = {}             # U.S. release ('CPI') -> its coming days, from the same list
         self.film: Dict[str, str] = {}           # slug -> the film it is about, as its question spells it
         self.reviews: Dict[str, Tuple[float, int, float]] = {}       # film -> (when counted, reviews, when new ones last landed)
         self._reviews_mtime = 0.0
@@ -218,6 +255,12 @@ class OwnBook:
         for m in filter(None, map(_BANK_RE.match, slugs)):
             days.setdefault(m[1], set()).add(m[2])
         self.decisions = {b: sorted(ds) for b, ds in days.items() if ds}
+        out = {p: {d for d in ds if d >= today.isoformat()} for p, ds in self.prints.items()}
+        for slug in slugs:
+            which, d = next((name for rx, name in _PRINTS if rx.match(slug)), None), _DATE_RE.search(slug)
+            if which and d and d[1] >= today.isoformat():
+                out.setdefault(which, set()).add(d[1])
+        self.prints = {p: sorted(ds) for p, ds in out.items() if ds}
 
     def read_reviews(self, path: str) -> None:
         """The review counts the Kalshi bot's own gate goes by (rt_fair.json), where they are new."""
@@ -265,6 +308,15 @@ class OwnBook:
             return "its count is due" if date(today.year, 1, 15) <= today < date(today.year, 3, 1) else None
         if day is None:
             return "no date in its name"
+        if figure(slug) == "release":
+            return "its figure is published within a day" if today >= day - timedelta(days=1) else None
+        if figure(slug):
+            moved = _MOVED_BY.get(kind)
+            if today >= day:
+                return "what it counts has ended: one report settles it"
+            if moved and not self.prints.get(moved):
+                return f"the day of the next U.S. {moved} is not known"
+            return f"the U.S. {moved} is out today" if moved and today.isoformat() in self.prints[moved] else None
         if kind == "stsc":                       # PortWatch's day is UTC's
             return "ships are counted live, its last two days" \
                 if now.astimezone(timezone.utc).date() >= day - timedelta(days=STRAIT_LAST_DAYS) else None
@@ -346,7 +398,7 @@ class OwnBook:
 
     def dump(self) -> dict:
         return {"rows": {s: list(r) for s, r in list(self.rows.items())}, "dull": dict(self.dull), "decisions": dict(self.decisions),
-                "film": dict(self.film)}
+                "film": dict(self.film), "prints": dict(self.prints)}
 
     def load(self, was: dict) -> None:
         self.rows = {s: [float(r[0]), float(r[1]), float(r[2]), bool(r[3]), tuple(map(float, r[4])) if len(r) > 4 and r[4] else None]
@@ -354,3 +406,4 @@ class OwnBook:
         self.dull = {s: float(t) for s, t in (was.get("dull") or {}).items()}
         self.decisions = {str(b): [str(d) for d in ds] for b, ds in (was.get("decisions") or {}).items()}
         self.film = {str(s): str(f) for s, f in (was.get("film") or {}).items()}
+        self.prints = {str(p): [str(d) for d in ds] for p, ds in (was.get("prints") or {}).items()}
