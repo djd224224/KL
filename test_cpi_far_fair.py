@@ -665,6 +665,40 @@ class TestYearOverYear(unittest.TestCase):
         self.assertEqual(c.parse_bls(js), {"2026-11": 337.196})
         self.assertEqual(c.parse_bls(js, c.HEADLINE_NSA), {"2026-11": 336.04})
 
+    def test_the_bls_read_is_long_enough_in_every_month(self):
+        """2027-01-01: three years back held 34 months in January (October 2025 was never
+        published) and both reads raised, so the fair would have been lost at the next print."""
+        full = {s: steady("2030-12", months=108, level=300.0) for s in (c.HEADLINE_SA, c.HEADLINE_NSA)}
+
+        def bls(now):
+            last = c.month_add(f"{now.year}-{now.month:02d}", -2 if now.day < 10 else -1)
+
+            def post(url, json=None, timeout=None, headers=None):
+                lo, hi = int(json["startyear"]), int(json["endyear"])
+                self.assertLessEqual(hi - lo, 9)        # BLS's limit on a keyless query
+                r = unittest.mock.Mock()
+                r.json.return_value = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [
+                    {"seriesID": s, "data": [{"year": m[:4], "period": "M" + m[5:], "value": str(v)}
+                                             for m, v in full[s].items()
+                                             if lo <= int(m[:4]) <= hi and m <= last and m != "2025-10"]}
+                    for s in json["seriesid"]]}}
+                return r
+            return post
+
+        for year in (2027, 2028, 2029):
+            for month in range(1, 13):
+                now = datetime(year, month, 1, 5, 30, tzinfo=timezone.utc)
+                with unittest.mock.patch.object(c.requests, "post", bls(now)):
+                    sa, nsa = c.fetch_bls_both(now)
+                    self.assertEqual(c.fetch_bls(now), sa)
+                last, mu = c.trend(sa)
+                self.assertEqual(last, c.month_add(f"{year}-{month:02d}", -2))
+                self.assertAlmostEqual(mu, 0.25, places=3)
+                self.assertEqual(sorted(nsa), sorted(sa))
+                # the trend's base month itself, not a stand-in from the read's first month
+                base = c.month_add(last, -c.TREND_MONTHS)
+                self.assertTrue(base in sa or base == "2025-10", (year, month))
+
 
 # ---- headline PCE, year over year (2026-12-27) --------------------------------
 
