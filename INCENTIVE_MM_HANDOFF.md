@@ -12646,6 +12646,24 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off:** `IMM_POWER_FAIR_SIZE_MULT=1`, `IMM_HIT_MONTHLY_SIZE_MULT=1`, `IMM_RATES_SIZE_MULT=1.5`, `IMM_NEAR_YEARLY_CT=0`: launcher env + `restart_imm.ps1 -Task`. `IMM_POWER_FAIR_MAX_POSITION=150` alone = power as it shipped.
 - **Tests:** test_incentive_mm `test_x3_family_size`, `test_power_joins_by_its_gate_alone_and_does_not_lead`, `test_the_near_yearlies_rest_a_flat_200`, TestHitFamily.
 
+## 2027-01-01 — The Hormuz weekly quotes up to 8 strikes an event, not 5 (Jack: "Yes", to "test 8 strikes for Hormuz only, and turn it on if the past data supports it?")
+
+- **The change.** `IMM_SHIPPING_EVENT_TOP_N_BY_SERIES`, default `KXHORMUZWEEKLY:8`: one shipping series' own strikes per event, a raise over the family's 5 only. Every other shipping series keeps 5, KXHORMUZPEAK and Bab el-Mandeb included. Members keep their slots, so the three extra go to the best strikes waiting. Sizes, the stop (Friday 7 PM ET) and the event's net cap are as they were.
+- **The replay.** Nine settled weeks (11/01-12/27): the shipped `event_top_n_cut` on the archived hourly scorings (at 5 it holds 96% of the market-hours the bot held), fills from Kalshi's public tape at our measured share of it (5.4% of contracts, a print counted up to 120), settled. Rewards are the bot's estimate; Kalshi paid $947 against $950 of it on the strikes we held.
+
+| strikes | extra rewards a week | extra trading | net a week (90% range) | net if they lose 6c a contract |
+|---|---|---|---|---|
+| 6 | $19 | -$12 | +$7 (-4 to +16) | +$6 |
+| 7 | $32 | -$3 | +$29 (+15 to +44) | +$13 |
+| 8 | $42 | -$9 | +$33 (+17 to +51) | +$17 |
+| none | $60 | -$8 | +$52 (+25 to +80) | +$24 |
+
+- **How far to trust it.** 7 of 9 weeks up, none down. First four weeks +$6 a week, last five +$55: fewer strikes qualified in November. Our own 253 settled fills on the series lost 5.9c a contract, which is why the 6c column is there; with twice our share of the trades as well it is -$9 a week. One taker can now sweep eight strikes, not five; the sweep breaker and the event's net cap are the guards.
+- **KXHORMUZPEAK: no.** Extra strikes were worth $0-2 a week there.
+- **No limit looked better still** and was not asked for; read the 8 first.
+- **Off:** `IMM_SHIPPING_EVENT_TOP_N_BY_SERIES=` (empty) in the launcher + `restart_imm.ps1 -Task`.
+- **Tests:** test_imm_event_top_n_mult `ShippingEventTopNTests` (4 new), test_imm_scan_graduates.
+
 ## 2027-01-01 — The dashboard's "not quoted" table names the bar and leaves out what was chosen to quote (Jack: "why payout floor still? I thought that ended. What does "selected" reason mean to not quote something", then "Yes")
 
 - **What was wrong.** "Why candidates are not quoted" counted every decision of the bot's hourly scoring, so its biggest row was `selected`: the markets it chose TO quote. And `payout floor` read as Kalshi's old $1 minimum, which ended 00:00 ET 1/01; those rows are the bot's own bars for a market it does not hold yet.

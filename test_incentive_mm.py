@@ -42594,7 +42594,7 @@ class TestGraduateAutoFamilies(unittest.TestCase):
         self.assertEqual(arch.size_mult, imm.SHIPPING_SIZE_MULT * imm.SHIPPING_SIZE_STEP)
         for s in ("KXHORMUZPEAK", "KXNYCASKRENT"):
             # the graduates' 3 an event; KXHORMUZPEAK the shipping family's 5
-            # (Jack 2026-10-31: "Raise to 5")
+            # (Jack 2026-10-31: "Raise to 5"); only the weekly has its own 8
             n = 5 if s in imm.SHIPPING_EVENT_TOP_N_SERIES else 3
             imm.SERIES_OVERRIDES.pop(s, None)
             self.assertEqual(imm.event_top_n_for(s), n, s)          # before inheriting
