@@ -3462,10 +3462,11 @@ def earnings(days: int) -> None:
 
 
 # with the ski pass's 4, under the exchange's limit per address (25/s); a pass over
-# poll_s times this many books come from REST while the stream is down (400; more make that pass longer).
-# Jack 2027-01-01, of "raising its pace from 15 to 20 requests a second": "do it". The page and
-# the matching passes (2 each) never run beside the ski pass
-FAIR_TEST_RPS = 20
+# poll_s times this many books come from REST while the stream is down (300; more make that pass longer).
+# 20 was live for three minutes on 2027-01-01 (Jack, of "raising its pace from 15 to 20 requests a
+# second": "do it"): the first ranking's book reads drew a 429 on three passes in a row, 18:08:09 to
+# 18:08:49Z, one short of max_errors, which cancels every order. 15 had drawn none all that day
+FAIR_TEST_RPS = 15
 
 
 def normal_priority() -> str:
