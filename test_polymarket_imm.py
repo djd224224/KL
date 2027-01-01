@@ -388,6 +388,35 @@ class TestOrders(unittest.TestCase):
         self.assertEqual(len(cancel), 1)
         self.assertEqual(len(place), 1)
 
+    def test_an_old_order_the_pass_has_no_room_for_stays_up(self):
+        live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0), pm.LiveOrder("b", "m", "ask", 43 * C, 50.0, 1000.0)]
+        want = [pm.Quote("bid", 40 * C, 50.0), pm.Quote("ask", 43 * C, 50.0)]
+        old = 1000.0 + 880
+        for renew, gone in ((None, ["a", "b"]), ({"a", "b"}, ["a", "b"]), ({"b"}, ["b"]), (set(), [])):
+            cancel, place = pm.diff_orders(want, live, old, 900.0, 10.0, renew)
+            self.assertEqual(([o.order_id for o in cancel], len(place)), (gone, len(gone)), renew)
+
+    def test_an_old_order_at_an_unwanted_price_or_size_goes_whatever_the_room(self):
+        live = [pm.LiveOrder("a", "m", "bid", 40 * C, 50.0, 1000.0), pm.LiveOrder("b", "m", "ask", 43 * C, 50.0, 1000.0)]
+        want = [pm.Quote("bid", 40 * C, 25.0), pm.Quote("ask", 42 * C, 50.0)]
+        cancel, place = pm.diff_orders(want, live, 1000.0 + 880, 900.0, 10.0, set())
+        self.assertEqual(([o.order_id for o in cancel], place), (["a", "b"], want))
+
+    def test_the_orders_nearest_their_end_are_renewed_first(self):
+        live = [pm.LiveOrder(f"o{i}", "m", "bid", 40 * C, 50.0, 1000.0 + i, life=0.6) for i in range(5)]
+        live.append(pm.LiveOrder("young", "m", "bid", 40 * C, 50.0, 1600.0, life=0.6))
+        now = 1000.0 + 600                                                   # 0.6 of its time is 516 s
+        self.assertEqual(pm.renew_first(live, now, 900.0, 10.0, 2), {"o0", "o1"})
+        self.assertEqual(pm.renew_first(live, now, 900.0, 10.0, 60), {f"o{i}" for i in range(5)})
+        self.assertEqual(pm.renew_first(live, now, 900.0, 10.0, 0), set())
+
+    def test_a_buffer_the_pass_has_no_room_for_stays_up(self):
+        wall = pm.LiveOrder("w", "m", "bid", 1 * C, 8000.0, 1000.0)
+        want = [pm.Quote("bid", 1 * C, 8000.0)]
+        for renew, gone in ((None, 1), ({"w"}, 1), (set(), 0)):
+            cancel, place = pm.diff_buffers(want, [wall], 1000.0 + 880, 900.0, 10.0, renew)
+            self.assertEqual((len(cancel), len(place)), (gone, gone), renew)
+
     def test_intents(self):
         self.assertEqual(pm.order_intent("bid", 0, 50), "ORDER_INTENT_BUY_LONG")
         self.assertEqual(pm.order_intent("bid", -50, 50), "ORDER_INTENT_SELL_SHORT")
@@ -990,6 +1019,26 @@ class TestFairRun(unittest.TestCase):
                 mock.patch.object(bot.fairs, "lately", return_value=pf.Fair(0.4, 0.03, "twin", "e", 0.0)):
             bot.book_fill(dem, "bid", 5.0, 40 * C, "test 2")      # the trade made Kalshi's book too thin a moment ago
         self.assertEqual([(r["fair"], r["fair_from"]) for r in self.rows(bot, "fills") if r["slug"] == dem][1:], [(0.4, "twin")])
+
+    def test_a_yield_rests_fifty_a_side_day_and_night(self):
+        y10, dem = "tenyc-10yr-day-01-09-2099-gte5pt00", "ussewc-mn-2099-11-02-dem"
+        bot = self.own_bot([y10, dem], self.night_bot, sizes={"us_data": 100.0, "election": 100.0}, edge_max=0.10)
+        self.followed(bot, dem)
+        p = 0.43
+        bot.fairs.yields = mock.Mock(price=lambda slug, now, steady=False: (p, now.timestamp(), ""))
+        rests = lambda: {(o.side, o.price, o.remaining) for o in bot.orders.values() if o.slug == y10}  # noqa: E731
+        bot.cycle()
+        self.assertEqual((bot.selected[y10].times, rests()), (1, {("bid", 40 * C, 50.0), ("ask", 43 * C, 50.0)}))
+        self.assertEqual(tuple(bot._market_status(y10, 0)[k] for k in ("fair", "source", "family")), (0.43, "yield", "yields"))
+        for p, want in ((0.47, {("bid", 40 * C, 50.0)}), (0.55, set()), (0.34, {("ask", 42 * C, 50.0)})):         # the book: 40 / 42
+            bot.cycle()
+            self.assertEqual(rests(), want, p)
+
+    def test_the_switches_of_the_fairs(self):
+        c = cfg(status_root=tempfile.mkdtemp(), name="fair-test", fair_gate=True)
+        fairs = pm.PolymarketIMM(c, live=False, client=_Exchange([DEM], None)).fairs
+        for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt")):
+            self.assertEqual(getattr(fairs, part + "_off_file"), os.path.join(c.status_root, c.name, name))
 
     def test_who_runs_in_2028_rests_only_an_ask(self):
         run, by = "cranc-uspres28-12-31-2098-marrub", "cranc-uspres28-marrub-2099-03-31"

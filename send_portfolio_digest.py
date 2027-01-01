@@ -93,6 +93,14 @@ run-logs\portfolio-digest\day_by_bot.json (since 2026-10-30) for the IMM
 dashboard's Health tab, which reads the account live the same way
 (build_portfolio from this morning's snapshot, day_split, account_summary).
 
+ACCOUNT B (Jack 2027-01-01: "Build both"; the IMM is moving from account A to
+account B). Everything above is account A and keeps its meaning. Account B is
+read with its own key and the same code (build_portfolio, day_split); its
+mornings are portfolio_daily\account_b_snapshot_YYYY-MM-DD.json and
+account_b_history.csv. The email opens with A, B and both together, and B's day
+split between its IMM and Jack's hand positions. If B cannot be read the email
+says so and A's part goes out. IMM_REPORT_B=0 = the email as it was.
+
 Idempotent via a sent-marker in run-logs\portfolio-digest\. Same
 Modern-Standby retry loops as send_daily_digest.py (task can fire mid-sleep
 with the radio off). Credentials: ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD
@@ -1108,15 +1116,17 @@ def write_history(rows):
 # Portfolio build
 # ----------------------------------------------------------------------------
 
-def build_portfolio(now_utc: datetime, prior_before: str = None, with_unpaid: bool = True):
+def build_portfolio(now_utc: datetime, prior_before: str = None, with_unpaid: bool = True,
+                    client=None, load_prior=None):
     """Returns a dict with everything the email needs (and the snapshot).
     The day runs from the newest snapshot dated before prior_before (default
     today: the email's 7am yesterday -> 7am today). The IMM dashboard's live
     read passes tomorrow, so its day starts at this morning's snapshot, and
     with_unpaid=False: the unpaid-rewards estimate scans the day's cycle logs
-    (~6 minutes on 10/29)."""
+    (~6 minutes on 10/29). client / load_prior: another account's signed
+    client and its own prior snapshot (account_b); default account A's."""
     today_str = str(now_utc.astimezone(ET).date())
-    client = build_client()
+    client = build_client() if client is None else client
 
     bal = client.get_balance()
     cash = _f(bal.get("balance_dollars"))
@@ -1126,7 +1136,7 @@ def build_portfolio(now_utc: datetime, prior_before: str = None, with_unpaid: bo
     log(f"collateral Kalshi has returned on open positions: ${collat:,.2f}")
     cutoff = now_utc - timedelta(hours=LOOKBACK_H)
     settlements = fetch_recent_settlements(client, cutoff)
-    prior = load_prior_snapshot(prior_before or today_str)
+    prior = (load_prior or load_prior_snapshot)(prior_before or today_str)
     prior_events = dict((prior or {}).get("events") or {})
     prior_marks = dict((prior or {}).get("marks") or {})
 
@@ -3700,8 +3710,340 @@ def full_attachment(today: str, page: str, chart_png=None):
             f'<title>Kalshi portfolio {today} (full)</title></head><body>{page}</body></html>')
 
 
+# ----------------------------------------------------------------------------
+# Account B (Jack 2027-01-01: "Build both": "Two-account reporting")
+# ----------------------------------------------------------------------------
+# The IMM is moving from account A to account B (Jack's personal account, which
+# also holds hand positions). B is read by the very code that reads A, signed by
+# B's key, and keeps its own mornings under names no reader of A's files matches.
+# Nothing here may hold or change A's part of the email.
+B_BOT, B_HAND = "IMM bot", "Hand positions"
+B_HISTORY_EXTRA = ["total_profit", "day", "day_bot", "day_hand", "day_rewards",
+                   "bot_positions", "hand_positions"]
+
+
+def b_snapshot_path(d) -> str:
+    return os.path.join(DATA_DIR, f"account_b_snapshot_{d}.json")
+
+
+def b_history_path() -> str:
+    return os.path.join(DATA_DIR, "account_b_history.csv")
+
+
+def load_prior_b(today_str: str, now_utc: datetime = None):
+    """B's newest snapshot dated before today, or None (B's day then starts
+    tomorrow). One older than LOOKBACK_H is no start either: the settlements are
+    read only that far back, and a payout missed would read as a reward."""
+    best = None
+    for p in glob.glob(os.path.join(DATA_DIR, "account_b_snapshot_*.json")):
+        m = re.search(r"account_b_snapshot_(\d{4}-\d{2}-\d{2})\.json$", p)
+        if m and m.group(1) < today_str and (best is None or m.group(1) > best[0]):
+            best = (m.group(1), p)
+    if not best:
+        return None
+    try:
+        with open(best[1], encoding="utf-8") as f:
+            snap = json.load(f)
+    except (OSError, ValueError) as e:
+        log(f"! account B: prior snapshot {best[1]} unreadable: {e}")
+        return None
+    at = _utc_ts(snap.get("created_utc"))
+    now = (now_utc or datetime.now(timezone.utc)).timestamp()
+    if at is None or now - at > LOOKBACK_H * 3600:
+        log(f"! account B: the prior snapshot ({best[0]}) is too old to start the day from")
+        return None
+    return snap
+
+
+def pending_out(client) -> float:
+    """$ withdrawn whose record still reads "pending". The cash leaves at the
+    request and fetch_transfers counts it only once applied, so until then it is
+    in neither account: both_accounts counts it, or money on its way from one
+    account to the other would read as a loss."""
+    resp = client.get("/portfolio/withdrawals", params={"limit": 200})
+    items = next((v for v in resp.values() if isinstance(v, list)), [])
+    return round(sum(_f(w.get("amount_cents")) for w in items
+                     if str(w.get("status") or "").lower() == "pending") / 100.0, 2)
+
+
+def b_bot_book(status_dir: str, t0: datetime, t1: datetime):
+    """(contracts per ticker, tickers) of B's own bot: the book in its state
+    file, and every market it filled in from t0 to t1."""
+    with open(os.path.join(status_dir, "imm_state.json"), encoding="utf-8") as f:
+        own = {t: _f(q) for t, q in (json.load(f).get("own_pos") or {}).items() if abs(_f(q)) > 1e-9}
+    tickers, day = set(own), t0.date()
+    while day <= t1.date():                       # the sinks are one file per UTC day
+        try:
+            with open(os.path.join(status_dir, f"fills_{day}.jsonl"), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:            # the line being written
+                        continue
+                    if r.get("ticker") and _f(r.get("ts")) > t0.timestamp():
+                        tickers.add(r["ticker"])
+        except FileNotFoundError:
+            pass
+        day += timedelta(days=1)
+    return own, tickers
+
+
+def b_positions(pf, own) -> dict:
+    """{"bot" / "hand": [markets, $]}: B's open positions at last trade, the bot's
+    contracts apart from the rest. In a market both hold, the bot's share is its
+    own contracts and the rest is by hand."""
+    out = {"bot": [0, 0.0], "hand": [0, 0.0]}
+    for legs in (pf["snapshot"].get("tickers") or {}).values():
+        for t, r in legs.items():
+            pos, cost = _f(r["pos"]), _f(r["cost"])
+            px = r["last"] if r.get("last") is not None else r.get("mark")
+            total, mine = side_value(pos, px, cost), own.get(t, 0.0)
+            bot = side_value(mine, px, cost * abs(mine / pos)) if mine and pos else 0.0
+            for k, q, v in (("bot", mine, bot), ("hand", pos - mine, total - bot)):
+                if abs(q) > 1e-9:
+                    out[k] = [out[k][0] + 1, round(out[k][1] + v, 2)]
+    return out
+
+
+def b_bot_line(status_dir: str) -> str:
+    """B's bot in a line, from its own status file ("" when unreadable)."""
+    try:
+        with open(os.path.join(status_dir, "status_incentive_mm.json"), encoding="utf-8") as f:
+            s = json.load(f)
+        at = datetime.fromisoformat(str(s["updated_at"]).replace("Z", "+00:00"))
+        return (f"{s.get('mode') or '?'}, last cycle {at.astimezone(ET):%m/%d %H:%M} ET: "
+                f"{s.get('markets_line') or 'nothing quoted'}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
+def account_b(now_utc: datetime, today_str: str):
+    """Account B's morning, or None with one account to report (IMM_REPORT_B=0, or
+    its bot has never saved a state): {"pf", "split", "pos", "day", "bot",
+    "in_transit"}, or {"error": why}. Never raises."""
+    try:
+        import imm_two_accounts as two
+        if "b" not in two.accounts(a_dir=IMM_STATUS_DIR):
+            return None
+        folder = two.sibling_dir(IMM_STATUS_DIR)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    try:
+        log("account B: reading")
+        client = two.reads_as("b").signed_client()
+        pf = build_portfolio(now_utc, with_unpaid=False, client=client,
+                             load_prior=lambda d: load_prior_b(d, now_utc))
+    except Exception as e:
+        log(f"! account B not read: {e!r}")
+        return {"error": f"{type(e).__name__}: {e}"}
+    out = {"pf": pf, "split": None, "pos": None, "day": None, "bot": b_bot_line(folder),
+           "in_transit": None}
+    events, prior = None, pf["prior"] or {}
+    try:
+        since = _utc_ts(prior.get("created_utc"))
+        t0 = (now_utc - timedelta(hours=24) if since is None
+              else datetime.fromtimestamp(since, timezone.utc))
+        own, traded = b_bot_book(folder, t0, now_utc)
+        pf["snapshot"]["bot_tickers"] = sorted(traded)
+        out["pos"] = b_positions(pf, own)
+        # what the bot held yesterday too: a market settled since is in neither
+        events = {pf["ev_map"].get(t) or event_from_ticker(t)
+                  for t in traded | set(prior.get("bot_tickers") or [])}
+    except Exception as e:
+        log(f"! account B: its bot's book not read, no bot / hand split: {e!r}")
+    try:
+        out["split"] = day_split(pf, events)
+        out["day"] = b_day(out["split"])
+    except Exception as e:
+        log(f"! account B: {e!r}")
+        return {"error": f"{type(e).__name__}: {e}"}
+    try:
+        out["in_transit"] = {"a": pending_out(build_client()), "b": pending_out(client)}
+        pf["snapshot"]["in_transit"] = out["in_transit"]
+    except Exception as e:
+        log(f"! withdrawals on their way out not read: {e!r}")
+    log(f"account B: read, value ${pf['account_value']:,.2f}")
+    return out
+
+
+def b_day(split):
+    """B's day, {"total", "bot", "bot_parts", "hand", "rewards", "resid"}: the bot
+    is its events' trading and the reward credits, by hand is every other event
+    (perpetuals and subaccounts too). bot and hand are None when the bot's book
+    or the day's replay did not read; None on B's first morning."""
+    if split["d_day"] is None:
+        return None
+    by = {b: (tot, ps) for b, tot, ps in split["by_bot"] or []}
+    return {"total": split["d_day"],
+            "bot": by["IMM"][0] if by else None,
+            "bot_parts": by["IMM"][1] if by else None,
+            "rewards": split["rewards"],
+            "hand": round(sum(v[0] for k, v in by.items() if k != "IMM"), 2) if by else None,
+            "resid": split["pricing"]}
+
+
+def save_b(b, today_str: str) -> None:
+    """Keep B's morning (real runs only): tomorrow's start, and its history."""
+    pf, day, pos = b["pf"], b["day"] or {}, b["pos"] or {}
+    os.makedirs(DATA_DIR, exist_ok=True)
+    row = upsert_history([], today_str, pf["cash"], pf["positions_value"], pf["equity"],
+                         pf["kalshi_positions_value"], pf.get("perps_equity"), None,
+                         pf.get("subs_equity"), pf.get("deposited"), pf.get("withdrawn"),
+                         pf.get("collateral_returned"))[0]
+    row.update(total_profit=pf.get("total_profit"), day=day.get("total"), day_bot=day.get("bot"),
+               day_hand=day.get("hand"), day_rewards=day.get("rewards"),
+               bot_positions=(pos.get("bot") or [None, None])[1],
+               hand_positions=(pos.get("hand") or [None, None])[1])
+    path, rows = b_history_path(), []
+    if os.path.exists(path):
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if r.get("date") and r["date"] != today_str]
+    rows = sorted(rows + [row], key=lambda r: r["date"])
+    with open(path + ".tmp", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=HISTORY_COLS + B_HISTORY_EXTRA, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    with open(b_snapshot_path(today_str) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(pf["snapshot"], f, indent=1)
+    os.replace(path + ".tmp", path)
+    os.replace(b_snapshot_path(today_str) + ".tmp", b_snapshot_path(today_str))
+
+
+def both_accounts(pf, split, b) -> dict:
+    """A and B added up: {"value", "cash", "positions", "profit", "day", "why",
+    "notes"}. Each account's P&L leaves out its own deposits and withdrawals, so
+    money moved from one to the other cancels; while it is on its way
+    (pending_out) it is added back here. day None = why says so."""
+    pb, sb = b["pf"], b["split"]
+
+    def plus(x, y):
+        return None if x is None or y is None else round(x + y, 2)
+
+    now = b["in_transit"]
+    was = (pb["prior"] or {}).get("in_transit")
+    transit = None if now is None else round(now["a"] + now["b"], 2)
+    out = {"value": plus(pf.get("account_value"), pb["account_value"]),
+           "cash": plus(pf["cash"], pb["cash"]),
+           "positions": plus(pf["kalshi_positions_value"], pb["kalshi_positions_value"]),
+           "profit": plus(plus(pf.get("total_profit"), pb["total_profit"]), transit or 0.0),
+           "day": None, "why": "", "notes": []}
+    if transit:
+        who = " and ".join(f"{n} ${now[k]:,.2f}" for k, n in (("a", "A"), ("b", "B")) if now[k])
+        out["notes"].append(f"withdrawn and still pending, in neither account's value: {who}; "
+                            "both accounts' profit and day count it")
+    if now is None:
+        out["notes"].append("pending withdrawals did not load: money on its way between the "
+                            "accounts would show as a loss")
+    d_a, d_b = (pf["prior"] or {}).get("date"), (pb["prior"] or {}).get("date")
+    if d_b is None:
+        out["why"] = "from tomorrow"
+    elif split["d_day"] is None or d_a != d_b:
+        out["why"] = "n/a"
+        out["notes"].append(f"no day for both: account A's runs from {d_a or 'today'}, "
+                            f"account B's from {d_b}")
+    else:
+        moved = 0.0 if transit is None or was is None else transit - _f(was["a"]) - _f(was["b"])
+        out["day"] = round(split["d_day"] + sb["d_day"] + moved, 2)
+        unread = [n for n, s in (("A", split), ("B", sb)) if s["transfers"] is None]
+        if unread:
+            out["notes"].append(f"{' and '.join(unread)}'s deposits and withdrawals did not load: "
+                                "money moved between the accounts would show as profit or loss")
+    return out
+
+
+def b_rows(pf, split, b):
+    """The top table: [(name, value, cash, positions, day, profit)], a day as
+    its words where there is no number."""
+    pb, both = b["pf"], both_accounts(pf, split, b)
+    return ([("Account A", pf.get("account_value"), pf["cash"], pf["kalshi_positions_value"],
+              "from tomorrow" if split["d_day"] is None else split["d_day"], pf.get("total_profit")),
+             ("Account B", pb["account_value"], pb["cash"], pb["kalshi_positions_value"],
+              "from tomorrow" if b["split"]["d_day"] is None else b["split"]["d_day"],
+              pb["total_profit"]),
+             ("Both", both["value"], both["cash"], both["positions"],
+              both["why"] if both["day"] is None else both["day"], both["profit"])],
+            both["notes"])
+
+
+def b_detail(b, show=lambda v: f"{v:+,.2f}") -> list:
+    """Account B's own lines, [(label, words)]: its bot, its bot's share of the
+    positions and the day, and the hand positions'. `show` prints a P&L."""
+    day, pos = b["day"], b["pos"]
+    bot, hand = [], []
+    if pos is not None:
+        for out, k in ((bot, "bot"), (hand, "hand")):
+            n, v = pos[k]
+            out.append(f"${v:,.2f} in {n} market{'' if n == 1 else 's'} at last trade")
+    if day is None:
+        out = "day from tomorrow: no earlier snapshot to start from"
+        bot.append(out)
+        hand.append(out)
+    elif day["bot"] is not None:
+        bot.append(f"day {show(day['bot'])} = "
+                   + ", ".join(f"{k} {show(v)}" for k, v in day["bot_parts"]))
+        hand.append(f"day {show(day['hand'])}"
+                    + (f" (and {show(day['resid'])} of Kalshi's valuation, nobody's)"
+                       if abs(day["resid"] or 0.0) >= 0.005 else ""))
+    rows = [(B_BOT, "; ".join(bot)), (B_HAND, "; ".join(hand))] if bot else [
+        (f"{B_BOT} / {B_HAND.lower()}", "not split today: the bot's own book did not load")]
+    if b["bot"]:
+        rows.append(("Bot now", b["bot"]))
+    return rows
+
+
+B_PROFIT_NOTE = "account B's total profit is all time: hand trading from before the IMM moved in too"
+
+
+def b_error_line(b) -> str:
+    return (f"Account B could not be read this morning ({str(b['error'])[:200]}). "
+            "Everything below is account A alone.")
+
+
+def b_text(pf, split, b) -> list:
+    if b.get("error"):
+        return [b_error_line(b)]
+    rows, notes = b_rows(pf, split, b)
+
+    def cell(v, signed=False):
+        return ("n/a" if v is None else v if isinstance(v, str) else
+                f"{v:+,.2f}" if signed else f"${v:,.2f}")
+
+    out = [f"{'':10s} {'VALUE':>14s} {'CASH':>14s} {'POSITIONS':>14s} {'DAY':>14s} {'TOTAL PROFIT':>14s}"]
+    out += [f"{n:10s} {cell(v):>14s} {cell(c):>14s} {cell(p):>14s} {cell(d, True):>14s} {cell(t, True):>14s}"
+            for n, v, c, p, d, t in rows]
+    out += [f"  Account B, {k}: {w}" for k, w in b_detail(b)]
+    return out + [f"  ({n})" for n in notes + [B_PROFIT_NOTE]]
+
+
+def b_html(pf, split, b) -> str:
+    if b.get("error"):
+        return (f'<div style="color:{C_NEG};font-weight:600;margin:6px 0">'
+                f'{_esc(b_error_line(b))}</div>')
+    rows, notes = b_rows(pf, split, b)
+
+    def cell(v, signed=False):
+        return (f'<td style="{TD}">' + ("n/a" if v is None else _esc(v) if isinstance(v, str) else
+                                        _pnl_span(v) if signed else f"${v:,.2f}") + "</td>")
+
+    h = ['<table style="border-collapse:collapse;font-size:14px;margin:8px 0 4px">'
+         '<tr style="background:#f0f0f0;font-weight:600">'
+         + "".join(f'<td style="{TDL if i == 0 else TD}">{c}</td>' for i, c in enumerate(
+             ("", "Account value", "Cash", "Open positions", "Day", "Total profit"))) + "</tr>"]
+    for n, v, c, p, d, t in rows:
+        h.append(f'<tr{" style=" + chr(34) + "font-weight:700" + chr(34) if n == "Both" else ""}>'
+                 f'<td style="{TDL}">{n}</td>{cell(v)}{cell(c)}{cell(p)}{cell(d, True)}{cell(t, True)}</tr>')
+    h.append("</table>")
+    h.append(f'<div style="color:{C_INK2};font-size:13px;margin-bottom:10px">'
+             + "<br>".join(f"<b>Account B, {_esc(k)}</b>: {w}" for k, w in b_detail(
+                 {**b, "bot": _esc(b["bot"])}, show=_pnl_span))
+             + f'<br><span style="color:{C_MUTED};font-size:12px">'
+             + "<br>".join(_esc(n[0].upper() + n[1:]) + "." for n in notes + [B_PROFIT_NOTE])
+             + "</span></div>")
+    return "".join(h)
+
+
 def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=None,
-                fold=(), over: bool = False, next7=None, paid=None):
+                fold=(), over: bool = False, next7=None, paid=None, acct_b=None):
     """(subject, text, html). `imm` is imm_section()'s result: the IMM bot's
     section goes after the movers table, and its PICK-OFF flag onto the
     subject; None leaves the email as it was before 2026-10-02. `advice` is
@@ -3710,7 +4052,9 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     the day-by-bot block under the day change; None leaves it out. `fold`:
     the FOLDS keys the html leaves to the attached digest (fit_email).
     `next7` is next7_block()'s: before the movers; None leaves it out. `paid`
-    is rewards_paid()'s, after it; None leaves it out."""
+    is rewards_paid()'s, after it; None leaves it out. `acct_b` is account_b()'s:
+    account B and both together, above account A's figures; None leaves the
+    email as it was with one account."""
     today = pf["today"]
     # The "Settled since yesterday, by series" table is gone (Jack
     # 2026-09-29: "remove 'Settled since yesterday, by series'"); settled
@@ -3826,8 +4170,18 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
         subject += imm["subject_flag"]
 
     # ---- plain text ---------------------------------------------------------
+    a_ = "Account A: " if acct_b else ""      # whose figures these are, once there are two
+    if acct_b:
+        try:
+            b_part = b_text(pf, split, acct_b), b_html(pf, split, acct_b)
+        except Exception as e:                    # B never holds account A's email
+            log(f"! account B's part not written: {e!r}")
+            acct_b = {"error": f"{type(e).__name__}: {e}"}
+            b_part = b_text(pf, split, acct_b), b_html(pf, split, acct_b)
     lines = [f"Kalshi portfolio — {today} (7am ET)", ""]
-    lines.append(f"Account value ${acct:,.2f}{after_txt}"
+    if acct_b:
+        lines += b_part[0] + [""]
+    lines.append(f"{a_ or 'Account '}value ${acct:,.2f}{after_txt}"
                  + ("" if app_value is None else
                     f"  ·  Kalshi app ${app_value:,.2f} (without the subaccounts)"))
     lines.append(f"  =  cash ${pf['cash']:,.2f}  +  open positions "
@@ -3836,7 +4190,7 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
                     f"  +  perpetuals ${perps_eq:,.2f}{perps_note}")
                  + ("" if subs_eq is None else
                     f"  +  {subs_label} ${subs_eq:,.2f}{subs_note}"))
-    lines.append(profit_txt)
+    lines.append(a_ + profit_txt)
     if profit_basis:
         lines.append(f"  =  {profit_basis}")
     if unpaid_note:
@@ -3930,8 +4284,10 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     h.append(f'<div style="font-size:17px;font-weight:600">Kalshi portfolio'
              f' <span style="color:#888;font-weight:400">— {today} (7am ET)</span></div>')
     h.append(fold_note(fold, over))
+    if acct_b:
+        h.append(b_part[1])
     h.append(f'<div style="font-size:22px;font-weight:700;margin:8px 0 2px">'
-             f'Account value ${acct:,.2f}'
+             f'{a_ or "Account "}value ${acct:,.2f}'
              + ("" if unpaid_total is None else
                 f' <span style="font-size:15px;font-weight:600;color:{C_INK2}">'
                 f'(est. ${acct + unpaid_total:,.2f} after rewards are paid out)</span>')
@@ -3946,7 +4302,8 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
     else:
         p_col = C_POS if profit > 0.005 else (C_NEG if profit < -0.005 else C_INK)
         h.append(f'<div style="font-size:22px;font-weight:700;margin:0 0 4px">'
-                 f'Total profit <span style="color:{p_col}">{_signed_usd(profit)}</span>'
+                 f'{a_}{"total" if acct_b else "Total"} profit '
+                 f'<span style="color:{p_col}">{_signed_usd(profit)}</span>'
                  + ("" if unpaid_total is None else
                     f' <span style="font-size:15px;font-weight:600;color:{C_INK2}">'
                     f'(est. {_signed_usd(profit + unpaid_total)} after rewards are '
@@ -4246,6 +4603,15 @@ def main(argv=None) -> int:
         write_history(history_preview)
         log(f"snapshot + history written for {today_str}")
 
+    # account B, once A's morning is safe: it can neither hold nor change it
+    b = account_b(now_utc, today_str)
+    if b and not b.get("error") and not (args.test or args.dry_run):
+        try:
+            save_b(b, today_str)
+            log(f"account B: snapshot + history written for {today_str}")
+        except Exception as e:                    # never holds the email
+            log(f"! account B: morning not kept, its day starts a day later: {e!r}")
+
     chart_png = os.path.join(LOG_DIR, f"chart_{today_str}.png")
     chart_ok = render_chart(history_preview, pf.get("transfers"), chart_png,
                             today_str, pf.get("total_profit"))
@@ -4311,7 +4677,8 @@ def main(argv=None) -> int:
 
     subject, text, html, full = fit_email(pf, history_preview, chart_ok, imm, advice=advice,
                                           imm_events=imm_events, next7=next7,
-                                          paid=rewards_paid() if PAID_ENABLED else None)
+                                          paid=rewards_paid() if PAID_ENABLED else None,
+                                          acct_b=b)
     if not (args.test or args.dry_run):
         try:        # the IMM dashboard's account card shows each morning's day
             record_day_by_bot(today_str, account_summary(pf, day_split(pf, imm_events)))

@@ -26,6 +26,8 @@ The runs so far:
 | `polymarket_fair.py` | The fair test's values: ski snowfall from `resort_snow_fair.py`, and Kalshi's middle where Kalshi lists the same question. |
 | `polymarket_own.py` | Which kinds are quoted on Polymarket's own price, when they are out, and that price. |
 | `polymarket_noaa.py` | Values for the daily weather Kalshi lists no same bet on (Des Moines, gusts, snow), from NOAA's hourly forecast. |
+| `polymarket_yields.py` | Values for Treasury yields, from the live yield the Kalshi bot writes down. |
+| `polymarket_homes.py` | The check on home values: the Kalshi bot's Zillow model, 15c either way. |
 | `polymarket_match.py` | Finds new events by itself: which Polymarket reward markets ask a question Kalshi lists too. |
 | `polymarket_board.py` | For the page: the reward markets the bot does not quote and why, the new ones and the coming ones. Places nothing. |
 | `polymarket_risk.py` | Kalshi's risk controls for the fair test: what a fill, a sweep, the tape or a loss stops, and for how long. |
@@ -35,7 +37,7 @@ The runs so far:
 | `polymarket_daily.py` | One email a day at 7:15am ET on how the live bot did yesterday. |
 | `polymarket_review.py` | For that email: why the day went as it did and what to do about it, by rule and by a Claude run that can only read. |
 | `polymarket_imm_eval.py` | Scores a run by program. `--fair-test [--live]` prints the test's days against its pass bar. |
-| `test_polymarket_{imm,fair,own,noaa,match,board,risk,live,feed,watch,daily,review,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
+| `test_polymarket_{imm,fair,own,noaa,yields,homes,match,board,risk,live,feed,watch,daily,review,imm_eval}.py` | `python -m unittest <name>`. `live` runs the whole bot against a made-up exchange: fills, restarts, lost orders, refusals, every stop. |
 | `run_polymarket_imm.ps1` | October's restart-forever launcher (`-Live` for real orders). Not registered as a task. |
 | `register_polymarket_fair_test.ps1` | Task "KL polymarket fair test", at logon plus a 15-minute watchdog. `-Live` = real orders, plus task "KL polymarket watch". |
 | `restart_polymarket.ps1` | One restart of the live bot with its orders left resting. Says how long nobody watched them. |
@@ -215,6 +217,23 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
   - *Its limits:* 100 a side, no overnight size-up (coins trade all night), one dollar cap for all coins of a week (`coin` in `group_caps`), because they move together, and the cap of every event.
   - *What to expect* (a replay of Polymarket's own trades over three weeks, 2026-12-11 to 12-31, with these rules and limits, without Solana's ranges): trading about even. At settlement it made $31 in all where any trade at our price fills us and lost $80 where only a trade past it does; 30 minutes after each fill, +$59 and +$17. The worst day was -$100 and -$151. The reward is the gain, and it is small: under $5 a day, modelled. The trades are public: https://www.polymarketexchange.com/time-and-sales.html, a file a day, without the side.
   - **To turn it off:** an empty file `crypto_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
+- **Treasury yields** (Jack 2027-01-01: "Do both Zillow and treasury"; `polymarket_yields.py`): does the 2-, 5-, 10- or 30-year yield reach a level in a month or a year (`tenyc-10yr-hi-mth-01-2027-gte5pt30`, `-lw-` for a low), and is it at or over one on a Friday (`-day-`). Settled on Treasury's own curve, read off the market at 3:30 PM ET every business day.
+  - *The fair:* the chance that a random walk from the live yield gets there, with as many looks as there are 3:30s to come. The yield is the one the Kalshi bot reads and writes down once a minute (`treasury_yield_state.json`), and so is its size of a normal day, without that bot's widening. The Kalshi bot's own fair is a simulation in a library this bot does not load; the formula is within 3c of a simulated walk, and up to 5c low in a month's last three days near the strike.
+  - *Kalshi's ladder:* it has the same monthly question at some of the strikes, in books too wide for a fair. A bid here never goes over what Kalshi sells the same or an easier strike for, nor an ask under what it buys the same or a harder one for (every 5 minutes, 10+ contracts there).
+  - *No quote, as on Kalshi:* without a yield of the last 3 minutes; 8:25 to 8:45 and 9:55 to 10:10 ET, when data comes out; for 10 minutes after a fast move; within 2 hundredths of a percent of the strike (a Friday's only in its last week) or past it, also where the day's 3:30 reading was; under 3c or over 97c; and, while Treasuries are shut, when the S&P's all-night price moved or nobody watches it. Out for good from midnight ET of the last day. Kalshi's Thursday closure does not matter to them.
+  - *Its limits:* 4c band, only the better side to 10c; 50 a side, no overnight size-up, 61 minutes out on the side of a fill, one dollar cap for all yields together (`release`), because they move together.
+  - *Tested*, this code on Polymarket's own trades of 2026-12-17 to 12-31 in December's 5-, 10- and 30-year markets, 50 a trade, held to the end (after a day in brackets):
+
+    | Rule | Result |
+    |---|---|
+    | every trade it has a fair for (464) | -$75 (+$34) |
+    | both sides within 3c, the better one to 10c | +$301 (-$46) |
+    | **4c, as built (251 trades)** | **+$452 (+$101)** |
+    | 5c | +$376 (+$103) |
+    | 7c | +$79 (+$102) |
+
+    Three days made all of it, and within an hour or six of the trade it was $7 to $20 down, so it is a look and no proof. The risk is a jump late in a month: on 12/31 yields rose 12 to 17 hundredths and strikes went from a few cents to 97. Nothing is quoted that day, but what was bought before rides it.
+  - **To turn it off:** an empty file `treasury_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
 - Data releases stand aside from midnight ET of their day, and Kalshi's Thursday closure drops the twins.
 - A ranking picks for half an hour, so a fair that is missing for a moment does not cost a market its place: where Kalshi's book is too wide or thin, its price just jumped, or it is closed for the week, the ranking goes by the last fair, up to 30 minutes old (`FairBook.lately`; the two hours of the closure not counted). Nothing is quoted until the fair is back.
 
@@ -225,7 +244,15 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 | Ship traffic (`stsc-`) | the last two days of its period (UTC), as Jack ruled for Kalshi's strait markets on 2026-11-08; the markets without a week keep a date of their own on Kalshi and get the same two days here |
 | Central banks and the Fed's rate without a match on Kalshi (`rdc-`, `cbpac-`, `rvcus-`, `rvcusd-`) | from the day before a decision; the days come from the reward list's own names, and a bank without a known day is not quoted |
 | Elections without a match on Kalshi | from 6 days before the vote; running mates always |
+| Home values by city (`hpizlw-`), within 15c of a model | from the 5th of the month Zillow's file is due in (below) |
 | U.S. births (`gfrc-`), hottest years (`trc-`), union members (`unmbc-`), a state ban on vaccine mandates (`lawec-anyst-vaxmandban-`) | from 1 April after its year; from 1 December of its year; 15 January to 1 March; on its date |
+
+**Home values** (Jack 2027-01-01: "Do both Zillow and treasury"; `polymarket_homes.py`): whether Zillow's index for a city and month is over a price, in eight places.
+- *The price* is Polymarket's own, as for the rest of this part. The Kalshi bot's model only holds it back: no bid more than 15c over the model and no ask more than 15c under it, the distance that bot allows on its own books. It is no fair: over 167 settled Kalshi markets the book knew more than the model.
+- *The model* needs Zillow's last file. The Kalshi bot looks for a new one every minute (`home_value_fair.json`); once there is one, a child process (`polymarket_fair.py homes`) reads the eight rows, in a minute or two, into `homes.json` in the run's `fair\` folder. No quote for an hour after a new file, before it is read, for another month than it is about, or when that bot has not looked for 30 minutes.
+- *Out from the 5th* of the month the file is due in, until the next month is listed. The file comes around the 16th, but Zillow's market report prints nearly the same numbers about ten days earlier: on the 5th to the 8th in the last six months of 2026, within 0.6% of the file. Whoever reads it trades against a resting quote.
+- No release of Zillow's has been seen on Polymarket yet, so how its books behave around one is not measured.
+- **To turn it off:** an empty file `zillow_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
 
 **A kind that fails a test is quoted all the same where Kalshi's bot quotes it** (Jack 2026-12-31: "Quote families if it's quoted on kalshi eg rotten tomatoes"; `_KALSHI` in `polymarket_own.py` names Kalshi's series for each), in that bot's hours and with its holds:
 
@@ -278,7 +305,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 - To keep one event out: the start its slugs share, in `market_stop.json` in the same folder (`{"tickers": {"oscw-2027-03-14-actor": {"until": "2027-03-15T00:00:00Z", "why": "..."}}}`; without an `until` it does nothing).
 
 **What the fair does:**
-- While the book's middle sits within 4c (ski, NOAA) or 3c (twin, Polymarket's own) of the fair, both sides are quoted.
+- While the book's middle sits within 4c (ski, NOAA, yields) or 3c (twin, Polymarket's own) of the fair, both sides are quoted.
 - *Where the two disagree by more* (Jack 2026-12-31: "when price disagrees in general, still quote the more advantageous side on Polymarket"), only the side that trades at the better price rests: an ask where Polymarket is above the fair, a bid where it is below (`edge_max` in `Config.fair_test()`). It joins the best price like any other quote and has every limit, stop and hold the others have; overnight it keeps the day's size, for it is a bet one way. What fills is held until the two prices meet or the market settles. Two cases stay out: a gap over 10c, where one of the two is likelier wrong than cheap (Kalshi's bot leaves monthly rain out at the same gap), and a fair that is Polymarket's own slow price, which is no second opinion. **To turn it off:** an empty file `better_side_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
 - A bid never sits above the fair and an ask never below it, state winners excepted (1c past it, above), and a coin's stays 1c away. A side may step one tick back to respect that; further back, it is left out.
 - October's last-trade anchor is off: the fair is the better outside opinion.
@@ -308,7 +335,7 @@ A market never moves to another Kalshi market once taken. One that stops fitting
 | Order groups, event sweep breaker | 20 contracts or a whole order taken on one side of an event in a pass: that side of the event is out 10, then 30, then 60 minutes |
 | Correlated-group breaker | two events of one region, release or party swept the same way |
 | Candidate breaker, name unwind | a full lot on a person; net short past half the person cap = no more asks until flat |
-| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather, politics, new events and on Polymarket's own price; half size against a move |
+| Skew, pause after a fill, drift halving | half size after one lot, none after two; 61 minutes in weather, politics, new events, yields and on Polymarket's own price; half size against a move |
 | Tape burst, toxic fills, bait stop | 100+ contracts traded in an event in a pass; two markets picked off in an hour; an order bought out alone at a price only we held. At 5:30 PM ET Polymarket raises every market's traded count without a trade (149 false bursts on 12/31): a higher count with the same `lastTradeSetTime` is no trade |
 | Loss halts | the day's, and one per family |
 | Hand stops, news pauses, election week | Kalshi's own files are read, so a stop there stops the same market here; `market_stop.json` in the run folder adds to them |
@@ -333,6 +360,7 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 - **Our fills are the trades that carry our order ids.** The account also holds October's leftovers and Jack trades it by hand, so its cash and net positions are not the bot's to score: P&L starts at 0 and counts only the bot's own fills. A position that moved without a trade row stops new orders on that side at once; a gap still open after 10 minutes halts the market 4 hours and emails.
 - **More rests than the cash** (Jack 2026-12-29: "Like kalshi, can't I rest more size than the money i have"). Polymarket checks an order against the buying power market by market, so each market's quotes have to fit it on their own and all of them together need not. After a fill it cancels what the cash no longer covers; the bot reads the balance again right then, and a market that no longer fits it rests only what closes a position. What can be held is bounded by the cash in the account, all of it, October's part included.
 - **At most 60 orders go out in a pass** (`PLACES`), the best-ranked markets first; a full book takes several passes. Each order gets its own share of its 15 minutes, 60% to all of it (`RENEW_FROM`), so they are not renewed all at once.
+- **A pass renews only the old orders it can place again** (Jack 2027-01-01: "9,10,12,13"; 10 on that morning's list was the orders that ran out unrenewed). An order due for renewal used to be cancelled in the pass that found it, whether or not that pass still had room to place its successor. After one slow pass hundreds were due together: all were cancelled, 60 were placed, and the cancels made the next pass slow as well. On 1/01, 12:21-12:35Z, two thirds of the resting orders were gone; there were eight such stretches that morning and none on the two days before, when the book was half the size. Now a pass renews the 50 orders nearest their end (`PLACES` less one in `NEW_KEPT`, kept for a new price), and the others stay up at their price until a later pass. One that reaches its 15 minutes first runs out as before. An order at a price or a size that is no longer wanted is still cancelled at once. A log line says how many wait, once a minute at most. **To turn it off:** an empty file `renew_all_off.txt` in `run-logs\polymarket-imm\fair-test\`; it works at the next pass, no restart.
 - **Orders** are post-only with a 15-minute expiry, renewed before it. The fair test never falls back to orders without an expiry. Ten refusals in a row stop placing for 5 minutes.
 - **A restart keeps the orders** (Jack 2026-12-30: "Restarts should leave orders up to maximize quote time, like on kalshi"). `restart_polymarket.ps1` puts an empty file `RESTART` in the run folder. The bot ends after its next pass and leaves its orders; the new one takes them over from the exchange's own list, and quotes the same markets at its first pass (`resume.json`), before it ranks. A bot that was killed leaves them too, for up to their 15 minutes. If `resume.json` is older than that, or another version wrote it, the bot ranks first (about 100 seconds) with the orders resting. They are cancelled instead after a `HALT` file or a loss stop, or while an empty file `cancel_on_restart.txt` lies in `run-logs\polymarket-imm\fair-test\` (**the way to turn this off**). Before this, a restart had no orders out for about 2.5 minutes.
 - **Books come from Polymarket's stream.** The REST book is a public cache and can be 30 seconds old (`Cache-Control: max-age=30`, measured 2026-12-29); the stream is about 0.1 s behind. REST stands in when the stream is down or lacks a change we know of, and every re-rank checks one against the other. The stream is opened again only where REST shows a change it lacks, and never in a connection's first minute: a new one takes every book away for a while. A `NO_STREAM` file in the run folder, read at the start, goes back to REST alone.

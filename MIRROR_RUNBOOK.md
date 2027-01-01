@@ -90,8 +90,8 @@ says `b` and A has been restarted.
 8. **The reports read both** (`imm_two_accounts.py`; off = `IMM_REPORT_B=0`, and
    `RISK_DAEMON_B=0` for the risk daemon): the risk daemon judges each limit on A,
    on B and on both, and keeps the worst; the limits audit makes a second pass
-   over B (`incentive-mm-b\limits_audit`). The portfolio digest, the dashboard
-   and the morning review get B's part next. Both accounts stay in the reports
+   over B (`incentive-mm-b\limits_audit`). The portfolio digest, the dashboard's
+   Health tab and the morning review (section 6g) each have B's part. Both accounts stay in the reports
    until A's old positions settle.
 
 ## What has to be true before go-live (Jack's steps)

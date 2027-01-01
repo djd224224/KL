@@ -58,14 +58,12 @@ CATEGORIES = {"CUL": "Culture, other", "CLI": "Climate, other", "CRY": "Crypto, 
 # (polymarket_own._KALSHI) this is the rule for the rest
 _FAST = "its price moves by the second"
 _ONE = "one person, company or office decides it, and knows first"
-_FAIR = "Kalshi's bot quotes it only with a fair; there is none here"
 OUT = {"kpic": "guidance, spending, launches and private companies: off, as on Kalshi", "aaagaspc": "gas and diesel: off, as on Kalshi",
        **dict.fromkeys(("aimrc", "aimsclmad"), "AI rankings: off, as on Kalshi"),
        **dict.fromkeys(("pic", "bpchc"), "impeachment: off, as on Kalshi"),
        **dict.fromkeys(("cpc", "cpceth", "cpcsol", "cpcxrp", "cpagsp", "cpausp", "cpngf", "cpwtif", "pnwpc"), _FAST),
        **dict.fromkeys(("apdc", "opdc", "aimc", "prdc", "iarc", "nphc", "nocc", "pandc", "usgcc", "ipcc", "ccdoc", "alrdc",
                         "sbhscd", "sbhacd", "sbacd", "fcrcjb", "phc", "patc", "pintc", "tpoyc"), _ONE),
-       **dict.fromkeys(("tenyc", "twoyc", "fivyc", "thryc"), _FAIR),
        "tc": "no price source for that city", "windcli": "no price source for that airport",
        "raincli": "not a day's rain", "snowcli": "not a day's snow at an airport we model"}
 
@@ -252,7 +250,7 @@ def page(root: str, st: dict, picked: dict, now: float) -> dict:
         source = pf.covers(slug)
         if source and not m["why"]:
             return f"we have a price, but no quote worth {PAYS * 100:.0f}c a day fits it"
-        return {"ski": "snowfall model: ", "noaa": "forecast model: "}.get(source, "") + m["why"] or "no match on Kalshi"
+        return {"ski": "snowfall model: ", "noaa": "forecast model: ", "yield": "yield model: "}.get(source, "") + m["why"] or "no match on Kalshi"
     events: Dict[Tuple[str, str], dict] = {}
     for slug, m in markets.items():
         k = kind(slug, m["cat"])

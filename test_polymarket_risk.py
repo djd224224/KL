@@ -96,6 +96,13 @@ class TestSweeps(_Base):
         self.r.on_fill(boc, "bid", 2, 40 * C, False, T)
         self.assertEqual((self.out(boc, T + 3600), self.out(FED + "cut25", T + 3600)), ({"bid"}, set()))
 
+    def test_a_yield_pauses_after_any_fill(self):
+        high, more, low = "tenyc-10yr-hi-mth-01-2027-gte5pt30", "tenyc-10yr-hi-mth-01-2027-gte5pt40", "tenyc-10yr-lw-mth-01-2027-lte4pt70"
+        self.r.on_fill(high, "bid", 2, 40 * C, False, T)
+        self.assertEqual((self.out(high, T + 3600), self.out(high, T + 3661), self.out(more)), ({"bid"}, set(), set()))
+        self.r.on_fill(low, "bid", 48, 40 * C, True, T)
+        self.assertEqual((self.out(low, T + 1), self.out(more, T + 1)), ({"bid"}, set()))               # another event
+
     def test_small_partials_add_up_to_a_sweep(self):
         self.r.on_fill(CPI, "bid", 9, 40 * C, False, T)
         self.assertEqual(self.out(CPI), set())

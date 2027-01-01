@@ -14,6 +14,7 @@ from unittest import mock
 
 import polymarket_fair as pf
 import polymarket_imm as pm
+import test_polymarket_yields as ty
 from polymarket_us_client import PolymarketUSError
 
 MON = datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc)      # a Monday evening in New York
@@ -26,6 +27,7 @@ ANN, BO, CY = (f"oscw-2027-03-14-{x}" for x in "abc")
 GOALS, POINTS = "aachc-nhl-plrgoals40-2027-04-10-artpan", "aachc-nhl-plrpts100-2027-04-10-artpan"
 BTC, BTC_RANGE, SOL_RANGE = (f"cpc{x}-wk-2027-01-08-{y}" for x, y in (("-btc-above", "50000"), ("-btc-range", "50000"), ("sol-sol-range", "60")))
 OPENING, SEASON = "asscmlb-mlb-openingday-2027-08-31-mar31", "agpcmlb-mlb-seasongames-2027-12-31-gt1215"
+HIGH, LOW, FRIDAY, MIAMI = ty.HI, ty.LW, ty.DAY, "hpizlw-miamizhvi-dec-2027-01-16-gt475k"
 
 
 def pair(ticker="KXOSCARACTO-27-A", **kw):
@@ -136,6 +138,7 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual({pf.family(s) for s in (GOALS, POINTS, OPENING, SEASON)}, {"sports"})
         self.assertEqual([(pf.family(s), pf.size_kind(s)) for s in (BTC, BTC_RANGE, SOL_RANGE)], [("crypto", "crypto")] * 3)
         self.assertEqual({pf.family(s) for s in ("cbbc-duke-unc", "cpceth-eth-above-wk-2027-01-08-1500")}, {"other"})
+        self.assertEqual([(pf.covers(s), pf.family(s)) for s in (HIGH, LOW, FRIDAY, MIAMI)], [("yield", "yields")] * 3 + [("book", "homes")])
 
     def test_names(self):
         self.assertEqual(pf.norm_name("Donald J. Trump"), pf.norm_name("Donald Trump"))
@@ -162,6 +165,8 @@ class TestSlugs(unittest.TestCase):
         self.assertEqual([pf.size_kind(s) for s in some], [pf.size_kind("cbbc-duke-unc")] * 5)
         # the coins move together
         self.assertEqual([pf.groups(s, "$50,000 or above") for s in (BTC, BTC_RANGE, SOL_RANGE)], [["coin:2027-01-08"]] * 3)
+        # and so do all yields; one file has every city's home value
+        self.assertEqual([pf.groups(s, "5.30% or above") for s in (HIGH, LOW, FRIDAY, MIAMI)], [["release:yields"]] * 3 + [["release:zillow-2027-01-16"]])
         # a player's season is one bet, so is the end of baseball's lockout
         self.assertEqual([pf.groups(s, "Artemi Panarin") for s in (GOALS, POINTS)], [["person:artemi panarin"]] * 2)
         self.assertEqual([pf.groups(s, "April 1") for s in (OPENING, SEASON)], [["release:mlb-2027"]] * 2)
@@ -178,6 +183,8 @@ class TestSlugs(unittest.TestCase):
                                                     "pvwc-usp-tx-2028-11-07-dem", NYC)], [False, False, True, True, True, True])
         self.assertEqual([pf.event_of(s) for s in (BTC, BTC_RANGE, SOL_RANGE)], ["KXBTCD-27JAN0817", "KXBTC-27JAN0817", "KXSOLE-27JAN0817"])
         self.assertEqual([pf.exclusive(s) for s in (BTC, BTC_RANGE, "cpc-btc-range-wk-2027-01-08-above-69000")], [False, True, True])
+        self.assertEqual([(pf.event_of(s), pf.exclusive(s), pf.direction(s)) for s in (HIGH, LOW, FRIDAY)],
+                         [("tenyc-10yr-hi-mth-01-2027", False, 1), ("tenyc-10yr-lw-mth-01-2027", False, -1), ("tenyc-10yr-day-01-08-2027", False, 1)])
         self.assertEqual([pf.direction(s) for s in (SKI, "pvwc-usp-tx-2028-11-07-rep",
                                                     "ewc-usp-party-2028-11-07-dem")], [1, -1, 1])
 
@@ -1615,6 +1622,183 @@ class TestCoins(_Book):
         self.assertEqual(self.book.why(BTC, now), pf.STALE)
 
 
+class _BotFiles(_Book):
+    """A FairBook beside a folder of the Kalshi bot's files, at a time of our own."""
+    def setUp(self):
+        super().setUp()
+        self.bot, self.n, self.now = tempfile.mkdtemp(), 0, ty.TUE
+        self.no_yields, self.no_homes = (os.path.join(self.root, f) for f in ("treasury_off.txt", "zillow_off.txt"))
+        for p in (mock.patch.object(pf.mm, "kalshi_dir", return_value=self.bot), mock.patch.object(pf.time, "time", lambda: self.now.timestamp())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.spawn = self.book._spawn
+        self.book = self.new()
+
+    def new(self):
+        book = pf.FairBook(self.root, self.logs.append, kalshi=lambda path, params: {"markets": self.markets}, spawn=self.spawn,
+                           yields_off_file=self.no_yields, homes_off_file=self.no_homes)
+        book.refresh = lambda: None                             # no thread: refresh_limits is called by hand
+        return book
+
+    def write(self, where, name, obj):
+        self.n += 1
+        pf.write_json(os.path.join(where, name), obj)
+        os.utime(os.path.join(where, name), (self.n, self.n))
+
+    def later(self, **kw):
+        self.now += timedelta(**kw)
+        self.book.tick()
+
+
+class TestYields(_BotFiles):
+    def setUp(self):
+        super().setUp()
+        self.book.set_markets(dict.fromkeys((HIGH, LOW, FRIDAY), ""))
+
+    def says(self, **kw):
+        self.write(self.bot, pf.py.Yields.STATE, ty.state(self.now, **kw))
+        self.book.tick()
+
+    def see(self, slug=HIGH):
+        return self.book.get(slug, self.now), self.book.why(slug, self.now)
+
+    def test_a_fair_and_its_switch(self):
+        self.assertEqual(self.see(), (None, "no live yield from the Kalshi bot"))
+        self.says()
+        f, why = self.see()
+        self.assertEqual((f.source, f.band, f.event, f.ts, f.slack, why), ("yield", 0.04, "tenyc-10yr-hi-mth-01-2027", ty.TUE.timestamp(), 0.0, ""))
+        self.assertAlmostEqual(f.p, pf.py.chance(pf.py.bet(HIGH), 5.20, 5.2, ty.TUE))
+        self.assertAlmostEqual(self.new().get(HIGH, self.now).p, f.p)           # at the first pass after a restart
+        open(self.no_yields, "w").close()
+        self.assertEqual(self.new().why(HIGH, self.now), "Treasury yields are switched off")
+        changes = self.book.changes
+        self.book.tick()
+        self.assertEqual((self.see(), self.book.changes, self.logs), ((None, "Treasury yields are switched off"), changes + 1, ["Treasury yields are switched off"]))
+        os.remove(self.no_yields)
+        self.book.tick()
+        self.assertAlmostEqual(self.see()[0].p, f.p)
+
+    def test_its_clock(self):
+        self.says()
+        with mock.patch.object(pf, "kalshi_closed", return_value=True):         # Kalshi's books are not its fair
+            self.assertTrue(self.see()[0])
+        self.assertEqual(pf.standing_aside(FRIDAY, ty.et(2027, 1, 8)), "its last day is today")
+        self.assertIsNone(pf.standing_aside(HIGH, ty.et(2027, 1, 8)))
+
+    def test_a_ranking_looks_past_the_minutes_when_data_comes_out(self):
+        self.now = ty.et(2027, 1, 5, 8, 30)
+        self.says()
+        self.assertEqual(self.see(), (None, "data comes out now"))
+        self.assertAlmostEqual(self.book.lately(HIGH, self.now).p, pf.py.chance(pf.py.bet(HIGH), 5.20, 5.2, self.now))
+        self.assertIsNone(self.book.lately("tenyc-10yr-hi-mth-01-2027-gte6pt00", self.now))         # as good as decided
+
+    def test_kalshis_ladder_holds_it_back(self):
+        self.says()
+        self.markets = [kalshi("KX10YRDIRHM-27JAN29H-T5.29", 0.50, 0.58, strike_type="greater", floor_strike=5.29)]
+        self.book.refresh_limits()
+        self.assertEqual([(f.max_bid, f.min_ask) for f, _ in (self.see(), self.see(FRIDAY.replace("5pt00", "5pt10")))], [(0.58, 0.50), (None, None)])
+        self.now += timedelta(seconds=pf.LIMIT_MAX_AGE_S + 1)
+        self.says()
+        f = self.see()[0]
+        self.assertEqual((f.max_bid, f.min_ask), (None, None))                  # the last read is too old
+        self.book.yields_off, self.book._limits = True, {}
+        self.book.refresh_limits()
+        self.assertEqual(self.book._limits, {})
+
+    def test_it_is_not_polymarkets_own_price(self):
+        for m in (0, 30):
+            self.book.saw(HIGH, [(4000, 90.0)], [(4300, 90.0)], self.now.timestamp() + m * 60)
+        self.assertEqual((self.book.own.rows, self.book.follows(HIGH, self.now), self.see()[0]), ({}, False, None))
+
+    def test_the_matcher_leaves_it_alone(self):
+        self.book.offer([HIGH, MIAMI, ANN])
+        self.assertEqual(self.book._offered, [ANN])
+        pf.use_pairs({HIGH: pair("KX10YRDIRHM-27JAN29H-T5.29"), MIAMI: pair("KXHOME-MIA")}, {})
+        self.assertEqual([pf.covers(s) for s in (HIGH, MIAMI)], ["yield", "book"])
+
+
+class TestHomes(_BotFiles):
+    def setUp(self):
+        super().setUp()
+        self.now = ty.et(2027, 1, 3, 10, 0)
+        self.posted = self.now.timestamp() - 18 * 86400.0
+        self.book.set_markets({MIAMI: ""})
+        for m in (30, 0):
+            self.book.saw(MIAMI, [(4000, 90.0)], [(4300, 90.0)], self.now.timestamp() - m * 60)
+
+    def watch(self, posted=None):
+        self.write(self.bot, "home_value_fair.json", {"checked_ts": self.now.timestamp(), "release_ts": posted or self.posted})
+
+    def ours(self, mid=473000, at=None, month=(2026, 12)):
+        self.write(self.root, "homes.json", {"generated_at": (at or self.now).isoformat(),
+                                             "cities": {"miami": {"month": list(month), "mu": pf.ph.math.log(mid), "sd": 0.008}}})
+
+    def homes(self):
+        return [a[0] for a in self.args if a[0][2] == "homes"]
+
+    def test_its_own_price_within_fifteen_cents_of_the_model(self):
+        self.watch()
+        self.book.tick()
+        self.assertEqual(self.book.why(MIAMI, self.now), "no forecast for its city and month")
+        changes = self.book.changes
+        self.ours()
+        self.book.tick()
+        f, p = self.book.get(MIAMI, self.now), pf.ph.chance(pf.ph.math.log(473000), 0.008, 475000)
+        self.assertEqual((round(f.p, 4), f.source, f.band, round(f.max_bid - p, 9), round(p - f.min_ask, 9)), (0.415, "book", 0.03, 0.15, 0.15))
+        self.assertEqual(self.book.changes, changes + 1)                        # a ranking is due
+        self.ours(mid=468000)                                                   # the model is at 17: no bid over 32
+        self.book.tick()
+        self.assertLess(self.book.get(MIAMI, self.now).max_bid, 0.33)
+        self.assertEqual(self.book.why(MIAMI, ty.et(2027, 1, 5)), "Zillow's own report may name it from now on")
+        self.now += timedelta(seconds=1801)                                     # the Kalshi bot is gone
+        self.assertEqual((self.book.get(MIAMI, self.now), self.book.why(MIAMI, self.now)), (None, "nobody watches Zillow's files"))
+
+    def test_its_switch(self):
+        self.watch()
+        self.ours()
+        open(self.no_homes, "w").close()
+        self.book.tick()
+        self.assertEqual((self.book.get(MIAMI, self.now), self.book.why(MIAMI, self.now), self.logs), (None, "home values are switched off", ["home values are switched off"]))
+        os.remove(os.path.join(self.root, "homes.json"))
+        self.book.homes = pf.ph.Homes()
+        self.book.tick()
+        self.assertEqual(self.homes(), [])
+        os.remove(self.no_homes)
+        self.book.tick()
+        self.assertEqual(len(self.homes()), 1)
+
+    def test_the_files_are_read_once_after_each_new_one(self):
+        self.book.tick()
+        self.assertEqual(self.homes(), [])                      # nobody has said when the last was posted
+        self.watch()
+        self.book.tick()
+        self.assertEqual(self.homes()[0][1:], [os.path.join(pf.HERE, "polymarket_fair.py"), "homes", "--dir", self.root])
+        self.later(minutes=2)
+        self.ours()
+        self.procs[-1].code = 0
+        self.later(hours=2)
+        self.assertEqual(len(self.homes()), 1)
+        self.watch(posted=self.now.timestamp() - 60)
+        self.book.tick()
+        self.assertEqual(len(self.homes()), 2)
+        self.later(seconds=pf.HOMES_KILL_S + 1)
+        self.assertTrue(self.procs[-1].killed)
+        self.later(seconds=20)
+        self.assertEqual((len(self.homes()), self.logs), (2, ["homes pass ran past 20 min: stopped", "homes pass failed (exit -9); see homes.log"]))
+        self.later(hours=1)
+        self.book.stop()
+        self.assertEqual((len(self.homes()), self.procs[-1].killed), (3, True))
+
+    def test_from_the_fifth_nothing_is_read(self):
+        self.now = ty.et(2027, 1, 5, 0, 1)
+        self.watch()
+        self.book.tick()
+        self.assertEqual(self.homes(), [])
+        self.book.set_markets({MIAMI: "", "hpizlw-miamizhvi-jan-2027-02-16-gt475k": ""})
+        self.book.tick()
+        self.assertEqual(len(self.homes()), 1)
+
+
 class TestOurModels(_Book):
     """Daily weather Kalshi lists no same bet on: the line through its event, and NOAA's child."""
     def setUp(self):
@@ -1933,13 +2117,16 @@ class TestNewEvents(_Book):
         self.book.refresh_twins()
         self.assertEqual(reads, [])
 
-    def test_the_two_children_the_command_line_knows(self):
+    def test_the_children_the_command_line_knows(self):
         with mock.patch.object(pf.mm, "child", return_value="2 fit") as child, mock.patch("builtins.print"):
             self.assertEqual(pf.main(["match", "--dir", self.root]), 0)
         child.assert_called_once_with(self.root)
         import polymarket_noaa as pn
         with mock.patch.object(pn, "child", return_value="37 markets") as child, mock.patch("builtins.print"):
             self.assertEqual(pf.main(["noaa", "--dir", self.root]), 0)
+        child.assert_called_once_with(self.root)
+        with mock.patch.object(pf.ph, "child", return_value="8 cities") as child, mock.patch("builtins.print"):
+            self.assertEqual(pf.main(["homes", "--dir", self.root]), 0)
         child.assert_called_once_with(self.root)
 
 
