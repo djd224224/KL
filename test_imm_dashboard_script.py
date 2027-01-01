@@ -127,7 +127,9 @@ class TheTemplateSaysWhatTheCheckReads(unittest.TestCase):
                      'id="sb_', "LIVE.acct", "const ACCT_LATE_S = 660;", "logged every 5 minutes",      # no 90-day figure: named at today's, never dropped
                      # 2026-12-28, "Yes" to four more: four weeks beside the last, inside a family, did each rule hold
                      "function drawFamSeries()", 'id="sb_ser"', "r.weeks_over", "fam.book_long", "Did each incident's rule hold?",
-                     '$("sb_inc")', "Tap a family for what is inside it."):
+                     '$("sb_inc")', "Tap a family for what is inside it.",
+                     # 2027-01-01, "the new one should show next to it": both nets in the headline, each named
+                     'id="sumMid"', "at Kalshi\\'s last trade</div>", "at the mid-price</div>", '"</div>" + netMid + "</div>"'):
             self.assertIn(word, t, word)
         self.assertNotIn('"Biggest move: "', t)          # information, not an alert (Jack 2026-12-28)
         self.assertEqual(t.count("$1-per-market"), 3)    # floorW's own text, and two static lines it renames (.floorw)
