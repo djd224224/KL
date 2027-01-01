@@ -2452,6 +2452,87 @@ class TestFixedProgramSize(TestRewardProgramSize):
         self.assertEqual([put("T1", 200), put("T1", 201), put("T2", 200), put("T2", 8),
                           put("T1", 200, 2e9 + 1)], [1, 0, 0, 1, 0])
 
+    # ---- the reward-time $ limit (Jack 2027-01-01: "raise monthly and yearly to 1.5k
+    # each. there should be different limits when there are incentive rewards vs normal")
+
+    class Two(Side):
+        max_event_risk_dollars = 60.0       # normal
+        program_event_risk = 1500.0         # while a program is live
+
+    def test_the_reward_time_limit_holds_only_while_a_program_is_live(self):
+        full = {t: {"bid": [200], "ask": [200]} for t in (self.t_cheap, self.t_mid)}
+        _b, _c, on, lines = self._run(cls=self.Two, programs=self._live(self.t_cheap, self.t_mid))
+        self.assertEqual(on, full)
+        self.assertTrue(any("reward-time risk limit $1500, normal $60" in ln for ln in lines))
+        for programs in ([], self._ended(self.t_cheap, self.t_mid)):
+            _b, _c, off, lines = self._run(cls=self.Two, programs=programs)
+            _b, _c, plain, _ = self._run(cls=type("P", (self.Side,), {"max_event_risk_dollars": 60.0}),
+                                         programs=programs)
+            self.assertEqual(off, plain)
+            self.assertFalse(any("reward-time" in ln for ln in lines))
+
+    def test_the_reward_time_limit_is_a_limit(self):
+        class Two(self.Two):
+            program_event_risk = 100.0
+        _b, _c, s, _ = self._run(cls=Two, programs=self._live(self.t_cheap, self.t_mid))
+        fair = {self.t_cheap: .32, self.t_mid: .40}
+        spent = sum(sum(s[t]["ask"]) * (1 - fair[t]) for t in fair)
+        self.assertTrue(60 < spent <= 100, spent)
+
+    def test_past_the_normal_limit_when_the_program_ends_it_only_stops_adding(self):
+        held = {self.t_mid: -290.0}         # 290 x $0.60 = $174 at risk short
+        _b, _c, on, _ = self._run(cls=self.Two, positions=held, programs=self._live(self.t_mid))
+        self.assertTrue(on[self.t_cheap].get("ask"))
+        _b, _c, off, _ = self._run(cls=self.Two, positions=held, programs=self._ended(self.t_mid))
+        self.assertFalse(any(v.get("ask") for v in off.values()))
+        self.assertEqual(off[self.t_mid]["bid"], [8, 8, 8])     # the buy-back quotes as ever
+
+    def test_reward_time_moves_no_other_limit(self):
+        seen = []
+        real = crypto_risk.Gate
+
+        def spy(*a, **kw):
+            seen.append(kw.get("limit_mult", 1.0))
+            return real(*a, **kw)
+        live = self._live(self.t_cheap, self.t_mid)
+        with mock.patch.object(crypto_risk, "Gate", side_effect=spy):
+            self._run(cls=self.Two, programs=live, gate="on")
+        self.assertEqual(seen, [1.0])
+        _b, _c, s, _ = self._run(cls=self.Two, programs=live, positions={self.t_cheap: 950.0})
+        self.assertFalse(any(v.get("bid") for v in s.values()))         # reduce-only, 900
+
+    def test_an_unread_program_list_means_the_normal_limit(self):
+        b = self.Two(SOL_MAX, FakeClient(), live=False)
+        self.assertEqual(b.event_risk_limit(60.0, [self.t_mid], self.now.timestamp()), 60.0)
+
+    def test_the_caps_email_reads_the_reward_time_limit_off_the_bots_line(self):
+        import crypto_caps as cc
+        _b, _c, _s, lines = self._run(cls=self.Two, programs=self._live(self.t_mid))
+        head = next(ln for ln in lines if "risk short/long" in ln)
+        m = cc.MONTHLY_HEAD.match("2027-01-02 08:00:00Z " + head)
+        self.assertIsNotNone(m, head)
+        self.assertEqual(float(cc.REWARD_RISK.search(head).group(1)), 1500.0)
+
+    def test_the_reward_time_limit_is_off_by_default_and_1500_in_both_launchers(self):
+        import crypto_annual_mm as ann
+        import crypto_caps as cc
+        import crypto_touch_mm_weekly as wk
+        import crypto_updown_mm as ud
+        for cls in (mm.TouchMarketMaker, mm.MonthlyTouchMarketMaker, wk.WeeklyTouchMarketMaker,
+                    ud.UpDownMarketMaker, ann.AnnualMarketMaker):
+            self.assertEqual(cls.program_event_risk, 0, cls.__name__)
+        self.assertIn("program_event_risk", vars(wk.WeeklyTouchMarketMaker))
+        here = _ros.path.dirname(_ros.path.abspath(mm.__file__))
+        for name, var in (("run_crypto_touch_mm.ps1", "CMM_PROGRAM_EVENT_RISK"),
+                          ("run_crypto_annual_mm.ps1", "CAY_PROGRAM_EVENT_RISK")):
+            with open(_ros.path.join(here, name), encoding="utf-8-sig") as f:
+                src = f.read()
+            self.assertIn('$ProgramRisk = "1500"', src, name)
+            self.assertIn(f"set {var}=$ProgramRisk&& ", src, name)      # inside the cmd line
+        self.assertEqual([cc.reward_risk(f) for f in ("monthly", "annual", "weekly")],
+                         [1500.0, 1500.0, 0.0])
+        self.assertIn("($1,500 while a reward program is live)", cc.limits_text())
+
     def test_status_says_so(self):
         bot, _c, _s, _ = self._both()
         bot.write_status(self.now)

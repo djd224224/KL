@@ -1001,7 +1001,8 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
 
     # ---- the fixed reward-program size (mm.PROGRAM_SIDE_CONTRACTS) ------------
     # Off here (program_side 0); crypto_annual_mm turns it on. The contract caps
-    # rise only to carry it; no dollar limit moves.
+    # rise only to carry it; the $ limit has its own reward-time value
+    # (event_risk_limit).
 
     def program_events(self) -> List[str]:
         return [v.ticker for v in self.u.events]
@@ -1239,7 +1240,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             band = self.quotable_markets(v, spot, now_utc, now_ts)
             # v1.1 risk rules for this tenor (absent from the tables = off).
             ask_floor = self.ask_min_fair_by_cadence.get(v.cadence, 0)
-            risk_cap = self.max_event_risk_by_cadence.get(v.cadence, float("inf"))
+            normal_risk = self.max_event_risk_by_cadence.get(v.cadence, float("inf"))
+            # its own limit while a reward program is live on the event (the annual bot)
+            risk_cap = self.event_risk_limit(normal_risk, [t for _m, t, _s, _f in band], now_ts)
             reduce_at = self.reduce_only_by_cadence.get(v.cadence, float("inf"))
             backoff = skew
             if skew_cfg and v.cadence in self.skew_backoff_cadences:
@@ -1262,6 +1265,7 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 + (f", skew={skew:+.1f}c" if skew else "")
                 + (f", risk short/long ${risk_short:.0f}/${risk_long:.0f} cap ${risk_cap:g}"
                    if risk_cap != float("inf") else "")
+                + (f" (reward time; normal ${normal_risk:g})" if risk_cap != normal_risk else "")
                 + (f" [{'; '.join(ev_notes)}]" if ev_notes else ""))
             if n_levels <= 0:
                 # tenor switched off for this asset: no book reads, nothing
@@ -1497,7 +1501,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                  f"(CUD_DISABLED_ASSET_CADENCES)")
 
     cfg = ASSETS[args.asset]
-    client = mm.build_client()
+    client = mm.build_bot_client()
 
     if args.discover:
         print(discover_report(client))

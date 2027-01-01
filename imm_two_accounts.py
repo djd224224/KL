@@ -15,7 +15,7 @@ import importlib.util
 import os
 import sys
 import threading
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import imm_account
 import imm_sibling
@@ -27,6 +27,18 @@ NAMES = {"a": "Account A", "b": "Account B"}
 STATE_FILE = "imm_state.json"
 OFF_ENV = "IMM_REPORT_B"
 _lock = threading.Lock()
+# The old account's key ids (the first 8 characters): its state-file label, and the key it
+# has signed with since 2026-12-07. The main bot on any other key runs on the new account.
+OLD_ACCOUNT_KEYS = ("c3204983", "c2283936")
+
+
+def letters(environ=None, read_user_env=None) -> Tuple[str, str]:
+    """The letters of the accounts that instances "a" and "b" read: a letter stays with its
+    account. ("A", "B") until the main bot moves (MIRROR_RUNBOOK.md, Phase 3: the two key
+    pairs change places), then ("B", "A")."""
+    acct = imm_account.resolve(environ, read_user_env)
+    moved = not acct.error and acct.key_path is not None and acct.key_id[:8].lower() not in OLD_ACCOUNT_KEYS
+    return ("B", "A") if moved else ("A", "B")
 
 
 def status_dir(instance: str, run_logs: Optional[str] = None) -> str:
