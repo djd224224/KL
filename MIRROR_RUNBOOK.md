@@ -74,6 +74,26 @@ says `b` and A has been restarted.
    (`Lisa_Kalshi_2`) while its configured id stays the first, the old check
    looked for the configured id only, and the first key was revoked on 12/08.
 
+7. **Position caps count both accounts** (Jack 2027-01-01: "Build both"; `IMM_SIB_POS_CAPS`).
+   Each bot publishes its own book (its bot's fills, never a hand position) in
+   the registry's `positions` table, on every change and once a minute. What the
+   other account holds uses up this one's room in the market cap, the event cap
+   and its fill caps, the correlated groups, the cheap books' size and $100
+   stop, and the quake ask cap. It only ever shrinks a room: what the other
+   holds the other way gives none back, and a close of our own position is never
+   held back. A stopped bot's book still counts, since its positions do. B
+   cancels and idles until A has published once; A goes on with its own book
+   until B has. NOT counted together: the name bid cap ($150k) and the market $
+   cap ($2,500), which cap resting dollars on each account, and the loss halts.
+   Log: `caps over both accounts:` every 10 minutes, with what was cut. Off:
+   `IMM_SIB_POS_CAPS=off` in the launcher (A) or B's `mirror_env.txt`, + restart.
+8. **The reports read both** (`imm_two_accounts.py`; off = `IMM_REPORT_B=0`, and
+   `RISK_DAEMON_B=0` for the risk daemon): the risk daemon judges each limit on A,
+   on B and on both, and keeps the worst; the limits audit makes a second pass
+   over B (`incentive-mm-b\limits_audit`). The portfolio digest, the dashboard
+   and the morning review get B's part next. Both accounts stay in the reports
+   until A's old positions settle.
+
 ## What has to be true before go-live (Jack's steps)
 
 1. **Kalshi's written OK.** A comment in `incentive_mm.py` notes that Kalshi's
@@ -252,9 +272,10 @@ says `b` and A has been restarted.
   ```
   Once the hand position is on, the standoff keeps both bots out of the event
   on its own. The coexist events need none of this: B is never in them.
-* **Risk:** each bot has its own caps, so combined positions and losses can
-  reach twice A's limits. The correlated-exposure groups and event caps are
-  per account.
+* **Risk:** position caps count both accounts since 2027-01-01 (point 7 above).
+  Still per account: the loss halts, the name bid cap and the market $ cap. So
+  a day's losses, and the dollars resting on one name or market, can reach
+  twice A's limits.
 * **Taking bots:** while both IMMs quote, start no bot that takes liquidity
   (IOC, market or non-post-only orders) on either account in a series the IMM
   quotes. Today none runs: `nfl_snipe_bot` has no task or process, and
@@ -289,6 +310,11 @@ Kalshi pay both accounts? That answer decides whether the mirror stays at full
 size.
 
 **Phase 2: move the other bots to the new account.**
+CORRECTED 2027-01-01: steps 1 and 2 were written before the 12/07 key rotation
+and must be rewritten and rehearsed before the switch. Since then the key id
+travels with the key (`kalshi_key.py`: a `Kalshi-Key-Id: <id>` line above the PEM
+block), `c3204983` is revoked, and it stays only as A's account label, which
+`imm_state.json`'s owner check compares.
 1. Pin A to the old account first. Set `IMM_KALSHI_API_KEY_ID` and
    `IMM_KALSHI_PRIVATE_KEY_PATH` (User) to the OLD key, restart A, and check
    that its log still shows `c3204983`. From then on A no longer follows
@@ -297,14 +323,12 @@ size.
    `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` (neither is set today),
    then restart each crypto task and check the key prefix in each bot's log.
    Cancel the fleet's resting orders on the old account; its positions ride.
-3. Cloud workflows: 15 of them sign with a Kalshi key. Add
-   `KALSHI_API_KEY_ID` to the seven that pass the private key without it.
-   Without the id, a script falls back to the hard-coded old one (checked in
-   `high_temp_trading.py` and `low_temp_trading.py`), so a new private key
-   would be paired with the old id and fail to sign:
-   `run_high_temp_trading`, `run_low_temp_trading`, `kxlow_pause_enforcer`,
-   `imm_deploy_probe`, `kxtruev_diag`, `lowtemp_status` and
-   `insider_monitor`. Then switch the repo secrets to the new account.
+3. Cloud workflows: 15 of them sign with a Kalshi key, all from ONE repo secret,
+   `KALSHI_PRIVATE_KEY`. Jack replaces its value with two parts, in this order:
+   the line `Kalshi-Key-Id: <the new key's id>`, then the whole private key block.
+   That moves every cloud bot at its next run, and no workflow needs an edit: the
+   id line wins over the hard-coded id and over the `KALSHI_API_KEY_ID` and
+   `KALSHI_API_KEY` secrets (proven by the 12/07 rotation). Only Jack enters it.
 4. Reports. The IMM's reports reach Kalshi through `incentive_mm.py` or
    `kalshi_reads.py`, which resolve A's account through `imm_account.py`, so
    A's pin keeps them on the old account. The fleet's key is set nowhere today

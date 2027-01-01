@@ -302,6 +302,7 @@ class TestMirrorInstance(unittest.TestCase):
         prim = sib.Registry(sib.registry_path(self.shared), "a", key_id="key-a").open()
         self.addCleanup(prim.close)
         prim.beat(guard=True)
+        prim.publish_positions({})         # CAPS OVER BOTH ACCOUNTS: flat, and known to be
         with mock.patch.object(IncentiveMarketMaker, "cancel_all_bot_orders") as ca:
             self.assertFalse(bot._sib_gate(time.time()))
         ca.assert_not_called()
@@ -310,7 +311,11 @@ class TestMirrorInstance(unittest.TestCase):
         p = os.path.join(self.shared, sib.STATUS_FILE)
         self._touch(p)
         os.utime(p, (time.time() - 3600, time.time() - 3600))
-        self.assertFalse(self._bot()._sib_gate(time.time()))
+        bot = self._bot()
+        prim = sib.Registry(sib.registry_path(self.shared), "a", key_id="key-a").open()
+        self.addCleanup(prim.close)
+        prim.publish_positions({T: (900.0, 40.0)})       # what it held when it stopped
+        self.assertFalse(bot._sib_gate(time.time()))
 
     def test_the_mirror_copies_the_primarys_inputs_every_cycle(self):
         self._touch(os.path.join(self.shared, sib.STATUS_FILE))

@@ -60,6 +60,7 @@ Stdlib only; nothing here imports incentive_mm.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -333,6 +334,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     sign_key TEXT NOT NULL,      -- the key id it signs with (KALSHI-ACCESS-KEY)
     keys     TEXT NOT NULL       -- JSON list: its account's API key ids; [] unread
 );
+CREATE TABLE IF NOT EXISTS positions (
+    instance TEXT PRIMARY KEY,
+    ts       REAL NOT NULL,      -- when its bot last published its book
+    book     TEXT NOT NULL       -- JSON {ticker: [YES contracts, YES mark in cents]}
+);
 """
 
 Row = Tuple[Optional[str], str, str, float, Optional[float], str, float]
@@ -341,6 +347,19 @@ Row = Tuple[Optional[str], str, str, float, Optional[float], str, float]
 
 class RegistryError(RuntimeError):
     pass
+
+
+def room_beside(room: float, sib_adds: float, own_close: float = 0.0) -> float:
+    """THE ONE RULE of the caps over both accounts: `room` is what a side may
+    still add by this account's own book; `sib_adds` what the other account
+    already holds in the direction that side adds to (0 or less: nothing);
+    `own_close` what the side would close of this account's own position.
+
+    The other account only ever SHRINKS a room: what it holds the other way
+    gives none back, and a close of our own position is never held back by it."""
+    if sib_adds <= 0:
+        return room
+    return min(room, max(room - sib_adds, own_close, 0.0))
 
 
 class Registry:
@@ -373,6 +392,11 @@ class Registry:
         self._mine: Dict[str, Row] = {}
         self._fp_pub: Tuple[Optional[frozenset], float] = (None, 0.0)
         self._fp_sib: Tuple[frozenset, float] = (frozenset(), -1e18)
+        # CAPS OVER BOTH ACCOUNTS: what this instance last published, and the
+        # other's book as last read (None until one has been read)
+        self._pos_pub: Tuple[Optional[Dict[str, float]], float] = (None, 0.0)
+        self._pos_sib: Tuple[Optional[Dict[str, Tuple[float, float]]], float, float] = \
+            (None, 0.0, -1e18)
         self.errors = 0
         self.last_error = ""
         self.refusals = 0
@@ -761,6 +785,57 @@ class Registry:
             self._fail(e)
             self._fp_sib = (cached, now)
         return self._fp_sib[0]
+
+    # ---- caps over both accounts (Jack 2027-01-01: "Build both") ----------
+
+    def publish_positions(self, book: Dict[str, Tuple[float, float]],
+                          every: float = 60.0) -> None:
+        """This instance's OWN book (its bot's fills, never a hand position):
+        {ticker: (YES contracts, YES mark in cents)}, for the sibling's caps.
+        Written when a position changed, else once every `every` seconds (the
+        marks; the row's age says the bot is running). An EMPTY book is
+        published too: "flat" is not "unknown"."""
+        pos = {t: round(float(v[0]), 4) for t, v in book.items() if t and abs(v[0]) >= 1e-9}
+        now = self.clock()
+        last, ts = self._pos_pub
+        if last == pos and now - ts < every:
+            return
+        try:
+            js = json.dumps({t: [q, round(float(book[t][1]), 2)] for t, q in sorted(pos.items())},
+                            separators=(",", ":"))
+            self._q("INSERT OR REPLACE INTO positions (instance, ts, book) VALUES (?, ?, ?)",
+                    (self.me, now, js))
+            self._pos_pub = (pos, now)
+        except Exception as e:
+            self._fail(e)
+
+    def sibling_positions(self, every: float = 15.0
+                          ) -> Tuple[Optional[Dict[str, Tuple[float, float]]], float]:
+        """(the other instances' books added up, {ticker: (contracts, mark)}, when
+        the oldest was published), re-read at most every `every` seconds. None =
+        no other instance has ever published (UNKNOWN, not flat). A row never
+        expires: a stopped bot still holds what it held. On a registry error, or
+        a row that does not parse, the last good read stands."""
+        now = self.clock()
+        cached, pub, ts = self._pos_sib
+        if now - ts < every:
+            return cached, pub
+        try:
+            out: Dict[str, Tuple[float, float]] = {}
+            stamps = []
+            for _inst, pts, js in self._q(
+                    "SELECT instance, ts, book FROM positions WHERE instance != ?", (self.me,)):
+                for t, v in json.loads(js).items():
+                    q, mk = float(v[0]), float(v[1])
+                    if not (math.isfinite(q) and math.isfinite(mk)):
+                        raise ValueError(f"{t}: {v}")
+                    out[t] = (out[t][0] + q if t in out else q, mk)
+                stamps.append(float(pts))
+            self._pos_sib = (out, min(stamps), now) if stamps else (None, 0.0, now)
+        except Exception as e:
+            self._fail(e)
+            self._pos_sib = (cached, pub, now)
+        return self._pos_sib[0], self._pos_sib[1]
 
     def counts(self) -> Dict[str, int]:
         now = self.clock()
