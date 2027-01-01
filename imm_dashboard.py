@@ -404,6 +404,41 @@ def payout_floor_now(now: float) -> dict:
         return {"usd": 1.0, "from": None, "text": ""}
 
 
+def entry_bar_labels(rows) -> dict:
+    """{ticker: label} for the rows the bot held at `payout_floor`, naming the bar each
+    one faced (Jack 2027-01-01: "why payout floor still? I thought that ended"). Since
+    Kalshi's minimum went to $0.01 those are the bot's OWN bars for a new market: a rate
+    a day, or, for the fixed half of the events compared with it, the old bar a period.
+    Read off the scoring rows themselves, so the page says what the bot did."""
+    day, period, old = {}, {}, {}
+    until = None
+    try:
+        import payout_floor as pf
+        pf.load(STATUS_DIR)
+        sw = pf.current()
+        until = sw.effective + timedelta(days=sw.split_days) if sw and sw.split_days > 0 else None
+    except Exception as e:                      # noqa: BLE001
+        log(f"payout floor not read ({type(e).__name__}: {e})")
+    for r in rows:
+        if r.get("decision") != "payout_floor":
+            continue
+        t, half, bar, q = r.get("ticker") or "", r.get("payout_bar_half"), _f(r.get("floor_bar")), _f(r.get("qdays"))
+        ts = str(r.get("ts") or "")
+        if half is None:
+            old[t] = bar
+        elif half == "new" or (until is not None and ts >= until.isoformat()):
+            day[t] = bar / q if q > 0 else 0.0
+        else:
+            period[t] = bar
+    out = {t: "below Kalshi's $1 payout minimum" for t in old}
+    if day:                     # one rate for all: a short period's own is rounding noise
+        rate = Counter(round(v, 2) for v in day.values()).most_common(1)[0][0]
+        out.update({t: f"below our ${rate:.2f} a day bar" for t in day})
+    tail = f" (test half, to {until:%b} {until.day})" if until is not None else ""
+    out.update({t: f"below our old ${v:.2f} a period bar{tail}" for t, v in period.items()})
+    return out
+
+
 def _f(v, default=0.0) -> float:
     try:
         if v is None or v == "":
@@ -5102,12 +5137,14 @@ class Builder:
 
     def _decision_mix(self):
         """{family: {decision: [markets, modelled $/day]}} over the newest
-        hourly selection snapshot -- every candidate the bot scored."""
+        hourly selection snapshot -- every candidate the bot scored; one held at
+        `payout_floor` is under the bar it faced (entry_bar_labels)."""
         out = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))
+        bars = entry_bar_labels(self.snapshot)
         for r in self.snapshot:
             s_ = r.get("series") or series_of(r.get("ticker") or "")
             fam, _g = self.fam(s_)
-            d = str(r.get("decision") or "?")
+            d = bars.get(r.get("ticker") or "") or str(r.get("decision") or "?")
             cell = out[fam][d]
             cell[0] += 1
             cell[1] += _f(r.get("est_dollars_per_day"))
