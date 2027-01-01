@@ -177,6 +177,9 @@ OWN_FILES: Tuple[str, ...] = (
     # the primary's), and its own fills sink, which the P5 loss halt reads back
     # after a restart
     "defense_registry.json", "fills_",
+    # its own settlements sink, which the take-back reads back after a restart: the
+    # lots ITS book dropped as offset by hand (POS_TAKEBACK, 2027-01-01)
+    "settlements_",
     # one-shot commands about ONE account's book: write them into the dir of
     # the instance they are for
     "event_live_clear.txt", "own_book_flatten.txt", "own_book_rebook.txt",

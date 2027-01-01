@@ -8262,6 +8262,9 @@ class TestAccountGuardOwnBook(unittest.TestCase):
         bot._last_trade[self.OLD] = 45.0
         self.assertAlmostEqual(bot._acct_own_since(), -1000.0)
         bot._settle_or_drop(self.OLD)                   # account flat, market open: a hand offset
+        self.assertAlmostEqual(bot._acct_own_since(), -1000.0)      # POS_DROP_CONFIRM: kept on one read
+        with mock.patch.object(imm, "POS_DROP_CONFIRM_SECS", 0):
+            bot._settle_or_drop(self.OLD)               # a second read agrees
         self.assertNotIn(self.OLD, bot.pnl.pos)
         self.assertAlmostEqual(bot._acct_own_since(), -1000.0)
 
@@ -13509,6 +13512,9 @@ class TestMtmAndSettlement(unittest.TestCase):
         bot.state.universe_at = time.time()
         bot.pnl.pos[t], bot.pnl.avg[t] = 10.0, 40.0   # result stays ""
         bot.run_cycle()
+        self.assertEqual(bot.pnl.pos[t], 10.0)         # POS_DROP_CONFIRM: one read drops nothing
+        with mock.patch.object(imm, "POS_DROP_CONFIRM_SECS", 0):
+            bot.run_cycle()                            # a second read agrees
         self.assertNotIn(t, bot.pnl.pos)
         self.assertAlmostEqual(bot.pnl.total_realized(), 0.0)
 
@@ -13683,6 +13689,9 @@ class TestScalarVoidSettlement(unittest.TestCase):
         bot = self._bot()
         bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 10.0, 40.0
         bot.run_cycle()
+        self.assertEqual((bot.pnl.pos[self.T], self._settlements()), (10.0, []))   # POS_DROP_CONFIRM
+        with mock.patch.object(imm, "POS_DROP_CONFIRM_SECS", 0):
+            bot.run_cycle()                            # a second read agrees
         self.assertNotIn(self.T, bot.pnl.pos)
         self.assertEqual(bot.pnl.total_realized(), 0.0)
         [row] = self._settlements()
@@ -13902,6 +13911,9 @@ class TestStartupReconcileSettles(unittest.TestCase):
         bot = self._live_bot()
         bot.pnl.pos[self.T], bot.pnl.avg[self.T] = -40.0, 56.0
         bot._reconcile_orphaned_fills({})
+        self.assertEqual((bot.pnl.pos[self.T], self._settlements()), (-40.0, []))  # POS_DROP_CONFIRM
+        with mock.patch.object(imm, "POS_DROP_CONFIRM_SECS", 0):
+            bot._reconcile_orphaned_fills({})          # the second pass, ~4 min on: it agrees
         self.assertNotIn(self.T, bot.pnl.pos)
         self.assertEqual(bot.pnl.total_realized(), 0.0)
         [row] = self._settlements()
@@ -71970,6 +71982,8 @@ class TestP5Defenses(unittest.TestCase):
         self.assertEqual(self._sides(bot, self.NEW), quoted)
         # a new-series fill far through its mark: bought 1,000 at 99c
         bot.pnl.pos[self.NEW] = 1000.0
+        bot.client.positions[self.NEW] = 1000.0      # a fill is the account's too (one the
+        # account lacked was dropped on the spot before POS_DROP_CONFIRM; now it stands off)
         bot._p5_note_fill({"trade_id": "p5-1"}, self.NEW, 0.0, 99.0)
         bot.run_cycle()
         roll = imm._halt_day_key(datetime.now(timezone.utc))
