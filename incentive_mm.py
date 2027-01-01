@@ -5269,13 +5269,41 @@ def shipping_event_top_n(ship_n: int, graduate_n: int) -> int:
     return ship_n if ship_n > graduate_n > 0 else graduate_n
 
 
+# ONE SHIPPING SERIES PAST THE FAMILY'S 5: KXHORMUZWEEKLY at 8 (Jack 2027-01-01:
+# "Yes", to "test 8 strikes for Hormuz only, and turn it on if the past data
+# supports it?"). Replayed over its nine settled weeks (11/01-12/27) with
+# event_top_n_cut on the hourly scorings and fills off Kalshi's public tape: 8
+# over 5 = +$42 a week of rewards (MODELLED; Kalshi paid $947 against $950 of
+# the same estimate) and about -$9 of trading, net +$33 a week (90% +$17 to
+# +$51), no week down. At the 6c a contract the quoted strikes lost it is +$17;
+# it goes under water (-$9) only with twice our share of the trades on top.
+# Most of it is in the last five weeks, when 9+ strikes qualified.
+# KXHORMUZPEAK gained nothing ($0-2 a week) and keeps 5; Bab el-Mandeb was not
+# asked for. The per-event net cap still bounds the one weekly number.
+# IMM_SHIPPING_EVENT_TOP_N_BY_SERIES= (empty) puts it back on 5; it does nothing
+# with the family's own raise off.
+SHIPPING_EVENT_TOP_N_BY_SERIES: Dict[str, int] = {
+    _k[1:]: _n for _k, _n in _parse_event_top_n(",".join(
+        "=" + _p.strip() for _p in os.environ.get(
+            "IMM_SHIPPING_EVENT_TOP_N_BY_SERIES", "KXHORMUZWEEKLY:8").split(",") if _p.strip()))}
+
+
+def shipping_event_top_n_of(series: str, ship_n: int, graduate_n: int,
+                            by_series: Optional[Dict[str, int]] = None) -> int:
+    """One shipping series' strikes per event: its own entry where that raises
+    the family's, and only while the family's raise is on."""
+    n = shipping_event_top_n(ship_n, graduate_n)
+    own = (SHIPPING_EVENT_TOP_N_BY_SERIES if by_series is None else by_series).get(series, 0)
+    return own if own > n > graduate_n else n
+
+
 # Each shipping series has ONE exact entry (event_top_n_for takes the first
 # match): 5, or the graduates' 3 when the raise is off -- so KXHORMUZPEAK and
 # KXBALTPORTTEU keep a cap even when their own override is no longer the
 # graduate parent's (graduate_auto_rules).
 _SHIPPING_EVENT_TOP_N_SPEC = (
     "," + ",".join(
-        f"={_s}:{shipping_event_top_n(SHIPPING_EVENT_TOP_N, SCAN_GRADUATE_EVENT_TOP_N)}"
+        f"={_s}:{shipping_event_top_n_of(_s, SHIPPING_EVENT_TOP_N, SCAN_GRADUATE_EVENT_TOP_N)}"
         for _s in SHIPPING_EVENT_TOP_N_SERIES)
     if shipping_event_top_n(SHIPPING_EVENT_TOP_N, SCAN_GRADUATE_EVENT_TOP_N) > 0
     and SHIPPING_EVENT_TOP_N_SERIES else "")
@@ -22724,6 +22752,7 @@ _CONFIG_CODE_KNOBS = (
     "AUCTION_DATE_SERIES", "EVENT_TOP_N",
     # shipping 5 strikes an event, x1.5 at 3-97c (2026-10-31)
     "SHIPPING_EVENT_TOP_N", "SHIPPING_EVENT_TOP_N_SERIES",
+    "SHIPPING_EVENT_TOP_N_BY_SERIES",            # the Hormuz weekly's 8 (2027-01-01)
     "SHIPPING_SIZE_STEP", "SHIPPING_PRICE_MIN", "SHIPPING_PRICE_MAX",
     "SHIPPING_STEP_SERIES", "SHIPPING_NIGHT_HOLD_SERIES", "SHIPPING_NIGHT_HOLD_ET",
     "AWARDS_SERIES", "AWARDS_PRE_EVENT_DAYS", "AWARDS_EVENT_DATES",
@@ -73988,6 +74017,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"[IMM] shipping strikes per event: {_scaled_top_n(_ship_n)} (graduates "
             f"{_scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)}): "
             f"{','.join(SHIPPING_EVENT_TOP_N_SERIES)}")
+        for _s in sorted(SHIPPING_EVENT_TOP_N_BY_SERIES):
+            if event_top_n_for(_s) != _scaled_top_n(_ship_n):
+                log(f"[IMM] shipping strikes per event, its own: {_s} {event_top_n_for(_s)}")
     if SHIPPING_STEP_SERIES:
         log(f"[IMM] shipping x{SHIPPING_SIZE_STEP:g}, band "
             f"{SHIPPING_PRICE_MIN}-{SHIPPING_PRICE_MAX}c: "

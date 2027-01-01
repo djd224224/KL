@@ -1,5 +1,8 @@
 """IMM_EVENT_TOP_N_MULT (Jack 2026-10-03: "Double ... slot caps"): one knob
 scales every per-event strike cap in the EVENT_TOP_N spec."""
+import os
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -65,7 +68,48 @@ class ShippingEventTopNTests(unittest.TestCase):
     def test_the_shipping_family_takes_five(self):
         self.assertEqual(imm.SHIPPING_EVENT_TOP_N, 5)
         for s in self.SHIPPING:
-            self.assertEqual(imm.event_top_n_for(s), 5, s)
+            self.assertEqual(imm.event_top_n_for(s), 8 if s == "KXHORMUZWEEKLY" else 5, s)
+
+    def test_the_hormuz_weekly_alone_takes_eight(self):
+        """Jack 2027-01-01 "Yes", to "test 8 strikes for Hormuz only, and turn
+        it on if the past data supports it?"."""
+        self.assertEqual(imm.SHIPPING_EVENT_TOP_N_BY_SERIES, {"KXHORMUZWEEKLY": 8})
+        self.assertEqual(imm.event_top_n_for("KXHORMUZPEAK"), 5)
+        self.assertEqual(imm.event_top_n_for("KXBABELMANDEBWEEKLY"), 5)
+
+    def test_a_series_own_number_is_a_raise_and_goes_with_the_family_s(self):
+        f, by = imm.shipping_event_top_n_of, {"KXA": 8, "KXB": 4}
+        self.assertEqual(f("KXA", 5, 3, by), 8)
+        self.assertEqual(f("KXC", 5, 3, by), 5)     # no entry: the family's
+        self.assertEqual(f("KXB", 5, 3, by), 5)     # never below the family's
+        self.assertEqual(f("KXA", 5, 3, {}), 5)     # IMM_SHIPPING_EVENT_TOP_N_BY_SERIES=
+        self.assertEqual(f("KXA", 0, 3, by), 3)     # the family's raise off
+        self.assertEqual(f("KXA", 5, 0, by), 0)     # uncapped stays uncapped
+
+    def test_the_env_puts_it_back_on_five(self):
+        code = ("import incentive_mm as i; print('N', i.event_top_n_for('KXHORMUZWEEKLY'), "
+                "i.event_top_n_for('KXSUEZWEEKLY'))")
+        procs = [(want, subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+            env=dict(os.environ, IMM_SHIPPING_EVENT_TOP_N_BY_SERIES=v)))
+            for v, want in (("", "N 5 5"), ("KXSUEZWEEKLY:6", "N 5 6"))]
+        for want, p in procs:
+            self.assertIn(want, p.communicate(timeout=120)[0])
+
+    def test_a_hormuz_week_gains_three_and_keeps_its_five(self):
+        def meta(i):
+            t = f"KXHORMUZWEEKLY-27JAN03-T{10 + i}"
+            return imm.MarketMeta(
+                ticker=t, event_ticker="KXHORMUZWEEKLY-27JAN03",
+                series="KXHORMUZWEEKLY", dollars_per_day=100.0,
+                program_end=None, target_size=1000, discount_factor=0.5,
+                cutoff=None, close_time=None, est_dollars_per_day=1.0 + i,
+                est_exposure_dollars=10.0, est_collateral_dollars=0.0)
+        strikes = [meta(i) for i in range(10)]
+        held = {m.ticker for m in strikes[:5]}                   # the lowest ROI
+        cut = imm.event_top_n_cut(strikes, incumbent=held, members=held)
+        self.assertEqual({m.ticker for m in strikes} - cut,
+                         held | {m.ticker for m in strikes[7:]})
 
     def test_every_other_graduate_keeps_three(self):
         for s in ("KXTRUMPENDORSEMENTS", "KXORBOFHARVEST", "KXMOMFGEMP",
