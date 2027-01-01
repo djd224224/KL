@@ -22075,6 +22075,38 @@ OWN_BOOK_TRACE_HOLD_SECS = _env_int("IMM_OWN_BOOK_TRACE_HOLD_SECS", 900)
 OWN_BOOK_TRACE_RETRY_SECS = _env_int("IMM_OWN_BOOK_TRACE_RETRY_SECS", 6 * 3600)
 OWN_BOOK_TRACE_PER_CYCLE = _env_int("IMM_OWN_BOOK_TRACE_PER_CYCLE", 3)
 OWN_BOOK_TRACE_LOOKUPS = _env_int("IMM_OWN_BOOK_TRACE_LOOKUPS", 25)
+# A POSITION IS DROPPED ONLY ON A SECOND READ, AND TAKEN BACK (Jack 2027-01-01:
+# "Yes", to "make the bot require the flat read twice before dropping a
+# position, and take back a dropped position when the account shows it
+# again"). The account's positions come as a paged list. On the evening of
+# 12/31 one read of it, taken in the second a fill landed on one market of a
+# Democratic-primary event, left out all five of that event's held markets.
+# The settle loop took the one read at its word: the markets were open, so it
+# logged five hand offsets and dropped them from the own book. The account
+# held every one (Kalshi's rows had not changed in weeks), so from the next
+# read on the book stood off the account, the whole event read as hand-traded,
+# and its fifteen markets went unquoted until someone looked.
+#   * THE SECOND READ (POS_DROP_CONFIRM). An open market the list leaves out is
+#     dropped only when a later read, POS_DROP_CONFIRM_SECS or more after the
+#     first, leaves it out too AND that market read by itself shows nothing
+#     (less the sniper's book, like the list). Until then the entry stays,
+#     marked and in the loss halt. A failed read keeps it. A settled market is
+#     booked at once as before: its result comes from the market, not the list.
+#   * THE TAKE-BACK (POS_TAKEBACK). A hand-offset drop of the last
+#     POS_TAKEBACK_DAYS (this run's, or a "manual_offset" row in the
+#     settlements sink) is booked back, at the average it was dropped at, when
+#     the account holds exactly the own book plus the dropped lot (within
+#     OWN_BOOK_REBOOK_TOL, on the list and read by itself) and Kalshi last
+#     changed that position BEFORE the drop: the account never let go of it.
+#     A position that changed after the drop is somebody's trade, never taken
+#     back, and the market stays in the standoff.
+# IMM_POS_DROP_CONFIRM=0 / IMM_POS_TAKEBACK=0 turn each off.
+POS_DROP_CONFIRM = os.environ.get("IMM_POS_DROP_CONFIRM", "1") == "1"
+POS_DROP_CONFIRM_SECS = _env_int("IMM_POS_DROP_CONFIRM_SECS", 60)
+POS_TAKEBACK = os.environ.get("IMM_POS_TAKEBACK", "1") == "1"
+POS_TAKEBACK_DAYS = _env_int("IMM_POS_TAKEBACK_DAYS", 7)
+POS_TAKEBACK_SLACK_SECS = 5          # the box's clock against Kalshi's
+POS_TAKEBACK_RETRY_SECS = 600
 
 # THE SNIPER'S BOOK IS NOT MANUAL (Jack 2026-10-04: "Build the sniper taker
 # bot separately"). nfl_snipe_bot.py, run on this account (its subaccount 0
@@ -45389,6 +45421,13 @@ class IncentiveMarketMaker:
         self._own_trace: Dict[str, dict] = {}
         self._own_trace_orders: Dict[str, bool] = {}
         self._own_trace_sink: Dict[str, Tuple[int, Dict[str, str]]] = {}
+        # A POSITION IS DROPPED ONLY ON A SECOND READ: ticker -> when the
+        # account's list first left it out. ...AND TAKEN BACK: ticker -> its
+        # hand-offset drop {"pos", "avg", "ts"} (None until the settlements
+        # sink has been read); ticker -> when it may be judged again
+        self._flat_first: Dict[str, float] = {}
+        self._offset_drops: Optional[Dict[str, dict]] = None
+        self._takeback_next: Dict[str, float] = {}
         # the last run_cycle saved the state right after placing, and nothing
         # it persists changed after that save: write_status's save is skipped
         self._cycle_saved = False
@@ -61156,6 +61195,9 @@ class IncentiveMarketMaker:
             log(f"{self.tag} ! {t}: unknown settlement result {result!r} "
                 f"(market {status or '?'}); own {own:+.0f} kept, retry next cycle")
             return
+        if px is None and not self._drop_confirmed(t, own):
+            return         # POS_DROP_CONFIRM: kept (marked, in the halt) until a second read agrees
+        self.__dict__.setdefault("_flat_first", {}).pop(t, None)
         if px is not None:
             if getattr(self, "_twk_own_day", "") and pilot_budget_key(t) in TWK_NEW_ONLY_KEYS:
                 self._twk_settled[t] = float(px)     # its mark goes below; tonight's fills keep it
@@ -61200,8 +61242,194 @@ class IncentiveMarketMaker:
             self._acct_own_keep(t)             # ACCOUNT_DROP_OWN_BOOK
             self.pnl.pos.pop(t, None)
             self.pnl.avg.pop(t, None)
+            # POS_TAKEBACK's memory (the sink row above is only its copy for the next run)
+            _rec = {"pos": own, "avg": own_avg, "ts": time.time()}
+            if self.__dict__.get("_offset_drops") is not None:
+                self._offset_drops[t] = _rec
+            else:
+                self.__dict__.setdefault("_offset_new", {})[t] = _rec
         self.state.last_mark.pop(t, None)
         self.state.halt_mark.pop(t, None)
+
+    def _position_alone(self, t: str) -> Tuple[float, Optional[float]]:
+        """(signed YES position, when Kalshi last changed it) of ONE market,
+        read by itself and less the sniper's book like fetch_positions: a read
+        no paging can leave a row out of. 0.0 when the account holds nothing
+        unsettled there. Raises on a failed read."""
+        resp = self.client.get_positions(ticker=t, limit=200, settlement_status="unsettled")
+        pos, changed = 0.0, None
+        for p in ((resp or {}).get("market_positions") or (resp or {}).get("positions") or []):
+            if p.get("ticker") == t and p.get("position") is not None:
+                pos = float(p["position"])
+                dt = parse_iso_utc(p.get("last_updated_ts"))
+                changed = dt.timestamp() if dt else None
+        pos -= load_snipe_book().get(t, 0.0)
+        return (pos if abs(pos) > 1e-9 else 0.0), changed
+
+    def _drop_confirmed(self, t: str, own: float) -> bool:
+        """THE SECOND READ (see POS_DROP_CONFIRM): may the own-book entry on
+        `t`, an open market the account's list leaves out, be dropped as
+        offset by hand? False keeps it for a later cycle. Never raises."""
+        if not POS_DROP_CONFIRM:
+            return True
+        seen = self.__dict__.setdefault("_flat_first", {})
+        now_ts = time.time()
+        first = seen.get(t)
+        if first is None:
+            seen[t] = now_ts
+            log(f"{self.tag} {t}: own book {own:+.0f}, the account's list leaves it out and "
+                f"the market is unsettled -- kept until a second read "
+                f"{POS_DROP_CONFIRM_SECS}s on agrees")
+            return False
+        if now_ts - first < POS_DROP_CONFIRM_SECS:
+            return False
+        try:
+            alone, _changed = self._position_alone(t)
+        except Exception as e:                       # noqa: BLE001 - a failed read keeps the entry
+            seen[t] = now_ts                         # and is read again a hold later
+            log(f"{self.tag} ! {t}: own book {own:+.0f} kept -- the account's list leaves it "
+                f"out, the read of that market alone failed ({e!r}); retry in "
+                f"{POS_DROP_CONFIRM_SECS}s")
+            return False
+        if abs(alone) > 1e-9:
+            seen[t] = now_ts
+            log(f"{self.tag} ! {t}: own book {own:+.0f} kept -- the account's list left it out "
+                f"twice, read alone the account holds {alone:+.2f}; not a hand offset")
+            return False
+        return True
+
+    def _flat_first_sweep(self, positions: Dict[str, float]) -> None:
+        """Forget the first sightings THE SECOND READ no longer needs: the
+        market is back on the account's list (that read had left it out), or
+        the own book no longer holds it."""
+        for t in list(self.__dict__.get("_flat_first") or ()):
+            own = self.pnl.pos.get(t, 0.0)
+            if t in positions:
+                self._flat_first.pop(t, None)
+                log(f"{self.tag} {t}: back on the account's list (own {own:+.0f}, account "
+                    f"{positions[t]:+.2f}) -- an earlier read had left it out; nothing dropped")
+            elif abs(own) <= 1e-9:
+                self._flat_first.pop(t, None)
+
+    def _offset_drops_load(self, now_ts: float) -> Dict[str, dict]:
+        """{ticker: {"pos", "avg", "ts"}}: the newest "manual_offset" row of
+        each market in this instance's settlements sink over the last
+        POS_TAKEBACK_DAYS, whichever run wrote it (THE TAKE-BACK). An
+        unreadable file or row gives nothing."""
+        out: Dict[str, dict] = {}
+        day = datetime.fromtimestamp(now_ts - POS_TAKEBACK_DAYS * 86400, timezone.utc).date()
+        last = datetime.fromtimestamp(now_ts, timezone.utc).date()
+        while day <= last:
+            path = os.path.join(STATUS_DIR, f"settlements_{day.isoformat()}.jsonl")
+            day += timedelta(days=1)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    for ln in fh:
+                        if "manual_offset" not in ln:
+                            continue
+                        try:
+                            r = json.loads(ln)
+                            dt = parse_iso_utc(r.get("ts"))
+                            if r.get("result") != "manual_offset" or dt is None:
+                                continue
+                            pos = float(r["own_pos_at_settle"])
+                            rec = {"pos": pos, "avg": float(r.get("own_avg_cents") or 0.0),
+                                   "ts": dt.timestamp()}
+                            t = str(r["ticker"])
+                        except (ValueError, TypeError, KeyError, AttributeError):
+                            continue
+                        if (abs(pos) >= 1.0 and now_ts - rec["ts"] <= POS_TAKEBACK_DAYS * 86400
+                                and rec["ts"] >= out.get(t, rec)["ts"]):
+                            out[t] = rec
+            except OSError:
+                continue
+        return out
+
+    def _offset_takeback(self, positions: Dict[str, float], now_ts: float) -> None:
+        """THE TAKE-BACK (see POS_TAKEBACK): book back each hand-offset drop
+        the account never made. Runs on a trusted account read, before
+        manual_events reads the own book. Never raises."""
+        try:
+            if self.__dict__.get("_offset_drops") is None:
+                self._offset_drops = self._offset_drops_load(now_ts)
+                self._offset_drops.update(self.__dict__.pop("_offset_new", None) or {})
+            drops = self._offset_drops
+            nxt = self.__dict__.setdefault("_takeback_next", {})
+            took = False
+            for t, d in list(drops.items()):
+                if now_ts - d["ts"] > POS_TAKEBACK_DAYS * 86400:
+                    drops.pop(t, None)
+                    continue
+                own = self.pnl.pos.get(t, 0.0)
+                if (t not in positions or now_ts < nxt.get(t, 0.0)
+                        or abs(positions[t] - (own + d["pos"])) >= OWN_BOOK_REBOOK_TOL):
+                    continue
+                nxt[t] = now_ts + POS_TAKEBACK_RETRY_SECS
+                when = datetime.fromtimestamp(d["ts"], timezone.utc).strftime("%m-%d %H:%MZ")
+                try:
+                    alone, changed = self._position_alone(t)
+                except Exception as e:               # noqa: BLE001 - a failed read books nothing
+                    log(f"{self.tag} ! own-book take-back: {t} read failed ({e!r}); "
+                        f"nothing taken back, retry in {POS_TAKEBACK_RETRY_SECS // 60} min")
+                    continue
+                if abs(alone - (own + d["pos"])) >= OWN_BOOK_REBOOK_TOL:
+                    continue                         # the list and the market disagree: next time
+                if changed is None or changed > d["ts"] + POS_TAKEBACK_SLACK_SECS:
+                    drops.pop(t, None)               # final: that time only moves on
+                    log(f"{self.tag} own-book take-back: {t} NOT taken back -- the account holds "
+                        f"{alone:+.2f}, the own book {own:+.2f} plus the {d['pos']:+.2f} dropped "
+                        f"{when}, but "
+                        + ("Kalshi gives no time for that position" if changed is None else
+                           "that position changed after the drop ("
+                           + datetime.fromtimestamp(changed, timezone.utc).strftime("%m-%d %H:%MZ")
+                           + ")")
+                        + ": somebody's trade, left to the manual standoff")
+                    continue
+                self._take_back(t, d, alone, when)
+                drops.pop(t, None)
+                took = True
+            if took:
+                self._save_persist()
+        except Exception as e:                       # noqa: BLE001 - never a cycle error
+            log(f"{self.tag} ! own-book take-back failed ({e!r}); nothing more taken back this cycle")
+
+    def _take_back(self, t: str, d: dict, acct: float, when: str) -> None:
+        """Book the dropped lot `d` back on `t` at the average it was dropped
+        at (a lot the book has since traded against closes at that average,
+        as it would have had it never left). The account guard's own-book
+        measure does not move: what the lot made or lost while it was off the
+        book stays out of it, as _acct_own_keep left it."""
+        own, avg = self.pnl.pos.get(t, 0.0), self.pnl.avg.get(t, 0.0)
+        real0 = self.pnl.realized.get(t, 0.0)
+        before: Optional[float] = None
+        try:
+            if self._acct_own_armed():
+                try:                                 # the lot is priced at Kalshi's last trade
+                    self._note_last_trade(t, (self.client.get_market(t) or {}).get("market") or {})
+                except Exception:                    # noqa: BLE001 - else it stands at its cost
+                    pass
+                before = sum(self._acct_own_total())
+        except Exception:                            # noqa: BLE001
+            before = None
+        self.pnl.on_fill(t, "yes", "buy" if d["pos"] > 0 else "sell", abs(d["pos"]), d["avg"])
+        # the fill tripwires compare the own book with last cycle's: this
+        # move is an old position, not a sweep
+        self.state.prev_pos[t] = self.pnl.pos.get(t, 0.0)
+        try:
+            if before is not None:
+                self.state.acct_own_real0 -= sum(self._acct_own_total()) - before
+        except Exception as e:                       # noqa: BLE001 - fail closed
+            log(f"{self.tag} ! account guard: own-book measure lost on {t} ({e!r}); the whole "
+                f"drop counts until the next anchor")
+            try:
+                self.state.acct_own_unreal0 = None
+            except Exception:                        # noqa: BLE001
+                pass
+        log(f"{self.tag} own-book take-back: {t} own {own:+.2f} @ {avg:.2f}c -> "
+            f"{self.pnl.pos.get(t, 0.0):+.2f} @ {self.pnl.avg.get(t, 0.0):.2f}c (account "
+            f"{acct:+.2f}); the {d['pos']:+.2f} @ {d['avg']:.2f}c dropped {when} as offset by "
+            f"hand never left the account (Kalshi's position is unchanged since before it), "
+            f"realized {self.pnl.realized.get(t, 0.0) - real0:+.2f}")
 
     def _mark_from_book(self, t: str, ext_bid: int, ext_ask: int,
                         marked: Set[str]) -> None:
@@ -62968,6 +63196,13 @@ class IncentiveMarketMaker:
         if (not in_grace and self.live and not fast_only
                 and os.path.exists(OWN_BOOK_REBOOK_FILE)):
             self._apply_own_book_rebook(positions)
+        # A POSITION IS DROPPED ONLY ON A SECOND READ: a market back on the
+        # list needs none. ...AND TAKEN BACK (POS_TAKEBACK): a hand-offset drop
+        # the account never made, before the reconcile and manual_events read
+        # the own book
+        self._flat_first_sweep(positions)
+        if POS_TAKEBACK and not in_grace and self.live and not fast_only:
+            self._offset_takeback(positions, now_ts)
         # One-time orphaned-own-fill cleanup, BEFORE manual_events reads the
         # own-book — so an orphaned fill can't spend even one cycle masquerading
         # as manual. Deferred out of wake grace (positions must be trusted).
