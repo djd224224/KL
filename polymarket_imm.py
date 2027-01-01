@@ -101,7 +101,8 @@ REJECTS_MAX = 10              # this many refused in a row ...
 REJECTS_PAUSE_S = 300.0       # ... and nothing is placed for this long
 CLOCK_S = 1.0                 # how far our clock and the exchange's may be apart
 GONE_KEEP_S = 120.0           # a book older than this is not read any more (REST's cache: 30 s)
-STREAM_LATE_S = 10.0          # the stream is 0.1 s behind; this long without a change we know of = it missed it
+STREAM_LATE_S = 10.0          # the stream is 0.1 s behind; this long without a change we know of = ask REST about it
+REST_OLD_S = 40.0             # a change REST does not show by now is not in any book (its cache: 30 s)
 EARLY_S = 5.0                 # passes start at least this far apart, whatever the stream shows
 WAKE_MOVE = 0.02              # what ends the wait for the next pass: the middle moved this much,
 WAKE_QTY = 20.0               # this many contracts traded, or a fill of ours
@@ -1496,17 +1497,26 @@ class PolymarketIMM:
 
     def read_book(self, slug: str) -> dict:
         """The stream's book; REST's, up to 30 seconds old, when the stream has none or lacks
-        a change we know of: an order of ours, or one REST has shown."""
+        a change we know of: an order of ours, or one REST has shown. A new connection takes every
+        market's book away for a while, so only a book REST has and the stream lacks is worth one,
+        and never on a connection that is young itself: 1/01 each new one after a restart was given
+        up again at once, a minute apart. 53 of the 78 alarms so far were over a lone cancel of ours."""
         md = self.feed.book(slug) if self.feed else None
         if md is None:
             return self.rest_book(slug)
         at, known = book_time(md), self.changed.get(slug, 0.0)
         if at is None or at >= known - CLOCK_S or time.time() - known < STREAM_LATE_S:
             return md
-        self.changed.pop(slug, None)             # one new connection for it, not one a pass
-        log(f"the stream lacks a change of {slug} from {time.time() - known:.0f} s ago: connecting again")
-        self.feed.markets.again()
-        return self.rest_book(slug)
+        rest = self.rest_book(slug)
+        shown = book_time(rest) or 0.0
+        if shown > at + CLOCK_S and time.time() - shown >= STREAM_LATE_S:
+            if self.feed.markets.down_since is None:
+                self.changed.pop(slug, None)     # one new connection for it, not one a pass
+                log(f"the stream lacks a change of {slug} from {time.time() - shown:.0f} s ago: connecting again")
+                self.feed.markets.again()
+        elif time.time() - known >= REST_OLD_S:
+            self.changed[slug] = shown
+        return rest if shown > at else md
 
     def others(self, slug: str, md: dict) -> Tuple[List[Level], List[Level]]:
         """The book without our orders, as they stood when it was made. Against today's orders

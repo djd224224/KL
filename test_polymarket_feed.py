@@ -312,7 +312,7 @@ class _Stream:
 
     def __init__(self, books=()):
         self.books, self.markets, self.want, self.resets, self.up = dict(books), self, set(), 0, True
-        self.woke, self.why = F.threading.Event(), ""
+        self.woke, self.why, self.down_since = F.threading.Event(), "", None
 
     def alive(self):
         return self.up
@@ -404,12 +404,37 @@ class TestReads(live.LiveCase):
         bot = self.streaming()
         bot.feed.books[A] = md(A, at=time.time() - 300)
         bot.cycle()
-        self.assertEqual(bot.feed.resets, 0)                             # it may still be on its way
+        self.assertEqual((bot.feed.resets, self.x.reads), (0, []))       # it may still be on its way
         bot.changed[A] -= pm.STREAM_LATE_S + 1
+        self.x.books[A] = md(A, at=bot.changed[A])                       # REST has it
         bot.cycle()
         self.assertEqual((bot.feed.resets, self.x.reads), (1, [A]))
         bot.cycle()
         self.assertEqual(bot.feed.resets, 1)                             # one new connection for it, not one a pass
+
+    def test_a_young_connection_is_left_alone(self):
+        bot = self.streaming()
+        bot.feed.books[A], self.x.books[A] = md(A, 40, 42, at=time.time() - 300), md(A, 45, 47, at=time.time() - 60)
+        bot.changed[A] = time.time() - 60
+        bot.feed.down_since = time.time() - 5
+        for n in (1, 2):
+            self.assertIs(bot.read_book(A), self.x.books[A])             # REST's for it, until the connection has lasted
+            self.assertEqual((bot.feed.resets, len(self.x.reads)), (0, n))
+        bot.feed.down_since = None
+        bot.read_book(A)
+        self.assertEqual(bot.feed.resets, 1)
+
+    def test_a_change_no_book_shows(self):
+        """1/01: where neither the stream nor REST ever shows it, no new connection helps."""
+        bot = self.streaming()
+        t = time.time()
+        bot.feed.books[A] = self.x.books[A] = md(A, at=t - 300)
+        for ago, reads in ((pm.STREAM_LATE_S - 2, 0), (pm.REST_OLD_S - 2, 1), (pm.REST_OLD_S + 1, 1), (None, 0)):
+            self.x.reads.clear()
+            if ago is not None:
+                bot.changed[A] = t - ago
+            self.assertIs(bot.read_book(A), bot.feed.books[A])
+            self.assertEqual((bot.feed.resets, len(self.x.reads)), (0, reads), ago)      # then it is forgotten
 
     def test_a_stream_that_missed_somebody_elses(self):
         bot = self.streaming()
