@@ -2688,6 +2688,60 @@ def _release_singleton(path: str) -> None:
         pass
 
 
+# THE CRYPTO BOTS' OWN KEY (Jack 2027-01-01: "Yes", to "build the crypto key setting": a
+# setting of their own that refuses to start when the key file is missing or wrong). The
+# bots move to the second account by themselves, before the main bot and the reports do
+# (MIRROR_RUNBOOK.md, Phase 2). CRYPTO_KALSHI_PRIVATE_KEY_PATH is a User setting read from
+# the registry at each start, never from the environment a process inherited: removing it
+# is the whole way back. Unset = build_client, exactly as before. Only the crypto fleets
+# and their digest read it; every other importer of build_client stays on its own key.
+CRYPTO_KEY_VAR = "CRYPTO_KALSHI_PRIVATE_KEY_PATH"
+
+
+def bot_key(path: str):
+    """(key id, private key) from the file the setting names, or ValueError: never another
+    account's key instead, which is what load_private_key falls back to."""
+    import kalshi_key
+    try:
+        with open(path, "rb") as f:
+            blob = f.read(kalshi_key.MAX_KEY_FILE_BYTES)
+    except OSError as e:
+        raise ValueError(f"{CRYPTO_KEY_VAR} names {path!r}, which cannot be read "
+                         f"({type(e).__name__})") from None
+    key_id = kalshi_key.named_id(blob)
+    if not key_id:
+        raise ValueError(f"{path!r} ({CRYPTO_KEY_VAR}) has no 'Kalshi-Key-Id:' line above its key")
+    try:
+        return key_id, serialization.load_pem_private_key(blob, password=None, backend=default_backend())
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"{path!r} ({CRYPTO_KEY_VAR}) holds no usable key ({type(e).__name__})") from None
+
+
+def build_bot_client(read_user=None) -> ExchangeClient:
+    """The crypto bots' client: on the key file their own setting names, else build_client().
+    With the setting it makes one signed read first, so a key Kalshi refuses stops the start
+    too. Raises; the launcher logs it and tries again in 30 s."""
+    import kalshi_key
+    path = ((read_user or kalshi_key._user_env)(CRYPTO_KEY_VAR) or "").strip()
+    if not path:
+        return build_client()
+    os.environ.setdefault("KALSHI_HTTP_KEEPALIVE", "1")
+    try:
+        key_id, private_key = bot_key(path)
+    except ValueError as e:
+        log(f"! start REFUSED: {e}. No other key is tried.")
+        raise
+    client = ExchangeClient(exchange_api_base=KALSHI_API_BASE, key_id=key_id, private_key=private_key)
+    log(f"exchange status: {client.get_exchange_status()}")
+    try:
+        client.get_balance()
+    except Exception as e:
+        log(f"! start REFUSED: the signed read with key {key_id[:8]}... ({CRYPTO_KEY_VAR}) failed: {e!r}")
+        raise
+    log(f"signing with key {key_id[:8]}... from {os.path.basename(path)} ({CRYPTO_KEY_VAR})")
+    return client
+
+
 def build_client() -> ExchangeClient:
     # HTTP keep-alive (Jack 2026-07-20, following incentive_mm): a pooled TLS
     # connection is ~30ms/call vs ~1070ms for a fresh handshake every call.
@@ -2729,7 +2783,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"test alert to {ALERT_RECIPIENTS}: {'sent' if ok else 'FAILED'}")
         return 0 if ok else 1
 
-    client = build_client()
+    client = build_bot_client()
 
     if args.cancel_all:
         # Cancellation is inherently risk-reducing: always run it against the

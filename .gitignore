@@ -65,5 +65,8 @@ run-logs/boot-probe/
 # 2026-12-06 a pack lists the day's email senders and subjects (imm_review.py section 6c) -- never
 # commit it, repo is public. Nothing under this folder is tracked.
 run-logs/incentive-mm/
+run-logs/incentive-mm-b/
 # account B's mornings (send_portfolio_digest.py): balances, and this repo is public
 portfolio_daily/account_b_*
+# and the main set, which is the new account's once the accounts change places (switch_accounts.py)
+portfolio_daily/pf_snapshot_*

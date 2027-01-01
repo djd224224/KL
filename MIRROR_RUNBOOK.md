@@ -334,10 +334,10 @@ were written before the key rotation, and rehearsing them broke four ways (the t
   portfolio email's account A part, the trade and settlement downloads and the combo logger
   sign with it too: they would show B's numbers under A's name.
 
-*What has to be built first.* The three crypto launchers read `CRYPTO_KALSHI_PRIVATE_KEY_PATH`
-(User), hand that file to their bot alone, log which account it signs on, and refuse to start
-when the file is missing or names no id. The crypto digest reads the same setting. Until then
-`ready` prints BLOCK.
+*The crypto bots' own key (built 2027-01-01).* They and their email read the User setting
+`CRYPTO_KALSHI_PRIVATE_KEY_PATH` from the registry at each start. Unset, they sign as before. Set,
+it is the only key they try: a missing file, one with no id line, or a key Kalshi refuses stops
+the start (`start REFUSED` in the bot's log, a new try every 30 s). Nothing else reads it.
 
 *The crypto bots (31), about 10 minutes.*
 1. Make B's key file with its id line, beside the other key files. The command prints nothing of the key:
@@ -348,6 +348,7 @@ when the file is missing or names no id. The crypto digest reads the same settin
    ```powershell
    [Environment]::SetEnvironmentVariable('CRYPTO_KALSHI_PRIVATE_KEY_PATH', "$env:USERPROFILE\Downloads\Jack_Kalshi_crypto.txt", 'User')
    ```
+   From here a crypto bot that restarts by itself is already on B.
 3. Restart the fleets with their own script. Stopping and starting the tasks is NOT enough: a
    new launcher adopts the bot that is still up, and it goes on trading on A.
    ```powershell
@@ -355,10 +356,12 @@ when the file is missing or names no id. The crypto digest reads the same settin
    ```
    The script kills the bots, so their orders on A stay until they expire, 10 minutes at most.
    Nothing can cross meanwhile: both sets of orders are post-only.
-4. Check: each bot's log names B; after 10 minutes `switch_rehearsal.py book` shows no `cmm`,
+4. Check: each bot's log says `signing with key 4d04cbb6...`; after 10 minutes `switch_rehearsal.py book` shows no `cmm`,
    `cay` or `cud` order on A; B's bot stands off the crypto events, and A's follows through the
    shared stand-off list. The old crypto positions ride ($291 at cost on 1/01).
    The fleet's cash is on shard 2.
+   The crypto email's first morning compares B's new book with A's old one: ignore its day change.
+   In the portfolio email, B's crypto and weather bots count under "Hand positions".
 * *Way back:* remove the setting (value `$null`) and run the restart script again.
 
 *The cloud jobs (15, one secret).* No workflow needs an edit, and the old
@@ -375,10 +378,12 @@ when the file is missing or names no id. The crypto digest reads the same settin
 size first (go-live step 7), so that A can stop with nothing lost in quoting. Do it just after
 the 5 a.m. CT roll, when the day's files are nearly empty.
 
+*The reports (built 2027-01-01).* The portfolio email signs as the main bot's account, and a
+letter stays with its account: after the move its first half says Account B. Each kept morning
+names its account's keys from 2027-01-02, and one kept by the other account is never a day's start.
+`switch_rehearsal.py reports` builds the whole email as it will look, on copies.
+
 *What has to be built or decided first.*
-* **The portfolio email.** After step 5 its two parts would both read the old account (`reports`
-  prints BLOCK). It has to log in as `imm_two_accounts` does, and its history files have to
-  change places with B's, or the first day's P&L is the difference between the two accounts.
 * **The position caps.** With the mirror taken out, the new bot counts its own book only, and the
   old account's positions ($181k at cost on 1/01) drop out of every cap. Jack decides: keep
   counting them until they settle (needs building), or start the caps fresh.
@@ -386,6 +391,10 @@ the 5 a.m. CT roll, when the day's files are nearly empty.
   state file an account (`run-logs\risk\state_a.json`, `state_b.json`). Keys and files change
   places together, with the daemon stopped, or it reads the gap between the two accounts as a
   loss. Written from its code, not rehearsed.
+* **Rewards paid** (`imm_reward_recon.py`, 07:50 ET) reads the main bot's account only, so what
+  Kalshi still pays the old account in its last days (0-3 days after a period ends) is not read.
+* **The dashboard, the morning review and the limits audit** go on calling the second half
+  "Account B" when it is the old account.
 
 *The steps.*
 1. Stop A for good, with B still quoting. **Not with A's HALT: that stops both bots.**
@@ -409,19 +418,28 @@ the 5 a.m. CT roll, when the day's files are nearly empty.
    `restart_imm.ps1 -Instance b -Task`. B's orders go on resting and wait in
    `restart_handoff.json`. **From here the new bot has 20 minutes** (past that it cancels them
    and starts afresh, which is safe but costs quoting time).
-4. Move the files: `switch_rehearsal.swap_files` archives A's seven account files and the day's fills
-   and settlements, and copies B's in. Stops, waves, fairs and history stay. Move
-   `mirror\registry.sqlite` and `mirror_sibling.txt` aside too: B's orders are still listed
-   there, and the new bot refuses to start while they are.
-5. Swap the two key pairs (User), so that the main bot signs as B and every report's second
+4. Swap the two key pairs (User), so that the main bot signs as B and every report's second
    account becomes the old one: `IMM_KALSHI_API_KEY_ID` / `_PRIVATE_KEY_PATH` = B's id and file;
    `IMM_B_KALSHI_API_KEY_ID` / `_PRIVATE_KEY_PATH` = the old account's id (`c2283936...`) and
-   `Lisa_Kalshi.txt`.
+   `Lisa_Kalshi.txt`. Open a new PowerShell for the next steps.
+5. Move the files. Each command says what it would do without `--do`, refuses while a bot runs or
+   when the files already match the keys, and keeps a copy of all it touches:
+   ```powershell
+   python C:\Users\jackd\Documents\KL\switch_accounts.py bots --do
+   ```
+   Each bot's own account files change places (the old account's record then sits where the reports
+   look for the second account), and the guard's order list and `mirror_sibling.txt` are set aside:
+   B's orders are still listed there, and the new bot refuses to start while they are.
+   Stops, waves, fairs and history stay.
+   ```powershell
+   python C:\Users\jackd\Documents\KL\switch_accounts.py email --do
+   ```
+   The portfolio email's kept mornings change places. This one can wait until after step 6.
 6. Enable and start `KL incentive_mm`. Its log must show B's key and `adopted N resting imm-
    order(s)`, and the first cycle B's positions.
-* *Way back* (any time before the old account's files are deleted): stop the bot, `undo_swap`, the
-  key pairs as they were, `mirror_sibling.txt` and the registry back, enable both tasks.
-  The rehearsal puts A's folder back byte for byte.
+* *Way back* (any time before the old account's files are deleted): stop the bot, put the key pairs
+  back, run the two commands again, and enable both tasks. The rehearsal puts both folders back
+  byte for byte.
 
 Decide then which coexist events still apply: the hand positions stay on the old account.
 

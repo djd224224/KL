@@ -100,6 +100,9 @@ mornings are portfolio_daily\account_b_snapshot_YYYY-MM-DD.json and
 account_b_history.csv. The email opens with A, B and both together, and B's day
 split between its IMM and Jack's hand positions. If B cannot be read the email
 says so and A's part goes out. IMM_REPORT_B=0 = the email as it was.
+When the main bot moves to account B the two key pairs change places, and so do the
+kept mornings (switch_accounts.py email): the first half is then account B's. Each
+morning names its account's keys; one kept by the other account is never a day's start.
 
 Idempotent via a sent-marker in run-logs\portfolio-digest\. Same
 Modern-Standby retry loops as send_daily_digest.py (task can fire mid-sleep
@@ -144,7 +147,7 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 
 # Import AFTER the env fixup so the module-level cred constants pick them up.
 import pytz  # noqa: E402
-from crypto_touch_mm import build_client, log  # noqa: E402
+from crypto_touch_mm import log  # noqa: E402
 import imm_dashboard as dash  # noqa: E402  (family_of: stdlib-only import)
 import imm_next7  # noqa: E402
 import imm_rewards_paid  # noqa: E402
@@ -967,6 +970,57 @@ def mark_positions(tickers, mark_info, prior_marks):
             marks[tk] = None
             mark_src["at_cost"] += 1
     return marks, mark_src
+
+
+# ----------------------------------------------------------------------------
+# Whose account, whose mornings (Jack 2027-01-01: "Yes", to the portfolio email fix)
+# ----------------------------------------------------------------------------
+# The email signed with the fleet's key. Once the main bot moves to the second account
+# (MIRROR_RUNBOOK.md, Phase 3) both of its halves would have read the old one. It now asks
+# imm_two_accounts for the main bot's account, as the other half does. The kept mornings
+# change places then too (switch_accounts.py email); until they have, a morning that names
+# the OTHER account's keys is no start for the day, and nothing is written over it.
+
+def build_client():
+    """The main account's signed client: the account the main IMM bot runs on."""
+    import imm_two_accounts as two
+    return two.reads_as("a").signed_client()
+
+
+def account_key_ids(client):
+    """The account behind a client, by its API keys (the first 8 characters of each id):
+    kept in its mornings. None when the list does not load."""
+    try:
+        got = client.get("/api_keys").get("api_keys") or []
+        return sorted({str(k.get("api_key_id") or "")[:8] for k in got} - {""}) or None
+    except Exception as e:  # noqa: BLE001
+        log(f"! the account's key list not read: {e!r}")
+        return None
+
+
+def slot_key_ids() -> dict:
+    """{"a": ids, "b": ids}: B's only when there are two accounts to report."""
+    import imm_two_accounts as two
+    out = {"a": None, "b": None}
+    try:
+        if "b" in two.accounts(a_dir=IMM_STATUS_DIR):
+            out["a"] = account_key_ids(build_client())
+            out["b"] = account_key_ids(two.reads_as("b").signed_client())
+    except Exception as e:  # noqa: BLE001
+        log(f"! whose mornings these are was not checked: {e!r}")
+    return out
+
+
+def is_other_accounts(prior, ids, slot: str) -> bool:
+    """Is this kept morning the other account's? Only on proof: it names a key of the other
+    account and none of this one's (a rotated key alone is never that)."""
+    kept = set((prior or {}).get("account") or [])
+    mine, other = ids.get(slot) or [], ids.get("b" if slot == "a" else "a") or []
+    return bool(kept & set(other)) and not kept & set(mine)
+
+
+KEPT_NOTE = ("the kept mornings are still the other account's, so this account's day starts "
+             "tomorrow and nothing was saved: run switch_accounts.py email --do")
 
 
 # ----------------------------------------------------------------------------
@@ -3817,7 +3871,7 @@ def b_bot_line(status_dir: str) -> str:
         return ""
 
 
-def account_b(now_utc: datetime, today_str: str):
+def account_b(now_utc: datetime, today_str: str, ids=None):
     """Account B's morning, or None with one account to report (IMM_REPORT_B=0, or
     its bot has never saved a state): {"pf", "split", "pos", "day", "bot",
     "in_transit"}, or {"error": why}. Never raises."""
@@ -3831,8 +3885,8 @@ def account_b(now_utc: datetime, today_str: str):
     try:
         log("account B: reading")
         client = two.reads_as("b").signed_client()
-        pf = build_portfolio(now_utc, with_unpaid=False, client=client,
-                             load_prior=lambda d: load_prior_b(d, now_utc))
+        pf = build_kept(now_utc, ids or {}, "b", lambda d: load_prior_b(d, now_utc),
+                        with_unpaid=False, client=client)
     except Exception as e:
         log(f"! account B not read: {e!r}")
         return {"error": f"{type(e).__name__}: {e}"}
@@ -3864,6 +3918,25 @@ def account_b(now_utc: datetime, today_str: str):
         log(f"! withdrawals on their way out not read: {e!r}")
     log(f"account B: read, value ${pf['account_value']:,.2f}")
     return out
+
+
+def build_kept(now_utc: datetime, ids: dict, slot: str, load_prior, **kw) -> dict:
+    """build_portfolio from the slot's own mornings; "kept_wrong" when the newest one is the
+    other account's. The snapshot names its account for tomorrow's check."""
+    wrong = []
+
+    def own(day):
+        prior = load_prior(day)
+        if is_other_accounts(prior, ids, slot):
+            log(f"! {KEPT_NOTE}")
+            wrong.append(day)
+            return None
+        return prior
+    pf = build_portfolio(now_utc, load_prior=own, **kw)
+    pf["kept_wrong"] = bool(wrong)
+    if ids.get(slot):
+        pf["snapshot"]["account"] = ids[slot]
+    return pf
 
 
 def b_day(split):
@@ -3914,7 +3987,9 @@ def both_accounts(pf, split, b) -> dict:
     "notes"}. Each account's P&L leaves out its own deposits and withdrawals, so
     money moved from one to the other cancels; while it is on its way
     (pending_out) it is added back here. day None = why says so."""
+    import imm_two_accounts as two
     pb, sb = b["pf"], b["split"]
+    la, lb = two.letters()
 
     def plus(x, y):
         return None if x is None or y is None else round(x + y, 2)
@@ -3927,8 +4002,11 @@ def both_accounts(pf, split, b) -> dict:
            "positions": plus(pf["kalshi_positions_value"], pb["kalshi_positions_value"]),
            "profit": plus(plus(pf.get("total_profit"), pb["total_profit"]), transit or 0.0),
            "day": None, "why": "", "notes": []}
+    for n, p in ((la, pf), (lb, pb)):
+        if p.get("kept_wrong"):
+            out["notes"].append(f"account {n}: {KEPT_NOTE}")
     if transit:
-        who = " and ".join(f"{n} ${now[k]:,.2f}" for k, n in (("a", "A"), ("b", "B")) if now[k])
+        who = " and ".join(f"{n} ${now[k]:,.2f}" for k, n in (("a", la), ("b", lb)) if now[k])
         out["notes"].append(f"withdrawn and still pending, in neither account's value: {who}; "
                             "both accounts' profit and day count it")
     if now is None:
@@ -3939,12 +4017,12 @@ def both_accounts(pf, split, b) -> dict:
         out["why"] = "from tomorrow"
     elif split["d_day"] is None or d_a != d_b:
         out["why"] = "n/a"
-        out["notes"].append(f"no day for both: account A's runs from {d_a or 'today'}, "
-                            f"account B's from {d_b}")
+        out["notes"].append(f"no day for both: account {la}'s runs from {d_a or 'today'}, "
+                            f"account {lb}'s from {d_b}")
     else:
         moved = 0.0 if transit is None or was is None else transit - _f(was["a"]) - _f(was["b"])
         out["day"] = round(split["d_day"] + sb["d_day"] + moved, 2)
-        unread = [n for n, s in (("A", split), ("B", sb)) if s["transfers"] is None]
+        unread = [n for n, s in ((la, split), (lb, sb)) if s["transfers"] is None]
         if unread:
             out["notes"].append(f"{' and '.join(unread)}'s deposits and withdrawals did not load: "
                                 "money moved between the accounts would show as profit or loss")
@@ -3954,10 +4032,12 @@ def both_accounts(pf, split, b) -> dict:
 def b_rows(pf, split, b):
     """The top table: [(name, value, cash, positions, day, profit)], a day as
     its words where there is no number."""
+    import imm_two_accounts as two
     pb, both = b["pf"], both_accounts(pf, split, b)
-    return ([("Account A", pf.get("account_value"), pf["cash"], pf["kalshi_positions_value"],
+    la, lb = two.letters()
+    return ([(f"Account {la}", pf.get("account_value"), pf["cash"], pf["kalshi_positions_value"],
               "from tomorrow" if split["d_day"] is None else split["d_day"], pf.get("total_profit")),
-             ("Account B", pb["account_value"], pb["cash"], pb["kalshi_positions_value"],
+             (f"Account {lb}", pb["account_value"], pb["cash"], pb["kalshi_positions_value"],
               "from tomorrow" if b["split"]["d_day"] is None else b["split"]["d_day"],
               pb["total_profit"]),
              ("Both", both["value"], both["cash"], both["positions"],
@@ -3995,8 +4075,10 @@ B_PROFIT_NOTE = "account B's total profit is all time: hand trading from before 
 
 
 def b_error_line(b) -> str:
-    return (f"Account B could not be read this morning ({str(b['error'])[:200]}). "
-            "Everything below is account A alone.")
+    import imm_two_accounts as two
+    la, lb = two.letters()
+    return (f"Account {lb} could not be read this morning ({str(b['error'])[:200]}). "
+            f"Everything below is account {la} alone.")
 
 
 def b_text(pf, split, b) -> list:
@@ -4011,7 +4093,7 @@ def b_text(pf, split, b) -> list:
     out = [f"{'':10s} {'VALUE':>14s} {'CASH':>14s} {'POSITIONS':>14s} {'DAY':>14s} {'TOTAL PROFIT':>14s}"]
     out += [f"{n:10s} {cell(v):>14s} {cell(c):>14s} {cell(p):>14s} {cell(d, True):>14s} {cell(t, True):>14s}"
             for n, v, c, p, d, t in rows]
-    out += [f"  Account B, {k}: {w}" for k, w in b_detail(b)]
+    out += [f"  {rows[1][0]}, {k}: {w}" for k, w in b_detail(b)]
     return out + [f"  ({n})" for n in notes + [B_PROFIT_NOTE]]
 
 
@@ -4034,7 +4116,7 @@ def b_html(pf, split, b) -> str:
                  f'<td style="{TDL}">{n}</td>{cell(v)}{cell(c)}{cell(p)}{cell(d, True)}{cell(t, True)}</tr>')
     h.append("</table>")
     h.append(f'<div style="color:{C_INK2};font-size:13px;margin-bottom:10px">'
-             + "<br>".join(f"<b>Account B, {_esc(k)}</b>: {w}" for k, w in b_detail(
+             + "<br>".join(f"<b>{rows[1][0]}, {_esc(k)}</b>: {w}" for k, w in b_detail(
                  {**b, "bot": _esc(b["bot"])}, show=_pnl_span))
              + f'<br><span style="color:{C_MUTED};font-size:12px">'
              + "<br>".join(_esc(n[0].upper() + n[1:]) + "." for n in notes + [B_PROFIT_NOTE])
@@ -4170,7 +4252,10 @@ def build_email(pf, history, chart_ok: bool, imm=None, advice=None, imm_events=N
         subject += imm["subject_flag"]
 
     # ---- plain text ---------------------------------------------------------
-    a_ = "Account A: " if acct_b else ""      # whose figures these are, once there are two
+    a_ = ""                                   # whose figures these are, once there are two
+    if acct_b:
+        import imm_two_accounts as two
+        a_ = f"Account {two.letters()[0]}: "
     if acct_b:
         try:
             b_part = b_text(pf, split, acct_b), b_html(pf, split, acct_b)
@@ -4576,7 +4661,8 @@ def main(argv=None) -> int:
     attempts = 1 if (args.test or args.dry_run) else 8
     for attempt in range(1, attempts + 1):
         try:
-            pf = build_portfolio(now_utc)
+            ids = slot_key_ids()
+            pf = build_kept(now_utc, ids, "a", load_prior_snapshot)
             break
         except Exception as e:
             log(f"build attempt {attempt}/{attempts} failed: {e!r}")
@@ -4587,7 +4673,7 @@ def main(argv=None) -> int:
 
     # Persist state at build time (real runs only): a failed send must still
     # baseline tomorrow's diff.
-    history = load_history()
+    history = [] if pf["kept_wrong"] else load_history()
     history_preview = upsert_history(history, today_str, pf["cash"],
                                      pf["positions_value"], pf["equity"],
                                      pf["kalshi_positions_value"],
@@ -4596,7 +4682,7 @@ def main(argv=None) -> int:
                                      pf.get("subs_equity"),
                                      pf.get("deposited"), pf.get("withdrawn"),
                                      pf.get("collateral_returned"))
-    if not (args.test or args.dry_run):
+    if not (args.test or args.dry_run or pf["kept_wrong"]):
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(snapshot_path(today_str), "w", encoding="utf-8") as f:
             json.dump(pf["snapshot"], f, indent=1)
@@ -4604,8 +4690,8 @@ def main(argv=None) -> int:
         log(f"snapshot + history written for {today_str}")
 
     # account B, once A's morning is safe: it can neither hold nor change it
-    b = account_b(now_utc, today_str)
-    if b and not b.get("error") and not (args.test or args.dry_run):
+    b = account_b(now_utc, today_str, ids)
+    if b and not b.get("error") and not (args.test or args.dry_run or b["pf"].get("kept_wrong")):
         try:
             save_b(b, today_str)
             log(f"account B: snapshot + history written for {today_str}")
