@@ -1096,6 +1096,21 @@ class TestFairRun(unittest.TestCase):
                 bot.fairs.own.dull[s] -= pm.pf.po.DULL_S + t
             self.assertEqual(self.rank(bot)[1], ships[:3])        # two whose last look is the longest ago
 
+    def test_with_no_limit_a_ranking_reads_every_one_every_time(self):
+        """Jack 2027-01-01, of what a ranking left unread: "fix"."""
+        ships = [f"stsc-suez-week-2099-01-10-gt{n}" for n in (10, 20, 30, 40, 50)]
+        bot = self.own_bot(ships)
+        bot.cfg.follow_books, bot.cfg.dull_s = pm.NO_LIMIT, 0.0
+        with mock.patch.object(pm, "FOLLOW_BOOKS", 2):
+            self.assertEqual(self.rank(bot)[1], ships)            # not the two best paid only
+            for s in ships[1:]:
+                self.x.books[s] = book(20, 60)
+            self.assertEqual(self.rank(bot)[1], ships)
+            self.assertEqual(sorted(bot.fairs.own.dull), ships[1:])
+            self.assertEqual(self.rank(bot)[1], ships)            # nothing to rest there, and read again all the same
+        c = pm.Config.fair_test()
+        self.assertEqual((c.candidate_books, c.follow_books, c.dull_s), (pm.NO_LIMIT, pm.NO_LIMIT, 0.0))
+
     def test_an_evening_s_pool_counts_for_its_six_hours(self):
         bot = self.bot([DEM, WX], day_of_programs="^weather_daily_", standdown_min=0.0)
         tp = self.x.rows[1]["timePeriods"][0]

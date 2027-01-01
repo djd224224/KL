@@ -12634,6 +12634,18 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - **Off.** `IMM_POWER_FAIR_ENABLE=0` (power out), `IMM_HURRICANE_FAIR=0` (limits and leads), `IMM_HURRICANE_FAIR_LEAD=0` (leads alone), `IMM_SHELL_PAD_ANY_TOUCH=0` (pads): launcher env + `restart_imm.ps1 -Task`.
 - **Tests:** test_power_fair, test_hurricane_fair, test_incentive_mm TestPowerAndHurricaneFairs and TestOct26FairGates.
 
+## 2027-01-01 — Power, oil monthlies and Treasuries at twice their base, the NEAR yearlies at 200 (Jack: "2x the base price of power, oil, treasury. 200 on crypto")
+
+- **On the family size wire**, so the rung, the per-market and per-event caps, the skew knees and the $1-floor projection double together. Contracts a side: weekday day / evening / 0-8 ET, then Saturday 0-8 ET; caps a market on a weekday / a Saturday, and an event:
+  - monthly power (`POWER_FAIR_SIZE_MULT` 2): 40 / 60 / 120, 240; 300 / 400, 2,000. It had a flat 150 a market at every hour (`POWER_FAIR_MAX_POSITION`, now 0 = none).
+  - the five WTI / Brent monthlies (`HIT_MONTHLY_SIZE_MULT` 2): the same. The weekly and daily hit ladders stay x1.
+  - Treasuries (`RATES_SIZE_MULT` 1.5 -> 3), every KXUST* tenor and the yield ladders: 60 / 90 / 180, 360; 450 / 600, 3,000.
+  - A deep book still rests up to x3 of the rung, inside the cap, as before.
+- **KXNEARMAXY / KXNEARMINY** (`NEAR_YEARLY_CT` 200): one 200 a side at every hour, 200 the most a market holds; its price band, event cap and fair are untouched. They are the crypto one-touch markets no fleet bot trades; the fleets' own 200 is in CRYPTO_MM_HANDOFF.md.
+- **Unchanged:** every fair and gate, the hurricanes, account B (its hard 5 an order).
+- **Off:** `IMM_POWER_FAIR_SIZE_MULT=1`, `IMM_HIT_MONTHLY_SIZE_MULT=1`, `IMM_RATES_SIZE_MULT=1.5`, `IMM_NEAR_YEARLY_CT=0`: launcher env + `restart_imm.ps1 -Task`. `IMM_POWER_FAIR_MAX_POSITION=150` alone = power as it shipped.
+- **Tests:** test_incentive_mm `test_x3_family_size`, `test_power_joins_by_its_gate_alone_and_does_not_lead`, `test_the_near_yearlies_rest_a_flat_200`, TestHitFamily.
+
 ## 2026-12-31 — The digest's override banner stays quiet when the bot's stop is no later than Kalshi's own schedule (Jack: "Yes", to keeping it quiet when the stop is before Kalshi's own close time)
 
 - **What fired.** KXWATECHEMP-27FEB28 was in the red banner from 12/31 and would have been for 74 mornings: the ticker says Feb 28 and our time is Mar 15 10:00 ET (the BLS state release), so the cutoff audit reads it +15d LATE. Kalshi's own schedule says Mar 15 too: its milestone runs 09:00-10:00 ET and its markets close 09:59 ET. The bot stops 09:50 ET. Only the ticker's date is off.

@@ -131,6 +131,30 @@ the MIN bots added -$430 of touch sales into it), in `MonthlyTouchMarketMaker` o
 Reward-program x2.5 OFF since 2026-12-05 10:37Z (Jack "Yes"): `$ProgramMult = "1"` in
 run_crypto_touch_mm.ps1 sets CMM_PROGRAM_SIZE_MULT=1 (3x8 ladder and 1x caps during programs).
 
+## 200 a side while a market's reward program is live (2027-01-01, Jack "200 on crypto")
+
+Monthly and yearly bots. A market whose LIQUIDITY program is live rests **one 200-contract order a
+side at its ladder's top price** (the 12/02 top-rung rule) instead of 3x8 / 3x3; with no program,
+nothing changes. `$ProgramSide = "200"` in run_crypto_touch_mm.ps1 and run_crypto_annual_mm.ps1
+(CMM_ / CAY_PROGRAM_SIDE_CONTRACTS; the code default is 0 = off). Weekly and above/below bots: off.
+- **No loss limit moved.** $450 (monthly) / $180 (yearly) at risk an event and direction, skew,
+  reduce-only at 900 / 360, the momentum stand-down and the fleet risk gate ($500 / $1,200 /
+  $2,000) are as they were and cut the 200 wherever they bind. This is NOT the old x2.5
+  (`$ProgramMult`, still "1"), which scaled those limits too and is what hurt on 12/04.
+- **Contract caps rise only to carry it:** yearly 120 -> 200 a market; an event to 200 x its program
+  markets where that is more than 1,500 / 600.
+- **The $ room is shared over the strikes** (`fair_share_contracts`): equal dollars each, what a
+  cheap strike does not need going to the rest, cut sizes rounded down to 10. Spent nearest the
+  money first, as the small ladder spends it, one or two 200s would have left the rest dark.
+- **What rests, one dry cycle of this code on the 1/01 18:25Z books, every listed program treated as
+  live (MODELLED):** monthly 135 sides, 68 at 200, mean 142; yearly 109 sides, 19 at 200, median 60.
+  If every coin moved 10% at once and everything on the losing side filled: about $2,800, against
+  $440 at the old sizes. The gate counts what has FILLED, so one fast sweep can pass its $1,200.
+- Every cycle's lines carry `program size 200`; the status file `program_side_contracts`; the caps
+  email lets a market hold the program size.
+- Off: `$ProgramSide = "0"` in that launcher, then `restart_crypto_fleets.ps1 -Fleet touch|annual`.
+- Tests: TestFixedProgramSize, TestFairShareContracts, TestFixedProgramSizeAnnual.
+
 ## Monthly size 1.5x (2026-11-01, Jack "1.5x now")
 
 Ladder **3x8** (was 3x5; 7.5 is not a whole contract, so the ladder rounds up while every cap is

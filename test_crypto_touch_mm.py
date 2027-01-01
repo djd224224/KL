@@ -2316,6 +2316,151 @@ class TestRewardProgramSize(unittest.TestCase):
             self.assertNotIn("program_size_mult", _rjson.load(f))
 
 
+class TestFairShareContracts(unittest.TestCase):
+    """The $-at-risk room shared over the strikes (Jack 2027-01-01 "200 on crypto")."""
+
+    def test_nothing_is_cut_while_the_room_covers_everyone(self):
+        inf = float("inf")
+        self.assertEqual(mm.fair_share_contracts(450, 0.5, 200, [(0.5, 200), (0.3, 200)]), inf)
+        self.assertEqual(mm.fair_share_contracts(inf, 0.5, 200, [(0.5, 200)]), inf)
+        self.assertEqual(mm.fair_share_contracts(10, 0.0, 200), inf)      # no risk in it
+
+    def test_an_equal_share_in_dollars_and_small_wants_leave_theirs(self):
+        # $180 over three: the 5c strike needs $10, the other two split $170
+        later = [(0.5, 200), (0.05, 200)]
+        self.assertEqual(mm.fair_share_contracts(180, 0.5, 200, later), 170)
+        self.assertEqual(mm.fair_share_contracts(180, 0.05, 200, [(0.5, 200)] * 2), float("inf"))
+        self.assertEqual(mm.fair_share_contracts(180, 0.25, 200, [(0.5, 200)] * 3), 180)   # $45
+        self.assertEqual(mm.fair_share_contracts(4, 0.5, 200), 8)         # under the step: as it is
+        self.assertEqual(mm.fair_share_contracts(-5, 0.5, 200), 0)
+
+    def test_the_sum_never_passes_the_room_and_no_strike_is_starved(self):
+        import random
+        rng = random.Random(7)
+        for _ in range(300):
+            units = [rng.randint(5, 95) / 100 for _ in range(rng.randint(1, 13))]
+            budget, used, got = rng.choice([60, 180, 450]), 0.0, []
+            for i, u in enumerate(units):
+                n = min(200, mm.fair_share_contracts(budget - used, u, 200,
+                                                     [(v, 200) for v in units[i + 1:]]))
+                used += n * u
+                got.append(n)
+            self.assertLessEqual(used, budget + 1e-6)
+            self.assertGreaterEqual(min(got), 1, (budget, units))
+
+
+class TestFixedProgramSize(TestRewardProgramSize):
+    """One 200-lot a side while a market's program is live (Jack 2027-01-01 "200 on
+    crypto"), every loss limit where it was."""
+
+    class Side(mm.MonthlyTouchMarketMaker):
+        program_size_mult = 1.0          # as run_crypto_touch_mm.ps1 sets them
+        program_side = 200
+
+    # the parent's own checks are of the x2.5 ladder: not run twice
+    for _n in [n for n in dir(TestRewardProgramSize) if n.startswith("test_")]:
+        locals()[_n] = None
+    del _n
+
+    def _both(self, **kw):
+        return self._run(cls=self.Side, programs=self._live(self.t_cheap, self.t_mid), **kw)
+
+    def test_off_by_default_and_on_in_both_launchers(self):
+        import crypto_annual_mm as ann
+        import crypto_touch_mm_weekly as wk
+        import crypto_updown_mm as ud
+        for cls in (mm.TouchMarketMaker, mm.MonthlyTouchMarketMaker, wk.WeeklyTouchMarketMaker,
+                    ud.UpDownMarketMaker, ann.AnnualMarketMaker):
+            self.assertEqual(cls.program_side, 0, cls.__name__)
+        here = _ros.path.dirname(_ros.path.abspath(mm.__file__))
+        for name, var in (("run_crypto_touch_mm.ps1", "CMM_PROGRAM_SIDE_CONTRACTS"),
+                          ("run_crypto_annual_mm.ps1", "CAY_PROGRAM_SIDE_CONTRACTS")):
+            with open(_ros.path.join(here, name), encoding="utf-8-sig") as f:
+                src = f.read()
+            self.assertIn('$ProgramSide = "200"', src, name)
+            self.assertIn(f"set {var}=$ProgramSide&& ", src, name)      # inside the cmd line
+            self.assertIn("${ProgramEnv}set C", src, name)
+        # the weekly class pins its own zero, whatever the monthly's env says
+        self.assertIn("program_side", vars(wk.WeeklyTouchMarketMaker))
+
+    def test_200_a_side_at_the_ladders_top_price(self):
+        _b, c_plain, _p, _ = self._run(cls=self.Side, programs=[])
+        bot, client, sizes, lines = self._run(cls=self.Side, programs=self._live(self.t_mid))
+        self.assertEqual(sizes[self.t_mid], {"bid": [200], "ask": [200]})
+        self.assertEqual(sizes[self.t_cheap], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+        px = lambda c, side: [o[f"{side}_price"] for o in c.created
+                              if o["ticker"] == self.t_mid and o["side"] == side]
+        self.assertEqual(px(client, "yes"), [max(px(c_plain, "yes"))])
+        self.assertEqual(px(client, "no"), [max(px(c_plain, "no"))])     # the lowest ask
+        self.assertTrue(any("program size 200" in ln for ln in lines))
+
+    def test_no_program_no_change(self):
+        _b, _c, a, _ = self._run(programs=[], cls=self.Side)
+        _b, _c, b, _ = self._run(programs=self._ended(self.t_mid), cls=self.Side)
+        want = {t: {"bid": [8, 8, 8], "ask": [8, 8, 8]} for t in (self.t_mid, self.t_cheap)}
+        self.assertEqual((a, b), (want, want))
+
+    def test_the_dollar_cap_holds_and_both_strikes_keep_quoting(self):
+        class Tight(self.Side):
+            max_event_risk_dollars = 60.0
+        _b, _c, sizes, _ = self._run(cls=Tight, programs=self._live(self.t_cheap, self.t_mid))
+        bid = {t: sum(sizes[t]["bid"]) for t in sizes}
+        ask = {t: sum(sizes[t]["ask"]) for t in sizes}
+        fair = {self.t_cheap: .32, self.t_mid: .40}
+        self.assertLessEqual(sum(bid[t] * fair[t] for t in fair), 60)
+        self.assertLessEqual(sum(ask[t] * (1 - fair[t]) for t in fair), 60)
+        # $30 each, down to the 10; what the rounding leaves goes to the next strike
+        self.assertEqual(bid, {self.t_mid: 70, self.t_cheap: 100})
+        self.assertEqual(ask, {self.t_mid: 50, self.t_cheap: 40})
+
+    def test_no_loss_limit_moves(self):
+        seen = []
+        real = crypto_risk.Gate
+
+        def spy(*a, **kw):
+            seen.append(kw.get("limit_mult", 1.0))
+            return real(*a, **kw)
+        with mock.patch.object(crypto_risk, "Gate", side_effect=spy):
+            bot, _c, _s, _l = self._both(gate="on")
+        self.assertEqual(seen, [1.0])
+        self.assertEqual(bot.event_cap_mult(time.time()), 1.0)
+        # past the $450 a direction, and past reduce-only: nothing more on that side
+        _b, _c, s, _ = self._both(positions={self.t_cheap: -680.0})
+        self.assertFalse(any(v.get("ask") for v in s.values()))
+        _b, _c, s, _ = self._both(positions={self.t_cheap: 950.0})
+        self.assertFalse(any(v.get("bid") for v in s.values()))
+
+    def test_the_market_cap_still_trims_it(self):
+        _b, _c, s, _ = self._both(positions={self.t_mid: 220.0})
+        self.assertEqual(s[self.t_mid]["bid"], [80])           # 300 - 220
+        self.assertEqual(s[self.t_mid]["ask"], [200])
+
+    def test_the_event_cap_carries_200_on_every_program_market(self):
+        class Small(self.Side):
+            max_event = 120.0
+        _b, _c, s, _ = self._run(cls=Small, programs=self._live(self.t_cheap, self.t_mid))
+        self.assertEqual([s[t][k] for t in (self.t_cheap, self.t_mid) for k in ("bid", "ask")],
+                         [[200]] * 4)
+        _b, _c, s, _ = self._run(cls=Small, programs=[])       # no program: 120 as it was
+        self.assertLessEqual(sum(sum(v["bid"]) for v in s.values()), 120)
+
+    def test_placement_backstops(self):
+        bot = self.Side(SOL_MAX, FakeClient(), live=True)
+        bot.alerter.enabled = False
+        bot.state.program_windows = {"T1": [(0.0, 2e9)]}
+        put = lambda t, n, now=1.0: bot.place_with_side_cap([mm.Quote(t, "bid", 45, n)], [], set(), now)
+        self.assertEqual([put("T1", 200), put("T1", 201), put("T2", 200), put("T2", 8),
+                          put("T1", 200, 2e9 + 1)], [1, 0, 0, 1, 0])
+
+    def test_status_says_so(self):
+        bot, _c, _s, _ = self._both()
+        bot.write_status(self.now)
+        with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
+            st = _rjson.load(f)
+        self.assertEqual((st["program_side_contracts"], st["program_markets_live"],
+                          st["program_caps_mult"]), (200, 2, 1.0))
+
+
 # ---- rule 5: the momentum stand-down (Jack 2026-12-05 "build a momentum stand down") --
 
 import json as _mjson                              # noqa: E402

@@ -53,6 +53,7 @@ UD_EVENT = re.compile(
 STRIKE = re.compile(
     TS + r"\s+(?P<t>KX\S+) (?:strike=(?P<k1>[^:\s]+):?|K=(?P<k2>\S+)) fair=\d+c ext \S+ "
     r"pos=(?P<pos>" + NUM + r") ")
+PROGRAM_SIZE = re.compile(r"[\[ ]program size (\d+)")
 BACKSTOP = re.compile(TS + r" \[[^\]]+\] ! (?P<which>side|level) cap: NOT placing (?P<what>.*)")
 FIRST_TS = re.compile(rb"(?:^|\n)(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ) ")
 
@@ -165,8 +166,13 @@ def scan_bot(fleet, files, cutoff, limits):
                 m = STRIKE.match(line)
                 if m:
                     k = m.group("k1") or m.group("k2")
+                    # at the fixed reward-program size the bot lets a market hold
+                    # that many (crypto_touch_mm.market_cap, 2027-01-01)
+                    lim, ps = limits.get("position"), PROGRAM_SIZE.search(line)
+                    if ps and lim is not None:
+                        lim = max(lim, float(ps.group(1)))
                     track("position", f"{m.group('t')}|{k}", m.group("ts"),
-                          float(m.group("pos")), limits.get("position"))
+                          float(m.group("pos")), lim)
                     continue
             if fleet == "monthly":
                 m = MONTHLY_HEAD.match(line)
