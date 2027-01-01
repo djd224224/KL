@@ -564,7 +564,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     cfg = ASSETS[args.asset]
-    client = mm.build_client()
+    client = mm.build_bot_client()
 
     if args.discover:
         print(discover_report(client))
