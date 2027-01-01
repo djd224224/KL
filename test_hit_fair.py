@@ -93,8 +93,64 @@ DXY = {   # a hit-shaped name on a feed this module does not price (seconds, FX.
     "rules_secondary": "Use Pyth (FX.USDXY) first and ICE as the fallback.",
 }
 
+# the oil monthlies, as listed 2027-01-01
+WTI_HIGH = {
+    "ticker": "KXWTIHIGHM-31JAN27-T86", "strike_type": "greater",
+    "open_time": "2027-01-01T05:10:00Z", "close_time": "2027-02-01T04:59:59Z",
+    "rules_primary": "If any one-minute closing price for WTI crude published by Pyth - WTI is "
+                     "strictly above $86 per Bbl after 12:10 AM ET on Jan 1, 2027 and before 12 AM ET "
+                     "on Feb 1, 2027, the market resolves to Yes.",
+    "rules_secondary": "Settlement uses the close of each one-minute candlestick from Pyth - WTI "
+                       "(Commodities.Index.PYTHOIL/USD, feed 3063). A candle counts if it closes after "
+                       "12:10 AM ET on Jan 1, 2027 and before 12 AM ET on Feb 1, 2027. The same window "
+                       "applies to every strike.",
+}
+BRENT_LOW = {
+    "ticker": "KXBRENTLOWM-31JAN27-T86", "strike_type": "less",
+    "open_time": "2027-01-01T05:10:00Z", "close_time": "2027-02-01T04:59:59Z",
+    "rules_primary": WTI_HIGH["rules_primary"].replace("WTI crude", "Brent crude").replace(
+        "Pyth - WTI", "Pyth - Brent").replace("strictly above", "strictly below"),
+    "rules_secondary": WTI_HIGH["rules_secondary"].replace("Pyth - WTI", "Pyth - Brent").replace(
+        "PYTHOIL/USD, feed 3063", "BRENT/USD, feed 3446"),
+}
+BRENT_MON = {
+    "ticker": "KXBRENTMON-27JAN2917-T87.99", "strike_type": "greater",
+    "open_time": "2027-01-01T11:00:00Z", "close_time": "2027-01-29T22:00:00Z",
+    "rules_primary": "If the close price of the 1-minute candlestick for brent crude oil on January 29, "
+                     "2027 at 5:00 PM EST is above 87.99 USD/Bbl, then the market resolves to Yes.",
+    "rules_secondary": "The settlement value is rounded to the nearest 2 decimal places. If no data is "
+                       "published by the specified source agency for the specified time, then the most "
+                       "recently available published data will be used to resolve the market.",
+}
+
 
 class TestRules(unittest.TestCase):
+    def test_the_oil_monthlies_read(self):
+        h, lo, t = (f.parse_market(m) for m in (WTI_HIGH, BRENT_LOW, BRENT_MON))
+        self.assertEqual((h["shape"], h["feed"], h["level"], h["dir"]), ("touch", "WTI", 86.0, "up"))
+        self.assertEqual((lo["shape"], lo["feed"], lo["level"], lo["dir"]), ("touch", "BRENT", 86.0, "down"))
+        for s in (h, lo):
+            self.assertEqual(s["start"], utc(2027, 1, 1, 5, 10).timestamp())     # 00:10 EST
+            self.assertEqual(s["deadline"], utc(2027, 2, 1, 5).timestamp())      # 00:00 EST
+        self.assertEqual((t["shape"], t["feed"], t["level"], t["dir"]), ("term", "BRENT", 87.99, "up"))
+        self.assertEqual(t["deadline"], utc(2027, 1, 29, 22).timestamp())
+        for s in f.MONTHLY_SERIES:
+            self.assertTrue(f.SERIES_RE.fullmatch(s), s)
+        # the frozen natural gas ladders, and oil's other shapes, are not this family's
+        for s in ("KXNATGASHIGHM", "KXNATGASLOWM", "KXWTI", "KXBRENTD", "KXWTIHIGHY", "KXBRENT15M"):
+            self.assertIsNone(f.SERIES_RE.fullmatch(s), s)
+
+    def test_the_oil_monthlies_fail_closed(self):
+        p = f.parse_market
+        # a bare "brent crude oil" is read off the series' settlement source, for KXBRENTMON alone
+        self.assertIn("no Pyth feed", p(dict(BRENT_MON, ticker="KXWTIMON-27JAN2917-T87.99"))["err"])
+        self.assertIn("strike type", p(dict(BRENT_MON, strike_type="less"))["err"])
+        self.assertIn("candle closes alone", p(dict(WTI_HIGH, rules_secondary=WTI_HIGH[
+            "rules_secondary"].replace("uses the close of each one-minute candlestick",
+                                       "uses each one-minute candlestick's high")))["err"])
+        self.assertIn("window", p(dict(WTI_HIGH, rules_primary=WTI_HIGH["rules_primary"].replace(
+            "on Feb 1, 2027", "on Jan 1, 2026")))["err"])
+
     def test_race_reads_kalshis_text(self):
         s = f.parse_market(GOLD_RACE)
         self.assertEqual((s["shape"], s["feed"], s["lo"], s["hi"], s["yes"]),
@@ -176,6 +232,85 @@ class TestMath(unittest.TestCase):
         self.assertEqual(hm.horizon_var(0.03, 0.02, 0, 126), 0.0)
 
 
+    def test_one_touch_step(self):
+        # no step: the plain touch, whatever the split
+        for x, V, m in ((0.05, 0.01, 0.0), (0.12, 0.009, -0.0045), (0.02, 0.01, -0.005)):
+            for w in (0.2, 0.6):
+                self.assertAlmostEqual(hm.one_touch_step(x, V * w, m * w, 0.0, V * (1 - w), m * (1 - w)),
+                                       hm.one_touch(x, V, m), places=6)
+        # all before the step, or all after it
+        self.assertAlmostEqual(hm.one_touch_step(0.05, 0.01, 0.0, -0.02, 0.0, 0.0), hm.one_touch(0.05, 0.01), places=9)
+        self.assertAlmostEqual(hm.one_touch_step(0.05, 0.0, 0.0, -0.02, 0.01, 0.0), hm.one_touch(0.07, 0.01), places=12)
+        # a step away lowers it, one toward raises it, one past the level touches
+        b = hm.one_touch(0.07, 0.01)
+        self.assertLess(hm.one_touch_step(0.07, 0.004, 0.0, -0.02, 0.006, 0.0), b)
+        self.assertGreater(hm.one_touch_step(0.07, 0.004, 0.0, 0.02, 0.006, 0.0), b)
+        self.assertGreater(hm.one_touch_step(0.02, 1e-6, 0.0, 0.03, 1e-6, 0.0), 0.999)
+        self.assertEqual(hm.one_touch_step(0.0, 0.01, 0.0, 0.0, 0.01, 0.0), 1.0)
+        # the 2027-01-01 simulation's cases (120k paths: 75.23 / 41.37 / 10.52 / 87.84 / 35.14)
+        V = 0.0226 ** 2
+        for x, c, mc in ((0.0258, -0.0225, .7523), (0.068, -0.0225, .4137), (0.14, -0.0225, .1052),
+                         (0.0187, 0.0225, .8784), (0.11, 0.0225, .3514)):
+            self.assertAlmostEqual(hm.one_touch_step(x, V * 8.05, -V * 4.025, c, V * 11.95, -V * 5.975), mc, delta=0.004)
+
+
+class TestRoll(unittest.TestCase):
+    """The Pyth oil index is a futures contract and changes it on known days."""
+
+    def test_the_december_roll_measured_on_the_prints(self):
+        cl = f.roll_closes(2026, 12)
+        self.assertEqual([c.date().day for c in cl], [7, 8, 9, 10, 11])
+        self.assertEqual(f.roll_contracts("BRENT", 2026, 12), ("BZG27", "BZH27"))
+        self.assertEqual(f.roll_contracts("WTI", 2026, 12), ("CLF27", "CLG27"))
+        # the share of the next contract at 13:00 ET: 3 / 23 / 43 / 62 / 84 % measured
+        for d, want in ((7, 0.0), (8, 0.2), (9, 0.4), (10, 0.6), (11, 0.8)):
+            ra = f.roll_ahead("BRENT", utc(2026, 12, d, 18), utc(2026, 12, 31, 22))
+            self.assertAlmostEqual(ra["done"], want)
+        self.assertIsNone(f.roll_ahead("BRENT", utc(2026, 12, 14, 18), utc(2026, 12, 31, 22)))
+
+    def test_january_2027(self):
+        # New Year's Day is no business day: the 5th to the 9th are Jan 8, 11-14
+        self.assertEqual([c.date().day for c in f.roll_closes(2027, 1)], [8, 11, 12, 13, 14])
+        ra = f.roll_ahead("BRENT", utc(2027, 1, 1, 15), utc(2027, 1, 29, 22))
+        self.assertEqual((ra["cur"], ra["next"], ra["done"], ra["to"]), ("BZH27", "BZJ27", 0.0, 1.0))
+        self.assertAlmostEqual(f.roll_step(ra, 90.26, 88.25), math.log(88.25 / 90.26))
+        # part way through, only what is left still steps
+        half = f.roll_ahead("BRENT", utc(2027, 1, 12, 15), utc(2027, 1, 29, 22))
+        self.assertAlmostEqual(half["done"], 0.4)
+        self.assertAlmostEqual(f.roll_step(half, 90.0, 88.0), math.log(88.0 / (0.6 * 90 + 0.4 * 88)))
+        self.assertEqual(f.roll_contracts("WTI", 2027, 11), ("CLZ27", "CLF28"))
+        self.assertIsNone(f.roll_ahead("GOLD", utc(2027, 1, 1), utc(2027, 1, 29)))
+        with self.assertRaises(ValueError):                    # two rolls: nothing here prices it
+            f.roll_ahead("WTI", utc(2027, 1, 1), utc(2027, 2, 27))
+
+    def test_the_fair_carries_it(self):
+        t, h, lo = (f.parse_market(m) for m in (BRENT_MON, WTI_HIGH, BRENT_LOW))
+        r = (7.7, math.log(88.25 / 90.26))
+        self.assertAlmostEqual(f.fair(t, 88.25 / 90.26 * 90.0, 0.0226, None, 20.3),
+                               f.fair(t, 90.0, 0.0226, None, 20.3, 0.0, r), places=9)
+        self.assertLess(f.fair(h, 80.4, 0.0226, None, 20.6, 0.0, r), f.fair(h, 80.4, 0.0226, None, 20.6))
+        self.assertGreater(f.fair(lo, 89.7, 0.0226, None, 20.6, 0.0, r), f.fair(lo, 89.7, 0.0226, None, 20.6))
+        # a point in time: half at the money less the log drift, sure at the end
+        self.assertAlmostEqual(f.fair(t, 87.99, 0.0226, None, 20.3), 0.5 - 0.0203, delta=0.002)
+        self.assertEqual((f.fair(t, 88.0, 0.02, None, 0.0), f.fair(t, 87.9, 0.02, None, 0.0)), (1.0, 0.0))
+
+
+class TestWindowExtremes(unittest.TestCase):
+    def test_prints_and_scaled_candles(self):
+        T = 1_000_000 * 900.0
+        # the perp sits 2% over the index, then rolls level with it: each candle by its own print
+        prints = {T + 900: 90.0, T + 1800: 91.0, T + 2700: 90.5}
+        rows = [(T, 92.3, 91.0, 91.8), (T + 900, 93.5, 91.5, 92.82), (T + 1800, 91.2, 90.1, 90.5)]
+        hi, lo = f.window_extremes(prints, rows, T)
+        self.assertAlmostEqual(hi, 93.5 * 91.0 / 92.82)
+        self.assertAlmostEqual(lo, 91.0 * 90.0 / 91.8)
+        # a print alone past every candle counts; before the window nothing does
+        self.assertEqual(f.window_extremes({**prints, T + 3600: 99.0}, rows, T)[0], 99.0)
+        self.assertEqual(f.window_extremes({**prints, T - 900: 150.0}, rows, T)[0], hi)
+        self.assertIsNone(f.window_extremes({}, rows, T))
+        self.assertIsNone(f.window_extremes(prints, [], T))
+
+
 class TestCalendarAndLimits(unittest.TestCase):
     def test_trading_days_skip_the_weekend(self):
         # Fri 12/18 17:00 ET -> Mon 12/21 17:00 ET: 7 h of Friday + 17 h of Monday
@@ -195,6 +330,10 @@ class TestCalendarAndLimits(unittest.TestCase):
         self.assertIsNone(f.release_window(utc(2026, 12, 19, 13, 30), "GOLD"))  # Saturday
         self.assertIn("FOMC", f.release_window(utc(2026, 12, 9, 19, 0), "GOLD"))  # 12/09 14:00 ET
         self.assertIsNone(f.release_window(utc(2026, 12, 10, 19, 0), "GOLD"))
+        # 2027, the Fed's calendar as of 12/30/2026: eight meetings, January to November
+        self.assertEqual(sum(1 for d in f.FOMC_DAYS if d.year == 2027), 8)
+        self.assertIn("FOMC", f.release_window(utc(2027, 1, 27, 19, 0), "WTI"))
+        self.assertIn("FOMC", f.release_window(utc(2027, 11, 17, 19, 0), "WTI"))
 
     def test_limits(self):
         self.assertEqual(f.limits(0.50, 0.48, 0.52), (47, 53))
@@ -416,7 +555,7 @@ class TestWatch(unittest.TestCase):
         self.assertIn("no perp", snap["feeds"]["GOLD"]["err"])
         self.assertIn("no perp", snap["markets"][self.G]["err"])
         self.assertNotIn("p", snap["markets"][self.G])
-        # no Pyth print in 6 h: no basis
+        # no Pyth print at all: no basis
         k2 = FakeKalshi()
         del k2.prints["KXGOLD15M"]
         w2 = f.HitWatch(k2, lambda: ["KXGOLDHIT"], post=FakeHL(), get_text=cboe)
@@ -441,6 +580,17 @@ class TestWatch(unittest.TestCase):
         w3 = f.HitWatch(k3, lambda: ["KXGOLDHIT"], post=short, get_text=_no_network)
         snap = w3.refresh(NOW)
         self.assertIn("vol", snap["markets"][self.G]["err"])
+
+    def test_a_restart_in_a_long_closure_finds_the_last_prints(self):
+        # 2027-01-01: gold's last print was 16 h old, and a restart left gold and silver dark
+        self.k.print_until = NOW - 20 * 3600
+        snap = self.w.refresh(NOW)
+        self.assertEqual(snap["feeds"]["GOLD"]["print"], 3670.0)
+        self.assertIsNone(snap["feeds"]["GOLD"]["err"])
+        self.assertIn("p", snap["markets"][self.G])
+        n = [q for _p, q in self.k.calls if q.get("series_ticker") == "KXGOLD15M"]
+        self.assertEqual(len(n), 2)                       # 6 h back, then BASIS_MAX_AGE_H
+        self.assertLess(n[1]["min_close_ts"], n[0]["min_close_ts"])
 
     def test_realized_vol_when_the_implied_file_fails(self):
         w = f.HitWatch(self.k, lambda: ["KXGOLDHIT"], post=self.hl, get_text=_no_network)
@@ -478,6 +628,127 @@ class TestWatch(unittest.TestCase):
         self.assertEqual((s["feed"], s["shape"]), ("SILVER", "race"))
         self.assertIn("p", s)
         self.assertFalse(any(q.get("series_ticker") == "KXNOTAFAMILY" for _p, q in self.k.calls))
+
+
+JAN = utc(2027, 1, 5, 15, 0).timestamp()            # Tue 10:00 ET, three days before the roll
+
+
+class FakeMonth(FakeKalshi):
+    """Every settled quarter hour back to min_close_ts, in pages of 1,000; `past` overrides."""
+
+    def __init__(self):
+        super().__init__()
+        self.markets = {"KXWTIHIGHM": [dict(WTI_HIGH)], "KXBRENTLOWM": [dict(BRENT_LOW)],
+                        "KXBRENTMON": [dict(BRENT_MON)]}
+        self.prints = {"KXWTI15M": 80.0, "KXBRENT15M": 90.0}
+        self.print_until, self.past, self.down = JAN, {}, False
+
+    def __call__(self, path, params):
+        if params.get("status") == "open" or params["series_ticker"] not in self.prints:
+            return super().__call__(path, params)
+        self.calls.append((path, dict(params)))
+        if self.down and params["limit"] == 1000:
+            raise OSError("down")
+        s, q = params["series_ticker"], int(self.print_until // 900) * 900
+        ts = [t for t in range(q, int(params["min_close_ts"]) - 1, -900)]
+        a = int(params.get("cursor") or 0)
+        page = ts[a:a + params["limit"]]
+        return {"markets": [{"close_time": iso(t), "expiration_value": str(self.past.get((s, t), self.prints[s]))}
+                            for t in page],
+                "cursor": str(a + len(page)) if a + len(page) < len(ts) else ""}
+
+
+def futures(url, px=None):
+    if "yahoo" not in url:
+        return cboe(url).replace("12/14/2026", "01/04/2027")
+    sym = url.split("/chart/")[1].split(".NYM")[0]
+    px = px or {"CLG27": 80.0, "CLH27": 79.6, "BZH27": 90.0, "BZJ27": 88.0}
+    t = [int(JAN) - 7200, int(JAN) - 3600]
+    return json.dumps({"chart": {"result": [{"timestamp": t, "indicators": {"quote": [
+        {"close": [px[sym], None if sym == "BZJ27" else px[sym]]}]}}]}})
+
+
+class TestMonthlies(unittest.TestCase):
+    H, L, M = WTI_HIGH["ticker"], BRENT_LOW["ticker"], BRENT_MON["ticker"]
+
+    def setUp(self):
+        self.k, self.hl = FakeMonth(), FakeHL()
+        self.hl.mid.update(WTI=80.0, BRENT=90.0)
+        self.hl.print_px.update(WTI=80.0, BRENT=90.0)
+        self.text = futures
+        self.w = f.HitWatch(self.k, lambda: ["KXWTIHIGHM", "KXBRENTLOWM", "KXBRENTMON"],
+                            post=self.hl, get_text=lambda u: self.text(u))
+
+    def test_priced_with_the_roll(self):
+        snap = self.w.refresh(JAN)
+        self.assertEqual(snap["errors"], [])
+        for t in (self.H, self.L, self.M):
+            e = snap["markets"][t]
+            self.assertIsNone(e["why"], t)
+            self.assertTrue(1 <= e["bid_max"] < 100 * e["p"] < e["ask_min"] <= 99, e)
+            self.assertIn("->", e["roll"])
+        self.assertAlmostEqual(snap["markets"][self.M]["roll_step_pct"], 100 * math.log(88 / 90), places=2)
+        with mock.patch.object(f, "ROLL_ENABLE", False):
+            flat = self.w.refresh(JAN + 20)["markets"]
+        self.assertGreater(flat[self.M]["p"], snap["markets"][self.M]["p"] + 0.05)
+        self.assertNotIn("roll", flat[self.M])
+        # the strike a point-in-time market sits on is no barrier until the last days
+        self.hl.mid["BRENT"] = 88.0
+        self.assertIsNone(self.w.refresh(JAN + 40)["markets"][self.M]["why"])
+        with mock.patch.object(f, "TERM_NEAR_DAYS", 30.0):
+            self.assertIn("within 0.35", self.w.refresh(JAN + 60)["markets"][self.M]["why"])
+
+    def test_no_futures_price_no_quote(self):
+        self.text = lambda u: cboe(u).replace("12/14/2026", "01/04/2027") if "cboe" in u else _no_network(u)
+        snap = self.w.refresh(JAN)
+        for t in (self.H, self.L, self.M):
+            self.assertIn("futures prices", snap["markets"][t]["err"])
+        self.assertTrue(any("CLG27 CLH27" in e for e in snap["errors"]))
+        # after the roll none is needed
+        self.k.print_until = self.w.meta_at = 0
+        self.k.print_until = utc(2027, 1, 20, 15).timestamp()
+        self.text = lambda u: cboe(u).replace("12/14/2026", "01/19/2027") if "cboe" in u else _no_network(u)
+        snap = self.w.refresh(utc(2027, 1, 20, 15).timestamp())
+        self.assertIn("p", snap["markets"][self.M], snap["markets"][self.M])
+        # a broken pair (the contracts 20% apart) is no price either
+        w = f.HitWatch(self.k, lambda: ["KXBRENTMON"], post=self.hl, get_text=lambda u: futures(
+            u, {"BZH27": 90.0, "BZJ27": 72.0}))
+        self.k.print_until = JAN
+        snap = w.refresh(JAN)
+        self.assertIn("futures prices", snap["markets"][self.M]["err"])
+        self.assertTrue(any("90.0 and 72.0" in e for e in snap["errors"]), snap["errors"])
+
+    def test_a_touched_strike_stays_out_all_month(self):
+        # Kalshi leaves it open: WTI printed 86.40 on Jan 2, three days back, and is 80 again
+        self.k.past[("KXWTI15M", int(utc(2027, 1, 2, 12).timestamp()))] = 86.4
+        snap = self.w.refresh(JAN)
+        # (the perp's candle high of that quarter hour, scaled by the print: a shade over it)
+        self.assertRegex(snap["markets"][self.H]["why"], r"reached 86\.4\d in this window")
+        self.assertIsNone(snap["markets"][self.L]["why"])
+        # inside a quarter hour, seen on the perp alone: Brent's low
+        w = f.HitWatch(self.k, lambda: ["KXBRENTLOWM"], post=self.hl, get_text=futures)
+        self.hl.spike["BRENT"] = (utc(2027, 1, 2, 12, 5).timestamp(), None, 85.9)
+        self.assertIn("reached 85.90", w.refresh(JAN)["markets"][self.L]["why"])
+
+    def test_no_window_read_no_quote(self):
+        self.k.down = True
+        snap = self.w.refresh(JAN)
+        self.assertIn("high / low not read", snap["markets"][self.H]["err"])
+        self.assertIn("p", snap["markets"][self.M])            # a point in time needs none
+        self.k.down = False
+        self.assertIn("p", self.w.refresh(JAN + f.WINDOW_RETRY_SECS + 1)["markets"][self.H])
+        # a read too old for the recent check to overlap
+        self.k.down = True
+        t = JAN + f.TOUCH_LOOKBACK_H * 3600
+        self.k.print_until = t
+        self.assertIn("too old", self.w.refresh(t)["markets"][self.H]["err"])
+
+    def test_before_its_window(self):
+        m = dict(WTI_HIGH, ticker="KXWTIHIGHM-28FEB27-T86", open_time="2027-01-05T00:00:00Z",
+                 close_time="2027-02-01T04:59:59Z", rules_primary=WTI_HIGH["rules_primary"].replace(
+                     "on Jan 1, 2027", "on Jan 6, 2027"))
+        self.k.markets["KXWTIHIGHM"] = [m]
+        self.assertIn("window opens", self.w.refresh(JAN)["markets"][m["ticker"]]["why"])
 
 
 if __name__ == "__main__":

@@ -358,13 +358,23 @@ def sigma_from_par_csv(texts: List[str], days: int = SIGMA_DAYS) -> Dict[Inst, f
 
 
 def fetch_sigma(now: Optional[datetime] = None, timeout: float = 30) -> Dict[Inst, float]:
+    """The par changes' sd off treasury.gov's files of this year and the last. A year's file
+    only exists once its first rate is published: from New Year to the first business day's
+    ~15:30 ET the new one is a 404 (2027-01-01: every read failed, so the ladders ran on
+    SIGMA_DEFAULT_BP and the yield events, which take no default, had no fair at all). Last
+    year's file alone then holds the whole window, so that 404 alone is passed over."""
     now = now or datetime.now(timezone.utc)
     texts = []
     for year in sorted({now.year - 1, now.year}):
         r = requests.get(TREASURY_CSV.format(year=year), headers=UA, timeout=timeout)
+        if r.status_code == 404 and year == now.year and texts:
+            continue
         r.raise_for_status()
         texts.append(r.text)
-    return sigma_from_par_csv(texts)
+    sig = sigma_from_par_csv(texts)
+    if not sig:
+        raise ValueError("no par-yield changes in treasury.gov's files")
+    return sig
 
 
 def _in_windows(now: datetime, spec: str) -> bool:

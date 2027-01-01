@@ -68,7 +68,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from hit_math import horizon_var, one_touch, race_first
+from hit_math import horizon_var, ncdf, one_touch, one_touch_step, race_first
 from replace_retry import replace_retry
 
 ET = ZoneInfo("America/New_York")
@@ -100,7 +100,41 @@ FEEDS: Dict[str, dict] = {
 KEYS: Dict[str, dict] = {v["key"]: dict(v, symbol=k) for k, v in FEEDS.items()}
 DEFAULT_SERIES = ("KXGOLDHIT", "KXSILVERHIT", "KXWTIHIT", "KXBRENTHIT",
                   "KXWHENGOLDHIT", "KXWHENSILVERHIT", "KXWHENWTIHIT")
-SERIES_RE = re.compile(r"KX[A-Z0-9]*HIT")
+# THE OIL MONTHLIES (Jack 2027-01-01: "ensure upcoming crypto, treasury, commodities, power,
+# hurricane markets will quote. build fairs where necessary"): how high / how low WTI and Brent
+# get in a calendar month (a touch on any one-minute close strictly past the strike) and where
+# Brent closes at one minute of the month's last session (`term`: a point in time, no path).
+# KXBRENTMON's rules say "brent crude oil" without the feed's symbol; the series' settlement
+# source is Pyth's Commodities.Index.BRENT/USD, and both settled months equal KXBRENT15M's
+# print at the same minute to the cent (Nov 30 90.66, Dec 31 90.12), so the feed is named here.
+MONTHLY_SERIES = ("KXWTIHIGHM", "KXWTILOWM", "KXBRENTHIGHM", "KXBRENTLOWM", "KXBRENTMON")
+SERIES_FEED = {"KXBRENTMON": "Commodities.Index.BRENT/USD"}
+# THE INDEX ROLLS, ON KNOWN DAYS. Pyth's two oil indices ARE a futures contract, and change it
+# every month: MEASURED on KXBRENT15M / KXWTI15M's prints against Yahoo's contracts (hourly,
+# 2026-11-19 to 12-31) the Brent index sat within 1-4c of BZG27 to Dec 4, then held 3% / 23% /
+# 43% / 62% / 84% of BZH27 at 13:00 ET on Dec 7 / 8 / 9 / 10 / 11, and has been BZH27 since Dec
+# 14; WTI the same days into CLG27. That is 20% at the close of each of the month's 5th to 9th
+# business days. So where the index will stand after the roll is the NEXT contract's price, not
+# today's print: 2.2% lower for Brent on 2027-01-01 (BZH27 90.26, BZJ27 88.25), 0.5% for WTI.
+# The monthlies carry that step (the races and the when-hit ladders do not: a driftless
+# continuous future calibrated unbiased over their 10-147 days, DRIFT_ANNUAL above).
+#   front: the contract month held before the month's roll, as months past the calendar month
+#   ROLL_BD: the business days at whose close each fifth rolls; ROLL_HOLIDAYS: weekdays with no
+#   settlement that fall in a month's first nine business days
+ROLL = {"WTI": {"root": "CL", "front": 1}, "BRENT": {"root": "BZ", "front": 2}}
+ROLL_ENABLE = os.environ.get("IMM_HIT_ROLL", "1") == "1"
+ROLL_BD = (5, 6, 7, 8, 9)
+ROLL_CLOSE_ET = dtime(14, 30)
+ROLL_UNC = _envf("IMM_HIT_ROLL_UNC", 0.20)      # the band takes the step x (1 -+ this) too
+ROLL_REFRESH_SECS = 1800
+ROLL_RETRY_SECS = 300
+ROLL_MAX_AGE_H = _envf("IMM_HIT_ROLL_MAX_AGE_H", 100.0)     # a long weekend
+ROLL_MAX_STEP = 0.15                            # a wider contract gap is a broken read
+ROLL_HOLIDAYS = frozenset(date.fromisoformat(d) for d in (
+    "2027-01-01 2027-04-02 2027-07-05 2027-09-06 2028-01-03").split())
+ROLL_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}.NYM?range=1mo&interval=1h"  # range=5d came back empty on 2027-01-01
+_MONTH_CODE = "FGHJKMNQUVXZ"
+SERIES_RE = re.compile(r"KX[A-Z0-9]*HIT|KX(?:WTI|BRENT)(?:HIGHM|LOWM)|KXBRENTMON")
 IMPLIED_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/{}_History.csv"
 
 META_REFRESH_SECS = 600
@@ -156,8 +190,22 @@ EDGE_C = _envf("IMM_HIT_EDGE_C", 1.0)
 # the band, the stand-asides and the tail rule stay. 0 = off.
 FAR_DAYS = _envf("IMM_HIT_FAR_DAYS", 365.0)
 NEAR_SIGMA = _envf("IMM_HIT_NEAR_SIGMA", 0.35)
+# a point-in-time market (`term`) has no barrier to cross: the spot sitting on its strike is
+# just a coin flip until the last days, when a small move decides it. NEAR_SIGMA stands it
+# aside only inside this many trading days of its minute.
+TERM_NEAR_DAYS = _envf("IMM_HIT_TERM_NEAR_DAYS", 3.0)
 TOUCH_TOL_PCT = _envf("IMM_HIT_TOUCH_TOL_PCT", 0.15)
 TOUCH_LOOKBACK_H = _envf("IMM_HIT_TOUCH_LOOKBACK_H", 30.0)
+# THE MONTHLIES' WHOLE WINDOW. Kalshi does NOT close a touched monthly early: of December
+# 2026's eleven touched WTI / Brent strikes ten stayed open to the month's last minute, 230 to
+# 530 h after the touch (MEASURED), worth 100c all that time. TOUCH_LOOKBACK_H alone would
+# have priced them as untouched from the next day on. So a monthly touch strike is checked
+# against the index's extremes since its window opened: Kalshi's own 15-minute prints, and the
+# perp's 15m candle highs / lows scaled by the print at that candle's own close (the perp and
+# the index roll on different days). Read whole every WINDOW_REFRESH_SECS; none yet, or one
+# older than the recent check reaches back, and the strike is not quoted.
+WINDOW_REFRESH_SECS = 3600
+WINDOW_RETRY_SECS = 120
 EARLY_CLOSE_SECS = 3600
 DECIDED_P = 0.97
 TAIL_FAIR_C = _envf("IMM_HIT_TAIL_FAIR_C", 15.0)
@@ -169,13 +217,16 @@ MIN_CLOSES = 40
 PROFILE_MIN_N = 20
 
 # US data at 08:30 ET (every feed's largest quarter hour, measured), the EIA petroleum
-# report Wednesdays 10:30 ET (oil only), FOMC statements 14:00 ET. 2027 FOMC: add when final.
+# report Wednesdays 10:30 ET (oil only), FOMC statements 14:00 ET (2027: the Fed's calendar
+# page read 2027-01-01, last updated 2026-12-30; its last meeting is November 16-17).
 DATA_WINDOW = (dtime(8, 25), dtime(8, 45))
 EIA_WINDOW = (dtime(10, 25), dtime(10, 45))
 FOMC_WINDOW = (dtime(13, 55), dtime(14, 45))
 FOMC_DAYS = frozenset(date.fromisoformat(d) for d in (
     "2026-01-28 2026-03-18 2026-04-29 2026-06-17 2026-07-29 2026-09-16 2026-10-28 "
-    "2026-12-09").split())
+    "2026-12-09 "
+    "2027-01-27 2027-03-17 2027-04-28 2027-06-09 2027-07-28 2027-09-15 2027-10-27 "
+    "2027-11-17").split())
 OIL_KEYS = frozenset(("WTI", "BRENT"))
 
 
@@ -190,6 +241,16 @@ _UNTIL_RE = re.compile(r"\buntil\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4})\s+at\
                        re.I)
 _BEFORE_RE = re.compile(r"\bbefore\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4})\s+at\s+(\d{1,2}:\d{2}\s*[AP]M)\s+E[SD]?T",
                         re.I)
+# the oil monthlies: "is strictly above $82 per Bbl after 12:10 AM ET on Jan 1, 2027 and before
+# 12 AM ET on Feb 1, 2027" / "candlestick for brent crude oil on January 29, 2027 at 5:00 PM EST
+# is above 69.99 USD/Bbl"
+_STRICT_RE = re.compile(r"\bis\s+strictly\s+(above|below)\s+\$([\d,]+(?:\.\d+)?)\s+per\s+Bbl"
+                        r"\s+after\s+(\d{1,2}(?::\d{2})?\s*[AP]M)\s+E[SD]?T\s+on\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4})"
+                        r"\s+and\s+before\s+(\d{1,2}(?::\d{2})?\s*[AP]M)\s+E[SD]?T\s+on\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4})",
+                        re.I)
+_TERM_RE = re.compile(r"close price of the 1-minute candlestick for .{1,40}? on\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4})"
+                      r"\s+at\s+(\d{1,2}(?::\d{2})?\s*[AP]M)\s+E[SD]?T\s+is\s+(above|below)\s+\$?([\d,]+(?:\.\d+)?)\s+USD/Bbl",
+                      re.I)
 
 
 def _num(s: str) -> float:
@@ -198,6 +259,9 @@ def _num(s: str) -> float:
 
 def _et_time(d: str, t: str) -> Optional[datetime]:
     d = d.replace(".", "")
+    t = t.strip()
+    if ":" not in t:                                      # "12 AM" -> "12:00 AM"
+        t = re.sub(r"^(\d{1,2})", r"\1:00", t)
     for fmt in ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p"):
         try:
             return datetime.strptime(f"{d} {t.upper().replace(' ', '')[:-2]} {t.upper()[-2:]}",
@@ -210,16 +274,27 @@ def _et_time(d: str, t: str) -> Optional[datetime]:
 def parse_market(m: dict) -> dict:
     """{shape, feed, ...} for a hit-family market from its rules, or {"err": why}.
     race:  lo, hi, yes ("lower" | "upper"), deadline
-    touch: level, dir ("up" | "down"), deadline"""
+    touch: level, dir ("up" | "down"), deadline, start (the oil monthlies' window)
+    term:  level, dir, deadline (the minute it settles on)"""
     rp = str(m.get("rules_primary") or "")
     rs = str(m.get("rules_secondary") or "")
     text = rp + "\n" + rs
     fm = _FEED_RE.search(text)
-    if not fm:
+    feed = fm.group(1) if fm else SERIES_FEED.get(str(m.get("ticker") or "").split("-")[0])
+    if not feed:
         return {"err": "no Pyth feed named in the rules"}
-    feed = fm.group(1)
     if feed not in FEEDS:
         return {"err": f"feed {feed} is not one this module prices"}
+    pm = _TERM_RE.search(rp)
+    if pm:
+        dl, lvl = _et_time(pm.group(1), pm.group(2)), _num(pm.group(4))
+        up = pm.group(3).lower() == "above"
+        if dl is None or lvl <= 0:
+            return {"err": "settlement minute / level not read"}
+        if str(m.get("strike_type") or "").lower() not in ("", "greater" if up else "less"):
+            return {"err": f"strike type {m.get('strike_type')} against rules that say {pm.group(3)}"}
+        return {"shape": "term", "feed": FEEDS[feed]["key"], "level": lvl,
+                "dir": "up" if up else "down", "deadline": dl.timestamp()}
     if "one-minute" not in text.lower():
         return {"err": "rules do not settle on one-minute closes"}
     rm = _RACE_RE.search(rp)
@@ -241,6 +316,18 @@ def parse_market(m: dict) -> dict:
         return {"shape": "race", "feed": FEEDS[feed]["key"], "lo": min(a, b), "hi": max(a, b),
                 "yes": "lower" if a < b else "upper", "deadline": dl.timestamp(),
                 "exchange_hours": hours}
+    sm = _STRICT_RE.search(rp)
+    if sm:
+        lvl = _num(sm.group(2))
+        st, dl = _et_time(sm.group(4), sm.group(3)), _et_time(sm.group(6), sm.group(5))
+        if st is None or dl is None or dl <= st or lvl <= 0:
+            return {"err": "touch window / level not read"}
+        if "one-minute closing price" not in rp.lower() or \
+                "uses the close of each one-minute candlestick" not in rs.lower():
+            return {"err": "touch rules do not settle on candle closes alone"}
+        return {"shape": "touch", "feed": FEEDS[feed]["key"], "level": lvl,
+                "dir": "up" if sm.group(1).lower() == "above" else "down",
+                "deadline": dl.timestamp(), "start": st.timestamp()}
     tm = _TOUCH_RE.search(rp)
     if tm:
         kind, lvl = tm.group(1).lower(), _num(tm.group(2))
@@ -324,6 +411,71 @@ def sd15_profile(rows: List[dict]) -> Dict[str, dict]:
 
 
 # ---------------------------------------------------------------------------
+# the index's roll
+# ---------------------------------------------------------------------------
+
+def roll_closes(y: int, mo: int) -> List[datetime]:
+    """The instants a fifth of the index rolls in month (y, mo): the closes of ROLL_BD."""
+    out, n, d = [], 0, date(y, mo, 1)
+    while n < ROLL_BD[-1]:
+        if d.weekday() < 5 and d not in ROLL_HOLIDAYS:
+            n += 1
+            if n in ROLL_BD:
+                out.append(datetime.combine(d, ROLL_CLOSE_ET, ET))
+        d += timedelta(days=1)
+    return out
+
+
+def roll_contracts(k: str, y: int, mo: int) -> Tuple[str, str]:
+    """(the contract the index holds before month (y, mo)'s roll, the one after it)."""
+    def sym(ahead: int) -> str:
+        i = y * 12 + mo - 1 + ahead
+        return f"{ROLL[k]['root']}{_MONTH_CODE[i % 12]}{i // 12 % 100:02d}"
+    return sym(ROLL[k]["front"]), sym(ROLL[k]["front"] + 1)
+
+
+def roll_ahead(k: str, now: datetime, end: datetime) -> Optional[dict]:
+    """What is left of the one roll between now and `end`: {cur, next, done (the share already
+    in `next`), mid (the middle of the closes still to come)}; None with none ahead. A horizon
+    holding more than one roll raises: nothing here prices that."""
+    if k not in ROLL or end <= now:
+        return None
+    e0, e1 = now.astimezone(ET), end.astimezone(ET)
+    left, y, mo = [], e0.year, e0.month
+    while (y, mo) <= (e1.year, e1.month):
+        cl = roll_closes(y, mo)
+        todo = [c for c in cl if now < c < end]
+        if todo:
+            left.append((y, mo, cl, todo))
+        y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
+    if not left:
+        return None
+    if len(left) > 1:
+        raise ValueError("more than one contract roll before the deadline")
+    y, mo, cl, todo = left[0]
+    cur, nxt = roll_contracts(k, y, mo)
+    mid = todo[0] + (todo[-1] - todo[0]) / 2
+    return {"cur": cur, "next": nxt, "done": sum(1 for c in cl if c <= now) / len(cl),
+            "to": (sum(1 for c in cl if c < end)) / len(cl), "mid": mid}
+
+
+def parse_yahoo_closes(text: str) -> Dict[int, float]:
+    r = (json.loads(text).get("chart") or {}).get("result") or []
+    if not r:
+        raise ValueError("no chart")
+    cl = r[0]["indicators"]["quote"][0].get("close") or []
+    return {int(t): float(c) for t, c in zip(r[0].get("timestamp") or [], cl) if c}
+
+
+def roll_step(ra: dict, cur_px: float, next_px: float) -> float:
+    """log(where the index stands once the closes before the deadline have rolled / where it
+    stands now), both contracts unchanged."""
+    def ix(w: float) -> float:
+        return (1.0 - w) * cur_px + w * next_px
+    return math.log(ix(ra["to"]) / ix(ra["done"]))
+
+
+# ---------------------------------------------------------------------------
 # vol
 # ---------------------------------------------------------------------------
 
@@ -370,8 +522,9 @@ def parse_cboe_close(text: str) -> Tuple[date, float]:
 # ---------------------------------------------------------------------------
 
 def fair(spec: dict, spot: float, sig_d: float, lr_d: Optional[float], days: float,
-         drift_annual: float = 0.0) -> float:
-    """YES probability of one parsed market at `spot` with `days` trading days left."""
+         drift_annual: float = 0.0, roll: Optional[Tuple[float, float]] = None) -> float:
+    """YES probability of one parsed market at `spot` with `days` trading days left. `roll`
+    (touch / term): (the trading days until the index's roll, its log step)."""
     V = horizon_var(sig_d, lr_d, days, TAU_DAYS)
     m = drift_annual * days / 252.0 - V / 2.0
     if spec["shape"] == "race":
@@ -388,6 +541,18 @@ def fair(spec: dict, spot: float, sig_d: float, lr_d: Optional[float], days: flo
             return 1.0 - p_low
         return race_first(math.log(hi / spot), math.log(spot / lo), V, -m)   # upper first
     lvl = spec["level"]
+    if spec["shape"] == "term":
+        if V <= 0.0:
+            return float((spot > lvl) if spec["dir"] == "up" else (spot < lvl))
+        above = ncdf((math.log(spot / lvl) + m + (roll[1] if roll else 0.0)) / math.sqrt(V))
+        return above if spec["dir"] == "up" else 1.0 - above
+    if roll and roll[1]:
+        # the roll as one step at the middle of its days (five fifths, ROLL_BD)
+        V1 = min(V, horizon_var(sig_d, lr_d, min(roll[0], days), TAU_DAYS))
+        mu = m / V if V > 0 else 0.0
+        if spec["dir"] == "up":
+            return one_touch_step(math.log(lvl / spot), V1, mu * V1, roll[1], V - V1, mu * (V - V1))
+        return one_touch_step(math.log(spot / lvl), V1, -mu * V1, -roll[1], V - V1, -mu * (V - V1))
     if spec["dir"] == "up":
         return one_touch(math.log(lvl / spot), V, m)
     return one_touch(math.log(spot / lvl), V, -m)
@@ -401,6 +566,32 @@ def limits(p: float, p_lo: float, p_hi: float, edge_c: Optional[float] = None) -
     if 100.0 * p < TAIL_FAIR_C:
         ask_min = max(ask_min, int(math.ceil(TAIL_ASK_MULT * 100.0 * p - 1e-9)))
     return max(0, min(99, bid_max)), max(1, min(100, ask_min))
+
+
+def window_extremes(prints: Dict[float, float], candles: List[Tuple[float, float, float, float]],
+                    start: float) -> Optional[Tuple[float, float]]:
+    """(high, low) of the index since `start`: its quarter-hour prints {ts: value}, and the
+    perp's 15m candles (open ts, high, low, close) each scaled by the print at its close, or
+    the nearest print before it (the first one after it, for the window's first candles)."""
+    hi = lo = None
+    ps = sorted((t, v) for t, v in prints.items() if t > start)
+    for _t, v in ps:
+        hi, lo = max(hi or v, v), min(lo or v, v)
+    ratio = None
+    rows = sorted(c for c in candles if c[0] + 900 > start)
+    by = {c[0] + 900: c[3] for c in rows}
+    for t, v in ps:                                        # the first scale to hand
+        if by.get(t):
+            ratio = v / by[t]
+            break
+    if ratio is None:
+        return None
+    for t0, h, l_, c in rows:
+        v = prints.get(t0 + 900)
+        if v and c:
+            ratio = v / c
+        hi, lo = max(hi or h * ratio, h * ratio), min(lo or l_ * ratio, l_ * ratio)
+    return hi, lo
 
 
 def prices_of(spec: dict) -> List[float]:
@@ -487,6 +678,12 @@ class HitWatch:
         self.mid: Dict[str, dict] = {}
         self.hist: Dict[str, Deque[Tuple[float, float]]] = {}
         self.hold_until: Dict[str, float] = {}
+        self.win: Dict[Tuple[str, float], dict] = {}    # (feed, window start) -> {hi, lo, ts}
+        self.win_at: Dict[Tuple[str, float], float] = {}
+        self.win_err: Dict[Tuple[str, float], str] = {}
+        self.contracts: Dict[str, dict] = {}            # "BZH27 BZJ27" -> {cur, next, ts}
+        self.contracts_at: Dict[str, float] = {}
+        self.contracts_err: Dict[str, str] = {}
         self.snap: Optional[dict] = None
 
     # -- reads -------------------------------------------------------------
@@ -517,22 +714,28 @@ class HitWatch:
 
     def _read_anchor(self, k: str, now_ts: float) -> None:
         """The newest settled quarter hours of feed k's 15-minute series (exact Pyth closes),
-        each with the perp's close at its minute."""
+        each with the perp's close at its minute. With none in 6 h and none kept (a restart
+        on a weekend or a holiday: on 2027-01-01 gold's last print was 16 h old and every gold
+        and silver market read "no settled print"), the last ones inside BASIS_MAX_AGE_H."""
         get = self._get()
-        body = get("/markets", {"series_ticker": KEYS[k]["anchor"], "status": "settled",
-                                "min_close_ts": int(now_ts - 6 * 3600), "limit": 100}) or {}
         got: Dict[float, float] = {}
-        for m in body.get("markets") or []:
-            try:
-                v = float(m.get("expiration_value"))
-            except (TypeError, ValueError):
-                continue
-            t = _ts(m.get("close_time"))
-            if t and v > 0:
-                got[t] = v
+        for back_h in (6.0, BASIS_MAX_AGE_H):
+            body = get("/markets", {"series_ticker": KEYS[k]["anchor"], "status": "settled",
+                                    "min_close_ts": int(now_ts - back_h * 3600),
+                                    "limit": 100 if back_h <= 6.0 else 1000}) or {}
+            for m in body.get("markets") or []:
+                try:
+                    v = float(m.get("expiration_value"))
+                except (TypeError, ValueError):
+                    continue
+                t = _ts(m.get("close_time"))
+                if t and v > 0:
+                    got[t] = v
+            if got or self.prints.get(k):
+                break
         if not got:
             if not self.prints.get(k):
-                raise ValueError("no settled 15-minute print in 6 h")
+                raise ValueError(f"no settled 15-minute print in {BASIS_MAX_AGE_H:g} h")
             return
         have = {t: (t, v, pp) for t, v, pp in self.prints.get(k, [])}
         new = sorted(t for t in got if t not in have)[-BASIS_N:]
@@ -543,6 +746,50 @@ class HitWatch:
                 have[t] = (t, got[t], by.get(int(t) - 60))      # the minute ENDING at t
         self.prints[k] = sorted(have.values())[-4 * BASIS_N:]
 
+    def _window(self, k: str, start: float, now_ts: float) -> dict:
+        """The index's {hi, lo, ts} since `start` (window_extremes), re-read every
+        WINDOW_REFRESH_SECS. Raises with none, or one the recent check no longer overlaps."""
+        key = (k, start)
+        have = self.win.get(key)
+        wait = WINDOW_REFRESH_SECS if have and key not in self.win_err else WINDOW_RETRY_SECS
+        if now_ts - self.win_at.get(key, 0.0) >= wait:
+            self.win_at[key] = now_ts
+            try:
+                get, prints, cursor = self._get(), {}, None
+                for _ in range(8):
+                    q = {"series_ticker": KEYS[k]["anchor"], "status": "settled",
+                         "min_close_ts": int(start), "limit": 1000}
+                    if cursor:
+                        q["cursor"] = cursor
+                    body = get("/markets", q) or {}
+                    for m in body.get("markets") or []:
+                        t = _ts(m.get("close_time"))
+                        try:
+                            v = float(m.get("expiration_value"))
+                        except (TypeError, ValueError):
+                            continue
+                        if t and v > 0:
+                            prints[t] = v
+                    cursor = body.get("cursor")
+                    if not cursor:
+                        break
+                rows = fetch_candles(self.post, KEYS[k]["coin"], "15m", start - 900, now_ts)
+                ex = window_extremes(prints, [(int(r["t"]) / 1000.0, float(r["h"]), float(r["l"]),
+                                               float(r["c"])) for r in rows], start)
+                if ex is None:
+                    raise ValueError("no print and candle share a quarter hour")
+                if int(rows[0]["t"]) / 1000.0 > start + 3600:
+                    raise ValueError("the perp's candles do not reach the window's start")
+                have = self.win[key] = {"hi": ex[0], "lo": ex[1], "ts": now_ts}
+                self.win_err.pop(key, None)
+            except Exception as e:  # noqa: BLE001 -- keep the last read; it ages out
+                self.win_err[key] = f"{k} window: {type(e).__name__}: {str(e)[:80]}"
+        if not have:
+            raise ValueError(f"the window's high / low not read ({self.win_err.get(key)})")
+        if now_ts - have["ts"] > (TOUCH_LOOKBACK_H - 2.0) * 3600:
+            raise ValueError("the window's high / low is too old")
+        return have
+
     def basis(self, k: str) -> Optional[Tuple[float, float, float]]:
         """(basis, newest print ts, newest print value): median Pyth / perp of the last
         BASIS_N prints with a perp close, or None."""
@@ -551,6 +798,37 @@ class HitWatch:
             return None
         last = pr[-BASIS_N:]
         return statistics.median(v / pp for _t, v, pp in last), pr[-1][0], pr[-1][1]
+
+    def _roll(self, k: str, now: datetime, dl: datetime) -> Optional[dict]:
+        """roll_ahead with its step priced off the two contracts' newest shared hourly close
+        ({.., step, days, cur_px, next_px}); None with no roll before `dl`. No price, or one
+        over ROLL_MAX_AGE_H old, raises: the market is then not quoted (fails closed)."""
+        ra = roll_ahead(k, now, dl) if ROLL_ENABLE else None
+        if ra is None:
+            return None
+        pair, now_ts = f"{ra['cur']} {ra['next']}", now.timestamp()
+        have = self.contracts.get(pair)
+        wait = ROLL_REFRESH_SECS if have and pair not in self.contracts_err else ROLL_RETRY_SECS
+        if now_ts - self.contracts_at.get(pair, 0.0) >= wait:
+            self.contracts_at[pair] = now_ts
+            try:
+                a, b = (parse_yahoo_closes(self.get_text(ROLL_URL.format(s)))
+                        for s in (ra["cur"], ra["next"]))
+                both = sorted(set(a) & set(b))
+                if not both:
+                    raise ValueError("no shared hour")
+                if abs(math.log(b[both[-1]] / a[both[-1]])) > ROLL_MAX_STEP:
+                    raise ValueError(f"{a[both[-1]]} and {b[both[-1]]} are too far apart")
+                have = self.contracts[pair] = {"cur": a[both[-1]], "next": b[both[-1]], "ts": both[-1]}
+                self.contracts_err.pop(pair, None)
+            except Exception as e:  # noqa: BLE001 -- keep the last prices; they age out
+                self.contracts_err[pair] = f"{pair}: {type(e).__name__}: {str(e)[:80]}"
+        if not have:
+            raise ValueError(f"no futures prices for the index's roll ({self.contracts_err.get(pair)})")
+        if now_ts - have["ts"] > ROLL_MAX_AGE_H * 3600:
+            raise ValueError(f"futures prices for the index's roll are {(now_ts - have['ts']) / 3600:.0f} h old")
+        return dict(ra, step=roll_step(ra, have["cur"], have["next"]), days=trading_days(now, ra["mid"]),
+                    cur_px=have["cur"], next_px=have["next"])
 
     def _jump(self, k: str, now_ts: float, px: float) -> None:
         h = self.hist.setdefault(k, deque())
@@ -706,12 +984,19 @@ class HitWatch:
             shock = SHOCK_SD * sd15 * math.sqrt(SHOCK_MIN / 15.0)
             lr = LONG_RUN.get(k)
             try:
-                p = fair(spec, spot, sig, lr, days, drift)
-                band = [fair(spec, spot * math.exp(shock), sig, lr, days, drift),
-                        fair(spec, spot * math.exp(-shock), sig, lr, days, drift)]
-                if spec["shape"] == "touch":
+                started = spec.get("start") and now_ts >= spec["start"] + 900
+                win = self._window(k, spec["start"], now_ts) if started else None
+                ra = self._roll(k, now, dl) if s in MONTHLY_SERIES else None
+                rl = (ra["days"], ra["step"]) if ra else None
+                p = fair(spec, spot, sig, lr, days, drift, rl)
+                band = [fair(spec, spot * math.exp(shock), sig, lr, days, drift, rl),
+                        fair(spec, spot * math.exp(-shock), sig, lr, days, drift, rl)]
+                if rl:
+                    for f_ in (1.0 - ROLL_UNC, 1.0 + ROLL_UNC):
+                        band.append(fair(spec, spot, sig, lr, days, drift, (rl[0], rl[1] * f_)))
+                if spec["shape"] in ("touch", "term"):
                     for f_ in (1.0 - VOL_UNC, 1.0 + VOL_UNC):
-                        band.append(fair(spec, spot, sig * f_, lr * f_ if lr else None, days, drift))
+                        band.append(fair(spec, spot, sig * f_, lr * f_ if lr else None, days, drift, rl))
             except Exception as e:  # noqa: BLE001
                 mk[t] = {"series": s, "feed": k, "err": f"price: {type(e).__name__}: {str(e)[:80]}"}
                 continue
@@ -724,15 +1009,22 @@ class HitWatch:
             through = (spec["shape"] == "race" and not (spec["lo"] < spot < spec["hi"])) or \
                       (spec["shape"] == "touch" and ((spec["dir"] == "up" and spot >= spec["level"]) or
                                                      (spec["dir"] == "down" and spot <= spec["level"])))
-            if ct is not None and ct < spec["deadline"] - EARLY_CLOSE_SECS:
+            term = spec["shape"] == "term"
+            if spec.get("start") and now_ts < spec["start"]:
+                why = (f"its window opens {datetime.fromtimestamp(spec['start'], timezone.utc):%m/%d %H:%MZ}")
+            elif ct is not None and ct < spec["deadline"] - EARLY_CLOSE_SECS:
                 why = (f"closes early, {datetime.fromtimestamp(ct, timezone.utc):%m/%d %H:%MZ} "
                        f"(touched?)")
             elif through:
                 why = f"{KEYS[k]['name']} {spot:,.2f} through a price"
-            elif min(dists) <= NEAR_SIGMA * sig:
+            elif win and (win["hi"] >= spec["level"] * (1 - TOUCH_TOL_PCT / 100.0) if spec["dir"] == "up"
+                          else win["lo"] <= spec["level"] * (1 + TOUCH_TOL_PCT / 100.0)):
+                why = (f"{KEYS[k]['name']} reached {win['hi'] if spec['dir'] == 'up' else win['lo']:,.2f} "
+                       f"in this window: {spec['level']:,.2f} is touched, or within {TOUCH_TOL_PCT:g}% of it")
+            elif min(dists) <= NEAR_SIGMA * sig and not (term and days > TERM_NEAR_DAYS):
                 why = (f"{KEYS[k]['name']} {spot:,.2f} within {NEAR_SIGMA:g} daily sigma "
                        f"({100 * NEAR_SIGMA * sig:.2f}%) of a price")
-            else:
+            elif not term:                                # a point in time has no touch to miss
                 since = max(_ts(m.get("open_time")) or 0.0, now_ts - TOUCH_LOOKBACK_H * 3600.0)
                 seen = [(h, l_) for t0, h, l_ in self.ext.get(k) or [] if t0 + 900 > since]
                 if seen:
@@ -752,13 +1044,22 @@ class HitWatch:
                      "dist_pct": round(100 * min(dists), 3), "why": why,
                      **({"lo": spec["lo"], "hi": spec["hi"], "yes": spec["yes"]} if spec["shape"] == "race"
                         else {"level": spec["level"], "dir": spec["dir"]}),
-                     "deadline": spec["deadline"], "close_ts": ct, "far": far}
+                     "deadline": spec["deadline"], "close_ts": ct, "far": far,
+                     **({"roll": f"{ra['cur']} {ra['cur_px']:.2f} -> {ra['next']} {ra['next_px']:.2f}",
+                         "roll_step_pct": round(100 * ra["step"], 3),
+                         "roll_days": round(ra["days"], 2)} if ra else {})}
+        errors.extend(self.contracts_err[p_] for p_ in sorted(self.contracts_err))
+        errors.extend(self.win_err[p_] for p_ in sorted(self.win_err))
         self.snap = {
             "checked_ts": now_ts, "feeds": feeds, "markets": mk, "errors": errors,
+            "windows": {f"{k_} since {datetime.fromtimestamp(s_, timezone.utc):%Y-%m-%d %H:%MZ}":
+                        {"hi": round(v_["hi"], 4), "lo": round(v_["lo"], 4), "ts": v_["ts"]}
+                        for (k_, s_), v_ in sorted(self.win.items())},
             "model": {"vol_src": VOL_SRC, "implied_k": IMPLIED_K, "realized_k": REALIZED_K,
                       "tau_days": TAU_DAYS, "long_run_d": LONG_RUN, "drift_annual": DRIFT_ANNUAL,
                       "vol_unc": VOL_UNC, "shock_sd": SHOCK_SD, "shock_min": SHOCK_MIN,
                       "edge_c": EDGE_C, "far_days": FAR_DAYS, "near_sigma": NEAR_SIGMA, "touch_tol_pct": TOUCH_TOL_PCT,
+                      "term_near_days": TERM_NEAR_DAYS, "roll": ROLL_ENABLE, "roll_unc": ROLL_UNC,
                       "decided_p": DECIDED_P, "tail_fair_c": TAIL_FAIR_C,
                       "tail_ask_mult": TAIL_ASK_MULT, "jump_sd": JUMP_SD, "basis_n": BASIS_N,
                       "basis_max_age_h": BASIS_MAX_AGE_H},

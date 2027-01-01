@@ -73,6 +73,42 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(tf.sigma_from_par_csv(["Date,10 Yr\n01/02/2026,5"]), {})
 
 
+class TestNewYear(unittest.TestCase):
+    """treasury.gov has no file for a year until its first rate is out: 2027-01-01 every read
+    was a 404, the ladders ran on the default sds and the yield events had no fair."""
+
+    def _get(self, missing):
+        rows = ["Date,2 Yr,5 Yr,7 Yr,10 Yr,30 Yr"]
+        for i in range(70):
+            v = 5.0 + (0.05 if i % 2 else 0.0)
+            rows.append(f"{(date(2026, 10, 1) + timedelta(days=i)).strftime('%m/%d/%Y')},{v},{v},{v},{v},{v}")
+
+        def get(url, **k):
+            gone = any(f"csv/{y}/" in url for y in missing)
+            r = mock.Mock(status_code=404 if gone else 200, text="\n".join(rows))
+            r.raise_for_status.side_effect = tf.requests.HTTPError("404") if gone else None
+            return r
+        return mock.patch.object(tf.requests, "get", side_effect=get)
+
+    def test_this_years_file_may_be_missing(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        with self._get({2027}):
+            self.assertAlmostEqual(tf.fetch_sigma(now)[10], 0.05, places=2)
+        with self._get(set()):
+            self.assertAlmostEqual(tf.fetch_sigma(now)[10], 0.05, places=2)
+
+    def test_last_years_may_not(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        for missing in ({2026}, {2026, 2027}):
+            with self._get(missing), self.assertRaises(tf.requests.HTTPError):
+                tf.fetch_sigma(now)
+
+    def test_files_without_a_rate_raise(self):
+        r = mock.Mock(status_code=200, text="Date,10 Yr\n")
+        with mock.patch.object(tf.requests, "get", return_value=r), self.assertRaises(ValueError):
+            tf.fetch_sigma(datetime(2027, 1, 1, tzinfo=timezone.utc))
+
+
 class TestSchedule(unittest.TestCase):
     def test_fixes_skip_weekends_and_holidays(self):
         # Thu 10/1 10:00 ET -> today's fix (frac of a day), Fri 10/2, Mon 10/5 ..
