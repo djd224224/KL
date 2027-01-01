@@ -585,7 +585,7 @@ class TestOnForEveryUnit(_Base):
     def test_a_move_the_coin_left_alone_rests_half(self):
         # a start second the coin would have left alone, so "ab" would cut nothing here
         t0 = next(float(s) for s in range(int(self.now), int(self.now) + 1000)
-                  if not imm.tox_ab_draw(f"{T}|bid|{s + 300}", SALT_H)[0])
+                  if not imm.tox_ab_draw(f"{T}|bid|{(s + 300) * 1000}", SALT_H)[0])
         for dt in range(0, 300, 30):
             self.bot._tox_observe(T, 42, 44, t0 + dt)
         self.bot._tox_observe(T, 41, 43, t0 + 300)
