@@ -590,13 +590,18 @@ class TestOrders(LiveCase):
         for s in (DEM, CUT):
             self.x.books[s] = book(38, 40)
             self.f.p[s] = 0.39
-        real = self.x.cancel_order
+        real = self.x.cancel_orders
 
         def cancel(oid, slug):
             if oid in stuck:
                 raise PolymarketUSError(400, "bad", "POST", "/v1/order")
-            return real(oid, slug)
-        with mock.patch.object(self.x, "cancel_order", cancel):
+            return real([(oid, slug)])
+
+        def cancel_many(pairs):                  # a request with a wrong order in it is refused whole
+            if stuck & {oid for oid, _ in pairs}:
+                raise PolymarketUSError(400, "bad", "POST", "/v1/orders/batched/cancel")
+            return real(pairs)
+        with mock.patch.object(self.x, "cancel_order", cancel), mock.patch.object(self.x, "cancel_orders", cancel_many):
             bot.cycle()
         got = {(o.slug, o.side): o.price for o in bot.orders.values()}
         self.assertEqual(len([o for o in bot.orders.values() if (o.slug, o.side) == (DEM, "bid")]), 1)
@@ -1082,7 +1087,7 @@ class TestLimits(LiveCase):
 
     def test_a_pass_places_so_many_orders_and_the_next_one_the_rest(self):
         bot = self.bot(STATES)
-        with mock.patch.object(pm, "PLACES", 6):
+        with mock.patch.multiple(pm, PLACES=6, PLACES_TOGETHER=6):
             for n in (6, 12, 16, 16):
                 bot.cycle()
                 self.assertEqual(len(bot.orders), n)
@@ -1102,7 +1107,7 @@ class TestLimits(LiveCase):
         self.assertEqual(len(bot.orders), 16)
         self.old(bot)
         was = set(bot.orders)
-        with mock.patch.object(pm, "PLACES", 6):
+        with mock.patch.multiple(pm, PLACES=6, PLACES_TOGETHER=6):
             for renewed in (5, 10, 15, 16):                                  # one place in six is kept for a new price
                 bot.cycle()
                 self.assertEqual((len(bot.orders), len(was - set(bot.orders))), (16, renewed))
@@ -1114,7 +1119,7 @@ class TestLimits(LiveCase):
         self.old(bot)
         os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
         open(os.path.join(bot.cfg.status_root, "fair-test", pm.RENEW_OFF), "w").close()
-        with mock.patch.object(pm, "PLACES", 6):
+        with mock.patch.multiple(pm, PLACES=6, PLACES_TOGETHER=6):
             bot.cycle()
         self.assertEqual(len(bot.orders), 6)                                 # as before: ten sides with nothing
 
@@ -1126,7 +1131,7 @@ class TestLimits(LiveCase):
             self.x.books[s], self.f.p[s] = book(38, 40), 0.39
         new = {("bid", 38 * C), ("ask", 40 * C)}
         last = lambda: [(o.side, o.price) in new for o in bot.orders.values() if o.slug in STATES[-3:]]
-        with mock.patch.object(pm, "PLACES", 6):
+        with mock.patch.multiple(pm, PLACES=6, PLACES_TOGETHER=6):
             bot.cycle()
             self.assertEqual(last(), [True])                                 # none left at the old price, and one is up at the new
             self.assertEqual(len([o for o in bot.orders.values() if o.slug in STATES[:5]]), 10)      # the old ones stayed up
@@ -1158,7 +1163,7 @@ class TestLimits(LiveCase):
         os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
         open(os.path.join(bot.cfg.status_root, "fair-test", pm.CANCEL_OFF), "w").close()
         was, n = set(bot.orders), len(self.x.cancelled)
-        with mock.patch.object(pm, "PLACES", 6):
+        with mock.patch.multiple(pm, PLACES=6, PLACES_TOGETHER=6):
             bot.cycle()
         self.assertEqual(([len(ids) for ids in self.x.cancelled[n:]], len(bot.orders), len(was - set(bot.orders))), ([1] * 5, 16, 5))
 

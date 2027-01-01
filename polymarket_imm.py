@@ -2817,8 +2817,10 @@ class PolymarketIMM:
         pass took under 22 seconds, and on 2027-01-01 20:10-20:20Z, when two new stream
         connections made passes of 60 to 100 seconds, 336 ran out unrenewed. The exchange's answer
         does not say which orders it cancelled (an id it does not know it passes over), so each
-        one sent counts as gone, as a single cancel answered 404 did. A request refused leaves
-        its orders resting; returns their (slug, side), which get no successor in this pass.
+        one sent counts as gone, as a single cancel answered 404 did. A request refused whole
+        says nothing about which order was wrong: each goes again on its own, as the orders of
+        `place_many` do. One that fails for the exchange's own reasons (no answer, 5xx, 429)
+        leaves its orders resting; returns their (slug, side), which get no successor in this pass.
 
         The number a pass may renew (PLACES_TOGETHER less one place in NEW_KEPT, 334) is sized on
         that day: 1,600 orders, due after 672 seconds on average, are 143 a minute, and passes
@@ -2835,6 +2837,18 @@ class PolymarketIMM:
                 except PolymarketUSError as e:
                     if e.status == 503:
                         raise
+                    if e.status not in (0, 429) and e.status < 500:      # one of them is wrong: each on its own
+                        log(f"{len(rows)} cancels sent together were refused ({e.status} {e.body[:120]}): one by one")
+                        for o in rows:
+                            try:
+                                self.cancel(o, "requote")
+                            except PolymarketUSError as e1:
+                                if e1.status == 503:
+                                    raise
+                                stuck.add((o.slug, o.side))
+                                self.trouble["cancels refused"] += 1
+                                log(f"cancel failed {o.slug} {o.side}: {e1.status} {e1.body[:120]}")
+                        continue
                     stuck.update((o.slug, o.side) for o in rows)      # still there: the next pass knows
                     self._slow = self._slow or e.status == 429
                     self.trouble["cancels refused"] += len(rows)

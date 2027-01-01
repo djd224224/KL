@@ -448,7 +448,7 @@ class TestPairs(unittest.TestCase):
         """Jack 2027-01-01: "Quote government shutdown at 50"."""
         gov, = pf.po.NAMED
         self.assertEqual((pf.covers(gov), pf.family(gov), pf._own(gov), pf.election(gov), pf.size_kind(gov), pf.size_name(gov)),
-                         ("book", "", "other", False, "", ""))
+                         ("book", "other", "other", False, "", ""))
         pf.use_pairs({}, {gov: "Government shutdown"})          # Kalshi's event found, and no market of it that is the same
         self.assertEqual((pf.covers(gov), pf._ruled(gov), pf.twin_of(gov)), ("book", True, None))
         c = pm.Config.fair_test()

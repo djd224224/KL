@@ -1327,7 +1327,8 @@ class TestFairTestProfile(unittest.TestCase):
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
         self.assertEqual((c.rest_share, c.levels, c.pos_cap), (1.0, ((0, 50.0),), 100.0))
-        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0})
+        self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0,
+                                   "election_other": 150.0, "central_bank": 100.0, "sports": 100.0})
         self.assertEqual((c.bands, c.mid_band), ({"election": (0.0, 1.0)}, (0.05, 0.95)))      # votes at any price with a book of two sides
         self.assertEqual((c.min_period_income, c.up), (0.0, 5))       # no 10c-a-day floor; 500 a side where Kalshi's bot quotes and this pays more
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
