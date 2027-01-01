@@ -92,6 +92,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 # Day files older than 35 days are .gz (imm_log_retention, R-261124-03): a
 # re-run for an old day finds and opens them through imm_logfiles.
 import imm_logfiles  # noqa: E402
+import imm_two_accounts  # noqa: E402
 import payout_floor  # noqa: E402
 
 try:
@@ -4689,10 +4690,10 @@ def sig_template(fp: str) -> str:
     return _SIG_HEXRUN.sub("<V>", _FP_FOLDED_ID.sub("<ID>", fp or ""))
 
 
-def _bot_log_files(day: date) -> List[str]:
+def _bot_log_files(day: date, folder: Optional[str] = None) -> List[str]:
     s, _e = et_bounds(day)
     out = []
-    for p in glob.glob(os.path.join(STATUS_DIR, "incentive-mm-*.log")):
+    for p in glob.glob(os.path.join(folder or STATUS_DIR, "incentive-mm-*.log")):
         m = re.search(r"incentive-mm-(\d{4}-\d{2}-\d{2})\.log$", p)
         if not m:
             continue
@@ -10357,13 +10358,14 @@ def _la_gap_record_text(rec: Optional[dict]) -> str:
     return "; ".join(parts)
 
 
-def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
+def sec_limits_audit(day: date, now: Optional[float] = None, folder: Optional[str] = None) -> dict:
     """6b. The independent limits audit (imm_limits_audit.py: outside the bot, read-only, every
     5 min; Jack 2026-12-06): its runs on the ET day, the breaches it saw and confirmed (each
     confirmed one was emailed then), its failed runs and gaps, and whether it is still running
-    when the pack is built -- the one failure it cannot report itself."""
+    when the pack is built -- the one failure it cannot report itself. `folder`: another
+    account's audit (6g)."""
     now = time.time() if now is None else float(now)
-    d = os.path.join(STATUS_DIR, "limits_audit")
+    d = folder or os.path.join(STATUS_DIR, "limits_audit")
     files = sorted(glob.glob(os.path.join(d, "audit_*.jsonl")))
     state = _load_json(os.path.join(d, "state.json"), None)
     if not files and not isinstance(state, dict):
@@ -10960,6 +10962,443 @@ def payout_floor_flags(day: date, pf: dict, tasks: dict) -> List[dict]:
                          "`python payout_floor_watch.py --dry` by hand) and get it running again "
                          "(`register_payout_floor_watch.ps1` re-registers it).",
                          [f"{k}: {v}" for k, v in (pf.get("last_errors") or {}).items()]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6g. Account B, the second account (Jack 2027-01-01: "Build both": "Two-account reporting plus
+# combined position caps; test stays at 5 contracts"). The IMM is moving from account A (STATUS_DIR)
+# to account B (the folder beside it, imm_two_accounts.sibling_dir); both are kept until A's old
+# positions settle. Every other section reads A; this one reads B's own folder and nothing else of
+# B's: no Kalshi read, no write there. Files are streamed, never loaded whole. Off:
+# IMM_REVIEW_ACCOUNT_B=0 (this section) or IMM_REPORT_B=0 (B out of every report).
+ACCOUNT_B_TASK = "KL incentive_mm b"
+ACCOUNT_B_GAP_MIN = 10.0          # no line in B's log for this long: its bot was not running
+ACCOUNT_B_RUN_GAP_MIN = 5.0       # two cycle lines further apart than this: not quoting between them
+ACCOUNT_B_DOWN_MIN = 15.0         # its newest line this old when the pack is built: down now
+ACCOUNT_B_LIVE_H = 36.0           # "now" is judged only in a pack built this soon after its day
+ACCOUNT_B_BURST_N = 20            # this many errors ...
+ACCOUNT_B_BURST_MIN = 10.0        # ... inside this many minutes is a burst; or, once B sends thousands,
+ACCOUNT_B_BURST_FRAC = 0.05       # this share of its average order writes in as long
+ACCOUNT_B_LIST = 8                # lines a list shows
+ACCOUNT_B_CAP_KEY = "IMM_HARD_ORDER_MAX"
+_AB_CYCLE = re.compile(rb"\] (\d+)/(\d+) mkts quoted, (\d+) resting, .*?est \$(-?[\d.]+)/day reward share, "
+                       rb"P&L today \$([+-][\d.]+) ")
+_AB_START = re.compile(rb"=== incentive_mm\S* run=(\w+) mode=(\w+)")
+_AB_CUT = re.compile(rb"hard order cap: (\d+) quote\(s\) cut to (\d+) contracts this cycle \(largest wanted ([\d.]+)")
+_AB_ERR = re.compile(rb"^(\[[^\]]*\] )?(?:[\w ]{0,20}\[\w+\] )?!!? ")
+_AB_WRITE = re.compile(r"\b(place|amend|cancel|order group create)\b[a-z -]*\b(failed|rejected)\b", re.I)
+_AB_CLOSED = re.compile(r"trading_is_paused|exchange_(?:paused|closed)|during exchange closure")     # Thu 03:00-05:00 ET
+_AB_MORE = re.compile(r"\(\+(\d+) more like it since the last line\)\s*$")
+_AB_IDLE = re.compile(r"cancelled \d+; idle|idle, nothing sent")
+_AB_KEYID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f-]+|\.\.\.)?(?![\w-])")
+
+
+def _ab_roll_day(ts: float) -> str:
+    """The bot's own P&L day: it rolls at 5am CT, which is 6am ET."""
+    return (datetime.fromtimestamp(ts, ET) - timedelta(hours=6)).date().isoformat()
+
+
+def _ab_burst(ts: List[float]) -> dict:
+    """The most errors inside any ACCOUNT_B_BURST_MIN minutes: {"n", "from", "to"}."""
+    ts, best, lo = sorted(ts), {"n": 0}, 0
+    for i, t in enumerate(ts):
+        while t - ts[lo] > ACCOUNT_B_BURST_MIN * 60:
+            lo += 1
+        if i - lo + 1 > best["n"]:
+            best = {"n": i - lo + 1, "from": ts[lo], "to": t}
+    return best
+
+
+def _ab_log(day: date, bd: str, now: float) -> dict:
+    """One pass over B's bot log for the ET day: when it ran and quoted, its starts, its P&L and
+    reward estimate (each cycle's line), its errors by kind, its alerts, and what the self-trade
+    guard and the caps over both accounts said. The launcher's own lines are skipped: they carry ET
+    under a Z."""
+    s, e = et_bounds(day)
+    end = min(e, now)
+    o: dict = {"files": 0, "first": None, "last": None, "last_ever": None, "cycles": 0, "starts": [], "gaps": [],
+               "halt_lines": 0, "clash_lines": 0}
+    alive = quoting = reward = 0.0
+    prev = prev_halt = prev_cyc = prev_est = None
+    roll: Dict[str, List[float]] = {}
+    errs: Dict[str, dict] = {}
+    burst_ts: List[float] = []
+    alerts: Counter = Counter()
+    guard: Dict[str, dict] = {}
+    writes: Counter = Counter()
+    refused, cut, tb, cur, start_at, stamp = 0, {"cycles": 0}, False, None, None, b""
+
+    def gap(a_: float, b_: float, halted) -> None:
+        if b_ - a_ > ACCOUNT_B_GAP_MIN * 60:
+            o["gaps"].append({"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1),
+                              "halt": bool(halted)})
+
+    def error(ts: float, msg: str, write: bool, own: bool) -> None:
+        k = ("TRACEBACK " if tb else "") + fingerprint(msg)
+        r = errs.setdefault(k, {"kind": k, "n": 0, "first": ts, "ex": _one_line(_mask_ids(msg), 200)})
+        r["n"], r["last"] = r["n"] + 1, ts
+        # a start lists its settings' gaps in one go, and the data readers' tags are not the bot's:
+        # neither is a burst, nor is Kalshi's own closure. A refused order, or a traceback, counts
+        if not _AB_CLOSED.search(msg) and (write or tb or (
+                own and not (start_at is not None and ts - start_at < ACCOUNT_B_RUN_GAP_MIN * 60))):
+            burst_ts.append(ts)
+
+    for p in _bot_log_files(day, bd):
+        try:
+            fh = open(p, "rb")
+        except OSError:
+            continue
+        o["files"] += 1
+        with fh:
+            for raw in fh:
+                m = LOG_TS.match(raw)
+                if not m:
+                    if cur is None or not s <= cur < e:
+                        continue
+                    if raw.startswith(b"Traceback"):
+                        tb = True
+                    elif tb and raw[:1] not in (b" ", b"\t", b"\r", b"\n"):
+                        error(cur, raw.decode("utf-8", "replace").strip(), False, True)
+                        tb = False
+                    continue
+                tb = False
+                body = raw[m.end():]
+                if body.startswith(b"launcher:"):
+                    continue
+                if raw[:19] != stamp:              # many lines share a second: parse each once
+                    try:
+                        cur = datetime.strptime(raw[:19].decode(), "%Y-%m-%d %H:%M:%S") \
+                            .replace(tzinfo=timezone.utc).timestamp()
+                    except ValueError:
+                        continue
+                    stamp = raw[:19]
+                o["last_ever"] = max(cur, o["last_ever"] or 0.0)
+                halted = b"HALT file present" in body
+                if cur < s:
+                    prev, prev_halt = cur, halted
+                    continue
+                if cur >= e:
+                    continue
+                if o["first"] is None:
+                    o["first"] = cur
+                    if prev is not None and prev >= s - 86400:      # it ran into the day, or died just before
+                        gap(max(prev, s), cur, prev_halt)
+                        alive += cur - s if cur - max(prev, s) <= ACCOUNT_B_GAP_MIN * 60 else 0.0
+                else:
+                    gap(prev, cur, prev_halt)
+                    alive += cur - prev if cur - prev <= ACCOUNT_B_GAP_MIN * 60 else 0.0
+                prev, prev_halt, o["last"] = cur, halted, cur
+                c = _AB_CYCLE.search(body)
+                if c:
+                    est, pnl = float(c.group(4)), float(c.group(5))
+                    if prev_cyc is not None and cur - prev_cyc <= ACCOUNT_B_RUN_GAP_MIN * 60:
+                        quoting += cur - prev_cyc
+                        reward += prev_est * (cur - prev_cyc) / 86400.0
+                    prev_cyc, prev_est = cur, est
+                    o["cycles"] += 1
+                    roll.setdefault(_ab_roll_day(cur), [pnl, pnl])[1] = pnl
+                    o["last_cycle"] = {"at": cur, "quoted": int(c.group(1)), "of": int(c.group(2)),
+                                       "resting": int(c.group(3)), "est_day": est}
+                    continue
+                st = _AB_START.search(body)
+                if st:
+                    start_at = cur
+                    o["starts"].append({"at": cur, "run": st.group(1).decode(), "mode": st.group(2).decode()})
+                    continue
+                if halted:
+                    o["halt_lines"] += 1
+                    o["halt_span"] = [(o.get("halt_span") or [cur])[0], cur]
+                    continue
+                ct = _AB_CUT.search(body)
+                if ct:
+                    cut["cycles"] += 1
+                    cut["to"] = int(ct.group(2))
+                    cut["wanted"] = max(float(ct.group(3)), cut.get("wanted", 0.0))
+                    continue
+                al = body.find(b"ALERT [")
+                if 0 <= al < 40:
+                    alerts[body[al + 7:].split(b"]", 1)[0].decode("utf-8", "replace")] += 1
+                    continue
+                at = body.find(b"] mirror: ")
+                if 0 <= at < 20:
+                    msg = body[at + 10:].decode("utf-8", "replace").strip()
+                    mo = _AB_MORE.search(msg)
+                    more = int(mo.group(1)) if mo else 0
+                    if " NOT sent, " in msg:
+                        refused += 1 + more
+                    o["clash_lines"] += msg.startswith("ACCOUNT CLASH")
+                    k = "caps" if msg.startswith("caps over both accounts") else \
+                        msg.split(", ", 1)[0] if " NOT sent, " in msg else fingerprint(msg.split(" (", 1)[0])
+                    g = guard.setdefault(k, {"kind": k, "n": 0, "first": cur, "idle": bool(_AB_IDLE.search(msg))})
+                    g["n"], g["last"] = g["n"] + 1 + more, cur
+                    g["text"] = _one_line(_AB_KEYID.sub("<ID>", _AB_MORE.sub("", msg)), 260)
+                    continue
+                er = _AB_ERR.match(body)
+                if er:
+                    msg = body.decode("utf-8", "replace").strip()
+                    w = _AB_WRITE.search(msg)
+                    if w:
+                        writes[f"{w.group(1).lower()} {w.group(2).lower()}"] += 1
+                    error(cur, msg, bool(w), (er.group(1) or b"").startswith(b"[IMM"))
+    # the day's end: still silent when it ended (or when the pack was built)
+    if o["last"] is not None:
+        gap(o["last"], end, prev_halt)
+        alive += end - o["last"] if 0 < end - o["last"] <= ACCOUNT_B_GAP_MIN * 60 else 0.0
+    elif prev is not None and prev >= s - 86400:
+        gap(max(prev, s), end, prev_halt)
+    o["alive_min"], o["quoting_min"] = round(alive / 60.0, 1), round(quoting / 60.0, 1)
+    o["window_min"] = round(max(0.0, end - s) / 60.0, 1)
+    # the P&L since the roll, so a day is the change up to 6am ET plus what came after it
+    pnl = sum(v[1] - (0.0 if d == day.isoformat() else v[0]) for d, v in roll.items())
+    o["pnl"] = round(pnl, 2) if roll else None
+    o["reward_est"] = round(reward, 4) if o["cycles"] else None
+    o["errors_n"] = sum(r["n"] for r in errs.values())
+    o["error_kinds"] = len(errs)
+    o["errors"] = sorted(errs.values(), key=lambda r: (-r["n"], r["kind"]))[:ACCOUNT_B_LIST]
+    o["burst"] = _ab_burst(burst_ts)
+    if o["burst"]["n"]:
+        b = o["burst"]
+        b["kinds"] = [r["ex"] for r in o["errors"] if r["first"] <= b["to"] and r["last"] >= b["from"]][:5]
+    o["alerts"] = dict(alerts.most_common(ACCOUNT_B_LIST))
+    o["write_errors"], o["guard_refused"], o["cut"] = dict(writes), refused, cut
+    o["caps"] = guard.pop("caps", None)
+    o["guard_kinds"] = len(guard)
+    o["guard"] = sorted(guard.values(), key=lambda r: (-r["idle"], -r["n"], r["kind"]))[:ACCOUNT_B_LIST]
+    return o
+
+
+def _ab_run_caps(bd: str, day: date, runs: set) -> Dict[str, Optional[int]]:
+    """{run id: its hard cap on one order} from B's config history, newest file first, until every
+    run of the day is found. None = the run's settings are on file and name no cap (or 0)."""
+    out: Dict[str, Optional[int]] = {}
+    last = (day + timedelta(days=1)).isoformat()
+    files = [p for p in glob.glob(os.path.join(bd, "config_history_*.jsonl"))
+             if os.path.basename(p)[15:25] <= last]
+    for p in sorted(files, reverse=True)[:60]:
+        if runs <= set(out):
+            break
+        for r in _iter_jsonl(p):
+            cfg = r.get("config")
+            if r.get("run_id") in runs and isinstance(cfg, dict):
+                out[r["run_id"]] = int(_f(cfg.get(ACCOUNT_B_CAP_KEY))) or None
+    return out
+
+
+def _ab_orders(day: date, bd: str) -> dict:
+    """B's order rows for the ET day: counts by kind, the largest order of each run beside the cap
+    that run's own settings recorded, and every order over it. An order's size is what it rests
+    (an amend's `count`, not its total with the part already filled)."""
+    s, e = et_bounds(day)
+    kinds: Counter = Counter()
+    size: Dict[str, dict] = {}
+    big: Dict[str, List[dict]] = defaultdict(list)
+    for u in utc_dates(day):
+        for r in _iter_jsonl(os.path.join(bd, f"orders_{u}.jsonl")):
+            ts = _ts_of(r.get("ts"))
+            if ts is None or not s <= ts < e:
+                continue
+            k, run, n = str(r.get("kind")), str(r.get("run_id") or "?"), _f(r.get("count"))
+            kinds[k] += 1
+            if k not in ("place", "amend"):
+                continue
+            z = size.setdefault(run, {"run": run, "orders": 0, "largest": 0.0, "sizes": Counter()})
+            z["orders"] += 1
+            z["largest"] = max(z["largest"], n)
+            z["sizes"][n] += 1
+            row = {"at": ts, "ticker": r.get("ticker"), "side": r.get("book_side"), "kind": k, "count": n,
+                   "price": r.get("price_cents"), "order_id": str(r.get("order_id") or "")[:8]}
+            L = big[run]
+            if len(L) < 40 or n > L[-1]["count"]:      # the 40 largest of a run
+                L.append(row)
+                L.sort(key=lambda x: -x["count"])
+                del L[40:]
+    caps = _ab_run_caps(bd, day, set(size))
+    runs, over, over_n = [], [], 0
+    for run, z in size.items():
+        cap = caps.get(run)
+        if cap:
+            over_n += sum(c for n, c in z["sizes"].items() if n > cap + 1e-9)
+            over += [{**x, "run": run, "cap": cap} for x in big[run] if x["count"] > cap + 1e-9]
+        runs.append({"run": run, "orders": z["orders"], "largest": z["largest"], "cap": cap,
+                     "cap_on_file": run in caps})
+    over.sort(key=lambda x: (-x["count"], x["at"]))
+    return {"placed": kinds.get("place", 0), "amended": kinds.get("amend", 0), "cancelled": kinds.get("cancel", 0),
+            "runs": runs[:ACCOUNT_B_LIST], "runs_n": len(runs), "over_n": over_n, "over": over[:ACCOUNT_B_LIST],
+            "largest": max((z["largest"] for z in runs), default=None)}
+
+
+def _ab_fill_rows(day: date, folder: str, tickers: Optional[set] = None) -> List[dict]:
+    """A bot's fills of the ET day from its own sink, once per fill id: what the shared-trade check
+    and B's totals need. `tickers`: only these markets."""
+    s, e = et_bounds(day)
+    out, seen = [], set()
+    for u in utc_dates(day):
+        for r in _iter_jsonl(os.path.join(folder, f"fills_{u}.jsonl")):
+            ts = _ts_of(r.get("ts"))
+            if ts is None or not s <= ts < e or (tickers is not None and r.get("ticker") not in tickers):
+                continue
+            fid = r.get("fill_id")
+            if fid and fid in seen:
+                continue
+            seen.add(fid)
+            side = r.get("our_book_side")
+            if side not in ("bid", "ask"):
+                side = "bid" if (r.get("action") == "buy") == (r.get("side") == "yes") else "ask"
+            px = _f(r.get("yes_price_cents"), _f(r.get("our_price_cents")))
+            n = _f(r.get("count"))
+            out.append({"at": ts, "ticker": r.get("ticker"), "side": side, "count": n, "price": px,
+                        "usd": n * (px if side == "bid" else 100.0 - px) / 100.0, "taker": bool(r.get("is_taker")),
+                        "ids": {str(x) for x in (r.get("trade_id"), fid) if x}})
+    return out
+
+
+def shared_trades(a: List[dict], b: List[dict]) -> List[dict]:
+    """Every trade in BOTH accounts' fills: the same market, opposite sides, and the same trade id
+    or the same second. That is one of our accounts trading with the other."""
+    by: Dict[str, List[dict]] = defaultdict(list)
+    for x in a:
+        by[x["ticker"]].append(x)
+    out = []
+    for y in b:
+        for x in by.get(y["ticker"], ()):
+            same_id = bool(x["ids"] & y["ids"])
+            if x["side"] != y["side"] and (same_id or int(x["at"]) == int(y["at"])):
+                out.append({"ticker": y["ticker"], "at": y["at"], "by": "trade id" if same_id else "same second",
+                            "a": {k: x[k] for k in ("side", "count", "price", "taker")},
+                            "b": {k: y[k] for k in ("side", "count", "price", "taker")},
+                            "same_price": abs(x["price"] - y["price"]) < 1e-6})
+    return sorted(out, key=lambda v: (v["at"], v["ticker"]))
+
+
+def sec_account_b(day: date, now: Optional[float] = None) -> dict:
+    """6g. Account B's day from its own folder: when it ran, its orders against its own hard cap,
+    its fills, P&L and reward estimate, its errors, its stop files, what the self-trade guard and
+    the caps over both accounts said, its limits audit, and any trade it made with account A."""
+    now = time.time() if now is None else float(now)
+    bd = imm_two_accounts.sibling_dir(STATUS_DIR)
+    _s, e = et_bounds(day)
+    live = 0 <= now - e < ACCOUNT_B_LIVE_H * 3600 or _s <= now < e
+    lg = _ab_log(day, bd, now)
+    orders = _ab_orders(day, bd)
+    fb = _ab_fill_rows(day, bd)
+    shared = shared_trades(_ab_fill_rows(day, STATUS_DIR, {x["ticker"] for x in fb}), fb) if fb else []
+    sent = orders["placed"] + orders["amended"] + orders["cancelled"]
+    bar = max(ACCOUNT_B_BURST_N, math.ceil(ACCOUNT_B_BURST_FRAC * sent * ACCOUNT_B_BURST_MIN
+                                           / max(lg["alive_min"], ACCOUNT_B_BURST_MIN)))
+    out: dict = {"folder": os.path.basename(bd), "burst_bar": bar, "now": now, "live": live, "ran": lg["first"] is not None,
+                 "log": lg, "orders": orders,
+                 "fills": {"n": len(fb), "contracts": round(sum(x["count"] for x in fb), 2),
+                           "usd": round(sum(x["usd"] for x in fb), 2), "taker": sum(x["taker"] for x in fb),
+                           "markets": len({x["ticker"] for x in fb})},
+                 "shared": shared[:ACCOUNT_B_LIST], "shared_n": len(shared)}
+    if live:                  # the folder as it stands now: only said of a day the pack is fresh for
+        stops = {}
+        for f in ("HALT", imm_two_accounts.imm_sibling.CLASH_FILE):
+            p = os.path.join(bd, f)
+            if os.path.exists(p):
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        why = _one_line(fh.read(400), 160)
+                    stops[f] = {"since": os.path.getmtime(p), "says": why}
+                except OSError:
+                    stops[f] = {"since": None, "says": "unreadable"}
+        out["stops"] = stops
+        st = _load_json(os.path.join(bd, "status_incentive_mm.json"), {}) or {}
+        out["status"] = {k: st.get(k) for k in ("updated_at", "mode", "inventory_contracts", "pnl_today",
+                                                "reward_est_today", "fills_today", "errors_today")}
+        out["last_line_ago_min"] = (None if lg["last_ever"] is None
+                                    else round(max(0.0, now - lg["last_ever"]) / 60.0, 1))
+    ld = os.path.join(bd, "limits_audit")
+    if os.path.isdir(ld):
+        la = sec_limits_audit(day, now, folder=ld)
+        out["limits_audit"] = {k: la.get(k) for k in ("live", "runs", "ok", "failed", "failed_kinds", "breach_keys",
+                                                      "by_rule", "confirmed_n", "warn_count", "last_run_ago_min",
+                                                      "fail_streak_now")}
+        out["limits_audit"]["breaches"] = [{k: x.get(k) for k in ("key", "first", "last", "runs", "detail")}
+                                           for x in (la.get("breaches") or [])[:ACCOUNT_B_LIST]]
+    return out
+
+
+def account_b_flags(day: date, ab: dict, tasks: dict) -> List[dict]:
+    """Section 6g's flags: an order over B's own hard cap (P0: a risk control broken), B down while
+    it was meant to run (P0 when it is down now, P1 when it came back), stopped by a HALT file (P1,
+    as account A's), a trade between the two accounts (P1), an error burst (P2). Meant to run = its task is there and
+    not disabled, and no HALT file."""
+    if not ab or ab.get("error"):
+        return []
+    out: List[dict] = []
+    iso, lg, od = day.isoformat(), ab.get("log") or {}, ab.get("orders") or {}
+    if od.get("over_n"):
+        ov = od.get("over") or []
+        out.append(_flag(f"incident:account-b-over-cap-{iso}", "incident", "P0",
+                         f"Account B sent {od['over_n']} order(s) over its own hard cap (largest "
+                         f"{_fmt(od.get('largest'), 0)} contracts, cap {ov[0]['cap'] if ov else '?'})",
+                         f"{ACCOUNT_B_CAP_KEY} cuts every order at the send, so an order over it came by a path the cut "
+                         "does not see: a broken risk control. Find the path and fix it. The cap itself is Jack's: "
+                         "never raise it to clear this.",
+                         [f"{x['ticker']} {x['side']} {x['kind']} {_fmt(x['count'], 0)} at {x['price']}c, "
+                          f"{et_str(x['at'], '%H:%M:%S')} ET, run {x['run']} (cap {x['cap']})" for x in ov]))
+    if ab.get("shared_n"):
+        out.append(_flag(f"incident:account-b-shared-trade-{iso}", "incident", "P1",
+                         f"{ab['shared_n']} trade(s) are in BOTH accounts' fills on opposite sides: account A and "
+                         "account B traded with each other",
+                         "A trade between Jack's two accounts is a wash trade, which the self-trade guard exists to "
+                         "stop. Confirm each one on Kalshi's trade record (one trade has one price: a row marked "
+                         "'prices differ' may be two trades in one second), then find how the order passed the guard. "
+                         "Tell Jack the same day; he decides whether B stops.",
+                         [f"{x['ticker']} {et_str(x['at'], '%H:%M:%S')} ET ({x['by']}): A {x['a']['side']} "
+                          f"{_fmt(x['a']['count'], 0)} at {x['a']['price']:g}c, B {x['b']['side']} "
+                          f"{_fmt(x['b']['count'], 0)} at {x['b']['price']:g}c"
+                          + ("" if x["same_price"] else " -- prices differ") for x in ab.get("shared") or []]))
+    ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
+        if tasks and not tasks.get("error") else {}
+    task = (ts_state.get(ACCOUNT_B_TASK) or {}).get("s") if ts_state else "unknown"
+    stops = ab.get("stops") or {}
+    meant = "HALT" not in stops and task != "Disabled" and (task is not None or ab.get("ran"))
+    ago = ab.get("last_line_ago_min")
+    clash = "ACCOUNT_CLASH" in stops
+    down = bool(ab.get("live") and meant and (clash or ago is None or ago > ACCOUNT_B_DOWN_MIN))
+    gaps = [g for g in lg.get("gaps") or [] if not g.get("halt")]
+    if down:
+        why = ("an ACCOUNT_CLASH file holds it idle" if clash else "its log has no line in the last 7 days"
+               if ago is None else f"its last log line was {ago:.0f} min before this pack")
+        out.append(_flag("ops:account-b-down", "ops", "P0", f"Account B's bot is down while it is meant to run: {why}",
+                         f"Its task (\"{ACCOUNT_B_TASK}\") is {'missing' if task is None else task} and there is no HALT "
+                         "file. Orders it left on the book rest with nothing watching them. Find why from the end of "
+                         "its log (run-logs\\incentive-mm-b) and its launcher's lines. If the stop was meant, the record "
+                         "of it is a HALT file or a disabled task.",
+                         ([f"ACCOUNT_CLASH: {stops['ACCOUNT_CLASH'].get('says')}"] if clash else [])
+                         + [f"no log line {et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']:.0f} min)"
+                            for g in gaps[:5]]))
+    if lg.get("halt_lines"):                 # A's halt_flags rule: who wrote it, and why
+        h0, h1 = lg["halt_span"]
+        out.append(_flag(f"incident:account-b-halt-{iso}", "incident", "P1",
+                         f"A HALT file stopped account B from {et_str(h0, '%H:%M')} to {et_str(h1, '%H:%M')} ET "
+                         f"({lg['halt_lines']} cycles)",
+                         "B cancelled every order and quoted nothing while it was there. Say who or what created it and "
+                         "why: a stop by hand needs no fix, a stop by a guard (a limit passed) does, before B quotes "
+                         "again. Lifting it is Jack's word.",
+                         [f"HALT, since {et_str(stops['HALT'].get('since'))} ET: {stops['HALT'].get('says') or 'empty'}"]
+                         if "HALT" in stops else ["the file is gone now, or this day is too old to say"]))
+    end = min(et_bounds(day)[1], _f(ab.get("now"), time.time()))
+    back = [g for g in gaps if g["to"] < end - 1]
+    if back and not down:
+        out.append(_flag(f"incident:account-b-gap-{iso}", "incident", "P1",
+                         f"Account B's bot was down for {sum(g['min'] for g in back):.0f} min of the day and came back "
+                         f"({len(back)} gap(s) over {ACCOUNT_B_GAP_MIN:.0f} min)",
+                         "No log line at all, with no HALT file before it. Say why each gap happened (a crash, the box "
+                         "asleep or rebooting, a restart that hung, a stop by hand), what rested on the book meanwhile, "
+                         "and whether it can happen again.",
+                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']:.0f} min)" for g in back[:5]]))
+    b = lg.get("burst") or {}
+    if int(_f(b.get("n"))) >= (ab.get("burst_bar") or ACCOUNT_B_BURST_N):
+        out.append(_flag(f"ops:account-b-error-burst-{iso}", "ops", "P2",
+                         f"Account B logged {b['n']} errors inside {ACCOUNT_B_BURST_MIN:.0f} minutes "
+                         f"({et_str(b['from'], '%H:%M')} to {et_str(b['to'], '%H:%M')} ET)",
+                         "Say what failed (Kalshi refusing its orders, its key or account, a crash loop) and whether "
+                         "account A logged the same then: an exchange flap hits both, a fault of B's own only B.",
+                         list(b.get("kinds") or [])))
     return out
 
 
@@ -12298,6 +12737,11 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
     flags += risk_daemon_flags(day, ev.get("risk_daemon") or {}, sy.get("tasks") or {})     # 6e
     flags += payout_floor_flags(day, ev.get("payout_floor") or {}, sy.get("tasks") or {})   # 6f
+    try:                                             # 6g: the second account
+        flags += account_b_flags(day, ev.get("account_b") or {}, sy.get("tasks") or {})
+    except Exception as x:              # noqa: BLE001 -- B never costs section 0 account A's flags
+        flags.append(_flag("ops:account-b-flags-failed", "ops", "P2", "Account B's flags failed to build",
+                           f"{type(x).__name__}: {x}"[:300], []))
     try:                                             # 6c: each email that still needs action
         flags += email_flags(day, ev.get("email"))
     except Exception as x:              # noqa: BLE001 -- one bad pass never costs section 0 its other flags
@@ -12844,6 +13288,89 @@ def _ev_payout_floor(ev: dict, a) -> None:
     if pf.get("blind_checks"):
         a("- blind: " + "; ".join(f"{c} ({_cell((pf.get('last_errors') or {}).get(c), 100)})"
                                   for c in pf["blind_checks"]))
+
+
+def _ev_account_b(ev: dict, a) -> None:
+    # 6g. the second account (sec_account_b; its flags are in section 0)
+    ab = ev.get("account_b")
+    if ab is None:
+        return
+    a("\n## 6g. Account B (the second account; its bot writes run-logs/incentive-mm-b)")
+    if ab.get("error"):
+        a(f"- ERROR: {ab['error']}")
+        return
+    lg, od, fl = ab.get("log") or {}, ab.get("orders") or {}, ab.get("fills") or {}
+    hm = "%H:%M"
+    if not ab.get("ran"):
+        a("B's bot wrote no log line on the day: it did not run.")
+    else:
+        starts = lg.get("starts") or []
+        a(f"Ran {_fmt(lg.get('alive_min'), 0)} of {_fmt(lg.get('window_min'), 0)} min, {et_str(lg['first'], hm)} to "
+          f"{et_str(lg['last'], hm)} ET, and quoted for {_fmt(lg.get('quoting_min'), 0)} of them "
+          f"({lg.get('cycles') or 0:,} cycles). Starts: {len(starts)}"
+          + (": " + ", ".join(f"{et_str(x['at'], hm)} (run {x['run']}, {x['mode']})" for x in starts[:ACCOUNT_B_LIST])
+             if starts else " (running since before the day)") + ".")
+        for g in (lg.get("gaps") or [])[:ACCOUNT_B_LIST]:
+            a(f"- no log line {et_str(g['from'], hm)} to {et_str(g['to'], hm)} ET ({g['min']:.0f} min)"
+              + (", under a HALT file" if g.get("halt") else ""))
+    a(f"- Orders: {od.get('placed', 0):,} sent, {od.get('amended', 0):,} amended, {od.get('cancelled', 0):,} "
+      "cancelled; refused or failed: "
+      + (", ".join(f"{k} x{n}" for k, n in (lg.get("write_errors") or {}).items()) or "none")
+      + f"; held back by the self-trade guard: {lg.get('guard_refused') or 0:,}.")
+    for z in od.get("runs") or []:
+        cap = z.get("cap")
+        a(f"- Largest order, run {z['run']}: {_fmt(z['largest'], 0)} contracts over {z['orders']:,} orders; "
+          + (f"its hard cap on file: {cap} ({ACCOUNT_B_CAP_KEY})" + (". **OVER IT**" if z["largest"] > cap else "")
+             if cap else "**its settings on file name no hard cap**" if z.get("cap_on_file")
+             else "its settings are not on file, so the cap is unknown") + ".")
+    cut = lg.get("cut") or {}
+    if cut.get("cycles"):
+        a(f"- The cap cut quotes to {cut.get('to')} contracts on {cut['cycles']:,} cycles; the largest it asked for before the "
+          f"cut was {_fmt(cut.get('wanted'), 0)}.")
+    a(f"- Fills: {fl.get('n') or 0:,}, {_fmt(fl.get('contracts'), 0)} contracts in {fl.get('markets') or 0} market(s), "
+      f"{usd(fl.get('usd'), False)} of cash" + (f", {fl['taker']} as taker" if fl.get("taker") else "")
+      + f". Trades in both accounts' fills: {'**' + str(ab['shared_n']) + '**' if ab.get('shared_n') else 'none'}.")
+    for x in ab.get("shared") or []:
+        a(f"  - {x['ticker']} {et_str(x['at'], '%H:%M:%S')} ET ({x['by']}): A {x['a']['side']} "
+          f"{_fmt(x['a']['count'], 0)} at {x['a']['price']:g}c, B {x['b']['side']} {_fmt(x['b']['count'], 0)} at "
+          f"{x['b']['price']:g}c" + ("" if x["same_price"] else " (prices differ)"))
+    if lg.get("cycles"):
+        a(f"- Own-book P&L for the ET day {usd(lg.get('pnl'))} (marked, before rewards); estimated rewards "
+          f"${_f(lg.get('reward_est')):,.4g}, the bot's own estimate summed over its cycles, not Kalshi's credit.")
+    a(f"- Errors: {lg.get('errors_n') or 0:,} lines of {lg.get('error_kinds') or 0} kind(s); the most inside "
+      f"{ACCOUNT_B_BURST_MIN:.0f} min {(lg.get('burst') or {}).get('n', 0)}, a burst from {ab.get('burst_bar')} (left out: the data readers', a "
+      "start's own warnings, Kalshi's closure).")
+    for r in lg.get("errors") or []:
+        a(f"  - x{r['n']} {et_str(r['first'], hm)} to {et_str(r['last'], hm)}: {_cell(r['ex'], 170)}")
+    if lg.get("alerts"):
+        a("- Alerts: " + ", ".join(f"{k} x{n}" for k, n in lg["alerts"].items()) + ".")
+    cp = lg.get("caps")
+    if ab.get("ran"):
+        a("- Caps over both accounts: " + (f"{cp['n']} line(s), the last {et_str(cp['last'], hm)} ET: {_cell(cp['text'], 250)}"
+                                           if cp else "no line on the day (the bot says so each time it counts A's book)."))
+        a("- The self-trade guard: " + (f"{lg.get('guard_kinds')} kind(s) of line." if lg.get("guard")
+                                        else "nothing but its start lines."))
+    for g in lg.get("guard") or []:
+        a(f"  - x{g['n']} last {et_str(g['last'], hm)}" + (" **idle**" if g.get("idle") else "") + f": {_cell(g['text'], 200)}")
+    if lg.get("halt_lines") or lg.get("clash_lines"):
+        a(f"- Cycles under a HALT file: {lg.get('halt_lines') or 0}; under an account clash: {lg.get('clash_lines') or 0}.")
+    la = ab.get("limits_audit")
+    if la and la.get("live"):
+        a(f"- Its limits audit: {la.get('runs')} runs ({la.get('failed')} failed), {la.get('breach_keys')} breach(es) seen, "
+          f"{la.get('confirmed_n')} confirmed; last run "
+          + (f"{la['last_run_ago_min']:.0f} min before this pack" if la.get("last_run_ago_min") is not None
+             else "not recorded") + ".")
+        for x in la.get("breaches") or []:
+            a(f"  - {_cell(x['key'], 90)}: {x['runs']} run(s), {_cell(x.get('detail'), 140)}")
+    else:
+        a("- Its limits audit: none on file (run-logs/incentive-mm-b/limits_audit).")
+    if ab.get("live"):
+        st, stops = ab.get("status") or {}, ab.get("stops") or {}
+        a(f"Now ({et_str(ab.get('now'))} ET, when this pack was built): last log line "
+          + (f"{ab['last_line_ago_min']:.0f} min ago" if ab.get("last_line_ago_min") is not None else "none in 7 days")
+          + f"; holds {_fmt(st.get('inventory_contracts'), 0)} contracts; stop files: "
+          + ("; ".join(f"**{k}** since {et_str(v.get('since'))} ET ({_cell(v.get('says'), 120)})"
+                       for k, v in stops.items()) or "none") + ".")
 
 
 def _ev_cheap(ev: dict, a) -> None:
@@ -15678,6 +16205,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # IMM_REVIEW_PAYOUT_FLOOR=0 turns it off
     if want("payout_floor") and os.environ.get("IMM_REVIEW_PAYOUT_FLOOR", "1") != "0":
         ev["payout_floor"] = _section("payout_floor", sec_payout_floor, day)
+    # 6g. the second account (Jack 2027-01-01: "Build both"), read from B's own folder once its bot
+    # has saved a state there; IMM_REVIEW_ACCOUNT_B=0 or IMM_REPORT_B=0 turns it off
+    if want("account_b") and os.environ.get("IMM_REVIEW_ACCOUNT_B", "1") != "0" \
+            and "b" in imm_two_accounts.accounts(a_dir=STATUS_DIR):
+        ev["account_b"] = _section("account_b", sec_account_b, day)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
@@ -16824,6 +17356,7 @@ EV_SECTIONS = (
     ("6d. Cheap-side approvals", _ev_cheap),
     ("6e. Risk daemon (warnings)", _ev_risk_daemon),
     ("6f. Payout-floor watch", _ev_payout_floor),
+    ("6g. Account B (the second account)", _ev_account_b),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
     ("8b. What the rules did", _ev_rules),
@@ -16861,6 +17394,8 @@ def render_evidence_sections(ev: dict) -> Tuple[List[str], List[Tuple[str, List[
     parts: List[Tuple[str, List[str]]] = []
     failed: List[dict] = []
     for name, fn in EV_SECTIONS:
+        if fn is _ev_account_b and ev.get("account_b") is None:
+            continue                    # one account: the pack is as it was, no empty 6g
         L: List[str] = []
         a = L.append
         try:
