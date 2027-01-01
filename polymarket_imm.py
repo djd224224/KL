@@ -113,6 +113,7 @@ ID_KEEP_S = 2 * 86400.0       # our order ids are kept this long (an order lives
 STUCK_S = 600.0               # no new pass for this long: the process ends and the task starts it again
 NIGHT_OFF = "night_off.txt"   # this file in the test's folder: the day's sizes at every hour
 LEAN_OFF = "party_lean_off.txt"         # ... and this one: both ways count together against the parties' limit
+EDGE_OFF = "better_side_off.txt"        # ... and this one: no quote where the book and the fair disagree
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
 RELIST_S = 120.0              # an ended daily program: how often the list is asked whether it is back ...
@@ -268,6 +269,7 @@ class Config:
     night_hours: Tuple[int, int] = (0, 0)   # ET, from and to: when a market may rest and hold more than that ...
     night_times: Tuple[int, int] = (1, 1)   # ... up to this many times it; on a Saturday the second
     night_budget: float = 0.0      # `budget` in those hours, when it is larger
+    edge_max: float = 0.0          # a middle past the fair's band by now, up to this far from it: the better side only
     fair_max_back: int = 1         # ticks behind the touch a side may go to stay on its side of the fair
     group_caps: Dict[str, float] = field(default_factory=dict)   # $ per shared bet (pf.groups), by kind or for one: "region:colorado"
     rest_share: float = 1.0        # what a resting dollar counts against group_caps; a held one counts in full
@@ -340,7 +342,9 @@ class Config:
         # Jack 2026-12-30: "Quote daily weather too". It pays until its day starts, and no game is
         # among them: no stand-down before that
         c.day_of_programs, c.standdown_min = "^weather_daily_", 0.0
-        c.max_markets = c.max_per_event = 600        # the dollars do the limiting
+        c.max_markets = c.max_per_event = 900        # the dollars do the limiting
+        # Jack 2026-12-31: "when price disagrees in general, still quote the more advantageous side"
+        c.edge_max = 0.10
         c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
@@ -813,12 +817,15 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
                  levels: Tuple[Tuple[int, float], ...], target: float, pos: float,
                  cfg: Config, halted_sides: frozenset = frozenset(),
                  fair: Optional[pf.Fair] = None, half_sides: frozenset = frozenset(),
-                 times: int = 1) -> List[Quote]:
+                 times: int = 1, edge_max: float = 0.0) -> List[Quote]:
     """Join the external touch (never improve it, never cross), only on rungs
     inside the qualification walk, only on sides that can reach target. With
     cfg.fair_gate, only around a fair the book agrees with, neither side past
-    what the fair allows it (Fair.edge). half_sides rest half size. `times` is the overnight
-    step, on the sizes and on the position cap."""
+    what the fair allows it (Fair.edge); where they disagree, by up to edge_max, only the side
+    that trades at the better price: asks over the fair, bids under it. Further apart one of the
+    two is likelier wrong than cheap, and Polymarket's own slow price is no second opinion. It is
+    a bet one way, so it keeps the day's size overnight.
+    half_sides rest half size. `times` is the overnight step, on the sizes and on the position cap."""
     if not ext_bids or not ext_offers:
         return []                      # one-sided book: quoting it would be leading
     bb, ba = ext_bids[0][0], ext_offers[0][0]
@@ -827,8 +834,14 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     mid = (bb + ba) / 2 / PIPS
     if not (cfg.mid_band[0] <= mid <= cfg.mid_band[1]):
         return []
-    if cfg.fair_gate and (fair is None or abs(mid - fair.p) > fair.band + 1e-9):
-        return []
+    if cfg.fair_gate:
+        if fair is None:
+            return []
+        off = mid - fair.p
+        if abs(off) > fair.band + 1e-9:
+            if fair.source == "book" or abs(off) > edge_max + 1e-9:
+                return []
+            halted_sides, times = halted_sides | {"bid" if off > 0 else "ask"}, 1
     out: List[Quote] = []
     for side, ext, opp in (("bid", ext_bids, ba), ("ask", ext_offers, bb)):
         if side in halted_sides:
@@ -1195,6 +1208,7 @@ class PolymarketIMM:
         self.use: Dict[str, Stake] = {}            # market -> what it can lose ...
         self.group_use: Counter = Counter()        # ... and per limit
         self.lean = True                           # the parties' limit holds each way on its own (`_bets`)
+        self.edge_max = cfg.edge_max               # 0 while the better side is switched off
         # the live fair test's own books
         self._ledger: Dict[str, Position] = {}
         self.trades: Optional[pl.TradeTape] = None
@@ -1535,7 +1549,7 @@ class PolymarketIMM:
                     fair = replace(fair, p=book_mark(bids, offers) / PIPS)
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),
-                              fair, self.half.get(cand.slug, frozenset()), times)
+                              fair, self.half.get(cand.slug, frozenset()), times, self.edge_max)
         qb = {q.price: q.size for q in quotes if q.side == "bid"}
         qa = {q.price: q.size for q in quotes if q.side == "ask"}
         rate = 0.0
@@ -1871,7 +1885,8 @@ class PolymarketIMM:
 
     def measure(self) -> Tuple[Dict[str, Stake], Counter]:
         """What each market can lose, and what counts against each limit."""
-        self.lean = not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, LEAN_OFF))
+        self.lean, edge = (not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, f)) for f in (LEAN_OFF, EDGE_OFF))
+        self.edge_max = self.cfg.edge_max if edge else 0.0
         resting: Dict[str, List[Quote]] = {}
         for o in list(self.orders.values()):
             resting.setdefault(o.slug, []).append(Quote(o.side, o.price, o.remaining))

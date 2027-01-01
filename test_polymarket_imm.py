@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
@@ -605,6 +606,24 @@ class TestFairQuotes(unittest.TestCase):
         self.assertEqual(self.quotes(fair(0.45)), {})             # middle 41.5, band 3c
         self.assertEqual(self.quotes(fair(0.45, band=0.04)), {"bid": 40})
 
+    def test_where_they_disagree_only_the_better_side(self):
+        def at(f, edge=0.10, halted=frozenset(), pos=0.0, times=1):       # middle 41.5
+            c = cfg(fair_gate=True, levels=((0, 50.0),))
+            q = pm.build_quotes(self.BIDS, self.ASKS, C, 1.0, c.levels, 1500, pos, c, halted, f, times=times, edge_max=edge)
+            return {x.side: (x.price // C, x.size) for x in q}
+        self.assertEqual(at(fair(0.36)), {"ask": (43, 50.0)})                   # 5.5c over the fair: sell
+        self.assertEqual(at(fair(0.47)), {"bid": (40, 50.0)})                   # 5.5c under it: buy
+        self.assertEqual((at(fair(0.316)), at(fair(0.514))), ({"ask": (43, 50.0)}, {"bid": (40, 50.0)}))       # 9.9c
+        self.assertEqual((at(fair(0.31)), at(fair(0.52))), ({}, {}))            # 10.5c: nobody
+        self.assertEqual((at(fair(0.47), edge=0.0), at(fair(0.47), edge=0.05)), ({}, {}))
+        self.assertEqual(at(fair(0.40)), {"bid": (40, 50.0), "ask": (43, 50.0)})         # in the band, as before
+        self.assertEqual(at(fair(0.47), halted=frozenset({"bid"})), {})         # a hold on that side holds
+        self.assertEqual(at(fair(0.36), pos=-100.0), {})                        # and so does the position cap
+        self.assertEqual(at(fair(0.36), pos=50.0), {"ask": (43, 50.0)})         # what is held goes out that way
+        self.assertEqual(at(fair(0.36), times=3), {"ask": (43, 50.0)})          # the day's size overnight
+        self.assertEqual(at(fair(0.40), times=3), {"bid": (40, 150.0), "ask": (43, 150.0)})
+        self.assertEqual(at(replace(fair(0.36), source="book")), {})            # its own price: no second opinion
+
     def test_no_bid_above_the_fair_and_no_ask_below_it(self):
         self.assertEqual(self.quotes(fair(0.395)), {"bid": 39, "ask": 43})      # one tick back
         self.assertEqual(self.quotes(fair(0.385)), {"ask": 43})                 # two is too far
@@ -1058,6 +1077,28 @@ class TestFairRun(unittest.TestCase):
         bot = self.bot(states, group_caps={"party": 60.0, "person": 10.0})
         self.assertEqual(len(bot.compute_selection(datetime.now(timezone.utc))[1]), 2)
 
+    def test_the_better_side_and_its_switch(self):
+        bot = self.bot([DEM, REP], {DEM: 0.41, REP: 0.35}, edge_max=0.10)         # both books: 40 / 42
+        sides = lambda: {(o.slug, o.side) for o in bot.orders.values()}          # noqa: E731
+        bot.cycle()
+        self.assertEqual(sides(), {(DEM, "bid"), (DEM, "ask"), (REP, "ask")})
+        off = os.path.join(bot.cfg.status_root, bot.cfg.name, pm.EDGE_OFF)
+        open(off, "w").close()
+        bot.cycle()
+        self.assertEqual(sides(), {(DEM, "bid"), (DEM, "ask")})
+        os.remove(off)
+        bot.cycle()
+        self.assertEqual(sides(), {(DEM, "bid"), (DEM, "ask"), (REP, "ask")})
+        self.f.p[REP] = 0.41                                                     # the prices meet: both sides
+        bot.cycle()
+        self.assertEqual(len(sides()), 4)
+        self.f.p[REP] = 0.46
+        bot.cycle()
+        self.assertEqual(sides(), {(DEM, "bid"), (DEM, "ask"), (REP, "bid")})
+        self.f.p[REP] = 0.55
+        bot.cycle()
+        self.assertEqual(sides(), {(DEM, "bid"), (DEM, "ask")})
+
     def test_each_party_s_side_has_the_whole_limit(self):
         def ranked(slugs, off=False, **caps):                    # a market's bids need $20, its asks $29
             bot = self.bot(slugs, group_caps=caps)
@@ -1199,7 +1240,7 @@ class TestFairTestProfile(unittest.TestCase):
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))
-        self.assertEqual(c.max_markets, 600)            # only the dollars
+        self.assertEqual((c.max_markets, c.max_per_event, c.edge_max), (900, 900, 0.10))          # only the dollars
         self.assertEqual((c.day_of_programs, c.standdown_min, c.sizes.get(pf.size_kind(WX))), ("^weather_daily_", 0.0, None))
 
     def test_the_kalshi_bots_overnight_step(self):
