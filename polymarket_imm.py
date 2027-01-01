@@ -119,6 +119,9 @@ EDGE_OFF = "better_side_off.txt"        # ... and this one: no quote where the b
 BUFFER_OFF = "buffer_off.txt"           # ... and this one: no buffers, and those that rest are cancelled
 RENEW_OFF = "renew_all_off.txt"         # ... and this one: every order due is cancelled in the pass that finds it, as before 2027-01-01
 BAND_OFF = "election_band_off.txt"      # ... and this one: a vote is quoted only with its middle from 5c to 95c, as before 2027-01-01
+BATCH_OFF = "batch_off.txt"             # ... and this one: every order is sent in a request of its own, as before 2027-01-01
+UP_OFF = "size_up_off.txt"              # ... and this one: no vote rests more than its day's size because Kalshi's bot quotes it too
+UP_STAYS = 1.15               # a vote that rests more keeps doing so while Polymarket pays this much of what Kalshi does
 PRIORITY_OFF = "priority_off.txt"       # ... and this one, read when the bot starts: it keeps the priority its task gave it
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
 CANCEL_ON_RESTART = "cancel_on_restart.txt"      # this one: a restart cancels them, as before 2026-12-30
@@ -298,6 +301,7 @@ class Config:
     row_s: float = 0.0             # one cycle row per market at most this often (0 = every cycle)
     keep_state: bool = False       # positions, accruals and the day's totals survive a restart
     family_loss: float = 0.0       # $ a family may lose in an ET day before it is out until midnight
+    up: int = 1                    # times its size a vote rests where Kalshi's bot quotes it too and this pays more (`_raise`)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -361,7 +365,12 @@ class Config:
         c.sizes = {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0}
         # Jack 2027-01-01: "bots price band should be extended for elections, just like kalshi", whose
         # election waves quote from 1c to 99c. 50 of the 65 markets in the 2028 pools traded under 5c
-        c.bands = {"election": (0.01, 0.99)}
+        # the same day, of the running mates priced under 1c: "Ok to be under 1c". Both sites quote
+        # them in tenths of a cent, and a book still needs both its sides
+        c.bands = {"election": (0.0, 1.0)}
+        # Jack 2027-01-01: "Raise to 500 a side only elections markets that I quote on kalshi but
+        # Polymarket has better ROI"
+        c.up = 5
         # Jack 2026-12-30: "Apply the kalshi overnight size up too": the launcher's
         # IMM_HOUR_SIZE_MULT_NEXT and incentive_mm.SAT_QUIET_HOUR_MULT
         c.night_hours, c.night_times = (0, 9), (3, 4)
@@ -371,7 +380,9 @@ class Config:
         c.max_markets = c.max_per_event = 900        # the dollars do the limiting
         # Jack 2026-12-31: "when price disagrees in general, still quote the more advantageous side"
         c.edge_max = 0.10
-        c.candidate_books, c.min_period_income = 1000, 0.10   # the $1 floor is on a day's TOTAL
+        # Jack 2027-01-01: "remove 10c a day min" (it was 0.10: the $1 floor is on a day's TOTAL).
+        # A market whose quotes would earn nothing is still left out
+        c.candidate_books, c.min_period_income = 1000, 0.0
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
             if k in ("budget", "night_budget", "paper_cash", "daily_loss", "family_loss", "rest_share", "buffer"):
@@ -970,6 +981,7 @@ class Stake(NamedTuple):
     bids: float = 0.0
     asks: float = 0.0
     long: bool = True          # what it holds is YES
+    part: float = 1.0          # the part of its dollars the shared bets count (`PolymarketIMM._raise`)
 
     @property
     def resting(self) -> float:
@@ -1202,6 +1214,7 @@ class Selected:
     reduce_only: bool = False      # held, but over a limit: only the side that closes it
     times: int = 1                 # its size overnight, in day sizes: what the limits had room for
     buffer: bool = False           # the ranking gave it room for a buffer
+    up: int = 1                    # its size at every hour, in day sizes: Kalshi's bot quotes it too and this pays more
 
 
 class PolymarketIMM:
@@ -1266,6 +1279,7 @@ class PolymarketIMM:
             book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
             kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt"),
             awards_off_file=os.path.join(cfg.status_root, cfg.name, "awards_own_off.txt"),
+            vp_off_file=os.path.join(cfg.status_root, cfg.name, "vp_own_off.txt"),
             calm_off_file=os.path.join(cfg.status_root, cfg.name, "calm_off.txt")) if cfg.fair_gate else None)
         self._ranked_on: tuple = (0, 1, frozenset())       # what `maybe_refresh` compares, at the current picks
         self._programs: List[dict] = []
@@ -1316,6 +1330,7 @@ class PolymarketIMM:
         self.trouble: Counter = Counter()          # refused, vanished, ... today
         self._refused = 0                          # orders refused in a row
         self._place_off = 0.0
+        self._queue: List[Tuple[str, Quote]] = []  # orders of this pass that go out together (`place_many`)
         self._ids_ts = 0.0
         self._paid_ts = 0.0
         self._account_ts = 0.0
@@ -1784,12 +1799,12 @@ class PolymarketIMM:
                                               buffer=self.cfg.buffer if slug in buffers else 0.0)
             horizon = 86400.0 if cand.stop is None else (cand.stop - now).total_seconds()
             of_day = min(horizon, 86400.0)
-            pays = bool(quotes) and rate * of_day >= self.cfg.min_period_income
+            pays = bool(quotes) and rate > 0 and rate * of_day >= self.cfg.min_period_income
             if slug in follow and not self.fairs.aside(slug):       # a night market is followed before its hours
                 worth = pays
                 if not pays and self.fairs.settles(slug):       # it has to be read to see its price stand still
                     there = self.evaluate(cand, info, md, at, ranking=True, settled=True)
-                    worth = bool(there[0]) and there[1] * of_day >= self.cfg.min_period_income
+                    worth = bool(there[0]) and there[1] > 0 and there[1] * of_day >= self.cfg.min_period_income
                 self.fairs.own.found(slug, worth, time.time())
             if not quotes or not (pays or slug in held):
                 continue
@@ -1814,7 +1829,7 @@ class PolymarketIMM:
         used = sum(risk.values())
         per_group: Counter = Counter()
         for s, r in risk.items():
-            per_group.update({g: usd for g, (usd, _) in self._bets(s, Stake(r, long=self._pos(s) > 0)).items()})
+            per_group.update({g: usd for g, (usd, _) in self._bets(s, Stake(r, long=self._pos(s) > 0, part=self._part(s))).items()})
         skipped = []                      # what a limit kept out, best first: the dashboard's opportunities
         for roi, cand, info, rate, reserve, stake in scored:
             if len(chosen) >= self.cfg.max_markets:
@@ -1837,14 +1852,15 @@ class PolymarketIMM:
             per_cluster[cluster] += 1
             per_program[program] += 1
             used += reserve
+        room = self._raise(chosen, stakes, books, at, fill * budget - used, per_group)
         if night > 1:
-            self._size_up(chosen, stakes, books, night, at, fill * budget - used, per_group, fill)
+            self._size_up(chosen, stakes, books, night, at, room, per_group, fill)
         summary = {
             "universe": len(universe), "books": len(books), "scored": len(scored),
             "budget": round(budget, 2), "secs": round(time.time() - t0, 1),
             "chosen": [{"slug": s.cand.slug, "programs": [x.program_id for x in s.cand.slices],
                         "est_day": round(s.est_rate_s * s.cand.pay_s, 2), "reserve": round(s.reserve, 2),
-                        **({"times": s.times} if s.times > 1 else {})}
+                        **({"times": s.times} if s.times > 1 else {}), **({"up": s.up} if s.up > 1 else {})}
                        for s in chosen.values()], **({"skipped": skipped} if self.risk else {})}
         return universe, chosen, summary
 
@@ -1879,6 +1895,50 @@ class PolymarketIMM:
             after = step(sel)
             if after:
                 heapq.heappush(steps, after)
+
+    def _raise(self, chosen: Dict[str, Selected], stakes: Dict[str, Stake], books: dict, at: Optional[float],
+               room: float, per_group: Counter) -> float:
+        """At every hour: cfg.up times its size for a vote Kalshi's bot quotes too, where the
+        bigger quote earns more here for every $1,000 resting than Kalshi's bot earns in that
+        vote (Jack 2027-01-01: "Raise to 500 a side only elections markets that I quote on kalshi
+        but Polymarket has better ROI"). Both are estimates (`pr.kalshi_pay`). Only off Kalshi's own
+        book: a vote on Polymarket's price rests the plain size. Its position limit grows with
+        it, and the shared bets (person, event, party) count its dollars at one part in cfg.up: they
+        fill at the same number of orders as before, each cfg.up times the money. The limit on all
+        resting dollars counts them whole, the best paid first; returns what is left of `room`."""
+        if self.cfg.up <= 1 or not self.risk or os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, UP_OFF)):
+            return room
+        quoted, per_1k = pr.kalshi_pay(datetime.now(ET).date())
+        rows = []
+        for slug, sel in chosen.items() if quoted else ():
+            fair = self.fairs.lately(slug) if pf.election(slug) and not sel.reduce_only else None
+            if not fair or fair.source != "twin" or fair.ticker not in quoted:
+                continue
+            theirs = per_1k.get(fair.ticker.rsplit("-", 1)[0])
+            quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, self.cfg.up, ranking=True,
+                                            buffer=self.cfg.buffer if sel.buffer else 0.0)
+            rests = sum(q.size * (q.price if q.side == "bid" else PIPS - q.price) for q in quotes) / PIPS
+            if theirs is None or rests <= 0 or rate <= sel.est_rate_s:
+                continue
+            ours = 1000.0 * rate * sel.cand.pay_s / rests
+            was = self.selected.get(slug)
+            if ours * (UP_STAYS if was and was.up > 1 else 1.0) > theirs:
+                rows.append((-ours, slug, rate, Stake(0.0, *added_by_side(quotes, self._pos(slug)), part=1.0 / self.cfg.up)))
+        for _, slug, rate, stake in sorted(rows):
+            sel, more = chosen[slug], stake.resting - chosen[slug].reserve
+            if more > room:
+                continue
+            room -= more
+            was, new = self._bets(slug, stakes[slug]), self._bets(slug, stake)
+            per_group.update({g: self._counted(*usd) - self._counted(*was[g]) for g, usd in new.items()})
+            sel.up = sel.times = self.cfg.up
+            sel.est_rate_s, sel.reserve, stakes[slug] = rate, stake.resting, stake
+        return room
+
+    def _part(self, slug: str) -> float:
+        """The part of a market's dollars its shared bets count: all, or one in cfg.up (`_raise`)."""
+        sel = self.selected.get(slug)
+        return 1.0 / sel.up if sel else 1.0
 
     def _groups(self, slug: str) -> List[str]:
         """The capped bets this market is part of: its event, and the bets events share."""
@@ -2039,7 +2099,7 @@ class PolymarketIMM:
 
     def _stake(self, slug: str, quotes: List[Quote]) -> Stake:
         pos = self._pos(slug)
-        return Stake(self._held_risk(slug), *added_by_side(quotes, pos), pos > 0)
+        return Stake(self._held_risk(slug), *added_by_side(quotes, pos), pos > 0, self._part(slug))
 
     def _bets(self, slug: str, stake: Stake) -> Dict[str, Tuple[float, float]]:
         """Limit -> ($ held, $ resting) of this market under it. The parties are two bets, as
@@ -2047,13 +2107,14 @@ class PolymarketIMM:
         and what loses when Democrats do, each up to the parties' whole limit. A bid on a Democrat
         and an ask on a Republican are the first, and what one holds never offsets the other."""
         out: Dict[str, Tuple[float, float]] = {}
+        held, bids, asks = (x * stake.part for x in (stake.held, stake.bids, stake.asks))
         for g in self._groups(slug):
             if not (self.lean and g.startswith("party:")):
-                out[g] = (stake.held, stake.resting)
+                out[g] = (held, max(bids, asks))
                 continue
             up = pf.direction(slug) > 0
             for dem, name in ((True, ":dem"), (False, ":rep")):
-                out[g + name] = (stake.held if (stake.long == up) == dem else 0.0, stake.bids if up == dem else stake.asks)
+                out[g + name] = (held if (stake.long == up) == dem else 0.0, bids if up == dem else asks)
         return out
 
     def _counted(self, held: float, resting: float) -> float:
@@ -2130,7 +2191,7 @@ class PolymarketIMM:
         for slug, p in list(self.ledger.items()):
             for g in self.risk.groups(slug) if p.pos else ():
                 if g.startswith("person:"):
-                    people[g] = people.get(g, 0.0) + math.copysign(self._held_risk(slug), -p.pos)
+                    people[g] = people.get(g, 0.0) + math.copysign(self._held_risk(slug) * self._part(slug), -p.pos)
         self.risk.on_people(people, self.cfg.group_caps.get("person"), now)
         if self.cfg.family_loss:
             for fam, pnl in self.family_pnl().items():
@@ -2698,6 +2759,50 @@ class PolymarketIMM:
                               "price": q.price / PIPS, "qty": q.size, "tif": body["tif"],
                               "intent": body["intent"], "executions": resp.get("executions")})
 
+    def place_many(self) -> None:
+        """Sends the orders a pass has queued, up to the exchange's number in one request (Jack
+        2027-01-01, of "placing orders in batches of 20": "do it"). Its answer is one id an order,
+        in the order sent; what the exchange makes of each comes later, as after a single
+        create, and an order it then refuses is found the same way (`_vanished`). A request
+        refused whole says nothing about which order was wrong: each goes again on its own. One
+        that may have arrived without an answer leaves every order in it to be looked for."""
+        queue, self._queue = self._queue, []
+        if queue and time.time() < self._place_off:
+            return
+        for i in range(0, len(queue), polymarket_us_client.CREATE_BATCH):
+            rows = queue[i:i + polymarket_us_client.CREATE_BATCH]
+            if len(rows) == 1:
+                self.place(*rows[0])
+                continue
+            bodies, now = [self.order_body(slug, q) for slug, q in rows], time.time()
+            try:
+                ids = self.client.create_orders(bodies)
+            except PolymarketUSError as e:
+                if e.status == 429:              # not taken: the next pass places them
+                    log(f"{len(rows)} orders not placed: the exchange asks for fewer requests")
+                elif e.status == 0 or e.status >= 500:       # they may have been placed all the same
+                    log(f"no answer to {len(rows)} orders sent together: {e.status} {e.body[:160]}")
+                    self._refuse(rows[0][0], rows[0][1].side, f"{e.status} {e.body}")
+                    for slug, q in rows:
+                        self.cooldown[(slug, q.side)] = max(self.cooldown.get((slug, q.side), 0.0), now + REJECT_PAUSE_S)
+                        self.lost.append((slug, q.side, q.price, float(q.size), now))
+                else:
+                    log(f"{len(rows)} orders sent together were refused ({e.status} {e.body[:160]}): one by one")
+                    for slug, q in rows:
+                        self.place(slug, q)
+                continue
+            ids = list(ids) + [None] * (len(rows) - len(ids))
+            for (slug, q), body, oid in zip(rows, bodies, ids):
+                if not oid:
+                    self.lost.append((slug, q.side, q.price, float(q.size), now))
+                    continue
+                self._refused = 0
+                self.orders[oid] = LiveOrder(oid, slug, q.side, q.price, q.size, now, life=random.uniform(RENEW_FROM, 1.0))
+                self.changed[slug] = now
+                self._keep_id(oid, slug)
+                self._sink("orders", {"op": "place", "id": oid, "slug": slug, "side": q.side, "price": q.price / PIPS,
+                                      "qty": q.size, "tif": body["tif"], "intent": body["intent"], "with": len(rows)})
+
     def cancel(self, o: LiveOrder, reason: str) -> None:
         if self.live:
             at = time.time()
@@ -2847,7 +2952,8 @@ class PolymarketIMM:
             self.watch_risk()
             self.cancel_held()
             self.use, self.group_use = self.measure()
-        placed = 0
+        placed, self._queue = 0, []
+        together = self.booked and self.tif == "gtd" and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, BATCH_OFF))
         renew = None                             # which old orders this pass may replace: None = all of them
         if self.booked and not os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, RENEW_OFF)):
             renew = renew_first(self.orders.values(), now, self.cfg.order_ttl_s, self.cfg.poll_s, PLACES - PLACES // NEW_KEPT)
@@ -2925,7 +3031,7 @@ class PolymarketIMM:
             if self.risk:
                 self.half[slug] = self.risk.halved(slug, self.mid_hist.get(slug, []), now)
                 self.cancel_held()
-            times = min(sel.times, self.night)
+            times = max(sel.up, min(sel.times, self.night))
             buffer, rests = self._buffer_room(slug), self._buffers_there(slug, now)
             quotes, rate, est = self.evaluate(sel.cand, sel.info, md, times=times, buffer=buffer, rests=rests)
             if times > 1 and not self._fits(slug, quotes, whole=True):       # the day's size may still fit
@@ -2963,8 +3069,15 @@ class PolymarketIMM:
             for q in place:
                 if q.side not in stuck and (placed < PLACES or not self.booked):    # the rest at the next pass
                     placed += 1
-                    self.place(slug, q, ahead_of(q.side, q.price, ext_b, ext_o))
-            resting = [o for o in self.orders.values() if o.slug == slug]
+                    if together:
+                        self._queue.append((slug, q))
+                    else:
+                        self.place(slug, q, ahead_of(q.side, q.price, ext_b, ext_o))
+            if len(self._queue) >= polymarket_us_client.CREATE_BATCH:
+                self.place_many()
+            # what is still queued goes out within this pass: it counts as resting, as an order just sent did
+            resting = [o for o in self.orders.values() if o.slug == slug] + [
+                LiveOrder("", slug, q.side, q.price, q.size, now) for s, q in self._queue if s == slug]
             if resting:
                 # accrue on what's actually resting, re-estimated against this book
                 rb = {o.price: o.remaining for o in resting if o.side == "bid"}
@@ -2996,6 +3109,7 @@ class PolymarketIMM:
                 "pays": [est.bid_pays, est.ask_pays], "resting": len(resting),
                 "est_day": round(rate * 86400, 3),       # the pace now: polymarket_imm_eval.py adds it up
                 "pos": self._pos(slug)})
+        self.place_many()
         for slug in {o.slug for o in self.orders.values()} - set(self.selected):
             self.cancel_market(slug, "not selected")
         self.up_s += dt                # a pass cut short (maintenance) never gets here
@@ -3099,7 +3213,7 @@ class PolymarketIMM:
                 "fair": round(fair.p, 4) if fair else None, "source": fair.source if fair else "",
                 "bid": bids[0][0] / PIPS if bids else None, "ask": offers[0][0] / PIPS if offers else None,
                 "half": sorted(self.half.get(slug, ())), "reduce_only": self.selected[slug].reduce_only,
-                "times": min(self.selected[slug].times, self.night),
+                "times": max(self.selected[slug].up, min(self.selected[slug].times, self.night)), "up": self.selected[slug].up,
                 "blocked": self.risk.blocked(slug, now), "usd": round(self.use.get(slug, Stake()).usd, 2)}
 
     def _watchdog(self) -> None:
@@ -3348,8 +3462,10 @@ def earnings(days: int) -> None:
 
 
 # with the ski pass's 4, under the exchange's limit per address (25/s); a pass over
-# poll_s times this many books come from REST while the stream is down (300; more make that pass longer)
-FAIR_TEST_RPS = 15
+# poll_s times this many books come from REST while the stream is down (400; more make that pass longer).
+# Jack 2027-01-01, of "raising its pace from 15 to 20 requests a second": "do it". The page and
+# the matching passes (2 each) never run beside the ski pass
+FAIR_TEST_RPS = 20
 
 
 def normal_priority() -> str:

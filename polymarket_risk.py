@@ -30,8 +30,8 @@ Pure apart from the file reads. The caller saves `dump()`.
 """
 import json
 import os
-from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import polymarket_fair as pf
 
@@ -295,6 +295,43 @@ class _File:
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
         return self.rows
+
+
+KALSHI_PAY_DAYS = 7           # whole days of the Kalshi dashboard's archive that `kalshi_pay` reads
+KALSHI_PAY_STALE_DAYS = 2     # its newest day is older than this: nothing is compared
+
+
+def kalshi_pay(today: date, kalshi_dir: Optional[str] = None, days: int = KALSHI_PAY_DAYS) -> Tuple[Set[str], Dict[str, float]]:
+    """What Kalshi's bot earns where it quotes: (the tickers it had orders resting on over the
+    newest archived day, Kalshi event -> its $ of rewards a day for every $1,000 it had resting
+    there, over the newest `days`). From its dashboard's archive of whole New York days
+    (dashboard/cache/day_archive/<day>.json = {"f": the fields, "m": {ticker: a row of them}};
+    `rew` is the bot's own estimate of its rewards, `rest` its resting $ averaged over the day):
+    MODELLED, like what it is compared with. Nothing when the archive is not there or its newest
+    day is more than KALSHI_PAY_STALE_DAYS old."""
+    d = os.path.join(kalshi_dir or os.environ.get("IMM_STATUS_DIR") or os.path.join(HERE, "run-logs", "incentive-mm"),
+                     "dashboard", "cache", "day_archive")
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json") and n[:10] < today.isoformat())[-days:]
+        if not names or (today - date.fromisoformat(names[-1][:10])).days > KALSHI_PAY_STALE_DAYS:
+            return set(), {}
+        quoted: Set[str] = set()
+        sums: Dict[str, List[float]] = {}
+        for name in names:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                day = json.load(f)
+            rew, rest = day["f"].index("rew"), day["f"].index("rest")
+            for ticker, row in day["m"].items():
+                if float(row[rest] or 0.0) <= 0:
+                    continue
+                if name == names[-1]:
+                    quoted.add(ticker)
+                total = sums.setdefault(ticker.rsplit("-", 1)[0], [0.0, 0.0])
+                total[0] += float(row[rew] or 0.0)
+                total[1] += float(row[rest])
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return set(), {}
+    return quoted, {event: 1000.0 * r / usd for event, (r, usd) in sums.items() if usd > 0}
 
 
 class Stops:

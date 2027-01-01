@@ -42,6 +42,7 @@ DEFAULT_CRED_PATH = os.path.join(os.path.expanduser("~"), ".polymarket_us",
 # overlapped the live bot's rescan and 429'd a live order). POLYMARKET_US_MAX_RPS
 # sets this process's share.
 MIN_REQUEST_GAP_S = 1.0 / float(os.environ.get("POLYMARKET_US_MAX_RPS") or 15.0)
+CREATE_BATCH = 20                 # orders in one POST /v1/orders/batched
 INCENTIVES_PAGE_GAP_S = 0.22      # /v1/incentives: 5 requests/s
 INCENTIVES_SYMBOLS = 200          # markets asked for by name in one request
 READ_RETRY_DELAYS_S = (1.0, 3.0)
@@ -276,6 +277,15 @@ class PolymarketUSClient:
         """POST /v1/orders -> {id, executions}. A 200 is not acceptance: the
         order can still be rejected afterwards (confirm via open orders)."""
         return self._post("/v1/orders", body)
+
+    def create_orders(self, bodies: List[Dict[str, Any]]) -> List[str]:
+        """POST /v1/orders/batched, at most CREATE_BATCH bodies of `create_order` -> their ids in
+        the order sent. One request: a body the gateway refuses fails them all (400). What the
+        exchange then does with each comes on the order stream, not here; like a 200 of
+        `create_order`, an id is not acceptance."""
+        if not 0 < len(bodies) <= CREATE_BATCH:
+            raise ValueError(f"create_orders takes 1 to {CREATE_BATCH} orders")
+        return list(self._post("/v1/orders/batched", {"orders": bodies}).get("createdOrderIds") or [])
 
     def preview_order(self, body: Dict[str, Any]) -> dict:
         """POST /v1/order/preview: validates a create body and returns the Order

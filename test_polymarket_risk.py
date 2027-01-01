@@ -280,6 +280,40 @@ class TestStops(unittest.TestCase):
         self.assertEqual(self.s.why(DEM, "KXA", now + 120), "")
 
 
+class TestKalshiPay(unittest.TestCase):
+    """What Kalshi's bot earns where it quotes, for the votes that may rest more here."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.d, "dashboard", "cache", "day_archive"))
+        self.today = datetime(2027, 1, 1).date()
+
+    def day(self, name, rows, fields=("rew", "pnl", "rest")):
+        with open(os.path.join(self.d, "dashboard", "cache", "day_archive", name + ".json"), "w") as f:
+            json.dump({"f": list(fields), "m": rows}, f)
+
+    def test_per_thousand_by_event_and_who_rested_on_the_newest_day(self):
+        self.day("2026-12-30", {"KXA-28NV-X": [2.0, 0, 1000.0], "KXA-28NV-Y": [0.0, 0, 1000.0], "KXB-27-Z": [1.0, 0, 500.0]})
+        self.day("2026-12-31", {"KXA-28NV-X": [1.0, 0, 2000.0], "KXA-28NV-Y": [5.0, 0, 0.0], "KXC-27-Q": [0.0, 0, 0.0]})
+        self.day("2027-01-01", {"KXB-27-Z": [9.0, 0, 9.0]})                       # today is not a whole day
+        quoted, per_1k = pr.kalshi_pay(self.today, self.d)
+        self.assertEqual(quoted, {"KXA-28NV-X"})
+        self.assertEqual(per_1k, {"KXA-28NV": 1000 * 3.0 / 4000.0, "KXB-27": 2.0})       # pay counts only where it rested
+
+    def test_only_the_newest_days(self):
+        self.day("2026-12-30", {"KXA-28NV-X": [9.0, 0, 1000.0]})
+        self.day("2026-12-31", {"KXA-28NV-X": [1.0, 0, 1000.0]})
+        self.assertEqual(pr.kalshi_pay(self.today, self.d, days=1)[1], {"KXA-28NV": 1.0})
+
+    def test_an_old_or_missing_or_broken_archive_says_nothing(self):
+        self.assertEqual(pr.kalshi_pay(self.today, self.d), (set(), {}))
+        self.day("2026-12-28", {"KXA-28NV-X": [1.0, 0, 1000.0]})
+        self.assertEqual(pr.kalshi_pay(self.today, self.d), (set(), {}))          # three days old
+        self.day("2026-12-31", {"KXA-28NV-X": [1.0, 0, 1000.0]}, fields=("rew", "pnl"))
+        self.assertEqual(pr.kalshi_pay(self.today, self.d), (set(), {}))
+        self.assertEqual(pr.kalshi_pay(self.today, os.path.join(self.d, "nowhere")), (set(), {}))
+
+
 class TestShared(unittest.TestCase):
     def test_pips(self):
         self.assertEqual(pr.PIPS, pm.PIPS)

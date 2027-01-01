@@ -245,6 +245,14 @@ class TestQuotes(unittest.TestCase):
         c = cfg(bands={"election": (0.01, 0.99)})
         self.assertEqual((c.band_for(DEM), c.band_for(FED + "cut25"), cfg().band_for(DEM)), ((0.01, 0.99), (0.05, 0.95), (0.05, 0.95)))
 
+    def test_a_vote_under_one_cent(self):
+        """Jack 2027-01-01: "Ok to be under 1c". Down there a book is in tenths of a cent."""
+        tenth = C // 10
+        q = lambda band, bids: pm.build_quotes(bids, [(5 * tenth, 500.0)], tenth, 1.0, ((0, 100.0),), 100, 0.0, cfg(), band=band)
+        self.assertEqual(q((0.0, 1.0), [(4 * tenth, 500.0)]), [pm.Quote("bid", 4 * tenth, 100.0), pm.Quote("ask", 5 * tenth, 50.0)])
+        self.assertEqual(q((0.01, 0.99), [(4 * tenth, 500.0)]), [])
+        self.assertEqual(q((0.0, 1.0), []), [])                                   # a book with one side is still not quoted
+
     def test_long_shot_side_is_halved(self):
         out = self.q(bids=[(15 * C, 500.0)], offers=[(16 * C, 500.0)])
         self.assertEqual(out, [pm.Quote("bid", 15 * C, 50.0), pm.Quote("ask", 16 * C, 25.0)])
@@ -1305,7 +1313,8 @@ class TestFairTestProfile(unittest.TestCase):
         self.assertEqual((c.budget, c.fair_gate, c.name), (pm.Config().budget, True, "fair-test"))
         self.assertEqual((c.rest_share, c.levels, c.pos_cap), (1.0, ((0, 50.0),), 100.0))
         self.assertEqual(c.sizes, {"election": 100.0, "ski": 100.0, "us_data": 100.0, "awards": 100.0, "crypto": 100.0})
-        self.assertEqual((c.bands, c.mid_band), ({"election": (0.01, 0.99)}, (0.05, 0.95)))      # votes from 1c to 99c, as on Kalshi
+        self.assertEqual((c.bands, c.mid_band), ({"election": (0.0, 1.0)}, (0.05, 0.95)))      # votes at any price with a book of two sides
+        self.assertEqual((c.min_period_income, c.up), (0.0, 5))       # no 10c-a-day floor; 500 a side where Kalshi's bot quotes and this pays more
         self.write(budget=700, daily_loss=20, group_caps={"resort": 60}, rest_share=0.25, max_markets=9)
         c = pm.Config.fair_test()
         self.assertEqual((c.budget, c.daily_loss, c.group_caps, c.rest_share), (700.0, 20.0, {"resort": 60.0}, 0.25))
