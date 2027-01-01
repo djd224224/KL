@@ -187,7 +187,7 @@ be unknown (Kalshi listed the last two within 5 hours of the release before).
 PCE_EVENTS (IMM_PCE_FAR_EVENTS, default ALL) can name the events to price;
 "none" prices none.
 
-The BLS read (one keyless query, CUSR0000SA0 for this year and the three
+The BLS read (one keyless query, CUSR0000SA0 for this year and the four
 before; CUUR0000SA0 too, in the same query, for the year over year) is cached in --out and refreshed every BLS_REFRESH_HOURS, or every
 BLS_RETRY_MIN once a release has passed without its month in the read
 (BLS allows 25 keyless queries a day per address; cpi_fair.py uses ~8).
@@ -298,6 +298,9 @@ NEIGHBOR_MAX_C = float(os.environ.get("IMM_CPI_FAR_NEIGHBOR_MAX_C", "3"))
 WAVE_VALID_MIN = 45             # the tune file's life (pass 7 rewrites it every 15 min)
 RECENT_DAYS = 40.0              # closed KXCPI events read back this far (a month's release and slack)
 RELEASE_KEEP_DAYS = 60.0        # past releases kept in the file's "release_months"
+# years asked of BLS before this one: three hold only 34 months each January (October 2025
+# was never published), under the 37 the trend needs (the fair's read failed 2027-01-01)
+BLS_YEARS_BACK = 4
 BLS_REFRESH_HOURS = 12.0
 BLS_RETRY_MIN = 30.0
 ROUND_HALF = 0.05
@@ -464,7 +467,7 @@ def parse_bls(payload: dict, series_id: str = HEADLINE_SA) -> Dict[str, float]:
 
 def fetch_bls(now: datetime) -> Dict[str, float]:
     body = {"seriesid": [HEADLINE_SA],
-            "startyear": str(now.year - 3), "endyear": str(now.year)}
+            "startyear": str(now.year - BLS_YEARS_BACK), "endyear": str(now.year)}
     r = requests.post(BLS_URL, json=body, timeout=HTTP_TIMEOUT,
                       headers={"User-Agent": USER_AGENT})
     r.raise_for_status()
@@ -481,7 +484,7 @@ def fetch_bls_both(now: datetime) -> Tuple[Dict[str, float], Dict[str, float]]:
     """(adjusted, unadjusted) headline indexes in ONE keyless query (the year over year needs
     the unadjusted one); a short adjusted read raises as fetch_bls."""
     body = {"seriesid": [HEADLINE_SA, HEADLINE_NSA],
-            "startyear": str(now.year - 3), "endyear": str(now.year)}
+            "startyear": str(now.year - BLS_YEARS_BACK), "endyear": str(now.year)}
     r = requests.post(BLS_URL, json=body, timeout=HTTP_TIMEOUT,
                       headers={"User-Agent": USER_AGENT})
     r.raise_for_status()
