@@ -314,11 +314,11 @@ class OwnBook:
             return None, 0.0, "its own price is followed for too short a time"
         return row[0], row[2], ""
 
-    def due(self, slug: str, now: float) -> Optional[float]:
+    def due(self, slug: str, now: float, dull_s: float = DULL_S) -> Optional[float]:
         """When a ranking should have read it last, the lowest first: always (-1) while it is worth
-        following, 0 when never read, None while it is dull."""
+        following, 0 when never read, None while it is dull (for `dull_s` after a look found nothing)."""
         if slug in self.dull:
-            return self.dull[slug] if now - self.dull[slug] >= DULL_S else None
+            return self.dull[slug] if now - self.dull[slug] >= dull_s else None
         return -1.0 if slug in self.rows else 0.0
 
     def found(self, slug: str, pays: bool, now: float) -> None:

@@ -254,6 +254,8 @@ class Config:
     poll_s: float = 10.0
     universe_s: float = 900.0
     candidate_books: int = 300     # books read per universe refresh
+    follow_books: Optional[int] = None         # ... of markets on Polymarket's own price not yet worth following: FOLLOW_BOOKS
+    dull_s: float = pf.po.DULL_S   # one where a ranking found nothing to rest is read again after this
     order_ttl_s: float = 900.0     # exchange-side expiry (GTD) so a dead bot's quotes die
     fill_cooldown_s: float = 300.0
     toxic_move: float = 0.05       # mark moving this far against a fill ...
@@ -385,7 +387,12 @@ class Config:
         c.edge_max = 0.10
         # Jack 2027-01-01: "remove 10c a day min" (it was 0.10: the $1 floor is on a day's TOTAL).
         # A market whose quotes would earn nothing is still left out
-        c.candidate_books, c.min_period_income = 1000, 0.0
+        c.min_period_income = 0.0
+        # Jack 2027-01-01, of what a ranking left unread: "fix". It reads every market that has a
+        # price of ours or is on Polymarket's own, at every ranking (they were 1,000 with an outside
+        # price, 200 not yet followed, and one with nothing to rest only after two hours)
+        c.candidate_books = c.follow_books = NO_LIMIT
+        c.dull_s = 0.0
         c.poll_s, c.universe_s, c.row_s, c.book_threads = 20.0, 1800.0, 300.0, 8
         for k, v in test_json(c).items():
             if k in ("budget", "night_budget", "paper_cash", "daily_loss", "family_loss", "rest_share", "buffer"):
@@ -1757,10 +1764,10 @@ class PolymarketIMM:
         """Of the markets on Polymarket's own price, whose books this ranking reads: all worth
         following, then FOLLOW_BOOKS of those never read (the best paid first) and those whose
         last look is the longest ago."""
-        now = time.time()
-        due = [(at, -c.rate_s, c.slug, c) for c in cands for at in [self.fairs.own.due(c.slug, now)] if at is not None]
+        now, most = time.time(), FOLLOW_BOOKS if self.cfg.follow_books is None else self.cfg.follow_books
+        due = [(at, -c.rate_s, c.slug, c) for c in cands for at in [self.fairs.own.due(c.slug, now, self.cfg.dull_s)] if at is not None]
         live = [d for d in due if d[0] < 0]
-        return {d[2]: d[3] for d in live + heapq.nsmallest(FOLLOW_BOOKS, (d for d in due if d[0] >= 0), key=lambda d: d[:3])}
+        return {d[2]: d[3] for d in live + heapq.nsmallest(most, (d for d in due if d[0] >= 0), key=lambda d: d[:3])}
 
     def compute_selection(self, now: datetime) -> Tuple[Dict[str, Candidate], Dict[str, Selected], dict]:
         """Programs -> books -> ranked picks. Reads the bot's state but writes
