@@ -889,7 +889,8 @@ Written by the bot's own-level cap (`_natnom_level_note`; Jack 2026-12-29:
 switch?"). On a state-primary market (IMM_NATNOM_EVENTS) each side has a
 level: the median, over its last 24 hours of quoting, of what we rested there
 as a multiple of the name's national price, times that national price now. A
-YES bid rests at most the level plus the larger of 0.5c and 15%, a YES ask at
+YES bid rests at most the level plus the larger of 0.5c and 15% (a limit that
+is never under the national price itself since 2027-01-01), a YES ask at
 least the level less the same; a rung past its bound is re-priced at it. One
 row when the price a side is held at changes (a book stepping further against
 a held side writes nothing):
@@ -900,13 +901,17 @@ a held side writes nothing):
   national price now), `ratio` (the usual multiple), `n` (samples behind it);
 - `national`, `national_ref` (the national market and the price read: its YES
   ask for a bid, its bid when it has no ask; its YES bid for an ask);
+- `at_national` (true: the limit is the national price, above the level plus
+  the slack; rows since 2027-01-01);
 - `short` (contracts short YES: that many of the bid's keep their price, the
   buy-back), `slack_c`, `slack_frac`, `hours` (the knobs in force).
 
 The histories themselves are in `natnom_level.json` (written every 5 minutes
 by the live bot, read at its start; `natnom_level_seed.py` wrote the first
 one from the order log). `IMM_NATNOM_LEVEL=off` stops the rule; `dry` logs
-without re-pricing; `IMM_NATNOM_LEVEL_ASK=off` leaves the asks alone.
+without re-pricing; `IMM_NATNOM_LEVEL_ASK=off` leaves the asks alone;
+`IMM_NATNOM_LEVEL_NAT_FLOOR=off` lets a bid's limit sit under the national
+price again.
 
 ### natnom_floor (2026-11-16)
 

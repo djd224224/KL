@@ -1649,6 +1649,27 @@ def _c(x):
         return None
 
 
+def under_unwind_line(pos: float, avg, line) -> bool:
+    """Is a held market's position known to have cost no more than the bot's wave unwind line
+    (incentive_mm.wave_over_unwind_line, WAVE_UNWIND_MIN_USD: $250 since 2027-01-01)? It quotes
+    both sides then, so "held" does not explain a dark side. False when either is not known."""
+    try:
+        avg, line = float(avg), float(line)
+    except (TypeError, ValueError):
+        return False
+    if line <= 0 or not 0.0 < avg < 100.0:
+        return False
+    return abs(pos) * (avg if pos > 0 else 100.0 - avg) / 100.0 <= line + 1e-9
+
+
+def unwind_line_usd() -> float:
+    """The launcher's IMM_WAVE_UNWIND_MIN_USD, else the bot's default."""
+    try:
+        return max(0.0, float(pw.launcher_env().get("IMM_WAVE_UNWIND_MIN_USD", "") or 250.0))
+    except Exception:  # noqa: BLE001 -- a label's input: the default
+        return 250.0
+
+
 def side_reason(t: str, sd: str, e: dict, ctx: dict) -> "tuple[str, str]":
     """(reason, kind) for side `sd` of listed market `t` not resting. kind: off / closed /
     held / hold / selection / guard / log / limit / queue / sized0 / unexplained."""
@@ -1668,9 +1689,10 @@ def side_reason(t: str, sd: str, e: dict, ctx: dict) -> "tuple[str, str]":
     pos = float(ctx["pos"].get(t, 0.0) or 0.0)
     if abs(pos) >= 1:
         adding = (pos > 0 and sd == "bid") or (pos < 0 and sd == "ask")
-        if adding:
+        if adding and not under_unwind_line(pos, (ctx.get("avg") or {}).get(t), ctx.get("unwind_usd")):
             return f"held {pos:+,.0f}: only the closing side rests (the wave unwind)", "held"
-        return (f"held {pos:+,.0f}: the closing order isn't resting (clamp / no-lead bound, or a 1-4 lot)"), "held"
+        if not adding:
+            return (f"held {pos:+,.0f}: the closing order isn't resting (clamp / no-lead bound, or a 1-4 lot)"), "held"
     hold = pw.hold_for(t, ctx["holds"])
     if hold:
         return f"the bot's {hold[0]} hold (a breaker / halt; re-quotes when it ends)", "hold"
@@ -1741,6 +1763,8 @@ def whydark_scan(names, now: "datetime | None" = None, ctx_over: "dict | None" =
         except (OSError, ValueError):
             st = {}
         ctx.setdefault("pos", st.get("own_pos") or {})
+        ctx.setdefault("avg", st.get("own_avg") or {})
+        ctx.setdefault("unwind_usd", unwind_line_usd())
         ctx.setdefault("holds", pw.active_holds(st, now.timestamp()))
     ctx.setdefault("sel", pw.latest_selection(missing, now) if missing else {})
     ctx.setdefault("guards", pw.latest_guard(missing, now) if missing else {})

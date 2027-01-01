@@ -137,12 +137,15 @@ class TestPure(unittest.TestCase):
 
 
 class Base(unittest.TestCase):
-    MODE, ASK = "on", True
+    # NAT_FLOOR: a bid's limit is never under the national price (2027-01-01); off here, so
+    # these cases state the level alone. TestNeverUnderTheNational has it on.
+    MODE, ASK, NAT_FLOOR = "on", True, False
 
     def setUp(self):
         for p in (mock.patch.object(imm, "NATNOM_EVENTS", {SER: NAT}),
                   mock.patch.object(imm, "NATNOM_LEVEL_MODE", self.MODE),
                   mock.patch.object(imm, "NATNOM_LEVEL_ASK", self.ASK),
+                  mock.patch.object(imm, "NATNOM_LEVEL_NAT_FLOOR", self.NAT_FLOOR),
                   mock.patch.object(imm, "NATNOM_LEVEL_SLACK_C", 0.5),
                   mock.patch.object(imm, "NATNOM_LEVEL_SLACK_FRAC", 0.15),
                   mock.patch.object(imm, "NATNOM_LEVEL_HOURS", 24.0),
@@ -370,6 +373,75 @@ class TestTheAskOff(Base):
         self.assertEqual(bot._natnom_level_hist[T]["ask"][-1][0], NOW - 1200.0)
 
 
+class TestNeverUnderTheNational(Base):
+    """Jack 2027-01-01: "its ok to bid up to the national price though e.g. in your example we
+    should be willing to bid up to 2.3 even if the usual multiple is .72x" """
+    NAT_FLOOR = True
+
+    def rest(self, px, **kw):
+        bot = self.bot(**kw)
+        out = bot._natnom_level(T, self.meta, [Q(T, "bid", int(px), 1000, price_exact=px)], NOW, 0.0)
+        return imm.natnom_best_px(out, "bid")
+
+    def test_the_bound(self):
+        b = imm.natnom_level_bid_bound
+        self.assertEqual(b(2.3 * 0.72, 2.3), (2.3, True))         # 1.66c + 0.5c = 2.16c: under 2.3c
+        self.assertEqual(b(3.9, 5.4), (5.4, True))
+        self.assertEqual(b(5.0, 5.4), (5.75, False))              # its level + 15% is past it
+        self.assertEqual(b(6.0, 5.4), (6.9, False))
+        with mock.patch.object(imm, "NATNOM_LEVEL_NAT_FLOOR", False):
+            self.assertEqual(b(3.9, 5.4), (4.485, False))
+
+    def test_the_example(self):
+        # national ask 2.3c, usual x0.72: up to 2.3c as built, past it held at 2.3c
+        for px, want in ((1.7, 1.7), (2.2, 2.2), (2.3, 2.3), (2.4, 2.3), (3.6, 2.3)):
+            self.assertEqual(self.rest(px, nat_bid=2.2, nat_ask=2.3, bid_ratio=0.72), want, px)
+        # with no national ask its bid is the national price, as before
+        self.assertEqual(self.rest(3.6, nat_bid=2.2, nat_ask=None, bid_ratio=0.72), 2.2)
+
+    def test_a_held_bid_says_so_and_samples_what_rests(self):
+        bot = self.bot(bid_ratio=round(3.9 / 5.4, 4))
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            out = bot._natnom_level(T, self.meta, [Q(T, "bid", 5, 7813, price_exact=5.5)], NOW, 0.0)
+        self.assertEqual(self.rungs(out), [("bid", 5, 5.4, 7813)])
+        self.assertTrue(any(
+            f"own-level cap {T} bid: 5.5c -> 5.4c -- at most 5.4c: its usual x0.7222 of "
+            f"{NAT_T} (5.4c) = 3.9c over 72 sample(s), + the larger of 0.5c and 15%, and never "
+            "under the national price" in s for s in lines), lines)
+        row = self.rows[0][1]
+        self.assertEqual((row["from"], row["to"], row["bound"], row["level"], row["at_national"]),
+                         (5.5, 5.4, 5.4, 3.9, True))
+        self.assertEqual(bot._natnom_level_hist[T]["bid"][-1], [round(NOW), 1.0])
+
+    def test_a_level_past_the_national_keeps_its_slack(self):
+        bot = self.bot(bid_ratio=1.0)                              # 5.4c + 15% = 6.21c
+        out = bot._natnom_level(T, self.meta, [Q(T, "bid", 7, 1000, price_exact=7.0)], NOW, 0.0)
+        self.assertEqual(self.rungs(out), [("bid", 6, 6.2, 1000)])
+        self.assertFalse(self.rows[0][1]["at_national"])
+
+    def test_past_the_national_it_still_gains_one_slack_per_half_window(self):
+        bot = self.bot(bid_ratio=round(3.9 / 5.4, 4))
+        rested = []
+        for k in range(72):
+            out = bot._natnom_level(T, self.meta, [Q(T, "bid", 7, 1000, price_exact=7.5)],
+                                    NOW + 1200.0 * k, 0.0)
+            rested.append(imm.natnom_best_px(out, "bid"))
+        self.assertEqual(set(rested[:36]), {5.4})                  # 12 hours at the national price
+        self.assertLessEqual(max(rested), 6.2)                     # then one slack on it at most
+
+    def test_asks_are_as_they_were(self):
+        bot = self.bot(nat_bid=3.0, nat_ask=3.1, ask_ratio=1.2)
+        out = bot._natnom_level(T, self.meta, [Q(T, "ask", 3, 5072, price_exact=2.8)], NOW, 0.0)
+        self.assertEqual(self.rungs(out), [("ask", 4, 3.1, 5072)])
+        self.assertFalse(self.rows[0][1]["at_national"])
+
+    def test_the_buy_back_still_keeps_its_price(self):
+        bot = self.bot(bid_ratio=round(3.9 / 5.4, 4))
+        out = bot._natnom_level(T, self.meta, [Q(T, "bid", 6, 2000, price_exact=6.0)], NOW, -300.0)
+        self.assertEqual(self.rungs(out), [("bid", 5, 5.4, 1700), ("bid", 6, 6.0, 300)])
+
+
 class TestDry(Base):
     MODE = "dry"
 
@@ -398,6 +470,8 @@ class TestOff(Base):
 
 
 class TestScopeAndSafety(Base):
+    NAT_FLOOR = imm.NATNOM_LEVEL_NAT_FLOOR
+
     def test_another_series_is_untouched(self):
         bot = self.bot(bid_ratio=round(3.9 / 5.4, 4))
         mq = [Q(T, "bid", 5, 7813, price_exact=5.5)]
@@ -431,6 +505,9 @@ class TestScopeAndSafety(Base):
                      'os.environ.get("IMM_NATNOM_LEVEL", "on")',
                      'os.environ.get("IMM_NATNOM_LEVEL_ASK", "on")'):
             self.assertIn(line, src)
+        self.assertRegex(src, r'os\.environ\.get\("IMM_NATNOM_LEVEL_NAT_FLOOR",\s+"on"\)')
+        self.assertIs(imm.NATNOM_LEVEL_NAT_FLOOR, True)
+        self.assertIn("NATNOM_LEVEL_NAT_FLOOR", imm._CONFIG_CODE_KNOBS)
 
 
 class TestTheFile(Base):

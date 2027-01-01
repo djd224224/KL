@@ -263,7 +263,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         px = in_force(orders[t], "bid", [now - 60.0])[0]
         if ref is None or px is None:
             continue
-        bound = imm.natnom_level_bound("bid", r[0] * ref)
+        bound = imm.natnom_level_bid_bound(r[0] * ref, ref)[0]     # never under the national price
         if px > bound + 1e-9:
             over.append((px - bound, t, px, bound))
     print(f"  markets with our orders {len(orders)}, without a national price {no_nat}; "
