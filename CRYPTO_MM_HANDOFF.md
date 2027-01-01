@@ -137,22 +137,33 @@ Monthly and yearly bots. A market whose LIQUIDITY program is live rests **one 20
 side at its ladder's top price** (the 12/02 top-rung rule) instead of 3x8 / 3x3; with no program,
 nothing changes. `$ProgramSide = "200"` in run_crypto_touch_mm.ps1 and run_crypto_annual_mm.ps1
 (CMM_ / CAY_PROGRAM_SIDE_CONTRACTS; the code default is 0 = off). Weekly and above/below bots: off.
-- **No loss limit moved.** $450 (monthly) / $180 (yearly) at risk an event and direction, skew,
-  reduce-only at 900 / 360, the momentum stand-down and the fleet risk gate ($500 / $1,200 /
-  $2,000) are as they were and cut the 200 wherever they bind. This is NOT the old x2.5
+- **$ at risk an event and direction: $1,500 while a reward program on the event is live, the
+  normal $450 (monthly) / $180 (yearly) otherwise** (Jack, later the same day: "raise monthly and
+  yearly to 1.5k each. there should be different limits when there are incentive rewards vs
+  normal"). `$ProgramRisk = "1500"` in both launchers (CMM_ / CAY_PROGRAM_EVENT_RISK; code default
+  0 = off). It follows the event's own programs each cycle (`event_risk_limit`); a strike with no
+  program in such an event shares it at its normal size. When the program ends the normal limit is
+  back at once: nothing is sold to get under it, the adding side just rests nothing until it is.
+  A program list that was never read = the normal limit. The head line says `reward-time risk
+  limit $1500, normal $450` (monthly) / `cap $1500 (reward time; normal $180)` (yearly).
+- **Nothing else moved:** skew, reduce-only at 900 / 360 contracts net, the momentum stand-down and
+  the fleet risk gate ($500 / $1,200 / $2,000) cut the 200 wherever they bind. On the yearly,
+  reduce-only stops a side after about two 200s have filled on it. This is NOT the old x2.5
   (`$ProgramMult`, still "1"), which scaled those limits too and is what hurt on 12/04.
 - **Contract caps rise only to carry it:** yearly 120 -> 200 a market; an event to 200 x its program
   markets where that is more than 1,500 / 600.
 - **The $ room is shared over the strikes** (`fair_share_contracts`): equal dollars each, what a
   cheap strike does not need going to the rest, cut sizes rounded down to 10. Spent nearest the
   money first, as the small ladder spends it, one or two 200s would have left the rest dark.
-- **What rests, one dry cycle of this code on the 1/01 18:25Z books, every listed program treated as
-  live (MODELLED):** monthly 135 sides, 68 at 200, mean 142; yearly 109 sides, 19 at 200, median 60.
-  If every coin moved 10% at once and everything on the losing side filled: about $2,800, against
-  $440 at the old sizes. The gate counts what has FILLED, so one fast sweep can pass its $1,200.
+- **What rests, one dry cycle of this code on the 1/01 20:15Z books, every listed program treated as
+  live (MODELLED):** monthly 134 sides, 108 at 200 (23 of the rest are ZEC, no program); yearly 105
+  sides, 90 at 200, the rest 100+. At the normal limits it was 68 and 19. If every coin moved 10% at
+  once and everything on the losing side filled: about $3,800, against $2,800 at the normal limits
+  and $440 at the old sizes. The gate counts what has FILLED, so one fast sweep can pass its $1,200.
 - Every cycle's lines carry `program size 200`; the status file `program_side_contracts`; the caps
   email lets a market hold the program size.
-- Off: `$ProgramSide = "0"` in that launcher, then `restart_crypto_fleets.ps1 -Fleet touch|annual`.
+- Off: `$ProgramSide = "0"` (the size) or `$ProgramRisk = "0"` (the $1,500) in that launcher, then
+  `restart_crypto_fleets.ps1 -Fleet touch|annual`.
 - Tests: TestFixedProgramSize, TestFairShareContracts, TestFixedProgramSizeAnnual.
 
 ## Monthly size 1.5x (2026-11-01, Jack "1.5x now")
@@ -316,6 +327,14 @@ until an audit rewrote lock=status pid; the script now self-repairs locks at the
 Post-restart verify: `placed` lines on current events; real `cancelled <id>` lines and
 no `already gone (404)` spam after the first TTL-refresh wave (~7 min in); stable
 `orders: N resting` (no cancel/re-place churn).
+
+## THE FLEETS' OWN KEY SETTING (2027-01-01)
+
+`CRYPTO_KALSHI_PRIVATE_KEY_PATH` (User), read from the registry at each start by
+`crypto_touch_mm.build_bot_client` (all three fleets and the crypto email). Unset = the old login.
+Set = the only key tried; a missing file, one without a `Kalshi-Key-Id:` line, or a key Kalshi
+refuses stops the start (`start REFUSED` in the log). It moves the fleets to the second account:
+MIRROR_RUNBOOK.md, Phase 2. Remove it + `restart_crypto_fleets.ps1` = the way back.
 
 ## INCIDENT 2026-09-30→10-01: shard 2 ran out of cash (all crypto fleets) + the guard
 

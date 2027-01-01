@@ -257,9 +257,10 @@ PROGRAM_TOP_RUNG = os.environ.get("CMM_PROGRAM_TOP_RUNG", "1") == "1"
 # market whose liquidity program is live rests ONE order of this many contracts a
 # side at the ladder's top price, in place of the 3 x 8 ladder; no program, no
 # change. 0 (the code default) = off; run_crypto_touch_mm.ps1 and
-# run_crypto_annual_mm.ps1 set 200. Unlike PROGRAM_SIZE_MULT it raises NO loss
-# limit: the $-at-risk cap an event and direction, inventory skew, reduce-only and
-# the fleet risk gate stay where they are and cut the 200 wherever they bind. Only
+# run_crypto_annual_mm.ps1 set 200. Unlike PROGRAM_SIZE_MULT it raises no loss
+# limit itself: the $-at-risk cap an event and direction (its reward-time value is
+# PROGRAM_EVENT_RISK_DOLLARS), inventory skew, reduce-only and
+# the fleet risk gate cut the 200 wherever they bind. Only
 # the contract caps that 200 a side would break are raised, and only as far as it
 # needs: the per-market cap to 200, the event cap to 200 x the event's program
 # markets. Where the $-at-risk cap cannot carry every strike's 200, its room is
@@ -267,6 +268,16 @@ PROGRAM_TOP_RUNG = os.environ.get("CMM_PROGRAM_TOP_RUNG", "1") == "1"
 # first, as the small ladder spends it, one or two 200s would leave the other
 # strikes with nothing (2027-01-01 books, MODELLED: 58 of 115 yearly sides dark).
 PROGRAM_SIDE_CONTRACTS = int(os.environ.get("CMM_PROGRAM_SIDE_CONTRACTS", 0))
+# ... AND ITS OWN $-AT-RISK LIMIT (Jack 2027-01-01: "raise monthly and yearly to 1.5k
+# each. there should be different limits when there are incentive rewards vs normal").
+# While a reward program is live on any market the bot can quote in an event, the
+# event's $ at risk a direction is held at this INSTEAD of MAX_EVENT_RISK_DOLLARS; with
+# no live program the normal limit is back the same cycle (a position past it is
+# never sold for it: the adding side rests nothing until it is under again). A strike
+# with no program in such an event shares the event's limit at its normal size. 0 (the
+# code default) = off, one limit always; both launchers set 1500. Skew, reduce-only,
+# the momentum stand-down and the fleet risk gate do not move.
+PROGRAM_EVENT_RISK_DOLLARS = float(os.environ.get("CMM_PROGRAM_EVENT_RISK", 0))
 PROGRAM_SHARE_STEP = 10          # a shared size rounds down to this, so a 1c move in
                                  # the fair does not re-place every order each cycle
 PROGRAM_REFRESH_SECS = 900       # re-read the event's programs this often
@@ -1367,6 +1378,9 @@ class TouchMarketMaker:
     # One order of this many contracts a side while a market's program is live
     # (PROGRAM_SIDE_CONTRACTS). 0 = off: the weekly and updown fleets.
     program_side = 0
+    # $ at risk an event and direction while a program on it is live, in place of the
+    # normal limit (PROGRAM_EVENT_RISK_DOLLARS). 0 = off: one limit always.
+    program_event_risk = 0.0
 
     def status_extra(self) -> Dict[str, object]:
         """Extra fields merged into the heartbeat by variants."""
@@ -1715,7 +1729,8 @@ class TouchMarketMaker:
 
     def program_sizing(self) -> bool:
         """Does this bot size by reward programs at all?"""
-        return self.program_size_mult != 1.0 or self.program_side > 0
+        return (self.program_size_mult != 1.0 or self.program_side > 0
+                or self.program_event_risk > 0)
 
     def program_events(self) -> List[str]:
         """The events whose programs are read."""
@@ -1725,6 +1740,15 @@ class TouchMarketMaker:
         """Is this market at the fixed program size (PROGRAM_SIDE_CONTRACTS) now?"""
         return (self.program_side > 0
                 and in_program(self.state.program_windows, ticker, now_ts))
+
+    def event_risk_limit(self, normal: float, tickers, now_ts: float) -> float:
+        """The event's $-at-risk limit a direction now: program_event_risk while a
+        program is live on any of `tickers` (the event's quotable markets), else
+        `normal`."""
+        if self.program_event_risk > 0 and any(
+                in_program(self.state.program_windows, t, now_ts) for t in tickers):
+            return self.program_event_risk
+        return normal
 
     def market_cap(self, ticker: str, now_ts: float) -> float:
         """The per-market position cap now: never under the fixed program size."""
@@ -2059,8 +2083,12 @@ class TouchMarketMaker:
         # The fleet-wide risk gate (crypto_risk): this bot's exposure
         # published, and this cycle's room under the fleet's loss limits.
         ordered = sorted(priced)
+        # The event's $ at risk a direction: its own limit while a reward program is live.
+        normal_risk = max_event_risk
+        max_event_risk = self.event_risk_limit(
+            normal_risk, [t for _m, t, _s, _f in ordered], now_ts)
         # The fixed program size (PROGRAM_SIDE_CONTRACTS): the event cap holds it on
-        # every program market; no loss limit moves.
+        # every program market.
         n_side = sum(1 for _m, t, _s, _f in ordered if self.side_sized(t, now_ts))
         if n_side:
             more = max(0.0, self.program_side * n_side - max_event)
@@ -2089,6 +2117,8 @@ class TouchMarketMaker:
             summary[0] += (f" [program caps x{ev_mult:g}: event {max_event:g}, "
                            f"risk ${max_event_risk:g}/direction, skew full at {skew_full_at:g}, "
                            f"reduce-only at {reduce_only_at:g}, gate limits x{ev_mult:g}]")
+        if max_event_risk != normal_risk:       # crypto_caps reads this
+            summary[0] += f" [reward-time risk limit ${max_event_risk:g}, normal ${normal_risk:g}]"
         if n_side:
             summary[0] += (f" [program size {self.program_side} a side on {n_side} market(s): "
                            f"event cap {max_event:g}, risk ${max_event_risk:g}/direction shared]")
@@ -2287,6 +2317,7 @@ class TouchMarketMaker:
         }
         if self.program_sizing():
             status["program_side_contracts"] = self.program_side
+            status["program_event_risk"] = self.program_event_risk
             status["program_size_mult"] = self.program_size_mult
             status["program_top_rung"] = bool(self.program_top_rung)
             status["program_markets_live"] = self.program_markets_live(now_utc.timestamp())
@@ -2617,8 +2648,12 @@ class TouchMarketMaker:
                 f"(CMM_PROGRAM_SIZE_MULT=1 turns it off)")
         if self.program_side > 0:
             log(f"reward programs: one {self.program_side}-lot a side on a market while its liquidity "
-                f"program is live, per-market and event caps raised only to carry it; $-at-risk cap, "
+                f"program is live, per-market and event caps raised only to carry it; "
                 f"skew, reduce-only and risk gate unchanged (program side 0 turns it off)")
+        if self.program_event_risk > 0:
+            log(f"reward programs: ${self.program_event_risk:g} at risk an event and direction while a "
+                f"program on it is live, in place of the normal limit; back to normal when it ends "
+                f"(program event risk 0 turns it off)")
         log(f"cash guard {'ON' if self.cash_guard_enabled else 'OFF'}: new-risk orders held "
             f"while their shard's cash can't fund them, and for {CASH_GUARD_PAUSE_SECS}s after "
             f"Kalshi refuses them for balance (or {CASH_GUARD_REJECT_TRIP}+ unexplained "
@@ -2728,6 +2763,7 @@ class MonthlyTouchMarketMaker(TouchMarketMaker):
     program_size_mult = PROGRAM_SIZE_MULT     # x2.5 ladder while a reward program is live
     program_top_rung = PROGRAM_TOP_RUNG       # ... all of it on the top rung
     program_side = PROGRAM_SIDE_CONTRACTS     # one fixed-size order a side instead (200 live)
+    program_event_risk = PROGRAM_EVENT_RISK_DOLLARS   # the reward-time $ limit ($1,500 live)
 
 
 def acquire_singleton(market_key: str, status_dir: Optional[str] = None,
@@ -2808,6 +2844,60 @@ def _release_singleton(path: str) -> None:
         pass
 
 
+# THE CRYPTO BOTS' OWN KEY (Jack 2027-01-01: "Yes", to "build the crypto key setting": a
+# setting of their own that refuses to start when the key file is missing or wrong). The
+# bots move to the second account by themselves, before the main bot and the reports do
+# (MIRROR_RUNBOOK.md, Phase 2). CRYPTO_KALSHI_PRIVATE_KEY_PATH is a User setting read from
+# the registry at each start, never from the environment a process inherited: removing it
+# is the whole way back. Unset = build_client, exactly as before. Only the crypto fleets
+# and their digest read it; every other importer of build_client stays on its own key.
+CRYPTO_KEY_VAR = "CRYPTO_KALSHI_PRIVATE_KEY_PATH"
+
+
+def bot_key(path: str):
+    """(key id, private key) from the file the setting names, or ValueError: never another
+    account's key instead, which is what load_private_key falls back to."""
+    import kalshi_key
+    try:
+        with open(path, "rb") as f:
+            blob = f.read(kalshi_key.MAX_KEY_FILE_BYTES)
+    except OSError as e:
+        raise ValueError(f"{CRYPTO_KEY_VAR} names {path!r}, which cannot be read "
+                         f"({type(e).__name__})") from None
+    key_id = kalshi_key.named_id(blob)
+    if not key_id:
+        raise ValueError(f"{path!r} ({CRYPTO_KEY_VAR}) has no 'Kalshi-Key-Id:' line above its key")
+    try:
+        return key_id, serialization.load_pem_private_key(blob, password=None, backend=default_backend())
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"{path!r} ({CRYPTO_KEY_VAR}) holds no usable key ({type(e).__name__})") from None
+
+
+def build_bot_client(read_user=None) -> ExchangeClient:
+    """The crypto bots' client: on the key file their own setting names, else build_client().
+    With the setting it makes one signed read first, so a key Kalshi refuses stops the start
+    too. Raises; the launcher logs it and tries again in 30 s."""
+    import kalshi_key
+    path = ((read_user or kalshi_key._user_env)(CRYPTO_KEY_VAR) or "").strip()
+    if not path:
+        return build_client()
+    os.environ.setdefault("KALSHI_HTTP_KEEPALIVE", "1")
+    try:
+        key_id, private_key = bot_key(path)
+    except ValueError as e:
+        log(f"! start REFUSED: {e}. No other key is tried.")
+        raise
+    client = ExchangeClient(exchange_api_base=KALSHI_API_BASE, key_id=key_id, private_key=private_key)
+    log(f"exchange status: {client.get_exchange_status()}")
+    try:
+        client.get_balance()
+    except Exception as e:
+        log(f"! start REFUSED: the signed read with key {key_id[:8]}... ({CRYPTO_KEY_VAR}) failed: {e!r}")
+        raise
+    log(f"signing with key {key_id[:8]}... from {os.path.basename(path)} ({CRYPTO_KEY_VAR})")
+    return client
+
+
 def build_client() -> ExchangeClient:
     # HTTP keep-alive (Jack 2026-07-20, following incentive_mm): a pooled TLS
     # connection is ~30ms/call vs ~1070ms for a fresh handshake every call.
@@ -2849,7 +2939,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"test alert to {ALERT_RECIPIENTS}: {'sent' if ok else 'FAILED'}")
         return 0 if ok else 1
 
-    client = build_client()
+    client = build_bot_client()
 
     if args.cancel_all:
         # Cancellation is inherently risk-reducing: always run it against the
