@@ -415,6 +415,32 @@ class TestRaise(LiveCase):
             bot.cycle()
         self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([250.0, 250.0], [250.0, 250.0]))
 
+    def test_a_size_jack_gave_by_name_holds_on_polymarkets_own_price(self):
+        """Jack 2027-01-01: "Raise other elections to 150 a side. Central banks to 100, season long
+        sports to 100." 41 of the 46 central banks quoted that day went by Polymarket's own price."""
+        boj = "rdc-boj-2027-01-22-hike25"
+        bot = self.bot([boj, self.PA], sizes={"central_bank": 150.0, "election": 80.0})
+        bot.cycle()
+        self.assertEqual((self.sizes(bot, boj), self.sizes(bot, self.PA)), ([150.0, 150.0], [80.0, 80.0]))    # past the cap of 100
+        self.f.get = lambda slug, now=None: replace(base.fair(self.f.p[slug]), source="book", ticker="")
+        for o in bot.orders.values():
+            o.placed_ts -= bot.cfg.order_ttl_s
+        bot.cycle()
+        self.assertEqual((self.sizes(bot, boj), self.sizes(bot, self.PA)), ([150.0, 150.0], [50.0, 50.0]))    # a kind's size does not
+        self.x.fill(boj, "bid", 150)
+        bot.cycle()
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual(self.sides(bot, boj), {"ask"})                           # one full fill still ends that side
+
+    def test_the_file_that_leaves_sizes_to_their_kind(self):
+        boj = "rdc-boj-2027-01-22-hike25"
+        bot = self.bot([boj, self.PA], sizes={"central_bank": 150.0, "election": 80.0})
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        open(os.path.join(bot.cfg.status_root, "fair-test", pm.SIZES_OFF), "w").close()
+        bot.cycle()
+        self.assertEqual((self.sizes(bot, boj), self.sizes(bot, self.PA)), ([50.0, 50.0], [80.0, 80.0]))
+
     def test_no_other_vote_is_raised_with_them(self):
         nom = "enwc-uspres-nom-dem-2028-gavnew"                    # a vote, but no state winner: the first rule decides
         bot = self.bot([self.PA, nom], up=5, up_states=True)
@@ -1108,6 +1134,58 @@ class TestLimits(LiveCase):
                 bot.cycle()
         self.assertEqual(last(), [True] * 6)
         self.assertEqual(len(bot.orders), 16)
+
+    def test_old_orders_come_back_together_and_all_in_one_pass(self):
+        """Jack 2027-01-01: "Renewal fix". Live 20:10-20:20Z: a pass renewed 50 orders, one cancel a
+        request, 1,600 rested, passes took a minute or more, and 336 ran out."""
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.old(bot)
+        was, n, sent = set(bot.orders), len(self.x.cancelled), len(self.x.together)
+        with mock.patch.object(pm.polymarket_us_client, "CREATE_BATCH", 6):
+            bot.cycle()
+        self.assertEqual((len(bot.orders), len(was & set(bot.orders))), (16, 0))
+        self.assertEqual([len(ids) for ids in self.x.cancelled[n:]], [6, 6, 4])           # not sixteen requests
+        self.assertEqual({i for ids in self.x.cancelled[n:] for i in ids}, was)
+        self.assertEqual(self.x.together[sent:], [6, 6, 4])
+        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(s, side) for s in STATES for side in ("bid", "ask")})
+        self.assertGreaterEqual(pm.PLACES_TOGETHER - pm.PLACES_TOGETHER // pm.NEW_KEPT, 240)      # what that day asked of a pass
+
+    def test_the_file_that_sends_each_cancel_alone_again(self):
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.old(bot)
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        open(os.path.join(bot.cfg.status_root, "fair-test", pm.CANCEL_OFF), "w").close()
+        was, n = set(bot.orders), len(self.x.cancelled)
+        with mock.patch.object(pm, "PLACES", 6):
+            bot.cycle()
+        self.assertEqual(([len(ids) for ids in self.x.cancelled[n:]], len(bot.orders), len(was - set(bot.orders))), ([1] * 5, 16, 5))
+
+    def test_a_cancel_the_exchange_refuses_leaves_its_orders_up(self):
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.old(bot)
+        was = set(bot.orders)
+        with mock.patch.object(self.x, "cancel_orders", side_effect=PolymarketUSError(500, "no", "POST", "/v1/orders/batched/cancel")):
+            bot.cycle()
+        self.assertEqual((set(bot.orders), bot.trouble["cancels refused"]), (was, 16))    # nothing placed beside them
+        bot.cycle()
+        self.assertEqual((len(bot.orders), len(was & set(bot.orders))), (16, 0))
+
+    def test_once_the_exchange_asks_for_fewer_requests_a_pass_renews_nothing_more(self):
+        bot = self.bot(STATES)
+        bot.cycle()
+        self.old(bot)
+        was, n = set(bot.orders), len(self.x.cancelled)
+        self.x.answer = 429
+        with mock.patch.object(pm.polymarket_us_client, "CREATE_BATCH", 4):
+            bot.cycle()
+        self.assertEqual([len(ids) for ids in self.x.cancelled[n:]], [4])                 # the other twelve stay up
+        self.assertEqual(set(bot.orders), was - set(self.x.cancelled[n]))
+        self.x.answer = None
+        bot.cycle()
+        self.assertEqual((len(bot.orders), len(was & set(bot.orders))), (16, 0))
 
     def test_a_vote_is_quoted_under_five_cents_and_nothing_else_is(self):
         """Jack 2027-01-01: "bots price band should be extended for elections, just like kalshi"."""

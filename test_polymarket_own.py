@@ -117,6 +117,15 @@ class TestClock(unittest.TestCase):
         self.assertTrue(self.own.aside(HORMUZ, datetime(2027, 1, 9, 0, 0, tzinfo=timezone.utc)))
         self.assertFalse(self.own.aside(HORMUZ, datetime(2027, 1, 8, 23, 59, tzinfo=timezone.utc)))
 
+    def test_the_shutdown_market_leaves_a_week_before_funding_runs_out(self):
+        """Jack 2027-01-01: "Quote government shutdown at 50". Its name carries two dates and neither is the
+        last funded day, 2027-03-19: votes decide it, so it leaves as a vote does."""
+        gov, = po.NAMED
+        self.assertEqual((po.family(gov), po.day_of(gov), bool(po.ONE_PERSON.match(gov))), ("other", date(2027, 3, 19), False))
+        self.assertEqual([self.out(gov, *at) for at in ((2027, 1, 1, 16), (2027, 1, 15, 12), (2027, 3, 12, 23, 59), (2027, 3, 13, 0, 0), (2027, 3, 19, 12), (2027, 3, 21))],
+                         [False, False, False, True, True, True])
+        self.assertIn("this week", self.own.aside(gov, et(2027, 3, 13, 9)))
+
     def test_a_market_added_on_jacks_word_leaves_a_week_before_its_day(self):
         """Jack 2027-01-01: "Add DSA endorsed candidate". Its name has no date: the day is written in BY_WORD."""
         dsa = "enwc-uspres-nom-dem-2028-dsa-dsaend"
