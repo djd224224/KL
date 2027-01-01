@@ -438,7 +438,8 @@ names its account's keys from 2027-01-02, and one kept by the other account is n
 6. Enable and start `KL incentive_mm`. Its log must show B's key and `adopted N resting imm-
    order(s)`, and the first cycle B's positions.
 * *Way back* (any time before the old account's files are deleted): stop the bot, put the key pairs
-  back, run the two commands again, and enable both tasks. The rehearsal puts both folders back
+  back (the first pair is not set today: remove it, with the value `$null`), run the two commands
+  again, and enable both tasks. The rehearsal puts both folders back
   byte for byte.
 
 Decide then which coexist events still apply: the hand positions stay on the old account.
