@@ -48,6 +48,7 @@ CONVERTED = {
     "run_weather_pnl_email.ps1", "run_yt_rescore.ps1", "sync_kl_main.ps1",
     "imm_planned_reboot.ps1",     # joined 12/15 (fc91f3a wrote its reboot.log with Add-Content)
     "run_kxhigh_rain_size_readout.ps1",     # joined 12/23
+    "run_polymarket_imm.ps1",     # joined 2027-01-01 (ae11ea0 wrote its log with Add-Content)
 }
 GIT_TAIL = r"C:\Program Files\Git\usr\bin\tail.exe"
 PWSH = shutil.which("pwsh")
