@@ -435,6 +435,9 @@ def setUpModule():
     imm._tmention_fair_state.update(mtime=0.0, markets={}, events={})
     imm.ERCOT_FAIR_FILE = os.path.join(tmp, "ercot_fair.json")
     imm._ercot_fair_state.update(mtime=0.0, markets={}, events={})
+    # the 2027-01-01 monthly power price gate
+    imm.POWER_FAIR_FILE = os.path.join(tmp, "power_fair.json")
+    imm._power_fair_state.update(mtime=0.0, markets={}, events={})
     # Fixture series (KXGOOD, KXWIDE, ...) aren't in the production allowlist;
     # universe policy has its own dedicated tests.
     imm.ALLOWLIST_ONLY = False
@@ -19423,6 +19426,10 @@ class TestOct26FairGates(unittest.TestCase):
         ("KXTXERCOTPEAKD", "KXTXERCOTPEAKD-26OCT27-T60000", "ERCOT_FAIR_FILE",
          "_ercot_fair_state", "load_ercot_fair", "ercot_fair_gate", "ercot-fair",
          "ERCOT_FAIR_TOL_CENTS", "ERCOT_FAIR_TTL_MIN", "ercot peak", "ERCOT_FAIR_ENABLE"),
+        # monthly power prices, 2027-01-01: the same contract
+        ("KXERCOTHOUM", "KXERCOTHOUM-01JAN27-T65", "POWER_FAIR_FILE",
+         "_power_fair_state", "load_power_fair", "power_fair_gate", "power-fair",
+         "POWER_FAIR_TOL_CENTS", "POWER_FAIR_TTL_MIN", "monthly power", "POWER_FAIR_ENABLE"),
     )
     _bump = 1
 
@@ -19516,6 +19523,7 @@ class TestOct26FairGates(unittest.TestCase):
     def test_kill_switches_and_knobs(self):
         for on, s in (("APPROVE_FAIR_ENABLE", "KXTRUMPAPPROVE"),
                       ("TMENTION_FAIR_ENABLE", "KXTRUMPMENTION"),
+                      ("POWER_FAIR_ENABLE", "KXPJMWESTM"),
                       ("ERCOT_FAIR_ENABLE", "KXTXERCOTPEAKD")):
             with mock.patch.object(imm, on, False):
                 self.assertIsNone(imm.fair_file_gate(s, s + "-26OCT27-X", time.time(), 45, 55))
@@ -39420,8 +39428,8 @@ class TestSignedFairReads(unittest.TestCase):
         import inspect
         src = inspect.getsource(imm.IncentiveMarketMaker.run)
         # ... and the period lows (2026-11-13), the snow-day counts (2026-11-14),
-        # the weekday-precipitation counts (2026-11-29)
-        self.assertEqual(src.count("kalshi_get = fair_reader()"), 20)
+        # the weekday-precipitation counts (2026-11-29), monthly power (2027-01-01)
+        self.assertEqual(src.count("kalshi_get = fair_reader()"), 21)
         for mod, path in (("rain_fair", "RAIN_FAIR_FILE"),
                           ("carbon_arc_fair", "CA_FAIR_FILE"),
                           ("openrouter_fair", "OR_FAIR_FILE"),
@@ -39441,7 +39449,8 @@ class TestSignedFairReads(unittest.TestCase):
                           ("bway_fair", "BWAY_FAIR_FILE"),
                           ("approval_fair", "APPROVE_FAIR_FILE"),
                           ("trump_mention_fair", "TMENTION_FAIR_FILE"),
-                          ("ercot_fair", "ERCOT_FAIR_FILE")):
+                          ("ercot_fair", "ERCOT_FAIR_FILE"),
+                          ("power_fair", "POWER_FAIR_FILE")):
             i = src.index(f"{mod}.write_fair_file(")
             call = src[i:src.index(")", i) + 1]
             self.assertIn(path, call)
@@ -48722,6 +48731,239 @@ class TestIndexTouchEstimate(unittest.TestCase):
                       for o in bot.state.sim_orders.values()
                       if o["ticker"] == self.T and 1 < o["yes_price"] < 99)
         self.assertEqual(rest, [("ask", 51, 40)])
+
+
+class TestPowerAndHurricaneFairs(unittest.TestCase):
+    """Jack 2027-01-01: "ensure upcoming crypto, treasury, commodities, power, hurricane
+    markets will quote. build fairs where necessary". The monthly power prices quote against
+    power_fair.json's band and the Florida / Texas / Carolinas hurricanes inside
+    hurricane_fair's rates, led off their mean. Both books open as shells: 100 lots a side
+    against a 1,000 target, which the bot's own pads fill. Fixture years 2068."""
+
+    T = "KXHURRLANDFL-31DEC68-C1"               # 33.9 / 36.7 / 40.6
+    EV = "KXHURRLANDFL-31DEC68"
+    P = "KXERCOTHOUM-01DEC68-T65"
+    PEV = "KXERCOTHOUM-01DEC68"
+    YES, NO = [[1, 101]], [[1, 103], [2, 1]]
+    _bump = 1
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        imm._power_fair_state.update(mtime=0.0, markets={}, events={})
+        for p in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                  mock.patch.object(imm, "ALLOWLIST_ONLY", True),
+                  mock.patch.object(imm, "LADDER_MODE", "atref"),
+                  mock.patch.object(imm, "FAIR_LEAD_MODE", "on"),
+                  mock.patch.dict(imm.SERIES_OVERRIDES)):
+            p.start()
+            self.addCleanup(p.stop)
+        TestVercelFairLead._drop_holds()
+        self.addCleanup(TestVercelFairLead._drop_holds)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._power_fair_state.update(mtime=0.0, markets={}, events={})
+        try:
+            os.remove(imm.POWER_FAIR_FILE)
+        except FileNotFoundError:
+            pass
+
+    def _write_power(self, p):
+        with open(imm.POWER_FAIR_FILE, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.P: {"event": self.PEV, "p": p, "fetched_at":
+                                            datetime.now(timezone.utc).isoformat()}}}, f)
+        os.utime(imm.POWER_FAIR_FILE, (time.time(), time.time() + self._bump))
+        TestPowerAndHurricaneFairs._bump += 1
+        imm.load_power_fair()
+
+    def _cycle(self, t, ev, yes, no, **patches):
+        """Three cycles on one book: ({side: [(price, size)]}, contracts a side with the
+        book's own)."""
+        _clean_persist()
+        TestVercelFairLead._drop_holds()
+        client = FakeClient()
+        client.programs = [
+            {"market_ticker": t, "incentive_type": "liquidity", "period_reward": 7000000,
+             "target_size_fp": "1000.00", "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]}]
+        client.markets[t] = {
+            "ticker": t, "event_ticker": ev, "status": "active",
+            "close_time": "2069-01-01T05:00:00Z",
+            "yes_bid_dollars": f"{max(px for px, _q in yes) / 100:.4f}",
+            "yes_ask_dollars": f"{(100 - max(px for px, _q in no)) / 100:.4f}",
+            "volume_fp": "0.00"}
+        client.books[t] = {"orderbook_fp": {
+            "yes_dollars": [[f"{px / 100:.2f}", str(q)] for px, q in yes],
+            "no_dollars": [[f"{px / 100:.2f}", str(q)] for px, q in no]}}
+        with contextlib.ExitStack() as st:
+            for name, v in dict({"LEVELS": [(0, 20)], "MAX_JOIN_SPREAD_CENTS": 99,
+                                 "JOIN_AHEAD_MODE": "off"}, **patches).items():
+                st.enter_context(mock.patch.object(imm, name, v))
+            self.bot = bot = IncentiveMarketMaker(client=client, live=False)
+            with mock.patch.object(imm, "log", lambda *_a, **_k: None):
+                bot.run_cycle()
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+        out = {"bid": [], "ask": []}
+        for o in bot.state.sim_orders.values():
+            if o["ticker"] == t:
+                out[o["book_side"]].append((o["yes_price"], int(o["remaining_count"])))
+        tot = (sum(q for _p, q in yes) + sum(n for _p, n in out["bid"]),
+               sum(q for _p, q in no) + sum(n for _p, n in out["ask"]))
+        return {k: sorted(v) for k, v in out.items()}, tot
+
+    def test_the_bots_lists_are_the_modules(self):
+        import hurricane_fair
+        import power_fair
+        self.assertEqual(imm.POWER_FAIR_SERIES, frozenset(power_fair.HUBS))
+        self.assertEqual(imm.POWER_FAIR_PJM_SERIES,
+                         frozenset(s for s, h in power_fair.HUBS.items() if h[1] == "pjm"))
+        # the module stops pricing no earlier than the bot stops quoting
+        self.assertLessEqual(power_fair.STOP_DAYS, imm.POWER_FAIR_STOP_DAYS)
+        self.assertLessEqual(power_fair.PJM_STOP_DAYS, imm.POWER_FAIR_PJM_STOP_DAYS)
+        for s in hurricane_fair.SERIES:
+            self.assertEqual(imm.farout_kind(s), ("hurricane", "year"), s)
+            self.assertTrue(imm.hurricane_fair_series(s), s)
+            self.assertEqual(imm.fair_gate_of(s), "hurricane rates", s)
+        self.assertFalse(imm.hurricane_fair_series("KXHURCROSSMEX"))
+        for k in ("SHELL_PAD_ANY_TOUCH", "POWER_FAIR_ENABLE", "POWER_FAIR_TOL_CENTS",
+                  "POWER_FAIR_TTL_MIN", "POWER_FAIR_CAP", "POWER_FAIR_MAX_POSITION",
+                  "POWER_FAIR_STOP_DAYS", "POWER_FAIR_PJM_STOP_DAYS", "HURRICANE_FAIR_ENABLE",
+                  "HURRICANE_FAIR_LEAD"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        import imm_risk_controls
+        self.assertIn("power_fair", imm_risk_controls.GATE_GUARDS)
+        self.assertEqual(imm_risk_controls.GUARD_LABELS["power_fair"], "monthly power")
+        self.assertIn("power_fair.json", imm.imm_sibling.OWN_FILES)
+
+    def test_power_joins_by_its_gate_alone_and_does_not_lead(self):
+        path = "monthly power (power_fair.json)"
+        self.assertIn(path, imm.NEW_FAMILY_PATHS)
+        for s in sorted(imm.POWER_FAIR_SERIES):
+            t = f"{s}-01DEC68-T65"
+            self.assertEqual(IncentiveMarketMaker.admission_paths(t), [path], s)
+            self.assertTrue(IncentiveMarketMaker._allowed(t), s)
+            self.assertFalse(imm.fair_lead_series(s), s)
+            self.assertEqual(imm.SERIES_OVERRIDES[s].max_position, 150, s)
+            with mock.patch.object(imm, "POWER_FAIR_ENABLE", False):
+                self.assertFalse(IncentiveMarketMaker._allowed(t), s)
+        # the weekly twins have no fair of ours
+        self.assertFalse(IncentiveMarketMaker._allowed("KXERCOTHOUW-01DEC68-T65"))
+
+    def test_power_stops_days_before_its_month_ends(self):
+        for s in sorted(imm.POWER_FAIR_SERIES):
+            days = 7 if s.startswith("KXPJM") else 3
+            self.assertEqual(imm.SERIES_OVERRIDES[s].cutoff_from_close_min, days * 1440, s)
+        # its ticker carries the month's FIRST day; in the selection the close sets the stop
+        self._write_power(0.10)
+        self._cycle(self.P, self.PEV, [[2, 100], [7, 50]], [[1, 100], [85, 60]])
+        m = self.bot.state.selected[self.P]
+        self.assertEqual((m.cutoff, imm.cutoff_src_kind(m.cutoff_src)),
+                         (datetime(2068, 12, 29, 5, tzinfo=timezone.utc), "close"))
+
+    def test_hurricanes_stop_with_the_far_out_rule(self):
+        # KXHURRLANDNC-01AUG68-30SEP68 reads Aug 1 off its ticker, and Kalshi's expiration
+        # stands two months past it: it stops on May 1, as farout_gate does
+        for ev in ("KXHURRLANDNC-01AUG68-30SEP68", "KXHURRLANDNC-01SEP68-31OCT68", self.EV):
+            s = imm.series_of(ev)
+            stop = imm.farout_until(ev)
+            self.assertEqual(stop, datetime(2068, 5, 1, tzinfo=timezone.utc), ev)
+            for cutoff in (None, datetime(2068, 8, 1, 14, tzinfo=timezone.utc)):
+                self.assertEqual(imm.apply_series_cutoff_adjustments(
+                    s, ev, cutoff, datetime(2069, 1, 1, tzinfo=timezone.utc)), stop, ev)
+
+    def test_hurricane_fair_and_limits(self):
+        now = datetime(2068, 1, 2, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(imm.hurricane_fair_caps(self.T), (33, 41))
+        self.assertAlmostEqual(imm.hurricane_fair_c(self.T, now), 36.67, places=2)
+        # under 1% a year: the least bid is 1c, the least ask the table's floor
+        self.assertEqual(imm.hurricane_fair_caps("KXHURCROSSJAX-31DEC68-C2"), (1, 3))
+        # past the far-out stop it has no price to lead on
+        self.assertIsNone(imm.hurricane_fair_c(
+            self.T, datetime(2068, 5, 1, tzinfo=timezone.utc).timestamp()))
+        # Mexico and a category off the table quote as before: no limit, no lead
+        for t in ("KXHURCROSSMEX-31DEC68-C1-YES", "KXHURRLANDFL-31DEC68-C4"):
+            self.assertIsNone(imm.hurricane_fair_caps(t), t)
+            self.assertIsNone(imm.hurricane_fair_c(t, now), t)
+        self.assertTrue(imm.in_fair_lead_series("KXHURRLANDFL"))
+        self.assertFalse(imm.fair_close_series("KXHURRLANDFL"))
+        with mock.patch.object(imm, "HURRICANE_FAIR_LEAD", False):
+            self.assertFalse(imm.in_fair_lead_series("KXHURRLANDFL"))
+            self.assertEqual(imm.hurricane_fair_caps(self.T), (33, 41))
+        with mock.patch.object(imm, "HURRICANE_FAIR_ENABLE", False):
+            self.assertIsNone(imm.hurricane_fair_caps(self.T))
+            self.assertFalse(imm.in_fair_lead_series("KXHURRLANDFL"))
+
+    def test_pads_at_any_touch(self):
+        q = imm.sides_can_qualify
+        for s in ("KXERCOTHOUM", "KXHURRLANDFL"):
+            self.assertEqual(imm.pad_min_behind(s), 0, s)
+            self.assertEqual(q(s, 1000.0, 50, 1076, 1, 10), (True, True), s)
+            with mock.patch.object(imm, "SHELL_PAD_ANY_TOUCH", False):
+                self.assertEqual(imm.pad_min_behind(s), imm.PAD_MIN_TICKS_BEHIND, s)
+                self.assertEqual(q(s, 1000.0, 50, 1076, 1, 10), (False, True), s)
+        self.assertEqual(q("KXHURCROSSMEX", 1000.0, 50, 1076, 1, 10), (False, True))
+
+    def test_the_shell_lead(self):
+        f = imm.shell_side_lead
+        # the cheapest price ahead of the book, from the band's edge, that takes 95% of the
+        # side with the pad behind it (200 at 5c against 101 at 1c: 99.6%)
+        self.assertEqual(f(self.YES, 36, 1000.0, 0.5, 5), (5, 31, 1))
+        self.assertEqual(f(self.YES, 36, 1000.0, 0.5, 5, hold=8), (8, 31, 1))
+        self.assertEqual(f(self.YES, 36, 1000.0, 0.5, 5, hold=32), (5, 31, 1))   # past the cap
+        # a side that reaches the target by itself is comp_side_lead_ref's, not this one's
+        self.assertIsNone(f([[1, 900]], 36, 1000.0, 0.5, 5))
+        # no room between the band's edge and 5c under the fair
+        self.assertIsNone(f(self.YES, 9, 1000.0, 0.5, 5))
+        # ...and only the hurricanes ask for it
+        args = (self.YES, self.NO, 36.67, 1000.0, 0.5)
+        self.assertEqual(imm.fair_lead_group(*args), (None, None))
+        lb, la = imm.fair_lead_group(*args, shell=(5, 93))
+        self.assertEqual((lb[0], la[0]), (5, 93))
+
+    def test_a_hurricane_shell_goes_live_on_both_sides(self):
+        q, tot = self._cycle(self.T, self.EV, self.YES, self.NO)
+        bids = [x for x in q["bid"] if x[0] > imm.PAD_BID_CENTS]
+        asks = [x for x in q["ask"] if x[0] < imm.PAD_ASK_CENTS]
+        self.assertEqual([n for _p, n in bids + asks], [200, 200], q)
+        self.assertLessEqual(bids[0][0], 31, q)                  # 5c clear of the fair
+        self.assertGreaterEqual(asks[0][0], 42, q)
+        self.assertGreaterEqual(min(tot), 1000, q)
+        # (the WS fast cancel reads the base rate as these rungs' touch: no churn)
+        self.assertEqual(self.bot._fair_model_rungs(self.T, time.time()),
+                         {("bid", bids[0][0]), ("ask", asks[0][0])})
+        # the pads are the throwaway ends, never more than the target
+        for side, px in (("bid", imm.PAD_BID_CENTS), ("ask", imm.PAD_ASK_CENTS)):
+            self.assertEqual([n for p, n in q[side] if p == px], [1000], q)
+        for sw in ("HURRICANE_FAIR_ENABLE", "SHELL_PAD_ANY_TOUCH"):
+            q, _tot = self._cycle(self.T, self.EV, self.YES, self.NO, **{sw: False})
+            self.assertEqual(q, {"bid": [], "ask": []}, sw)
+
+    def test_a_hurricane_book_past_its_rates_is_held_to_them(self):
+        # 60 x 64 against a 33.9-40.6% record: the bid stops at 33c, the ask joins
+        yes, no = [[58, 600], [60, 600]], [[34, 600], [36, 600]]
+        q, _tot = self._cycle(self.T, self.EV, yes, no)
+        self.assertTrue(q["ask"], q)
+        self.assertLessEqual(max([p for p, _n in q["bid"]] or [0]), 33, q)
+        self.assertGreaterEqual(min(p for p, _n in q["ask"]), 41, q)
+
+    def test_a_power_shell_goes_live_inside_its_band(self):
+        self._write_power(0.10)
+        yes, no = [[2, 100], [7, 50]], [[1, 100], [85, 60]]       # 7 x 15
+        q, tot = self._cycle(self.P, self.PEV, yes, no)
+        self.assertTrue(q["bid"] and q["ask"], q)
+        self.assertGreaterEqual(min(tot), 1000, q)
+        # 12c past the fair the bid is capped, and with no fresh fair nothing rests
+        yes, no = [[40, 600], [45, 600]], [[40, 600], [45, 600]]  # 45 x 55 on a 10% fair
+        q, _tot = self._cycle(self.P, self.PEV, yes, no)
+        self.assertLessEqual(max([p for p, _n in q["bid"]] or [0]), 22, q)
+        imm._power_fair_state["markets"].clear()
+        q, _tot = self._cycle(self.P, self.PEV, yes, no)
+        self.assertEqual(q, {"bid": [], "ask": []})
 
 
 class TestHitFamily(unittest.TestCase):

@@ -129,6 +129,8 @@ GATE_GUARDS = ("treasury_yield", "rain_monthly", "rain_period", "snow_monthly", 
                "bway_fair",
                # the 2026-10-26 RCP approval, Trump mention and ERCOT peak gates
                "approve_fair", "tmention_fair", "ercot_fair",
+               # the 2027-01-01 monthly power price gate, likewise
+               "power_fair",
                # temperature, YouTube, NFL prop and RT settled-strike gates
                "lowt_fair", "hight_fair", "ytw_fair", "yt1_fair", "nfl_fair",
                "rt_settled_off")
@@ -174,7 +176,7 @@ GUARD_LABELS = {
     "poke_fair": "Pokemon", "cpi_fair": "CPI", "cpi_far": "far CPI wave", "drought_fair": "drought", "hit_fair": "Pyth hit family", "fear_fair": "Fear & Greed", "tornado_fair": "tornado count", "rt_fair": "Rotten Tomatoes",
     "rain_wknd": "weekend rain", "resort_snow": "resort snow", "bway_fair": "Broadway",
     "precip_amt": "precipitation amount", "approve_fair": "RCP approval", "tmention_fair": "Trump mention rates",
-    "ercot_fair": "ERCOT peak", "lowt_fair": "low temps", "hight_fair": "high temps",
+    "ercot_fair": "ERCOT peak", "power_fair": "monthly power", "lowt_fair": "low temps", "hight_fair": "high temps",
     "ytw_fair": "YouTube weekly", "yt1_fair": "YouTube #1", "nfl_fair": "NFL props",
     "rt_settled_off": "RT settled strikes",
     "cpi_blackout": "CPI", "aaa_blackout": "AAA gas", "ust_blackout": "Treasury 6-7am",

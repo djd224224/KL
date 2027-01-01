@@ -188,6 +188,7 @@ OWN_FILES: Tuple[str, ...] = (
     # the fairs and states the instance's own refreshers write
     "approval_fair.json", "bway_fair.json", "cpi_fair.json", "cpi_far_fair.json",
     "crypto_event_fair.json", "datacenter_fair.json", "drought_fair.json", "ercot_fair.json",
+    "power_fair.json",          # monthly power prices (thread "power-fair", 2027-01-01)
     "fx_event_fair.json", "home_value_fair.json", "index_touch_fair.json",
     # the Pyth hit family's fair (thread "hit-fair", d33db2c): public feeds, no key
     "hit_fair.json",

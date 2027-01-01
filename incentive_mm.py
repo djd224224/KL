@@ -135,6 +135,7 @@ import requests
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
+import hurricane_fair
 import imm_account
 import imm_low_risk
 import imm_sibling
@@ -1618,10 +1619,21 @@ def series_pad_to_target(series: str) -> bool:
 RAIN_MONTHLY_PAD_ANY_TOUCH = os.environ.get("IMM_RAIN_MONTHLY_PAD_ANY_TOUCH", "1") == "1"
 
 
+# THE SAME FOR MONTHLY POWER AND THE PRICED HURRICANES (2027-01-01, Jack: "ensure
+# upcoming crypto, treasury, commodities, power, hurricane markets will quote"):
+# the day before their programs started, 28 of 28 hurricane books and 26 of 49
+# power books read est 0, holding 50-250 contracts on a side against the 1,000
+# target, most with the best bid at 1-9c, and the bot would not have selected
+# them. IMM_SHELL_PAD_ANY_TOUCH=0 puts the touch band and the distance back.
+SHELL_PAD_ANY_TOUCH = os.environ.get("IMM_SHELL_PAD_ANY_TOUCH", "1") == "1"
+
+
 def pad_any_touch(series: str) -> bool:
     """A series whose pads skip the touch band and the distance rule
-    (MONTHLY RAIN 1K A SIDE): a monthly rain city."""
-    return RAIN_MONTHLY_PAD_ANY_TOUCH and rain_monthly_series(series)
+    (MONTHLY RAIN 1K A SIDE): a monthly rain city, a monthly power hub or a
+    hurricane series with a base rate."""
+    return (RAIN_MONTHLY_PAD_ANY_TOUCH and rain_monthly_series(series)) or (
+        SHELL_PAD_ANY_TOUCH and (power_fair_series(series) or hurricane_fair_series(series)))
 
 
 def pad_min_behind(series: str) -> int:
@@ -18661,6 +18673,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("Broadway fair", lambda s, t: bool(bway_fair_series(s))),
     ("Broadway season", lambda s, t: bool(bway_season_series(s))),
     ("ERCOT fair", lambda s, t: bool(ercot_fair_series(s))),
+    ("monthly power (power_fair.json)", lambda s, t: bool(power_fair_series(s))),
     ("low temperature family", lambda s, t: bool(lowt_series(s))),
     ("high temperature family", lambda s, t: bool(hight_series(s))),
     ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
@@ -18732,6 +18745,8 @@ NEW_FAMILY_PATHS = frozenset({
     "far-out disaster (quake / hurricane before its window)",
     # FAR PCE, 2026-12-27: the same (far CPI leads as before)
     "far PCE (cpi_far_fair.json)",
+    # MONTHLY POWER, 2027-01-01: the same; its fair is a band, not a price to lead on
+    "monthly power (power_fair.json)",
 })
 HAND_NO_LEAD_SERIES: Dict[str, str] = {
     MEAD_SERIES: "Lake Mead", **{s: "US test scores" for s in TESTSCORES_SERIES}}
@@ -18875,6 +18890,7 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_approve_fair()           # RCP approval (2026-10-26)
     load_tmention_fair()          # Trump mention base rates (2026-10-26)
     load_ercot_fair()             # ERCOT daily peak (2026-10-26)
+    load_power_fair()             # monthly power prices (2027-01-01)
     load_rt_fair()
     _sh_n, _sh_moved = load_share_fair()
     if _sh_moved:
@@ -22820,6 +22836,7 @@ _CONFIG_CODE_KNOBS = (
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
     "RAIN_MONTHLY_ONE_SIDE", "RAIN_MONTHLY_BUY_ONLY",
     "RAIN_MONTHLY_PAD_ANY_TOUCH",                # 1k a side (2026-11-26)
+    "SHELL_PAD_ANY_TOUCH",                       # ...power and hurricanes (2027-01-01)
     "RAIN_MONTHLY_SIZE_MULT", "RAIN_MONTHLY_PRICE_MIN",
     "RAIN_MONTHLY_PRICE_MAX",                    # x15, 1-97c (2026-11-27)
     "RAIN_MONTHLY_FLOOR_BOOST_MAX",              # up to x30 to clear $1 (2026-11-27)
@@ -22888,6 +22905,11 @@ _CONFIG_CODE_KNOBS = (
     "TMENTION_FAIR_CAP",
     "ERCOT_FAIR_ENABLE", "ERCOT_FAIR_TOL_CENTS", "ERCOT_FAIR_TTL_MIN", "ERCOT_FAIR_CAP",
     "ERCOT_FAIR_MAX_POSITION", "ERCOT_FAIR_STOP_HOUR_CT",
+    # monthly power prices (2027-01-01); model knobs in power_fair.py
+    "POWER_FAIR_ENABLE", "POWER_FAIR_TOL_CENTS", "POWER_FAIR_TTL_MIN", "POWER_FAIR_CAP",
+    "POWER_FAIR_MAX_POSITION", "POWER_FAIR_STOP_DAYS", "POWER_FAIR_PJM_STOP_DAYS",
+    # the hurricane base rates (2027-01-01); the rates are hurricane_fair.py's
+    "HURRICANE_FAIR_ENABLE", "HURRICANE_FAIR_LEAD",
     # the Rotten Tomatoes gate (2026-10-12); model knobs in rt_fair.py
     "RT_FAIR_ENABLE", "RT_FAIR_TOL_CENTS", "RT_FAIR_TTL_MIN", "RT_FAIR_HOLD_MIN",
     "RT_FAIR_CAP", "RT_FAIR_BAND",
@@ -29073,6 +29095,61 @@ def ercot_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                             label="ERCOT peak", cap=ERCOT_FAIR_CAP)
 
 
+# MONTHLY POWER PRICES (Jack 2027-01-01: "ensure upcoming crypto, treasury,
+# commodities, power, hurricane markets will quote. build fairs where
+# necessary"). KXERCOT{HOU,NORTH,WEST}M, KXMISOINDM, KXPJM{WEST,DOM,AEPDAY}M:
+# is the month's all-hours average real-time price at the hub above $K/MWh?
+# Seven strikes, $203 a day a series. power_fair.py holds the model, its
+# sources and its score, and writes POWER_FAIR_FILE from the bot's own thread
+# "power-fair". It is a BAND, not a price (the market forecasts ERCOT and PJM
+# better than it does): the fair-file contract at POWER_FAIR_TOL_CENTS, x1,
+# POWER_FAIR_MAX_POSITION a market, no lead (NEW_FAMILY_PATHS). Two thirds of
+# a month's answer is known by its 20th and the whole of it by its last day,
+# so each series is out POWER_FAIR_STOP_DAYS before its close, and PJM, whose
+# month-to-date we cannot read, POWER_FAIR_PJM_STOP_DAYS before. The makers'
+# side of every trade in 13 past monthly events, at most 300 contracts of each
+# trade, lost $2,038 in all against pools of ~$6,300 an event. Admitted only
+# through this gate: IMM_POWER_FAIR_ENABLE=0 takes it out; positions ride.
+POWER_FAIR_ENABLE = os.environ.get("IMM_POWER_FAIR_ENABLE", "1") == "1"
+POWER_FAIR_PJM_SERIES = frozenset(("KXPJMWESTM", "KXPJMDOMM", "KXPJMAEPDAYM"))
+POWER_FAIR_SERIES = POWER_FAIR_PJM_SERIES | frozenset(
+    ("KXERCOTHOUM", "KXERCOTNORTHM", "KXERCOTWESTM", "KXMISOINDM"))
+POWER_FAIR_TOL_CENTS = _env_int("IMM_POWER_FAIR_TOL_CENTS", 12)
+POWER_FAIR_TTL_MIN = _env_int("IMM_POWER_FAIR_TTL_MIN", 120)
+POWER_FAIR_REFRESH_SECS = _env_int("IMM_POWER_FAIR_REFRESH_SECS", 900)
+POWER_FAIR_CAP = os.environ.get("IMM_POWER_FAIR_CAP", "1") == "1"
+POWER_FAIR_MAX_POSITION = _env_float("IMM_POWER_FAIR_MAX_POSITION", 150)
+POWER_FAIR_STOP_DAYS = _env_float("IMM_POWER_FAIR_STOP_DAYS", 3.0)
+POWER_FAIR_PJM_STOP_DAYS = _env_float("IMM_POWER_FAIR_PJM_STOP_DAYS", 7.0)
+POWER_FAIR_FILE = os.environ.get(
+    "IMM_POWER_FAIR_FILE", os.path.join(STATUS_DIR, "power_fair.json"))
+_power_fair_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
+
+if POWER_FAIR_ENABLE:
+    for _s in sorted(POWER_FAIR_SERIES):
+        SERIES_OVERRIDES[_s] = replace(
+            SERIES_OVERRIDES.get(_s) or SeriesOverride(), max_position=POWER_FAIR_MAX_POSITION)
+        register_close_cutoff_days(
+            POWER_FAIR_PJM_STOP_DAYS if _s in POWER_FAIR_PJM_SERIES else POWER_FAIR_STOP_DAYS, _s)
+
+
+def power_fair_series(series: str) -> bool:
+    return POWER_FAIR_ENABLE and series in POWER_FAIR_SERIES
+
+
+def load_power_fair() -> int:
+    """Hot-reload POWER_FAIR_FILE by mtime (the rain loader)."""
+    return _load_weather_fair(POWER_FAIR_FILE, _power_fair_state, "monthly power")
+
+
+def power_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                    ext_ask: Optional[float]
+                    ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    return simple_fair_gate(_power_fair_state, ticker, now_ts, ext_bid, ext_ask,
+                            tol=POWER_FAIR_TOL_CENTS, ttl_min=POWER_FAIR_TTL_MIN,
+                            label="monthly power", cap=POWER_FAIR_CAP)
+
+
 def fair_file_gate(series: str, ticker: str, now_ts: float,
                    ext_bid: Optional[float], ext_ask: Optional[float]
                    ) -> Optional[Tuple[str, str, dict,
@@ -29087,6 +29164,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
         return ("tmention-fair",) + tmention_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if ercot_fair_series(series):
         return ("ercot-fair",) + ercot_fair_gate(ticker, now_ts, ext_bid, ext_ask)
+    if power_fair_series(series):
+        return ("power-fair",) + power_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if bway_fair_series(series):
         return ("bway-fair",) + bway_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if resort_snow_series(series):
@@ -30421,6 +30500,53 @@ def farout_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
                     {"reason": "farout_quake_risk", "kind": kw[0],
                      "until": until.isoformat(), "quake": qv})
     return "", {"kind": kw[0], "until": until.isoformat()}
+
+
+# HURRICANE BASE RATES (Jack 2027-01-01: "ensure upcoming crypto, treasury,
+# commodities, power, hurricane markets will quote. build fairs where
+# necessary"). The far-out hurricane markets open as shells (1c x 97-98c, 100
+# lots a side) with nothing behind them, so until now the bot joined whatever
+# stood there. hurricane_fair.py holds how often each has happened since 1900,
+# 1950 and 1995 for the Florida, Texas and Carolinas series; a market it
+# prices keeps every bid at or under the lowest of the three and every ask at
+# or over the highest, and leads off their mean (FAIR LEAD: one target/5 rung,
+# 5c clear of the fair at least, 200 a leading market). One it does not price
+# (KXHURCROSSMEX, a category off the table) quotes as before. Neither side of a
+# shell reaches the 1,000 target, so its leads count the bot's own 1c / 99c pad
+# (shell_side_lead, pad_any_touch): on 2027-01-01 all 28 read est 0 without
+# them, and 26 still did with the pad alone. It ends with the
+# far-out rule, FAROUT_HURRICANE_UNTIL: past that the season prices it.
+# IMM_HURRICANE_FAIR=0 takes the limits and the leads out;
+# IMM_HURRICANE_FAIR_LEAD=0 the leads alone.
+HURRICANE_FAIR_ENABLE = os.environ.get("IMM_HURRICANE_FAIR", "1") == "1"
+HURRICANE_FAIR_LEAD = os.environ.get("IMM_HURRICANE_FAIR_LEAD", "1") == "1"
+
+
+def hurricane_fair_series(series: str) -> bool:
+    """A far-out hurricane series hurricane_fair.py holds rates for."""
+    return (HURRICANE_FAIR_ENABLE and series in hurricane_fair.SERIES
+            and farout_kind(series) == ("hurricane", "year"))
+
+
+def shell_lead_series(series: str) -> bool:
+    """Does this series' lead count the bot's own pad (shell_side_lead)? The priced
+    hurricanes, while their pads go in at any touch."""
+    return hurricane_fair_series(series) and pad_any_touch(series)
+
+
+def hurricane_fair_c(ticker: str, now_ts: float) -> Optional[float]:
+    """Its base rate (YES cents) while the far-out rule quotes the market, else None."""
+    if not hurricane_fair_series(series_of(ticker)) or farout_gate(ticker, now_ts)[0]:
+        return None
+    b = hurricane_fair.band(ticker)
+    return None if b is None else b[1]
+
+
+def hurricane_fair_caps(ticker: str) -> Optional[Tuple[Optional[int], Optional[int]]]:
+    """(highest bid, lowest ask) of a market the table prices -- the ends of its
+    three rates, 1c the least bid -- or None: no limit."""
+    b = hurricane_fair.band(ticker) if hurricane_fair_series(series_of(ticker)) else None
+    return None if b is None else (max(1, int(math.floor(b[0]))), int(math.ceil(b[2])))
 
 
 def quake_month_gate(ticker: str, now_ts: float,
@@ -38651,6 +38777,15 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"(<YYMON>) -- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
     _moved("stop", "Big Sky's stop before its month", "no month in its ticker")
+    if farout_kind(series) == ("hurricane", "year"):
+        # FAR-OUT HURRICANES (2027-01-01): out when the far-out rule ends, the same
+        # instant farout_gate stands them aside. Without it KXHURRLANDNC-01AUG27-
+        # 30SEP27's cutoff was its ticker's Aug 1 with Kalshi's expiration two
+        # months past it, which FALLBACK CUTOFFS stands down after one refresh.
+        stop = farout_until(event_ticker)
+        if stop is not None:
+            cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the far-out hurricane stop before the season")
     if series == MEAD_SERIES:
         # LAKE MEAD (2026-12-28): out before its month's last reading; no month
         # in the ticker -> stood down (fail closed), logged once
@@ -40409,6 +40544,8 @@ def fair_gate_of(series: str) -> str:
         ("rcp approval", lambda: approve_fair_series(series)),
         ("trump mention", lambda: tmention_fair_series(series)),
         ("ercot peak", lambda: ercot_fair_series(series)),
+        ("monthly power", lambda: power_fair_series(series)),
+        ("hurricane rates", lambda: hurricane_fair_series(series)),
         ("cpi", lambda: cpi_fair_series(series)),
         ("rain weekend", lambda: rain_wknd_series(series)),
         ("precipitation amount", lambda: precip_amt_series(series)),
@@ -43707,7 +43844,8 @@ def in_fair_lead_series(series: str) -> bool:
         or (PRECIP_DAYS_LEAD and precip_days_series(series)) \
         or (LISTED_COMBO_LEAD and listed_combo_series(series)) \
         or (INDEX_TOUCH_LEAD and index_touch_series(series)) \
-        or (QUAKE_MONTH_LEAD and quake_month_series(series))
+        or (QUAKE_MONTH_LEAD and quake_month_series(series)) \
+        or (HURRICANE_FAIR_LEAD and hurricane_fair_series(series))
 
 
 def fair_close_series(series: str) -> bool:
@@ -43718,9 +43856,9 @@ def fair_close_series(series: str) -> bool:
     return in_fair_lead_series(series) and not ca_array_lead_series(series) \
         and not crypto_event_series(series) and not listed_combo_series(series) \
         and not index_touch_series(series) \
-        and not quake_month_series(series)
+        and not quake_month_series(series) and not hurricane_fair_series(series)
     # (INDEX TOUCH LEAD: the perp moves too; the monthly quakes are bid-only,
-    # and a close is an ask)
+    # and a close is an ask; a hurricane base rate is no price to close at)
 
 
 def fair_lead_series(series: str) -> bool:
@@ -43769,6 +43907,8 @@ def fair_model_c(ticker: str, series: str, now_ts: float,
         return index_touch_fair_c(ticker, now_ts)
     if quake_month_series(series):
         return quake_month_fair_c(ticker, now_ts)
+    if hurricane_fair_series(series):
+        return hurricane_fair_c(ticker, now_ts)
     return None
 
 
@@ -43806,6 +43946,8 @@ def fair_model_label(series: str) -> str:
         return "the index touch fair"
     if quake_month_series(series):
         return "the monthly quake fair"
+    if hurricane_fair_series(series):
+        return "the hurricane base rate"
     return "its model fair"
 
 
@@ -44058,10 +44200,41 @@ def book_lead_anchor(ticker: str, series: str, now_ts: float) -> Optional[float]
     return (ub + ua) / 2.0
 
 
+def shell_side_lead(own_levels: List[List[float]], ref: int, target: float, df: float,
+                    least: int, hold: Optional[int] = None, margin: Optional[int] = None
+                    ) -> Optional[Tuple[int, int, int]]:
+    """comp_side_lead_ref for a side too thin to reach the reward target with the
+    lead in it, where the bot's own 1c pad (pad_any_touch) takes it there: the
+    price it already leads at while that keeps COMP_LEAD_SHARE, else the
+    cheapest one ahead of the whole book that takes it, lead and pad together,
+    within the same cap and from `least` (the quoting band's edge in the side's
+    own space) up. None when the side needs no pad, or none fits."""
+    n = comp_lead_size(target)
+    own = levels_desc(own_levels)
+    pad = pad_quantity(sum(q for _p, q in own) + n, target)
+    if n <= 0 or pad <= 0:
+        return None
+    cap = min(ref - (FAIR_LEAD_MARGIN_C if margin is None else margin), 99)
+    top = own[0][0] if own else 0
+
+    def takes(px: int) -> bool:
+        lv: Dict[int, float] = dict(own)
+        lv[PAD_BID_CENTS] = lv.get(PAD_BID_CENTS, 0.0) + float(pad)
+        lv[px] = lv.get(px, 0.0) + float(n)
+        s, ok = _side_share(sorted(lv.items(), key=lambda kv: -kv[0]),
+                            {PAD_BID_CENTS: float(pad), px: float(n)}, target, df)
+        return ok and s >= COMP_LEAD_SHARE
+
+    lo = max(top, PAD_BID_CENTS, least - 1)
+    first = [hold] if hold is not None and lo < hold <= cap else []
+    px = next((p for p in first + list(range(lo + 1, cap + 1)) if takes(p)), None)
+    return None if px is None else (px, cap, top)
+
+
 def fair_lead_group(yes_levels: List[List[float]], no_levels: List[List[float]],
                     fair_c: float, target: float, df: float,
                     hold_bid: Optional[int] = None, hold_ask: Optional[int] = None,
-                    margin: Optional[int] = None
+                    margin: Optional[int] = None, shell: Optional[Tuple[int, int]] = None
                     ) -> Tuple[Optional[Tuple[int, int, int]],
                                Optional[Tuple[int, int, int]]]:
     """(bid lead, ask lead) for a market off its model fair `fair_c` (YES
@@ -44072,7 +44245,8 @@ def fair_lead_group(yes_levels: List[List[float]], no_levels: List[List[float]],
     FAIR_LEAD_MAX_GAP_C past the fair (the disagreement guard) a side leads
     only that far inside the book's far touch too (FAIR_LEAD_GUARD_INSIDE),
     else neither does. `margin` (default FAIR_LEAD_MARGIN_C): see
-    fair_lead_margin."""
+    fair_lead_margin. `shell` (the quoting band, YES cents): a side short of
+    the target leads with the bot's own pad counted in (shell_side_lead)."""
     margin = FAIR_LEAD_MARGIN_C if margin is None else margin
     lb = ln = None
     eb, ea = external_best(yes_levels, no_levels)
@@ -44086,6 +44260,14 @@ def fair_lead_group(yes_levels: List[List[float]], no_levels: List[List[float]],
         ln = comp_side_lead_ref(no_levels, 100 - int(math.ceil(fair_c)), target, df,
                                 hold=None if hold_ask is None else 100 - hold_ask,
                                 margin=margin)
+        if shell is not None:
+            lb = lb or shell_side_lead(yes_levels, int(math.floor(fair_c)), target, df,
+                                       max(shell[0], RUNG_DEEP_FLOOR),
+                                       hold=hold_bid, margin=margin)
+            ln = ln or shell_side_lead(no_levels, 100 - int(math.ceil(fair_c)), target, df,
+                                       100 - min(shell[1], STICKY_PRICE_MAX),
+                                       hold=None if hold_ask is None else 100 - hold_ask,
+                                       margin=margin)
     la = None if ln is None else (100 - ln[0], 100 - ln[1], 100 - ln[2])
     xb, xa = book_top(yes_levels, no_levels)     # clear of any order, 0.01 lots too
     if lb is not None and xa is not None and lb[0] >= xa:
@@ -58520,7 +58702,9 @@ class IncentiveMarketMaker:
             grp = fair_lead_group(yes_ext, no_ext, fair_c,
                                   meta.target_size, meta.discount_factor,
                                   hold_bid=held[0], hold_ask=held[1],
-                                  margin=fair_lead_margin(meta.series))
+                                  margin=fair_lead_margin(meta.series),
+                                  shell=(member_price_band(meta.series, True)
+                                         if shell_lead_series(meta.series) else None))
             if quake_month_series(meta.series):
                 return grp[0], None      # (QUAKE MONTH LEAD: bid-only, no ask lead)
             return grp
@@ -60994,7 +61178,8 @@ class IncentiveMarketMaker:
             if farout_kind(meta.series) is not None:
                 # far-out disasters: nothing once its window is no longer far out
                 _ow, _oi = farout_gate(meta.ticker, _now.timestamp())
-                out = [] if _ow else out
+                _hc = hurricane_fair_caps(meta.ticker)
+                out = [] if _ow else out if _hc is None else mort_cap_quotes(out, *_hc)
             if precip_days_series(meta.series):
                 # weekday-precipitation gate: the same, PRECIP_DAYS_RUNG_TOL_CENTS clear
                 # (SIZED TOUCH, as the quote loop reads it)
@@ -65406,6 +65591,9 @@ class IncentiveMarketMaker:
                     self.cancel_market_orders(t, resting)
                     self._gskip(t, "farout_window", lambda: fo_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
                     continue
+                # HURRICANE BASE RATES: its limits ride the index touch gate's own
+                # caps (no join-ahead, no lead but its own fair's)
+                itc_caps = hurricane_fair_caps(t)
             if t in self._fo_stood:
                 self._fo_stood.discard(t)
                 log(f"{self.tag} far-out resume {t}")
@@ -66172,6 +66360,8 @@ class IncentiveMarketMaker:
                 continue
 
             mq: List[Quote] = []
+            # (a shell's side has no reference until its pad is in: its lead needs none)
+            _shell = shell_lead_series(meta.series)
             # atref: placement no longer follows the touch, so a touch
             # outside the band must not kill the side (see build_side_ladder).
             # pmin_s/pmax_s carry the member-widened band (2-98 for sticky).
@@ -66180,7 +66370,7 @@ class IncentiveMarketMaker:
             if ext_bid is not None and room_buy > 0 and (bid_in_band or lead_on_b
                                                          or close_on_b):
                 px_ok = (LADDER_MODE == "atref" and ref_bid_px is not None) \
-                    or ext_bid >= pmin_s
+                    or ext_bid >= pmin_s or (_shell and lead_on_b)
                 if px_ok:
                     n_c = min(close_b[1], int(room_buy)) if close_on_b else 0
                     rest_b = int(room_buy) - n_c
@@ -66210,7 +66400,7 @@ class IncentiveMarketMaker:
             if ext_ask is not None and room_sell > 0 and (ask_in_band or lead_on_a
                                                           or close_on_a):
                 px_ok = (LADDER_MODE == "atref" and ref_ask_px is not None) \
-                    or ext_ask <= pmax_s
+                    or ext_ask <= pmax_s or (_shell and lead_on_a)
                 if px_ok:
                     n_c = min(close_a[1], int(room_sell)) if close_on_a else 0
                     rest_a = int(room_sell) - n_c
@@ -70248,6 +70438,37 @@ class IncentiveMarketMaker:
                     time.sleep(delay)
             threading.Thread(target=_tmention_fair_refresh, daemon=True,
                              name="tmention-fair").start()
+        if POWER_FAIR_ENABLE and not once:
+            # Monthly power refresher (2027-01-01): the ERCOT peak refresher's
+            # contract on power_fair.py and POWER_FAIR_FILE.
+            def _power_fair_refresh():
+                try:
+                    import power_fair
+                except Exception as e:
+                    log(f"{self.tag} ! power-fair refresher disabled: {e}")
+                    return
+                kalshi_get = fair_reader()
+                last = None
+                while True:
+                    delay = max(60, POWER_FAIR_REFRESH_SECS)
+                    try:
+                        ok, miss = power_fair.write_fair_file(
+                            POWER_FAIR_FILE, get_json=kalshi_get)
+                        if last != (ok, miss):
+                            log(f"{self.tag} power-fair refresh: {ok} markets "
+                                f"with a fair"
+                                + (f", {miss} events without one" if miss else ""))
+                        last = (ok, miss)
+                    except Exception as e:
+                        err = f"err:{type(e).__name__}:{str(e)[:80]}"
+                        if last != err:
+                            log(f"{self.tag} ! power-fair refresh failed: "
+                                f"{type(e).__name__}: {str(e)[:120]}")
+                        last = err
+                        delay = min(delay, 300)
+                    time.sleep(delay)
+            threading.Thread(target=_power_fair_refresh, daemon=True,
+                             name="power-fair").start()
         if ERCOT_FAIR_ENABLE and not once:
             # ERCOT daily peak refresher (2026-10-26): the Broadway
             # refresher's contract on ercot_fair.py and ERCOT_FAIR_FILE.
@@ -71594,7 +71815,11 @@ class IncentiveMarketMaker:
                    f"quake worldwide (or while the quake feed is stale)"
                    if FAROUT_QUAKE_PAUSE_MAG > 0 else "")
                 + f", hurricanes out {FAROUT_HURRICANE_UNTIL} of the season's year; "
-                f"no fair, no lead")
+                f"no fair, no lead"
+                + (f" but for hurricane_fair's base rates on {len(hurricane_fair.SERIES)} "
+                   f"Florida, Texas and Carolinas series: every quote outside their range"
+                   + (", leads off their mean" if HURRICANE_FAIR_LEAD else ", no lead")
+                   if HURRICANE_FAIR_ENABLE else ""))
         else:
             log("far-out disasters: OFF (IMM_FAROUT_DISASTER=0)")
         if VERCEL_ENABLE:
@@ -73011,7 +73236,9 @@ class IncentiveMarketMaker:
                  "trump_mention_fair's recency-weighted base rates",
                  f"{TMENTION_FAIR_TOL_CENTS}c", TMENTION_FAIR_TTL_MIN),
                 (ERCOT_FAIR_ENABLE, ERCOT_FAIR_SERIES, "ercot_fair's load forecast",
-                 f"{ERCOT_FAIR_TOL_CENTS}c", ERCOT_FAIR_TTL_MIN)):
+                 f"{ERCOT_FAIR_TOL_CENTS}c", ERCOT_FAIR_TTL_MIN),
+                (POWER_FAIR_ENABLE, POWER_FAIR_SERIES, "power_fair's monthly power band",
+                 f"{POWER_FAIR_TOL_CENTS}c", POWER_FAIR_TTL_MIN)):
             if on:
                 log(f"fair gate (2026-10-26): {', '.join(sorted(ss))} quoted against "
                     f"{what} -- band {tol} caps the side that fights the fair, no "
@@ -73020,6 +73247,10 @@ class IncentiveMarketMaker:
             log(f"ERCOT peak (2026-10-26): x1, max {ERCOT_FAIR_MAX_POSITION:g} per "
                 f"market, out by {ERCOT_FAIR_STOP_HOUR_CT:02d}:00 CT on the demand day "
                 f"(the ticker's day before), sooner at ercot_fair's own window")
+        if POWER_FAIR_ENABLE:
+            log(f"monthly power (2027-01-01): x1, max {POWER_FAIR_MAX_POSITION:g} per "
+                f"market, no lead, out {POWER_FAIR_STOP_DAYS:g} days before the month ends "
+                f"(PJM {POWER_FAIR_PJM_STOP_DAYS:g})")
         if SIDE_MULT_SERIES:
             log("side sizes by series (2026-10-22, both Trump mention series 2026-10-27, "
                 "halved 2026-10-29): "
