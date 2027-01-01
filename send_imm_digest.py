@@ -791,6 +791,70 @@ def _override_hour_label(ov_et: datetime, is_earnings: bool) -> str:
 # yet effective rather than reporting "clean".
 OVERRIDE_META_PATH = os.path.join(STATUS_DIR, "event_start_overrides_meta.json")
 
+# ---------------------------------------------------------------------------
+# KALSHI'S OWN SCHEDULE AGREES WITH OURS (Jack 2026-12-31: "Yes", to keeping
+# the banner quiet when the bot's stop is before Kalshi's own close time).
+#
+# KXWATECHEMP-27FEB28 was in the red banner every morning from 12/31: its
+# ticker says Feb 28, our time is Mar 15 10:00 ET (the BLS state release), so
+# the row is +15d LATE. But Kalshi's own schedule says Mar 15 too: its
+# milestone runs 09:00-10:00 ET that day and its markets close 09:59 ET. The
+# bot stops 09:50 ET. Nothing quotes past the time Kalshi expects the release;
+# only the ticker's date is off, and the banner would have repeated for 74
+# days.
+#
+# "Stop before Kalshi's close" ALONE is not the rule, and must never become
+# it: an earnings-call market closes about three months after its call
+# (measured 12/31 on six open events: NFLX-27JAN19 closes 4/19, JPM-27JAN14
+# 4/14, TSLA-27JAN27 4/27), so every late earnings override would pass and the
+# banner would never fire on the class it exists for. So Kalshi's close counts
+# only when it is set for the event, i.e. falls no later than the end of
+# Kalshi's own milestone; otherwise the bar is the milestone's START (the
+# call). No milestone, or a read that failed: the row stays in the banner.
+#
+# The row is never dropped: it stays in the detail table, in grey, saying
+# which Kalshi time it was held against. IMM_CUTOFF_KALSHI_AGREES=0 puts every
+# such row back in the banner.
+KALSHI_AGREES_QUIET = os.environ.get("IMM_CUTOFF_KALSHI_AGREES", "1") != "0"
+
+
+def _kalshi_last_safe(start, end, close):
+    """(time, "close" | "start"): the last moment Kalshi's own schedule has
+    trading in the event ahead of its news, or (None, "") when it cannot be
+    told. Its close, when the close is set for the event (no later than the
+    milestone's end); else the milestone's start."""
+    if start is None or close is None:
+        return None, ""
+    bound = end if (end is not None and end >= start) else start
+    if close <= bound:
+        return close, "close"
+    return start, "start"
+
+
+def _kalshi_agrees(client, r: dict) -> bool:
+    """True when a LATE row's stop is no later than Kalshi's own schedule for
+    the event, so only the ticker's date disagrees. Fills r["kalshi_safe"] and
+    r["kalshi_safe_kind"]. Never raises; any doubt is False (the row shouts).
+    Two reads per row, and only for rows that would otherwise be in the
+    banner."""
+    try:
+        if not KALSHI_AGREES_QUIET or r.get("severity") != "risk":
+            return False
+        ks = r.get("kalshi_start")
+        if ks is None:
+            return False
+        w_start, w_end = imm_pickoff.kalshi_window_for(client, r["event"])
+        # the end belongs to the row's start only when both are one milestone
+        end = w_end if w_start == ks else None
+        close = imm_pickoff.kalshi_close_for(client, r["event"])
+        safe, kind = _kalshi_last_safe(ks, end, close)
+        if safe is None or r["cutoff_et"] > safe:
+            return False
+        r["kalshi_safe"], r["kalshi_safe_kind"] = safe, kind
+        return True
+    except Exception:
+        return False
+
 
 def _days_out_phrase(n: int) -> str:
     """Imminence, in words. A +6d LATE row whose ticker date is three weeks
@@ -987,11 +1051,15 @@ def cutoff_audit(client, now_utc: datetime, own_pos: dict = None,
             r["kalshi_days_out"] = ((ks.astimezone(ET).date() - today_et).days
                                     if ks is not None else None)
             r["pickoff"] = r["event"] in set(pick_events or ())
+            # Only the ticker's date disagrees: Kalshi's own schedule has the
+            # event no earlier than the bot's stop (see KALSHI_AGREES_QUIET).
+            if _kalshi_agrees(client, r):
+                r["severity"] = "agrees"
         # risk rows are ranked by IMMINENCE, not by pool size: the thing that
         # decides whether this needs action before the open is how soon Kalshi
         # thinks the call is, and dpd is the reward forfeited by standing down,
         # i.e. the argument for doing nothing.
-        order = {"risk": 0, "warn": 1, "info": 2}
+        order = {"risk": 0, "warn": 1, "agrees": 2, "info": 3}
         a["rows"].sort(key=lambda r: (
             order[r["severity"]],
             r["days_out"] if r["severity"] == "risk" else 0,
@@ -1025,6 +1093,18 @@ def _cutoff_meaning(r: dict):
 
 def _cutoff_meaning_base(r: dict):
     when = r["cutoff_et"].strftime("%b %d %H:%M")
+    if r["severity"] == "agrees":
+        return ("the ticker's date ({}) is not the event's date on Kalshi's "
+                "own schedule, which {} {}; the bot stops {} ET, no later "
+                "than that".format(
+                    r["ticker_date"],
+                    ("closes these markets"
+                     if r.get("kalshi_safe_kind") == "close"
+                     else "starts the event"),
+                    imm_pickoff.fmt_et(r["kalshi_safe"]), when),
+                "ACTION: none. This row goes back to the top of the email if "
+                "Kalshi's time or ours moves so that the bot would quote past "
+                "Kalshi's.")
     if r["severity"] == "risk":
         return ("Kalshi says the call is {} ({}); the bot keeps quoting until {} "
                 "ET, straight through the print if Kalshi is right".format(
@@ -1121,6 +1201,11 @@ def cutoff_banner(a: dict) -> str:
         disavows itself trains the reader to skip red boxes, which is precisely
         what would kill the NBIS-class banner. Warn renders in #d9821b in the
         detail table, where it reads as information rather than alarm.
+      * AGREES (LATE against the ticker, but the bot's stop is no later than
+        Kalshi's own schedule for the event; Jack 2026-12-31: "Yes"): the
+        banner's own sentence, "the bot quotes beyond the date Kalshi thinks
+        the call is on", is false there. cutoff_audit re-labels the row, so it
+        never reaches the `risk` list below. See KALSHI_AGREES_QUIET.
 
     Silent on failure rather than degraded-with-a-message: this is the one piece
     called straight from build_digest, and an empty banner just falls back to the
@@ -1186,7 +1271,11 @@ _CUTOFF_EXPLAINER = (
     "the event six hours later. The DATE agreeing is not the all-clear: CELH "
     "matched on the date and was wrong by nine HOURS (Nasdaq had no time flag, "
     "the resolver assumed 4pm, the call was at 8am and the bot quoted through "
-    "it), which is what the unverified-call-times block below covers.")
+    "it), which is what the unverified-call-times block below covers. A LATE "
+    "row in grey is one where only the ticker's date disagrees: Kalshi's own "
+    "schedule for the event (its close, where the close is set for the event; "
+    "else its event start) is no earlier than the bot's stop, so it is not "
+    "shouted at the top.")
 
 
 def _prov_coverage_line(a: dict) -> str:
@@ -1417,7 +1506,7 @@ def _cutoff_audit_html(a: dict) -> str:
              '<td style="{1}">POOL $/DAY</td></tr>'.format(TDL, TD)]
         for i, r in enumerate(a["rows"]):
             colour = {"risk": "#c0392b", "warn": "#d9821b",
-                      "info": "#777"}[r["severity"]]
+                      "agrees": "#777", "info": "#777"}[r["severity"]]
             why, action = _cutoff_meaning(r)
             h.append(
                 '<tr style="background:{bg}"><td style="{tdl}">{ev}'

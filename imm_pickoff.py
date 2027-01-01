@@ -131,6 +131,40 @@ def kalshi_start_for(client, ev: str):
     return (one.get(ev) or {}).get("start")
 
 
+def kalshi_window_for(client, ev: str):
+    """(start, end) of Kalshi's milestone for ONE event, (None, None) when it
+    has none or the read failed. The end matters for a data release: Kalshi's
+    milestone there is the hour that ENDS at the release (KXWATECHEMP-27FEB28:
+    09:00-10:00 ET for a 10:00 ET release), where an earnings call's milestone
+    STARTS at the call."""
+    try:
+        resp = client.get("/milestones", params={
+            "related_event_ticker": ev, "limit": 20}) or {}
+    except Exception:
+        return None, None
+    one = {}
+    _merge_milestones(one, resp.get("milestones"))
+    m = one.get(ev) or {}
+    return m.get("start"), m.get("end")
+
+
+def kalshi_close_for(client, ev: str):
+    """The EARLIEST close time among the event's markets still trading, or
+    None when the read failed or none is trading. Kalshi's own statement of
+    when trading in the event stops."""
+    try:
+        resp = client.get("/events/" + ev,
+                          params={"with_nested_markets": "true"}) or {}
+    except Exception:
+        return None
+    markets = ((resp.get("event") or {}).get("markets")
+               or resp.get("markets") or [])
+    closes = [imm.parse_iso_utc(m.get("close_time") or "") for m in markets
+              if m.get("status") in ("active", "open")]
+    closes = [c for c in closes if c is not None]
+    return min(closes) if closes else None
+
+
 def _is_earnings(ev: str) -> bool:
     return ev.startswith(imm._EARNINGS_PREFIX)
 

@@ -12571,3 +12571,12 @@ Jack's "Yes" was to: "should I fix the cap problem in the scanner? Today a top-u
 - `imm_feed_audit.block_reason` reads the ended trial ahead of the prefix list, as `_blocked` does.
 - **Off.** Southwest alone: `IMM_FAR_TRIAL_STOPS=KXDASH-27MAYORDERS=2027-02-08` in the launcher, or `KXLUV-` in `IMM_BLOCKLIST`, + `restart_imm.ps1 -Task`; market_stop.json without a restart. The whole trial: as in the entry above.
 - **Tests:** test_incentive_mm `test_the_far_trial_lifts_southwests_cut_for_its_seats_event_alone`, `test_lake_mead_and_the_scores_lead_only_by_opt_in`; test_imm_feed_audit.
+
+## 2026-12-31 — The digest's override banner stays quiet when the bot's stop is no later than Kalshi's own schedule (Jack: "Yes", to keeping it quiet when the stop is before Kalshi's own close time)
+
+- **What fired.** KXWATECHEMP-27FEB28 was in the red banner from 12/31 and would have been for 74 mornings: the ticker says Feb 28 and our time is Mar 15 10:00 ET (the BLS state release), so the cutoff audit reads it +15d LATE. Kalshi's own schedule says Mar 15 too: its milestone runs 09:00-10:00 ET and its markets close 09:59 ET. The bot stops 09:50 ET. Only the ticker's date is off.
+- **The rule** (`send_imm_digest._kalshi_agrees`, `_kalshi_last_safe`). A LATE row whose ticker date is still ahead leaves the banner when the bot's stop is no later than Kalshi's last safe time for the event: Kalshi's close, when the close is set for the event (no later than the end of its milestone); else the milestone's start. The row is re-labelled `agrees`, stays in the detail table in grey, and says which Kalshi time it was held against.
+- **Why not the close alone.** An earnings-call market closes about three months after its call (measured 12/31 on six open events: NFLX-27JAN19 closes 4/19, JPM-27JAN14 4/14, TSLA-27JAN27 4/27), so "stop before Kalshi's close" is true of every late earnings override and would have switched the banner off for the class it exists for. There the bar is the call's start on Kalshi's milestone.
+- **Fails loud.** No milestone for the event, a failed read, no market still trading, or the switch off: the row stays `risk` and the banner fires as before. Two reads a row (`imm_pickoff.kalshi_window_for`, `kalshi_close_for`), only for rows that would otherwise be in the banner.
+- **Off.** `IMM_CUTOFF_KALSHI_AGREES=0` (launcher env or user env; the digest reads the launcher's). Nothing to restart: the next digest build reads it.
+- **Tests:** test_imm_pickoff `TestBannerQuietWhenKalshisScheduleAgrees` (12).
