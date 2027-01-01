@@ -122,6 +122,7 @@ RENEW_OFF = "renew_all_off.txt"         # ... and this one: every order due is c
 BAND_OFF = "election_band_off.txt"      # ... and this one: a vote is quoted only with its middle from 5c to 95c, as before 2027-01-01
 BATCH_OFF = "batch_off.txt"             # ... and this one: every order is sent in a request of its own, as before 2027-01-01
 UP_OFF = "size_up_off.txt"              # ... and this one: no vote rests more than its day's size because Kalshi's bot quotes it too
+UP_STATES_OFF = "states_up_off.txt"     # ... and this one: a state winner rests more only by that rule, as before 2027-01-01 15:00 ET
 UP_STAYS = 1.15               # a vote that rests more keeps doing so while Polymarket pays this much of what Kalshi does
 PRIORITY_OFF = "priority_off.txt"       # ... and this one, read when the bot starts: it keeps the priority its task gave it
 RESTART = "RESTART"           # this file: end after the pass, leave the orders to the next run
@@ -305,6 +306,7 @@ class Config:
     keep_state: bool = False       # positions, accruals and the day's totals survive a restart
     family_loss: float = 0.0       # $ a family may lose in an ET day before it is out until midnight
     up: int = 1                    # times its size a vote rests where Kalshi's bot quotes it too and this pays more (`_raise`)
+    up_states: bool = False        # ... and every state winner, whoever quotes it and whatever it pays
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -374,6 +376,7 @@ class Config:
         # Jack 2027-01-01: "Raise to 500 a side only elections markets that I quote on kalshi but
         # Polymarket has better ROI"
         c.up = 5
+        c.up_states = True         # Jack 2027-01-01: "raise state winners to 500"
         # Jack 2026-12-30: "Apply the kalshi overnight size up too": the launcher's
         # IMM_HOUR_SIZE_MULT_NEXT and incentive_mm.SAT_QUIET_HOUR_MULT
         c.night_hours, c.night_times = (0, 9), (3, 4)
@@ -1224,7 +1227,7 @@ class Selected:
     reduce_only: bool = False      # held, but over a limit: only the side that closes it
     times: int = 1                 # its size overnight, in day sizes: what the limits had room for
     buffer: bool = False           # the ranking gave it room for a buffer
-    up: int = 1                    # its size at every hour, in day sizes: Kalshi's bot quotes it too and this pays more
+    up: int = 1                    # its size at every hour, in day sizes: Kalshi's bot quotes it too and this pays more, or a state winner
 
 
 class PolymarketIMM:
@@ -1669,7 +1672,8 @@ class PolymarketIMM:
         """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
         the share estimate. A `ranking` goes by the last fair where it is missing for the moment.
         On Polymarket's own price, and on a Treasury yield, a market rests the plain size, day and
-        night. `settled` = as if its own price were already where the book stands. `buffer` = the $ all
+        night; but a state winner raised by cfg.up_states rests that size there too (Jack 2027-01-01:
+        "raise state winners to 500", of all of them). `settled` = as if its own price were already where the book stands. `buffer` = the $ all
         buffers here may cost; `rests` = by side what rests of them now, and whether it stays for a
         while yet: where it is enough, the side is quoted as long as it stays, for its money is spent
         either way."""
@@ -1681,7 +1685,8 @@ class PolymarketIMM:
         if self.cfg.fair_gate:
             fair = self.fairs.lately(cand.slug, young=True) if ranking else self.fairs.get(cand.slug)
             if fair and fair.source in ("book", "yield"):
-                levels, times = self.cfg.levels, 1
+                if not (self.cfg.up_states and times >= self.cfg.up > 1 and pf.family(cand.slug) == "states"):
+                    levels, times = self.cfg.levels, 1
                 if settled and fair.source == "book" and bids and offers:
                     fair = replace(fair, p=book_mark(bids, offers) / PIPS)
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
@@ -1917,28 +1922,38 @@ class PolymarketIMM:
         book: a vote on Polymarket's price rests the plain size. Its position limit grows with
         it, and the shared bets (person, event, party) count its dollars at one part in cfg.up: they
         fill at the same number of orders as before, each cfg.up times the money. The limit on all
-        resting dollars counts them whole, the best paid first; returns what is left of `room`."""
-        if self.cfg.up <= 1 or not self.risk or os.path.exists(os.path.join(self.cfg.status_root, self.cfg.name, UP_OFF)):
+        resting dollars counts them whole, the best paid first; returns what is left of `room`.
+
+        With cfg.up_states every state winner is raised too, without either test and on whichever
+        price it is quoted (Jack 2027-01-01: "raise state winners to 500"); UP_STATES_OFF leaves
+        them to the rule above."""
+        here = os.path.join(self.cfg.status_root, self.cfg.name)
+        if self.cfg.up <= 1 or not self.risk or os.path.exists(os.path.join(here, UP_OFF)):
             return room
+        states = self.cfg.up_states and not os.path.exists(os.path.join(here, UP_STATES_OFF))
         quoted, per_1k = pr.kalshi_pay(datetime.now(ET).date())
         rows = []
-        for slug, sel in chosen.items() if quoted else ():
+        for slug, sel in chosen.items() if quoted or states else ():
             fair = self.fairs.lately(slug) if pf.election(slug) and not sel.reduce_only else None
-            if not fair or fair.source != "twin" or not fair.ticker:
+            if not fair:
                 continue
-            event = fair.ticker.rsplit("-", 1)[0]
-            named = event in pr.KALSHI_NO_PROGRAM        # quoted there whenever it pays: it counts (Jack)
-            if fair.ticker not in quoted and not named:
-                continue
-            theirs = per_1k.get(event, 0.0 if named else None)
+            state, theirs = states and pf.family(slug) == "states", None
+            if not state:
+                if not quoted or fair.source != "twin" or not fair.ticker:
+                    continue
+                event = fair.ticker.rsplit("-", 1)[0]
+                named = event in pr.KALSHI_NO_PROGRAM        # quoted there whenever it pays: it counts (Jack)
+                if fair.ticker not in quoted and not named:
+                    continue
+                theirs = per_1k.get(event, 0.0 if named else None)
             quotes, rate, _ = self.evaluate(sel.cand, sel.info, books[slug][1], at, self.cfg.up, ranking=True,
                                             buffer=self.cfg.buffer if sel.buffer else 0.0)
             rests = sum(q.size * (q.price if q.side == "bid" else PIPS - q.price) for q in quotes) / PIPS
-            if theirs is None or rests <= 0 or rate <= sel.est_rate_s:
+            if rests <= 0 or (not state and (theirs is None or rate <= sel.est_rate_s)):
                 continue
             ours = 1000.0 * rate * sel.cand.pay_s / rests
             was = self.selected.get(slug)
-            if ours * (UP_STAYS if was and was.up > 1 else 1.0) > theirs:
+            if state or ours * (UP_STAYS if was and was.up > 1 else 1.0) > theirs:
                 rows.append((-ours, slug, rate, Stake(0.0, *added_by_side(quotes, self._pos(slug)), part=1.0 / self.cfg.up)))
         for _, slug, rate, stake in sorted(rows):
             sel, more = chosen[slug], stake.resting - chosen[slug].reserve
