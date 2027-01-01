@@ -257,6 +257,7 @@ class WeeklyTouchMarketMaker(mm.MonthlyTouchMarketMaker):
     # programs' record only; the weekly keeps its size and reads no programs.
     program_size_mult = 1.0
     program_top_rung = False                # nor its top rung (2026-12-02)
+    program_side = 0                        # nor the fixed 200 (2027-01-01)
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  pinned_event: Optional[str] = None):

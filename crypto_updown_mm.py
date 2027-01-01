@@ -999,6 +999,30 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
         self.u.momo_side = None
         return None
 
+    # ---- the fixed reward-program size (mm.PROGRAM_SIDE_CONTRACTS) ------------
+    # Off here (program_side 0); crypto_annual_mm turns it on. The contract caps
+    # rise only to carry it; no dollar limit moves.
+
+    def program_events(self) -> List[str]:
+        return [v.ticker for v in self.u.events]
+
+    def program_event_cap(self, v: EventView, now_ts: float) -> float:
+        """max_event, or program_side x the markets it can quote there."""
+        if self.program_side <= 0:
+            return self.max_event
+        n = sum(1 for m in v.markets if self.side_sized(m.get("ticker", ""), now_ts))
+        return max(self.max_event, float(self.program_side * min(n, self.max_markets_per_event)))
+
+    def program_asset_cap(self, selected: List[EventView], now_ts: float) -> float:
+        """max_asset, or the largest event cap x the events where that is more (the
+        asset room is split evenly over the events)."""
+        if self.program_side <= 0 or not selected:
+            return self.max_asset
+        caps = [self.program_event_cap(v, now_ts) for v in selected]
+        if max(caps) <= self.max_event:
+            return self.max_asset
+        return max(self.max_asset, max(caps) * len(caps))
+
     # ---- one cycle ----------------------------------------------------------
 
     def quotable_markets(self, view: EventView, spot: float, now_utc: datetime,
@@ -1059,6 +1083,7 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
         for ev in selected_tickers:
             self.u.sweep_pending.pop(ev, None)
         self.u.events = selected
+        self.refresh_programs(now_ts)   # no reads unless the class sizes by programs
         self.sweep_deselected()   # before the idle return: a lone dying event
                                   # still needs its book cleared
         if not selected:
@@ -1146,8 +1171,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
         for v in selected:
             asset_net += sum(p * mkt_dir(t, v) for t, p in per_event_positions[v.ticker].items())
         self.state.last_event_net = asset_net
-        asset_room_buy = self.max_asset - asset_net     # long-coin room
-        asset_room_sell = self.max_asset + asset_net    # short-coin room
+        max_asset = self.program_asset_cap(selected, now_ts)
+        asset_room_buy = max_asset - asset_net     # long-coin room
+        asset_room_sell = max_asset + asset_net    # short-coin room
         self.state.risk_short = self.state.risk_long = 0.0   # v1.1: summed over events
 
         summary = [f"{self.tag} {self.cfg.asset}=${spot:,.2f} "
@@ -1176,8 +1202,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             ev_long = asset_room_buy / events_left if events_left else 0.0
             ev_short = asset_room_sell / events_left if events_left else 0.0
             events_left -= 1
-            event_room_buy = self.max_event - event_net
-            event_room_sell = self.max_event + event_net
+            max_event = self.program_event_cap(v, now_ts)
+            event_room_buy = max_event - event_net
+            event_room_sell = max_event + event_net
             ro_buy = ro_sell = False
             cpl = self.contracts_per_level_by_asset_cadence.get(
                 (self.cfg.asset, v.cadence))
@@ -1242,13 +1269,21 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 summary.append(f"    {self.cfg.asset} {v.cadence} OFF (0 rungs): not quoting")
                 continue
             remaining = len(band)
-            for _moneyness, ticker, strike, fair in band:
+            n_side = sum(1 for _m, t, _s, _f in band if self.side_sized(t, now_ts))
+            if n_side:
+                summary.append(f"    program size {self.program_side} a side on {n_side} market(s), "
+                               f"event cap {max_event:g}")
+            for i_mkt, (_moneyness, ticker, strike, fair) in enumerate(band):
                 mdir = mkt_dir(ticker, v)
                 cap_buy = 0.0 if ro_buy else min(event_room_buy, ev_long if mdir > 0 else ev_short)
                 cap_sell = 0.0 if ro_sell else min(event_room_sell, ev_short if mdir > 0 else ev_long)
                 share_buy = cap_buy / remaining if remaining > 0 else 0.0
                 share_sell = cap_sell / remaining if remaining > 0 else 0.0
                 remaining -= 1
+                side_sized = self.side_sized(ticker, now_ts)
+                if side_sized:
+                    share_buy = max(share_buy, min(self.program_side, cap_buy))
+                    share_sell = max(share_sell, min(self.program_side, cap_sell))
                 try:
                     yes_levels, no_levels = mm.orderbook_levels(
                         self.client.get_orderbook(ticker=ticker))
@@ -1280,8 +1315,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                         continue
 
                 pos = positions.get(ticker, 0.0)
-                room_buy = min(self.max_position - pos, share_buy)
-                room_sell = min(self.max_position + pos, share_sell)
+                max_position = self.market_cap(ticker, now_ts)
+                room_buy = min(max_position - pos, share_buy)
+                room_sell = min(max_position + pos, share_sell)
                 notes: List[str] = []
                 # v1.1 rule 3: dollars-at-risk room (a whole ladder is assumed
                 # to fill, like the contract caps); later strikes see this
@@ -1290,6 +1326,17 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 long_unit = fair / 100.0
                 risk_sell = mm.risk_room_contracts(risk_short, risk_cap, short_unit)
                 risk_buy = mm.risk_room_contracts(risk_long, risk_cap, long_unit)
+                levels, per_level = (1, self.program_side) if side_sized else (n_levels, cpl)
+                if side_sized:
+                    notes.append(f"program size {self.program_side}")
+                if n_side:      # the $ room shared over the strikes still to come
+                    later_buy, later_sell = self.later_wants(
+                        [(t, f) for _m, t, _s, f in band[i_mkt + 1:]], now_ts, ask_floor, offset)
+                    want = levels * per_level
+                    risk_sell = min(risk_sell, mm.fair_share_contracts(
+                        risk_cap - risk_short, short_unit, want, later_sell))
+                    risk_buy = min(risk_buy, mm.fair_share_contracts(
+                        risk_cap - risk_long, long_unit, want, later_buy))
                 if risk_sell < room_sell:
                     room_sell = risk_sell
                     notes.append(f"risk cap sell room {risk_sell:.0f}")
@@ -1317,11 +1364,11 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 if (q_fair_bid, q_fair_ask) != (fair, fair):
                     notes.append(f"skew bid/ask fair {q_fair_bid}/{q_fair_ask}c")
                 quotes = ([q for q in mm.build_quotes(ticker, q_fair_bid, best_bid, best_ask,
-                                                      room_buy, 0.0, n_levels, cpl,
+                                                      room_buy, 0.0, levels, per_level,
                                                       offset, self.level_spacing_cents)
                            if q.book_side == "bid"]
                           + [q for q in mm.build_quotes(ticker, q_fair_ask, best_bid, best_ask,
-                                                        0.0, room_sell, n_levels, cpl,
+                                                        0.0, room_sell, levels, per_level,
                                                         offset, self.level_spacing_cents)
                              if q.book_side == "ask"])
                 if momo_block and v.cadence in self.momo_cadences:

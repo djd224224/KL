@@ -73,7 +73,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pytz
 import requests
@@ -253,6 +253,22 @@ PROGRAM_SIZE_MULT = float(os.environ.get("CMM_PROGRAM_SIZE_MULT", 2.5))
 # level backstop lets the 60 sit at that one price and the side cap stays 60.
 # CMM_PROGRAM_TOP_RUNG=0 puts the 3 x 20 ladder back.
 PROGRAM_TOP_RUNG = os.environ.get("CMM_PROGRAM_TOP_RUNG", "1") == "1"
+# A FIXED SIZE WHILE THE PROGRAM IS LIVE (Jack 2027-01-01: "200 on crypto"). A
+# market whose liquidity program is live rests ONE order of this many contracts a
+# side at the ladder's top price, in place of the 3 x 8 ladder; no program, no
+# change. 0 (the code default) = off; run_crypto_touch_mm.ps1 and
+# run_crypto_annual_mm.ps1 set 200. Unlike PROGRAM_SIZE_MULT it raises NO loss
+# limit: the $-at-risk cap an event and direction, inventory skew, reduce-only and
+# the fleet risk gate stay where they are and cut the 200 wherever they bind. Only
+# the contract caps that 200 a side would break are raised, and only as far as it
+# needs: the per-market cap to 200, the event cap to 200 x the event's program
+# markets. Where the $-at-risk cap cannot carry every strike's 200, its room is
+# SHARED over the strikes by dollars (fair_share_contracts): spent nearest the money
+# first, as the small ladder spends it, one or two 200s would leave the other
+# strikes with nothing (2027-01-01 books, MODELLED: 58 of 115 yearly sides dark).
+PROGRAM_SIDE_CONTRACTS = int(os.environ.get("CMM_PROGRAM_SIDE_CONTRACTS", 0))
+PROGRAM_SHARE_STEP = 10          # a shared size rounds down to this, so a 1c move in
+                                 # the fair does not re-place every order each cycle
 PROGRAM_REFRESH_SECS = 900       # re-read the event's programs this often
 PROGRAM_RETRY_SECS = 120         # ... and this soon after a failed read
 PROGRAM_MAX_PAGES = 10
@@ -875,6 +891,33 @@ def risk_room_contracts(risk_used: float, risk_cap: float, per_contract: float) 
     return max(0.0, (risk_cap - risk_used) / per_contract)
 
 
+def fair_share_contracts(budget: float, unit: float, want: float,
+                         later: Sequence[Tuple[float, float]] = ()) -> float:
+    """Contracts one market may quote on a side out of `budget` dollars of risk
+    room shared with the markets still to come. `unit` = dollars of risk a
+    contract, `want` = its full ladder, `later` = their (unit, want). Everyone
+    wanting less than an equal share gets all of it and what they leave is split
+    over the rest (a water level in dollars). inf when the budget covers
+    everyone, so nothing is cut; a cut size rounds down to PROGRAM_SHARE_STEP."""
+    if unit <= 0 or budget == float("inf"):
+        return float("inf")
+    budget = max(0.0, budget)
+    needs = sorted([unit * want] + [u * w for u, w in later if u > 0 and w > 0])
+    if sum(needs) <= budget + 1e-9:
+        return float("inf")
+    left, n = budget, len(needs)
+    level = 0.0
+    for i, need in enumerate(needs):
+        level = left / (n - i)
+        if need > level:
+            break
+        left -= need
+    if unit * want <= level:
+        return float("inf")
+    got = int(level / unit + 1e-9)
+    return float(got - got % PROGRAM_SHARE_STEP if got >= PROGRAM_SHARE_STEP else got)
+
+
 def orderbook_levels(orderbook_response: dict) -> Tuple[List[List[float]], List[List[float]]]:
     """(yes_levels, no_levels) as [price_cents, qty] from a V2 or legacy
     orderbook, ascending by price (best bid on each book is the LAST level)."""
@@ -1321,6 +1364,9 @@ class TouchMarketMaker:
     # ... and that ladder as ONE rung at its top price (PROGRAM_TOP_RUNG): the
     # monthly class only, and only while program_size_mult is on.
     program_top_rung = False
+    # One order of this many contracts a side while a market's program is live
+    # (PROGRAM_SIDE_CONTRACTS). 0 = off: the weekly and updown fleets.
+    program_side = 0
 
     def status_extra(self) -> Dict[str, object]:
         """Extra fields merged into the heartbeat by variants."""
@@ -1665,7 +1711,25 @@ class TouchMarketMaker:
             log(f"{self.tag} trading event {ticker}")
             self.alerter.alert("rollover", f"now trading {ticker}", key=ticker, urgent=False)
 
-    # ---- reward-program size (PROGRAM_SIZE_MULT) -----------------------------
+    # ---- reward-program size (PROGRAM_SIZE_MULT, PROGRAM_SIDE_CONTRACTS) -----
+
+    def program_sizing(self) -> bool:
+        """Does this bot size by reward programs at all?"""
+        return self.program_size_mult != 1.0 or self.program_side > 0
+
+    def program_events(self) -> List[str]:
+        """The events whose programs are read."""
+        return [self.state.event_ticker] if self.state.event_ticker else []
+
+    def side_sized(self, ticker: str, now_ts: float) -> bool:
+        """Is this market at the fixed program size (PROGRAM_SIDE_CONTRACTS) now?"""
+        return (self.program_side > 0
+                and in_program(self.state.program_windows, ticker, now_ts))
+
+    def market_cap(self, ticker: str, now_ts: float) -> float:
+        """The per-market position cap now: never under the fixed program size."""
+        cap = self.max_position * self.market_cap_mult(ticker, now_ts)
+        return max(cap, float(self.program_side)) if self.side_sized(ticker, now_ts) else cap
 
     def refresh_programs(self, now_ts: float) -> None:
         """Re-read the event's reward programs every PROGRAM_REFRESH_SECS (and
@@ -1674,24 +1738,26 @@ class TouchMarketMaker:
         a live program stays sized until its end -- retries after
         PROGRAM_RETRY_SECS, and never raises: without a read the ladder is
         simply the normal size."""
-        if self.program_size_mult == 1.0 or self.client is None:
+        if not self.program_sizing() or self.client is None:
             return
         s = self.state
-        ev = s.event_ticker
-        if ev == s.programs_event and now_ts < s.programs_next_read:
+        events = self.program_events()
+        ev = ",".join(events)
+        if not ev or (ev == s.programs_event and now_ts < s.programs_next_read):
             return
         try:
             programs: List[dict] = []
-            cursor = None
-            for _ in range(PROGRAM_MAX_PAGES):
-                params = {"event_ticker": ev, "status": "all", "limit": 1000}
-                if cursor:
-                    params["cursor"] = cursor
-                js = self.client.get("/incentive_programs", params) or {}
-                programs += js.get("incentive_programs") or []
-                cursor = js.get("next_cursor") or js.get("cursor")
-                if not cursor:
-                    break
+            for event_ticker in events:
+                cursor = None
+                for _ in range(PROGRAM_MAX_PAGES):
+                    params = {"event_ticker": event_ticker, "status": "all", "limit": 1000}
+                    if cursor:
+                        params["cursor"] = cursor
+                    js = self.client.get("/incentive_programs", params) or {}
+                    programs += js.get("incentive_programs") or []
+                    cursor = js.get("next_cursor") or js.get("cursor")
+                    if not cursor:
+                        break
         except Exception as e:
             if ev != s.programs_event:      # never carry another event's windows
                 s.program_windows = {}
@@ -1711,7 +1777,9 @@ class TouchMarketMaker:
                    if starts else "")
                 + (f", last end {datetime.fromtimestamp(max(ends), timezone.utc):%m-%d %H:%MZ}"
                    if ends else "")
-                + f"; ladder x{self.program_size_mult:g} on a market while its program is live")
+                + (f"; one {self.program_side}-lot a side on a market while its program is live"
+                   if self.program_side > 0 else
+                   f"; ladder x{self.program_size_mult:g} on a market while its program is live"))
         s.program_windows = windows
         s.programs_event = ev
         s.programs_read_at = now_ts
@@ -1730,12 +1798,31 @@ class TouchMarketMaker:
         """(levels, contracts a level) of this market's ladder: num_levels x
         level_size -- or, while its liquidity program is live and
         program_top_rung is on, ONE rung of num_levels x level_size at the
-        ladder's top price (3 x 20 -> 1 x 60)."""
+        ladder's top price (3 x 20 -> 1 x 60), and ONE rung of program_side
+        where the fixed size is on (PROGRAM_SIDE_CONTRACTS)."""
+        if self.side_sized(ticker, now_ts):
+            return 1, self.program_side
         cpl = self.level_size(ticker, now_ts)
         if (self.program_top_rung and self.program_size_mult != 1.0
                 and in_program(self.state.program_windows, ticker, now_ts)):
             return 1, self.num_levels * cpl
         return self.num_levels, cpl
+
+    def ladder_total(self, ticker: str, now_ts: float) -> int:
+        """Contracts a side of this market's whole ladder."""
+        levels, cpl = self.ladder_shape(ticker, now_ts)
+        return levels * cpl
+
+    def later_wants(self, later: Sequence[Tuple[str, int]], now_ts: float, ask_floor: float,
+                    offset_cents: int, no_asks: bool = False):
+        """(bids, asks): the (dollars of risk a contract, ladder) of each later
+        (ticker, fair) that can quote that side -- what fair_share_contracts
+        keeps room for. A bid needs fair - offset at 1c or more, an ask a fair at
+        its floor."""
+        buys = [(f / 100.0, self.ladder_total(t, now_ts)) for t, f in later if f - offset_cents >= 1]
+        sells = ([] if no_asks else
+                 [((100 - f) / 100.0, self.ladder_total(t, now_ts)) for t, f in later if f >= ask_floor])
+        return buys, sells
 
     def program_markets_live(self, now_ts: float) -> int:
         w = self.state.program_windows
@@ -1971,6 +2058,15 @@ class TouchMarketMaker:
 
         # The fleet-wide risk gate (crypto_risk): this bot's exposure
         # published, and this cycle's room under the fleet's loss limits.
+        ordered = sorted(priced)
+        # The fixed program size (PROGRAM_SIDE_CONTRACTS): the event cap holds it on
+        # every program market; no loss limit moves.
+        n_side = sum(1 for _m, t, _s, _f in ordered if self.side_sized(t, now_ts))
+        if n_side:
+            more = max(0.0, self.program_side * n_side - max_event)
+            max_event += more
+            event_room_buy += more
+            event_room_sell += more
         risk_fns, gate = self.monthly_risk(markets, positions, price, sigma, mtd, now_utc,
                                            limit_mult=ev_mult)
         desired: List[Quote] = []
@@ -1993,13 +2089,19 @@ class TouchMarketMaker:
             summary[0] += (f" [program caps x{ev_mult:g}: event {max_event:g}, "
                            f"risk ${max_event_risk:g}/direction, skew full at {skew_full_at:g}, "
                            f"reduce-only at {reduce_only_at:g}, gate limits x{ev_mult:g}]")
-        for _moneyness, ticker, strike, fair in sorted(priced):
+        if n_side:
+            summary[0] += (f" [program size {self.program_side} a side on {n_side} market(s): "
+                           f"event cap {max_event:g}, risk ${max_event_risk:g}/direction shared]")
+        for i_mkt, (_moneyness, ticker, strike, fair) in enumerate(ordered):
             # Even split of the event budget over the markets not yet quoted
             # (near-money first); shares a skipped market doesn't use roll
             # forward automatically since the budget is only drawn on quoting.
             share_buy = event_room_buy / remaining_markets if remaining_markets > 0 else 0.0
             share_sell = event_room_sell / remaining_markets if remaining_markets > 0 else 0.0
             remaining_markets -= 1
+            if self.side_sized(ticker, now_ts):
+                share_buy = max(share_buy, min(self.program_side, event_room_buy))
+                share_sell = max(share_sell, min(self.program_side, event_room_sell))
             try:
                 yes_levels, no_levels = orderbook_levels(
                     self.client.get_orderbook(ticker=ticker))
@@ -2038,7 +2140,7 @@ class TouchMarketMaker:
                     continue
 
             pos = positions.get(ticker, 0.0)
-            max_position = self.max_position * self.market_cap_mult(ticker, now_ts)
+            max_position = self.market_cap(ticker, now_ts)
             room_buy = min(max_position - pos, share_buy)
             room_sell = min(max_position + pos, share_sell)
             notes: List[str] = []
@@ -2048,6 +2150,16 @@ class TouchMarketMaker:
             long_unit = fair / 100.0
             risk_sell = risk_room_contracts(risk_short, max_event_risk, short_unit)
             risk_buy = risk_room_contracts(risk_long, max_event_risk, long_unit)
+            if n_side:      # shared over the strikes still to come (fair_share_contracts)
+                later_buy, later_sell = self.later_wants(
+                    [(t, f) for _m, t, _s, f in ordered[i_mkt + 1:]], now_ts,
+                    0 if self.state.momentum_on else self.ask_min_fair_cents,
+                    self.quote_offset_cents, no_asks=self.state.momentum_on)
+                want = self.ladder_total(ticker, now_ts)
+                risk_sell = min(risk_sell, fair_share_contracts(
+                    max_event_risk - risk_short, short_unit, want, later_sell))
+                risk_buy = min(risk_buy, fair_share_contracts(
+                    max_event_risk - risk_long, long_unit, want, later_buy))
             if risk_sell < room_sell:
                 room_sell = risk_sell
                 notes.append(f"risk cap sell room {risk_sell:.0f}")
@@ -2080,7 +2192,9 @@ class TouchMarketMaker:
             # Reward program live on this market: the bigger ladder, all of it
             # on its top rung (PROGRAM_TOP_RUNG), or x2.5 a rung at the same prices.
             levels, cpl = self.ladder_shape(ticker, now_ts)
-            if cpl != self.contracts_per_level:
+            if self.side_sized(ticker, now_ts):
+                notes.append(f"program size {cpl}")
+            elif cpl != self.contracts_per_level:
                 notes.append(f"program x{self.program_size_mult:g}: "
                              + (f"{cpl} on the top rung" if levels < self.num_levels
                                 else f"{cpl}/level"))
@@ -2171,7 +2285,8 @@ class TouchMarketMaker:
             "summary_date": str(self.alerter.last_summary_date or ""),
             "summary_body": self.alerter.last_summary_body or "",
         }
-        if self.program_size_mult != 1.0:
+        if self.program_sizing():
+            status["program_side_contracts"] = self.program_side
             status["program_size_mult"] = self.program_size_mult
             status["program_top_rung"] = bool(self.program_top_rung)
             status["program_markets_live"] = self.program_markets_live(now_utc.timestamp())
@@ -2359,7 +2474,7 @@ class TouchMarketMaker:
             have_side = side_totals.get(skey, 0.0)
             have_level = level_totals.get(lkey, 0.0)
             level_cap = self.ladder_shape(q.ticker, now_ts)[1]
-            cap = self.num_levels * self.level_size(q.ticker, now_ts)
+            cap = self.ladder_total(q.ticker, now_ts)
             if have_side + q.count > cap + 0.01:
                 log(f"{self.tag} ! side cap: NOT placing {q.book_side} {q.count}x "
                     f"@ {q.price_cents}c on {q.ticker} ({have_side:.0f} already resting, "
@@ -2500,6 +2615,10 @@ class TouchMarketMaker:
                 f"skew full at {self.skew_full_at * k:g}, reduce-only at {self.reduce_only_at * k:g}, "
                 f"risk gate limits x{k:g}; programs re-read every {PROGRAM_REFRESH_SECS // 60} min "
                 f"(CMM_PROGRAM_SIZE_MULT=1 turns it off)")
+        if self.program_side > 0:
+            log(f"reward programs: one {self.program_side}-lot a side on a market while its liquidity "
+                f"program is live, per-market and event caps raised only to carry it; $-at-risk cap, "
+                f"skew, reduce-only and risk gate unchanged (program side 0 turns it off)")
         log(f"cash guard {'ON' if self.cash_guard_enabled else 'OFF'}: new-risk orders held "
             f"while their shard's cash can't fund them, and for {CASH_GUARD_PAUSE_SECS}s after "
             f"Kalshi refuses them for balance (or {CASH_GUARD_REJECT_TRIP}+ unexplained "
@@ -2608,6 +2727,7 @@ class MonthlyTouchMarketMaker(TouchMarketMaker):
     risk_fleet = "monthly"                    # publishes exposure + runs the risk gate
     program_size_mult = PROGRAM_SIZE_MULT     # x2.5 ladder while a reward program is live
     program_top_rung = PROGRAM_TOP_RUNG       # ... all of it on the top rung
+    program_side = PROGRAM_SIDE_CONTRACTS     # one fixed-size order a side instead (200 live)
 
 
 def acquire_singleton(market_key: str, status_dir: Optional[str] = None,
