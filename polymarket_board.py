@@ -112,7 +112,7 @@ def model(cand, m: dict, md: dict, cfg) -> Tuple[float, float, list]:
     tick = pm.to_pips(m.get("tick") or 0.01)
     bids, offers = pm.parse_book(md)
     quotes = pm.build_quotes(bids, offers, tick, float(m.get("min_qty") or 1), ((0, SIZE),),
-                             max(cand.slices, key=lambda s: s.rate_s).target, 0.0, cfg)
+                             max(cand.slices, key=lambda s: s.rate_s).target, 0.0, cfg, band=cfg.band_for(cand.slug))
     if not quotes or md.get("state") not in (None, "MARKET_STATE_OPEN"):
         return 0.0, 0.0, []
     own = [{q.price: q.size for q in quotes if q.side == side} for side in ("bid", "ask")]
@@ -173,7 +173,8 @@ def child(root: str, client=None) -> str:
     def worth(slug: str) -> bool:
         m = info.get(slug) or {}
         bid, ask = m.get("bid"), m.get("ask")
-        return bool(bid and ask) and ask - bid <= MAX_SPREAD + 1e-9 and cfg.mid_band[0] <= (bid + ask) / 2 <= cfg.mid_band[1]
+        lo, hi = cfg.band_for(slug)
+        return bool(bid and ask) and ask - bid <= MAX_SPREAD + 1e-9 and lo <= (bid + ask) / 2 <= hi
     read = {s: {k: was[s].get(k) for k in ("est", "usd", "at")} for s in paying if s in was}
     want = sorted((s for s in paying if s not in quoted and worth(s)),
                   key=lambda s: (not s.startswith(FIRST), (read.get(s) or {}).get("at") or 0.0, s))

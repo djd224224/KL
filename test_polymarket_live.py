@@ -714,6 +714,26 @@ class TestRestart(LiveCase):
         self.go(self.after(bot, [DEM]), once=True)
         self.assertEqual(set(self.x.cancelled[0]), set(left))                    # --once starts clean, as before
 
+    def test_the_live_bot_raises_its_priority_unless_the_file_says_no(self):
+        """Jack 2027-01-01: "Yes raise priority". Its task starts it below normal, and on a busy box
+        a pass then took up to 137 seconds against 12 to 16."""
+        root = tempfile.mkdtemp()
+        cfg = base.cfg(status_root=root, name="fair-test", fair_gate=True)
+        os.makedirs(os.path.join(root, "fair-test"))
+        pm.pf.write_json(os.path.join(root, "fair-test", "test.json"), {"live": True})
+
+        def run(live=True, once=False):
+            with mock.patch.object(pm, "PolymarketIMM") as made, mock.patch.object(pm.os, "_exit"), \
+                    mock.patch.object(pm, "LOG_DIR", None), mock.patch.object(pm, "normal_priority", return_value="CPU below normal -> normal") as up:
+                made.return_value.handed_over = False
+                self.assertEqual(pm.run_fair_test(cfg, live=live, once=once), 0)
+            return up.call_count
+        self.assertEqual((run(), run(live=False), run(once=True)), (1, 0, 0))
+        open(os.path.join(root, "fair-test", pm.PRIORITY_OFF), "w").close()
+        self.assertEqual(run(), 0)
+        with mock.patch.object(pm.sys, "platform", "linux"):
+            self.assertEqual(pm.normal_priority(), "")                           # only Windows starts a task below normal
+
     def test_the_process_ends_at_once_after_a_hand_over(self):
         cfg = base.cfg(status_root=tempfile.mkdtemp(), name="fair-test", fair_gate=True)
         for over, want in ((True, [mock.call(0)]), (False, [])):
@@ -890,6 +910,26 @@ class TestLimits(LiveCase):
         self.assertEqual(last(), [True] * 6)
         self.assertEqual(len(bot.orders), 16)
 
+    def test_a_vote_is_quoted_under_five_cents_and_nothing_else_is(self):
+        """Jack 2027-01-01: "bots price band should be extended for elections, just like kalshi"."""
+        bot = self.bot([DEM, CUT], bands={"election": (0.01, 0.99)})
+        for s in (DEM, CUT):
+            self.x.books[s], self.f.p[s] = book(2, 3), 0.025
+        bot.cycle()
+        self.assertEqual({(o.side, o.price, o.remaining) for o in bot.orders.values() if o.slug == DEM},
+                         {("bid", 2 * C, 50.0), ("ask", 3 * C, 25.0)})           # the long shot's ask at half
+        self.assertEqual(self.sides(bot, CUT), set())                            # a rate decision keeps 5c to 95c
+
+    def test_the_file_that_keeps_votes_to_the_old_band(self):
+        bot = self.bot([DEM], bands={"election": (0.01, 0.99)})
+        self.x.books[DEM], self.f.p[DEM] = book(2, 3), 0.025
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        open(os.path.join(bot.cfg.status_root, "fair-test", pm.BAND_OFF), "w").close()
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), set())                            # at the next pass, and its orders go
+
     def test_an_event_has_a_limit_of_its_own(self):
         bot = self.bot([CUT, HOLD, HIKE], group_caps={"event": 65.0})
         bot.cycle()
@@ -960,6 +1000,26 @@ class TestLimits(LiveCase):
         self.assertAlmostEqual(again.halted_until, pr.day_end(time.time()), delta=2)
         again.cycle()
         self.assertEqual((self.x.open, round(again.equity, 6)), ({}, -60.0))
+
+    def test_no_loss_stop_when_it_is_set_to_nothing(self):
+        """Jack 2027-01-01: "Remove the $150 stop". 0 in the private file = no such stop."""
+        bot = self.bot([DEM, CUT], daily_loss=0.0)
+        bot.cycle()
+        bot.ledger[CUT] = pm.Position(0.0, 0.0, -500.0)
+        bot.cycle()
+        self.assertEqual((bot.day_halted, bot.halted_until, self.sides(bot, DEM)), (False, 0.0, {"bid", "ask"}))
+
+    def test_taking_the_stop_away_ends_the_days_halt(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        bot.ledger[DEM] = pm.Position(0.0, 0.0, -60.0)
+        bot.cycle()
+        self.assertEqual(self.x.open, {})
+        bot._save_state()
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x, daily_loss=0.0)
+        self.assertEqual(again.halted_until, 0.0)
+        again.cycle()
+        self.assertEqual(self.sides(again, DEM), {"bid", "ask"})
 
     def test_the_loss_stop_outlives_a_kill_and_a_better_price(self):
         bot = self.bot([DEM, CUT])
