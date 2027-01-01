@@ -399,8 +399,12 @@ def election(slug: str) -> bool:
 
 def _follows_twin(slug: str) -> bool:
     """The markets Kalshi lists too that Kalshi's bot would also quote without a fair: votes,
-    central banks, awards and season-long sport, not one person's choice of a running mate."""
-    return slug.startswith(("rdc-", "tac-")) or ("-vp-" not in slug and election(slug)) or bool(ps.bet(slug))
+    central banks, awards and season-long sport. A running mate too since 2027-01-01 (Jack, of the
+    ones whose Kalshi book is thin or one-sided: "Ok if no usable kalshi price, use polymarkets
+    book, as long as there are the same risk controls that kalshi says"): like the rest it is
+    then on Polymarket's own price inside Kalshi's bid and ask (`_stands_in`), never without a
+    Kalshi market; FairBook's `vp_off_file` puts them back."""
+    return slug.startswith(("rdc-", "tac-")) or election(slug) or bool(ps.bet(slug))
 
 
 def size_kind(slug: str) -> str:
@@ -961,7 +965,7 @@ class FairBook:
                  stops=None, off_file: str = "", weather_off_file: str = "", models_off_file: str = "",
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
                  awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = "",
-                 yields_off_file: str = "", homes_off_file: str = ""):
+                 yields_off_file: str = "", homes_off_file: str = "", vp_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -975,6 +979,7 @@ class FairBook:
         self.crypto_off_file = crypto_off_file         # ... and this one: no coins
         self.yields_off_file = yields_off_file         # ... and this one: no Treasury yields
         self.homes_off_file = homes_off_file           # ... and this one: no home values
+        self.vp_off_file = vp_off_file                 # ... and this one: a running mate only where Kalshi's book is a fair
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -1034,6 +1039,7 @@ class FairBook:
         self.book_off = bool(book_off_file) and os.path.exists(book_off_file)
         self.kalshi_off = bool(kalshi_off_file) and os.path.exists(kalshi_off_file)
         self.awards_off = bool(awards_off_file) and os.path.exists(awards_off_file)
+        self.vp_off = bool(vp_off_file) and os.path.exists(vp_off_file)
         self.calm_off = bool(calm_off_file) and os.path.exists(calm_off_file)
         self.wide_off = bool(wide_off_file) and os.path.exists(wide_off_file)
         self.crypto_off = bool(crypto_off_file) and os.path.exists(crypto_off_file)
@@ -1214,6 +1220,7 @@ class FairBook:
                                  ("book_off", self.book_off_file, "markets on Polymarket's own price are"),
                                  ("kalshi_off", self.kalshi_off_file, "kinds quoted because Kalshi's bot does are"),
                                  ("awards_off", self.awards_off_file, "awards on Polymarket's own price are"),
+                                 ("vp_off", self.vp_off_file, "running mates on Polymarket's own price are"),
                                  ("calm_off", self.calm_off_file, "taking a price that has stood still is"),
                                  ("wide_off", self.wide_off_file, "temperatures off a wide Kalshi book are"),
                                  ("crypto_off", self.crypto_off_file, "coins are"),
@@ -1509,7 +1516,7 @@ class FairBook:
             return None, None, ""
         if source != "twin" or reason not in (ONE_SIDED, WIDE, THIN) or not _follows_twin(slug):
             return None
-        if self.awards_off and slug.startswith("tac-"):
+        if (self.awards_off and slug.startswith("tac-")) or (self.vp_off and "-vp-" in slug):
             return None
         had, (read, near) = self._had.get(slug), self._near.get(slug, (0.0, None))
         return None if at - read > TWIN_MAX_AGE_S or (had and at - had.ts <= LATELY_S) else near

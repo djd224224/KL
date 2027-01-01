@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -45,6 +46,7 @@ class Exchange(base._Exchange):
         self.open, self.done, self.net, self.tape, self.bodies, self.cancelled = {}, {}, {}, [], [], []
         self.answer = None                # what the next creates do: a status, "lost" or "vanish"
         self.earned, self.deaf, self.n = [], 0, 0
+        self.together = []                # how many orders each request for several held
         self.cash = 1150.0
 
     def balances(self):
@@ -74,19 +76,34 @@ class Exchange(base._Exchange):
                 "side": "ORDER_SIDE_BUY" if side == "bid" else "ORDER_SIDE_SELL",
                 "price": {"value": f"{px:.4f}"}, "quantity": qty, "leavesQuantity": qty, "createTime": iso()}
 
-    def create_order(self, body):
+    def _take(self, body):
         self.bodies.append(body)
-        if isinstance(self.answer, int):
-            raise PolymarketUSError(self.answer, "no", "POST", "/v1/orders")
         side = "bid" if body["intent"] in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") else "ask"
         row = self.row(body["marketSlug"], side, float(body["price"]["value"]), body["quantity"])
         if self.answer == "vanish":
             self.done[row["id"]] = {**row, "state": "ORDER_STATE_REJECTED"}
         else:
             self.open[row["id"]] = row
+        return row["id"]
+
+    def create_order(self, body):
+        if isinstance(self.answer, int):
+            self.bodies.append(body)
+            raise PolymarketUSError(self.answer, "no", "POST", "/v1/orders")
+        oid = self._take(body)
         if self.answer == "lost":
             raise PolymarketUSError(0, "timed out", "POST", "/v1/orders")
-        return {"id": row["id"]}
+        return {"id": oid}
+
+    def create_orders(self, bodies):
+        """One request: refused whole, or every order taken and answered with its id, in the order sent."""
+        self.together.append(len(bodies))
+        if isinstance(self.answer, int):
+            raise PolymarketUSError(self.answer, "no", "POST", "/v1/orders/batched")
+        ids = [self._take(body) for body in bodies]
+        if self.answer == "lost":
+            raise PolymarketUSError(0, "timed out", "POST", "/v1/orders/batched")
+        return ids
 
     def cancel_order(self, oid, slug):
         self.cancel_orders([(oid, slug)])
@@ -273,6 +290,140 @@ class TestFillsFromTrades(LiveCase):
             bot.cycle()
         self.assertEqual(bot.ledger[DEM].pos, 0.0)
         self.assertAlmostEqual(bot.ledger[DEM].realized, 0.15 + 50 * 0.60)
+
+
+class TestTogether(LiveCase):
+    """Jack 2027-01-01, of "placing orders in batches of 20 (it places one at a time)": "do it"."""
+
+    def test_a_pass_sends_its_orders_in_requests_of_twenty(self):
+        bot = self.bot(STATES)
+        with mock.patch.object(pm.polymarket_us_client, "CREATE_BATCH", 6):
+            bot.cycle()
+        self.assertEqual((self.x.together, len(self.x.bodies), len(bot.orders)), ([6, 6, 4], 16, 16))
+        self.assertEqual(set(bot.orders), set(self.x.open))                       # each under the id the exchange gave it
+        self.assertEqual({(o.slug, o.side) for o in bot.orders.values()}, {(s, side) for s in STATES for side in ("bid", "ask")})
+        rows = [r for r in self.rows(bot, "orders") if r["op"] == "place"]
+        self.assertEqual((len(rows), {r["with"] for r in rows}), (16, {6, 4}))
+        bot.cycle()
+        self.assertEqual((self.x.together, len(bot.orders)), ([6, 6, 4], 16))      # nothing is sent twice
+
+    def test_one_left_over_goes_alone(self):
+        bot = self.bot(STATES[:1] + [CUT])
+        with mock.patch.object(pm.polymarket_us_client, "CREATE_BATCH", 3):
+            bot.cycle()
+        self.assertEqual((self.x.together, len(self.x.bodies), len(bot.orders)), ([3], 4, 4))
+
+    def test_a_request_refused_whole_is_sent_again_order_by_order(self):
+        bot = self.bot(STATES[:2])
+        self.x.answer = 400
+        bot.cycle()
+        self.assertEqual((self.x.together, len(self.x.bodies), bot.orders), ([4], 4, {}))
+        self.assertEqual(bot.trouble["refused"], 4)                               # each one has its own answer
+        self.x.answer = None
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual(len(bot.orders), 4)
+
+    def test_a_request_without_an_answer_leaves_its_orders_to_be_found(self):
+        bot = self.bot(STATES[:2])
+        self.x.answer = "lost"
+        bot.cycle()
+        self.assertEqual((bot.orders, len(self.x.open), len(bot.lost)), ({}, 4, 4))
+        self.x.answer = None
+        bot.cycle()
+        self.assertEqual((self.x.open, bot.lost, len(bot.my_ids), len(self.x.bodies)), ({}, [], 4, 4))      # found as ours and taken out, as one sent alone is
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual(len(bot.orders), 4)
+
+    def test_asked_for_fewer_requests_it_places_them_at_the_next_pass(self):
+        bot = self.bot(STATES[:2])
+        self.x.answer = 429
+        bot.cycle()
+        self.assertEqual((bot.orders, bot.cooldown, bot.lost, len(self.x.bodies)), ({}, {}, [], 0))
+        self.x.answer = None
+        bot.cycle()
+        self.assertEqual(len(bot.orders), 4)
+
+    def test_the_file_that_turns_it_off(self):
+        bot = self.bot(STATES[:2])
+        os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+        open(os.path.join(bot.cfg.status_root, "fair-test", pm.BATCH_OFF), "w").close()
+        bot.cycle()
+        self.assertEqual((self.x.together, len(self.x.bodies), len(bot.orders)), ([], 4, 4))
+
+    def test_a_pass_that_broke_off_places_nothing_old(self):
+        bot = self.bot(STATES[:2])
+        bot._queue = [(STATES[0], pm.Quote("bid", 11 * C, 50.0))]
+        bot.cycle()
+        self.assertNotIn(11 * C, {o.price for o in bot.orders.values()})
+
+
+class TestRaise(LiveCase):
+    """Jack 2027-01-01: "Raise to 500 a side only elections markets that I quote on kalshi but Polymarket
+    has better ROI"."""
+    PA, TX = STATES[0], STATES[1]
+    TICKER = "KXPRESSTATE-PA-28-D"
+
+    def raised(self, per_1k, quoted=(TICKER,), off=False, **kw):
+        bot = self.bot([self.PA, self.TX], up=5, **kw)
+        tickers = {self.PA: self.TICKER, self.TX: "KXPRESSTATE-TX-28-D"}
+        self.f.get = lambda slug, now=None: replace(base.fair(self.f.p[slug]), ticker=tickers[slug])
+        if off:
+            os.makedirs(os.path.join(bot.cfg.status_root, "fair-test"), exist_ok=True)
+            open(os.path.join(bot.cfg.status_root, "fair-test", pm.UP_OFF), "w").close()
+        with mock.patch.object(pm.pr, "kalshi_pay", return_value=(set(quoted), {"KXPRESSTATE-PA-28": per_1k, "KXPRESSTATE-TX-28": per_1k})) as read:
+            bot.cycle()
+        self.read = read
+        return bot
+
+    def sizes(self, bot, slug):
+        return sorted(o.remaining for o in bot.orders.values() if o.slug == slug)
+
+    def test_a_vote_kalshis_bot_quotes_rests_five_times_where_this_pays_more(self):
+        bot = self.raised(0.001)
+        self.assertEqual((self.sizes(bot, self.PA), self.sizes(bot, self.TX)), ([250.0, 250.0], [50.0, 50.0]))      # Kalshi's bot is not in Texas
+        self.assertEqual((bot.selected[self.PA].up, bot.selected[self.TX].up, bot._part(self.PA), bot._part(self.TX)), (5, 1, 0.2, 1.0))
+        self.assertEqual((bot._market_status(self.PA, time.time())["up"], bot._market_status(self.TX, time.time())["up"]), (5, 1))
+        chosen = {r["slug"]: r.get("up") for r in self.rows(bot, "selection")[-1]["chosen"]}
+        self.assertEqual(chosen, {self.PA: 5, self.TX: None})
+        self.x.fill(self.PA, "bid", 250)                                          # its position limit grew with it
+        bot.cycle()
+        self.ready(bot)
+        bot.cycle()
+        self.assertEqual(self.sides(bot, self.PA), {"bid", "ask"})                # at the day's limit of 100 the bid would be gone
+
+    def test_not_where_kalshi_pays_more_for_the_dollar(self):
+        bot = self.raised(1e9)
+        self.assertEqual((self.sizes(bot, self.PA), bot.selected[self.PA].up), ([50.0, 50.0], 1))
+
+    def test_not_where_kalshis_bot_has_no_orders(self):
+        bot = self.raised(0.001, quoted=())
+        self.assertEqual(self.sizes(bot, self.PA), [50.0, 50.0])
+
+    def test_the_file_that_turns_it_off(self):
+        bot = self.raised(0.001, off=True)
+        self.assertEqual((self.sizes(bot, self.PA), self.read.call_count), ([50.0, 50.0], 0))
+
+    def test_without_the_setting_nothing_is_read(self):
+        bot = self.bot([self.PA])
+        with mock.patch.object(pm.pr, "kalshi_pay") as read:
+            bot.cycle()
+        self.assertEqual((read.call_count, self.sizes(bot, self.PA)), (0, [50.0, 50.0]))
+
+    def test_the_shared_bets_count_it_at_one_part_in_five_and_the_whole_cap_in_full(self):
+        caps = dict(group_caps={"party": 400.0})
+        small = self.raised(1e9, **caps)
+        party, budget = {g: v for g, v in small.group_use.items() if g.startswith("party")}, small.use[self.PA].usd
+        big = self.raised(0.001, **caps)
+        self.assertEqual(self.sizes(big, self.PA), [250.0, 250.0])
+        for g, usd in party.items():
+            self.assertAlmostEqual(big.group_use[g], usd)
+        self.assertAlmostEqual(big.use[self.PA].usd, 5 * budget)
+
+    def test_what_the_whole_cap_has_no_room_for_stays_at_its_size(self):
+        bot = self.raised(0.001, budget=100.0)
+        self.assertEqual((self.sizes(bot, self.PA), bot.selected[self.PA].up), ([50.0, 50.0], 1))
 
 
 class TestOrders(LiveCase):

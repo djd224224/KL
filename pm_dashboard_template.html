@@ -414,7 +414,8 @@ function flags(m) {
   const b = m.blocked || {}, out = [];
   for (const side of ["bid", "ask"]) if (b[side]) out.push(tag("warn", "no " + side + ": " + b[side]));
   if (m.reduce_only) out.push(tag("info", "closing only"));
-  if (num(m.times) > 1) out.push(tag("info", "overnight ×" + m.times));
+  if (num(m.up) > 1) out.push(tag("info", "size ×" + m.up + ": Kalshi's bot quotes it too, and this pays more"));
+  else if (num(m.times) > 1) out.push(tag("info", "overnight ×" + m.times));
   if ((m.half || []).length) out.push(tag("info", "half size: " + m.half.join(", ")));
   return out.join(" ");
 }

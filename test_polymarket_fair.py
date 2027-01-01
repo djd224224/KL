@@ -1237,7 +1237,26 @@ class TestOwnPrice(_Book):
             self.assertEqual(slug in self.book.own.rows, want, slug)
         mate, award = "enwc-usp-vp-nom-dem-2028-jonoss", "tac-osc-bestpic-2027-03-14-hamnet"
         pf.use_pairs({mate: pair("KXVPRESNOMD-28-JO", cat="Elections"), ANN: pair(cat="Entertainment"), BO: pair(cat="Elections")}, {})
-        self.assertEqual([pf._follows_twin(s) for s in (mate, ANN, BO, award)], [False, False, True, True])
+        self.assertEqual([pf._follows_twin(s) for s in (mate, ANN, BO, award)], [True, False, True, True])
+
+    def test_a_running_mate_whose_kalshi_book_is_no_price(self):
+        """Jack 2027-01-01: "Ok if no usable kalshi price, use polymarkets book, as long as there are the
+        same risk controls that kalshi says"."""
+        mate = "enwc-uspres-vp-nom-dem-2028-jonoss"
+        pf.use_pairs({mate: pair("KXPRESPARTY-2028-D", cat="Elections", bets=[], dark=[])}, {})
+        self.book.set_markets({mate: ""})
+        self.saw(mate, 0, 30)
+        self.kalshi_says(30, 0.38, 0.46)
+        f = self.book.get(mate, self.at(30))
+        self.assertEqual((f.source, round(f.p, 4), f.max_bid, f.min_ask), ("book", 0.415, 0.46, 0.38))      # inside Kalshi's bid and ask
+        self.book.vp_off_file = os.path.join(self.root, "vp_own_off.txt")
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.vp_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((self.book.get(mate, self.at(30)), self.book.why(mate, self.at(30))), (None, pf.WIDE))
+            os.remove(self.book.vp_off_file)
+            self.book.tick()
+            self.assertEqual(self.book.get(mate, self.at(30)).source, "book")
 
     def test_an_award_whose_kalshi_book_is_no_price(self):
         award = "tac-osc-bestpic-2099-03-14-hamnet"
