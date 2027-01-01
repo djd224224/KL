@@ -97,6 +97,17 @@ _KALSHI = (
 #   Polymarket's rules count any endorsement the national DSA announces by 31 May 2028, its first or
 #   not, so the market lives on after the convention: it stays out from then until a new day is written.
 BY_WORD = {"enwc-uspres-nom-dem-2028-dsa-dsaend": date(2027, 8, 1)}
+# One market, of no kind above, quoted on its own price on Jack's word, whatever polymarket_match
+# makes of its event: slug -> the day its answer is due (their names carry none that is). Out
+# ELECTION_LAST_DAYS before, as a vote.
+# - Whether the federal government shuts down by 2027-03-20 (Jack 2027-01-01: "Quote government
+#   shutdown at 50"): one market with a pool of its own, and no market on Kalshi that is the same.
+#   Congress and the President decide it, by votes, on a deadline: the stopgap signed 2026-12-12
+#   (H.R. 1520) funds the government through Friday 2027-03-19 (press and NACo, read 2027-01-01),
+#   and a lapse would begin on the 20th. Neither date in its name is that day, nor is the end the
+#   exchange gives it (2027-01-15, left from when it asked about 2026-12-31). A new stopgap moves
+#   the day: write it here.
+NAMED = {"gsc-usfedgvmt-by-2026-12-31-2027-03-20": date(2027, 3, 19)}
 # Never quoted, at any hour: one person settles it, when they choose (Jack 2027-01-01: "Don't quote
 # single person markets eg "newsom will announce a presidential run""). Who announces a run, who leaves
 # a job, the song a performer opens with. They keep their family, names and limits for what is held.
@@ -117,7 +128,7 @@ _ONE_WINNER = ("rdc-", "enwc-", "ewc-", "usgubewc-", "ussewc-", "usmayewc-", "ml
 
 def family(slug: str) -> str:
     """The family of a market of these kinds, or ''."""
-    return next((row[1] for row in _FAMILIES + _KALSHI if row[0].match(slug)), "")
+    return "other" if slug in NAMED else next((row[1] for row in _FAMILIES + _KALSHI if row[0].match(slug)), "")
 
 
 def as_kalshi(slug: str) -> Optional[Tuple[str, bool]]:
@@ -132,8 +143,8 @@ def asks_only(slug: str) -> bool:
 def day_of(slug: str) -> Optional[date]:
     """The day in a slug: '-2027-01-11', '-12-31-2027-', the end of the year in 'apdc-trumpadmin-2026-';
     the day written for it in BY_WORD."""
-    if slug in BY_WORD:
-        return BY_WORD[slug]
+    if slug in BY_WORD or slug in NAMED:
+        return BY_WORD.get(slug) or NAMED[slug]
     iso, us, year = _DATE_RE.search(slug), _US_DATE_RE.search(slug), _YEAR_RE.search(slug)
     try:
         if iso:
@@ -262,7 +273,7 @@ class OwnBook:
                 if today >= day.replace(day=min(day.day, HOMES_LAST_DAY)) else None
         if today >= day:
             return "its date is today or has passed"
-        if slug in BY_WORD:
+        if slug in BY_WORD or slug in NAMED:
             return "its answer is due this week" if (day - today).days <= ELECTION_LAST_DAYS else None
         if kind == "rotc":
             return "its score is read within a week" if (day - today).days <= FILM_LAST_DAYS else self._film_out(slug, now.timestamp())

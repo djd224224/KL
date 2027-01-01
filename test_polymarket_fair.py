@@ -426,6 +426,35 @@ class TestPairs(unittest.TestCase):
                            (boj, ""), (ANN, ""), ("cbbc-duke-unc", "")):
             self.assertEqual(pf.size_kind(slug), want, slug)
 
+    def test_which_markets_jack_sized_by_name(self):
+        """Jack 2027-01-01: "Raise other elections to 150 a side. Central banks to 100, season long
+        sports to 100." """
+        boj, gov, goals = "rdc-boj-2027-01-22-hike25", "usgubewc-ms-2027-11-02-dem", "aachc-nhl-plrgoals40-2027-04-10-artpan"
+        pf.use_pairs({ANN: pair(cat="Entertainment"), BO: pair("GOVPARTYMS-27-D", cat="Elections"), CY: pair(),
+                      boj: pair("KXCBDECISIONJAPAN-27JAN21-H25", cat="Economics")}, {})
+        for slug, want in ((BO, "election_other"), (boj, "central_bank"), ("rdc-ecb-2027-02-04-cut25", "central_bank"),
+                           (goals, "sports"), ("rdc-usfed-fomc-2027-01-27-cut50", ""), ("pvwc-usp-tx-2028-11-07-dem", ""),
+                           ("enwc-uspres-nom-dem-2028-gavnew", ""), (gov, ""), (ANN, ""), (CY, ""), (SKI, ""),
+                           ("cpic-uscpi-dec-yoy-2027-01-13-gt2pt5pct", ""), ("tac-oscars-2027-03-14-bestact-a", ""), ("cbbc-duke-unc", "")):
+            self.assertEqual(pf.size_name(slug), want, slug)
+        c = pm.Config.fair_test()
+        size = lambda slug: (c.levels_for(slug)[0][1], c.levels_own(slug)[0][1])
+        plain = c.levels[0][1]
+        self.assertEqual([size(s) for s in (BO, boj, goals)], [(150.0, 150.0), (100.0, 100.0), (100.0, 100.0)])
+        self.assertEqual([size(s) for s in ("pvwc-usp-tx-2028-11-07-dem", "rdc-usfed-fomc-2027-01-27-cut50", ANN)],
+                         [(100.0, plain), (100.0, plain), (plain, plain)])
+
+    def test_a_market_named_by_jack_goes_by_its_own_price_whatever_the_matching_found(self):
+        """Jack 2027-01-01: "Quote government shutdown at 50"."""
+        gov, = pf.po.NAMED
+        self.assertEqual((pf.covers(gov), pf.family(gov), pf._own(gov), pf.election(gov), pf.size_kind(gov), pf.size_name(gov)),
+                         ("book", "other", "other", False, "", ""))
+        pf.use_pairs({}, {gov: "Government shutdown"})          # Kalshi's event found, and no market of it that is the same
+        self.assertEqual((pf.covers(gov), pf._ruled(gov), pf.twin_of(gov)), ("book", True, None))
+        c = pm.Config.fair_test()
+        self.assertEqual((c.levels_for(gov), c.levels_own(gov)), (c.levels, c.levels))
+        self.assertEqual(c.levels[0][1], 50.0)
+
     def test_a_rule_written_by_hand_wins(self):
         dem = "pvwc-usp-tx-2028-11-07-dem"
         pf.use_pairs({dem: pair("KXOTHER-28-D"), SKI: pair("KXVAILSNOW-27-1")}, {})
