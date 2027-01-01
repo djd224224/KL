@@ -4,6 +4,11 @@
 study). The rule it applies is PREREGISTRATION_TOX_AB.md, written before the
 switch-on.
 
+ENDED 2027-01-01 (Jack: "End the toxic fill pause AB and Book-move halving AB
+test and turn both on 100%"), before either read day: no verdict. Every unit is
+treated since, with no controls, so nothing after ENDED can be scored: a score
+stops there, and the review and the digest show neither test any more.
+
 Two tests, each unit drawn on its own (a hash), the bot's lines in
 tox_ab_<UTC date>.jsonl:
 
@@ -39,6 +44,7 @@ primary, 30 min secondary. Verdicts, per test:
   GO            the 4 h effect > 0, its CI's lower end > 0, and 30 min >= 0
   NO-GO         the 4 h effect <= 0
   INCONCLUSIVE  otherwise (Jack's call: run on, or drop it)
+  ENDED         scored through the day Jack ended both (ENDED): no verdict
 
 Also read: without the top TOP_EVENTS events each way, the held units apart,
 the contracts filled (treated / control), the 30 minutes after a pause, the
@@ -71,6 +77,7 @@ except Exception:                                  # pragma: no cover
 
 DEFAULT_DIR = r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm"
 START = date(2026, 12, 15)          # built that day: nothing before it
+ENDED = date(2027, 1, 1)            # the last UTC day with a coin flip (both on for every unit since)
 TESTS = ("pause", "halve")
 TREAT = {"pause": "pause", "halve": "halve"}
 LABEL = {"pause": "Toxic-fill pause A/B", "halve": "Book-move halving A/B"}
@@ -600,7 +607,9 @@ WHAT = {"STOP": "a stop line is crossed: switching the test off is Jack's call "
         "RUNNING": "keep it running",
         "GO": "treating pays: treating every unit (IMM_TOX_{T}=on) is Jack's call",
         "NO-GO": "treating does not pay: off is Jack's call (tox_{t}_off.txt)",
-        "INCONCLUSIVE": "no clear answer: run on, or drop it (Jack's call)"}
+        "INCONCLUSIVE": "no clear answer: run on, or drop it (Jack's call)",
+        "ENDED": "Jack ended it 2027-01-01, before its read day; every unit is treated since "
+                 "(off: tox_{t}_off.txt), so this is the last score and it is not a verdict"}
 
 
 def score(test: str, aggs_by_day: dict, until: date) -> dict:
@@ -654,15 +663,17 @@ def score(test: str, aggs_by_day: dict, until: date) -> dict:
                treated_draws=sum(a["treated_draws"] for a in aggs),
                draws=sum(a["draws"] for a in aggs),
                frac=next((a["frac"] for a in aggs if a["frac"] is not None), None))
-    ctx["verdict"] = verdict_of(test, eff, ci, short, ratio_ci, n)
+    ctx["verdict"] = "ENDED" if until >= ENDED else verdict_of(test, eff, ci, short, ratio_ci, n)
     return ctx
 
 
 def build(d: str, since: date = START, until: date = None, now_ts: float = None) -> dict:
     """Both tests scored from the logs in `d`, UTC days since..until
-    (until defaults to yesterday): {"pause": score, "halve": score}."""
+    (until defaults to yesterday, and never runs past ENDED):
+    {"pause": score, "halve": score}."""
     if until is None:
         until = datetime.now(timezone.utc).date() - timedelta(days=1)
+    until = min(until, ENDED)
     have = [x for x in sink_days(d) if since <= x <= until]
     if not have:
         return {t: score(t, {}, until) for t in TESTS}
@@ -702,8 +713,9 @@ def record_of(s: dict) -> str:
 
 def review_rows(d: str, day: date) -> list:
     """Evidence section 1c rows (imm_review.sec_tests) for the tests with a
-    unit, scored through `day`; [] with no tox_ab file at all."""
-    if not sink_days(d):
+    unit, scored through `day`; [] with no tox_ab file at all, and from the day
+    both ended (ENDED): a rule that runs on every unit is no running test."""
+    if day >= ENDED or not sink_days(d):
         return []
     sc = build(d, START, day)
     rows = []

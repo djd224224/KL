@@ -70,7 +70,7 @@ Every row carries `run_id` and `config_hash`.
 | `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16); `series` reads A+B when one person's bids in two series count together (2026-12-22) |
 | `comp_hedge_*.jsonl` | per lock job and its orders | the complement hedge's locks (2026-10-29) |
 | `ws_ogroup_*.jsonl` | per order-group create, fill, trigger, delete | Kalshi's own cancel-on-fill groups, by event (or series) x side: what tripped and when (2026-12-12) |
-| `tox_ab_*.jsonl` | per unit opened, extended, closed; one row a start | the two toxic-fill A/Bs: which arm each fill or book move drew, and what the treated arm gave up (2026-12-15) |
+| `tox_ab_*.jsonl` | per unit opened, extended, closed; one row a start | the toxic-fill pause and halving: each fill or book move they acted on, and what it gave up (two A/Bs 2026-12-15 to 2027-01-01, with an arm; every unit since) |
 | `natflow_*.jsonl` | per national-flow fire | a big YES sale on a national nominee market, and the state bids it held (2026-12-15) |
 | `exchange_pauses_*.jsonl` | per exchange pause episode | when the exchange paused trading, and for how long (2026-10-29) |
 | `bait_stops_*.jsonl` | per bait-fingerprint stop | the bait-fingerprint stop's firings (2026-11-06) |
@@ -474,7 +474,8 @@ market's mark from that cycle; 5c or more against the fill is a pick-off.
   market's estimated reward: what the halt gives up). From 2026-12-17 ONE
   pick-off whose cash cost reached TOXIC_PICKOFF_USD halts it at once: that
   row adds `rule: "cash"`, `cash_usd` and `count` (not in the toxic-pause
-  A/B's families while that A/B runs; `IMM_TOXIC_PICKOFF_USD=0` off).
+  A/B's families while that A/B ran, to 2027-01-01; `IMM_TOXIC_PICKOFF_USD=0`
+  off).
 - `event_halt`: pick-offs on 2+ markets of one event inside 60 min halt the
   whole event for 30 min: `markets_picked`, `pickoffs`, `window_secs`,
   `markets_halted`, `est_per_day` (the event's selected markets). The monthly
@@ -965,6 +966,10 @@ series key: `IMM_ORDER_GROUP_SERIES=off`.
 
 ### tox_ab (2026-12-15)
 
+ON FOR EVERY UNIT SINCE 2027-01-01 (Jack: "End the toxic fill pause AB and
+Book-move halving AB test and turn both on 100%"): `mode` is `on`, `u` null,
+`arm` always `pause` / `halve`, and no control exists to compare with.
+
 Written by the two toxic-fill A/Bs (c66681d; the rule and its stop lines are
 PREREGISTRATION_TOX_AB.md, written before either arm had a number). `ab` is
 `pause` (after a fill, pull that side for a window) or `halve` (halve a side
@@ -973,8 +978,8 @@ tests' settings (`pause`, `halve`, `frac`, `pause_windows`). A unit is one
 fill (pause) or one book move (halve); a coin flip on its key and the test's
 salt puts it in an arm (`u` in [0, 1), treated when under `frac`). `ev`:
 
-- `open`: `ticker`, `event`, `series`, `family`, `side`, `arm` (`treated` /
-  `control`), `hkey` (the unit's key), `u`, `salt`, `frac`, `mode`, `held`,
+- `open`: `ticker`, `event`, `series`, `family`, `side`, `arm` (`pause` or
+  `halve` / `control`), `hkey` (the unit's key), `u`, `salt`, `frac`, `mode`, `held`,
   `est_day` and `pool_day` (the market's modelled reward and pool a day);
   pause adds `fill_ts`, `trade_id`, `px`, `count`, `window_at`, `until`;
   halve adds `mid`, `prev_mid`, `drift`, `quoting`;
@@ -985,7 +990,8 @@ salt puts it in an arm (`u` in [0, 1), treated when under `frac`). `ev`:
 
 A control unit logs the same rows and changes nothing, so the arms compare
 on fills the day's sinks already hold. Read by the review's running-tests
-block. Back out, either test, no restart: `tox_pause_off.txt` /
+block to 2026-12-31, by `imm_tox_ab_report.py` through 2027-01-01 (the last
+day with a coin flip). Back out, either rule, no restart: `tox_pause_off.txt` /
 `tox_halve_off.txt` in the status folder.
 
 ### natflow (2026-12-15)
