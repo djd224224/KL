@@ -61,7 +61,7 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 
 # Import AFTER the env fixup so the module-level cred constants pick them up.
 from crypto_touch_mm import (CT, MARKETS, STATUS_DIR, Alerter, _cache_path,  # noqa: E402
-                             build_client, event_ticker_for, log)
+                             build_bot_client, event_ticker_for, log)
 import crypto_caps  # noqa: E402
 
 STALE_AFTER_MINUTES = 30
@@ -2140,7 +2140,7 @@ def build_digest(now_utc: datetime):
     deltas and drivers. Open positions are valued on day_basis's prices and
     on the other ones too (MARK_BASIS, Jack 2026-12-06)."""
     today_ct = now_utc.astimezone(CT).date()
-    client = build_client()
+    client = build_bot_client()     # the account the crypto bots trade on
     pnl_hist = load_pnl_history()
     basis = day_basis(pnl_hist, today_ct)
     alt_b = other_basis(basis)

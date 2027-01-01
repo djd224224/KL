@@ -258,6 +258,7 @@ class WeeklyTouchMarketMaker(mm.MonthlyTouchMarketMaker):
     program_size_mult = 1.0
     program_top_rung = False                # nor its top rung (2026-12-02)
     program_side = 0                        # nor the fixed 200 (2027-01-01)
+    program_event_risk = 0.0                # nor the reward-time $ limit
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  pinned_event: Optional[str] = None):
@@ -525,7 +526,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"test alert to {mm.ALERT_RECIPIENTS}: {'sent' if ok else 'FAILED'}")
         return 0 if ok else 1
 
-    client = mm.build_client()
+    client = mm.build_bot_client()
 
     if args.discover:
         print(discover_report(client))
