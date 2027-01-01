@@ -3019,6 +3019,47 @@ class TestTheFloorTheSameHourAndThe90DayBar(unittest.TestCase):
             self.assertEqual(dash.payout_floor_now(now), {"usd": 1.0, "from": None, "text": ""})
         self.assertIn("payout floor not read (OSError: disk)", said.call_args[0][0])
 
+    def test_a_market_held_at_the_entry_bar_says_which_bar(self):
+        # Jack 2027-01-01: "why payout floor still? I thought that ended"
+        import payout_floor as pf
+        d = tempfile.mkdtemp(prefix="imm_floor_test_")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(setattr, dash, "STATUS_DIR", dash.STATUS_DIR)
+        keep = (pf._sw, pf._seen, pf.error)
+        self.addCleanup(lambda: [setattr(pf, k, v) for k, v in zip(("_sw", "_seen", "error"), keep)])
+        dash.STATUS_DIR = d
+        with open(os.path.join(d, pf.FILE), "w", encoding="utf-8") as f:
+            json.dump({"effective_at": "2027-01-01T05:00:00Z", "new_bar_per_day": 0.1}, f)
+
+        def row(t, half, bar, q, ts="2027-01-01T19:53:59+00:00", dec="payout_floor"):
+            r = {"ticker": t, "series": "KXA", "decision": dec, "ts": ts, "floor_bar": bar, "qdays": q,
+                 "est_dollars_per_day": 0.05}
+            return dict(r, payout_bar_half=half) if half else r
+        rows = [row("KXA-1", "new", 0.64, 6.38), row("KXA-2", "new", 0.64, 6.38), row("KXA-3", "new", 0.03, 0.15),
+                row("KXA-4", "today", 1.1, 6.38), row("KXA-5", None, 1.1, 2.0),
+                row("KXA-6", "new", 0.64, 6.38, dec="selected")]
+        day, old = "below our $0.10 a day bar", "below our old $1.10 a period bar (test half, to Jan 15)"
+        self.assertEqual(dash.entry_bar_labels(rows),
+                         {"KXA-1": day, "KXA-2": day, "KXA-3": day, "KXA-4": old,
+                          "KXA-5": "below Kalshi's $1 payout minimum"})
+        # past the test both halves face the day bar
+        self.assertEqual(dash.entry_bar_labels([row("KXA-4", "today", 0.64, 6.38, "2027-01-15T06:00:00+00:00")]),
+                         {"KXA-4": day})
+
+        class B:
+            snapshot = rows
+            fam = staticmethod(lambda s: ("Fam", "g"))
+        self.assertEqual(dash.Builder._decision_mix(B()),
+                         {"Fam": {day: [3, 0.15], old: [1, 0.05], "selected": [1, 0.05],
+                                  "below Kalshi's $1 payout minimum": [1, 0.05]}})
+
+    def test_the_not_quoted_table_leaves_out_what_was_chosen_to_quote(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(dash.__file__)),
+                               "imm_dashboard_template.html"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('if (d === "selected") { nSel += dm[f][d][0]; continue; }', src)
+        self.assertIn(" others were chosen to quote", src)
+
     class Book:
         """What same_time reads of the builder: the clock, the snapshots' reach and the curve."""
         def __init__(self, now, first_snap, hole=None):
