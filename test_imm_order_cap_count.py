@@ -10,9 +10,8 @@ import unittest
 from unittest import mock
 
 import incentive_mm as imm
-from incentive_mm import IncentiveMarketMaker, Quote
-
 imm_test_sandbox.install(imm)
+from incentive_mm import IncentiveMarketMaker, Quote  # noqa: E402
 
 
 class TestOrderCapCount(unittest.TestCase):
