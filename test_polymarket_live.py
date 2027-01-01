@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import polymarket_imm as pm
@@ -420,6 +420,61 @@ class TestOrders(LiveCase):
         self.assertNotIn("old", again.my_ids)
         again.cancel_stale_from_journal()
         self.assertEqual(self.x.open, {})
+
+
+class TestProgramEnds(LiveCase):
+    def ends(self, bot, slug, at):
+        """The program behind this market ends then, in the feed and in the quotes that rest."""
+        for r in self.x.rows:
+            if r["marketSlug"] == slug:
+                r["timePeriods"][0]["end"] = at.isoformat()
+        if slug in bot.selected:
+            bot.selected[slug].cand.slices[0].end = at
+
+    def test_its_quotes_go_at_once_and_the_programs_are_read_again(self):
+        bot = self.bot([DEM, REP])
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
+        self.ends(bot, DEM, datetime.now(timezone.utc) + timedelta(hours=1))
+        bot.cycle()
+        self.assertEqual(self.sides(bot, DEM), {"bid", "ask"})
+        self.ends(bot, DEM, datetime.now(timezone.utc))
+        reads = mock.Mock(side_effect=self.x.incentives)
+        with mock.patch.object(self.x, "incentives", reads):
+            paid = bot.slug_accrued[DEM]
+            bot.cycle()
+            self.assertEqual((self.sides(bot, DEM), self.sides(bot, REP), list(bot.selected)), (set(), {"bid", "ask"}, [REP]))
+            self.assertEqual(bot.slug_accrued[DEM], paid)
+            bot.cycle()
+            bot._refresher.join(10)
+            bot.cycle()
+            self.assertEqual((reads.call_count, list(bot.selected)), (1, [REP]))         # the feed still lists it: it stays out
+
+            for r in self.x.rows:                                                        # listed again
+                r["timePeriods"][0].pop("end", None)
+            bot._programs_ts = bot.universe_ts = 0.0
+            bot.cycle()
+            bot._refresher.join(10)
+            bot.cycle()
+            self.assertEqual(set(bot.selected), {DEM, REP})
+
+    def test_one_of_two_programs(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        sl = bot.selected[DEM].cand.slices
+        sl.append(pm.Slice(**{**vars(sl[0]), "program_id": "p2", "end": datetime.now(timezone.utc)}))
+        bot.cycle()
+        self.assertEqual(([s.program_id for s in bot.selected[DEM].cand.slices], self.sides(bot, DEM)), ([sl[0].program_id], {"bid", "ask"}))
+
+    def test_a_restart_keeps_the_end(self):
+        bot = self.bot([DEM])
+        bot.cycle()
+        end = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.ends(bot, DEM, end)
+        row = bot._resume_row()
+        pm.pf.write_json(os.path.join(bot.dir, "resume.json"), row)
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+        self.assertEqual((again._resume(), again.selected[DEM].cand.slices[0].end), (True, end))
 
 
 class TestRestart(LiveCase):

@@ -89,6 +89,8 @@ Source: docs.polymarket.us/incentives/liquidity.md and polymarket.us/rewards.
 - Both sides must reach the target, and each side's size-adjusted price (where its walk lands) must be within maxSpread of the two prices' midpoint.
 - Otherwise nobody is paid for that second.
 
+**A daily program's end.** A program paid by the day carries an `end`, and the reward list can show it for a while after. From that moment the bot takes its orders out of the market (unless another program pays there) and reads the list again at once; before 2026-12-31 it stayed until the next half-hourly read.
+
 **Pools.** `rewardPool` is per time period and **shared across the program's markets for an event**.
 - The bot splits it evenly over the event's markets in the program. By default it groups an event by the slug through its date (`event_key`); the fair test groups by the market's `question` text (`pool_key`), which is what October's payouts followed: markets sharing one question across deadlines shared one pool (3-37% of the split assumed), single-date questions paid 75-100% of it.
 - That ski resort-dates each have a pool of their own is **inferred from the same rule, not yet paid out**.

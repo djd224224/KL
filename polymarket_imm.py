@@ -675,6 +675,7 @@ class Slice:
     df: float
     max_spread: Optional[int]     # pips
     stop: Optional[datetime]      # stop quoting at (period end / standdown)
+    end: Optional[datetime] = None        # a daily program's last moment: it pays nothing after it
 
 
 @dataclass
@@ -733,7 +734,11 @@ def build_universe(programs: List[dict], cfg: Config, now: datetime,
     for slug, cat, ev_start, pid, period, tp, (_, w_end, w_len) in entries:
         n = group_n[(pid, period, group(slug))]
         pool = float(tp.get("rewardPool") or 0.0)
-        stop = None if period in ("daily_event", "daily") else w_end
+        daily = period in ("daily_event", "daily")
+        stop = None if daily else w_end
+        end = parse_ts(tp.get("end")) if daily else None
+        if end is not None and now >= end:       # the feed lists it a while longer
+            continue
         if ev_start and period in ("early", "day_of"):
             stop = min(stop, ev_start - timedelta(minutes=cfg.standdown_min))
         if stop is not None and now >= stop:
@@ -744,7 +749,7 @@ def build_universe(programs: List[dict], cfg: Config, now: datetime,
             c = cands[slug] = Candidate(slug, group(slug), cat, ev_start)
         c.slices.append(Slice(pid, period, pool, n, pool / w_len / n,
                               float(tp.get("targetSize") or 0), float(tp.get("discountFactor") or 0.5),
-                              to_pips(ms) if ms is not None else None, stop))
+                              to_pips(ms) if ms is not None else None, stop, end))
     return cands
 
 
@@ -1320,7 +1325,7 @@ class PolymarketIMM:
             picks = {}
             for p in row["picks"]:
                 c = p["cand"]
-                slices = [Slice(**{**x, "stop": parse_ts(x["stop"])}) for x in c["slices"]]
+                slices = [Slice(**{**x, "stop": parse_ts(x["stop"]), "end": parse_ts(x.get("end"))}) for x in c["slices"]]
                 cand = Candidate(**{**c, "event_start": parse_ts(c["event_start"]), "slices": slices})
                 picks[cand.slug] = Selected(**{**p, "cand": cand, "info": MarketInfo(**p["info"])})
             cooldown = {(slug, side): until for slug, side, until in row["cooldown"]}
@@ -1712,6 +1717,22 @@ class PolymarketIMM:
                 self.universe_ts = time.time() - self.cfg.universe_s + 60
         self._refresher = threading.Thread(target=work, name="pmimm-refresh", daemon=True)
         self._refresher.start()
+
+    def drop_ended(self, now_dt: datetime) -> None:
+        """Out of what stopped paying: most daily programs ended together on 2026-12-31 at 7 PM ET,
+        the other makers left, and we stayed until the next half-hourly read. The programs are
+        read at once now, for one that was listed again."""
+        gone = 0
+        for slug, sel in list(self.selected.items()):
+            left = [s for s in sel.cand.slices if s.end is None or now_dt < s.end]
+            if len(left) < len(sel.cand.slices):
+                gone, sel.cand.slices = gone + 1, left
+                if not left:
+                    self.cancel_market(slug, "its reward program ended")
+                    del self.selected[slug]
+        if gone:
+            log(f"reward programs ended in {gone} of our markets: reading the programs again")
+            self._programs_ts = self.universe_ts = 0.0
 
     def budget_dollars(self, night: int = 1) -> float:
         if not self.live or self.booked:         # resting orders use no cash up: trim() watches what is left
@@ -2536,6 +2557,7 @@ class PolymarketIMM:
             if stop is not None and now_dt >= stop:
                 self.cancel_market(slug, "period over / standdown")
                 del self.selected[slug]
+        self.drop_ended(now_dt)
         for slug, md in self.read_books(list(self.selected)):
             if md is None:
                 self.unread[slug] = self.unread.get(slug, 0) + 1

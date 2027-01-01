@@ -151,6 +151,14 @@ class TestUniverse(unittest.TestCase):
         self.assertAlmostEqual(u["y-2026-12-31"].rate_s * 86400, 100.0)
         self.assertEqual(u["x-2026-12-31-a"].slices[0].group_n, 2)
 
+    def test_a_daily_program_pays_nothing_after_its_end(self):
+        end = lambda h: (self.NOW + timedelta(hours=h)).isoformat()
+        progs = [self.prog("x-2026-12-31-a", end=end(-0.01)), self.prog("x-2026-12-31-b", end=end(1)), self.prog("y-2026-12-31", period="daily")]
+        u = pm.build_universe(progs, cfg(), self.NOW)
+        self.assertEqual({s: c.slices[0].end for s, c in u.items()},
+                         {"x-2026-12-31-b": self.NOW + timedelta(hours=1), "y-2026-12-31": None})
+        self.assertIsNone(u["x-2026-12-31-b"].stop)                  # its last hours are ranked as a whole day
+
     GAME_DAY = ("early", "day_of", "daily_event", "daily")
 
     def test_defaults_are_daily_pools_only(self):
