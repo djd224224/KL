@@ -112,6 +112,18 @@ class TestCapReport(_Fleets):
         self.assertIn("position cap on the 80 strike: 300 short of 300", text)
         self.assertIn("1 HIT", cc.summary_text(rep))
 
+    def test_a_market_at_the_fixed_program_size_may_hold_that_many(self):
+        # crypto_touch_mm.market_cap: 200 on a yearly market whose program is live
+        note = lambda s: s + " [program size 400]"
+        for pos, hits in ((-300, 0), (-400, 1)):
+            with self.subTest(pos=pos):
+                self.status("monthly", "SOL-MIN")
+                t = ts(1)
+                self.log("monthly", "sol-min-2026-11-01.log",
+                         [monthly_head(t, net=pos), note(monthly_strike(t, pos))])
+                rep = self.report()
+                self.assertEqual(len([h for h in rep["hits"] if h["kind"] == "position"]), hits)
+
     def test_weekly_event_risk_cap_comes_from_the_log_line(self):
         self.status("weekly", "SOL")
         t = ts(2)

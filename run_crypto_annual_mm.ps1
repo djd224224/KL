@@ -74,6 +74,13 @@ $env:CRYPTO_RISK_COIN_10 = "500"
 $env:CRYPTO_RISK_ALL_10 = "1200"
 $env:CRYPTO_RISK_ALL_20 = "2000"
 $RiskEnv = "set CRYPTO_RISK_GATE=$RiskGate&& set CRYPTO_RISK_COIN_10=500&& set CRYPTO_RISK_ALL_10=1200&& set CRYPTO_RISK_ALL_20=2000&& "
+# One 200-lot a side, at the ladder's top price, on a market while its reward program is live
+# (crypto_annual_mm PROGRAM_SIDE_CONTRACTS, Jack 2027-01-01: "200 on crypto"); the normal 3 x 3
+# with no program. No loss limit moves with it: the $180 an event and direction, the skew,
+# reduce-only and the risk gate above cut it wherever they bind. "0" = off at the next restart.
+$ProgramSide = "200"
+$env:CAY_PROGRAM_SIDE_CONTRACTS = $ProgramSide
+$ProgramEnv = "set CAY_PROGRAM_SIDE_CONTRACTS=$ProgramSide&& "
 # Task Scheduler sessions can lack APPDATA, which hides pip --user installs.
 # Set PYTHONPATH inside the cmd line below — env set here has not reliably
 # reached python under the task context.
@@ -112,8 +119,8 @@ while ($true) {
     Add-LogLine $log "$(Get-Date -Format u) launcher: starting annual $Asset live"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE"
-    $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}set CAY_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_annual_mm.py`" --asset $Asset --live >> `"$log`" 2>&1" $Repo
+    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE CAY_PROGRAM_SIDE_CONTRACTS=$env:CAY_PROGRAM_SIDE_CONTRACTS"
+    $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}${ProgramEnv}set CAY_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_annual_mm.py`" --asset $Asset --live >> `"$log`" 2>&1" $Repo
     if ($null -eq $code) {
         Write-GuardLog "task ended ($GuardParentDesc gone); exiting, bot left running for the next task run to adopt"
         exit 0

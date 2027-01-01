@@ -24055,23 +24055,24 @@ class TestTreasuryYieldSeriesEnrolled(unittest.TestCase):
                              close=self._et(31, 15, 30)),
                 "2026-08-31 07:30", s)
 
-    def test_x1_5_family_size(self):
+    def test_x3_family_size(self):
         """Jack 2026-09-27: "1.5x multiplier on KXUST and daily RAIN since
-        it's consistently performed well" -- all ten tenors on the size_mult
+        it's consistently performed well", doubled by Jack 2027-01-01 ("2x the
+        base price of power, oil, treasury") -- all ten tenors on the size_mult
         wire, so the rung, both caps and the floor projection's day ladder
         scale together, and the guards stay as they were."""
-        self.assertEqual(imm.RATES_SIZE_MULT, 1.5)
-        for s in self.TENORS:
+        self.assertEqual(imm.RATES_SIZE_MULT, 3.0)
+        for s in self.TENORS + ("KX10YRDIRHM", "KX2YRDIRLM"):
             ov = imm.SERIES_OVERRIDES[s]
-            self.assertEqual(ov.size_mult, 1.5, s)
-            self.assertEqual(imm.applied_mention_mult(s), 1.5, s)
+            self.assertEqual(ov.size_mult, 3.0, s)
+            self.assertEqual(imm.applied_mention_mult(s), 3.0, s)
             self.assertEqual(imm.series_max_position(s),
-                             1.5 * imm.MAX_POSITION_CONTRACTS, s)
+                             3.0 * imm.MAX_POSITION_CONTRACTS, s)
             self.assertEqual(imm.event_cap_contracts(f"{s}-26SEP30"),
-                             1.5 * imm.MAX_EVENT_CONTRACTS, s)
+                             3.0 * imm.MAX_EVENT_CONTRACTS, s)
             base = imm.series_levels(s)
             self.assertEqual(imm.base_scaled_levels(s),
-                             [(t, max(1, int(z * 1.5 + 0.5))) for t, z in base], s)
+                             [(t, max(1, int(z * 3.0 + 0.5))) for t, z in base], s)
             self.assertTrue(imm.series_safe_join(s), s)
             self.assertEqual(ov.event_day_cutoff_et, (7, 30), s)
         # nothing outside the enrolled Treasury families rides the prefix
@@ -24079,7 +24080,7 @@ class TestTreasuryYieldSeriesEnrolled(unittest.TestCase):
         # the test series stay out)
         for s in ("KXUSTFOO", "KX10YRRATE15M", "KX2YTEST"):
             self.assertEqual(imm.applied_mention_mult(s), 1.0, s)
-        self.assertEqual(imm.applied_mention_mult("KXUST2AW"), 1.5)
+        self.assertEqual(imm.applied_mention_mult("KXUST2AW"), 3.0)
 
     def test_no_prefix_bleed_onto_unenrolled_ust_shapes(self):
         # exact-series matching: an unenrolled shape must not ride in on the
@@ -48832,6 +48833,7 @@ class TestPowerAndHurricaneFairs(unittest.TestCase):
         self.assertFalse(imm.hurricane_fair_series("KXHURCROSSMEX"))
         for k in ("SHELL_PAD_ANY_TOUCH", "POWER_FAIR_ENABLE", "POWER_FAIR_TOL_CENTS",
                   "POWER_FAIR_TTL_MIN", "POWER_FAIR_CAP", "POWER_FAIR_MAX_POSITION",
+                  "POWER_FAIR_SIZE_MULT",
                   "POWER_FAIR_STOP_DAYS", "POWER_FAIR_PJM_STOP_DAYS", "HURRICANE_FAIR_ENABLE",
                   "HURRICANE_FAIR_LEAD"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
@@ -48848,7 +48850,11 @@ class TestPowerAndHurricaneFairs(unittest.TestCase):
             self.assertEqual(IncentiveMarketMaker.admission_paths(t), [path], s)
             self.assertTrue(IncentiveMarketMaker._allowed(t), s)
             self.assertFalse(imm.fair_lead_series(s), s)
-            self.assertEqual(imm.SERIES_OVERRIDES[s].max_position, 150, s)
+            # x2, caps with it (Jack 2027-01-01 "2x the base price of power, oil, treasury")
+            self.assertEqual((imm.SERIES_OVERRIDES[s].max_position, imm.applied_mention_mult(s)),
+                             (None, 2.0), s)
+            self.assertEqual(imm.base_scaled_levels(s), [(t_, n * 2) for t_, n in imm.LEVELS], s)
+            self.assertEqual(imm.series_max_position(s), 2 * imm.default_max_position(), s)
             with mock.patch.object(imm, "POWER_FAIR_ENABLE", False):
                 self.assertFalse(IncentiveMarketMaker._allowed(t), s)
         # the weekly twins have no fair of ours
@@ -48864,6 +48870,20 @@ class TestPowerAndHurricaneFairs(unittest.TestCase):
         m = self.bot.state.selected[self.P]
         self.assertEqual((m.cutoff, imm.cutoff_src_kind(m.cutoff_src)),
                          (datetime(2068, 12, 29, 5, tzinfo=timezone.utc), "close"))
+
+    def test_the_near_yearlies_rest_a_flat_200(self):
+        # Jack 2027-01-01: "200 on crypto" (the fleets' own 200 is in their modules)
+        self.assertEqual(imm.NEAR_YEARLY_CT, 200)
+        self.assertIn("NEAR_YEARLY_CT", imm._CONFIG_CODE_KNOBS)
+        for s in ("KXNEARMAXY", "KXNEARMINY"):
+            ov = imm.SERIES_OVERRIDES[s]
+            self.assertEqual((ov.min_est_per_day, ov.price_min_cents, ov.price_max_cents),
+                             (None, None, None), s)            # its size alone
+            for h in range(0, 24 * 7, 5):                       # every hour, Saturday night too
+                at = datetime(2027, 1, 2, tzinfo=timezone.utc) + timedelta(hours=h)
+                self.assertEqual(imm.hour_scaled_levels(s, at), [(0, 200)], (s, at))
+                self.assertEqual(imm.series_max_position(s, at), 200, (s, at))
+        self.assertNotIn("KXNEARD", imm.NEAR_YEARLY_SERIES)
 
     def test_hurricanes_stop_with_the_far_out_rule(self):
         # KXHURRLANDNC-01AUG68-30SEP68 reads Aug 1 off its ticker, and Kalshi's expiration
@@ -49039,7 +49059,12 @@ class TestHitFamily(unittest.TestCase):
             ov = imm.SERIES_OVERRIDES[s_]
             self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.cutoff_from_close_min),
                              (1, 99, 60), s_)
+            # x2 on the monthlies alone (Jack 2027-01-01), kept through the gate's own refresh
+            self.assertEqual((ov.size_mult, imm.applied_mention_mult(s_)), (2.0, 2.0), s_)
+            self.assertTrue(imm.hit_admit(s_, t), s_)
+            self.assertEqual(imm.SERIES_OVERRIDES[s_].size_mult, 2.0, s_)
         self.assertIn("HIT_MONTHLY", imm._CONFIG_CODE_KNOBS)
+        self.assertIn("HIT_MONTHLY_SIZE_MULT", imm._CONFIG_CODE_KNOBS)
         for s_ in ("KXNATGASHIGHM", "KXNATGASLOWM", "KXWTIHIGHY", "KXBRENTD", "KXWTIMAXM"):
             self.assertFalse(imm.hit_series(s_), s_)
             self.assertFalse(A(f"{s_}-31JAN68-T86"), s_)
