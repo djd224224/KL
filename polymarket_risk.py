@@ -178,7 +178,7 @@ class RiskBook:
         ev = pf.event_of(slug)
         run = [r for r in self.runs.get((ev, side), []) if now - r[0] <= PASS_S] + [(now, qty)]
         self.runs[(ev, side)] = run
-        if pf.family(slug) in PAUSE_FAMILIES or pf.covers(slug) == "book":
+        if pf.family(slug) in PAUSE_FAMILIES or pf.covers(slug) in ("book", "yield"):
             self.hold(slug, now + PAUSE_S, "filled within the hour", side)
         if not ((swept and qty >= 1) or sum(q for _, q in run) >= CLUSTER_QTY):
             return

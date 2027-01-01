@@ -1236,6 +1236,8 @@ class PolymarketIMM:
             deeper_off_file=os.path.join(cfg.status_root, cfg.name, "weather_deeper_off.txt"),
             wide_off_file=os.path.join(cfg.status_root, cfg.name, "weather_wide_off.txt"),
             crypto_off_file=os.path.join(cfg.status_root, cfg.name, "crypto_off.txt"),
+            yields_off_file=os.path.join(cfg.status_root, cfg.name, "treasury_off.txt"),
+            homes_off_file=os.path.join(cfg.status_root, cfg.name, "zillow_off.txt"),
             book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
             kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt"),
             awards_off_file=os.path.join(cfg.status_root, cfg.name, "awards_own_off.txt"),
@@ -1613,10 +1615,11 @@ class PolymarketIMM:
                  ) -> Tuple[List[Quote], float, ShareEst]:
         """Quotes we'd rest (at the time `at`, at `times` the day's size), our expected $/s, and
         the share estimate. A `ranking` goes by the last fair where it is missing for the moment.
-        On Polymarket's own price a market rests the plain size, day and night. `settled` = as if
-        that price were already where the book stands. `buffer` = the $ all buffers here may cost;
-        `rests` = by side what rests of them now, and whether it stays for a while yet: where it is
-        enough, the side is quoted as long as it stays, for its money is spent either way."""
+        On Polymarket's own price, and on a Treasury yield, a market rests the plain size, day and
+        night. `settled` = as if its own price were already where the book stands. `buffer` = the $ all
+        buffers here may cost; `rests` = by side what rests of them now, and whether it stays for a
+        while yet: where it is enough, the side is quoted as long as it stays, for its money is spent
+        either way."""
         bids, offers = self.others(cand.slug, md)
         main = max(cand.slices, key=lambda s: s.rate_s)
         pos = self.ledger.get(cand.slug, Position()).pos
@@ -1624,9 +1627,9 @@ class PolymarketIMM:
         short: List[Tuple[List[Quote], float]] = []
         if self.cfg.fair_gate:
             fair = self.fairs.lately(cand.slug, young=True) if ranking else self.fairs.get(cand.slug)
-            if fair and fair.source == "book":
+            if fair and fair.source in ("book", "yield"):
                 levels, times = self.cfg.levels, 1
-                if settled and bids and offers:
+                if settled and fair.source == "book" and bids and offers:
                     fair = replace(fair, p=book_mark(bids, offers) / PIPS)
         quotes = build_quotes(bids, offers, info.tick, info.min_qty, levels,
                               main.target, pos, self.cfg, self._halted_sides(cand.slug, at),

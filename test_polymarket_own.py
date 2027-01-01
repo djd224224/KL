@@ -11,6 +11,7 @@ from unittest import mock
 import polymarket_own as po
 
 HORMUZ, SUEZ = "stsc-hormuz-week-2027-01-10-gte20lt40", "stsc-suez-highavg-2027-01-31-gt45"
+HOME = "hpizlw-miamizhvi-dec-2027-01-16-gt475k"
 BOC, FED27, NEXT = "rdc-boc-2027-03-03-cut25", "rvcus-fedfnds-ondt-2027-06-30-gt3pt5", "cbpac-cut-boj-2027-06-30"
 GOV, VP = "enwc-uspgov-nom-rep-ms-2027-08-03-annsmi", "enwc-usp-vp-nom-dem-2028-08-01-annsmi"
 BIRTHS, HOT, UNIONS, VAX = "gfrc-us-2026-gt1pt6", "trc-hottest-2027-1st", "unmbc-us-2026-gt10pct", "lawec-anyst-vaxmandban-2027-12-31"
@@ -75,6 +76,12 @@ class TestKinds(unittest.TestCase):
                 (FILM, "Marco Rubio Announces a Presidential Run", "75 or more", "75 or more")):
             self.assertEqual(po.title_of(slug, question, title), want, slug)
 
+    def test_home_values(self):
+        self.assertEqual((po.family(HOME), po.event_of(HOME), po.exclusive(HOME), po.direction(HOME)), ("homes", "hpizlw-miamizhvi-dec-2027-01-16", False, 1))
+        self.assertEqual(po.groups(HOME), po.groups("hpizlw-austinzhvi-dec-2027-01-16-gt405k"))         # one file has every city
+        self.assertNotEqual(po.groups(HOME), po.groups("hpizlw-miamizhvi-jan-2027-02-16-gt475k"))
+        self.assertFalse(po.family("hpizlw-us-rent-2027-01-16-gt2k"))
+
     def test_events_winners_and_directions(self):
         self.assertEqual([po.event_of(s) for s in (HORMUZ, BOC, VAX, HOT)],
                          ["stsc-hormuz-week-2027-01-10", "rdc-boc-2027-03-03", "lawec-anyst-vaxmandban", "trc-hottest-2027"])
@@ -109,6 +116,9 @@ class TestClock(unittest.TestCase):
         self.assertEqual([self.out(SUEZ, *at) for at in ((2027, 1, 29, 18), (2027, 1, 29, 20))], [False, True])
         self.assertTrue(self.own.aside(HORMUZ, datetime(2027, 1, 9, 0, 0, tzinfo=timezone.utc)))
         self.assertFalse(self.own.aside(HORMUZ, datetime(2027, 1, 8, 23, 59, tzinfo=timezone.utc)))
+
+    def test_home_values_leave_when_zillows_report_may_come(self):
+        self.assertEqual([self.out(HOME, *at) for at in ((2026, 12, 20), (2027, 1, 4, 23, 59), (2027, 1, 5), (2027, 1, 16), (2027, 2, 1))], [False, False, True, True, True])
 
     def test_a_bank_from_the_day_before_it_decides(self):
         self.assertEqual([self.out(BOC, *at) for at in ((2027, 3, 1, 23), (2027, 3, 2, 0), (2027, 3, 3, 9), (2027, 3, 4))], [False, True, True, True])

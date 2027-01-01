@@ -95,7 +95,7 @@ class Rules(unittest.TestCase):
         self.assertEqual([p for p in pb.OUT if pf.po.family(p + "-x-2099-01-31")], [])
         why = pb.reasons(tempfile.gettempdir(), {SHIP: "one-sided or wide book"})
         self.assertEqual(why(SHIP, "Ships"), "one-sided or wide book")                    # the bot's own word
-        for slug, word in (("apdc-x", "knows first"), ("aimc-x", "knows first"), ("cpc-btc", "by the second"), ("pic-x", "impeachment"), ("tenyc-x", "only with a fair")):
+        for slug, word in (("apdc-x", "knows first"), ("aimc-x", "knows first"), ("cpc-btc", "by the second"), ("pic-x", "impeachment")):
             self.assertIn(word, why(slug, "q"))
         kinds = ("rotc-a-2099-01-31-gte75", "cranc-uspres-a-2099-01-31", "kpic-nvda-q4rev-2099-01-31-above-1b")
         why = pb.reasons(tempfile.gettempdir(), dict.fromkeys(kinds, "quoted from midnight to 7am ET, as on Kalshi"))
@@ -252,6 +252,8 @@ class Page(unittest.TestCase):
         self.assertEqual(p["unquoted"]["rows"][0]["why"], "limit:budget")
         ski = "skistc-alta-2099-01-31-130in"
         self.assertEqual(self.page({ski: {"why": "no anchor yet"}})["unquoted"]["rows"][0]["why"], "snowfall model: no anchor yet")
+        low = "tenyc-10yr-lw-mth-01-2099-lte4pt70"
+        self.assertEqual(self.page({low: {"why": "data comes out now"}})["unquoted"]["rows"][0]["why"], "yield model: data comes out now")
 
     def test_new_and_ending(self):
         day = 86400
