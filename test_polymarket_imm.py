@@ -1054,7 +1054,7 @@ class TestFairRun(unittest.TestCase):
     def test_the_switches_of_the_fairs(self):
         c = cfg(status_root=tempfile.mkdtemp(), name="fair-test", fair_gate=True)
         fairs = pm.PolymarketIMM(c, live=False, client=_Exchange([DEM], None)).fairs
-        for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt"), ("figures", "figures_off.txt")):
+        for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt"), ("figures", "figures_off.txt"), ("coins", "coin_each_off.txt")):
             self.assertEqual(getattr(fairs, part + "_off_file"), os.path.join(c.status_root, c.name, name))
 
     def test_who_runs_in_2028_is_not_quoted(self):

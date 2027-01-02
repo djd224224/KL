@@ -489,10 +489,19 @@ _REGION = {**dict.fromkeys(("killington", "loon", "mount-snow", "okemo", "stowe"
            **dict.fromkeys(("beaver-creek", "breckenridge", "steamboat", "vail"), "colorado")}
 
 
+COINS_TOGETHER = False     # one limit over every coin of a week, as before 2027-01-01: FairBook sets it from `coins_off_file`
+
+
+def _coins_together(on: bool) -> bool:
+    global COINS_TOGETHER
+    COINS_TOGETHER = bool(on)
+    return COINS_TOGETHER
+
+
 def groups(slug: str, title: str = "") -> List[str]:
     """The bets this market shares with others, as 'kind:which' (Config.group_caps limits
     the dollars in each): one storm, one resort, one person, one data release, one
-    evening's forecasts, one week of coins, which move together, all Treasury yields, one national
+    evening's forecasts, one coin's week, all Treasury yields, one national
     swing between the parties."""
     m = _SKI_RE.match(slug)
     if m:
@@ -505,8 +514,9 @@ def groups(slug: str, title: str = "") -> List[str]:
         return [f"release:{d[1] if d else slug}"]
     if fam == "weather":
         return [f"weather:{_DATE_RE.search(slug)[1]}"]
-    if fam == "crypto":
-        return [f"coin:{_DATE_RE.search(slug)[1]}"]
+    if fam == "crypto":                  # each coin by itself since 2027-01-01 (Jack, of the week's limit: "on each crypto coin")
+        m = _COIN_RE.match(slug)
+        return [f"coin:{m[3]}" if COINS_TOGETHER else f"coin:{m[1]}:{m[3]}"]
     if fam == "yields":
         return ["release:yields"]
     if fam == "states" or _PARTY_RE.match(slug):
@@ -979,7 +989,7 @@ class FairBook:
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
                  awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = "",
                  yields_off_file: str = "", homes_off_file: str = "", vp_off_file: str = "",
-                 figures_off_file: str = ""):
+                 figures_off_file: str = "", coins_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -995,6 +1005,7 @@ class FairBook:
         self.homes_off_file = homes_off_file           # ... and this one: no home values
         self.vp_off_file = vp_off_file                 # ... and this one: a running mate only where Kalshi's book is a fair
         self.figures_off_file = figures_off_file       # ... and this one: no published figure on Polymarket's own price
+        self.coins_off_file = coins_off_file           # ... and this one: every coin of a week under one limit again
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -1061,6 +1072,7 @@ class FairBook:
         self.yields_off = bool(yields_off_file) and os.path.exists(yields_off_file)
         self.homes_off = bool(homes_off_file) and os.path.exists(homes_off_file)
         self.figures_off = bool(figures_off_file) and os.path.exists(figures_off_file)
+        self.coins_off = _coins_together(bool(coins_off_file) and os.path.exists(coins_off_file))
         self._load_kalshi_files()
         self.load_pairs()
 
@@ -1242,12 +1254,14 @@ class FairBook:
                                  ("crypto_off", self.crypto_off_file, "coins are"),
                                  ("yields_off", self.yields_off_file, "Treasury yields are"),
                                  ("homes_off", self.homes_off_file, "home values are"),
-                                 ("figures_off", self.figures_off_file, "published figures on Polymarket's own price are")):
+                                 ("figures_off", self.figures_off_file, "published figures on Polymarket's own price are"),
+                                 ("coins_off", self.coins_off_file, "a limit for each coin by itself is")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
                 self.changes += 1
                 self.log(f"{what} switched {'off' if off else 'on'}")
+        _coins_together(self.coins_off)
         self._load_kalshi_files()
         self.load_pairs()
         self._tick_match(now)

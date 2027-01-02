@@ -172,8 +172,16 @@ class TestSlugs(unittest.TestCase):
         some = (NYC, RAIN, DSM, GUST, SNOW)
         self.assertEqual([pf.groups(s) for s in some], [["weather:2026-12-31"]] * 5)
         self.assertEqual([pf.size_kind(s) for s in some], [pf.size_kind("cbbc-duke-unc")] * 5)
-        # the coins move together
-        self.assertEqual([pf.groups(s, "$50,000 or above") for s in (BTC, BTC_RANGE, SOL_RANGE)], [["coin:2027-01-08"]] * 3)
+        # a coin's two ladders of a week are one bet; another coin is another (Jack 2027-01-01, of the
+        # week's limit: "on each crypto coin")
+        self.assertEqual([pf.groups(s, "$50,000 or above") for s in (BTC, BTC_RANGE, SOL_RANGE, "cpcxrp-xrp-above-wk-2027-01-08-0p75")],
+                         [["coin:btc:2027-01-08"]] * 2 + [["coin:sol:2027-01-08"], ["coin:xrp:2027-01-08"]])
+        self.assertNotEqual(pf.groups(BTC), pf.groups("cpc-btc-above-wk-2027-01-15-50000"))
+        self.assertEqual([pm.cap_of({"coin": 400.0}, pf.groups(s)[0]) for s in (BTC, SOL_RANGE)], [400.0, 400.0])
+        self.addCleanup(pf._coins_together, False)
+        pf._coins_together(True)                 # the file coin_each_off.txt: as before
+        self.assertEqual([pf.groups(s) for s in (BTC, BTC_RANGE, SOL_RANGE)], [["coin:2027-01-08"]] * 3)
+        pf._coins_together(False)
         # and so do all yields; one file has every city's home value
         self.assertEqual([pf.groups(s, "5.30% or above") for s in (HIGH, LOW, FRIDAY, MIAMI)], [["release:yields"]] * 3 + [["release:zillow-2027-01-16"]])
         # a player's season is one bet, so is the end of baseball's lockout
@@ -1366,6 +1374,20 @@ class TestOwnPrice(_Book):
         self.saw(flu, 0, 30)
         f = self.book.get(flu, self.at(30))
         self.assertEqual((f.source, round(f.p, 4)), ("book", 0.415))
+
+    def test_the_file_that_puts_every_coin_of_a_week_under_one_limit_again(self):
+        btc, sol = "cpc-btc-above-wk-2099-01-08-50000", "cpcsol-sol-range-wk-2099-01-08-60"
+        self.addCleanup(pf._coins_together, False)
+        self.book.coins_off_file = os.path.join(self.root, "coin_each_off.txt")
+        self.assertNotEqual(pf.groups(btc), pf.groups(sol))
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.coins_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((pf.groups(btc), pf.groups(sol)), (["coin:2099-01-08"], ["coin:2099-01-08"]))
+            self.assertIn("a limit for each coin by itself is switched off", self.logs)
+            os.remove(self.book.coins_off_file)
+            self.book.tick()
+            self.assertEqual((pf.groups(btc), pf.groups(sol)), (["coin:btc:2099-01-08"], ["coin:sol:2099-01-08"]))
 
     def test_the_file_that_takes_published_figures_out(self):
         flu = "aidcus-hpai-iowa-commercial-2099-02-28"
