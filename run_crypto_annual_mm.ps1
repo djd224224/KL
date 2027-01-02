@@ -96,7 +96,13 @@ $env:CAY_PROGRAM_REDUCE_ONLY = $ProgramReduceOnly
 # limit; "8" = the old limit back at the next restart.
 $MaxStrikes = "0"
 $env:CAY_MAX_MARKETS_PER_EVENT = $MaxStrikes
-$ProgramEnv = "set CAY_MAX_MARKETS_PER_EVENT=$MaxStrikes&& set CAY_PROGRAM_SIDE_CONTRACTS=$ProgramSide&& set CAY_PROGRAM_EVENT_RISK=$ProgramRisk&& set CAY_PROGRAM_REDUCE_ONLY=$ProgramReduceOnly&& "
+# The risk gate's $ a coin on a +-10% move WHILE A REWARD PROGRAM IS LIVE on this bot's
+# events, in place of the $500 above (Jack 2027-01-02: "Increases it to 1000", "Only when
+# there are rewards"). The all-coins limits do not move. "0" = off ($500 always) at the
+# next restart.
+$ProgramCoinRisk = "1000"
+$env:CAY_PROGRAM_COIN_RISK = $ProgramCoinRisk
+$ProgramEnv = "set CAY_PROGRAM_COIN_RISK=$ProgramCoinRisk&& set CAY_MAX_MARKETS_PER_EVENT=$MaxStrikes&& set CAY_PROGRAM_SIDE_CONTRACTS=$ProgramSide&& set CAY_PROGRAM_EVENT_RISK=$ProgramRisk&& set CAY_PROGRAM_REDUCE_ONLY=$ProgramReduceOnly&& "
 # Task Scheduler sessions can lack APPDATA, which hides pip --user installs.
 # Set PYTHONPATH inside the cmd line below — env set here has not reliably
 # reached python under the task context.
@@ -135,7 +141,7 @@ while ($true) {
     Add-LogLine $log "$(Get-Date -Format u) launcher: starting annual $Asset live"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE CAY_PROGRAM_SIDE_CONTRACTS=$env:CAY_PROGRAM_SIDE_CONTRACTS CAY_PROGRAM_EVENT_RISK=$env:CAY_PROGRAM_EVENT_RISK CAY_PROGRAM_REDUCE_ONLY=$env:CAY_PROGRAM_REDUCE_ONLY CAY_MAX_MARKETS_PER_EVENT=$env:CAY_MAX_MARKETS_PER_EVENT"
+    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE CAY_PROGRAM_SIDE_CONTRACTS=$env:CAY_PROGRAM_SIDE_CONTRACTS CAY_PROGRAM_EVENT_RISK=$env:CAY_PROGRAM_EVENT_RISK CAY_PROGRAM_COIN_RISK=$env:CAY_PROGRAM_COIN_RISK CAY_PROGRAM_REDUCE_ONLY=$env:CAY_PROGRAM_REDUCE_ONLY CAY_MAX_MARKETS_PER_EVENT=$env:CAY_MAX_MARKETS_PER_EVENT"
     $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}${ProgramEnv}set CAY_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_annual_mm.py`" --asset $Asset --live >> `"$log`" 2>&1" $Repo
     if ($null -eq $code) {
         Write-GuardLog "task ended ($GuardParentDesc gone); exiting, bot left running for the next task run to adopt"

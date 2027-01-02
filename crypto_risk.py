@@ -20,7 +20,13 @@ the all-coins +-10% limit; +-20% stays $2,000):
 A monthly touch bot whose event has a live liquidity reward program gates
 against these limits x2.5 (Gate limit_mult; Jack 2026-12-01: "raise these
 commensurately by 2.5x", with its x2.5 program ladder); every other bot
-keeps the 1x limits.
+keeps the 1x limits. (That multiplier is off since 2026-12-05.)
+THE COIN LIMIT IN REWARD TIME (Jack 2027-01-02, of the $500 a coin: "Increases it to
+1000", "Only when there are rewards"): a monthly or yearly bot with a live reward
+program on a market of its own gates against $1,000 a coin (Gate coin_limit, set by
+$ProgramCoinRisk in its launcher), $500 again the cycle none is live. The all-coins
+limits do not move. Nothing is sold to get back under; the bots still on $500 (the
+weekly and daily ones, and a coin with no program) only reduce while the coin is past it.
 A coin's beta is its 90-day daily log-return beta to BTC, from the fleet's
 own Kraken daily candle cache (BTC = 1). Every held market is repriced
 INSTANTLY with the bots' own models (crypto_touch_mm.touch_prob,
@@ -239,12 +245,28 @@ def coin_beta(asset: str, now: Optional[float] = None) -> float:
 # ---- publish and read the fleet ---------------------------------------------------
 
 def publish_block(asset: str, fleet: str, spot: float, beta: float, expo: dict,
-                  n_legs: int, unpriced: List[str], now_utc: datetime) -> dict:
-    """The "risk" block a bot writes into its status JSON each cycle."""
-    return {"asset": asset, "fleet": fleet, "at": now_utc.astimezone(timezone.utc).isoformat(timespec="seconds"),
+                  n_legs: int, unpriced: List[str], now_utc: datetime,
+                  coin_limit: float = 0.0) -> dict:
+    """The "risk" block a bot writes into its status JSON each cycle. coin_limit =
+    its reward-time coin limit while that holds (0 = the normal one), for the email."""
+    return {**({"coin_limit": coin_limit} if coin_limit > 0 else {}),
+            "asset": asset, "fleet": fleet, "at": now_utc.astimezone(timezone.utc).isoformat(timespec="seconds"),
             "spot": spot, "beta": round(beta, 4), "delta_1pct": round(expo["delta_1pct"], 4),
             "pnl": {s: round(v, 4) for s, v in expo["pnl"].items()},
             "legs": n_legs, "unpriced": list(unpriced)[:10]}
+
+
+def coin_limit_of(block: Optional[dict], now_utc: Optional[datetime] = None) -> float:
+    """The coin limit a bot's published block says it is gating on: its reward-time
+    one from a fresh block, else LIMIT_COIN_10."""
+    at = _parse_ts((block or {}).get("at"))
+    now_utc = now_utc or datetime.now(timezone.utc)
+    if at is None or (now_utc - at).total_seconds() > STALE_SECS:
+        return LIMIT_COIN_10
+    try:
+        return max(LIMIT_COIN_10, float(block.get("coin_limit") or 0.0))
+    except (TypeError, ValueError):
+        return LIMIT_COIN_10
 
 
 def status_dirs() -> List[str]:
@@ -358,20 +380,27 @@ class Gate:
     (Jack 2026-11-30: "Yes, match backtest")."""
 
     def __init__(self, asset: str, view: dict, beta: float, gate_mode: Optional[str] = None,
-                 limit_mult: float = 1.0):
-        """limit_mult scales every limit for THIS bot's gate only: the monthly
+                 limit_mult: float = 1.0, coin_limit: float = 0.0):
+        """coin_limit = this bot's reward-time limit a coin, in place of LIMIT_COIN_10
+        where it is higher (Jack 2027-01-02); 0 = none.
+        limit_mult scales every limit for THIS bot's gate only: the monthly
         touch bot x2.5 while its event's reward program is live (Jack
         2026-12-01: "raise these commensurately by 2.5x"). The other bots
         keep the 1x limits, so once the book is past them they only reduce."""
         self.asset, self.beta = asset, beta
         self.mode = gate_mode or mode()
         self.limit_mult = limit_mult
+        self.coin_limit = coin_limit
+        self.limits: Dict[str, float] = {}
         self.rem: Dict[str, float] = {}
         self.cuts: List[str] = []
         c = view["coin"].get(asset) or {s: 0.0 for s in SCENARIOS}
         for s, (scope, _m, limit) in SCENARIOS.items():
             pnl = c[s] if scope == "coin" else view["all"][s]
-            self.rem[s] = limit * limit_mult + pnl
+            self.limits[s] = limit * limit_mult
+            if scope == "coin":
+                self.limits[s] = max(self.limits[s], coin_limit)
+            self.rem[s] = self.limits[s] + pnl
 
     def room(self, fn: PriceFn, spot: float, pos: float, side: str) -> Tuple[float, Optional[str]]:
         """(contracts this side may add, the binding scenario or None) for one
@@ -424,11 +453,12 @@ class Gate:
         """One log line when any of this coin's or the fleet's limits is at
         WATCH_RATIO or more, else None."""
         k = self.limit_mult
-        hot = [u for u in usage(view) if u["ratio"] >= WATCH_RATIO * k
+        lim = self.limits
+        hot = [u for u in usage(view) if u["loss"] >= WATCH_RATIO * lim[u["scen"]]
                and (u["scope"] == "all" or u["asset"] == self.asset)]
         if not hot:
             return None
         return (f"risk gate ({self.mode}{f', limits x{k:g}' if k != 1.0 else ''}): " + "; ".join(
             f"{u['asset'] + ' ' if u['asset'] else 'all coins '}{u['scen']} loses ${u['loss']:,.0f} "
-            f"of ${u['limit'] * k:,.0f}" for u in hot)
+            f"of ${lim[u['scen']]:,.0f}" for u in hot)
             + (f"; stale bots {len(view['stale'])}" if view["stale"] else ""))

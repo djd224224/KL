@@ -1942,7 +1942,7 @@ def _other_bot(folder, asset, pnl, at, name):
 class TestRiskGateMonthly(unittest.TestCase):
     """The monthly bot publishes its legs and runs the gate in its quoting step."""
 
-    def _run(self, mode, positions=None, other=None):
+    def _run(self, mode, positions=None, other=None, live_reward=None):
         import time as _t
         from datetime import timedelta
         folder = self.tmp.name
@@ -1959,8 +1959,12 @@ class TestRiskGateMonthly(unittest.TestCase):
         bot.state.sigma_daily = 0.03
         bot.state.vol_fetched_at = _t.time()
         bot.state.mtd_hourly_at = _t.time()
+        if live_reward is not None:            # as the launcher sets them; a program live or over
+            bot.program_size_mult, bot.program_coin_risk = 1.0, 1000.0
+            bot.state.program_windows = {mk["ticker"]: [(0.0, 9e9 if live_reward else 1.0)]}
         lines = []
         with mock.patch.object(bot.alerter, "alert"), \
+             mock.patch.object(bot, "refresh_programs"), \
              mock.patch.object(mm, "fetch_live_price", return_value=100.0), \
              mock.patch.object(mm, "fair_value_cents", return_value=40), \
              mock.patch.object(bot, "window_end_utc", return_value=now + timedelta(days=10)), \
@@ -1997,6 +2001,43 @@ class TestRiskGateMonthly(unittest.TestCase):
         self.assertEqual(on.get("ask", 0), off.get("ask", 0))
         self.assertEqual(dry, off)
         self.assertTrue(any("risk gate (dry) buy room" in ln for ln in lines))
+
+    def test_the_coin_limit_is_1000_while_a_reward_program_is_live_and_500_otherwise(self):
+        # Jack 2027-01-02: "Increases it to 1000", "Only when there are rewards"
+        for loss, live, quotes in ((600.0, True, True), (600.0, False, False), (600.0, None, False),
+                                   (1000.0, True, False)):
+            with self.subTest(loss=loss, live=live):
+                _b, on, _l = self._run("on", other={"coin-10": -loss}, live_reward=live)
+                self.assertEqual(on.get("bid", 0) > 0, quotes)
+                with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
+                    self.assertEqual(_rjson.load(f)["risk"].get("coin_limit"), 1000.0 if live else None)
+        # the all-coins limit has not moved
+        _b, on, _l = self._run("on", other={"all-10": -1200.0}, live_reward=True)
+        self.assertEqual(on.get("bid", 0), 0)
+
+    def test_the_reward_time_coin_limit_is_off_by_default_and_1000_in_both_launchers(self):
+        import crypto_annual_mm as ann
+        import crypto_caps as cc
+        import crypto_touch_mm_weekly as wk
+        import crypto_updown_mm as ud
+        for cls in (mm.TouchMarketMaker, mm.MonthlyTouchMarketMaker, wk.WeeklyTouchMarketMaker,
+                    ud.UpDownMarketMaker, ann.AnnualMarketMaker):
+            self.assertEqual(cls.program_coin_risk, 0, cls.__name__)
+        self.assertIn("program_coin_risk", vars(wk.WeeklyTouchMarketMaker))
+        here = _ros.path.dirname(_ros.path.abspath(mm.__file__))
+        for name, var in (("run_crypto_touch_mm.ps1", "CMM_PROGRAM_COIN_RISK"),
+                          ("run_crypto_annual_mm.ps1", "CAY_PROGRAM_COIN_RISK"),
+                          ("run_crypto_updown_mm.ps1", None)):
+            with open(_ros.path.join(here, name), encoding="utf-8-sig") as f:
+                src = f.read()
+            self.assertIn("set CRYPTO_RISK_COIN_10=500&& ", src, name)      # the normal limit stays
+            if var:
+                self.assertIn('$ProgramCoinRisk = "1000"', src, name)
+                self.assertIn(f"set {var}=$ProgramCoinRisk&& ", src, name)  # inside the cmd line
+            else:
+                self.assertNotIn("PROGRAM_COIN_RISK", src)
+        self.assertIn("risk gate $500 a coin on +-10% ($1,000 while a reward program is live), all coins",
+                      cc.limits_text())
 
     def test_the_weekly_touch_variant_has_no_gate(self):
         self.assertIsNone(mm.TouchMarketMaker.risk_fleet)
