@@ -75,6 +75,7 @@ USAGE:
   python imm_dashboard.py --no-api     # local sinks only, no Kalshi reads
   python imm_dashboard.py --api-refresh  # ignore the API cache TTL
   python imm_dashboard.py --backfill-archive  # once: save the days before the history (since inception)
+  python imm_dashboard.py --fill-day-mid      # once: the mid-price gap of the days before the history
 Output lines are ASCII (the IMM task consoles are cp1252).
 """
 
@@ -273,6 +274,12 @@ LOT_TOL = 0.02                    # contracts: the log prints a lot to 0.01
 # A completed marks file cached before those totals were kept is read once
 # more for them (mid_rows), the newest first, this many a build.
 MID_FILES_PER_BUILD = 1
+# {iso ET day: $ to add to that day's trading P&L to have it at the middle}, in
+# CACHE_DIR. "Since inception" adds the days before the 30-day window up from it
+# (Jack 2027-01-01: "Yes", to giving that window the mid-price figure the others
+# have): each build saves the days it knows, and --fill-day-mid worked out once
+# the ones already older than the history.
+DAY_MID = "day_mid.json"
 
 # Guards that mean "something went wrong / risk stood us down" rather than a
 # structural reason (band, cutoff, qualify). Names from IMM_LOGGING.md.
@@ -953,6 +960,33 @@ def inception_base(before_iso: str):
     return (sums, dtot) if dtot else None
 
 
+def first_mid_day() -> str:
+    """The first ET day a position could be valued at anything but the bot's
+    own mark (LAST_TRADE_FROM): before it the two figures are the same."""
+    return datetime.fromtimestamp(LAST_TRADE_FROM, ET).date().isoformat()
+
+
+def load_day_mid() -> dict:
+    d = load_json(os.path.join(CACHE_DIR, DAY_MID), {})
+    return d if isinstance(d, dict) else {}
+
+
+def save_day_mid(new: dict) -> dict:
+    """Add `new` {iso: $} to the saved days; returns them all."""
+    have = load_day_mid()
+    if any(have.get(iso) != g for iso, g in new.items()):
+        have.update(new)
+        path = os.path.join(CACHE_DIR, DAY_MID)
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(have, fh, separators=(",", ":"), sort_keys=True)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log(f"! the days' mid-price gaps not saved ({e!r})")
+    return have
+
+
 def _num(x, dp):
     """A rounded number, as an int when whole (shorter on the page). A
     finite float skips _f (the since-inception table makes ~460k of these)."""
@@ -1008,6 +1042,15 @@ def _commit_left_gb():
         return None
 
 
+def _below_normal() -> None:
+    """This process at below-normal priority: the bots come first."""
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+    except Exception:
+        pass
+
+
 def backfill_archive(chunk_days: int = None, scratch: str = None) -> int:
     """Fill the day archive once for the days older than the history (Jack
     2026-11-24: "yes do it overnight"): a Builder per run of `chunk_days` ET
@@ -1020,11 +1063,7 @@ def backfill_archive(chunk_days: int = None, scratch: str = None) -> int:
     global HISTORY_DAYS, DAY_FILES_LAST, CACHE_DIR, DAY_ARCHIVE_DIR
     import gc
     import shutil
-    try:                                   # below normal: the bots come first
-        import ctypes
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
-    except Exception:
-        pass
+    _below_normal()
     saved = (HISTORY_DAYS, DAY_FILES_LAST, CACHE_DIR, DAY_ARCHIVE_DIR)
     live_archive = day_archive_dir()
     scratch = scratch or os.path.join(DASH_DIR, "backfill_cache")
@@ -1076,6 +1115,68 @@ def backfill_archive(chunk_days: int = None, scratch: str = None) -> int:
         HISTORY_DAYS, DAY_FILES_LAST, CACHE_DIR, DAY_ARCHIVE_DIR = saved
     log(f"backfill: done, {written} days written")
     return written
+
+
+def fill_day_mid(only=None) -> dict:
+    """Work out once the mid-price gap (Builder.mid_gap) of the archived days
+    that left the history before it was kept: every one since first_mid_day()
+    that day_mid.json lacks and the 30-day window no longer holds. Reads their
+    marks files one snapshot after the other (mid_scan), never a whole file,
+    and the exits through Builder.build_exits. A day whose transfers differ
+    from the ones its archived P&L holds is named and left out. Returns
+    {iso: $} of the days saved. `only`: work out these days instead and save
+    nothing (a check against days the page has)."""
+    _below_normal()
+    first30 = (datetime.now(ET).date() - timedelta(days=HISTORY_DAYS - 1)).isoformat()
+    have = load_day_mid()
+    want = sorted(only if only is not None else
+                  (d for d in archived_days() if first_mid_day() <= d < first30 and d not in have))
+    runs = []
+    for d in map(_iso_date, want):
+        if runs and (d - runs[-1][-1]).days == 1:
+            runs[-1].append(d)
+        else:
+            runs.append([d])
+    log(f"mid-price gaps: {len(want)} day(s) to work out" + (f", {want[0]} to {want[-1]}" if want else ""))
+    done = {}
+    for run in runs:
+        t0 = time.time()
+        until = et_midnight(run[-1] + timedelta(days=1)) + VANISH_REAPPEAR_SECS + 3600
+        last = datetime.fromtimestamp(until, timezone.utc).date().isoformat()
+        b = Builder(until, api=False, api_force=False)
+        b.first_day = run[0].isoformat()
+        b._cycle_sorted = []
+        b.fills = [f for f in load_fills(b.first_day) if f["ts"] <= until]
+        b.settlements = [s_ for s_ in load_settlements(b.first_day) if s_["ts"] <= until]
+        scan = mid_scan([p for d, p in day_files("marks", "jsonl", b.first_day) if d <= last], until)
+        b.gone, b.came, b.switch, b.mid_diff = scan["gone"], scan["came"], scan["switch"], scan["dmid"]
+        b.build_exits()
+        stamps = sorted(b.mid_diff)
+        new = {}
+        for d in run:
+            edge = []
+            for t in (et_midnight(d), et_midnight(d + timedelta(days=1))):
+                i = bisect.bisect_left(stamps, t)
+                edge.append(stamps[i] if i < len(stamps) and stamps[i] < t + 6 * 3600 else None)
+            gap = b.mid_gap(*edge) if None not in edge else None
+            if gap is None:
+                log(f"! {d}: no mid-price gap (a snapshot or a mark is not on file)")
+                continue
+            xfer = sum(e["amount"] for e in b.exits_in(*edge) if not e["realized"])
+            blob = load_json(os.path.join(day_archive_dir(), f"{d}.json"), {})
+            i = (blob.get("f") or list(DAY_FIELDS)).index("xfer")
+            held = sum(_f(row[i]) for row in (blob.get("m") or {}).values())
+            if abs(xfer - held) > 0.05:
+                log(f"! {d}: transfers ${xfer:.2f} here, ${held:.2f} in the day archive; left out")
+                continue
+            new[d.isoformat()] = gap
+            log(f"{d}: {gap:+.2f}")
+        if only is None:
+            save_day_mid(new)
+        done.update(new)
+        log(f"mid-price gaps: {run[0]} to {run[-1]}, {len(new)} of {len(run)} day(s) in "
+            f"{time.time() - t0:.0f}s")
+    return done
 
 
 def touch_mark_cents(bid, ask, last, wide=50):
@@ -1929,6 +2030,60 @@ def mid_rows(path: str, gone) -> dict:
             "gone": [tuple(g[:6]) + (left.get((g[0], g[4])),) for g in gone]}
 
 
+def _rebase(book, mids) -> dict:
+    """One snapshot's change of basis, {ticker: ($, cents)} (parse_marks_file)."""
+    out = {}
+    for t, (pos, avg, val) in book.items():
+        mk = mids.get(t)
+        if val == mk:
+            continue
+        u_val = pos * (val - avg) / 100.0 if val is not None else 0.0
+        u_mk = pos * (mk - avg) / 100.0 if mk is not None else 0.0
+        out[t] = (round(u_val - u_mk, 4), (val - mk) if None not in (val, mk) else None)
+    return out
+
+
+def mid_scan(paths, until: float) -> dict:
+    """What Builder.mid_gap and Builder.build_exits need of consecutive marks
+    files, as _load_marks gathers it, in one pass that holds a dozen snapshots
+    at a time and stops after `until`: {"dmid": {ts: $}, "gone", "came",
+    "switch"}."""
+    snaps, mids, on_last = defaultdict(dict), defaultdict(dict), set()
+    out = {"dmid": {}, "gone": [], "came": [], "switch": None}
+    prev = None                      # (ts, book, mids, valued at the last trade?)
+
+    def close(ts):
+        nonlocal prev
+        cur = (ts, snaps.pop(ts), mids.pop(ts), ts in on_last)
+        on_last.discard(ts)
+        out["dmid"][ts] = _mid_less_val(cur[1], cur[2])
+        if prev is not None:
+            a, pa, ma, was = prev
+            for t, (p, avg, mk) in pa.items():
+                if t not in cur[1]:
+                    out["gone"].append((t, p, avg, mk, a, ts, _mid_or_cost(ma, t, avg)))
+            for t, (p, avg, _mk) in cur[1].items():
+                if t not in pa:
+                    out["came"].append((t, ts, p, avg))
+            if out["switch"] is None and cur[3] and not was:
+                out["switch"] = (ts, _rebase(cur[1], cur[2]))
+        prev = cur
+    for path in paths:
+        t0, more = time.time(), True
+        for r in iter_jsonl(path):
+            more = _marks_rows(r, until, snaps, mids, on_last)
+            if not more:
+                break
+            if len(snaps) > 12:
+                close(min(snaps))
+        log(f"read {os.path.basename(path)} for its mid-price totals in {time.time() - t0:.0f}s")
+        if not more:
+            break
+    for ts in sorted(snaps):
+        close(ts)
+    return out
+
+
 def _read_marks_live(path: str, max_ts, live, whole: bool):
     """parse_marks_file's rows for a plain file, read on from the state the
     last call saved in `live` (a LiveCheckpoints): (snaps, mids, on_last).
@@ -2012,15 +2167,7 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
     order = sorted(snaps)
 
     def rebase(ts):
-        out = {}
-        for t, (pos, avg, val) in snaps[ts].items():
-            mk = mids[ts].get(t)
-            if val == mk:
-                continue
-            u_val = pos * (val - avg) / 100.0 if val is not None else 0.0
-            u_mk = pos * (mk - avg) / 100.0 if mk is not None else 0.0
-            out[t] = (round(u_val - u_mk, 4), (val - mk) if None not in (val, mk) else None)
-        return out
+        return _rebase(snaps[ts], mids[ts])
     switch = next(((b, rebase(b)) for a, b in zip(order, order[1:])
                    if b in on_last and a not in on_last), None)
     lastkey = ((order[0] in on_last, order[-1] in on_last,
@@ -3991,6 +4138,32 @@ class Builder:
             gap += e["pos"] * (e["mid"] - e["mark"]) / 100.0
         return round(gap, 2)
 
+    def mid_windows(self, wins: dict, days: dict, inc_days=None) -> dict:
+        """{window: {"mid_gap", "mid_wait"}} for the page. "Since inception"
+        is the archived days' own gaps plus the 30-day window's, as its P&L is
+        their P&L plus that window's. mid_wait: the days a window's figure
+        still waits for (0 once it is there, and with IMM_DASH_MID=0)."""
+        known = {iso: d["mid_gap"] for iso, d in days.items()
+                 if d.get("mid_gap") is not None and full_day(iso, d)}
+        saved = save_day_mid(known) if known else load_day_mid()
+        out = {}
+        for k, (_mk, (e0, e1, ok)) in wins.items():
+            if k == "all":
+                continue
+            gap = self.mid_gap(e0, e1) if ok else None
+            wait = (sum(1 for d in days.values() if d["ok"] and d.get("mid_gap") is None
+                        and d["e0"] < e1 and d["e1"] > e0)
+                    if ok and gap is None and mid_on() else 0)
+            out[k] = {"mid_gap": gap, "mid_wait": wait}
+        if "all" in wins:
+            w30, on = out["30d"], mid_on() and wins["all"][1][2]
+            need = [iso for iso, d in (inc_days or {}).items() if d[2] and iso >= first_mid_day()]
+            lack = [iso for iso in need if iso not in saved]
+            out["all"] = {"mid_gap": (round(sum(saved[iso] for iso in need) + w30["mid_gap"], 2)
+                                      if on and not lack and w30["mid_gap"] is not None else None),
+                          "mid_wait": len(lack) + w30["mid_wait"] if on else 0}
+        return out
+
     def total_u_at(self, t: float):
         """(snap_ts, total unrealized) of the first snapshot at/after t."""
         if not self.snap_totals:
@@ -4902,7 +5075,7 @@ class Builder:
         # page compact (inc), with no other window
         t1 = time.time()
         inc = self.inception_window(days, wins["30d"][0])
-        inc_meta = inc_page = None
+        inc_meta = inc_page = inc_days = None
         if inc:
             inc_meta, inc_mk, inc_days = inc
             wins["all"] = ({t: v for t, v in inc_mk.items() if t in market_union},
@@ -5106,11 +5279,11 @@ class Builder:
         roll_rew = sum(v["rew"] for v in roll[0].values())
         roll_pnl = sum(v["pnl"] for v in roll[0].values()) if roll[1][2] else None
 
+        mid_w = self.mid_windows(wins, days, inc_days)
         model = {
             "generated": self.now,
             "generated_et": datetime.fromtimestamp(self.now, ET).strftime("%a %b %d, %I:%M %p ET").replace(" 0", " "),
-            "windows": {k: dict(w, pnl_na=not wins[k][1][2],
-                                mid_gap=self.mid_gap(*wins[k][1][:2]) if wins[k][1][2] else None)
+            "windows": {k: dict(w, pnl_na=not wins[k][1][2], **mid_w[k])
                         for k, w in (list(self.windows.items()) + list(short_meta.items())
                                      + ([("all", inc_meta)] if inc_meta else []))},
             "inc": inc_page,
@@ -6029,6 +6202,8 @@ def main(argv=None) -> int:
     ap.add_argument("--json", default=None, help="also dump the model JSON here")
     ap.add_argument("--backfill-archive", action="store_true",
                     help="once: save every day older than the history to the day archive (since inception), then exit")
+    ap.add_argument("--fill-day-mid", action="store_true",
+                    help="once: work out the mid-price gap of the days older than the history (since inception), then exit")
     ap.add_argument("--log", default=None,
                     help="append output here (the scheduled task runs under pythonw, which has no console)")
     args = ap.parse_args(argv)
@@ -6044,6 +6219,13 @@ def main(argv=None) -> int:
             return 1
         log(f"backfill took {time.time() - t0:.0f}s")
         return 0 if n >= 0 else 1
+    if args.fill_day_mid:
+        try:
+            fill_day_mid()
+        except Exception:
+            log("! mid-price gaps failed:\n" + traceback.format_exc())
+            return 1
+        return 0
     log(f"cores: {fast_cores()}")
     b = Builder(time.time(), api=not args.no_api, api_force=args.api_refresh)
     try:

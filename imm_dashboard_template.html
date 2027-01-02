@@ -1679,6 +1679,7 @@ function renderSummary() {
   // the headline stays at the last trade, and the net at the middle stands next to it (Jack 2027-01-01: "the new one should show next to it")
   const gap = na || w.mid_gap == null ? null : w.mid_gap;
   const MIDT = "The same positions at the middle of the book instead of Kalshi's last trade. One small trade in a thin market moves the last trade with the book unmoved.";
+  const midWait = gap == null && w.mid_wait ? '<div class="sub" id="sumMidWait" title="' + esc(MIDT) + '">mid-price still loading, ' + w.mid_wait + " day" + (w.mid_wait > 1 ? "s" : "") + " left</div>" : "";
   const netMid = gap == null ? "" : '<div id="sumMid" title="' + esc(MIDT) + '"><div class="big mid ' + cls(net + gap, 0.5) + '">' + fmtUSD(net + gap, { sign: true }) + '</div><div class="sub">at the mid-price</div></div>';
   const mid = gap == null ? "" : '<div class="s" title="' + esc(MIDT) + '">at the mid-price <span class="nowrap">' + fmtUSD(pnl + gap, { sign: true }) + "</span></div>";
   const hist = D.history || [];
@@ -1694,7 +1695,7 @@ function renderSummary() {
   }
   $("hero").innerHTML =
     '<div><div class="lbl">Net impact · ' + esc(w.desc) + '</div><div class="nets"><div><div class="big ' + (na ? "" : cls(net, 0.5)) + '">' + (na ? "n/a" : fmtUSD(net, { sign: true })) + "</div>" +
-    (netMid ? '<div class="sub">at Kalshi\'s last trade</div>' : "") + "</div>" + netMid + "</div>" +
+    (netMid ? '<div class="sub">at Kalshi\'s last trade</div>' : "") + "</div>" + netMid + midWait + "</div>" +
     '<div class="sub">Modeled rewards plus mark-to-market trading P&amp;L</div></div>' +
     '<div class="split">' +
     '<div><div class="k"><i class="key" style="background:var(--s-rew)"></i>Modeled rewards</div><div class="v">' + fmtUSD(rew) + "</div>" + projLine(w, rew) + spark(last14.map((r) => r.rew), css("--s-rew"), true) + "</div>" +
