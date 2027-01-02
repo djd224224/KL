@@ -21,7 +21,12 @@ Why the day went as it did, and what to do about it, is polymarket_review.py (Ja
 Claude run that can only read. The email goes out without either when it fails, and says so.
 
 One read of Polymarket's public list of reward programs finds the ones that are new, the ones
-that end soon, and the ones the bot has no price for. The 2x goal's figures come from the
+that end soon, and the ones the bot has no price for. Every day it also says which paying
+markets are not quoted and why, which of them are new, and which programs are coming, from the
+board the dashboard shows (Jack 2027-01-01: "Make sure Polymarket has same emails alerts that
+kalshi does eg calls out new markets I'm not quoting and others"; the Kalshi review's missed
+markets and the upcoming-wave notice). Off: an empty file daily_unquoted_off.txt in the test's
+folder. The 2x goal's figures come from the
 Kalshi review's own private files, never from here: this repo is public.
 """
 import argparse
@@ -169,7 +174,49 @@ def gather(root: str, day: str, now: float, programs: Optional[List[dict]], know
             "skipped": (pd.tail_row(sel[-1][1]) if sel else {}).get("skipped") or [],
             "bar": pe.fair_verdict(scored, test.get("pass") or {}, {d: sum(v.values()) for d, v in paid.items()}),
             "scored_from": test.get("scored_from"), "pools": pools, "known": known,
-            "ending": ends_soon(programs or [], pace, now), "goal": goal(REVIEWS, day), "page": test.get("page")}
+            "ending": ends_soon(programs or [], pace, now), "goal": goal(REVIEWS, day), "page": test.get("page"),
+            "board": {} if os.path.exists(os.path.join(root, "daily_unquoted_off.txt")) else
+            pb.page(os.path.join(run, "fair"), st, pd.tail_row(sel[-1][1]) if sel else {}, now)}
+
+
+why_not = pr.why_words
+
+
+def unquoted(f: dict) -> List[Block]:
+    """The paying markets the bot does not quote, by type; the new ones; the programs coming."""
+    b = f.get("board") or {}
+    if not b.get("kinds"):
+        return []
+    u, out = b["unquoted"], []
+    out += [("h", "Paying markets not quoted"),
+            ("p", f"{many(u['n'], 'market')} with rewards, in {many(u['events'], 'event')}, are not quoted. At {b['size']:g} a side at the "
+                  f"best price they model at {money(u['est'])} a day in all, with no outside price and before any loss on fills: "
+                  "a figure to rank them by, not a reason to quote one."),
+            ("table", (["Type", "Markets", "$ a day, all traders", "Modeled for us", "Why not, mostly"], [
+                [g["kind"], f"{g['n']}", dollars(g["pool"]), money(g["est"]), why_not(g["why"])]
+                for g in sorted(b["kinds"], key=lambda g: -g["pool"])[:ROWS]]))]
+    if len(b["kinds"]) > ROWS:
+        out.append(("p", f"The {ROWS} types with the most rewards of {len(b['kinds'])}; the rest is on the page."))
+    start = pd.day_start(f["day"])
+    new = sorted((e for e in b.get("new") or [] if e["since"] >= start and e["on"] < e["n"]), key=lambda e: -e["pool"])
+    look = [e for e in new if pb.wants_a_look(e["why"], e["kind"])]
+    rest = Counter(e["why"] for e in new if e not in look)
+    if look:
+        out += [("p", f"New since {day_name(f['day'])}, not quoted, and without a price the bot trusts, {many(len(look), 'event')}:"),
+                ("table", (["New", "Type", "Markets", "$ a day, all traders", "Why not"], [
+                    [e["q"], e["kind"], f"{e['n'] - e['on']}", dollars(e["pool"]), why_not(e["why"])] for e in look[:ROWS]]))]
+    if rest:
+        out.append(("p", f"{'The other' if look else 'The'} {many(sum(rest.values()), 'new event')} not quoted {'are' if sum(rest.values()) != 1 else 'is'} "
+                         "out by a rule: " + "; ".join(f"{why_not(w)} ({n})" for w, n in rest.most_common(4))
+                         + (f"; and {len(rest) - 4} more reasons" if len(rest) > 4 else "") + "."))
+    soon = sorted(b.get("upcoming") or [], key=lambda x: -x["pool"])[:LOST]
+    if soon:
+        out += [("p", "Programs that have not started yet:"),
+                ("table", (["Starts (ET)", "Type", "Events", "Markets", "$ a day, all traders", "The bot"], [
+                    ["-" if not x["starts"] else f"{day_name(datetime.fromtimestamp(x['starts'], pd.ET).strftime('%Y-%m-%d'))}, {clock(x['starts'])}",
+                     x["kind"], f"{x['events']}", f"{x['n']}", dollars(x["pool"]),
+                     "has a price for all" if x["priced"] == x["n"] else f"has a price for {x['priced']}: {why_not(x['why'])}"] for x in soon]))]
+    return out
 
 
 def new_events(matched: dict, start: float, end: float) -> dict:
@@ -355,6 +402,7 @@ def blocks(f: dict, k: Optional[dict] = None, wrote: Optional[dict] = None, sile
             out.append(("p", f"The {ROWS} with the most markets of {len(ev['added'])}."))
         if ev["dropped"]:
             out.append(("li", [f"Dropped: {q}, {many(n, 'market')}: {why}." for q, n, why in ev["dropped"][:ROWS]]))
+    out += unquoted(f)
     if f["pools"] and (f["known"] is None or datetime.fromtimestamp(f["now"], pd.ET).weekday() == 0):
         blind = sorted(((p, r) for p, r in f["pools"].items() if not r["covered"]), key=lambda x: -x[1]["usd"])[:ROWS]
         out += [("p", "The biggest daily reward pools the bot has no price for (listed on Mondays):"),

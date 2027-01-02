@@ -2419,6 +2419,62 @@ class BookedBackTests(unittest.TestCase):
         self.assertAlmostEqual(self.hist(m, "2026-12-30")["pnl_mid"], 0.0, places=2)
         self.assertIsNotNone(m["windows"]["today"]["mid_gap"])
 
+    # ---- the middle since inception (Jack 2027-01-01: "Yes") ---------------------
+    def test_since_inception_adds_the_archived_days_gaps_to_the_30_day_windows(self):
+        b = dash.Builder(self.NOW, api=False, api_force=False)
+        ends = {0.0: 0.0, 10.0: 4.0, 20.0: 2.5}
+        b.mid_diff, b.exits = dict(ends), []
+        s, e = dash.et_midnight(dash._iso_date("2026-12-30")), dash.et_midnight(dash._iso_date("2026-12-31"))
+        days = {"2026-12-30": {"s": s, "e": e, "ok": True, "e0": 0.0, "e1": 10.0, "mid_gap": 4.0},
+                "2026-12-31": {"s": e, "e": e + 3600, "ok": True, "e0": 10.0, "e1": 20.0, "mid_gap": -1.5}}
+        wins = {"30d": ({}, (0.0, 20.0, True)), "all": ({}, (-5.0, 20.0, True))}
+        # before the last trade was the basis the two are one; a day with no P&L adds none
+        inc = {"2026-09-10": [0, 5.0, True], "2026-11-20": [0, 1.0, True], "2026-11-21": [0, 0.0, False],
+               "2026-12-01": [0, 2.0, True]}
+        got = b.mid_windows(wins, days, inc)
+        self.assertEqual(got["30d"], {"mid_gap": 2.5, "mid_wait": 0})
+        self.assertEqual(got["all"], {"mid_gap": None, "mid_wait": 2})
+        self.assertEqual(dash.load_day_mid(), {"2026-12-30": 4.0})            # a whole day is kept, a running one not
+        dash.save_day_mid({"2026-11-20": -7.0, "2026-12-01": 1.25})
+        self.assertEqual(b.mid_windows(wins, days, inc)["all"], {"mid_gap": -3.25, "mid_wait": 0})
+        # the 30-day window still waiting for a file: both say how many days
+        del b.mid_diff[0.0]
+        days["2026-12-30"]["mid_gap"] = None
+        got = b.mid_windows(wins, days, inc)
+        self.assertEqual([got[k] for k in ("30d", "all")], [{"mid_gap": None, "mid_wait": 1}] * 2)
+        with mock.patch.dict(os.environ, {"IMM_DASH_MID": "0"}):
+            got = b.mid_windows(wins, days, inc)
+        self.assertEqual([got[k] for k in ("30d", "all")], [{"mid_gap": None, "mid_wait": 0}] * 2)
+
+    def test_the_one_off_gives_the_gaps_the_build_gives(self):
+        os.remove(os.path.join(self.dir, "incentive-mm-20261230-000000.log"))
+        _b, m = self.build()
+        want = m["days"]["2026-12-31"]["mid_gap"]
+        self.assertAlmostEqual(want, -0.5, places=2)
+        root = dash.day_archive_dir()
+        self.assertIn("2026-12-31", dash.archived_days())
+        os.remove(os.path.join(dash.CACHE_DIR, dash.DAY_MID))
+        self.assertEqual(dash.fill_day_mid(only=["2026-12-31"]), {"2026-12-31": want})
+        self.assertEqual(dash.load_day_mid(), {})                             # a check saves nothing
+        with mock.patch.object(dash, "HISTORY_DAYS", -10 ** 4):               # every archived day is past the history
+            self.assertEqual(dash.fill_day_mid(), {"2026-12-31": want})
+            self.assertEqual(dash.load_day_mid(), {"2026-12-31": want})
+            self.assertEqual(dash.fill_day_mid(), {})                         # nothing left to do
+        # an archived P&L holding a transfer the files do not show: named, left out
+        os.remove(os.path.join(dash.CACHE_DIR, dash.DAY_MID))
+        _archive_day(root, "2026-12-31", {"KXR-1": _day_row(pnl=3.0, xfer=3.0)})
+        self.assertEqual(dash.fill_day_mid(only=["2026-12-31"]), {})
+
+    def test_one_pass_over_files_finds_what_the_whole_parse_finds(self):
+        paths = [os.path.join(self.dir, f"marks_{d}.jsonl") for d in ("2026-12-31", "2027-01-01")]
+        vals = [dash.parse_marks_file(p, keep_hours=False) for p in paths]
+        got = dash.mid_scan(paths, self.NOW)
+        self.assertEqual(sorted(got["dmid"].items()), [x for v in vals for x in v["dmid"]])
+        for k in ("gone", "came"):
+            self.assertEqual([x for x in got[k] if x in vals[0][k] + vals[1][k]], vals[0][k] + vals[1][k], k)
+        cut = vals[1]["dmid"][0][0]
+        self.assertEqual(max(dash.mid_scan(paths, cut)["dmid"]), cut)         # nothing after `until`
+
 
 class ShortWindowTests(unittest.TestCase):
     """The Movers' 15 min / 30 min / 1 hour / 3 hours: between two 5-minute

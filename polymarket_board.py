@@ -231,6 +231,16 @@ def child(root: str, client=None) -> str:
 # The page's part
 # ---------------------------------------------------------------------------
 
+# the reasons that say "no price", not "a rule keeps it out": what a person can do something about
+LOOK = ("no match", "Kalshi does not list", "Kalshi has it for another date", "too few tight books", "no price source", "not a day's")
+RULED = ("Charts",)      # kinds with no rule in the code that Jack has said no to (2027-01-01, of published figures: "no chart")
+
+
+def wants_a_look(why: str, kind_name: str) -> bool:
+    """Is this a paying market to tell Jack about when it is new? (polymarket_watch, polymarket_daily)"""
+    return why.startswith(LOOK) and kind_name not in RULED
+
+
 def _top(whys: Counter) -> str:
     return max(whys, key=whys.get) if whys else ""
 

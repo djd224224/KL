@@ -129,7 +129,9 @@ class TheTemplateSaysWhatTheCheckReads(unittest.TestCase):
                      "function drawFamSeries()", 'id="sb_ser"', "r.weeks_over", "fam.book_long", "Did each incident's rule hold?",
                      '$("sb_inc")', "Tap a family for what is inside it.",
                      # 2027-01-01, "the new one should show next to it": both nets in the headline, each named
-                     'id="sumMid"', "at Kalshi\\'s last trade</div>", "at the mid-price</div>", '"</div>" + netMid + "</div>"'):
+                     'id="sumMid"', "at Kalshi\\'s last trade</div>", "at the mid-price</div>", '"</div>" + netMid + midWait + "</div>"',
+                     # 2027-01-01: a period whose old files are still to read says so, in place of a blank
+                     'id="sumMidWait"', "mid-price still loading, "):
             self.assertIn(word, t, word)
         self.assertNotIn('"Biggest move: "', t)          # information, not an alert (Jack 2026-12-28)
         self.assertEqual(t.count("$1-per-market"), 3)    # floorW's own text, and two static lines it renames (.floorw)

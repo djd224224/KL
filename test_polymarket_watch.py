@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import polymarket_imm as pm
@@ -45,6 +46,8 @@ class TestWatch(live.LiveCase):
 
     def test_a_stopped_bot_is_told_once_and_again_after_it_came_back(self):
         self.assertEqual((self.look(later=900), self.look(later=1200)), (["down"], []))
+        back = self.look()                       # Kalshi's health alert tells both ways; so does this
+        self.assertEqual([k.split()[0] for k in back], ["back"])
         self.assertEqual((self.look(), self.look(later=900)), ([], ["down"]))
 
     def test_a_bot_whose_passes_all_fail(self):
@@ -53,6 +56,9 @@ class TestWatch(live.LiveCase):
         self.assertEqual(self.look(last_pass=now - 900), ["down"])
         self.assertEqual(self.look(last_pass=now - 900, closed=True), [])          # Thursday morning
         self.assertEqual(self.look(last_pass=now - 4 * 3600, closed=True), ["down"])
+        self.assertEqual(self.look(last_pass=now - 60, closed=True), [])           # no "back" while Polymarket is shut
+        self.assertEqual([k.split()[0] for k in self.look(last_pass=now - 60, closed=False)], ["back"])
+        self.assertEqual(self.look(last_pass=now - 60), [])
 
     def test_the_bot_says_when_a_pass_last_finished(self):
         with mock.patch.object(self.b, "cycle", side_effect=PolymarketUSError(500, "no", "GET", "/")):
@@ -120,6 +126,107 @@ class TestWatch(live.LiveCase):
         with mock.patch.object(self.x, "open_orders", down(503)):     # Thursday 6-8am ET
             self.assertEqual((self.look(), self.look()), ([], []))
 
+    def test_up_with_under_half_its_orders(self):
+        orders = [{"slug": DEM, "n": i} for i in range(100)]
+        self.assertEqual(self.look(orders=orders, started="2020-01-01T00:00:00+00:00", last_pass=time.time()), [])
+        self.assertEqual(self.state["good"], 100.0)
+        few = dict(orders=orders[:40], started="2020-01-01T00:00:00+00:00", last_pass=time.time())
+        self.assertEqual(self.look(**few), [])           # once is not enough
+        self.assertEqual(self.look(**few), ["quiet"])
+        self.assertEqual(self.look(**few), [])           # told once
+        self.assertEqual(self.state["good"], 100.0)                                                 # and still held to 100
+        for why in (dict(halt_file=True), dict(closed=True), dict(halted_until=time.time() + 9e4), dict(unwind_only=True),
+                    dict(started=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()))):
+            self.assertIsNone(pw.quiet({**json.load(open(os.path.join(self.b.dir, "status.json"))), **few, **why}, time.time(), 100.0)[0], why)
+        thursday = datetime(2026, 12, 31, 3, 10, tzinfo=pw.pd.ET).timestamp()         # Kalshi's weekly maintenance
+        self.assertTrue(pw.kalshi_closed(thursday) and not pw.kalshi_closed(thursday + 3 * 3600) and not pw.kalshi_closed(thursday - 86400))
+        # a book that shrinks over hours is no alarm: the count it is held to follows it down
+        good = 100.0
+        for _ in range(30):
+            _, good = pw.quiet({**json.load(open(os.path.join(self.b.dir, "status.json"))), "orders": orders[:60],
+                                "started": "2020-01-01T00:00:00+00:00", "last_pass": time.time()}, time.time(), good)
+        self.assertEqual(good, 60.0)
+        open(os.path.join(self.b.cfg.status_root, self.b.cfg.name, "watch_quiet_off.txt"), "w").close()
+        self.state = {"good": 100.0}
+        self.assertEqual((self.look(**few), self.look(**few)), ([], []))
+
+    def fill(self, slug, side, qty, price):
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        with open(os.path.join(self.b.dir, f"fills_{day}.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "slug": slug, "side": side, "qty": qty, "price": price}) + "\n")
+
+    def test_an_event_picked_off(self):
+        market = {"slug": DEM, "label": "Who wins? | Democrats", "bid": 0.29, "ask": 0.31}
+        self.fill(DEM, "bid", 100.0, 0.50)
+        with mock.patch.object(pw.pd, "day_start", return_value=time.time() - 3600):
+            self.assertEqual(self.look(markets=[market]), [])                   # 100 x 20c = $20: under the line
+            self.fill(DEM, "bid", 50.0, 0.40)                                   # + 50 x 10c = $25
+            new = self.look(markets=[market])
+            self.assertEqual(len(new), 1)
+            self.assertTrue(new[0].startswith("picked ") and "Who wins?" in dict(pw.picked_off(self.b.dir, {"markets": [market]}, time.time())).popitem()[1])
+            text = pw.picked_off(self.b.dir, {"markets": [market]}, time.time())[0][1]
+            self.assertIn("Its 2 fills today are $25 down", text)
+            self.assertIn("bought 100 at 50c, now 30c", text)
+            self.assertEqual(self.look(markets=[market]), [])                   # once
+            self.assertEqual(self.look(markets=[{**market, "bid": 0.49, "ask": 0.51}]), [])    # it came back: still once that day
+            self.assertEqual(self.look(markets=[market]), [])
+            # a sale that the price then ran away from counts the same; a market with no price is left out
+            self.assertEqual(pw.picked_off(self.b.dir, {"markets": []}, time.time()), [])
+            open(os.path.join(self.b.cfg.status_root, self.b.cfg.name, "watch_picked_off.txt"), "w").close()
+            self.state = {}
+            self.assertEqual(self.look(markets=[market]), [])
+
+    def board(self, rows):
+        os.makedirs(os.path.join(self.b.dir, "fair"), exist_ok=True)
+        with open(os.path.join(self.b.dir, "fair", "board.json"), "w", encoding="utf-8") as f:
+            json.dump({"markets": rows}, f)
+
+    def test_new_paying_markets_not_quoted(self):
+        now = time.time()
+        row = lambda since, why, pool=2.0, q="How many widgets in 2027?": {"since": since, "why": why, "pool": pool, "est": 0.25, "q": q, "cat": "MAC"}
+        old = now - 5 * 3600
+        self.board({"zzwid-us-2027-gt1": row(old, ""), "zzwid-us-2027-gt2": row(old, ""), "zzwid-us-2027-gt3": row(old, ""),
+                    "zzone-x-2027-yes": row(old, "one person, company or office decides it, and knows first", 50.0),     # a rule: not asked
+                    "zzlate-x-2027-yes": row(now - 3600, "", 50.0),                                                       # too new to judge
+                    "zzsmall-x-2027-yes": row(old, "Kalshi does not list this one", 1.0),                                 # under $5 a day
+                    DEM: row(old, "", 50.0)})                                                                             # quoted
+        new = self.look()
+        self.assertEqual([k.split()[0] for k in new], ["new"])
+        text = self.state["new"]["text"]
+        self.assertIn("New paying markets the bot does not quote: 3 markets, $6 a day", text)
+        self.assertIn("3 markets, $6 a day over all traders, about $0.75 a day for us at 50 a side (modeled", text)
+        self.assertIn("Why not: no match on Kalshi. How many widgets in 2027?.", text)
+        for word in ("company or office", "$50", "does not list", "$1 a day"):
+            self.assertNotIn(word, text)
+        self.assertEqual(self.look(), [])                                   # it went out: once a kind
+        self.assertEqual(self.state["new"], {})
+        self.board({"zzwid-us-2028-gt1": row(now - 4 * 3600, "", 9.0, "How many widgets in 2028?")})
+        self.state["new_upto"] = now - 86400
+        self.assertEqual(self.look(), [])                                   # the same kind and reason: told already
+        # the email did not go out: the same text again at the next check, and nothing is lost
+        self.state = {}
+        self.board({"zzwid-us-2027-gt1": row(old, "no match in KXWID-27", 9.0)})
+        first = self.look()
+        self.state["told"] = [k for k in self.state["told"] if k not in first]         # what main does when the send fails
+        self.assertEqual(self.look(), first)
+        self.assertEqual(self.look(), [])
+        open(os.path.join(self.b.cfg.status_root, self.b.cfg.name, "watch_new_off.txt"), "w").close()
+        self.state = {}
+        self.assertEqual(self.look(), [])
+
+    def test_a_kind_is_told_again_after_a_month(self):
+        now = time.time()
+        rows = {"zzwid-us-2027-gt1": {"since": now - 4 * 3600, "why": "no match in KXWID-27JAN", "pool": 9.0, "est": None, "q": "Widgets?", "cat": "MAC"}}
+        text, told = pw.new_unquoted({"markets": rows}, set(), now - 86400, now - 3 * 3600, {}, now)
+        self.assertEqual(list(told), ["zzwid|no match in its Kalshi event"])
+        self.assertNotIn("for us", text)                                    # its book was not read: no figure of ours
+        self.assertEqual(pw.new_unquoted({"markets": rows}, set(), now - 86400, now - 3 * 3600, told, now + 86400)[0], None)
+        self.assertTrue(pw.new_unquoted({"markets": rows}, set(), now - 86400, now - 3 * 3600, told, now + 31 * 86400)[0])
+        self.assertEqual(pw.new_unquoted({"markets": rows}, {"zzwid-us-2027-gt1"}, now - 86400, now - 3 * 3600, {}, now)[0], None)
+        # a kind Jack has said no to is not asked about again
+        chart = {"ccrc-spotify-2027-01-a": {**rows["zzwid-us-2027-gt1"], "why": ""}}
+        self.assertEqual(pw.new_unquoted({"markets": chart}, set(), now - 86400, now - 3 * 3600, {}, now), (None, {}))
+
 
 class TestMain(unittest.TestCase):
     def setUp(self):
@@ -152,6 +259,11 @@ class TestMain(unittest.TestCase):
         with mock.patch.object(pw.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
             self.assertTrue(pw.email([("down", "The bot has stopped: it last looked at 5.")]))
         self.assertEqual(run.call_args[0][0][2], "Polymarket bot: The bot has stopped")
+        self.assertIn(pw.OFF, run.call_args[0][0][3])
+        with mock.patch.object(pw.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            pw.email([("new 1", "New paying markets the bot does not quote: 3 markets, $6 a day.\n\n- Widgets")])
+        self.assertEqual(run.call_args[0][0][2], "Polymarket bot: New paying markets the bot does not quote")
+        self.assertNotIn(pw.OFF, run.call_args[0][0][3])                    # nothing there to turn off
 
 
 if __name__ == "__main__":
