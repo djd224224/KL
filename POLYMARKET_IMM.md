@@ -71,7 +71,7 @@ Logs: `run-logs\polymarket-imm\{paper,live}\`, the fair test's in `...\fair-test
 - `selection_*`, `orders_*`, `fills_*`, `toxic_halts_*`, `daily_*`.
 - `order_journal.jsonl`: live order ids, used for crash cleanup.
 - `halts.json`: markets halted now.
-- Fair test only: `state.json` (what a restart picks up: our positions, the day, the stops now on), `risk_*.jsonl` (each stop as it starts), `pnl_*.jsonl` (every 5 minutes: the day's modelled rewards and trading P&L, by market), `earnings.json` (what Polymarket paid, by day and family), `watch.json`, `resume.json` (live: what the next run needs to go on with the same quotes at once).
+- Fair test only: `state.json` (what a restart picks up: our positions, the day, the stops now on), `risk_*.jsonl` (each stop as it starts), `pnl_*.jsonl` (every 5 minutes: the day's modelled rewards and trading P&L, by market, with our mark and the last trade), `last_trades.json` (the last trades at the closes before those rows had them), `earnings.json` (what Polymarket paid, by day and family), `watch.json`, `resume.json` (live: what the next run needs to go on with the same quotes at once).
 
 Drop a `HALT` file in `run-logs\polymarket-imm\` to cancel everything and idle.
 Fair test only: an `UNWIND_ONLY` file in its run folder quotes only what closes a position.
@@ -420,6 +420,8 @@ A pass opens the question of more money; it does not add any. `--fair-test --liv
 - **Paper and live keep separate folders and share one task**, so they never run together.
 
 **The page** (Jack 2026-12-29: "Build an IMM dashboard for Polymarket that's the same as the kalshi and have it on Tailscale too"): `pm_dashboard.py` writes it every 5 minutes (task "KL polymarket dashboard") from the bot's own files, with the Kalshi page's own styles, charts and tables. `imm_dashboard_serve.py` serves it to the tailnet at `/pm_dashboard.html`, beside the Kalshi one.
+
+**Two P&L figures and the bridge** (Jack 2027-01-02: "Do the same for Polymarket dash. Also Polymarket dash doesn't have waterfall chart of performance eg rewards, new fills, carry"). Every window shows the P&L at the mid-price (the figure the page always had, and the one the loss stop uses) and, beside it, at Polymarket's last trade. The bot writes the last trade it reads with each book into the `pnl_*.jsonl` rows. For the closes before that, `python polymarket_last_trades.py` fills `last_trades.json` from Polymarket's public trade tape; a window with a price missing says how many instead of showing a figure. The bridge goes from the modelled rewards over new fills and carry to the net, with our positions rebuilt from the `fills` and `settled` rows.
 
 **Its section "Unquoted, new and upcoming"** (Jack 2026-12-30: "Make sure Polymarket dashboard has a section that shows unquoted markets, new markets, upcoming markets"; `polymarket_board.py`). Each time the bot reads the reward list, every half hour, a child process (`polymarket_fair.py board`) looks at every paying market outside sport:
 - **Unquoted**, by kind and by event, with the reason: the bot's own word where it has a rule for the market, else what the matcher made of it, or that the kind was decided against or never looked at. The dollars are what 50 a side at the best prices would be paid **by the model, before any loss on fills and with no outside price**: they say where to look, not what to quote. A kind that stays out shows the rule that keeps it out (`OUT`).

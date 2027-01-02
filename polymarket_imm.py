@@ -1279,6 +1279,7 @@ class PolymarketIMM:
         self.tapes: Dict[str, Tape] = {}
         self._paper_n = 0
         self.marks: Dict[str, int] = {}
+        self.lasts: Dict[str, int] = {}                 # where each market last traded, for the dashboard
         self.cooldown: Dict[Tuple[str, str], float] = {}
         self.market_halt: Dict[str, float] = self._load_halts()
         self.recent_fills: Dict[str, List[Tuple[float, str, int]]] = {}
@@ -1482,6 +1483,7 @@ class PolymarketIMM:
         if self.booked or not self.live:         # October's live inventory comes from the exchange
             state["positions"] = {s: [p.pos, p.avg, p.realized] for s, p in held.items()}
             state["marks"] = {s: self.marks[s] for s in held if s in self.marks}
+            state["lasts"] = {s: self.lasts[s] for s in held if s in self.lasts}
         try:
             pf.write_json(os.path.join(self.dir, "state.json"), state)
             self._state_ts = time.time()
@@ -1556,6 +1558,7 @@ class PolymarketIMM:
         if self.booked or not self.live:
             self.ledger.update({s: Position(*v) for s, v in (state.get("positions") or {}).items()})
             self.marks = {s: int(m) for s, m in (state.get("marks") or {}).items()}
+            self.lasts = {s: int(m) for s, m in (state.get("lasts") or {}).items()}
         if self.risk:
             self.risk = pr.RiskBook(self._title, log, state.get("risk"), self._sink)
         if self.booked and state.get("trades_from"):
@@ -2660,11 +2663,13 @@ class PolymarketIMM:
 
     def pnl_row(self) -> None:
         """The dashboard's row: the day so far, and by market [modelled rewards today, trading
-        P&L since the first order]."""
+        P&L since the first order], then for what we ever held [.., our mark, its last trade]."""
         self._pnl_ts = time.time()
         rows = {s: [round(v, 4), 0.0] for s, v in self.slug_accrued.items()}
         for s, p in list(self.ledger.items()):
-            rows.setdefault(s, [0.0, 0.0])[1] = round(p.realized + p.mtm(self.marks.get(s, int(p.avg))), 4)
+            row = rows.setdefault(s, [0.0, 0.0])
+            row[1] = round(p.realized + p.mtm(self.marks.get(s, int(p.avg))), 4)
+            row += [None if m is None else m / PIPS for m in (self.marks.get(s), self.lasts.get(s))]
         pnl = self.day_pnl()
         self._sink("pnl", {"day": self.day, "rewards": round(self.accrued_day, 4),
                            "pnl": None if pnl is None else round(pnl, 4), "fills": self.day_fills,
@@ -2707,6 +2712,9 @@ class PolymarketIMM:
                 continue                         # the quote loop marks these
             try:
                 md = self.client.book(slug)
+                last_px = book_stats(md)[1]
+                if last_px is not None:
+                    self.lasts[slug] = last_px
                 mark = self._mark(slug, *parse_book(md))
                 if mark is not None and md.get("state") in (None, "MARKET_STATE_OPEN"):
                     self.marks[slug] = mark
@@ -3095,6 +3103,8 @@ class PolymarketIMM:
                 self.cancel_market(slug, f"state {md.get('state')}")
                 continue
             last_px = book_stats(md)[1]
+            if last_px is not None:
+                self.lasts[slug] = last_px
             ext_b, ext_o = self.others(slug, md)
             if self.cfg.fair_gate:
                 self.fairs.saw(slug, ext_b, ext_o, now)

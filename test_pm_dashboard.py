@@ -13,6 +13,7 @@ from unittest import mock
 import imm_dashboard_script_check as K
 import polymarket_fair as pf
 import pm_dashboard as D
+import polymarket_last_trades as L
 
 DEM = "ewc-usp-party-2028-11-07-dem"
 SKI = "skistc-alta-2099-01-31-130in"
@@ -116,6 +117,42 @@ class Build(Page):
         self.assertEqual((dem["side"], dem["m5"], dem["m30"], dem["now"], dem["edge"]), ("ask", -0.02, 0.03, 0.03, 0.01))
         self.assertEqual((ski["m5"], ski["m30"], ski["now"], ski["edge"]), (None, None, 0.02, 0.02))
 
+    def split(self, run, k="today"):
+        """slug -> (new fills, carry by price, carry by settling, what the last trade adds)."""
+        m = D.build(run, NOW)["windows"][k]["markets"]
+        return {s: (round(r["pnl"] - r.get("cr", 0) - r.get("cs", 0), 2), r.get("cr", 0), r.get("cs", 0), r.get("gap", 0)) for s, r in m.items()}
+
+    def last_rows(self, run, ski, dem=(1.0, -1.5, 0.675, 0.60)):
+        put(run, "pnl_2099-01-02.jsonl", {"ts": iso(NOW - 30), "day": "2099-01-02", "rewards": 5.0, "pnl": -3.0, "markets": {SKI: list(ski), DEM: list(dem)}})
+
+    def test_the_bridge_tells_new_fills_from_what_was_held(self):
+        run = sample(self.root)                                      # 50 held overnight at 0.428 (the P&L says so), 0.408 now; 20 sold today
+        self.assertEqual({s: v[:3] for s, v in self.split(run).items()}, {SKI: (0.0, -1.0, 0), DEM: (-2.0, 0, 0)})
+        self.assertEqual({s: v[:3] for s, v in self.split(run, "all").items()}, {SKI: (0.5, 0, 0), DEM: (-1.5, 0, 0)})
+
+    def test_carry_runs_to_what_a_market_settled_at(self):
+        run = sample(self.root)
+        put(run, "settled_2099-01-02.jsonl", {"ts": iso(NOW - 900), "slug": SKI, "pos": 50, "yes": 1.0, "realized": 30.1})
+        self.last_rows(run, (4.0, 30.1, 0.9, 0.9))                   # the mark of before it settled is not its price
+        self.assertEqual(self.split(run)[SKI], (0.0, 0, 28.6, None))
+
+    def test_a_position_closed_in_the_window_carries_to_the_price_now(self):
+        run = sample(self.root)
+        put(run, "fills_2099-01-02.jsonl", {"ts": iso(NOW - 900), "slug": SKI, "side": "ask", "qty": 50, "price": 0.45, "fair": 0.45, "rebate": 0.0})
+        self.last_rows(run, (4.0, 2.6, 0.47, 0.5))
+        self.assertEqual(self.split(run)[SKI][:3], (-1.0, 2.1, 0))   # sold 2c under where it is
+
+    def test_at_the_last_trade_only_once_every_one_is_known(self):
+        run = sample(self.root)
+        self.last_rows(run, (4.0, 0.5, 0.408, 0.50))
+        self.assertEqual([self.split(run, k)[SKI][3] for k in ("today", "yday", "all")], [None, None, 4.6])        # no price for the close of 01-01
+        self.assertEqual([d["gap"] for d in D.build(run, NOW)["days"]], [None, None])
+        with open(os.path.join(run, L.OUT), "w", encoding="utf-8") as f:
+            json.dump({"2099-01-01": {SKI: 0.44}}, f)
+        self.assertEqual([self.split(run, k)[SKI][3] for k in ("today", "yday", "all")], [4.0, 0.6, 4.6])
+        self.assertEqual(self.split(run)[DEM][3], 1.5)               # short, and last sold under our mark
+        self.assertEqual([d["gap"] for d in D.build(run, NOW)["days"]], [0.6, 5.5])
+
     def test_when_a_pass_last_finished(self):
         run = sample(self.root)
         self.assertEqual(D.build(run, NOW)["health"]["at"], NOW - 20)                    # not updated_at: that moves when a pass fails
@@ -196,6 +233,41 @@ class Render(Page):
             for view, w, h in K.VIEWS:
                 marks, bad, _ = K.check_view(K.browser(), url, view, name, w, h, self.root)
                 self.assertEqual((bad, marks["sections"]), ([], 13), (name, view))
+            if name == "full":
+                dom = K.dump_dom(K.browser(), url, 1400, 1000, os.path.join(self.root, "profile"))
+                self.assertIn("last trade still loading, 2 markets left", dom)
+                self.assertIn("new fills −$2.00, carry re-marked −$1.00", dom)
+
+
+class LastTrades(Page):
+    DAYS = {"2099-01-01": (MIDNIGHT, ["a", "b"]), "2099-01-02": (MIDNIGHT + 86400, ["a", "c"])}
+
+    def tape(self, *rows):
+        """(seconds from the first close, market, price) as the tape writes them: Eastern time."""
+        return [b"Transaction Time,Symbol,Last Price,Last Quantity"] + [
+            f"{datetime.fromtimestamp(MIDNIGHT + t, D.ET).isoformat(timespec='milliseconds')},{s},{px},1".encode() for t, s, px in rows]
+
+    def test_the_last_one_before_each_close(self):
+        files = {"2099-01-02": self.tape((-9000, "a", 0.2), (-60, "b", 0.3), (-5, "other", 0.9), (-1, "a", 0.25), (5, "a", 0.5), (9, "c", 0.6)),
+                 "2099-01-03": self.tape((80000, "c", 0.7), (86500, "a", 0.9))}
+        self.assertEqual(L.from_tape(self.DAYS, "2099-01-02", files.get), {"2099-01-01": {"a": 0.25, "b": 0.3}, "2099-01-02": {"a": 0.5, "c": 0.7}})
+        del files["2099-01-03"]                                      # not posted yet: that day is not answered from half a tape
+        self.assertEqual(L.from_tape(self.DAYS, "2099-01-02", files.get), {"2099-01-01": {"a": 0.25, "b": 0.3}})
+
+    def test_a_book_answers_only_for_a_market_quiet_since(self):
+        at = {"a": (MIDNIGHT + 60, "0.5"), "b": (MIDNIGHT - 60, "0.3"), "c": None}
+        client = mock.Mock(book=lambda s: {"stats": {"lastTradeSetTime": iso(at[s][0]), "lastTradePx": {"value": at[s][1]}} if at[s] else {}})
+        self.assertEqual(L.from_books(self.DAYS, client, 0), {"2099-01-01": {"b": 0.3}, "2099-01-02": {"a": 0.5}})
+
+    def test_it_asks_for_what_the_page_lacks_and_keeps_it(self):
+        run = sample(self.root)
+        need, first = L.wanted(run, {})
+        self.assertEqual((need, first), ({"2099-01-01": (MIDNIGHT + 5, [SKI])}, "2099-01-02"))       # bought at 18:00 ET: the next trade day's tape
+        with mock.patch.object(L, "from_tape", return_value={"2099-01-01": {SKI: 0.44}}), mock.patch.object(L, "from_books") as books:
+            self.assertEqual(L.main(["--run", run]), 0)
+        books.assert_not_called()
+        self.assertEqual(pf.read_json(os.path.join(run, L.OUT)), {"2099-01-01": {SKI: 0.44}})
+        self.assertEqual(L.wanted(run, pf.read_json(os.path.join(run, L.OUT)))[0], {})
 
 
 if __name__ == "__main__":

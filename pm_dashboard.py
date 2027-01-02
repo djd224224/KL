@@ -13,6 +13,10 @@ exchange, no keys, no orders.
 Where each number comes from:
 - modelled rewards and trading P&L: the bot's `pnl` rows (every 5 minutes, and as a day ends),
   by market. Trading P&L is marked to market and includes the exchange's rebates.
+- the same positions at Polymarket's last trade: the same rows since 2027-01-02, and before that
+  last_trades.json, which polymarket_last_trades.py filled from Polymarket's own trade tape.
+- the bridge: our positions as the `fills` and `settled` rows build them. Carry is what the window
+  began with, from its price then to its price at the end or what it settled at; new fills are the rest.
 - paid rewards: earnings.json, what Polymarket's own list says it paid, by day and family.
 - mark-outs: a fill against the middle of the others' book 5 and 30 minutes later, from the
   `cycle` rows (one per market every 5 minutes).
@@ -155,8 +159,9 @@ def read_days(run: str, st: dict, pnl: Dict[str, List[dict]], paid: Dict[str, Di
     return out
 
 
-def read_fills(run: str, marks: Dict[str, float], now: float) -> List[dict]:
-    """Every fill with what it was worth later, per contract on our side, in $."""
+def read_fills(run: str, marks: Dict[str, float], now: float, mids: Optional[dict] = None) -> List[dict]:
+    """Every fill with what it was worth later, per contract on our side, in $. `mids` takes the
+    prices read for it."""
     fills = []
     for _, path in files(run, "fills"):
         for r in rows_of(path):
@@ -166,7 +171,8 @@ def read_fills(run: str, marks: Dict[str, float], now: float) -> List[dict]:
                               "fair": r.get("fair"), "rebate": r.get("rebate")})
     fills.sort(key=lambda r: r["t"])
     want = {f["slug"] for f in fills if now - f["t"] < MARKOUT_DAYS * 86400}
-    mids = read_mids(run, want, now)
+    mids = {} if mids is None else mids
+    mids.update(read_mids(run, want, now))
     for f in fills:
         sign = 1.0 if f["side"] == "bid" else -1.0
         for name, secs in (("m5", 300.0), ("m30", 1800.0)):
@@ -176,6 +182,75 @@ def read_fills(run: str, marks: Dict[str, float], now: float) -> List[dict]:
         f["now"] = None if m is None else round(sign * (m - f["px"]), 4)
         f["edge"] = None if f["fair"] is None else round(sign * (f["fair"] - f["px"]), 4)
     return fills
+
+
+def read_settled(run: str) -> List[dict]:
+    """What our positions in resolved markets were paid, oldest first."""
+    out = [{"t": epoch(r.get("ts")), "slug": r.get("slug"), "yes": r.get("yes")} for _, path in files(run, "settled") for r in rows_of(path)]
+    return sorted((r for r in out if r["t"] and r["slug"] and r["yes"] is not None), key=lambda r: r["t"])
+
+
+def books(pnl: Dict[str, List[dict]], fills: List[dict], settled: List[dict], lasts: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, list]]:
+    """ET day -> what we held at its last row: slug -> [contracts (short negative), our mark, the last trade].
+    Rows from before 2027-01-02 have no mark: it follows from the P&L, which is cash + contracts x mark."""
+    events = sorted([(f["t"], 0, f) for f in fills] + [(r["t"], 1, r) for r in settled], key=lambda e: e[:2])
+    pos: Dict[str, float] = {}
+    cash: Dict[str, float] = {}
+    out: Dict[str, Dict[str, list]] = {}
+    i = 0
+    for day, rows in pnl.items():
+        while i < len(events) and events[i][0] <= rows[-1]["t"]:
+            _, paid, e = events[i]
+            s, i = e["slug"], i + 1
+            qty = -pos.get(s, 0.0) if paid else e["qty"] if e["side"] == "bid" else -e["qty"]
+            cash[s] = cash.get(s, 0.0) - qty * (e["yes"] if paid else e["px"]) + (0.0 if paid else e["rebate"] or 0.0)
+            pos[s] = pos.get(s, 0.0) + qty
+        book = out[day] = {}
+        for s, v in (rows[-1].get("markets") or {}).items():
+            n = pos.get(s, 0.0)
+            if abs(n) > 1e-6:
+                mark = v[2] if len(v) > 2 and v[2] is not None else round(min(max((v[1] - cash[s]) / n, 0.0), 1.0), 4)
+                last = v[3] if len(v) > 3 and v[3] is not None else (lasts.get(day) or {}).get(s)
+                book[s] = [n, mark, last]
+    return out
+
+
+def gaps(book: Dict[str, list]) -> Dict[str, Optional[float]]:
+    """slug -> what the position is worth at the last trade less at our mark; None while that trade is not known."""
+    return {s: None if last is None else n * (last - mark) for s, (n, mark, last) in book.items()}
+
+
+def add_split(out: Dict[str, dict], pnl: Dict[str, List[dict]], held: Dict[str, Dict[str, list]], days: List[str], fills: List[dict],
+              settled: List[dict], mids: Dict[str, Tuple[List[float], List[float]]]) -> None:
+    """Onto window_markets' rows: `cr` what the window's opening positions made by their price, `cs` by
+    settling in it, `gap` what the last trade adds to the P&L (None: not known yet)."""
+    inside, before = [d for d in days if d in pnl], [d for d in pnl if d < (days[0] if days else "")]
+    if not inside:
+        return
+    first, last = held[before[-1]] if before else {}, held[inside[-1]]
+    t0, t1 = pnl[before[-1]][-1]["t"] if before else 0.0, pnl[inside[-1]][-1]["t"]
+    rows = pnl[inside[-1]][-1].get("markets") or {}
+    paid = {r["slug"]: r["yes"] for r in reversed(settled) if t0 < r["t"] <= t1}
+    traded = {f["slug"]: f["px"] for f in fills if t0 < f["t"] <= t1}
+
+    def end_mark(slug: str, mark: float) -> float:
+        """Its price as the window ends, also when we no longer hold it."""
+        v = rows.get(slug) or []
+        if slug in last:
+            return last[slug][1]
+        if len(v) > 2 and v[2] is not None:
+            return v[2]
+        ts, ms = mids.get(slug, ([], []))
+        i = bisect.bisect_right(ts, t1) - 1
+        return ms[i] if i >= 0 and ts[i] > t0 else traded.get(slug, mark)
+    was, now = gaps(first), gaps(last)
+    for s in set(first) | set(last):
+        r = out.setdefault(s, {"rew": 0.0, "pnl": 0.0, "fills": 0, "cts": 0.0, "usd": 0.0})
+        if s in first:
+            n, mark = first[s][:2]
+            r["cs" if s in paid else "cr"] = round(n * ((paid[s] if s in paid else end_mark(s, mark)) - mark), 4)
+        a, b = was.get(s, 0.0), now.get(s, 0.0)
+        r["gap"] = None if a is None or b is None else round(b - a, 4)
 
 
 def read_mids(run: str, slugs: set, now: float) -> Dict[str, Tuple[List[float], List[float]]]:
@@ -325,13 +400,22 @@ def build(run: str, now: Optional[float] = None) -> dict:
     for m in st.get("markets") or []:
         if m.get("bid") is not None and m.get("ask") is not None:
             marks.setdefault(m["slug"], (m["bid"] + m["ask"]) / 2)
-    fills = read_fills(run, marks, now)
+    mids: dict = {}
+    fills, settled = read_fills(run, marks, now, mids), read_settled(run)
+    at_close = books(pnl, fills, settled, pf.read_json(os.path.join(run, "last_trades.json")))
+    for d in days:
+        if d["d"] in pnl:
+            one: Dict[str, dict] = {}
+            add_split(one, pnl, at_close, [d["d"]], [], [], {})
+            far = [r["gap"] for r in one.values()]
+            d["gap"] = None if None in far else round(sum(far), 4)
     sel = files(run, "selection")
     picked = tail_row(sel[-1][1]) if sel else {}
     first = min([d["d"] for d in days] + [today])
     wins = windows(today, first, now)
     for w in wins.values():
         w["markets"] = window_markets(pnl, w["days"], fills, w["start"], w["end"])
+        add_split(w["markets"], pnl, at_close, w["days"], fills, settled, mids)
         w["curve"] = curve(pnl, w["days"])
     info = pf.read_json(os.path.join(run, "markets.json"))
     labels = {m["slug"]: m.get("label") for m in st.get("markets") or []}
@@ -374,6 +458,7 @@ def render(model: dict) -> str:
             ("/*__CSS__*/", cut(kalshi, "<style>", "</style>")[len("<style>"):]),
             ("/*__UTILITIES__*/", cut(kalshi, "/* ======================= utilities", "/* ======================= state")),
             ("/*__CHARTS__*/", cut(kalshi, "/* ======================= charts", "\nfunction mktCell")),
+            ("/*__BRIDGE__*/", cut(kalshi, "/* the window's P&L as a bridge", "\n/* maker-fill mark-outs")),
             ("/*__DATA__*/null", blob)):               # last: nothing in the data is ever replaced
         if page.count(mark) != 1:
             raise ValueError(f"pm_dashboard_template.html must have {mark} once")
