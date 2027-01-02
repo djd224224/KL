@@ -670,6 +670,28 @@ class TestFairQuotes(unittest.TestCase):
         self.assertEqual(at(fair(0.40), times=3), {"bid": (40, 150.0), "ask": (43, 150.0)})
         self.assertEqual(at(replace(fair(0.36), source="book")), {})            # its own price: no second opinion
 
+    def test_a_limit_one_way_rests_that_side_alone_and_needs_no_other_side_in_the_book(self):
+        """A coin strike past the end of Kalshi's ladder (Jack 2027-01-02: "theze should quote"): "$28,000
+        or above" has bids at 97c and no offer anywhere under a dollar."""
+        floor = replace(fair(0.98), slack=-0.01, min_ask=1.0)           # worth at least 98c
+        top = replace(fair(0.01), slack=-0.01, max_bid=0.0)             # worth at most 1c
+        self.assertEqual((floor.one_way, top.one_way, fair(0.5).one_way, replace(top, source="book").one_way), ("bid", "ask", "", ""))
+
+        def at(f, bids, asks, **kw):
+            c = cfg(fair_gate=True, levels=((0, 100.0),), **kw)
+            return [(x.side, x.price // C, x.size) for x in pm.build_quotes(bids, asks, C, 1.0, c.levels, 1500, 0.0, c, fair=f)]
+        bids, asks = [(98 * C, 0.03), (97 * C, 5000.0)], [(2 * C, 0.03), (3 * C, 5000.0)]
+        self.assertEqual(at(floor, bids, []), [("bid", 97, 50.0)])                  # past the dust; half size, the long-shot side
+        self.assertEqual(at(floor, bids, [(99 * C, 7000.0)]), [("bid", 97, 50.0)])  # an offer there is not joined
+        self.assertEqual(at(top, [], asks), [("ask", 3, 50.0)])
+        self.assertEqual(at(top, [(1 * C, 6000.0)], asks), [("ask", 3, 50.0)])
+        self.assertEqual((at(floor, [], asks), at(top, bids, [])), ([], []))        # its own side has to be there
+        self.assertEqual(at(replace(floor, p=0.96), bids, []), [])                  # Kalshi's bidders pay 96c: no bid at 97c
+        self.assertEqual(at(replace(top, p=0.03), [], asks), [])                    # ... and offered at 3c there: no ask at 3c
+        self.assertEqual(at(replace(top, p=0.02), [], asks), [("ask", 3, 50.0)])
+        self.assertEqual(at(fair(0.98), bids, []), [])                              # any other fair: a one-sided book is left alone
+        self.assertEqual(at(None, bids, []), [])
+
     def test_no_bid_above_the_fair_and_no_ask_below_it(self):
         self.assertEqual(self.quotes(fair(0.395)), {"bid": 39, "ask": 43})      # one tick back
         self.assertEqual(self.quotes(fair(0.385)), {"ask": 43})                 # two is too far
@@ -1054,7 +1076,7 @@ class TestFairRun(unittest.TestCase):
     def test_the_switches_of_the_fairs(self):
         c = cfg(status_root=tempfile.mkdtemp(), name="fair-test", fair_gate=True)
         fairs = pm.PolymarketIMM(c, live=False, client=_Exchange([DEM], None)).fairs
-        for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt"), ("figures", "figures_off.txt"), ("coins", "coin_each_off.txt")):
+        for part, name in (("yields", "treasury_off.txt"), ("homes", "zillow_off.txt"), ("crypto", "crypto_off.txt"), ("figures", "figures_off.txt"), ("coins", "coin_each_off.txt"), ("ends", "coin_ends_off.txt")):
             self.assertEqual(getattr(fairs, part + "_off_file"), os.path.join(c.status_root, c.name, name))
 
     def test_who_runs_in_2028_is_not_quoted(self):

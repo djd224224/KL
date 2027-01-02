@@ -336,6 +336,75 @@ class TestTwins(unittest.TestCase):
         for bid, ask, why in ((0, 0.01, "one-sided"), (0.50, 0.54, "wide")):                # the temperatures' rule is not theirs
             self.assertIn(why, pf.twin_fairs({BTC: ""}, 1000.0, book(bid, ask))[1][BTC])
 
+    def test_a_coin_strike_past_the_end_of_kalshis_ladder_takes_the_limit_that_end_sets(self):
+        """Jack 2027-01-02, of 81 such strikes the alert listed: "theze should quote"."""
+        up = lambda k, bid, ask: kalshi(f"KXBTCD-27JAN0817-T{k}", bid, ask, strike_type="greater", floor_strike=k)   # noqa: E731
+        ladder = [up(36499.99, 0.98, 0.99), up(36999.99, 0.97, 0.98), up(60499.99, 0, 0.02), up(60999.99, 0, 0.01)]
+        low, high, inside = (f"cpc-btc-above-wk-2027-01-08-{k}" for k in (28000, 61500, 50000))
+        get = lambda path, params: {"markets": ladder}   # noqa: E731
+        fairs, why = pf.twin_fairs({low: "$28,000 or above", high: "$61,500 or above", inside: "$50,000 or above"}, 1000.0, get)
+        # likelier than Kalshi's lowest strike: worth its bid at least, so a bid a cent under it and never an ask
+        self.assertEqual((fairs[low].p, fairs[low].one_way, fairs[low].ticker), (0.98, "bid", "KXBTCD-27JAN0817-T36499.99"))
+        self.assertEqual([round(fairs[low].edge(side), 4) for side in ("bid", "ask")], [0.97, 1.0])
+        # a part of Kalshi's highest: worth its ask at most, so an ask a cent over it and never a bid
+        self.assertEqual((fairs[high].p, fairs[high].one_way, fairs[high].ticker), (0.01, "ask", "KXBTCD-27JAN0817-T60999.99"))
+        self.assertEqual([round(fairs[high].edge(side), 4) for side in ("bid", "ask")], [0.0, 0.02])
+        # in a gap of the ladder, with nobody bidding for the strike over it: the strike under it is offered at 98c, and
+        # that is all Kalshi says of it (true, and no use: an ask at 99c)
+        self.assertEqual((why, fairs[inside].p, fairs[inside].one_way), ({}, 0.98, "ask"))
+        # the same off the order books of the markets a pass quotes
+        books = lambda path, params: {"markets": ladder, "orderbooks": [order_book(m) for m in ladder[:2]]}   # noqa: E731
+        again = pf.known_fairs({low: fairs[low].ticker}, 1000.0, books)[0][low]
+        self.assertEqual((again.p, again.one_way), (0.98, "bid"))
+        # nobody bids for Kalshi's lowest strike, or it is closed: no limit, no quote
+        ladder[0] = up(36499.99, 0, 0.99)
+        self.assertEqual(pf.twin_fairs({low: ""}, 1000.0, get), ({}, {low: "Kalshi: no bid at the end of its ladder"}))
+        ladder[0] = {**up(36499.99, 0.98, 0.99), "status": "closed"}
+        self.assertEqual(pf.twin_fairs({low: ""}, 1000.0, get), ({}, {low: "Kalshi: closed"}))
+        ladder[0] = up(36499.99, 0.98, 0.99)
+        self.addCleanup(pf._coin_ends, True)
+        pf._coin_ends(False)                     # the file coin_ends_off.txt: as before
+        self.assertEqual(pf.twin_fairs({low: ""}, 1000.0, get), ({}, {low: "no match in KXBTCD-27JAN0817"}))
+        self.assertEqual(pf.known_fairs({low: fairs[low].ticker}, 1000.0, books), ({}, {low: "no match in KXBTCD-27JAN0817"}))
+
+    def test_a_range_inside_the_end_of_kalshis_ranges_is_worth_at_most_that_end(self):
+        cut = lambda k, kind, lo, hi, bid, ask: kalshi(f"KXBTC-27JAN0817-{k}", bid, ask, strike_type=kind, floor_strike=lo, cap_strike=hi)   # noqa: E731
+        ranges = [cut("T37000", "less", None, 37000, 0.01, 0.03), cut("B37250", "between", 37000, 37499.99, 0, 0.01),
+                  cut("T60999.99", "greater", 60999.99, None, 0, 0.01)]
+        get = lambda path, params: {"markets": ranges}   # noqa: E731
+        slug = "cpc-btc-range-wk-2027-01-08-{}".format
+        titles = {slug(28000): "$28,000 to $28,499.99", slug("below-28000"): "$27,999.99 or below", slug(36500): "$36,500 to $36,999.99",
+                  slug(61000): "$61,000 to $61,499.99", slug("above-67000"): "$67,000 or above",
+                  slug(36800): "$36,800 to $37,299.99", slug(45000): "$45,000 to $45,499.99"}
+        fairs, why = pf.twin_fairs(titles, 1000.0, get)
+        self.assertEqual({s[-11:]: (f.p, f.one_way, f.ticker[-6:]) for s, f in fairs.items()}, {
+            "01-08-28000": (0.03, "ask", "T37000"), "below-28000": (0.03, "ask", "T37000"), "01-08-36500": (0.03, "ask", "T37000"),
+            "01-08-61000": (0.01, "ask", "999.99"), "above-67000": (0.01, "ask", "999.99")})
+        self.assertEqual(round(fairs[slug(28000)].edge("ask"), 4), 0.04)
+        # one that reaches past Kalshi's end, and one Kalshi would have in the middle of its ranges: nothing says what they are worth
+        self.assertEqual(why, dict.fromkeys((slug(36800), slug(45000)), "no match in KXBTC-27JAN0817"))
+
+    def test_a_coin_strike_between_two_of_kalshis_is_on_the_line_between_them(self):
+        up = lambda k, bid, ask: kalshi(f"KXXRPD-27JAN0817-T{k}", bid, ask, strike_type="greater", floor_strike=k)   # noqa: E731
+        xrp = "cpcxrp-xrp-above-wk-2027-01-08-0p75"
+        read = lambda *ms: pf.twin_fairs({xrp: "$0.75000 or above"}, 1000.0, lambda path, params: {"markets": list(ms)})   # noqa: E731
+        far = [up(0.7199, 0.48, 0.49), up(0.7799, 0.12, 0.13)]            # further off than the two beside it
+        fair = read(*far, up(0.7399, 0.33, 0.34), up(0.7599, 0.20, 0.22))[0][xrp]
+        self.assertEqual((round(fair.p, 4), fair.one_way, [round(x, 4) for x in fair.mids], fair.width), (0.2719, "", [0.335, 0.21], 0.02))
+        self.assertEqual(fair.ticker, "KXXRPD-27JAN0817-T0.7399,KXXRPD-27JAN0817-T0.7599")
+        self.assertEqual([round(fair.edge(side), 4) for side in ("bid", "ask")], [0.2619, 0.2819])       # a cent inside, like any coin
+        rows = [up(0.7399, 0.33, 0.34), up(0.7599, 0.20, 0.22)]
+        books = lambda path, params: {"markets": rows, "orderbooks": [order_book(m) for m in rows]}   # noqa: E731
+        self.assertEqual(round(pf.known_fairs({xrp: fair.ticker}, 1000.0, books)[0][xrp].p, 4), 0.2719)
+        # only the less likely strike has a bid, its book no fair: that limit alone, from below
+        fair = read(up(0.7399, 0.96, 1.0), up(0.7599, 0.96, 1.0))[0][xrp]
+        self.assertEqual((fair.p, fair.one_way, fair.ticker), (0.96, "bid", "KXXRPD-27JAN0817-T0.7599"))
+        # only the likelier one is offered: from above
+        fair = read(up(0.7399, 0, 0.02), up(0.7599, 0, 0.02))[0][xrp]
+        self.assertEqual((fair.p, fair.one_way, fair.ticker), (0.02, "ask", "KXXRPD-27JAN0817-T0.7399"))
+        # a limit each way and no fair book between them: a guess, not quoted
+        self.assertEqual(read(up(0.7399, 0.30, 0.40), up(0.7599, 0.25, 0.35)), ({}, {xrp: "Kalshi: no tight book beside its strike"}))
+
     def test_rain_is_one_read_and_an_event_for_each_city(self):
         calls = []
 
@@ -1388,6 +1457,18 @@ class TestOwnPrice(_Book):
             os.remove(self.book.coins_off_file)
             self.book.tick()
             self.assertEqual((pf.groups(btc), pf.groups(sol)), (["coin:btc:2099-01-08"], ["coin:sol:2099-01-08"]))
+
+    def test_the_file_that_takes_coin_strikes_kalshi_does_not_list_out(self):
+        self.addCleanup(pf._coin_ends, True)
+        self.book.ends_off_file = os.path.join(self.root, "coin_ends_off.txt")
+        with mock.patch.object(self.book, "refresh_twins"):
+            open(self.book.ends_off_file, "w").close()
+            self.book.tick()
+            self.assertEqual((pf.COIN_ENDS, self.book.ends_off), (False, True))
+            self.assertIn("coin strikes past the end of Kalshi's ladder are switched off", self.logs)
+            os.remove(self.book.ends_off_file)
+            self.book.tick()
+            self.assertEqual((pf.COIN_ENDS, self.book.ends_off), (True, False))
 
     def test_the_file_that_takes_published_figures_out(self):
         flu = "aidcus-hpai-iowa-commercial-2099-02-28"

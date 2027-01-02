@@ -912,17 +912,23 @@ def build_quotes(ext_bids: List[Level], ext_offers: List[Level], tick: int, min_
     a bet one way, so it keeps the day's size overnight.
     half_sides rest half size. `times` is the overnight step, on the sizes and on the position cap.
     `short` is given the sides left out only because they hold too few contracts: (our orders, how
-    many are missing with them). `band` is where the middle must be; None = cfg.mid_band."""
-    if not ext_bids or not ext_offers:
+    many are missing with them). `band` is where the middle must be; None = cfg.mid_band.
+    A fair that is a limit one way (`Fair.one_way`: a coin strike past the end of Kalshi's ladder,
+    Jack 2027-01-02: "theze should quote") rests that side alone: at 97c the book of a near-certain
+    strike has bids and no offer to lead, and its middle is by its nature outside any band."""
+    way = fair.one_way if cfg.fair_gate and fair is not None else ""
+    if (not ext_bids and way != "ask") or (not ext_offers and way != "bid"):
         return []                      # one-sided book: quoting it would be leading
-    bb, ba = ext_bids[0][0], ext_offers[0][0]
+    bb, ba = ext_bids[0][0] if ext_bids else 0, ext_offers[0][0] if ext_offers else PIPS
     if bb >= ba:
         return []
     mid = (bb + ba) / 2 / PIPS
-    lo, hi = band or cfg.mid_band
+    lo, hi = (0.0, 1.0) if way else band or cfg.mid_band
     if not (lo <= mid <= hi):
         return []
-    if cfg.fair_gate:
+    if way:
+        halted_sides = halted_sides | {"ask" if way == "bid" else "bid"}
+    elif cfg.fair_gate:
         if fair is None:
             return []
         off = mid - fair.p
@@ -1309,6 +1315,7 @@ class PolymarketIMM:
             homes_off_file=os.path.join(cfg.status_root, cfg.name, "zillow_off.txt"),
             figures_off_file=os.path.join(cfg.status_root, cfg.name, "figures_off.txt"),
             coins_off_file=os.path.join(cfg.status_root, cfg.name, "coin_each_off.txt"),
+            ends_off_file=os.path.join(cfg.status_root, cfg.name, "coin_ends_off.txt"),
             book_off_file=os.path.join(cfg.status_root, cfg.name, "book_fairs_off.txt"),
             kalshi_off_file=os.path.join(cfg.status_root, cfg.name, "kalshi_kinds_off.txt"),
             awards_off_file=os.path.join(cfg.status_root, cfg.name, "awards_own_off.txt"),

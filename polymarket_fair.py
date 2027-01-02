@@ -78,6 +78,7 @@ TWIN_BAND = 0.03
 STATE_SLACK = 0.01       # a state winner's quote may sit this far past its fair (0 = never past it)
 COIN_SLACK = -0.01       # ... and a coin's stays this far inside it: the coin moves between two reads
 COIN_LAST_H = 12.0       # coins are out this long before 5 PM ET of their Friday: a strike then swings on the minute
+COIN_ENDS = True         # a coin strike Kalshi does not list is priced off the strikes beside it (`_beside_fair`); FairBook sets it from `ends_off_file`
 SKI_S = 20 * 60.0        # the ski child starts this often ...
 SKI_KILL_S = 25 * 60.0   # ... and is stopped when it runs this long
 SKI_MAX_AGE_S = 50 * 60.0
@@ -142,6 +143,16 @@ class Fair:
         if side == "bid":
             return min(self.p + self.slack, 1.0 if self.max_bid is None else self.max_bid)
         return max(self.p - self.slack, 0.0 if self.min_ask is None else self.min_ask)
+
+    @property
+    def one_way(self) -> str:
+        """The only side ("bid" | "ask") that may rest where Kalshi's book sets a limit one way and
+        no middle (`_end_fair`: a coin strike past the end of its ladder, as a rule); "" everywhere
+        else. Such a market's book needs no other side, and its middle may be anywhere."""
+        if self.source != "twin":
+            return ""
+        return "bid" if self.min_ask is not None and self.min_ask >= 1.0 else \
+            "ask" if self.max_bid is not None and self.max_bid <= 0.0 else ""
 
 
 # ---------------------------------------------------------------------------
@@ -639,6 +650,85 @@ def _same_coin(key: Optional[tuple], title: str, m: dict) -> bool:
         and abs(_f(low) - x) < 1e-6 and abs(_f(high) - _f(title.rsplit("$", 1)[-1].replace(",", ""))) <= off
 
 
+def _coin_ends(on: bool) -> bool:
+    global COIN_ENDS
+    COIN_ENDS = bool(on)
+    return COIN_ENDS
+
+
+def _coin_way(slug: str, m: dict, title: str = "") -> str:
+    """The one side a coin strike may rest going by a Kalshi market `m` that is not the same
+    strike. "bid" where ours is the likelier of the two ("$28,000 or above" against Kalshi's lowest,
+    above $36,499.99): it is worth at least what Kalshi's bidders pay for the less likely one. "ask"
+    where ours is a part of Kalshi's (a higher "or above"; a range, or one of Polymarket's two ends,
+    inside the "below" or the "above" that ends Kalshi's ranges): worth at most Kalshi's ask. "" =
+    the same strike, or `m` says nothing of it. Without the `title` a range is taken to end where
+    Kalshi's ranges do (`twin_fairs` chose `m` with it)."""
+    c = _COIN_RE.match(slug)
+    if not c or (c[1], c[2]) not in _COINS:
+        return ""
+    x, off = float(f"{c[5]}.{c[6] or 0}"), _COINS[c[1], c[2]][1]
+    kind, low, high = m.get("strike_type"), m.get("floor_strike"), m.get("cap_strike")
+    if c[2] == "above":
+        if kind != "greater" or low is None:
+            return ""
+        return "bid" if x <= _f(low) + 1e-9 else "ask" if x - _f(low) > off + 1e-9 else ""
+    if kind == "less" and high is not None and c[4] != "above":
+        top = x if c[4] or not title else _f(title.rsplit("$", 1)[-1].replace(",", ""))
+        return "ask" if x < _f(high) and x <= top <= _f(high) + 1e-9 else ""
+    if kind == "greater" and low is not None and c[4] != "below":
+        return "ask" if x > _f(low) + 1e-9 else ""
+    return ""
+
+
+def _coin_beside(slug: str, title: str, markets: List[dict]) -> List[dict]:
+    """Kalshi's markets nearest a coin strike it does not list: the one at the end of its ladder for
+    a strike past it, the likelier and the less likely one for a strike between two; [] = none."""
+    x = float(".".join(g or "0" for g in _COIN_RE.match(slug).group(5, 6)))
+    at = lambda m: abs(_f(m.get("cap_strike") if m.get("floor_strike") is None else m.get("floor_strike")) - x)
+    near: Dict[str, dict] = {}
+    for m in markets:
+        way = _coin_way(slug, m, title)
+        if way and (way not in near or at(m) < at(near[way])):
+            near[way] = m
+    return [near[way] for way in ("ask", "bid") if way in near]
+
+
+def _beside_fair(slug: str, event: str, ms: List[dict], now_ts: float) -> Tuple[Optional[Fair], str]:
+    """The fair of a coin strike Kalshi does not list, off the strikes beside it (`_coin_beside`).
+    Past the end of Kalshi's ladder: the limit that end sets it (`_end_fair`). Between two strikes
+    whose books are fairs: on the straight line between their middles, like any other coin. Where
+    only one of the two has a price on the side that limits ours, that limit alone."""
+    by = {way: m for m in ms if (way := _coin_way(slug, m))}
+    if len(by) == 2 and None not in (p := [kalshi_mid(by[way])[0] for way in ("ask", "bid")]):
+        x = float(".".join(g or "0" for g in _COIN_RE.match(slug).group(5, 6)))
+        x0, x1 = (_f(by[way].get("floor_strike")) for way in ("ask", "bid"))
+        quotes = [_quote(by[way]) for way in ("ask", "bid")]
+        return Fair(p[0] + (p[1] - p[0]) * (x - x0) / (x1 - x0), TWIN_BAND, "twin", event, now_ts, COIN_SLACK,
+                    ",".join(by[way].get("ticker") or "" for way in ("ask", "bid")), mids=tuple(p),
+                    width=round(max(ask - bid for bid, ask in quotes), 4)), ""
+    ends = [(fair, why) for way, m in by.items() for fair, why in [_end_fair(event, m, now_ts, way)]]
+    got = [fair for fair, _ in ends if fair]
+    if len(got) == 1:
+        return got[0], ""
+    return None, "Kalshi: no tight book beside its strike" if got else ends[0][1] if ends else NO_MATCH + event
+
+
+def _end_fair(event: str, m: dict, now_ts: float, way: str) -> Tuple[Optional[Fair], str]:
+    """The limit Kalshi's market `m` sets a coin strike past the end of its ladder (`_coin_way`):
+    `m`'s bid from below, or its ask from above, with TWIN_MIN_SIZE contracts there. A limit one
+    way and no middle: only that side rests (`Fair.one_way`), COIN_SLACK inside it."""
+    if m.get("status") != "active":
+        return None, f"Kalshi: {m.get('status')}"
+    bid, ask = _quote(m)
+    px, size = (bid, m.get("yes_bid_size_fp")) if way == "bid" else (ask, m.get("yes_ask_size_fp"))
+    if not 0 < px < 1 or _f(size) < TWIN_MIN_SIZE:
+        return None, f"Kalshi: no {'bid' if way == 'bid' else 'offer'} at the end of its ladder"
+    return Fair(px, TWIN_BAND, "twin", event, now_ts, COIN_SLACK, m.get("ticker") or "",
+                max_bid=None if way == "bid" else 0.0, min_ask=1.0 if way == "bid" else None,
+                width=round(ask - bid, 4) if 0 < bid < ask < 1 else 0.0), ""
+
+
 def find_twin(twin: Twin, title: str, markets: List[dict]) -> Optional[dict]:
     """The one market in Kalshi's event that matches; two matches are no match."""
     if twin.how == "ticker":
@@ -736,8 +826,10 @@ def known_fairs(tickers: Dict[str, str], now_ts: float, get: Callable[[str, dict
         if all(t in rows for t in legs):
             least = TWIN_MIN_SIZE if len(legs) > 1 or (deeper and _TEMP_RE.match(slug)) else 0.0
             ms = [{**rows[t], **touch(*books[t], least)} for t in legs]
-            fair, reason = _curve_fair(slug, event_of(slug), ms, now_ts, wide) if len(ms) > 1 \
-                else _twin_fair(slug, event_of(slug), ms[0], now_ts, wide)
+            beside = bool(_coin(slug)) and all(_coin_way(slug, m) for m in ms)      # Kalshi's strikes beside ours, not ours
+            fair, reason = ((_beside_fair(slug, event_of(slug), ms, now_ts) if COIN_ENDS else (None, NO_MATCH + event_of(slug)))
+                            if beside else _curve_fair(slug, event_of(slug), ms, now_ts, wide) if len(ms) > 1
+                            else _twin_fair(slug, event_of(slug), ms[0], now_ts, wide))
             if fair:
                 fairs[slug] = fair
             else:
@@ -777,7 +869,9 @@ def twin_fairs(titles: Dict[str, str], now_ts: float, get: Callable[[str, dict],
             if m is None and tw.how == "bucket" and len(markets) > 1:
                 in_books[slug] = ",".join(sorted(x["ticker"] for x in markets))
                 continue
-            fair, reason = _twin_fair(slug, event_of(slug), m, now_ts) if m else (None, NO_MATCH + tw.event)
+            beside = _coin_beside(slug, titles[slug], markets) if m is None and tw.how == "coin" and COIN_ENDS else []
+            fair, reason = _beside_fair(slug, event_of(slug), beside, now_ts) if beside \
+                else _twin_fair(slug, event_of(slug), m, now_ts) if m else (None, NO_MATCH + tw.event)
             if fair:
                 fairs[slug] = fair
             elif _TEMP_RE.match(slug) and ((deeper and reason == THIN) or (wide and reason in (ONE_SIDED, WIDE))):
@@ -989,7 +1083,7 @@ class FairBook:
                  deeper_off_file: str = "", book_off_file: str = "", kalshi_off_file: str = "",
                  awards_off_file: str = "", calm_off_file: str = "", wide_off_file: str = "", crypto_off_file: str = "",
                  yields_off_file: str = "", homes_off_file: str = "", vp_off_file: str = "",
-                 figures_off_file: str = "", coins_off_file: str = ""):
+                 figures_off_file: str = "", coins_off_file: str = "", ends_off_file: str = ""):
         self.root = root
         self.off_file = off_file       # while this file is there, new events are neither looked for nor quoted
         self.weather_off_file = weather_off_file       # ... and this one: no daily weather
@@ -1006,6 +1100,7 @@ class FairBook:
         self.vp_off_file = vp_off_file                 # ... and this one: a running mate only where Kalshi's book is a fair
         self.figures_off_file = figures_off_file       # ... and this one: no published figure on Polymarket's own price
         self.coins_off_file = coins_off_file           # ... and this one: every coin of a week under one limit again
+        self.ends_off_file = ends_off_file             # ... and this one: no coin strike past the end of Kalshi's ladder
         self.log = log
         self.stops = stops       # polymarket_risk.Stops: hand stops and Kalshi's published pauses
         os.makedirs(root, exist_ok=True)
@@ -1073,6 +1168,7 @@ class FairBook:
         self.homes_off = bool(homes_off_file) and os.path.exists(homes_off_file)
         self.figures_off = bool(figures_off_file) and os.path.exists(figures_off_file)
         self.coins_off = _coins_together(bool(coins_off_file) and os.path.exists(coins_off_file))
+        self.ends_off = not _coin_ends(not (ends_off_file and os.path.exists(ends_off_file)))
         self._load_kalshi_files()
         self.load_pairs()
 
@@ -1215,7 +1311,7 @@ class FairBook:
         on = self._each_pass() and not os.path.exists(os.path.join(self.root, STREAM_OFF)) \
             and not kalshi_closed(datetime.now(timezone.utc))
         twins = [s for s in quoted if on and covers(s) == "twin"]
-        fairs = [f for f in map(self.get, twins) if f and f.source == "twin" and f.ticker]
+        fairs = [f for f in map(self.get, twins) if f and f.source == "twin" and f.ticker and not f.one_way]     # a limit is no middle
         self.stream.watch([t for s in twins for t in self._ticker.get(s, "").split(",") if t],
                           {t: p for f in fairs for t, p in zip(f.ticker.split(","), f.mids or (f.p,))})
 
@@ -1255,13 +1351,15 @@ class FairBook:
                                  ("yields_off", self.yields_off_file, "Treasury yields are"),
                                  ("homes_off", self.homes_off_file, "home values are"),
                                  ("figures_off", self.figures_off_file, "published figures on Polymarket's own price are"),
-                                 ("coins_off", self.coins_off_file, "a limit for each coin by itself is")):
+                                 ("coins_off", self.coins_off_file, "a limit for each coin by itself is"),
+                                 ("ends_off", self.ends_off_file, "coin strikes past the end of Kalshi's ladder are")):
             off = bool(path) and os.path.exists(path)
             if off != getattr(self, name):
                 setattr(self, name, off)
                 self.changes += 1
                 self.log(f"{what} switched {'off' if off else 'on'}")
         _coins_together(self.coins_off)
+        _coin_ends(not self.ends_off)
         self._load_kalshi_files()
         self.load_pairs()
         self._tick_match(now)
@@ -1523,7 +1621,7 @@ class FairBook:
             p, ts, why = self.yields.price(slug, now, steady)
             return Fair(p, py.YIELD_BAND, "yield", event_of(slug), ts) if p is not None else None, why
         fair = {"ski": self._ski, "noaa": self._noaa}.get(source, self._twin).get(slug)
-        if self.models_off and (source == "noaa" or (fair and fair.mids)):
+        if self.models_off and (source == "noaa" or (fair and fair.mids and not _coin(slug))):
             return None, "our models of daily weather are switched off"
         if fair is None:
             if source == "twin":
