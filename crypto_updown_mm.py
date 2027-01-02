@@ -92,6 +92,7 @@ for _cud, _cmm in _PASSTHROUGH.items():
 
 import crypto_touch_mm as mm            # noqa: E402
 import crypto_risk                      # noqa: E402  the fleet-wide risk gate
+import crypto_weekly_size_test as size_test   # noqa: E402  4 v 2 a rung, Jan 8 - Feb 26 2027
 from crypto_touch_mm import DataError, log   # noqa: E402
 
 MODEL_VERSION = "crypto_updown_mm_v1.1"
@@ -217,6 +218,9 @@ NUM_LEVELS_BY_ASSET_CADENCE = {
 # week since 10/01 peaked at |net| 69 and $50 of risk (XRP, 26NOV20), so 2x
 # fits under them. CUD_CONTRACTS_PER_LEVEL_WEEKLY_<ASSET>=1 reverts one coin
 # (needs that bot's restart).
+# The size test (crypto_weekly_size_test, Jack 2027-01-01: "Yes"): on the eight
+# weekly expiries 2027-01-08 to 02-26 a random draw rests 4 a rung on 2 or 3 of
+# the five instead (UpDownMarketMaker.rung_size). Caps unchanged.
 WEEKLY_2X_ASSETS = ("SOL", "XRP", "HYPE", "BNB", "DOGE")
 CONTRACTS_PER_LEVEL_BY_ASSET_CADENCE = {
     (a, "weekly"): _env_i(f"CUD_CONTRACTS_PER_LEVEL_WEEKLY_{a}", 2)
@@ -739,6 +743,26 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             + [n for c, n in self.contracts_per_level_by_cadence.items() if c in self.cadences]
             + [n for (a, c), n in self.contracts_per_level_by_asset_cadence.items()
                if a == cfg.asset and c in self.cadences])
+        self.level_backstop = self.contracts_per_level   # run_cycle lifts it for a size-test event
+        self.size_test_notes: Dict[str, str] = {}        # event -> its draw (log, status)
+
+    def rung_size(self, v: EventView, now_ts: float) -> int:
+        """Contracts a rung on this event: the (asset, tenor) table, the tenor
+        table, else the class default -- and the weekly size test's draw where
+        the table holds the test's base size (a coin reverted by env, and the
+        annual fleet's empty table, stay out of it)."""
+        cpl = self.contracts_per_level_by_asset_cadence.get((self.cfg.asset, v.cadence))
+        if cpl is None:
+            return self.contracts_per_level_by_cadence.get(v.cadence, self.base_contracts_per_level)
+        if v.cadence == "weekly" and cpl == size_test.BASE_SIZE:
+            drawn, why = size_test.rung_size(self.cfg.asset, v.end, self.status_dir, now_ts)
+            if drawn is not None:
+                note = f"size test: {drawn} a rung ({why})"
+                if self.size_test_notes.get(v.ticker) != note:
+                    log(f"{self.tag} {v.ticker} {note}")
+                self.size_test_notes[v.ticker] = note
+                return drawn
+        return cpl
 
     # ---- volatility (horizon-matched) --------------------------------------
 
@@ -944,6 +968,8 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             "idle_reason": self.u.idle_reason,
             "momo_blocked": self.u.momo_side or "",
             "last_ret_1h": self.u.last_ret_1h,
+            "size_test": {v.ticker: self.size_test_notes[v.ticker]
+                          for v in self.u.events if v.ticker in self.size_test_notes},
             "events": [{"ticker": v.ticker, "cadence": v.cadence,
                         "end": v.end.strftime("%Y-%m-%dT%H:%M:%SZ")}
                        for v in self.u.events],
@@ -1113,6 +1139,8 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             return
         self.u.idle_reason = ""
         self.state.event_ticker = selected[0].ticker   # nearest, for the heartbeat
+        rungs = {v.ticker: self.rung_size(v, now_ts) for v in selected}
+        self.contracts_per_level = max([self.level_backstop] + list(rungs.values()))
 
         spot = mm.fetch_live_price(self.cfg, self.state.live_price)
         self.state.live_price = spot
@@ -1220,11 +1248,7 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             event_room_buy = max_event - event_net
             event_room_sell = max_event + event_net
             ro_buy = ro_sell = False
-            cpl = self.contracts_per_level_by_asset_cadence.get(
-                (self.cfg.asset, v.cadence))
-            if cpl is None:
-                cpl = self.contracts_per_level_by_cadence.get(
-                    v.cadence, self.base_contracts_per_level)
+            cpl = rungs[v.ticker]
             n_levels = self.num_levels_by_asset_cadence.get(
                 (self.cfg.asset, v.cadence))
             if n_levels is None:

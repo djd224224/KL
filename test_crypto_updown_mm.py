@@ -702,6 +702,67 @@ class TestRunCycle(unittest.TestCase):
         # BTC weekly stays off
         self.assertEqual(ud.NUM_LEVELS_BY_ASSET_CADENCE[("BTC", "weekly")], 0)
 
+    def test_size_test_event_rests_its_draw(self):
+        """The weekly size test (Jack 2027-01-01): a coin drawn for 4 rests 3x4
+        on that expiry and the place backstop rises with it; the off file, a
+        stale P&L check and every other week rest 2, and a coin reverted by env
+        keeps the env's size."""
+        size_test = ud.size_test
+        now = datetime(2027, 1, 5, 12, 0, tzinfo=timezone.utc)
+        event, end = "KXSOLD-27JAN0817", datetime(2027, 1, 8, 22, 0, tzinfo=timezone.utc)
+        markets = [mkt(94000.0 + 2000 * i, event, end - timedelta(days=7), end) for i in range(6)]
+        after, last = datetime(2027, 3, 1, 12, 0, tzinfo=timezone.utc), "KXSOLD-27MAR0517"
+        later = [mkt(94000.0 + 2000 * i, last, after - timedelta(days=3), after + timedelta(days=4, hours=10))
+                 for i in range(6)]
+
+        def run(asset, at=now, mkts=markets, b=None):
+            b = b or ud.UpDownMarketMaker(ud.ASSETS[asset], FakeClient(markets=mkts), live=False,
+                                          cadences=("weekly",))
+            b.status_dir = tmp
+            with priced(), frozen(at):
+                b.run_cycle()
+            self.assertEqual(b.state.rejected_today, 0)
+            return b, {o["remaining_count"] for o in b.state.sim_orders.values()}
+
+        def checked(at, hours_ago):
+            os.utime(state, (at.timestamp() - hours_ago * 3600,) * 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state, off = os.path.join(tmp, size_test.STATE_FILE), os.path.join(tmp, size_test.OFF_FILE)
+            self.assertEqual(run("SOL")[1], {2})                 # drew 4, but no P&L check yet
+            with open(state, "w") as f:
+                f.write("{}")
+            checked(now, 0.2)
+            b, sizes = run("SOL")
+            self.assertEqual(sizes, {4})
+            self.assertEqual((b.contracts_per_level, b.level_backstop, b.base_contracts_per_level), (4, 2, 1))
+            self.assertEqual(b.status_extra()["size_test"], {event: "size test: 4 a rung (drew 4)"})
+            per_side = {}
+            for o in b.state.sim_orders.values():
+                key = (o["ticker"], o["book_side"])
+                per_side[key] = per_side.get(key, 0) + o["remaining_count"]
+            self.assertEqual(max(per_side.values()), 12)
+            for asset in ("XRP", "BNB", "HYPE"):                 # drew 2 for this expiry
+                b2, sizes = run(asset)
+                self.assertEqual((sizes, b2.contracts_per_level), ({2}, 2), asset)
+            self.assertEqual(run("ETH")[1], {1})                 # never in the test
+            with mock.patch.object(ud.UpDownMarketMaker, "contracts_per_level_by_asset_cadence",
+                                   {("SOL", "weekly"): 1}):
+                self.assertEqual(run("SOL")[1], {1})             # reverted by env: stays reverted
+            with mock.patch.dict(os.environ, {"CUD_WEEKLY_SIZE_TEST": "0"}):
+                self.assertEqual(run("SOL")[1], {2})
+            checked(now, 4)
+            self.assertEqual(run("SOL")[1], {2})
+            checked(now, 0.2)
+            with open(off, "w") as f:
+                f.write("stop")
+            _, sizes = run("SOL", b=b)                           # the running bot's next cycle
+            self.assertEqual((sizes, b.contracts_per_level), ({2}, 2))
+            os.remove(off)
+            checked(after, 0.2)
+            b, sizes = run("SOL", after, later)                  # past the last expiry
+            self.assertEqual((sizes, b.contracts_per_level), ({2}, 2))
+
     def test_daily_offset_is_five_cents_minimum_edge(self):
         """Same args run_cycle passes for a daily event: 1 rung x 1 @5c.
         The offset is the MINIMUM edge vs fair — join-don't-lead still caps

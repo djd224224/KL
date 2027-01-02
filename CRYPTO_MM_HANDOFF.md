@@ -659,6 +659,15 @@ separate module, a separate `terminal_prob()` (Black-Scholes N(d2), r=0, MC-vali
   `CUD_NUM_LEVELS_DAILY_BTC`); daily default stays 2 rungs × 1. So BTC daily =
   one 1-lot quote per side at 6c min-edge with ±3c skew and the momentum guard;
   the other six = two 1-lot rungs at 4c with ±1c skew.
+- **Weekly size test, 4 v 2 a rung** (Jack 2027-01-01 "Yes"): on the eight weekly
+  expiries 2027-01-08 to 02-26 a random draw (`crypto_weekly_size_test.DRAW`) rests
+  4 contracts a rung on 2 or 3 of SOL/XRP/DOGE/BNB/HYPE, the rest stay at 2; BTC and
+  ETH are not in it, caps unchanged. Task `KL crypto-weekly-size-test` marks the P&L
+  every 15 min: the 4-contract coins down $100 in total = everyone back to 2
+  (`weekly_size4_off.txt`), and no good check in 3 h = 2 until one comes back. It
+  emails the readout once after 02-26 (4 makes more a coin-week = all five to 4, a
+  code change; else 2). Score now: `python crypto_weekly_size_test.py`. Off: create
+  `run-logs\crypto-updown\weekly_size4_off.txt`, no restart.
 - **Tenor-collision guard** (Jack 2026-08-14 "do not let it collide with weekly"):
   `select_events` drops any event whose end is within `TENOR_COLLISION_SECS` (300s)
   of a LONGER-tenor selected event's end — same settlement print, same bet, quoted
