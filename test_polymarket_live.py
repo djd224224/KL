@@ -167,6 +167,20 @@ class LiveCase(unittest.TestCase):
         bot.cooldown.clear()
 
 
+class TestLastTrade(LiveCase):
+    def test_the_dashboards_row_has_our_mark_and_the_last_trade(self):
+        bot, real = self.bot([DEM]), self.x.book
+        self.x.book = lambda s: {**real(s), "stats": {"lastTradePx": {"value": "0.47"}}}
+        bot.cycle()
+        self.x.fill(DEM, "bid", 20)
+        bot.cycle()
+        bot.pnl_row()
+        got = self.rows(bot, "pnl")[-1]["markets"][DEM]
+        self.assertEqual(got[2:], [bot.marks[DEM] / pm.PIPS, 0.47])
+        again = self.bot([DEM], root=bot.cfg.status_root, x=self.x)
+        self.assertEqual(again.lasts, {DEM: bot.lasts[DEM]})
+
+
 class TestFillsFromTrades(LiveCase):
     def test_a_fill_is_booked_once_at_what_was_paid(self):
         bot = self.bot([DEM])
