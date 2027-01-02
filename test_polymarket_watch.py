@@ -150,6 +150,34 @@ class TestWatch(live.LiveCase):
         self.state = {"good": 100.0}
         self.assertEqual((self.look(**few), self.look(**few)), ([], []))
 
+    def test_cash_under_the_line_is_told_once_until_it_has_been_back_over_it(self):
+        acct = lambda cash, age=0.0: {"account": {  # noqa: E731
+            "at": datetime.fromtimestamp(time.time() - age, pw.pd.ET).isoformat(), "balance": cash + 6000.0,
+            "buying_power": cash, "margin": 6000.0}}
+        self.assertEqual((self.look(**acct(1000.0)), self.look(**acct(1000.0))), ([], []))
+        self.assertEqual(self.look(**acct(999.99)), [])                 # once is not enough
+        self.assertEqual(self.look(**acct(525.0)), ["cash"])
+        text = pw.low_cash(acct(525.0), time.time(), 1000.0, False)[0][1]
+        self.assertIn("$525.00 is free to trade", text)
+        self.assertIn("$6,525.00", text)
+        self.assertIn("$6,000.00 of it is held", text)
+        self.assertEqual((self.look(**acct(525.0)), self.look(**acct(1050.0)), self.look(**acct(990.0))), ([], [], []))
+        self.assertTrue(self.state["cash_low"])                          # at the line is not back over it
+        self.assertEqual((self.look(**acct(1100.0)), self.state["cash_low"]), ([], False))
+        self.assertEqual((self.look(**acct(900.0)), self.look(**acct(900.0))), ([], ["cash"]))
+        # an old reading of the account, or none, says nothing
+        self.state = {}
+        self.assertEqual((self.look(**acct(10.0, age=3600)), self.look(**acct(10.0, age=3600))), ([], []))
+        self.assertEqual((self.look(account={}), self.look(account={})), ([], []))
+        # Jack's own line, and the file that turns it off
+        with open(os.path.join(self.b.cfg.status_root, self.b.cfg.name, "test.json"), "w") as f:
+            json.dump({"cash_alert": 400}, f)
+        self.assertEqual((self.look(**acct(525.0)), self.look(**acct(525.0))), ([], []))
+        self.assertEqual((self.look(**acct(399.0)), self.look(**acct(399.0))), ([], ["cash"]))
+        open(os.path.join(self.b.cfg.status_root, self.b.cfg.name, "watch_cash_off.txt"), "w").close()
+        self.state = {}
+        self.assertEqual((self.look(**acct(1.0)), self.look(**acct(1.0))), ([], []))
+
     def fill(self, slug, side, qty, price):
         day = time.strftime("%Y-%m-%d", time.gmtime())
         with open(os.path.join(self.b.dir, f"fills_{day}.jsonl"), "a", encoding="utf-8") as f:

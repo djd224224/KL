@@ -25,7 +25,11 @@ has same emails alerts that kalshi does eg calls out new markets I'm not quoting
 - new paying markets the bot does not quote for want of a price, once a kind of market, three
   hours after they list (the "new paying family" of imm_earnings_overrides.py; markets a rule
   keeps out, and kinds Jack has said no to, are not asked about: the morning email counts
-  them). Off: watch_new_off.txt.
+  them). Off: watch_new_off.txt;
+- the cash free to trade is under $1,000 (Jack 2027-01-02: "Polymarket needs a low Cash alert
+  email too at $1k"; Kalshi's is the shard-cash check of imm_health_alert.py). The bot's own
+  reading of the account, on the second check in a row; told again only after the cash has been
+  back over $1,100. Another line: "cash_alert" in test.json. Off: watch_cash_off.txt.
 """
 import argparse
 import math
@@ -48,7 +52,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STALE_S = 600.0          # no finished pass for this long is a stopped bot ...
 CLOSED_S = 3 * 3600.0    # (this long while Polymarket answers "closed": Thursdays 6-8am ET)
 CONFIRM_S = 60.0         # ... if it still is a minute later (the PC may have just woken up)
-TWICE = ("orders", "over", "account", "quiet")     # these count only on the second check in a row
+TWICE = ("orders", "over", "account", "quiet", "cash")     # these count only on the second check in a row
 QUIET = 0.5              # under this share of the orders it had, a bot that is up is not quoting
 QUIET_FADE = 0.97        # the count it is held to falls this much a check, so a book that shrinks in hours is no alarm
 START_S = 900.0          # after a start the bot puts its book back: not judged
@@ -58,6 +62,10 @@ NEW_FIRST_S = 86400.0    # the first check looks this far back
 NEW_POOL = 5.0           # $ a day over the new markets of one kind (Jack 2026-10-07, of Kalshi's: "$5/day is the right threshold")
 NEW_AGAIN_S = 30 * 86400.0       # a kind and reason told once is told again after this long
 NEW_ROWS = 10
+CASH = 1000.0            # $ free to trade under which Jack is told (Jack 2027-01-02: "Polymarket needs a low Cash alert
+                         # email too at $1k"); another figure: "cash_alert" in test.json
+CASH_BACK = 1.1          # told again only once the cash has been back over this multiple of the line
+CASH_OLD_S = 1800.0      # the bot reads the account every 5 minutes: a reading older than this says nothing
 STREAM_DOWN_S = 1800.0   # a live feed down this long is worth an email: the bot goes on without it
 STREAMS = {"markets": ("Polymarket's live feed of books", "on books up to 30 seconds old"),
            "fills": ("Polymarket's live feed of our fills", "it can see a fill up to 20 seconds late"),
@@ -121,6 +129,22 @@ def quiet(st: dict, now: float, good: float) -> Tuple[Optional[Tuple[str, str]],
         return ("quiet", f"The bot is up but not quoting: {n} orders out, where it had about {good:.0f}. It is not halted and "
                          "Polymarket is open. A change to its code or settings just before is the first place to look."), good
     return None, max(float(n), QUIET_FADE * good)
+
+
+def low_cash(st: dict, now: float, line: float, was_low: bool) -> Tuple[Optional[Tuple[str, str]], bool]:
+    """(a finding while the cash free to trade is under the line, whether it is low). The bot's own
+    reading of the account, what its orders are held to. Once low it stays low until the cash is
+    back over CASH_BACK of the line, so a balance at the line is one email and not one a crossing."""
+    acct = st.get("account") or {}
+    at, cash = pm.parse_ts(acct.get("at")), acct.get("buying_power")
+    if not line or cash is None or at is None or now - at.timestamp() > CASH_OLD_S:
+        return None, was_low
+    if cash >= (CASH_BACK * line if was_low else line):
+        return None, False
+    return ("cash", f"Cash is low: ${cash:,.2f} is free to trade at Polymarket, under the ${line:,.0f} line. The account holds "
+                    f"${acct.get('balance') or 0:,.2f}, and ${acct.get('margin') or 0:,.2f} of it is held against its positions. "
+                    "The bot rests a market's orders only while the free cash covers them: a market that needs more rests "
+                    f"only what closes its position. This is told again once the cash has been back over ${CASH_BACK * line:,.0f}."), True
 
 
 def picked_off(run: str, st: dict, now: float) -> List[Tuple[str, str]]:
@@ -266,6 +290,14 @@ def check(cfg: pm.Config, now: float, state: dict, client=None) -> Tuple[List[Tu
     if not switched_off(cfg, "quiet"):
         row, good = quiet(st, now, good)
         rows += [row] if row else []
+    low = bool(state.get("cash_low"))
+    if not switched_off(cfg, "cash"):
+        try:
+            line = float(pm.test_json(cfg).get("cash_alert", CASH))
+        except (TypeError, ValueError):
+            line = CASH
+        row, low = low_cash(st, now, line, low)
+        rows += [row] if row else []
     day = datetime.fromtimestamp(now, pd.ET).strftime("%Y-%m-%d")
     picked = {k: t for k, t in (state.get("picked") or {}).items() if k.endswith(day)}      # once told, told for the day
     if not switched_off(cfg, "picked"):
@@ -286,13 +318,13 @@ def check(cfg: pm.Config, now: float, state: dict, client=None) -> Tuple[List[Tu
     new = [(k, t) for k, t in rows if k not in told and (streak[k] > 1 or k.split()[0] not in TWICE)]
     return new, {"at": now, "streak": streak, "told": told + [k for k, _ in new],
                  "trouble": st.get("trouble") or {}, "exchange": book, "good": good, "picked": picked,
-                 "new": fresh, "new_told": kinds, "new_upto": upto, "back_owed": owed}
+                 "new": fresh, "new_told": kinds, "new_upto": upto, "back_owed": owed, "cash_low": low}
 
 
 def email(rows: List[Tuple[str, str]]) -> bool:
     subject = "Polymarket bot: " + (rows[0][1].split(":")[0].split(".")[0] if len(rows) == 1
                                     else f"{len(rows)} things to look at")
-    calm = all(k.split()[0] in ("new", "back", "picked") for k, _ in rows)      # nothing there to turn off
+    calm = all(k.split()[0] in ("new", "back", "picked", "cash") for k, _ in rows)      # nothing there to turn off
     body = "\n\n".join([t for _, t in rows] + ([] if calm else [OFF]))
     r = subprocess.run([sys.executable.replace("pythonw", "python"), os.path.join(HERE, "send_alert_email.py"),
                         subject, body], capture_output=True, text=True, timeout=120,
