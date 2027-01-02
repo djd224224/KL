@@ -598,6 +598,14 @@ class DirectionTests(_DigestTest):
         self.assertIn("over $500", html)
         self.assertIn("over $2,000", html)
         self.assertIn("40% of $1,200", html)                         # all coins -10%: 480 of 1,200
+        # $1,000 a coin while its rewards are live (Jack 2027-01-02): $612 is under it
+        one["BTC"]["coin_limit"] = 1000.0
+        self.assertEqual(self.dd.limit_breaches(one),
+                         ["all coins lose $2,100 if BTC falls 20% and the rest move their beta (limit $2,000)"])
+        self.assertIn("$500 a coin, $1,000 on BTC while rewards are live", "\n".join(self.dd.direction_text(one)))
+        html = "".join(self.dd.direction_html(one))
+        self.assertIn("61% of $1,000", html)
+        self.assertNotIn("over $500", html)
 
 
 class LastTradeTests(_DigestTest):

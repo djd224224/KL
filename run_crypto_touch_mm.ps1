@@ -85,7 +85,13 @@ $env:CMM_PROGRAM_SIDE_CONTRACTS = $ProgramSide
 # always) at the next restart.
 $ProgramRisk = "1500"
 $env:CMM_PROGRAM_EVENT_RISK = $ProgramRisk
-$ProgramEnv = "set CMM_PROGRAM_SIZE_MULT=$ProgramMult&& set CMM_PROGRAM_SIDE_CONTRACTS=$ProgramSide&& set CMM_PROGRAM_EVENT_RISK=$ProgramRisk&& "
+# The risk gate's $ a coin on a +-10% move WHILE A REWARD PROGRAM IS LIVE on this bot's
+# events, in place of the $500 above (Jack 2027-01-02: "Increases it to 1000", "Only when
+# there are rewards"). The all-coins limits do not move. "0" = off ($500 always) at the
+# next restart.
+$ProgramCoinRisk = "1000"
+$env:CMM_PROGRAM_COIN_RISK = $ProgramCoinRisk
+$ProgramEnv = "set CMM_PROGRAM_COIN_RISK=$ProgramCoinRisk&& set CMM_PROGRAM_SIZE_MULT=$ProgramMult&& set CMM_PROGRAM_SIDE_CONTRACTS=$ProgramSide&& set CMM_PROGRAM_EVENT_RISK=$ProgramRisk&& "
 # Task Scheduler sessions can lack APPDATA, which hides pip --user installs
 # (requests/pytz/cryptography live in the user site-packages). Set PYTHONPATH
 # inside the cmd line below — env set here has not reliably reached python
@@ -127,7 +133,7 @@ while ($true) {
     Add-LogLine $log "$(Get-Date -Format u) launcher: starting $Market live"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CMM_POLL_SECS=$env:CMM_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE CMM_PROGRAM_SIZE_MULT=$env:CMM_PROGRAM_SIZE_MULT CMM_PROGRAM_SIDE_CONTRACTS=$env:CMM_PROGRAM_SIDE_CONTRACTS CMM_PROGRAM_EVENT_RISK=$env:CMM_PROGRAM_EVENT_RISK"
+    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CMM_POLL_SECS=$env:CMM_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE CMM_PROGRAM_SIZE_MULT=$env:CMM_PROGRAM_SIZE_MULT CMM_PROGRAM_SIDE_CONTRACTS=$env:CMM_PROGRAM_SIDE_CONTRACTS CMM_PROGRAM_EVENT_RISK=$env:CMM_PROGRAM_EVENT_RISK CMM_PROGRAM_COIN_RISK=$env:CMM_PROGRAM_COIN_RISK"
     $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}${ProgramEnv}set CMM_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_touch_mm.py`" --market $Market --live >> `"$log`" 2>&1" $Repo
     if ($null -eq $code) {
         Write-GuardLog "task ended ($GuardParentDesc gone); exiting, bot left running for the next task run to adopt"

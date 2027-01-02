@@ -177,6 +177,10 @@ PROGRAM_EVENT_RISK_DOLLARS = _env_f("CAY_PROGRAM_EVENT_RISK", 0.0)
 # REDUCE_ONLY_AT_CONTRACTS (Jack 2027-01-01: "Raise to 900 each", the monthly's 900).
 # 0 (the code default) = off; the launcher sets 900.
 PROGRAM_REDUCE_ONLY_CONTRACTS = _env_f("CAY_PROGRAM_REDUCE_ONLY", 0.0)
+# ... and the fleet risk gate's $ a coin while a program on any of this bot's events is
+# live, in place of CRYPTO_RISK_COIN_10 (crypto_touch_mm.PROGRAM_COIN_RISK_DOLLARS, this
+# fleet's own value). 0 (the code default) = off; the launcher sets 1000.
+PROGRAM_COIN_RISK_DOLLARS = _env_f("CAY_PROGRAM_COIN_RISK", 0.0)
 
 # Year-scale markets move slowly; 60s keeps 8 bots light on the shared API.
 POLL_SECS = _env_i("CAY_POLL_SECS", 60)
@@ -329,6 +333,7 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
     program_side = PROGRAM_SIDE_CONTRACTS
     program_event_risk = PROGRAM_EVENT_RISK_DOLLARS
     program_reduce_only = PROGRAM_REDUCE_ONLY_CONTRACTS
+    program_coin_risk = PROGRAM_COIN_RISK_DOLLARS
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool):
         super().__init__(cfg, client, live, cadences=("annual",))

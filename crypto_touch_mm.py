@@ -278,6 +278,12 @@ PROGRAM_SIDE_CONTRACTS = int(os.environ.get("CMM_PROGRAM_SIDE_CONTRACTS", 0))
 # code default) = off, one limit always; both launchers set 1500. Skew, reduce-only,
 # the momentum stand-down and the fleet risk gate do not move.
 PROGRAM_EVENT_RISK_DOLLARS = float(os.environ.get("CMM_PROGRAM_EVENT_RISK", 0))
+# ... AND THE FLEET GATE'S LIMIT A COIN (Jack 2027-01-02, of crypto_risk's $500 on a
+# +-10% move: "Increases it to 1000", "Only when there are rewards"). While a reward
+# program is live on any market of this bot's events, its gate lets the coin lose this
+# much instead of CRYPTO_RISK_COIN_10; back the cycle none is. The all-coins limits stay.
+# 0 (the code default) = off; the monthly and yearly launchers set 1000.
+PROGRAM_COIN_RISK_DOLLARS = float(os.environ.get("CMM_PROGRAM_COIN_RISK", 0))
 PROGRAM_SHARE_STEP = 10          # a shared size rounds down to this, so a 1c move in
                                  # the fair does not re-place every order each cycle
 PROGRAM_REFRESH_SECS = 900       # re-read the event's programs this often
@@ -1381,6 +1387,9 @@ class TouchMarketMaker:
     # $ at risk an event and direction while a program on it is live, in place of the
     # normal limit (PROGRAM_EVENT_RISK_DOLLARS). 0 = off: one limit always.
     program_event_risk = 0.0
+    # The fleet risk gate's $ a coin while one of this bot's programs is live
+    # (PROGRAM_COIN_RISK_DOLLARS). 0 = off: the gate's own limit always.
+    program_coin_risk = 0.0
 
     def status_extra(self) -> Dict[str, object]:
         """Extra fields merged into the heartbeat by variants."""
@@ -1730,7 +1739,7 @@ class TouchMarketMaker:
     def program_sizing(self) -> bool:
         """Does this bot size by reward programs at all?"""
         return (self.program_size_mult != 1.0 or self.program_side > 0
-                or self.program_event_risk > 0)
+                or self.program_event_risk > 0 or self.program_coin_risk > 0)
 
     def program_events(self) -> List[str]:
         """The events whose programs are read."""
@@ -1749,6 +1758,12 @@ class TouchMarketMaker:
                 in_program(self.state.program_windows, t, now_ts) for t in tickers):
             return self.program_event_risk
         return normal
+
+    def coin_risk_limit(self, now_ts: float) -> float:
+        """The risk gate's reward-time $ a coin now, 0 when the normal one holds."""
+        if self.program_coin_risk > 0 and self.program_markets_live(now_ts) > 0:
+            return self.program_coin_risk
+        return 0.0
 
     def market_cap(self, ticker: str, now_ts: float) -> float:
         """The per-market position cap now: never under the fixed program size."""
@@ -1904,8 +1919,9 @@ class TouchMarketMaker:
         try:
             beta = crypto_risk.coin_beta(self.cfg.asset)
             expo = crypto_risk.exposure(legs, spot, beta)
+            coin_limit = self.coin_risk_limit(now_utc.timestamp())
             block = crypto_risk.publish_block(self.cfg.asset, self.risk_fleet, spot, beta, expo,
-                                              len(legs), unpriced, now_utc)
+                                              len(legs), unpriced, now_utc, coin_limit)
             self.state.risk_block = block
         except Exception as e:
             self._risk_fail("publish", e)
@@ -1915,7 +1931,8 @@ class TouchMarketMaker:
         try:
             view = crypto_risk.fleet_view(self.risk_status_dirs, now_utc,
                                           replace=(self.status_path(), block))
-            gate = crypto_risk.Gate(self.cfg.asset, view, beta, limit_mult=limit_mult)
+            gate = crypto_risk.Gate(self.cfg.asset, view, beta, limit_mult=limit_mult,
+                                    coin_limit=coin_limit)
             line = gate.summary(view)
             if line:
                 log(f"{self.tag} {line}")
@@ -2318,6 +2335,7 @@ class TouchMarketMaker:
         if self.program_sizing():
             status["program_side_contracts"] = self.program_side
             status["program_event_risk"] = self.program_event_risk
+            status["program_coin_risk"] = self.program_coin_risk
             status["program_size_mult"] = self.program_size_mult
             status["program_top_rung"] = bool(self.program_top_rung)
             status["program_markets_live"] = self.program_markets_live(now_utc.timestamp())
@@ -2649,11 +2667,15 @@ class TouchMarketMaker:
         if self.program_side > 0:
             log(f"reward programs: one {self.program_side}-lot a side on a market while its liquidity "
                 f"program is live, per-market and event caps raised only to carry it; "
-                f"skew, reduce-only and risk gate unchanged (program side 0 turns it off)")
+                f"skew and reduce-only unchanged (program side 0 turns it off)")
         if self.program_event_risk > 0:
             log(f"reward programs: ${self.program_event_risk:g} at risk an event and direction while a "
                 f"program on it is live, in place of the normal limit; back to normal when it ends "
                 f"(program event risk 0 turns it off)")
+        if self.program_coin_risk > 0:
+            log(f"reward programs: risk gate ${self.program_coin_risk:g} a coin on +-10% while a program "
+                f"is live on this bot's events, ${crypto_risk.LIMIT_COIN_10:g} otherwise; all-coins limits "
+                f"unchanged (program coin risk 0 turns it off)")
         log(f"cash guard {'ON' if self.cash_guard_enabled else 'OFF'}: new-risk orders held "
             f"while their shard's cash can't fund them, and for {CASH_GUARD_PAUSE_SECS}s after "
             f"Kalshi refuses them for balance (or {CASH_GUARD_REJECT_TRIP}+ unexplained "
@@ -2764,6 +2786,7 @@ class MonthlyTouchMarketMaker(TouchMarketMaker):
     program_top_rung = PROGRAM_TOP_RUNG       # ... all of it on the top rung
     program_side = PROGRAM_SIDE_CONTRACTS     # one fixed-size order a side instead (200 live)
     program_event_risk = PROGRAM_EVENT_RISK_DOLLARS   # the reward-time $ limit ($1,500 live)
+    program_coin_risk = PROGRAM_COIN_RISK_DOLLARS     # the gate's reward-time $ a coin ($1,000 live)
 
 
 def acquire_singleton(market_key: str, status_dir: Optional[str] = None,
