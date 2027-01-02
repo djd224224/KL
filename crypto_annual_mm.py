@@ -51,9 +51,9 @@ multi-SERIES discovery, per-series model dispatch, year-scale event selection
 (cadence "annual" = window > ~400h) and the YTD breach guard.
 
 PILOT SETTINGS (2026-08-13, matching the updown pilot's opening size): 3 x 1
-ladder, 3c off fair, 2c apart, band 10-90c, <=8 markets/event, caps 40/200/400
-(mkt/event/asset), poll 60s. Sizes are pinned by tests — changing one must
-break a test.
+ladder, 3c off fair, 2c apart, band 10-90c, <=8 markets/event (no limit since
+2027-01-02), caps 40/200/400 (mkt/event/asset), poll 60s. Sizes are pinned by
+tests — changing one must break a test.
 
 SAFETY: DRY RUN by default. --live is explicit. --cancel-all always operates
 on the REAL book.
@@ -122,8 +122,21 @@ MAX_ASSET_CONTRACTS = _env_f("CAY_MAX_ASSET", 1200)       # across all 3 series
 # Band + divergence: see module docstring.
 SKIP_FAIR_ABOVE_CENTS = _env_i("CAY_SKIP_FAIR_ABOVE_CENTS", 90)
 SKIP_FAIR_BELOW_CENTS = _env_i("CAY_SKIP_FAIR_BELOW_CENTS", 10)
-MAX_MARKETS_PER_EVENT = _env_i("CAY_MAX_MARKETS_PER_EVENT", 8)
 MAX_FAIR_DIVERGENCE_CENTS = _env_i("CAY_MAX_FAIR_DIVERGENCE_CENTS", 15)
+# No limit on strikes an event (Jack 2027-01-02: "Remove 8 strikes cap"): every strike
+# in the band quotes, reward strikes first, then nearest 50c. It was 8, and on BTC's
+# "how high" ladder two strikes with no reward program held slots that two with one
+# needed. 0 = no limit; a number brings a limit back. NO_STRIKE_LIMIT stands in for 0
+# because the class value is both a slice and a multiplier (program_event_cap:
+# program_side x min(strikes, limit)).
+NO_STRIKE_LIMIT = 10 ** 6
+MAX_MARKETS_PER_EVENT = _env_i("CAY_MAX_MARKETS_PER_EVENT", 0)
+
+
+def strike_limit(n: int) -> int:
+    """The most strikes an event quotes: n, or NO_STRIKE_LIMIT at 0 and under."""
+    return n if n > 0 else NO_STRIKE_LIMIT
+
 
 # ---- v1.1 risk rules (Jack 2026-09-12 "add to weekly and annual bots too") ----
 # The monthly fleet's v2.6 set, sized for 3x1 rungs and caps 40/200/400, all
@@ -286,7 +299,7 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
     max_position = MAX_POSITION_CONTRACTS
     max_event = MAX_EVENT_CONTRACTS
     max_asset = MAX_ASSET_CONTRACTS
-    max_markets_per_event = MAX_MARKETS_PER_EVENT
+    max_markets_per_event = strike_limit(MAX_MARKETS_PER_EVENT)
     skip_fair_above_cents = SKIP_FAIR_ABOVE_CENTS
     skip_fair_below_cents = SKIP_FAIR_BELOW_CENTS
     max_fair_divergence_cents = MAX_FAIR_DIVERGENCE_CENTS
@@ -456,7 +469,10 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
             if fair >= self.skip_fair_above_cents or fair <= self.skip_fair_below_cents:
                 continue
             priced.append((abs(fair - 50), ticker, shown, fair))
-        priced.sort()
+        # Strikes with a live reward program first, then nearest 50c: the cycle hands out
+        # the event's room in this order, and with no strike limit the plain strikes would
+        # take some of what a reward strike's 200 needs. No program: nearest 50c, as before.
+        priced.sort(key=lambda r: (not self.side_sized(r[1], now_ts), r))
         return priced[:self.max_markets_per_event]
 
     # ---- the fleet-wide risk gate and the coin direction (Jack 2026-11-30) --
@@ -593,7 +609,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"prefix={CLIENT_ORDER_PREFIX}- "
         f"ladder {NUM_LEVELS}x{CONTRACTS_PER_LEVEL} @{QUOTE_OFFSET_CENTS}c off fair "
         f"{LEVEL_SPACING_CENTS}c apart | band {SKIP_FAIR_BELOW_CENTS}-"
-        f"{SKIP_FAIR_ABOVE_CENTS}c, <={MAX_MARKETS_PER_EVENT} mkts/event | "
+        f"{SKIP_FAIR_ABOVE_CENTS}c, "
+        + (f"<={MAX_MARKETS_PER_EVENT} mkts/event" if MAX_MARKETS_PER_EVENT > 0
+           else "no strike limit") + " | "
         f"caps {MAX_POSITION_CONTRACTS:g}/{MAX_EVENT_CONTRACTS:g}/"
         f"{MAX_ASSET_CONTRACTS:g} (mkt/event/asset) ===")
     bot.run(once=args.once)    # run() logs risk_rules_line() (per-cadence tables) in its banner

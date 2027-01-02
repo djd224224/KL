@@ -764,6 +764,45 @@ class TestFixedProgramSizeAnnual(unittest.TestCase):
         self.assertTrue(all(v == [3, 3, 3] for v in size.values()))
         self.assertEqual(b.program_event_cap(b.u.events[0], NOW.timestamp()), 600.0)
 
+    def test_no_limit_on_strikes_an_event(self):
+        # Jack 2027-01-02: "Remove 8 strikes cap". Nine strikes with no program nearer 50c
+        # and three reward strikes past them: all 12 quote, the three at 200.
+        probs = {110000 + 1000 * i: p for i, p in enumerate(
+            (.52, .50, .48, .46, .44, .43, .42, .41, .40, .38, .37, .36))}
+        t = {k: f"{EV_MAXY}-{k}" for k in probs}
+        on = [t[119000], t[120000], t[121000]]
+        roomy = type("R", (self.Side,), {"max_event": 1000.0})
+        size, b, _c = self._run(on, risk=1e6, probs=probs, cls=roomy)
+        self.assertEqual({x for x, _s in size}, set(t.values()))
+        for (x, _s), v in size.items():
+            self.assertEqual(v, [200] if x in on else [3, 3, 3], x)
+        # the normal 600 an event is just the three rewards' 200s: they are served first
+        size, b, _c = self._run(on, risk=1e6, probs=probs)
+        self.assertEqual(b.program_event_cap(b.u.events[0], NOW.timestamp()), 600.0)
+        self.assertEqual({k: v for k, v in size.items() if k[0] in on},
+                         {(x, s): [200] for x in on for s in ("bid", "ask")})
+        # the event's contract room still carries every reward strike: never 200 x 0
+        size, b, _c = self._run(t.values(), risk=1e6, probs=probs)
+        self.assertEqual(b.program_event_cap(b.u.events[0], NOW.timestamp()), 2400.0)
+        self.assertEqual(size, {(x, s): [200] for x in t.values() for s in ("bid", "ask")})
+        # a limit set again: the three reward strikes, then the 5 nearest 50c
+        eight = type("E", (roomy,), {"max_markets_per_event": ann.strike_limit(8)})
+        size, b, _c = self._run(on, risk=1e6, probs=probs, cls=eight)
+        self.assertEqual({x for x, _s in size},
+                         set(on) | {t[k] for k in (110000, 111000, 112000, 113000, 114000)})
+
+    def test_the_strike_limit_setting(self):
+        self.assertEqual(ann.MAX_MARKETS_PER_EVENT, 0)
+        self.assertEqual(ann.AnnualMarketMaker.max_markets_per_event, ann.NO_STRIKE_LIMIT)
+        self.assertEqual([ann.strike_limit(n) for n in (8, 1, 0, -1)],
+                         [8, 1, ann.NO_STRIKE_LIMIT, ann.NO_STRIKE_LIMIT])
+        self.assertEqual(ud.UpDownMarketMaker.max_markets_per_event, 8)     # its own, unchanged
+        here = _ros.path.dirname(_ros.path.abspath(ann.__file__))
+        with open(_ros.path.join(here, "run_crypto_annual_mm.ps1"), encoding="utf-8-sig") as f:
+            src = f.read()
+        self.assertIn('$MaxStrikes = "0"', src)
+        self.assertIn("set CAY_MAX_MARKETS_PER_EVENT=$MaxStrikes&& ", src)   # inside the cmd line
+
     def test_200_is_the_most_a_market_holds(self):
         t = self.t[120000]
         size, _b, _c = self._run(self.t.values(), positions={EV_MAXY: {t: 150}}, risk=1e6)
