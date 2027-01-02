@@ -259,6 +259,7 @@ class WeeklyTouchMarketMaker(mm.MonthlyTouchMarketMaker):
     program_top_rung = False                # nor its top rung (2026-12-02)
     program_side = 0                        # nor the fixed 200 (2027-01-01)
     program_event_risk = 0.0                # nor the reward-time $ limit
+    program_coin_risk = 0.0                 # nor the risk gate's reward-time $ a coin
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  pinned_event: Optional[str] = None):

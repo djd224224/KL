@@ -1464,16 +1464,19 @@ def _status_ts(st: dict) -> float:
 def asset_inputs() -> dict:
     """{asset: {"spot", "spot_ts", "sigma": {fleet: daily sigma}, "mtd":
     {"max": month high, "min": month low}, "session": (hi, lo), "daily":
-    candles}} from the bots' own heartbeats (monthly MAX / MIN, updown,
+    candles, "coin_limit": the risk gate's $ on this coin now (higher while a
+    reward program is live)}} from the bots' own heartbeats (monthly MAX / MIN, updown,
     annual) and the fleet's Kraken candle caches: what each bot priced with.
     Spot is the newest of those reads."""
     out = {}
     for cfg in MARKETS.values():
         a = out.setdefault(cfg.asset, {"spot": None, "spot_ts": 0.0, "sigma": {}, "mtd": {},
-                                       "session": (None, None), "daily": [], "pair": cfg.kraken_pair})
+                                       "session": (None, None), "daily": [], "pair": cfg.kraken_pair,
+                                       "coin_limit": _risk.LIMIT_COIN_10})
         st = _read_json(os.path.join(STATUS_DIR, f"status_{cfg.key}.json")) or {}
         if st.get("sigma_daily"):
             a["sigma"]["monthly"] = float(st["sigma_daily"])
+        a["coin_limit"] = max(a["coin_limit"], _risk.coin_limit_of(st.get("risk")))
         if st.get("mtd_extreme") is not None:
             a["mtd"][cfg.direction] = float(st["mtd_extreme"])
         if st.get("price") and _status_ts(st) > a["spot_ts"]:
@@ -1483,6 +1486,7 @@ def asset_inputs() -> dict:
             st = _read_json(os.path.join(d, f"status_{asset}.json")) or {}
             if st.get("sigma_daily"):
                 a["sigma"][fleet] = float(st["sigma_daily"])
+            a["coin_limit"] = max(a["coin_limit"], _risk.coin_limit_of(st.get("risk")))
             if fleet == "annual":
                 a["session"] = (st.get("session_hi"), st.get("session_lo"))
             if st.get("price") and _status_ts(st) > a["spot_ts"]:
@@ -1564,6 +1568,7 @@ def book_direction(legs, inputs: dict, now_utc: datetime) -> dict:
         r = out.setdefault(asset, {"tenor": {}, "cells": {}, "total": 0.0,
                                    "scen": {k: 0.0 for k in _risk.SCENARIOS},
                                    "spot": (a or {}).get("spot"), "beta": (a or {}).get("beta", 1.0),
+                                   "coin_limit": (a or {}).get("coin_limit", _risk.LIMIT_COIN_10),
                                    "unpriced": []})
         if not a or not a.get("spot"):
             r["unpriced"].append((ticker, "no spot", pos))
@@ -1616,13 +1621,24 @@ def limit_breaches(direc: dict) -> list:
         word = f"{'falls' if move < 0 else 'rises'} {abs(move) * 100:.0f}%"
         if scope == "coin":
             for a, r in direc.items():
-                if _loss(r["scen"][k]) > limit:
-                    out.append((_loss(r["scen"][k]) / limit,
-                                f"{a} loses ${_loss(r['scen'][k]):,.0f} if {a} {word} (limit ${limit:,.0f})"))
+                lim = r.get("coin_limit", limit)
+                if _loss(r["scen"][k]) > lim:
+                    out.append((_loss(r["scen"][k]) / lim,
+                                f"{a} loses ${_loss(r['scen'][k]):,.0f} if {a} {word} (limit ${lim:,.0f})"))
         elif _loss(tot[k]) > limit:
             out.append((_loss(tot[k]) / limit, f"all coins lose ${_loss(tot[k]):,.0f} if BTC {word} "
                                                 f"and the rest move their beta (limit ${limit:,.0f})"))
     return [t for _r, t in sorted(out, key=lambda x: -x[0])]
+
+
+def coin_limit_words(direc: dict) -> str:
+    """"$500 a coin", and the coins on a higher limit while their rewards are live."""
+    up = {}
+    for a, r in sorted(direc.items()):
+        if r.get("coin_limit", 0.0) > _risk.LIMIT_COIN_10:
+            up.setdefault(r["coin_limit"], []).append(a)
+    return f"${_risk.LIMIT_COIN_10:,.0f} a coin" + "".join(
+        f", ${v:,.0f} on {', '.join(c)} while rewards are live" for v, c in sorted(up.items()))
 
 
 def _coin_order(direc: dict) -> list:
@@ -1647,7 +1663,7 @@ def direction_text(direc: dict) -> list:
                      + " ".join(f"{r['tenor'].get(t, 0.0):>+8.2f}" for t in tenors)
                      + f" {r['scen']['coin-10']:>+10.2f} {r['scen']['coin+10']:>+10.2f} {r.get('beta', 1.0):>5.2f}")
     br = limit_breaches(direc)
-    lines.append(f"Limits (risk gate, {_risk.mode()}): a coin's own +-10% move ${_risk.LIMIT_COIN_10:,.0f}; "
+    lines.append(f"Limits (risk gate, {_risk.mode()}): a coin's own +-10% move, {coin_limit_words(direc)}; "
                  f"all coins +-10% ${_risk.LIMIT_ALL_10:,.0f}, +-20% ${_risk.LIMIT_ALL_20:,.0f}. "
                  + ("OVER: " + "; ".join(br) if br else "None is over."))
     un = [(a, x) for a, r in direc.items() for x in r["unpriced"]]
@@ -1684,9 +1700,9 @@ def direction_html(direc: dict) -> list:
     th = "".join(f'<th style="{D_TH}{";text-align:right" if i >= 2 else ""}">{x}</th>'
                  for i, x in enumerate(head))
     body = []
-    lim = _risk.LIMIT_COIN_10
     for a in _coin_order(direc):
         r = direc[a]
+        lim = r.get("coin_limit", _risk.LIMIT_COIN_10)
         word = direction_word(r["total"])
         wc = D_GOOD if word == "LONG" else D_BAD if word == "SHORT" else D_MUTED
         sp = r.get("spot")
@@ -1722,7 +1738,7 @@ def direction_html(direc: dict) -> list:
     h.append(f'<div style="{D_SMALL};font-size:12px;margin:0 0 10px 0">Modelled, not measured: every '
              f'held market repriced with the bots&#39; own models and sigmas at the coin&#39;s spot +-1% (the '
              f'$ the book makes per 1% rise; + = long the coin, whatever the contract) and at the risk '
-             f'gate&#39;s instant moves: the coin alone +-10% (limit ${_risk.LIMIT_COIN_10:,.0f} a coin), and BTC '
+             f'gate&#39;s instant moves: the coin alone +-10% (limit {coin_limit_words(direc)}), and BTC '
              f'+-10% / +-20% with every coin moving its 90-day beta to BTC (limits ${_risk.LIMIT_ALL_10:,.0f} / '
              f'${_risk.LIMIT_ALL_20:,.0f}). The gate (CRYPTO_RISK_GATE={html_escape(_risk.mode())}) stops a bot '
              f'adding to a loss past a limit; already touched or settled strikes count flat.{note}</div>')

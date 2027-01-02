@@ -939,6 +939,22 @@ class TestRiskGateAnnual(unittest.TestCase):
         self.assertTrue(any("risk gate (dry)" in ln for ln in lines))      # ...says what on cuts
         self.assertTrue(any("BTC coin-10 loses $600 of $500" in ln for ln in lines))
 
+    def test_the_coin_limit_is_1000_while_a_reward_program_is_live_and_500_otherwise(self):
+        # Jack 2027-01-02: "Increases it to 1000", "Only when there are rewards"
+        def reward(until):
+            def setup(b):
+                b.program_coin_risk = 1000.0
+                b.refresh_programs = lambda now_ts: None
+                b.state.program_windows = {self.T_MAX: [(0.0, until)]}
+            return setup
+        for loss, until, quotes in ((600.0, 9e9, True), (600.0, 1.0, False), (1000.0, 9e9, False)):
+            with self.subTest(loss=loss, until=until):
+                b, _l = self._run({}, "on", {"coin-10": -loss}, setup=reward(until))
+                s = self._sides(b)
+                for k in ((EV_MAXY, "bid"), (EV_MINY, "ask")):        # both long BTC
+                    self.assertEqual(s.get(k, 0) > 0, quotes, k)
+                self.assertEqual(b.state.risk_block.get("coin_limit"), 1000.0 if until > 1 else None)
+
     def test_a_shrinking_order_is_never_cut(self):
         # BTC already loses $400 if it RISES 10%: a "how high" YES sale adds
         # to that loss, but selling a held long only shrinks the position

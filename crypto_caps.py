@@ -404,7 +404,9 @@ def limits_text(specs=None):
         # the fleet-wide risk gate's limits (crypto_risk, Jack 2026-11-30)
         try:
             import crypto_risk
-            parts.append(f"risk gate ${crypto_risk.LIMIT_COIN_10:,.0f} a coin on +-10%, all coins "
+            rr = max(reward_risk(f, var="ProgramCoinRisk") for f in ("monthly", "annual"))
+            parts.append(f"risk gate ${crypto_risk.LIMIT_COIN_10:,.0f} a coin on +-10%"
+                         + (f" (${rr:,.0f} while a reward program is live)" if rr else "") + ", all coins "
                          f"${crypto_risk.LIMIT_ALL_10:,.0f} on +-10% and "
                          f"${crypto_risk.LIMIT_ALL_20:,.0f} on +-20% (beta-scaled)")
         except Exception:

@@ -199,6 +199,34 @@ class FleetTests(unittest.TestCase):
         self.assertIn("limits x2.5): BTC coin-10 loses $1,100 of $1,250",
                       cr.Gate("BTC", view, 1.0, gate_mode="on", limit_mult=2.5).summary(view))
 
+    def test_the_reward_time_coin_limit_moves_the_coin_scenarios_only(self):
+        # Jack 2027-01-02, of the $500 a coin: "Increases it to 1000", "Only when there are rewards"
+        view = {"coin": {"BTC": self._pnl(coinm10=-600.0)}, "all": self._pnl(), "live": {"BTC": 1},
+                "live_total": 1, "stale": [], "missing": []}
+        g = cr.Gate("BTC", view, 1.0, gate_mode="on", coin_limit=1000.0)
+        self.assertEqual((g.rem["coin-10"], g.rem["coin+10"]), (400.0, 1000.0))
+        self.assertEqual((g.rem["all-10"], g.rem["all-20"]), (cr.LIMIT_ALL_10, cr.LIMIT_ALL_20))
+        self.assertGreater(g.room(_fn(), 60000.0, 0.0, "sell")[0], 0.0)
+        self.assertIsNone(g.summary(view))                              # 600 of 1,000 < 80%
+        view["coin"]["BTC"] = self._pnl(coinm10=-1000.0)
+        g = cr.Gate("BTC", view, 1.0, gate_mode="on", coin_limit=1000.0)
+        self.assertEqual(g.room(_fn(), 60000.0, 0.0, "sell")[0], 0.0)   # at it: only reduces
+        self.assertIn("BTC coin-10 loses $1,000 of $1,000", g.summary(view))
+        # it never lowers a limit: not the normal one, not the x2.5 ladder's 1,250
+        for kw, want in ((dict(coin_limit=100.0), 500.0), (dict(coin_limit=1000.0, limit_mult=2.5), 1250.0)):
+            self.assertEqual(cr.Gate("BTC", view, 1.0, gate_mode="on", **kw).limits["coin-10"], want)
+
+    def test_a_bot_publishes_the_reward_time_limit_it_is_on(self):
+        ex = cr.exposure([(_fn(), -10.0)], 60000.0, 1.0)
+        on = cr.publish_block("BTC", "annual", 60000.0, 1.0, ex, 1, [], NOW, 1000.0)
+        off = cr.publish_block("BTC", "annual", 60000.0, 1.0, ex, 1, [], NOW)
+        self.assertEqual(on["coin_limit"], 1000.0)
+        self.assertNotIn("coin_limit", off)
+        self.assertEqual([cr.coin_limit_of(b, NOW) for b in (on, off, None, {})], [1000.0, 500.0, 500.0, 500.0])
+        from datetime import timedelta
+        late = NOW + timedelta(seconds=cr.STALE_SECS + 1)
+        self.assertEqual(cr.coin_limit_of(on, late), 500.0)             # a dead bot's word lapses
+
     def test_the_publish_block_and_mode(self):
         fn = _fn()
         ex = cr.exposure([(fn, -10.0)], 60000.0, 1.3)
