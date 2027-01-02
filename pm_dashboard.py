@@ -13,10 +13,15 @@ exchange, no keys, no orders.
 Where each number comes from:
 - modelled rewards and trading P&L: the bot's `pnl` rows (every 5 minutes, and as a day ends),
   by market. Trading P&L is marked to market and includes the exchange's rebates.
-- the same positions at Polymarket's last trade: the same rows since 2027-01-02, and before that
-  last_trades.json, which polymarket_last_trades.py filled from Polymarket's own trade tape.
-- the bridge: our positions as the `fills` and `settled` rows build them. Carry is what the window
-  began with, from its price then to its price at the end or what it settled at; new fills are the rest.
+- what a position is worth, as on the Kalshi page (Jack 2027-01-02: "Make the P&L calc consistent
+  with kalshi"): Polymarket's last trade in that market, with the same P&L at the bot's own marks
+  (the middle of the book) beside it. The last trades are in the same rows since 2027-01-02; before
+  that in last_trades.json, which polymarket_last_trades.py filled from Polymarket's own trade tape.
+  A market whose last trade is not known at one end of a window stays at our mark at both, so that
+  the change of basis is in no P&L. The bot's own loss stop goes by its marks.
+- realized, and the bridge: our positions as the `fills` and `settled` rows build them. Realized is
+  against the average cost. Carry is what the window began with, from its price then to its price
+  at the end, or as it left, or what it settled at; new fills are the rest.
 - paid rewards: earnings.json, what Polymarket's own list says it paid, by day and family.
 - mark-outs: a fill against the middle of the others' book 5 and 30 minutes later, from the
   `cycle` rows (one per market every 5 minutes).
@@ -112,9 +117,10 @@ def next_day(day: str, n: int = 1) -> str:
 
 # ------------------------------------------------------------------ the parts
 
-def read_pnl(run: str) -> Dict[str, List[dict]]:
+def read_pnl(run: str, book: Optional["Book"] = None) -> Dict[str, List[dict]]:
     """ET day -> its rows in order. The row written as a day ends sits in the next day's file.
-    Only a day's last row keeps its markets: the rest would be some 20 MB a day."""
+    Only a day's last row keeps its markets: the rest would be some 20 MB a day. With a `book`
+    a row that has last trades gets `gap`: what we hold at them, less at our marks."""
     out: Dict[str, List[dict]] = {}
     last: Dict[str, dict] = {}
     for _, path in files(run, "pnl"):
@@ -122,6 +128,8 @@ def read_pnl(run: str) -> Dict[str, List[dict]]:
             t, day = epoch(r.get("ts")), r.get("day")
             if t and day:
                 r["t"] = t
+                if book and t >= book.t:
+                    r["gap"] = book.to(t).gap(r.get("markets") or {})
                 out.setdefault(day, []).append(r)
                 was = last.get(day)
                 if was is None or t >= was["t"]:
@@ -159,9 +167,8 @@ def read_days(run: str, st: dict, pnl: Dict[str, List[dict]], paid: Dict[str, Di
     return out
 
 
-def read_fills(run: str, marks: Dict[str, float], now: float, mids: Optional[dict] = None) -> List[dict]:
-    """Every fill with what it was worth later, per contract on our side, in $. `mids` takes the
-    prices read for it."""
+def read_fills(run: str, marks: Dict[str, float], now: float) -> List[dict]:
+    """Every fill with what it was worth later, per contract on our side, in $."""
     fills = []
     for _, path in files(run, "fills"):
         for r in rows_of(path):
@@ -171,8 +178,7 @@ def read_fills(run: str, marks: Dict[str, float], now: float, mids: Optional[dic
                               "fair": r.get("fair"), "rebate": r.get("rebate")})
     fills.sort(key=lambda r: r["t"])
     want = {f["slug"] for f in fills if now - f["t"] < MARKOUT_DAYS * 86400}
-    mids = {} if mids is None else mids
-    mids.update(read_mids(run, want, now))
+    mids = read_mids(run, want, now)
     for f in fills:
         sign = 1.0 if f["side"] == "bid" else -1.0
         for name, secs in (("m5", 300.0), ("m30", 1800.0)):
@@ -190,67 +196,92 @@ def read_settled(run: str) -> List[dict]:
     return sorted((r for r in out if r["t"] and r["slug"] and r["yes"] is not None), key=lambda r: r["t"])
 
 
+class Book:
+    """Our positions, their average cost and what they realized, from the fills and what settled."""
+
+    def __init__(self, fills: List[dict], settled: List[dict]):
+        self.events = sorted([(f["t"], 0, f) for f in fills] + [(r["t"], 1, r) for r in settled], key=lambda e: e[:2])
+        self.i, self.t = 0, 0.0
+        self.pos, self.avg, self.cash, self.real = ({} for _ in range(4))      # contracts (short negative) and $, by market
+
+    def to(self, t: float) -> "Book":
+        """Every event up to `t`."""
+        while self.i < len(self.events) and self.events[self.i][0] <= t:
+            _, paid, e = self.events[self.i]
+            self.i += 1
+            s, px = e["slug"], e["yes"] if paid else e["px"]
+            n, rebate = self.pos.get(s, 0.0), 0.0 if paid else e["rebate"] or 0.0
+            qty = -n if paid else e["qty"] if e["side"] == "bid" else -e["qty"]
+            cost, shut = self.avg.get(s, px), min(abs(qty), abs(n)) if qty * n < 0 else 0.0
+            self.real[s] = self.real.get(s, 0.0) + (shut if n > 0 else -shut) * (px - cost) + rebate
+            if abs(qty) - shut > 1e-9:
+                self.avg[s] = (cost * (abs(n) - shut) + px * (abs(qty) - shut)) / (abs(n) + abs(qty) - 2 * shut)
+            self.cash[s] = self.cash.get(s, 0.0) - qty * px + rebate
+            self.pos[s] = n + qty
+        self.t = t
+        return self
+
+    def gap(self, markets: Dict[str, list]) -> Optional[float]:
+        """What we hold at the last trades of a `pnl` row less at its marks; None for a row without them."""
+        known, out = False, 0.0
+        for s, v in markets.items():
+            known = known or len(v) > 3
+            n = self.pos.get(s, 0.0)
+            if len(v) > 3 and v[3] is not None and abs(n) > 1e-6:
+                out += n * (v[3] - (self.avg[s] if v[2] is None else v[2]))
+        return out if known else None
+
+
 def books(pnl: Dict[str, List[dict]], fills: List[dict], settled: List[dict], lasts: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, list]]:
     """ET day -> what we held at its last row: slug -> [contracts (short negative), our mark, the last trade].
     Rows from before 2027-01-02 have no mark: it follows from the P&L, which is cash + contracts x mark."""
-    events = sorted([(f["t"], 0, f) for f in fills] + [(r["t"], 1, r) for r in settled], key=lambda e: e[:2])
-    pos: Dict[str, float] = {}
-    cash: Dict[str, float] = {}
-    out: Dict[str, Dict[str, list]] = {}
-    i = 0
+    ours, out = Book(fills, settled), {}
     for day, rows in pnl.items():
-        while i < len(events) and events[i][0] <= rows[-1]["t"]:
-            _, paid, e = events[i]
-            s, i = e["slug"], i + 1
-            qty = -pos.get(s, 0.0) if paid else e["qty"] if e["side"] == "bid" else -e["qty"]
-            cash[s] = cash.get(s, 0.0) - qty * (e["yes"] if paid else e["px"]) + (0.0 if paid else e["rebate"] or 0.0)
-            pos[s] = pos.get(s, 0.0) + qty
+        ours.to(rows[-1]["t"])
         book = out[day] = {}
         for s, v in (rows[-1].get("markets") or {}).items():
-            n = pos.get(s, 0.0)
+            n = ours.pos.get(s, 0.0)
             if abs(n) > 1e-6:
-                mark = v[2] if len(v) > 2 and v[2] is not None else round(min(max((v[1] - cash[s]) / n, 0.0), 1.0), 4)
+                mark = v[2] if len(v) > 2 and v[2] is not None else round(min(max((v[1] - ours.cash[s]) / n, 0.0), 1.0), 4)
                 last = v[3] if len(v) > 3 and v[3] is not None else (lasts.get(day) or {}).get(s)
                 book[s] = [n, mark, last]
     return out
 
 
-def gaps(book: Dict[str, list]) -> Dict[str, Optional[float]]:
-    """slug -> what the position is worth at the last trade less at our mark; None while that trade is not known."""
-    return {s: None if last is None else n * (last - mark) for s, (n, mark, last) in book.items()}
+def realized(pnl: Dict[str, List[dict]], fills: List[dict], settled: List[dict]) -> Dict[str, Dict[str, float]]:
+    """ET day -> slug -> what it realized from the first order to the day's last row, rebates included."""
+    ours = Book(fills, settled)
+    return {day: dict(ours.to(rows[-1]["t"]).real) for day, rows in pnl.items()}
 
 
-def add_split(out: Dict[str, dict], pnl: Dict[str, List[dict]], held: Dict[str, Dict[str, list]], days: List[str], fills: List[dict],
-              settled: List[dict], mids: Dict[str, Tuple[List[float], List[float]]]) -> None:
-    """Onto window_markets' rows: `cr` what the window's opening positions made by their price, `cs` by
-    settling in it, `gap` what the last trade adds to the P&L (None: not known yet)."""
+def at_last_trade(out: Dict[str, dict], pnl: Dict[str, List[dict]], held: Dict[str, Dict[str, list]], real: Dict[str, Dict[str, float]],
+                  days: List[str], fills: List[dict], settled: List[dict]) -> Dict[str, dict]:
+    """window_markets' rows, from our marks to the last trades: `pnl` moves and `gap` is what brings it
+    back to the marks. With them `real` (realized), `cr` / `cs` (what the window's opening positions made
+    by their price / by settling), and `wait` on a market left at our marks: a last trade is not known."""
     inside, before = [d for d in days if d in pnl], [d for d in pnl if d < (days[0] if days else "")]
     if not inside:
-        return
+        return out
     first, last = held[before[-1]] if before else {}, held[inside[-1]]
+    real0, real1 = real[before[-1]] if before else {}, real[inside[-1]]
     t0, t1 = pnl[before[-1]][-1]["t"] if before else 0.0, pnl[inside[-1]][-1]["t"]
-    rows = pnl[inside[-1]][-1].get("markets") or {}
     paid = {r["slug"]: r["yes"] for r in reversed(settled) if t0 < r["t"] <= t1}
-    traded = {f["slug"]: f["px"] for f in fills if t0 < f["t"] <= t1}
-
-    def end_mark(slug: str, mark: float) -> float:
-        """Its price as the window ends, also when we no longer hold it."""
-        v = rows.get(slug) or []
-        if slug in last:
-            return last[slug][1]
-        if len(v) > 2 and v[2] is not None:
-            return v[2]
-        ts, ms = mids.get(slug, ([], []))
-        i = bisect.bisect_right(ts, t1) - 1
-        return ms[i] if i >= 0 and ts[i] > t0 else traded.get(slug, mark)
-    was, now = gaps(first), gaps(last)
-    for s in set(first) | set(last):
+    left = {f["slug"]: f["px"] for f in fills if t0 < f["t"] <= t1}          # what a position we no longer hold went at
+    for s in set(first) | set(last) | set(out):
         r = out.setdefault(s, {"rew": 0.0, "pnl": 0.0, "fills": 0, "cts": 0.0, "usd": 0.0})
-        if s in first:
-            n, mark = first[s][:2]
-            r["cs" if s in paid else "cr"] = round(n * ((paid[s] if s in paid else end_mark(s, mark)) - mark), 4)
-        a, b = was.get(s, 0.0), now.get(s, 0.0)
-        r["gap"] = None if a is None or b is None else round(b - a, 4)
+        a, b = first.get(s), last.get(s)
+        wait = any(e is not None and e[2] is None for e in (a, b))
+        over = 0.0 if wait else sum(sign * e[0] * (e[2] - e[1]) for sign, e in ((1, b), (-1, a)) if e)
+        put = {"gap": -over, "real": real1.get(s, 0.0) - real0.get(s, 0.0), "wait": int(wait)}
+        if a:
+            at = 1 if wait else 2
+            if s in paid:
+                put["cs"] = a[0] * (paid[s] - a[at])
+            else:
+                put["cr"] = a[0] * ((b[at] if b else left.get(s, a[at])) - a[at])
+        r["pnl"] = round(r["pnl"] + over, 4)
+        r.update({k: round(v, 4) for k, v in put.items() if abs(v) > 5e-5})
+    return out
 
 
 def read_mids(run: str, slugs: set, now: float) -> Dict[str, Tuple[List[float], List[float]]]:
@@ -306,22 +337,35 @@ def window_markets(pnl: Dict[str, List[dict]], days: List[str], fills: List[dict
     return {s: {k: round(v, 4) for k, v in r.items()} for s, r in out.items()}
 
 
-def curve(pnl: Dict[str, List[dict]], days: List[str]) -> List[list]:
-    """[[t, modelled rewards, trading P&L]] cumulative through the window."""
+def curve(pnl: Dict[str, List[dict]], days: List[str], total: float) -> List[list]:
+    """[[t, modelled rewards, trading P&L]] cumulative through the window, at the last trades, up to the
+    window's own `total`. Rows without them follow our marks between the ones that have them."""
     pts, rew0, pnl0 = [], 0.0, 0.0
     for d in days:
         rows = pnl.get(d) or []
         for r in rows:
-            pts.append([round(r["t"]), round(rew0 + (r.get("rewards") or 0.0), 4), round(pnl0 + (r.get("pnl") or 0.0), 4)])
+            pts.append([round(r["t"]), round(rew0 + (r.get("rewards") or 0.0), 4), pnl0 + (r.get("pnl") or 0.0), r.get("gap")])
         if rows:
             rew0, pnl0 = pts[-1][1], pts[-1][2]
     if not pts:
         return []
+    start, end = round(day_start(next(d for d in days if d in pnl))), pts[-1][3]
+    over = total - pts[-1][2]                    # a market left at our marks counts nothing in it, at either end
+    known = [(start, 0.0)] + [(p[0], p[3] - end + over) for p in pts[:-1] if p[3] is not None and end is not None] + [(pts[-1][0], over)]
+    ts = [t for t, _ in known]
+
+    def add(t: float) -> float:
+        i = bisect.bisect_right(ts, t)
+        if i in (0, len(ts)):
+            return known[max(i - 1, 0)][1]
+        (ta, a), (tb, b) = known[i - 1], known[i]
+        return a + (b - a) * (t - ta) / (tb - ta)
+    pts = [[t, rew, round(p + add(t), 4)] for t, rew, p, _ in pts]
     step = max(1, len(pts) // CURVE_POINTS)
     out = pts[::step]
     if out[-1] != pts[-1]:
         out.append(pts[-1])
-    return [[round(day_start(next(d for d in days if d in pnl))), 0.0, 0.0]] + out
+    return [[start, 0.0, 0.0]] + out
 
 
 def windows(today: str, first: str, now: float) -> Dict[str, dict]:
@@ -393,30 +437,35 @@ def build(run: str, now: Optional[float] = None) -> dict:
     st = pf.read_json(os.path.join(run, "status.json"))
     today = datetime.fromtimestamp(now, ET).strftime("%Y-%m-%d")
     paid = {d: v for d, v in (pf.read_json(os.path.join(run, "earnings.json")).get("days") or {}).items()}
-    pnl = read_pnl(run)
-    days = read_days(run, st, pnl, paid)
     held = st.get("positions") or {}
     marks = {s: p["mark"] for s, p in held.items() if p.get("mark") is not None}
     for m in st.get("markets") or []:
         if m.get("bid") is not None and m.get("ask") is not None:
             marks.setdefault(m["slug"], (m["bid"] + m["ask"]) / 2)
-    mids: dict = {}
-    fills, settled = read_fills(run, marks, now, mids), read_settled(run)
-    at_close = books(pnl, fills, settled, pf.read_json(os.path.join(run, "last_trades.json")))
+    fills, settled = read_fills(run, marks, now), read_settled(run)
+    pnl = read_pnl(run, Book(fills, settled))
+    days = read_days(run, st, pnl, paid)
+    last_from = next((r["t"] for rows in pnl.values() for r in rows if r.get("gap") is not None), None)
+    at_close, real = books(pnl, fills, settled, pf.read_json(os.path.join(run, "last_trades.json"))), realized(pnl, fills, settled)
     for d in days:
         if d["d"] in pnl:
-            one: Dict[str, dict] = {}
-            add_split(one, pnl, at_close, [d["d"]], [], [], {})
-            far = [r["gap"] for r in one.values()]
-            d["gap"] = None if None in far else round(sum(far), 4)
+            if pnl[d["d"]][-1].get("markets"):   # added up by market as in the windows: the bot's own total is from some seconds earlier
+                rows = at_last_trade(window_markets(pnl, [d["d"]], [], 0.0, 0.0), pnl, at_close, real, [d["d"]], fills, settled).values()
+                d.update({k: round(sum(r.get(k, 0) for r in rows), 4) for k in ("pnl", "gap", "real", "wait")})
+            close, ends = pnl[d["d"]][-1], at_close[d["d"]].values()
+            if close.get("gap") is None and all(last is not None for _, _, last in ends):
+                close["gap"] = sum(n * (last - mark) for n, mark, last in ends)
+    for s, v in (at_close[max(at_close)] if at_close else {}).items():
+        if s in held:
+            held[s]["last"] = v[2]
     sel = files(run, "selection")
     picked = tail_row(sel[-1][1]) if sel else {}
     first = min([d["d"] for d in days] + [today])
     wins = windows(today, first, now)
     for w in wins.values():
         w["markets"] = window_markets(pnl, w["days"], fills, w["start"], w["end"])
-        add_split(w["markets"], pnl, at_close, w["days"], fills, settled, mids)
-        w["curve"] = curve(pnl, w["days"])
+        at_last_trade(w["markets"], pnl, at_close, real, w["days"], fills, settled)
+        w["curve"] = curve(pnl, w["days"], sum(r["pnl"] for r in w["markets"].values()))
     info = pf.read_json(os.path.join(run, "markets.json"))
     labels = {m["slug"]: m.get("label") for m in st.get("markets") or []}
     labels.update({s: p.get("title") for s, p in held.items() if p.get("title")})
@@ -430,7 +479,7 @@ def build(run: str, now: Optional[float] = None) -> dict:
     keep = ("mode", "day_pnl", "halted_until", "est_rate_day", "est_rewards_today", "est_rewards_total", "equity", "unwind",
             "night", "holds", "hold_counts", "market_halts", "account", "limits", "use", "unwind_only", "halt_file", "fairs",
             "markets", "orders", "positions")
-    return {"generated": round(now), "today": today, "first": first, "names": names, "families": FAMILIES,
+    return {"generated": round(now), "today": today, "first": first, "last_from": last_from, "names": names, "families": FAMILIES,
             "windows": wins, "days": days, "paid_by_family": paid, "fills": fills[::-1][:FILLS_SHOWN], "nfills": len(fills),
             "bot": {k: st.get(k) for k in keep}, "holds_log": hold_rows(run, today),
             "ranked": {**{k: picked.get(k) for k in ("universe", "books", "scored", "budget", "skipped")},

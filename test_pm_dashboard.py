@@ -100,7 +100,7 @@ class Build(Page):
     def test_every_window_adds_up_to_the_bots_own_totals(self):
         m = D.build(sample(self.root), NOW)
         got = {k: tuple(round(sum(r[f] for r in w["markets"].values()), 2) for f in ("rew", "pnl", "fills")) for k, w in m["windows"].items()}
-        self.assertEqual(got, {"today": (5.0, -3.0, 1), "yday": (9.5, 2.0, 1), "7d": (14.5, -1.0, 2), "all": (14.5, -1.0, 2)})
+        self.assertEqual(got, {"today": (5.0, -3.0, 1), "yday": (9.5, 2.0, 1), "7d": (14.5, -1.0, 2), "all": (14.5, -1.0, 2)})      # no last trade is known: all at our marks
         self.assertEqual([(d["d"], d["rew"], d["pnl"], d["paid"], d["live"]) for d in m["days"]],
                          [("2099-01-01", 9.5, 2.0, 2.25, False), ("2099-01-02", 5.0, -3.0, None, True)])
         self.assertEqual(m["windows"]["all"]["curve"][-1][1:], [14.5, -1.0])
@@ -118,7 +118,7 @@ class Build(Page):
         self.assertEqual((ski["m5"], ski["m30"], ski["now"], ski["edge"]), (None, None, 0.02, 0.02))
 
     def split(self, run, k="today"):
-        """slug -> (new fills, carry by price, carry by settling, what the last trade adds)."""
+        """slug -> (new fills, carry by price, carry by settling, what brings it back to our marks)."""
         m = D.build(run, NOW)["windows"][k]["markets"]
         return {s: (round(r["pnl"] - r.get("cr", 0) - r.get("cs", 0), 2), r.get("cr", 0), r.get("cs", 0), r.get("gap", 0)) for s, r in m.items()}
 
@@ -134,24 +134,51 @@ class Build(Page):
         run = sample(self.root)
         put(run, "settled_2099-01-02.jsonl", {"ts": iso(NOW - 900), "slug": SKI, "pos": 50, "yes": 1.0, "realized": 30.1})
         self.last_rows(run, (4.0, 30.1, 0.9, 0.9))                   # the mark of before it settled is not its price
-        self.assertEqual(self.split(run)[SKI], (0.0, 0, 28.6, None))
+        self.assertEqual(self.split(run)[SKI], (0.0, 0, 28.6, 0))
+        self.assertEqual(D.build(run, NOW)["windows"]["today"]["markets"][SKI]["real"], 30.0)      # the 10c rebate was the day before
 
-    def test_a_position_closed_in_the_window_carries_to_the_price_now(self):
+    def test_a_position_closed_in_the_window_carries_to_the_price_it_left_at(self):
         run = sample(self.root)
         put(run, "fills_2099-01-02.jsonl", {"ts": iso(NOW - 900), "slug": SKI, "side": "ask", "qty": 50, "price": 0.45, "fair": 0.45, "rebate": 0.0})
         self.last_rows(run, (4.0, 2.6, 0.47, 0.5))
-        self.assertEqual(self.split(run)[SKI][:3], (-1.0, 2.1, 0))   # sold 2c under where it is
+        self.assertEqual(self.split(run)[SKI], (0.0, 1.1, 0, 0))     # where the market went after is in no figure
 
-    def test_at_the_last_trade_only_once_every_one_is_known(self):
+    def figures(self, run):
+        m = D.build(run, NOW)
+        return m, {k: tuple(round(sum(r.get(f, 0) for r in w["markets"].values()), 2) for f in ("pnl", "gap", "wait")) for k, w in m["windows"].items()}
+
+    def test_the_pnl_is_at_the_last_trade_with_our_marks_beside(self):
         run = sample(self.root)
-        self.last_rows(run, (4.0, 0.5, 0.408, 0.50))
-        self.assertEqual([self.split(run, k)[SKI][3] for k in ("today", "yday", "all")], [None, None, 4.6])        # no price for the close of 01-01
-        self.assertEqual([d["gap"] for d in D.build(run, NOW)["days"]], [None, None])
+        self.last_rows(run, (4.0, 0.5, 0.408, 0.50))                 # 50 x 9.2c over our mark; 20 short, 7.5c under it
+        m, got = self.figures(run)
+        self.assertEqual(got, {"today": (-1.5, -1.5, 1), "yday": (2.0, 0, 1), "7d": (5.1, -6.1, 0), "all": (5.1, -6.1, 0)})      # no price for ski at the close of 01-01
         with open(os.path.join(run, L.OUT), "w", encoding="utf-8") as f:
             json.dump({"2099-01-01": {SKI: 0.44}}, f)
-        self.assertEqual([self.split(run, k)[SKI][3] for k in ("today", "yday", "all")], [4.0, 0.6, 4.6])
-        self.assertEqual(self.split(run)[DEM][3], 1.5)               # short, and last sold under our mark
-        self.assertEqual([d["gap"] for d in D.build(run, NOW)["days"]], [0.6, 5.5])
+        m, got = self.figures(run)
+        self.assertEqual(got, {"today": (2.5, -5.5, 0), "yday": (2.6, -0.6, 0), "7d": (5.1, -6.1, 0), "all": (5.1, -6.1, 0)})
+        self.assertEqual([(d["pnl"], d["gap"], d["wait"]) for d in m["days"]], [(2.6, -0.6, 0), (2.5, -5.5, 0)])
+        self.assertEqual(self.split(run)[SKI], (0.0, 3.0, 0, -4.0))  # carry from last trade to last trade
+        for k, w in m["windows"].items():                            # every line starts at nothing and ends on its window's figure
+            self.assertEqual((w["curve"][0][1:], round(w["curve"][-1][2], 2)), ([0.0, 0.0], got[k][0]), k)
+
+    def test_the_line_keeps_the_shape_of_our_marks_between_known_last_trades(self):
+        pnl = {"2099-01-01": [{"t": MIDNIGHT - 300, "rewards": 1.0, "pnl": 4.0}, {"t": MIDNIGHT - 200, "rewards": 1.0, "pnl": 1.0, "gap": 2.0},
+                              {"t": MIDNIGHT - 100, "rewards": 1.0, "pnl": 7.0}, {"t": MIDNIGHT, "rewards": 1.0, "pnl": 1.0, "gap": 4.0}]}
+        got = D.curve(pnl, ["2099-01-01"], 5.0)
+        self.assertEqual([p[2] for p in got[2:]], [3.0, 10.0, 5.0])
+        self.assertEqual(got[0][1:], [0.0, 0.0])
+
+    def test_realized_is_against_the_average_cost(self):
+        fill = lambda t, side, qty, px, rebate=0.0: {"t": t, "slug": "a", "side": side, "qty": qty, "px": px, "rebate": rebate}
+        b = D.Book([fill(1, "bid", 10, 0.40), fill(2, "bid", 30, 0.60, 0.1), fill(3, "ask", 20, 0.65), fill(4, "ask", 50, 0.50)], [{"t": 5, "slug": "a", "yes": 0.0}])
+        self.assertEqual([(round(b.to(t).real["a"], 4), round(b.pos["a"], 4), round(b.avg["a"], 4)) for t in range(1, 5)],
+                         [(0.0, 10, 0.4), (0.1, 40, 0.55), (2.1, 20, 0.55), (1.1, -30, 0.5)])
+        self.assertEqual((round(b.to(5).real["a"], 4), b.pos["a"], round(b.cash["a"], 4)), (16.1, 0, 16.1))      # flat: realized is the cash
+
+    def test_an_open_position_carries_its_last_trade(self):
+        run = sample(self.root)
+        self.last_rows(run, (4.0, 0.5, 0.408, 0.50))
+        self.assertEqual(D.build(run, NOW)["bot"]["positions"][SKI]["last"], 0.5)
 
     def test_when_a_pass_last_finished(self):
         run = sample(self.root)
@@ -235,7 +262,7 @@ class Render(Page):
                 self.assertEqual((bad, marks["sections"]), ([], 13), (name, view))
             if name == "full":
                 dom = K.dump_dom(K.browser(), url, 1400, 1000, os.path.join(self.root, "profile"))
-                self.assertIn("last trade still loading, 2 markets left", dom)
+                self.assertIn("2 markets at the mid-price: last trade still loading", dom)
                 self.assertIn("new fills −$2.00, carry re-marked −$1.00", dom)
 
 

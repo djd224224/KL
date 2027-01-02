@@ -49,6 +49,7 @@
     <div class="card chartcard">
       <div class="cardhead"><h3 id="curveTitle">Cumulative, this window</h3><div class="legend" id="curveLegend"></div></div>
       <div id="curve"></div>
+      <div class="bridge-note" id="curveNote"></div>
     </div>
   </div>
   <div class="grid2 byday" id="byday" hidden>
@@ -169,8 +170,8 @@
       <div><div class="sub-h">Data freshness</div><div class="tw" id="sinks"></div></div>
       <div><div class="sub-h">How the numbers are built</div>
         <p class="explain"><b>Modeled rewards</b> are the bot's own estimate: Polymarket's published reward rules on the book as the bot saw it, added up over the time it quoted. It is a model. In October Polymarket paid about a quarter of what the model said, so read <b>Paid</b> beside it.</p>
-        <p class="explain"><b>Trading P&amp;L</b> counts the bot's own fills only, marked at the middle of the others' book, with the exchange's maker rebate included. <b>Net</b> is the two added together, both modeled and measured parts. <i>At Polymarket's last trade</i> values the same positions at the price each market last traded at. One small trade in a thin market moves that price with the book unmoved, so the two can differ.</p>
-        <p class="explain"><b>The bridge</b> goes from the modeled rewards to the net. <b>Carry: marks</b> is what the positions held when the window began made by their price since. <b>Carry: settled</b> is the same for those whose market settled in the window, up to what it paid. <b>New fills</b> is the rest: the window's own fills, at the price as it ends. Since the start there is no carry, because the bot began with nothing.</p>
+        <p class="explain"><b>Trading P&amp;L</b> is mark-to-market on the bot's own fills, worked out as on the Kalshi page: realized in the window (closing fills and settlements against the average cost, and the exchange's maker rebate) plus the change in open positions valued at Polymarket's last trade. <b>Net</b> is the modeled rewards and the trading P&amp;L added together. <i>At the mid-price</i> (next to the headline net, under the trading total, in the family split and two History columns) values the same positions at the bot's own mark instead: the middle of the others' book. One small trade in a thin market moves the last trade with the book unmoved, so the two can differ. A market whose last trade is not known at one end of the window stays at the mid at both ends, and the page says how many do. The bot has recorded last trades<span id="basisFrom"></span>; the day closes before that are from Polymarket's own trade list. Mark-outs and the bot's daily loss stop go by the mid.</p>
+        <p class="explain"><b>The bridge</b> goes from the modeled rewards to the net. <b>Carry: marks</b> is what the positions held when the window began made by their last trade since, or up to the price they left at. <b>Carry: settled</b> is the same for those whose market settled in the window, up to what it paid. <b>New fills</b> is the rest: the window's own fills, at the last trade as it ends. Since the start there is no carry, because the bot began with nothing.</p>
         <p class="explain"><b>Held</b>: what the positions lose if they settle against us. <b>Resting</b>: the riskier side of each market's quotes, past what they close. It can add up to more than the cash in the account, because few orders fill; Polymarket cancels what the cash no longer covers after a fill. A shared bet counts what is held in full and a share of what rests.</p>
         <p class="explain"><b>Fair</b>: for elections, economy, state winners and new events, the middle of Kalshi's book on the same bet; for ski, a snowfall model. Where Kalshi lists the same resort, its price also limits ours.</p>
         <p class="explain"><b>To turn the bot off</b>: an empty file named HALT in run-logs\polymarket-imm\ cancels every order at the next pass.</p>
@@ -266,7 +267,7 @@ const rewBasis = "modeled";            // the bridge is the Kalshi page's, which
 /*__BRIDGE__*/
 
 /* ======================= the window ======================= */
-const SUMS = ["rew", "pnl", "net", "fills", "cts", "usd", "n", "nf", "cr", "cs", "gap", "wait"];
+const SUMS = ["rew", "pnl", "net", "fills", "cts", "usd", "n", "nf", "cr", "cs", "gap", "real", "wait"];
 const zero = (o) => { SUMS.forEach((k) => { o[k] = 0; }); return o; };
 const ends = (g) => Object.assign(g, { rewA: g.rew, netA: g.net });          // the bridge's names for them
 function aggregate() {
@@ -275,7 +276,7 @@ function aggregate() {
     const m = mk[s];
     if (!matchQ(s, label(s), evOf(s), famName(famOf(s)))) continue;
     const r = { s, f: famOf(s), rew: m.rew, pnl: m.pnl, net: m.rew + m.pnl, fills: m.fills, cts: m.cts, usd: m.usd, n: m.rew || m.pnl || m.fills ? 1 : 0,
-      cr: num(m.cr), cs: num(m.cs), nf: m.pnl - num(m.cr) - num(m.cs), gap: num(m.gap), wait: m.gap === null ? 1 : 0 };
+      cr: num(m.cr), cs: num(m.cs), nf: m.pnl - num(m.cr) - num(m.cs), gap: num(m.gap), real: num(m.real), wait: num(m.wait) };
     rows.push(r);
     const g = fams[r.f] || (fams[r.f] = zero({ f: r.f, name: famName(r.f) }));
     for (const k of SUMS) { g[k] += r[k]; tot[k] += r[k]; }
@@ -306,21 +307,22 @@ function renderHeader() {
   $("winSeg").innerHTML = WKEYS.map((k) => '<button type="button" data-w="' + k + '" aria-pressed="' + (k === W) + '" title="' + esc(D.windows[k].desc) + '">' + esc(D.windows[k].label) + "</button>").join("");
   $("winSeg").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => setWin(b.dataset.w)));
 }
-// the same positions at the last trade, beside the middle of the book as on the Kalshi page (Jack 2027-01-02: "Do the same for Polymarket dash")
-const LASTT = "the same positions at the price each market last traded at, instead of the middle of the book";
-const waits = (n) => "last trade still loading, " + fmtNum(n) + (n === 1 ? " market" : " markets") + " left";
+// the headline is at the last trade and the net at the middle stands next to it, as on the Kalshi page (Jack 2027-01-02: "Make the P&L calc consistent with kalshi")
+const MIDT = "the same positions at the middle of the book instead of Polymarket's last trade. One small trade in a thin market moves the last trade with the book unmoved.";
+const waits = (n) => fmtNum(n) + (n === 1 ? " market" : " markets") + " at the mid-price: last trade still loading";
 function renderSummary() {
   const t = AGG.tot, w = win(), last14 = D.days.slice(-14), paid = paidIn();
-  const atLast = t.wait ? '<div class="sub" id="sumLast">' + waits(t.wait) + "</div>"
-    : '<div id="sumLast" title="' + esc(LASTT) + '"><div class="big mid ' + cls(t.net + t.gap) + '">' + fmtUSD(t.net + t.gap, { sign: true }) + '</div><div class="sub">at Polymarket\'s last trade</div></div>';
+  const mid = '<div id="sumMid" title="' + esc(MIDT) + '"><div class="big mid ' + cls(t.net + t.gap) + '">' + fmtUSD(t.net + t.gap, { sign: true }) + '</div><div class="sub">at the mid-price</div></div>';
   $("hero").innerHTML =
-    '<div><div class="lbl">Net impact · ' + esc(w.desc) + '</div><div class="nets"><div><div class="big ' + cls(t.net) + '">' + fmtUSD(t.net, { sign: true }) + '</div><div class="sub">at the mid-price</div></div>' + atLast + "</div>" +
+    '<div><div class="lbl">Net impact · ' + esc(w.desc) + '</div><div class="nets"><div><div class="big ' + cls(t.net) + '">' + fmtUSD(t.net, { sign: true }) + '</div><div class="sub">at Polymarket\'s last trade</div></div>' + mid + "</div>" +
+    (t.wait ? '<div class="sub" id="sumWait">' + waits(t.wait) + "</div>" : "") +
     '<div class="sub">Modeled rewards plus mark-to-market trading P&amp;L' + (Q ? ", filtered" : "") + "</div></div>" +
     '<div class="split">' +
     '<div><div class="k"><i class="key" style="background:var(--s-rew)"></i>Modeled rewards</div><div class="v">' + fmtUSD(t.rew) + '</div><div class="s">' +
       (paid ? "paid " + fmtUSD(paid[0]) + " of " + fmtUSD(paid[1]) + " modeled, " + paid[2] + (paid[2] === 1 ? " day" : " days") : "nothing paid yet in this window") + "</div>" + spark(last14.map((d) => d.rew), css("--s-rew"), true) + "</div>" +
     '<div><div class="k"><i class="key" style="background:var(--s-trade)"></i>Trading P&amp;L</div><div class="v ' + cls(t.pnl) + '">' + fmtUSD(t.pnl, { sign: true }) + "</div>" +
-      (t.wait ? "" : '<div class="s" title="' + esc(LASTT) + '">at the last trade <span class="nowrap">' + fmtUSD(t.pnl + t.gap, { sign: true }) + "</span></div>") + '<div class="s">' + fmtNum(t.fills) + " fills · " + fmtNum(t.cts) + " contracts</div>" + spark(last14.map((d) => d.pnl), css("--s-trade"), true) + "</div></div>";
+      '<div class="s"><span class="nowrap">realized ' + fmtUSD(t.real, { sign: true }) + '</span> · <span class="nowrap">marks ' + fmtUSD(t.pnl - t.real, { sign: true }) + "</span></div>" +
+      '<div class="s" title="' + esc(MIDT) + '">at the mid-price <span class="nowrap">' + fmtUSD(t.pnl + t.gap, { sign: true }) + "</span></div>" + '<div class="s">' + fmtNum(t.fills) + " fills · " + fmtNum(t.cts) + " contracts</div>" + spark(last14.map((d) => d.pnl), css("--s-trade"), true) + "</div></div>";
   const sides = {};
   for (const o of B.orders || []) (sides[o.slug] || (sides[o.slug] = {}))[o.side] = 1;
   const two = Object.values(sides).filter((x) => x.bid && x.ask).length, one = Object.keys(sides).length - two;
@@ -330,10 +332,11 @@ function renderSummary() {
     { lbl: "Modeled pace", val: fmtUSD(B.est_rate_day) + ' <span class="vs">a day</span>', sub: fmtUSD(B.est_rewards_today) + " so far today", sub2: "at the quotes resting now; a model, not pay" },
     { lbl: "Quoting now", val: fmtNum(two + one) + ' <span class="vs">of ' + fmtNum((B.markets || []).length) + " chosen</span>", sub: fmtNum(two) + " two-sided · " + fmtNum(one) + " one-sided · " + fmtNum(held.length) + " held", sub2: fmtNum((B.orders || []).length) + " orders resting" },
     { lbl: "Held and resting", val: fmtUSD(used, { dp: 0 }) + ' <span class="vs">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>", sub: LIM.budget ? fmtUSD(heldUsd, { dp: 0 }) + " of it held" : "no limits in this run's status", sub2: B.account ? fmtUSD(B.account.buying_power, { dp: 0 }) + " free to trade behind it" : "held at its worst case plus the riskier resting side" },
-    { lbl: "Loss room today", val: LIM.daily_loss ? fmtUSD(room) : "—", valCls: LIM.daily_loss && room < LIM.daily_loss / 2 ? "down" : "", sub: "trading today " + money(B.day_pnl), sub2: LIM.daily_loss ? "quoting stops for the day at " + fmtUSD(-LIM.daily_loss, { dp: 0 }) : "" },
+    { lbl: "Loss room today", val: LIM.daily_loss ? fmtUSD(room) : "—", valCls: LIM.daily_loss && room < LIM.daily_loss / 2 ? "down" : "", sub: "trading today " + money(B.day_pnl) + " at the mid-price", sub2: LIM.daily_loss ? "quoting stops for the day at " + fmtUSD(-LIM.daily_loss, { dp: 0 }) + " at the mid-price" : "" },
   ];
   $("tiles").innerHTML = tiles.map((x) => '<div class="card tile"><div class="lbl"><span>' + x.lbl + '</span></div><div class="val ' + (x.valCls || "") + '">' + x.val + '</div><div class="sub">' + x.sub + '</div><div class="sub2">' + x.sub2 + "</div></div>").join("");
   const c = w.curve;
+  $("curveNote").textContent = D.last_from && w.start < D.last_from ? "The bot has recorded last trades since " + dtET(D.last_from) + " ET. Before that the line is at the last trade as each day closes and follows the mid-price in between." : "";
   $("curveTitle").textContent = "Cumulative through the window · " + w.desc;
   const series = [
     { name: "Net", color: css("--s-net"), pts: c.map((p) => [p[0], p[1] + p[2]]), width: 2.5 },
@@ -344,7 +347,7 @@ function renderSummary() {
   lineChart($("curve"), series, { height: 250, x0: w.start, x1: w.end, xticks: timeTicks, yfmt: (v) => fmtUSD(v, { dp: Math.max(...c.map((p) => Math.abs(p[1]) + Math.abs(p[2])), 0) < 8 ? 2 : 0 }), label: "Cumulative net, trading P&L and modeled rewards" });
 }
 function dayTip(d) {
-  return [{ name: "Net", value: fmtUSD(d.rew + num(d.pnl), { sign: true }) }, { name: "Modeled rewards", value: fmtUSD(d.rew), color: css("--s-rew") },
+  return [{ name: "Net", value: fmtUSD(d.rew + num(d.pnl), { sign: true }) }, { name: "Net at the middle", value: fmtUSD(d.rew + num(d.pnl) + num(d.gap), { sign: true }) }, { name: "Modeled rewards", value: fmtUSD(d.rew), color: css("--s-rew") },
     { name: "Trading P&L", value: fmtUSD(d.pnl, { sign: true }), color: css("--s-trade") }, { name: "Paid", value: d.paid == null ? "not yet" : fmtUSD(d.paid), color: css("--s-net") }, { name: "Fills", value: fmtNum(d.fills) }];
 }
 function renderByDay() {
@@ -376,7 +379,7 @@ function attentionItems() {
   if (B.halt_file) out.push({ s: "crit", t: "Turned off: a HALT file is in place", go: "risk" });
   if (halted()) out.push({ s: "crit", t: "Daily loss stop on until " + dtET(B.halted_until), go: "risk" });
   if (B.unwind_only) out.push({ s: "warn", t: "UNWIND_ONLY: quoting only what closes a position", go: "risk" });
-  if (LIM.daily_loss && !halted() && num(B.day_pnl) < -0.5 * LIM.daily_loss) out.push({ s: "warn", t: "Trading today " + fmtUSD(B.day_pnl, { sign: true }) + " is past half the daily loss stop", go: "risk" });
+  if (LIM.daily_loss && !halted() && num(B.day_pnl) < -0.5 * LIM.daily_loss) out.push({ s: "warn", t: "Trading today " + fmtUSD(B.day_pnl, { sign: true }) + " at the mid-price is past half the daily loss stop", go: "risk" });
   for (const g in USE) { const cap = capOf(g); if (cap && USE[g] > 1.02 * cap) out.push({ s: "crit", t: "Over a limit: " + keyName(g) + " " + fmtUSD(USE[g], { dp: 0 }) + " of " + fmtUSD(cap, { dp: 0 }), go: "risk" }); }
   const st = stops();
   if (st.length) out.push({ s: "warn", t: st.length + (st.length === 1 ? " stop" : " stops") + " on: " + st.slice(0, 2).map((h) => keyName(h.key)).join(", ") + (st.length > 2 ? ", …" : ""), go: "risk" });
@@ -398,7 +401,6 @@ function renderAttention() {
 }
 
 /* ======================= sections ======================= */
-const lastCell = (x, gap) => gap == null || x == null ? '<span class="muted">n/a</span>' : money(x + gap);
 const usdCol = (k, lab, o) => ({ k, label: lab, num: true, fmt: (r) => o && o.plain ? fmtUSD(r[k]) : money(r[k]) });
 function drawBridge() { renderBridge(AGG.fams, AGG.fams.length ? AGG.tot : null); }
 function renderDrivers() {
@@ -407,9 +409,9 @@ function renderDrivers() {
   table($("splitTable"), [
     { k: "f", label: "Family", sort: (r) => r.name, fmt: (r) => "<b>" + esc(r.name) + "</b>" },
     usdCol("nf", "New fills"), usdCol("cr", "Carry: marks"), usdCol("cs", "Carry: settled"), usdCol("pnl", "Trading P&amp;L"),
-    { k: "atl", label: "At last trade", num: true, title: LASTT, sort: (r) => r.wait ? null : r.pnl + r.gap, fmt: (r) => lastCell(r.pnl, r.wait ? null : r.gap) },
+    { k: "mid", label: "At the mid-price", num: true, title: MIDT, sort: (r) => r.pnl + r.gap, fmt: (r) => money(r.pnl + r.gap) },
   ], AGG.fams.filter((r) => r.pnl || r.cr || r.cs || r.fills), { presort: (a, b) => a.pnl - b.pnl, empty: "Nothing traded or held in this window.",
-    totalRow: { f: "All", nf: money(t.nf), cr: money(t.cr), cs: money(t.cs), pnl: money(t.pnl), atl: lastCell(t.pnl, t.wait ? null : t.gap) } });
+    totalRow: { f: "All", nf: money(t.nf), cr: money(t.cr), cs: money(t.cs), pnl: money(t.pnl), mid: money(t.pnl + t.gap) } });
   table($("drvTable"), [
     { k: "f", label: "Family", sort: (r) => famName(r.f), fmt: (r) => "<b>" + esc(famName(r.f)) + "</b>" },
     { k: "n", label: "Markets", num: true, fmt: (r) => fmtNum(r.n) },
@@ -474,19 +476,19 @@ function renderQuoting() {
 function stat(k, v, s) { return '<div class="card stat"><div class="k">' + k + '</div><div class="v">' + v + '</div><div class="s">' + (s || "") + "</div></div>"; }
 function renderCash() {
   const a = B.account, held = Object.entries(B.positions || {}).filter((x) => x[1].pos).map(([s, p]) => {
-    const mark = p.mark == null ? p.avg : p.mark;
-    return { s, pos: p.pos, avg: p.avg, mark: p.mark, un: p.pos * (mark - p.avg), worst: p.pos > 0 ? p.pos * mark : -p.pos * (1 - mark) };
+    const mark = p.last != null ? p.last : p.mark == null ? p.avg : p.mark;
+    return { s, pos: p.pos, avg: p.avg, last: p.last, mid: p.mark, un: p.pos * (mark - p.avg), worst: p.pos > 0 ? p.pos * mark : -p.pos * (1 - mark) };
   }).filter((r) => matchQ(r.s, label(r.s), evOf(r.s)));
   $("cashStats").innerHTML = (a ? stat("Account balance", fmtUSD(a.balance), "read " + tET(Date.parse(a.at) / 1000) + ", hand trades included") +
       stat("Free to trade", fmtUSD(a.buying_power), "Polymarket's buying power") + stat("Tied up", fmtUSD(a.margin), "margin behind positions and orders") : stat("Account", "—", "paper: no account is read")) +
     stat("The bot's cap", fmtUSD(LIM.budget, { dp: 0 }), LIM.budget ? fmtUSD(USE.budget, { dp: 0 }) + " held and resting now" : "") +
-    stat("Bot P&amp;L since start", fmtUSD(D.windows.all.curve.length ? D.windows.all.curve.slice(-1)[0][2] : null, { sign: true }), "trading, marked to market");
+    stat("Bot P&amp;L since start", fmtUSD(D.windows.all.curve.length ? D.windows.all.curve.slice(-1)[0][2] : null, { sign: true }), "trading, at Polymarket's last trade");
   table($("heldTable"), [
     { k: "s", label: "Market", sort: (r) => label(r.s), fmt: (r) => mktCell(r.s) },
     { k: "pos", label: "Contracts", num: true, title: "negative = sold", fmt: (r) => fmtNum(r.pos) },
-    { k: "avg", label: "Paid", num: true, fmt: (r) => cents(r.avg) }, { k: "mark", label: "Mark", num: true, fmt: (r) => cents(r.mark) },
-    { k: "un", label: "Unrealized", num: true, fmt: (r) => money(r.un) },
-    { k: "worst", label: "Can still lose", num: true, title: "from today's mark, if it settles against us", fmt: (r) => fmtUSD(r.worst) },
+    { k: "avg", label: "Paid", num: true, fmt: (r) => cents(r.avg) }, { k: "last", label: "Last trade", num: true, fmt: (r) => cents(r.last) }, { k: "mid", label: "Mid", num: true, fmt: (r) => cents(r.mid) },
+    { k: "un", label: "Unrealized", num: true, title: "at Polymarket's last trade, as on the Kalshi page", fmt: (r) => money(r.un) },
+    { k: "worst", label: "Can still lose", num: true, title: "from its last trade, if it settles against us", fmt: (r) => fmtUSD(r.worst) },
   ], held, { sortKey: "worst", limit: 15, empty: "The bot holds nothing.", totalRow: held.length ? { s: "All", un: money(held.reduce((x, r) => x + r.un, 0)), worst: fmtUSD(held.reduce((x, r) => x + r.worst, 0)) } : null });
 }
 function renderEvq() {
@@ -561,7 +563,7 @@ function meter(lab, val, limit, text) {
 function renderRisk() {
   const today = (D.days.find((d) => d.d === D.today) || {}).fam || {};
   $("meters").innerHTML = !LIM.budget ? '<div class="muted">This run\'s status has no limits in it.</div>' :
-    meter("Loss today", -num(B.day_pnl), LIM.daily_loss, money(B.day_pnl) + ' <span class="muted">' + (LIM.daily_loss ? "of " + fmtUSD(-LIM.daily_loss, { dp: 0 }) : "no daily stop") + "</span>") +
+    meter("Loss today, at the mid-price", -num(B.day_pnl), LIM.daily_loss, money(B.day_pnl) + ' <span class="muted">' + (LIM.daily_loss ? "of " + fmtUSD(-LIM.daily_loss, { dp: 0 }) : "no daily stop") + "</span>") +
     Object.keys(today).map((f) => meter("Loss today: " + esc(famName(f)), -num(today[f][1]), LIM.family_loss, money(today[f][1]) + ' <span class="muted">' + (LIM.family_loss ? "of " + fmtUSD(-LIM.family_loss, { dp: 0 }) : "no stop") + "</span>")).join("") +
     meter("Held and resting", num(USE.budget), LIM.budget, fmtUSD(USE.budget, { dp: 0 }) + ' <span class="muted">of ' + fmtUSD(LIM.budget, { dp: 0 }) + "</span>");
   const side = (r) => r.side === "bid" ? "bids" : r.side === "ask" ? "asks" : r.side || "both";
@@ -607,9 +609,9 @@ function renderHistory() {
     { k: "d", label: "Day", fmt: (r) => esc(day(r.d)) + (r.live ? ' <span class="muted">so far</span>' : "") + (r.halted ? " " + tag("crit", "loss stop") : "") },
     usdCol("rew", "Modeled rewards", { plain: true }), { k: "paid", label: "Paid", num: true, fmt: (r) => r.paid == null ? '<span class="muted">not yet</span>' : fmtUSD(r.paid) },
     { k: "x", label: "Paid / modeled", num: true, sort: (r) => r.paid == null || !r.rew ? null : r.paid / r.rew, fmt: (r) => r.paid == null || !r.rew ? "—" : fmtPct(r.paid / r.rew, 0) },
-    usdCol("pnl", "Trading P&amp;L"), { k: "net", label: "Net (modeled)", num: true, sort: (r) => r.rew + num(r.pnl), fmt: (r) => money(r.rew + num(r.pnl)) },
-    { k: "pl", label: "Trading, last trade", num: true, title: "trading P&L with " + LASTT, sort: (r) => r.gap == null ? null : num(r.pnl) + r.gap, fmt: (r) => lastCell(r.pnl, r.gap) },
-    { k: "nl", label: "Net, last trade", num: true, title: "net with " + LASTT, sort: (r) => r.gap == null ? null : r.rew + num(r.pnl) + r.gap, fmt: (r) => lastCell(r.rew + num(r.pnl), r.gap) },
+    usdCol("real", "Realized"), usdCol("pnl", "Trading P&amp;L"), { k: "net", label: "Net (modeled)", num: true, sort: (r) => r.rew + num(r.pnl), fmt: (r) => "<b>" + money(r.rew + num(r.pnl)) + "</b>" },
+    { k: "pm", label: "Trading, middle", num: true, title: "trading P&L with " + MIDT, sort: (r) => num(r.pnl) + num(r.gap), fmt: (r) => money(num(r.pnl) + num(r.gap)) },
+    { k: "nm", label: "Net, middle", num: true, title: "net with " + MIDT, sort: (r) => r.rew + num(r.pnl) + num(r.gap), fmt: (r) => money(r.rew + num(r.pnl) + num(r.gap)) },
     { k: "fills", label: "Fills", num: true, fmt: (r) => fmtNum(r.fills) }, { k: "up", label: "Time quoting", num: true, fmt: (r) => fmtPct(r.up, 0) },
   ], D.days, { presort: (a, b) => a.d < b.d ? 1 : -1, limit: 31, empty: "No day yet." });
 }
@@ -621,6 +623,7 @@ function renderHealth() {
     stat("Alert job", H.watch_at ? esc(ago(H.watch_at)) : "—", w.length ? esc("on: " + w.join(", ")) : "nothing to report");
   const names = { "status.json": "Bot status", pnl: "Rewards and P&L rows", cycle: "Quote and book rows", selection: "Rankings", fills: "Fills", orders: "Orders", "earnings.json": "Polymarket's pay", "watch.json": "Alert job", "fair/board.json": "Unquoted, new and upcoming" };
   table($("sinks"), [{ k: "n", label: "File" }, { k: "t", label: "Last written", num: true, fmt: (r) => r.t ? esc(ago(r.t)) : '<span class="muted">none today</span>' }], Object.keys(H.files || {}).map((k) => ({ n: names[k] || k, t: H.files[k] })), { limit: 20 });
+  $("basisFrom").textContent = D.last_from ? " since " + dtET(D.last_from) + " ET" : " in none of its rows yet";
   $("foot").textContent = "Built " + dtET(D.generated) + " ET by pm_dashboard.py from the bot's own files. Rewards are modeled unless they say paid.";
 }
 function renderAcct() {
@@ -641,7 +644,7 @@ function renderLive() {
   b.innerHTML = "<span><b>Bot now</b> · pass " + tET(LIVE.at) + (old ? ' <span class="bad">' + dur(age) + " ago</span>" : "") + "</span>" +
     "<span>quoting <b>" + fmtNum(LIVE.quoted) + "</b> of " + fmtNum(LIVE.of) + "</span>" +
     '<span title="modeled rewards a day at the quotes resting now">est <b>' + fmtUSD(LIVE.est) + "</b>/day</span>" +
-    "<span>modeled today <b>" + fmtUSD(LIVE.rew) + '</b></span><span>trading today <b class="' + cls(LIVE.pnl) + '">' + fmtUSD(LIVE.pnl, { sign: true }) + "</b></span>" +
+    "<span>modeled today <b>" + fmtUSD(LIVE.rew) + '</b></span><span title="at the middle of the book, the figure the loss stop goes by">trading today, mid <b class="' + cls(LIVE.pnl) + '">' + fmtUSD(LIVE.pnl, { sign: true }) + "</b></span>" +
     (LIVE.budget ? "<span>held and resting <b>" + fmtUSD(LIVE.used, { dp: 0 }) + "</b> of " + fmtUSD(LIVE.budget, { dp: 0 }) + "</span>" : "") +
     "<span>" + (halt ? '<span class="bad">' + esc(halt) + "</span>" : LIVE.holds ? LIVE.holds + (LIVE.holds === 1 ? " stop on" : " stops on") : "no stop on") + "</span>";
   b.hidden = false;
