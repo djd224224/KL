@@ -297,5 +297,40 @@ class Ideas(Mail):
 
 E_SEND = E.send
 
+class TestUnquoted(unittest.TestCase):
+    """The paying markets not quoted, the new ones, the programs coming (Jack 2027-01-01: "Make
+    sure Polymarket has same emails alerts that kalshi does eg calls out new markets I'm not
+    quoting and others")."""
+
+    def test_the_section(self):
+        start = E.pd.day_start("2027-01-01")
+        ev = lambda q, kind, why, pool, since: {"q": q, "kind": kind, "why": why, "pool": pool, "since": since, "n": 4, "on": 1}
+        board = {"size": 50.0, "unquoted": {"n": 30, "events": 6, "est": 12.5},
+                 "kinds": [{"kind": "Awards", "n": 20, "pool": 40.0, "est": 2.0, "why": "no match on Kalshi"},
+                           {"kind": "Elections", "n": 10, "pool": 90.0, "est": 10.5, "why": "limit:person:ann lee"}],
+                 "new": [ev("Widgets in 2027?", "Economy, other", "no match on Kalshi", 12.0, start + 60),
+                         ev("Top song?", "Charts", "no match on Kalshi", 80.0, start + 60),                 # Jack has said no
+                         ev("BTC on Jan 2", "Bitcoin", "its price moves by the second", 500.0, start + 60),
+                         ev("Old one", "Awards", "no match on Kalshi", 9.0, start - 60),                    # not new that day
+                         {**ev("All quoted", "Awards", "", 9.0, start + 60), "on": 4}],
+                 "upcoming": [{"kind": "Daily rain", "starts": start + 18 * 3600, "q": "Rain?", "events": 1, "n": 8, "pool": 200.0,
+                               "priced": 8, "why": ""},
+                              {"kind": "Awards", "starts": None, "q": "Best film?", "events": 2, "n": 9, "pool": 300.0, "priced": 3,
+                               "why": "no match on Kalshi"}]}
+        text = E.as_text(E.unquoted({"board": board, "day": "2027-01-01"}))
+        self.assertIn("30 markets with rewards, in 6 events, are not quoted", text)
+        self.assertLess(text.index("Elections | 10 | $90"), text.index("Awards | 20 | $40"))              # most rewards first
+        self.assertIn("the person limit (ann lee) is full", text)
+        self.assertIn("without a price the bot trusts, 1 event:", text)
+        self.assertIn("Widgets in 2027? | Economy, other | 3 | $12 | no match on Kalshi", text)
+        self.assertIn("The other 2 new events not quoted are out by a rule: ", text)
+        self.assertNotIn("Old one", text)
+        self.assertNotIn("Top song?", text)
+        self.assertNotIn("All quoted", text)
+        self.assertIn("Fri Jan 1, 6:00 PM | Daily rain | 1 | 8 | $200 | has a price for all", text)
+        self.assertIn("- | Awards | 2 | 9 | $300 | has a price for 3: no match on Kalshi", text)
+        self.assertEqual(E.unquoted({"board": {}, "day": "2027-01-01"}), [])                        # switched off, or no board yet
+
+
 if __name__ == "__main__":
     unittest.main()
