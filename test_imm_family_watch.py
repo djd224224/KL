@@ -3686,6 +3686,92 @@ class TestYourCallsWeekly(unittest.TestCase):
         self.assertTrue(any("HTML not built" in x for x in logs), logs)
 
 
+class TestCryptoBotsOwnMarkets(unittest.TestCase):
+    """Jack 2027-01-02, "fix the IMM watch email too": the watch listed KXBTCMINY and
+    KXBTCMAXY as not quoted while the yearly Bitcoin bot quoted them."""
+    NOW = datetime(2027, 1, 2, 10, 30, tzinfo=timezone.utc).timestamp()
+    MAXY, MINY = "KXBTCMAXY-BTC-27DEC31", "KXBTCMINY-BTC-27DEC31"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for d in fw.CRYPTO_FLEET_DIRS:
+            os.makedirs(os.path.join(self.tmp.name, d))
+
+    def _status(self, folder, name, age_min=1.0, **kw):
+        at = datetime.fromtimestamp(self.NOW - age_min * 60, timezone.utc)
+        st = {"market": name, "mode": "LIVE", "updated_at": at.strftime("%Y-%m-%dT%H:%M:%SZ"), **kw}
+        with open(os.path.join(self.tmp.name, folder, f"status_{name}.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+
+    def _yearly(self, events=(MAXY, MINY), **kw):
+        self._status("crypto-annual", "BTC", event=events[0] if events else "",
+                     series=["KXBTCMAXY", "KXBTCMINY", "KXBTCY"],
+                     events=[{"ticker": e} for e in events], **kw)
+
+    def _items(self, **extra):
+        out = {f"new:{e.split('-')[0]}": {"est": 10.0, "fix": "your call", "markets": [f"{e}-52500"], **extra}
+               for e in (self.MAXY, self.MINY)}
+        out["new:KXZQOTHER"] = {"est": 9.0, "markets": ["KXZQOTHER-27-A"]}
+        return out
+
+    def _drop(self, items):
+        return sorted(fw.drop_crypto_fleet(items, self.NOW, fw.crypto_fleet_bots(self.NOW, self.tmp.name)))
+
+    def test_what_a_live_crypto_bot_quotes_is_not_an_item(self):
+        self._yearly()
+        items = self._items()
+        self.assertEqual(self._drop(items), ["new:KXBTCMAXY", "new:KXBTCMINY"])
+        self.assertEqual(list(items), ["new:KXZQOTHER"])
+
+    def test_the_monthly_and_weekly_bots_count_too(self):
+        # the monthly status names its event only, the weekly one its series as a string
+        self._status("crypto-touch", "ETH-MIN", event="KXETHMINMON-ETH-27JAN31")
+        self._status("crypto-updown", "XRP", event="KXXRPD-27JAN0817", series="KXXRPD",
+                     events=[{"ticker": "KXXRPD-27JAN0817"}])
+        items = {"new:KXETHMINMON": {"markets": ["KXETHMINMON-ETH-27JAN31-150000"]},
+                 "new:KXXRPD": {"markets": ["KXXRPD-27JAN0817-T1.4999"]}}
+        self.assertEqual(self._drop(items), ["new:KXETHMINMON", "new:KXXRPD"])
+
+    def test_a_bot_that_is_down_keeps_the_item_and_says_so(self):
+        for kw in ({"age_min": 45.0}, {"mode": "DRY"}):
+            with self.subTest(**kw):
+                self._yearly(**kw)
+                items = self._items()
+                self.assertEqual(self._drop(items), [])
+                call, why = fw.quote_call("new:KXBTCMAXY", items["new:KXBTCMAXY"], {})
+                self.assertEqual(call, "FIX, THEN QUOTE")
+                self.assertIn("the crypto annual BTC bot quotes this series, and it is not running", why)
+
+    def test_a_bot_not_on_the_paying_event_keeps_the_item(self):
+        self._yearly(events=(self.MINY,))
+        items = self._items()
+        self.assertEqual(self._drop(items), ["new:KXBTCMINY"])
+        call, why = fw.quote_call("new:KXBTCMAXY", items["new:KXBTCMAXY"], {})
+        self.assertEqual(call, "FIX, THEN QUOTE")
+        self.assertIn(f"is not on {self.MAXY}", why)
+
+    def test_programs_still_to_start_wait_for_the_bot_to_roll(self):
+        self._yearly(events=(), idle_reason="no open annual event")
+        self.assertEqual(self._drop(self._items(upcoming_start=self.NOW + 3600)),
+                         ["new:KXBTCMAXY", "new:KXBTCMINY"])
+        self.assertEqual(self._drop(self._items(upcoming_start=self.NOW - 3600)), [])   # started: dark
+
+    def test_a_series_no_crypto_bot_runs_is_as_before(self):
+        items = {"new:KXBTCMAXW": {"markets": ["KXBTCMAXW-27JAN08-50000"]}}
+        self._yearly()
+        self.assertEqual(self._drop(items), [])
+        self.assertEqual(fw.quote_call("new:KXBTCMAXW", items["new:KXBTCMAXW"], {})[0], "DON'T QUOTE")
+
+    def test_the_off_switch_and_an_unreadable_status(self):
+        self._yearly()
+        with mock.patch.object(fw, "CRYPTO_FLEET_CHECK", False):
+            self.assertEqual(self._drop(self._items()), [])
+        with open(os.path.join(self.tmp.name, "crypto-annual", "status_BTC.json"), "w") as f:
+            f.write("{half")
+        self.assertEqual(self._drop(self._items()), [])
+
+
 class TestOwnerSeesTheBotsOwnBlock(unittest.TestCase):
 
     def test_a_pattern_blocked_series_is_kept_out(self):

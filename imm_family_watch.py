@@ -81,6 +81,7 @@ bot means.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -922,6 +923,96 @@ def drop_info_risk_held(items: Dict[str, dict]) -> List[str]:
     return out
 
 
+# THE CRYPTO BOTS' OWN MARKETS (Jack 2027-01-02: "fix the IMM watch email too", after
+# "IMM watch: 2 not quoted ~$21/day (KXBTCMINY, KXBTCMAXY) | DON'T QUOTE 2" on two
+# ladders the yearly Bitcoin bot had 13 of 16 paying strikes quoted on). The IMM
+# blocklists the crypto fleets' series (imm.CRYPTO_FLEET_SERIES) so as not to cross
+# them, and the watch asked the IMM alone. Now a new paying series of theirs is read
+# against the status file each crypto bot writes every cycle: every paying event is
+# one a live bot is on (or its programs are still to start and a live bot runs the
+# series: it rolls onto the next ladder by itself) = no item. A bot that is down, or
+# not on the event, keeps the item, which says so. A series no crypto bot runs is as
+# before. IMM_WATCH_CRYPTO_FLEET=0 = the IMM alone again.
+CRYPTO_FLEET_CHECK = os.environ.get("IMM_WATCH_CRYPTO_FLEET", "1") == "1"
+CRYPTO_FLEET_DIRS = ("crypto-touch", "crypto-annual", "crypto-updown")
+CRYPTO_FLEET_STALE_MIN = 20.0      # an idle bot writes its status every 5-10 min
+
+
+def _crypto_status(path: str) -> Optional[dict]:
+    """One crypto bot's status file; None when it cannot be read (three tries: the
+    bot replaces it every cycle)."""
+    for i in range(3):
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            if i < 2:
+                time.sleep(0.05)
+    return None
+
+
+def crypto_fleet_bots(now_ts: float, root: Optional[str] = None) -> List[dict]:
+    """[{"bot", "series": set, "events": set, "live": bool, "age_min", "idle"}] of every
+    crypto bot with a status file (`root`: the run-logs folder)."""
+    root = root or os.path.dirname(os.path.abspath(imm.STATUS_DIR))
+    out = []
+    for d in CRYPTO_FLEET_DIRS:
+        for path in sorted(glob.glob(os.path.join(root, d, "status_*.json"))):
+            st = _crypto_status(path)
+            if not st:
+                continue
+            events = {e.get("ticker") for e in st.get("events") or [] if isinstance(e, dict)}
+            events = {e for e in events | {st.get("event")} if e}
+            ser = st.get("series") or []
+            series = {ser} if isinstance(ser, str) else set(ser)
+            try:
+                at = datetime.fromisoformat(str(st.get("updated_at")).replace("Z", "+00:00"))
+                age = (now_ts - at.timestamp()) / 60.0
+            except ValueError:
+                age = float("inf")
+            out.append({"bot": f"{d.split('-', 1)[1]} {st.get('market')}",
+                        "series": series | {imm.series_of(e) for e in events}, "events": events,
+                        "live": st.get("mode") == "LIVE" and age <= CRYPTO_FLEET_STALE_MIN,
+                        "age_min": age, "idle": str(st.get("idle_reason") or "")})
+    return out
+
+
+def drop_crypto_fleet(items: Dict[str, dict], now_ts: float,
+                      bots: Optional[List[dict]] = None) -> List[str]:
+    """Take every new:<series> item a live crypto bot quotes out of `items`; the keys
+    taken. One whose bot is down or not on the event stays, with `fleet_off` = why."""
+    fleet = getattr(imm, "CRYPTO_FLEET_SERIES", frozenset())
+    keys = [k for k in items if k.startswith("new:") and k[len("new:"):] in fleet]
+    if not CRYPTO_FLEET_CHECK or not keys:
+        return []
+    bots = crypto_fleet_bots(now_ts) if bots is None else bots
+    out = []
+    for key in keys:
+        it, series = items[key], key[len("new:"):]
+        mine = [b for b in bots if series in b["series"]]
+        if not mine:
+            continue                            # no crypto bot runs it: as before
+        live = [b for b in mine if b["live"]]
+        on = set().union(*(b["events"] for b in live)) if live else set()
+        paying = {event_key(t) for t in it.get("markets") or []}
+        to_start = float(it.get("upcoming_start") or 0) > now_ts
+        if live and (to_start or (paying and paying <= on)):
+            items.pop(key)
+            out.append(key)
+        elif live:
+            it["fleet_off"] = (f"the crypto {live[0]['bot']} bot runs this series but is not on "
+                               f"{', '.join(sorted(paying - on)) or 'its paying event'}"
+                               + (f" ({live[0]['idle']})" if live[0]["idle"] else ""))
+        else:
+            b = min(mine, key=lambda x: x["age_min"])
+            it["fleet_off"] = (f"the crypto {b['bot']} bot quotes this series, and it is not running "
+                               f"(last status {b['age_min']:,.0f} min ago)")
+        if "fleet_off" in it:
+            it["fix"] = "check that crypto bot; the IMM stays out of its markets"
+    return out
+
+
 # A YOUR CALL ITEM ENROLLED BEFORE MONDAY LEAVES THE LIST (Jack 2026-12-28, of
 # "YOUR CALL 20": "why does mpox, tv cases, mx data centers not quote? I
 # thought those shapes were enrolled"; "Build and land"). An item is parked
@@ -1050,6 +1141,8 @@ def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:
     """(call, why) for one alert item, from CALL_ORDER's calls; see above."""
     kind, _, tick = key.partition(":")
     series = tick if kind == "new" else imm.series_of(tick)
+    if it.get("fleet_off"):                 # a crypto bot's own series, with no bot on it
+        return ("FIX, THEN QUOTE", it["fleet_off"])
     owner, other_bot = owner_of(series)
     if owner:
         return ("DON'T QUOTE", f"{owner} -- quoting it would cross that bot (same-account "
@@ -3320,6 +3413,13 @@ def main(argv=None) -> int:
                 log(f"[WATCH] info-risk gate: {len(dropped)} held item(s) left to the Monday "
                     f"list: {', '.join(sorted(dropped)[:15])}"
                     + (f" (+{len(dropped) - 15})" if len(dropped) > 15 else ""))
+            try:
+                fleet = drop_crypto_fleet(items, time.time())
+                if fleet:
+                    log(f"[WATCH] crypto bots quote {len(fleet)} new paying series, left out: "
+                        f"{', '.join(sorted(fleet))}")
+            except Exception as e:
+                log(f"[WATCH] ! crypto bot check failed ({e!r}); their series kept")
             try:
                 for n in hold_for_writers(items, state, time.time()):
                     log(f"[WATCH] {n}")
